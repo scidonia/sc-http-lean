@@ -25,8 +25,12 @@ session.
   the adapter both report; pooling itself is not built here.
 - **No compression negotiation.** `Accept-Encoding` is not sent and no decoding is performed;
   a client that advertises an encoding must decode it, and that is a later package.
-- **Out of scope:** HTTP/2 framing and HPACK, gRPC, S3 signing, proxy CONNECT, and cookie jars.
-  The service adapters and the cloud packages take those up separately.
+- **Out of scope for this milestone:** HTTP/2 framing and HPACK, gRPC, S3 signing, proxy CONNECT,
+  and cookie jars.
+- **HTTP/2 later, in this repository.** A separate package will add HTTP/2 framing, HPACK and the
+  multiplexed session the cloud client needs for gRPC and streaming. It builds on the session
+  seam and the TLS package's ALPN support, and no item here depends on it.
+- **S3 and the service protocols** stay separate packages; this repository owns the HTTP core.
 - **Extraction, not reimplementation.** The wire checks and the loopback peer from
   `packages/transport` are the starting conformance material; where an existing behaviour is
   kept, its check moves with it.
