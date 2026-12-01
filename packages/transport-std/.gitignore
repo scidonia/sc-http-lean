@@ -1,0 +1,3 @@
+# The loopback peers are built from `peer/*.c` by the checks' documented `cc` commands.
+/peer/transport-std-peer
+/peer/transport-std-runtime-peer
