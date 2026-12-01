@@ -30,6 +30,11 @@ session.
 - **Extraction, not reimplementation.** The wire checks and the loopback peer from
   `packages/transport` are the starting conformance material; where an existing behaviour is
   kept, its check moves with it.
+- **Dependency on `sc-tls-lean`.** The adapter packages consume it as a Lake path dependency
+  during development, because the TLS package may still change while this work runs. Before
+  the final pull request the requirement is pinned to a tag of that repository — `v0.1.0`
+  today, or a later tag once any late TLS change has landed — so the delivered tree builds
+  without a sibling checkout.
 
 ## Interfaces
 
