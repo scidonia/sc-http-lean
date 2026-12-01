@@ -102,6 +102,8 @@
             buildInputs = [
               pkgs.openssl
               pkgs.openssl.dev
+              pkgs.libuv
+              pkgs.libuv.dev
               pkgs.pkg-config
             ];
 
