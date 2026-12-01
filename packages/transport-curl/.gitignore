@@ -1,0 +1,2 @@
+# The loopback peer is built from `peer/peer.c` by the check's documented `cc` command.
+/peer/transport-curl-peer
