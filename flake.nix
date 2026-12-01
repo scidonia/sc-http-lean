@@ -95,6 +95,7 @@
               lean4
               pkgs.stdenv.cc
               pkgs.git
+              pkgs.curl
               config.treefmt.build.wrapper
             ];
 
