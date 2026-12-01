@@ -203,7 +203,7 @@ material. H6 collects the suite and records the commands in `AGENTS.md`, with th
       "workflow": "build-first",
       "evidence": [
         "`lake exe http-contract` runs every group and exits nonzero on any mismatch",
-        "the public route: a request through the client surface reaches a loopback peer and returns the response, with the retry and redirect decisions applied",
+        "the public route: a request through the client surface reaches a loopback peer and returns its response; the retry and redirect policy decides on that response, while driving the decision through a session route is a named gap",
         "each refusal case paired with a passing exchange on the same peer configuration",
         "AGENTS.md records the commands and that the library target imports no concurrency runtime"
       ],
