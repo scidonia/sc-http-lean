@@ -1,0 +1,48 @@
+import Lake
+open Lake DSL
+
+/-!
+The repository conformance suite: one executable that drives the pure HTTP engine and policy,
+and the `std`, `leanin` and `curl` public routes, against the tracked loopback fixture peer.
+
+The suite is a package of its own because the root `http` package has no dependency on the
+adapter packages, and the adapters' native externs (`sc-tls`'s OpenSSL bridge and LeanIn's
+libuv shim) are linked only into executables. It requires the root package and each adapter by
+path, so the suite always exercises the tree it lives in. The peer and the response fixtures
+are repository files; the peer binary is compiled into a temporary directory at run time.
+-/
+
+package «http-suite» where
+  version := v!"0.1.0"
+  description := "The HTTP conformance suite: engine, policy, and the three public routes."
+  license := "Apache-2.0"
+  fixedToolchain := true
+
+/-- The pure package whose engine, wire codecs and policies the suite drives directly. -/
+require http from "../.."
+
+/-- The `Std.Async` adapter, exercised over a loopback socket. -/
+require «transport-std» from "../../packages/transport-std"
+
+/-- The LeanIn adapter, exercised over its TCP carrier with an injected harness clock. -/
+require «transport-leanin» from "../../packages/transport-leanin"
+
+/-- The curl process adapter, whose public response is whole rather than streamed. -/
+require «transport-curl» from "../../packages/transport-curl"
+
+/-- The suite's own source modules. A `lean_exe` compiles only its root module, so the modules
+the root imports are registered here as a library; without this the executable cannot resolve
+`SuiteReport` or the case modules. `Main` stays the executable's root and is not a library root. -/
+@[default_target]
+lean_lib «http-suite-modules» where
+  srcDir := "."
+  roots := #[`SuiteReport, `Peer, `EngineCases, `StdCases, `LeaninCases, `CurlCases]
+
+/-- The suite executable. `-luv` is LeanIn's libuv shim; `-lssl -lcrypto` are the OpenSSL
+libraries the shared TLS bridge wraps. The suite compiles and starts its C fixture peer itself,
+so no check source is built as a separate target. -/
+@[default_target]
+lean_exe «http-suite» where
+  root := `Main
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

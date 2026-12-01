@@ -5,7 +5,7 @@
 - Run every command that needs the toolchain through the flake, never an activated shell:
   `nix develop "path:$PWD" -c lake build` and
   `nix develop "path:$PWD" -c bash <check command>`. The shell provides the official Lean
-  release that `lean-toolchain` names (4.35.0), a C compiler, and OpenSSL's headers and
+  release that `lean-toolchain` names (4.35.0), a C compiler, curl, and OpenSSL's headers and
   libraries. Where the flake cannot be built, run the same commands with the toolchain
   `lean-toolchain` names and say which of the two ran.
 - `nix develop "path:$PWD" -c lake build` builds the `Http` library, which is the default
@@ -24,10 +24,39 @@
 - A check file lives in this repository under `tests/<area>/`, and the command that runs it is
   recorded in this file with the area it covers. A check drives a public entry point, names the
   actor and the boundary, and asserts its own outcome; it exits nonzero on a mismatch.
-- The conformance executable `http-contract` is declared in `lakefile.lean` with its root module
-  `Main` under `tests/suite/`. Its sources arrive with the conformance work, so there is no
-  suite command in this file yet and nothing under `tests/` is advertised as runnable. Until
-  then, building that target fails because its root module has no source file.
+- The conformance suite is its own Lake package under `tests/suite/`; the single suite command is
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
+  ```
+  One invocation runs the pure engine and policy cases and the `std`, `leanin`, and `curl` public
+  routes. Every case prints exactly one `PASS`, `FAIL`, or `GAP` line; a `GAP` names a behavior the
+  public surface cannot observe and is never a pass; the process exits nonzero when any assertion
+  fails. The suite invocation itself is not wrapped in a timeout; each stalled-peer deadline case
+  is run as a guarded child under `timeout --kill-after=1s 10s`, so a hang in one of those cases
+  fails that case rather than outliving it.
+- The suite compiles `fixtures/suite/peer.c` into a temporary directory outside the repository
+  with `cc -O2 -std=c11 -Wall -Wextra -pthread`. The peer binds only `127.0.0.1` on an ephemeral
+  port, prints `PORT <n>`, and serves the tracked static files under `fixtures/suite/responses/`
+  on one detached thread per connection. Its `/stall` target reads the request and sends no
+  response. The suite reaps the peer and removes the temporary directory. No certificate is
+  generated and no public network is used.
+- The tracked response files cover fixed-length, chunked with a trailer, close-delimited, 204,
+  304, HEAD, a malformed response (duplicate `Content-Length`), and a raw 302 with `Location`.
+  These bytes drive the pure engine and each public route. A malformed response and a preflight
+  request refusal are each paired with a valid control in the same case.
+- Every case is deterministic except exactly two real-clock cases: `std-deadline` and
+  `curl-deadline` each use one loopback stalling peer, a 1-second deadline, a 10-second outer
+  ceiling, and the exact typed deadline failure. Each of those two runs as a child of the suite
+  under `timeout --kill-after=1s 10s`; the suite process itself is not wrapped. No other case uses
+  `IO.sleep`, waits on wall time, or asserts elapsed time. The LeanIn deadline is driven by the
+  injected `LeanIn.Runtime.HarnessClock` and reads no wall clock.
+- The suite checks a raw 302 response and the pure retry, redirect, and reuse decisions as
+  separate surfaces. No adapter drives a retry, redirect, or pooling decision through a session;
+  that integration is a named `GAP`, not a pass. The suite does not claim a session route for it.
+- The `http-contract` executable declared in the root `lakefile.lean` (root module `Main`,
+  `srcDir := "tests/suite"`) is not the suite entry point: the root package does not depend on
+  the adapter packages, so that target cannot link them. The suite is the `http-suite` executable
+  declared in `tests/suite/lakefile.lean`.
 - The library target's import closure contains no `LeanIn` and no `Std.Async`. An adapter that
   carries an exchange over a runtime imports that runtime from its own package, outside this
   library.
@@ -35,3 +64,75 @@
   `Classical.choice`, `Quot.sound`, and `propext`. No axiom outside that set is admitted without
   a stated reason, and the check for those invariants rejects every other axiom, including
   `sorryAx`.
+
+## Checks
+
+Run every command through the flake from the repository root.
+
+- Wire codecs:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/wire/Check.lean
+  ```
+- Exchange engine:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/engine/Check.lean
+  ```
+- Retry, redirect, and reuse decisions:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/policy/Check.lean
+  ```
+- Conformance suite (one invocation, one row per case, nonzero on a failed assertion):
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
+  ```
+- `transport-std` base and runtime checks. The runtime check compiles the pinned TLS peer on
+  loopback and generates temporary localhost certificates, so `cc` and `openssl` must be on
+  `PATH`; it uses no public network.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-std &&
+    cc -O2 -std=c11 -Wall -Wextra -o peer/transport-std-peer peer/peer.c &&
+    cc -O2 -std=c11 -Wall -Wextra -o peer/transport-std-runtime-peer peer/runtime-peer.c &&
+    lake build &&
+    lake exe transport-std-check &&
+    lake exe transport-std-runtime-check'
+  ```
+- `transport-curl` check:
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-curl &&
+    cc -O2 -std=c11 -Wall -Wextra -o peer/transport-curl-peer peer/peer.c &&
+    lake build &&
+    lake exe transport-curl-check'
+  ```
+- `transport-leanin` check. The peer binary and copies of the tracked certificate fixtures live
+  in a temporary artifact directory; the peer binds only `127.0.0.1` and the run uses no public
+  network.
+  ```bash
+  artifacts=$(mktemp -d /tmp/transport-leanin-check.XXXXXX)
+  trap 'rm -rf "$artifacts"' EXIT
+  mkdir -p "$artifacts/certificates"
+  cp packages/transport-leanin/peer/fixtures/ca.crt \
+     packages/transport-leanin/peer/fixtures/server.crt \
+     packages/transport-leanin/peer/fixtures/server.key \
+     packages/transport-leanin/peer/fixtures/untrusted.crt "$artifacts/certificates/"
+  export ARTIFACTS="$artifacts"
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    cc -O2 -std=c11 -Wall -Wextra -o "$ARTIFACTS/transport-leanin-peer" peer/peer.c -lssl -lcrypto &&
+    lake build &&
+    lake build transport-leanin-check &&
+    lake exe transport-leanin-check "$ARTIFACTS/transport-leanin-peer" "$ARTIFACTS/certificates"'
+  ```
+
+## Dependencies
+
+The adapter packages pin their native dependencies, and the suite requires those packages by
+path, so it inherits the same pins:
+
+- `sc_tls` is pinned to the `v0.1.0` release tag, so the delivered tree builds without a sibling
+  checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep the
+  socket and feed the session.
+- `transport-leanin` pins LeanIn to the immutable commit
+  `be15e0f69ca6d922a05db50e3168d77bb2f314ba`. The `v0.6.0` tag predates `LeanIn.Net.Tcp` and
+  `LeanIn.Net.Transport`, which the adapter imports.
