@@ -103,9 +103,11 @@ private def exchangeValidated (cfg : Config) (request : Request) :
               | .error wireError =>
                 pure (.error (.protocolError
                   s!"the response framing is not valid: {reprStr wireError}"))
-              | .ok _ =>
+              | .ok framing =>
+                -- curl writes no `-o` file when the response has no body (HEAD, 204, 304), so the
+                -- absence of the file is the correct outcome there rather than a failure.
                 let body ←
-                  if request.method == .head then
+                  if request.method == .head || framing == .noBody then
                     pure ByteArray.empty
                   else
                     IO.FS.readBinFile bodyPath
