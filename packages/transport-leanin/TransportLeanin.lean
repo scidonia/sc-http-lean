@@ -1,0 +1,60 @@
+/-
+# `TransportLeanin`
+
+The HTTP/1.1 adapter over LeanIn's carrier and the shared TLS session: one exchange runs over one
+`LeanIn.Net.Tcp.Client` while the pure `Http.Engine` decides every wire outcome. An `https`
+exchange drives a `Tls.Session` over that same carrier.
+
+`TransportLeanin.openStream` resolves and connects the request's authority, writes the request
+head and body, and returns a live `Stream` once the final response head has arrived. The head is
+`Stream.response`; `Stream.read?` delivers body chunks and the trailer section in engine order and
+`none` after completion. The body is never assembled here.
+
+The caller's `Controls.hooks` and `Controls.clock` carry every carrier read, and
+`Controls.readDeadline` is that read's relative bound — not a total exchange budget. The stop token
+and an expired read bound are fed to the engine as its `.cancel` and `.deadline` inputs, so a
+cancellation, an expired bound, and a peer close remain distinct typed outcomes. For TLS, a raw
+transport end is reported with `Tls.Session.inputEof`; only the session's clean `close_notify` end
+reaches the engine as `.endOfInput`, and `.truncated` is a TLS failure. The ALPN offer preserves
+`Config.tlsAlpn`'s order and only `none` or `http/1.1` is accepted after the handshake, so another
+negotiated selection is `Error.unsupportedAlpn` before any request byte is written. An `https`
+exchange with `recvChunkSize == 0` is `Error.invalidRecvChunkSize` before any connect or request
+effect.
+
+The formal seam between carrier observations and engine inputs is `TransportLeanin.ReadSignal` in
+`TransportLeanin/Refinement.lean`, which imports only the pure HTTP package.
+
+```lean
+import TransportLeanin
+
+open Http TransportLeanin
+
+def main : IO Unit := do
+  let url : Url := { scheme := "https", host := "localhost", port := some 8443, path := "/ok" }
+  -- The caller owns the runtime seams; a check injects its own clock on the same fields.
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let clock := LeanIn.Runtime.Clock.live hooks
+  let controls ← Controls.withoutStop hooks clock
+  match ← openStream {} { method := .get, url } controls with
+  | .error error => IO.eprintln toString error
+  | .ok stream => do
+      IO.println s!"status {stream.response.status.code}"
+      let rec drain : IO Unit := do
+        match ← Stream.read? stream with
+        | .error error => IO.eprintln toString error
+        | .ok none =>
+            let _ ← Stream.close stream
+            pure ()
+        | .ok (some (.data bytes)) =>
+            IO.println s!"body {bytes.size} bytes"
+            drain
+        | .ok (some (.trailers fields)) =>
+            IO.println s!"{fields.size} trailer fields"
+            drain
+      drain
+```
+-/
+import TransportLeanin.Config
+import TransportLeanin.Error
+import TransportLeanin.Exchange
+import TransportLeanin.Refinement
