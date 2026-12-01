@@ -1,0 +1,442 @@
+/-
+  The HTTP exchange as values.
+
+  No socket, no runtime, no wire codec: a `Request` is what a transport would put on the wire,
+  and a `Response` is what it would read back. The adapters own the effects; keeping the exchange
+  as data is what lets a request be built and a response be inspected without a network.
+
+  Two encoding rules are load-bearing:
+
+  * `Url.path` is stored already percent-encoded and `Query.raw` is stored byte-for-byte. A
+    parsed link is re-rendered exactly as it arrived, because a signed link carries its
+    signature over the exact query string; decoding and re-encoding one can change the spelling
+    of a percent escape and invalidate it. `Query.params` is the constructing form, and
+    `Query.render` encodes those pairs. A present-but-empty query — the `?` that ends a link
+    with nothing after it — is `Query.raw ""` and re-renders as that same `?`, distinct from
+    `Query.empty` and an empty `Query.params`, which write no delimiter.
+  * Path segments are encoded from UTF-8 bytes, with `/` preserved only where a path separator
+    belongs. `String.length` is never a byte count.
+
+  A `Header` has no public constructor. `Header.of?` is the only way to build one, so a name or
+  value that could inject a second field or a second message never becomes a `Header` in the
+  first place.
+-/
+
+namespace Http
+
+/-! ## Methods -/
+
+/-- An HTTP request method. -/
+inductive Method where
+  | get
+  | post
+  | put
+  | patch
+  | delete
+  | head
+deriving Repr, BEq, DecidableEq
+
+namespace Method
+
+/-- The method as it appears in a request line. -/
+def toString : Method → String
+  | .get => "GET"
+  | .post => "POST"
+  | .put => "PUT"
+  | .patch => "PATCH"
+  | .delete => "DELETE"
+  | .head => "HEAD"
+
+end Method
+
+/-! ## Character classes -/
+
+/-- A token character (RFC 9110 §5.6.2). A field name is one or more of these. -/
+def isTokenChar (c : Char) : Bool :=
+  let n := c.toNat
+  (48 ≤ n && n ≤ 57) || (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122)
+    || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\''
+    || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_'
+    || c == '`' || c == '|' || c == '~'
+
+/-- A field-value octet (RFC 9110 §5.5): HTAB, SP, visible ASCII, or obs-text. A control
+character other than HTAB, and DEL, are not field content. This tests a `Header.value`
+character, which is a one-to-one octet carrier: code point `n` denotes exactly octet `n`, so a
+code point above 255 is not representable and a code point that is not a permitted octet is not
+field content. -/
+def isFieldValueChar (c : Char) : Bool :=
+  let n := c.toNat
+  n == 9 || (32 ≤ n && n ≤ 255 && n ≠ 127)
+
+/-- An ASCII decimal digit. -/
+def isDecimalDigit (c : Char) : Bool :=
+  let n := c.toNat
+  48 ≤ n && n ≤ 57
+
+/-- A nonempty string of ASCII decimal digits. HTTP counts and versions do not admit a sign,
+whitespace, or a Unicode digit. -/
+def isDecimal (s : String) : Bool :=
+  !s.isEmpty && s.toList.all isDecimalDigit
+
+/-! ## Versions -/
+
+/-- An HTTP-version token: a decimal major and an optional decimal minor. The minor is absent
+for the textual `HTTP/2` and `HTTP/3` status lines a peer or a curl dump may show; this records
+the token, not HTTP/2 or HTTP/3 framing support. -/
+structure Version where
+  major : Nat
+  minor : Option Nat := none
+deriving Repr, BEq, DecidableEq
+
+namespace Version
+
+/-- The version this package writes in a request line. -/
+def http11 : Version := { major := 1, minor := some 1 }
+
+/-- Parse an `HTTP/<major>[.<minor>]` token, or reject it. -/
+def ofString? (token : String) : Option Version :=
+  match token.splitOn "/" with
+  | ["HTTP", rest] =>
+    match rest.splitOn "." with
+    | [major] =>
+      if isDecimal major then
+        major.toNat?.map (fun m => { major := m, minor := none })
+      else none
+    | [major, minor] =>
+      if isDecimal major && isDecimal minor then
+        match major.toNat?, minor.toNat? with
+        | some m, some n => some { major := m, minor := some n }
+        | _, _ => none
+      else none
+    | _ => none
+  | _ => none
+
+/-- The version token as it appears in a status line. -/
+def toString : Version → String
+  | ⟨major, none⟩ => s!"HTTP/{major}"
+  | ⟨major, some minor⟩ => s!"HTTP/{major}.{minor}"
+
+end Version
+
+/-! ## Status codes -/
+
+/-- A response status code. Parsing admits 100 through 999, including the textual `HTTP/2` and
+`HTTP/3` status lines a curl dump may carry. -/
+structure Status where
+  code : Nat
+deriving Repr, BEq, DecidableEq
+
+namespace Status
+
+/-- A status code in the accepted range, or reject it. -/
+def ofNat? (code : Nat) : Option Status :=
+  if 100 ≤ code && code ≤ 999 then some { code } else none
+
+/-- Whether the status is informational (1xx). An interim response is not the final response:
+`Http.Wire.framingFor` selects `.noBody` for these statuses, except `101 Switching Protocols`,
+which it refuses, and the incremental decoder skips their heads instead of delivering one. -/
+def isInformational (s : Status) : Bool :=
+  100 ≤ s.code && s.code < 200
+
+/-- Whether a response with this status never carries body bytes (204 or 304). -/
+def isNoBody (s : Status) : Bool :=
+  s.code == 204 || s.code == 304
+
+/-- The status code as decimal text. -/
+def toString (s : Status) : String :=
+  s!"{s.code}"
+
+end Status
+
+/-! ## Header fields -/
+
+/-- Why a field name and value cannot form a header. -/
+inductive HeaderError where
+  /-- The name is empty. -/
+  | emptyName
+  /-- The name carries a character outside the token alphabet. -/
+  | nonTokenName (name : String)
+  /-- The value carries a control character, including CR, LF, NUL, and DEL. -/
+  | controlInValue (name : String)
+deriving Repr, BEq, DecidableEq
+
+/-- One header field. The constructor is private: a caller builds a field only through
+`Header.of?`, which refuses a name or value that could inject a second field.
+
+`value` is a one-character-per-octet carrier, not a UTF-8 text view. Each stored `Char` has a
+code point from 0 through 255 and denotes exactly that octet: a raw field octet `0x80` is the
+character U+0080, not the two-octet UTF-8 spelling of that code point. ASCII callers keep their
+text unchanged. -/
+structure Header where
+  private mk ::
+  /-- The field name, in the token alphabet. -/
+  name : String
+  /-- The field value, one character per octet; code point `n` denotes octet `n`. -/
+  value : String
+deriving Repr, BEq
+
+namespace Header
+
+/-- The name-and-value check behind `of?` and `validate`. -/
+def validateNameValue (name value : String) : Except HeaderError Unit :=
+  if name.isEmpty then
+    .error .emptyName
+  else if !name.toList.all isTokenChar then
+    .error (.nonTokenName name)
+  else if !value.toList.all isFieldValueChar then
+    .error (.controlInValue name)
+  else
+    .ok ()
+
+/-- Build a header from a name and a value, refusing anything that is not a token name and
+permitted field value. The value is validated as its octet carrier: it may hold HTAB, SP, VCHAR,
+or obs-text (code points `0x80` through `0xFF`), and a code point above `0xFF` or a prohibited
+control such as CR, LF, NUL, or DEL is refused. -/
+def of? (name value : String) : Except HeaderError Header :=
+  match validateNameValue name value with
+  | .error e => .error e
+  | .ok () => .ok ⟨name, value⟩
+
+/-- Re-check a header. A `Header` is already validated by construction; a renderer calls this
+before writing one so the check sits at the point the bytes leave. -/
+def validate (h : Header) : Except HeaderError Unit :=
+  validateNameValue h.name h.value
+
+/-- Whether the field name equals `name`, ignoring case. -/
+def nameEq (h : Header) (name : String) : Bool :=
+  h.name.toLower == name.toLower
+
+end Header
+
+/-! ## URLs and queries -/
+
+/-- The RFC 3986 unreserved set, by byte. -/
+def isUnreserved (n : Nat) : Bool :=
+  (48 ≤ n && n ≤ 57) || (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122)
+    || n == 45 || n == 46 || n == 95 || n == 126
+
+/-- One hexadecimal digit of a percent escape. -/
+def hexDigit (n : Nat) : Char :=
+  if n < 10 then Char.ofNat (48 + n) else Char.ofNat (55 + n)
+
+/-- One UTF-8 byte as its percent-encoded or literal spelling. -/
+def encodeByte (b : UInt8) : String :=
+  let n := b.toNat
+  if isUnreserved n then
+    String.singleton (Char.ofNat n)
+  else
+    "%" ++ String.singleton (hexDigit (n / 16))
+      ++ String.singleton (hexDigit (n % 16))
+
+/-- Percent-encode a string's UTF-8 bytes; `/` is encoded too. -/
+def percentEncode (s : String) : String :=
+  String.join (s.toUTF8.toList.map encodeByte)
+
+/-- Percent-encode one URI path, preserving `/` as a separator. -/
+def encodePath (s : String) : String :=
+  String.join (s.toUTF8.toList.map fun b =>
+    if b.toNat == 47 then "/" else encodeByte b)
+
+/-- Encode one path segment, so a value that carries `/` cannot escape its segment. -/
+def encodePathSegment (s : String) : String :=
+  percentEncode s
+
+/-- Split off the authority at the first `/` or `?`. -/
+def splitAuthority (s : String) : String × String :=
+  let rec go : List Char → List Char → String × String
+    | [], acc => (String.ofList acc.reverse, "")
+    | c :: cs, acc =>
+      if c == '/' || c == '?' then
+        (String.ofList acc.reverse, String.ofList (c :: cs))
+      else go cs (c :: acc)
+  go s.toList []
+
+/-- Split `host[:port]`. The port is accepted only in its canonical decimal spelling: its text
+must parse to some `n` and equal `toString n` exactly. A leading-zero `080`, a signed `+80`, an
+empty port, and any non-decimal text are therefore refused. `Url.render` writes a port back from
+the `Nat` with `toString`, so accepting another spelling would re-render the URL differently
+from the bytes it was parsed from; refusing the spelling keeps every accepted input
+byte-identical on re-render instead of silently rewriting its authority. A colon that is not
+followed by such a port is refused, which also refuses IPv6 literals rather than misreading
+them. -/
+def parseHostPort (authority : String) : Option (String × Option Nat) :=
+  match authority.splitOn ":" with
+  | [host] => if host.isEmpty then none else some (host, none)
+  | [host, port] =>
+    if host.isEmpty then none
+    else match port.toNat? with
+      | some p => if toString p == port then some (host, some p) else none
+      | none => none
+  | _ => none
+
+/-- The query string. Its two constructing forms carry no delimiter when they have nothing to
+write, while the received form always carries the one it arrived with. -/
+inductive Query where
+  /-- No query string; `render` writes no `?`. -/
+  | empty
+  /-- Decoded name/value pairs, encoded by `render`. An empty array writes no `?`. -/
+  | params (pairs : Array (String × String))
+  /-- An already-encoded query string, rendered verbatim after its `?`. `raw ""` is a
+  present-but-empty query: it writes exactly `?`, which is how a parsed link ending in `?`
+  re-renders byte-identically. -/
+  | raw (text : String)
+deriving Repr, BEq
+
+namespace Query
+
+/-- Render the query, including its leading `?`. The delimiter is absent only when a
+constructing form has nothing to write: `Query.empty` and `Query.params #[]` both render `""`.
+The received form always renders its delimiter, so `Query.raw ""` renders exactly `"?"`. -/
+def render : Query → String
+  | .empty => ""
+  | .params pairs =>
+    if pairs.isEmpty then ""
+    else "?" ++ String.intercalate "&"
+      (pairs.toList.map fun (k, v) => percentEncode k ++ "=" ++ percentEncode v)
+  | .raw text => "?" ++ text
+
+/-- Add one pair. An already-encoded query keeps its bytes and gains an encoded pair, which is
+what a page token on a signed link needs. -/
+def append (q : Query) (name value : String) : Query :=
+  match q with
+  | .empty => .params #[(name, value)]
+  | .params pairs => .params (pairs.push (name, value))
+  | .raw text =>
+    let pair := percentEncode name ++ "=" ++ percentEncode value
+    .raw (if text.isEmpty then pair else text ++ "&" ++ pair)
+
+end Query
+
+/-- An absolute URL. `path` is stored already percent-encoded, and `query` is either the
+constructing form or the exact received text. An empty received query is `Query.raw ""`, which
+is distinct from `Query.empty`: the former renders `?`, the latter nothing. -/
+structure Url where
+  scheme : String := "https"
+  host : String
+  port : Option Nat := none
+  path : String := "/"
+  query : Query := .empty
+deriving Repr, BEq
+
+namespace Url
+
+/-- Render the URL. `path` is emitted as stored; an empty path becomes `/`. The query supplies
+its own delimiter: `Query.empty` and an empty `Query.params` add none, and `Query.raw ""` adds
+exactly `?`. -/
+def render (u : Url) : String :=
+  u.scheme ++ "://" ++ u.host
+    ++ (match u.port with
+        | some p => ":" ++ toString p
+        | none => "")
+    ++ (if u.path.isEmpty then "/" else u.path)
+    ++ u.query.render
+
+/-- Parse an absolute URL. Relative references, an empty host, a port that is not in canonical
+decimal spelling (a leading-zero `080`, a signed `+80`, the empty port, and any non-decimal text
+included), and IPv6 literals are refused rather than guessed: a relative reference is resolved
+by the caller that knows its base, and an authority with more than one colon is not split
+ambiguously. A port is accepted only when its text parses to some `n` and equals `toString n`,
+so `https://host:80/path` keeps its port while `https://host:080/path` and
+`https://host:/path` are refused. Refusing is deliberate: `render` writes the port from the
+`Nat`, so a noncanonical spelling would re-render the URL differently from the bytes it arrived
+as, and silently rewriting an authority is not this parser's job.
+
+The supported subset is narrow. The string is split on every `://`, and a form that is not
+exactly one scheme plus one rest is refused, so a literal `://` in the path or query fails
+rather than being mis-split. The authority ends at the first `/` or `?`; an absent or empty
+path becomes `/`. The path and query split at the first `?`, and the remainder is kept as
+`Query.raw` verbatim, including any later `?`. A `?` with nothing after it is a
+present-but-empty query, stored as `Query.raw ""`, so the URL re-renders with that trailing
+`?`. A `#fragment` is not recognised: it stays part of the path, or of the query once a `?`
+has appeared, because this type carries a request target rather than a document reference.
+
+The parsed authority's complete `Host` value, host plus decimal port, must pass
+`Header.of? "Host"`. An authority carrying a field control character such as CR, LF, or NUL
+therefore parses to `none`, so a parsed URL cannot inject a field through its host. -/
+def parse? (s : String) : Option Url := do
+  let (scheme, rest) ←
+    match s.splitOn "://" with
+    | [scheme, rest] => if scheme.isEmpty then none else some (scheme, rest)
+    | _ => none
+  let (authority, pathAndQuery) := splitAuthority rest
+  let (host, port) ← parseHostPort authority
+  let renderedAuthority := host ++
+    (match port with
+     | some p => ":" ++ toString p
+     | none => "")
+  match Header.of? "Host" renderedAuthority with
+  | .error _ => none
+  | .ok _ => pure ()
+  let (path, query) :=
+    match pathAndQuery.splitOn "?" with
+    | [] => ("/", .empty)
+    | [p] => (if p.isEmpty then "/" else p, .empty)
+    | p :: qs => (if p.isEmpty then "/" else p, .raw (String.intercalate "?" qs))
+  return { scheme, host, port, path, query }
+
+/-- Add a query pair. -/
+def withQuery (u : Url) (name value : String) : Url :=
+  { u with query := u.query.append name value }
+
+end Url
+
+/-! ## Requests, responses, and streamed responses -/
+
+/-- A request as a transport would send it. -/
+structure Request where
+  method : Method := .get
+  url : Url
+  headers : Array Header := #[]
+  body : ByteArray := .empty
+
+/-- A response as a transport read it. -/
+structure Response where
+  version : Version := Version.http11
+  status : Status
+  headers : Array Header := #[]
+  body : ByteArray := .empty
+
+/-- The head of a response whose body is delivered incrementally. The body bytes and trailing
+fields follow as separate `StreamPiece` values, so the head is available before the body. -/
+structure StreamResponse where
+  version : Version := Version.http11
+  status : Status
+  headers : Array Header := #[]
+deriving Repr, BEq
+
+/-- One increment of a streamed response body. -/
+inductive StreamPiece where
+  /-- Body bytes as they arrived. -/
+  | data (bytes : ByteArray)
+  /-- Trailing fields, once the body has ended. -/
+  | trailers (trailers : Array Header)
+
+namespace Request
+
+/-- A header's value, matched case-insensitively. -/
+def header? (r : Request) (name : String) : Option String :=
+  r.headers.findSome? fun h => if h.nameEq name then some h.value else none
+
+/-- Replace a header, or add it when absent. -/
+def withHeader? (r : Request) (name value : String) : Except HeaderError Request := do
+  let header ← Header.of? name value
+  pure { r with
+    headers :=
+      if r.headers.any (fun h => h.nameEq name) then
+        r.headers.map fun h => if h.nameEq name then header else h
+      else r.headers.push header }
+
+end Request
+
+namespace Response
+
+/-- A header's value, matched case-insensitively. -/
+def header? (r : Response) (name : String) : Option String :=
+  r.headers.findSome? fun h => if h.nameEq name then some h.value else none
+
+/-- The body as text, when it is UTF-8. -/
+def text? (r : Response) : Option String := String.fromUTF8? r.body
+
+end Response
+
+end Http
