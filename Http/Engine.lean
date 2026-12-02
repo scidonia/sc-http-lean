@@ -292,11 +292,13 @@ private def eofTransition (state : State) : Transition :=
 
 /-! ## The public entry points -/
 
-/-- Start one exchange: render the request head, emit it followed by the request body exactly
-once, and begin receiving the response. On a render refusal the exchange starts failed and emits
-only the failure. -/
-def start (limits : Limits) (request : Request) : Transition :=
-  match renderRequestHead request with
+/-- Start one exchange: render the request head with the chosen connection mode, emit it followed
+by the request body exactly once, and begin receiving the response. The mode defaults to closing,
+so a caller that names no mode keeps its one-exchange-per-connection behaviour. On a render refusal
+the exchange starts failed and emits only the failure. -/
+def start (limits : Limits) (request : Request) (connection : ConnectionMode := .closing) :
+    Transition :=
+  match renderRequestHead request connection with
   | .error error =>
       { state :=
           { limits := limits

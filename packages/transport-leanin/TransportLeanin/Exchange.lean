@@ -19,11 +19,25 @@
   The exchange is pulled: `openStream` returns after the response head, and `Stream.read?` delivers
   body chunks and the trailer section in engine order. Completion yields `none`; a typed failure
   replaces every later pull.
+
+  The same carrier can carry sequential exchanges. `connect` opens it for one request's origin and
+  `Connection.start` runs one exchange at a time over it, handing each exchange its own `Controls`.
+  A start for a different origin is refused before any request byte is written. A connection
+  carries one exchange at a time; a completed exchange leaves it reusable only when the request
+  used keep-alive rendering and the response's own framing permits another exchange, so a response
+  carrying `Connection: close` or a close-delimited body is never reused. `Connection.reusable?`
+  reports that eligibility, and `Connection.close` releases a carrier with no exchange in flight. A
+  release's TLS `close_notify` is best effort: `Connection.closeNote?` reports, after a successful
+  close, that the notice did not reach the peer, while a failed carrier close is what
+  `Connection.close` returns. `openStream` remains the one-shot route: it opens a carrier and
+  starts one closing-mode exchange.
 -/
 import LeanIn.Net.Tcp
 import LeanIn.Task.Error
+import Std.Sync.Mutex
 import Tls
 import Http.Engine
+import Http.Policy.Reuse
 import TransportLeanin.Config
 import TransportLeanin.Error
 import TransportLeanin.Refinement
@@ -83,11 +97,17 @@ private def RawRead.toEngineInput : RawRead → Http.Engine.Input
 
 /-- The carrier seam the engine pump drives. Each field is a function so every pull asks the
 carrier for one more observation; the closure's state is the live socket and, for TLS, the
-session. -/
+session. Reads and writes take the controls of the exchange that issues them, so a later exchange
+on the same carrier is not bound to the stop token or read bound of the first. -/
 structure Link where
-  read : Unit → EA RawRead
-  write : ByteArray → EA Unit
-  close : Unit → EA Unit
+  read : Controls → Unit → EA RawRead
+  write : Controls → ByteArray → EA Unit
+  /-- Release the carrier. A thrown error is the carrier's own shutdown or close failure. The
+  returned option is the release's note: `some error` means the carrier was released but its TLS
+  `close_notify`, or the drain that sends it, failed; `none` means the notice was sent or none was
+  attempted. The note lives in the closure, so a release that fails before the socket is closed
+  still reports the note to the close that finally succeeds. -/
+  close : Unit → EA (Option Error)
 
 /-! ## TCP operations -/
 
@@ -151,15 +171,16 @@ private def releaseFailure (primary cleanup : Error) : Error :=
 
 /-- A plain HTTP carrier over the connected TCP client. The close is idempotent here, because both
 an explicit `Stream.close` and the release after a typed failure can reach it. -/
-private def plainLink (client : LeanIn.Net.Tcp.Client) (controls : Controls) : IO Link := do
+private def plainLink (client : LeanIn.Net.Tcp.Client) : IO Link := do
   let closed ← IO.mkRef false
   let link : Link :=
-    { read := fun () => readTcp client controls
-      write := fun bytes => writeTcp client bytes
+    { read := fun controls () => readTcp client controls
+      write := fun _ bytes => writeTcp client bytes
       close := fun () => do
         unless ← liftIO closed.get do
           closeTcp client
-          liftIO (closed.set true) }
+          liftIO (closed.set true)
+        pure none }
   return link
 
 /-! ## The TLS carrier -/
@@ -286,16 +307,25 @@ private partial def tlsWrite (session : Tls.Session) (client : LeanIn.Net.Tcp.Cl
 /-- Start this side's close, send its queued output, and release the session.
 
 The close notice is best effort: once the response is complete, a peer that has already closed its
-side cannot accept another record, and that is not a response failure. Releasing the session is
-separate from closing the socket: once `Tls.Session.free` has run, a retried close skips the
-shutdown and the output drain, because a freed session cannot accept another of either. -/
+side cannot accept another record, and that is not a response failure. A shutdown or drain failure
+is returned as this release's note instead of being raised, so the session is still freed and the
+caller still releases the socket: the carrier's own close is what a close reports. The note covers
+both the session refusing further output after a failed exchange and the queued notice not
+reaching the peer. Releasing the session is separate from closing the socket: once
+`Tls.Session.free` has run, a retried close skips the shutdown and the output drain, because a
+freed session cannot accept another of either. -/
 private def releaseTls (session : Tls.Session) (client : LeanIn.Net.Tcp.Client)
-    (fuel : Nat) : EA Unit := do
-  match ← liftIO (Tls.Session.shutdown session) with
-  | .error _ => pure ()
-  | .ok () =>
-      try drainOutput session client fuel catch _ => pure ()
+    (fuel : Nat) : EA (Option Error) := do
+  let note ←
+    match ← liftIO (Tls.Session.shutdown session) with
+    | .error error => pure (some (.tlsFailed error))
+    | .ok () =>
+        try
+          drainOutput session client fuel
+          pure none
+        catch error => pure (some error)
   liftIO (Tls.Session.free session)
+  pure note
 
 /-- Upgrade the connected TCP client to a verified TLS session and return the TLS carrier. A
 refused chain or name, an unsupported protocol, a truncation, and every other typed failure while
@@ -317,6 +347,7 @@ private def tlsLink (client : LeanIn.Net.Tcp.Client) (config : Config) (url : Ur
     | .ok session => pure session
   let closed ← liftIO (IO.mkRef false)
   let sessionReleased ← liftIO (IO.mkRef false)
+  let note ← liftIO (IO.mkRef (none : Option Error))
   try
     handshakeLoop session client controls ended 1048576
     let selected ← liftIO (Tls.Session.negotiatedAlpn session)
@@ -326,16 +357,17 @@ private def tlsLink (client : LeanIn.Net.Tcp.Client) (config : Config) (url : Ur
         if protocol == "http/1.1" then pure ()
         else throw (.unsupportedAlpn protocol)
     let link : Link :=
-      { read := fun () => tlsRead session client config controls ended 1048576
-        write := fun bytes =>
+      { read := fun controls () => tlsRead session client config controls ended 1048576
+        write := fun controls bytes =>
           tlsWrite session client controls ended bytes 0 1048576
         close := fun () => do
           unless ← liftIO closed.get do
             unless ← liftIO sessionReleased.get do
-              releaseTls session client 1048576
+              liftIO (note.set (← releaseTls session client 1048576))
               liftIO (sessionReleased.set true)
             closeTcp client
-            liftIO (closed.set true) }
+            liftIO (closed.set true)
+          liftIO (note.get) }
     pure link
   catch error =>
     liftIO (Tls.Session.free session)
@@ -343,54 +375,295 @@ private def tlsLink (client : LeanIn.Net.Tcp.Client) (config : Config) (url : Ur
     | none => throw error
     | some cleanup => throw (releaseFailure error cleanup)
 
+/-! ## The connection -/
+
+/-- The origin a carrier is bound to: the lowercased scheme, the lowercased host, and the
+effective port. The carrier's connection and, for `https`, its certificate verification are for
+this origin alone, so a further exchange must name the same origin. -/
+private structure Origin where
+  scheme : String
+  host : String
+  port : UInt16
+
+namespace Origin
+
+private def ofRequest (scheme : String) (request : Request) (port : UInt16) : Origin :=
+  { scheme, host := request.url.host.toLower, port }
+
+private def describe (origin : Origin) : String :=
+  s!"{origin.scheme}://{origin.host}:{origin.port.toNat}"
+
+/-- Whether a request, with its scheme already lowercased and its effective port resolved, names
+the same origin. -/
+private def isSameOrigin (origin : Origin) (scheme : String) (request : Request)
+    (port : UInt16) : Bool :=
+  origin.scheme == scheme && origin.host == request.url.host.toLower && origin.port == port
+
+end Origin
+
+/-- The mutable disposition of one carrier, guarded by its connection's mutex. The reservation is
+taken atomically before the first asynchronous carrier operation, so two starts cannot both believe
+the carrier is idle and a close cannot enter while a start or stream owns it. `generation` names the
+exchange that holds the claim, so a stream whose generation was superseded never touches a later
+exchange's carrier. -/
+private structure CarrierState where
+  /-- The carrier's close has completed successfully. Only a close whose `Link` release returned
+  sets this, so a failed close stays retryable. -/
+  closed : Bool := false
+  /-- A caller has reserved the carrier's single close and is releasing the `Link`. While set, no
+  exchange may start and no other caller may release the carrier. -/
+  closing : Bool := false
+  /-- Whether the last completed exchange left the carrier eligible for another exchange. -/
+  reusable : Bool := true
+  /-- Whether an exchange is being consumed; the carrier holds at most one at a time. -/
+  inFlight : Bool := false
+  /-- The exchange that currently holds, or most recently held, the claim. -/
+  generation : Nat := 0
+
+/-- One open carrier: the connected TCP client and, for `https`, its verified TLS session. It
+carries one exchange at a time, and only while the previous response leaves it reusable. The reuse
+disposition is recorded as the response is decoded, so a caller never reconstructs it from framing
+the engine has already cleared. -/
+structure Connection where
+  private mk ::
+  private link : Link
+  private config : Config
+  /-- The origin the carrier was opened for. -/
+  private origin : Origin
+  /-- The carrier's closed, close-reservation, reuse, and in-flight disposition. Every start,
+  stream transition, and close consults this one guarded value rather than reading separate fields
+  across an asynchronous carrier step. -/
+  private state : Std.Mutex CarrierState
+  /-- The note the carrier's release reported once it succeeded: the TLS `close_notify` or drain
+  failure the close did not turn into a result. Only a successful release publishes it, so a
+  failed close leaves the carrier's pending note unobservable. -/
+  private closeNoteState : IO.Ref (Option Error)
+
+/-- Why a carrier could not start an exchange. -/
+inductive ConnectionError where
+  /-- The carrier is already carrying an exchange or releasing its `Link`; that operation must
+  finish first. -/
+  | busy
+  /-- The carrier is closed, or its last response ended or refused the connection. -/
+  | notReusable (detail : String)
+  /-- The carrier's own failure, as the transport reported it: a start that failed before the
+  response began, or a close that could not release the carrier. -/
+  | exchange (error : Error)
+deriving Repr, BEq
+
+/-- The refusal as one line, naming its class and detail. -/
+def ConnectionError.toString : ConnectionError → String
+  | .busy => "the connection is already carrying an exchange or releasing its carrier"
+  | .notReusable detail => s!"the connection cannot carry another exchange: {detail}"
+  | .exchange error => error.toString
+
+instance : ToString ConnectionError := ⟨ConnectionError.toString⟩
+
+/-- The failure an `openStream` caller sees when its freshly opened carrier cannot start an
+exchange. The one-shot route never observes a busy or refused carrier, but every path is mapped so
+no failure is silently dropped. -/
+private def connectionErrorToError : ConnectionError → Error
+  | .exchange error => error
+  | .busy => .connectFailed "the connection was already carrying an exchange"
+  | .notReusable detail => .connectFailed detail
+
+/-- Mark the carrier non-reusable under its mutex. -/
+private def Connection.refuseReuse (connection : Connection) : IO Unit :=
+  connection.state.atomically do
+    let state ← get
+    set { state with reusable := false }
+
+/-- Reserve the carrier for one exchange, atomically and before any asynchronous carrier I/O. The
+returned generation identifies the claimant; the refusal is the existing connection error. -/
+private def Connection.claim (connection : Connection) :
+    IO (Except ConnectionError Nat) :=
+  connection.state.atomically do
+    let state ← get
+    if state.closed then
+      return .error (.notReusable "the connection is closed")
+    else if state.closing || state.inFlight then
+      return .error .busy
+    else if !state.reusable then
+      return .error (.notReusable "the carrier was left non-reusable")
+    else do
+      let generation := state.generation + 1
+      set { state with inFlight := true, generation }
+      return .ok generation
+
+/-- End the claim held by `generation` and reserve the carrier's single close, atomically. `true`
+means this call owns the close and must release the `Link` through `runClose`; `false` means the
+stream is stale, the carrier is already closed, or another caller owns the close. -/
+private def Connection.endClaim (connection : Connection) (generation : Nat) : IO Bool :=
+  connection.state.atomically do
+    let state ← get
+    if state.generation != generation || state.closed then
+      return false
+    else if state.closing then
+      return false
+    else do
+      set { state with closing := true, reusable := false, inFlight := false }
+      return true
+
+/-- End the claim only while `generation` still holds one, reserving the carrier's single close,
+atomically. `false` means the exchange already ended its claim — its completion close ran, whether
+or not it succeeded — or another caller owns the close; either way this call must not attempt
+another release. -/
+private def Connection.endClaimIfHeld (connection : Connection) (generation : Nat) : IO Bool :=
+  connection.state.atomically do
+    let state ← get
+    if state.generation != generation || state.closed || !state.inFlight then
+      return false
+    else if state.closing then
+      return false
+    else do
+      set { state with closing := true, reusable := false, inFlight := false }
+      return true
+
+/-- Finish the claim held by `generation`. A keep-alive exchange whose response stayed reusable
+releases the carrier without closing it; every other completion reserves its close atomically.
+`true` means the caller must release the `Link` through `runClose`; `false` means the carrier is
+already closed, another caller owns the close, or the exchange left the carrier reusable. -/
+private def Connection.finishClaim (connection : Connection) (generation : Nat)
+    (keepAlive : Bool) : IO Bool :=
+  connection.state.atomically do
+    let state ← get
+    if state.generation != generation || state.closed then
+      return false
+    else if keepAlive && state.reusable then do
+      set { state with inFlight := false }
+      return false
+    else if state.closing then
+      return false
+    else do
+      set { state with closing := true, reusable := false, inFlight := false }
+      return true
+
+/-- Record that the reserved carrier close released the `Link`. This is the only transition that
+sets `closed`. -/
+private def Connection.closeClaimSucceeded (connection : Connection) : IO Unit :=
+  connection.state.atomically do
+    let state ← get
+    set { state with closed := true, closing := false }
+
+/-- Record that the reserved carrier close failed. The carrier returns to a retryable,
+non-reusable state: a later close may reserve it again, and no exchange may start on it. -/
+private def Connection.closeClaimFailed (connection : Connection) : IO Unit :=
+  connection.state.atomically do
+    let state ← get
+    set { state with closing := false, reusable := false, inFlight := false }
+
+/-- Release the `Link` this caller reserved under the mutex, then record the outcome. The mutex is
+not held across the carrier close. A failed release stays retryable: the error is raised and the
+next close attempt may reserve the carrier again. The carrier's note is published only when the
+release succeeds; a failed release leaves it pending inside the carrier for the retry. -/
+private def Connection.runClose (connection : Connection) : EA Unit := do
+  try
+    let note ← connection.link.close ()
+    liftIO (connection.closeNoteState.set note)
+    liftIO (connection.closeClaimSucceeded)
+  catch error =>
+    liftIO (connection.closeClaimFailed)
+    throw error
+
+/-- Release a claim this caller holds, returning a close failure as a value so it can be reported
+beside the failure that ended the exchange. -/
+private def Connection.abandon (connection : Connection) (generation : Nat) :
+    EA (Option Error) := do
+  if ← liftIO (connection.endClaim generation) then
+    try
+      connection.runClose
+      pure none
+    catch error => pure (some error)
+  else
+    pure none
+
+/-- Reserve the carrier's close when no exchange is in flight and no close is already reserved.
+`true` means the caller must release the `Link` through `runClose`; `false` means the carrier is
+already closed; an in-flight exchange or another caller's close is `.busy`. -/
+private def Connection.claimClose (connection : Connection) :
+    IO (Except ConnectionError Bool) :=
+  connection.state.atomically do
+    let state ← get
+    if state.closed then
+      return .ok false
+    else if state.closing || state.inFlight then
+      return .error .busy
+    else do
+      set { state with closing := true, reusable := false }
+      return .ok true
+
 /-! ## The stream -/
 
 /-- A live response stream. `response` is the final head, available before any body byte;
-`Stream.read?` delivers body chunks and the trailer section in engine order, then `none`. -/
+`Stream.read?` delivers body chunks and the trailer section in engine order, then `none`. The
+stream runs one exchange of the connection it was started on, under that exchange's `Controls`. -/
 structure Stream where
   private mk ::
   /-- The final response head. -/
   response : Http.StreamResponse
-  private link : Link
+  private connection : Connection
+  /-- The connection mode the request head was rendered with. -/
+  private connectionMode : Http.Wire.ConnectionMode
+  /-- The controls this exchange's carrier reads and writes run under. -/
+  private controls : Controls
   private engine : IO.Ref Http.Engine.State
   private pending : IO.Ref (Array Http.Engine.Action)
   private terminal : IO.Ref Bool
-  private closed : IO.Ref Bool
+  /-- The carrier claim this stream holds. A stream whose generation was superseded never affects a
+  later exchange's carrier. -/
+  private generation : Nat
 
 /-- Remember one engine transition: its successor state and the actions the carrier must perform
-in order. -/
+in order. Close-delimited framing is recorded here, while the decoder still carries it, because
+completion normalizes the decoder to its terminal phase. -/
 private def Stream.adopt (stream : Stream) (transition : Http.Engine.Transition) : IO Unit := do
   stream.engine.set transition.state
   stream.pending.set transition.actions
+  if transition.state.decoder.phase == .untilClose then
+    stream.connection.refuseReuse
 
-/-- After a terminal failure, the caller receives the primary error. A failed best-effort
-cleanup leaves `Stream.close` able to retry and report the release failure. -/
-private def Stream.releaseQuietly (stream : Stream) : EA Unit := do
-  if ← liftIO stream.closed.get then
-    pure ()
-  else
-    try
-      stream.link.close ()
-      liftIO (stream.closed.set true)
-    catch _ => pure ()
+/-- Apply the pure reuse policy to the response head the engine just delivered. The header and
+version reasons are final once the head is known. -/
+private def Stream.noteResponseHead (stream : Stream) (head : Http.Wire.ResponseHead) : IO Unit := do
+  match Http.Policy.Reuse.decide head.version head.headers .noBody with
+  | .reusable => pure ()
+  | .notReusable _ => stream.connection.refuseReuse
 
-/-- Mark the exchange terminal before releasing it, so no later pull re-enters the engine. -/
-private def Stream.terminate (stream : Stream) : EA Unit := do
+/-- End the exchange's claim and release its carrier, returning a release failure as a value so the
+handler that reports the primary failure can name both. `none` means this caller released the
+carrier, the carrier was already closed, another caller owns its close, or the exchange already
+ended its claim when its completion close ran. -/
+private def Stream.releaseQuietly (stream : Stream) : EA (Option Error) := do
   liftIO (stream.terminal.set true)
-  if ← liftIO stream.closed.get then
-    pure ()
-  else do
-    stream.link.close ()
-    liftIO (stream.closed.set true)
+  if ← liftIO (stream.connection.endClaimIfHeld stream.generation) then
+    try
+      stream.connection.runClose
+      pure none
+    catch error => pure (some error)
+  else
+    pure none
 
-/-- Release the carrier and stop delivering pieces. Idempotent. -/
-def Stream.close (stream : Stream) : EA Unit := do
-  if ← liftIO stream.closed.get then
+/-- Complete the exchange. A keep-alive exchange whose response left the carrier reusable releases
+its claim without closing the carrier; every other completion closes it. A close that fails ends
+the claim anyway, so the completion failure is raised without another release attempt and the
+carrier stays retryable through `Connection.close`. -/
+private def Stream.finish (stream : Stream) : EA Unit := do
+  liftIO (stream.terminal.set true)
+  if ← liftIO (stream.connection.finishClaim stream.generation
+      (stream.connectionMode == .keepAlive)) then
+    stream.connection.runClose
+  else
     pure ()
-  else do
-    liftIO (stream.terminal.set true)
-    stream.link.close ()
-    liftIO (stream.closed.set true)
+
+/-- Release the carrier and stop delivering pieces. Idempotent. Closing a live or just-completed
+stream terminates its exchange and the carrier it runs on; a stream whose claim was superseded
+leaves the carrier to its current owner and to `Connection.close`. -/
+def Stream.close (stream : Stream) : EA Unit := do
+  liftIO (stream.terminal.set true)
+  if ← liftIO (stream.connection.endClaim stream.generation) then
+    stream.connection.runClose
+  else
+    pure ()
 
 /-- One pull, after the head. A response head here is an engine invariant violation, reported
 loudly rather than ignored. -/
@@ -408,34 +681,34 @@ private partial def Stream.pull (stream : Stream) :
             if bytes.isEmpty then Stream.pull stream else pure (some (.data bytes))
         | .trailers fields => pure (some (.trailers fields))
         | .complete =>
-            stream.terminate
+            stream.finish
             pure none
         | .fail failure =>
-            liftIO (stream.terminal.set true)
-            stream.releaseQuietly
             throw (.protocolFailed failure)
         | .responseHead _ =>
-            liftIO (stream.terminal.set true)
-            stream.releaseQuietly
             throw (.receiveFailed "the engine delivered a second response head")
         | .writeRequestHead bytes | .writeRequestBody bytes =>
-            stream.link.write bytes
+            stream.connection.link.write stream.controls bytes
             Stream.pull stream
     | none =>
         let state ← liftIO stream.engine.get
-        let observation ← stream.link.read ()
+        let observation ← stream.connection.link.read stream.controls ()
         liftIO (stream.adopt (Http.Engine.step state observation.toEngineInput))
         Stream.pull stream
 
 /-- Deliver the next response piece: one body chunk, the trailer section, or `none` after
-completion. The head is already on `response`. A typed failure replaces every later pull. -/
+completion. The head is already on `response`. A typed failure replaces every later pull; an
+exchange failure that still holds its claim is reported first, with a failed carrier release named
+beside it. A failure raised by the completion close is reported alone: that close ended the claim,
+so it is not retried here, and the carrier stays retryable through `Connection.close`. -/
 def Stream.read? (stream : Stream) : EA (Option Http.StreamPiece) := do
   try
     Stream.pull stream
   catch error =>
     liftIO (stream.terminal.set true)
-    stream.releaseQuietly
-    throw error
+    match ← stream.releaseQuietly with
+    | some cleanup => throw (releaseFailure error cleanup)
+    | none => throw error
 
 /-! ## Opening the exchange -/
 
@@ -474,24 +747,199 @@ private partial def takeResponseHead (stream : Stream) : EA Stream := do
       liftIO (stream.pending.set (pending.extract 1 pending.size))
       match action with
       | .responseHead head =>
+          liftIO (stream.noteResponseHead head)
           pure { stream with response := {
             version := head.version, status := head.status, headers := head.headers } }
       | .fail failure =>
-          liftIO (stream.terminal.set true)
-          stream.releaseQuietly
           throw (.protocolFailed failure)
       | .writeRequestHead bytes | .writeRequestBody bytes =>
-          stream.link.write bytes
+          stream.connection.link.write stream.controls bytes
           takeResponseHead stream
       | _ =>
-          liftIO (stream.terminal.set true)
-          stream.releaseQuietly
           throw (.receiveFailed "the engine delivered body pieces before a response head")
   | none =>
       let state ← liftIO stream.engine.get
-      let observation ← stream.link.read ()
+      let observation ← stream.connection.link.read stream.controls ()
       liftIO (stream.adopt (Http.Engine.step state observation.toEngineInput))
       takeResponseHead stream
+
+/-- Start one exchange over an open carrier and return its stream positioned after the response
+head.
+
+The request must name the carrier's origin, because the socket and the verified TLS session are for
+that origin alone. Each exchange carries its own `Controls`, so a later start is not bound to the
+stop token or read bound of the first. The carrier is reserved atomically before the first
+asynchronous carrier operation, so a concurrent start sees it in flight and a close cannot enter
+while the exchange or its stream owns it. A keep-alive exchange whose response leaves the carrier
+reusable leaves it open for the next exchange; a closing exchange ends the carrier at completion.
+`Connection.reusable?` reports the carrier's eligibility between exchanges. -/
+def Connection.start (connection : Connection) (request : Request) (controls : Controls)
+    (connectionMode : Http.Wire.ConnectionMode := .keepAlive) :
+    EA (Except ConnectionError Stream) := do
+  let scheme := request.url.scheme.toLower
+  let (port, _) ←
+    match scheme with
+    | "http" =>
+        match portFor request.url 80 with
+        | .error error => return .error (.exchange error)
+        | .ok port => pure (port, false)
+    | "https" =>
+        match portFor request.url 443 with
+        | .error error => return .error (.exchange error)
+        | .ok port => pure (port, true)
+    | other => return .error (.exchange (.unsupportedScheme other))
+  if !connection.origin.isSameOrigin scheme request port then
+    let requested := Origin.describe (Origin.ofRequest scheme request port)
+    let carried := Origin.describe connection.origin
+    return .error (.exchange (.invalidUrl
+      s!"the request names {requested}, but the connection carries {carried}"))
+  let start := Http.Engine.start connection.config.limits request connectionMode
+  match requestBytes start with
+  | .error error => return .error (.exchange error)
+  | .ok bytes =>
+      match ← liftIO connection.claim with
+      | .error error => return .error error
+      | .ok generation =>
+          let writeResult : Except Error Unit ← try
+              bytes.forM fun chunk => connection.link.write controls chunk
+              pure (.ok ())
+            catch error => pure (.error error)
+          match writeResult with
+          | .error error =>
+              match ← connection.abandon generation with
+              | none => return .error (.exchange error)
+              | some cleanup => return .error (.exchange (releaseFailure error cleanup))
+          | .ok () =>
+              let engine ← liftIO (IO.mkRef start.state)
+              let pending ← liftIO (IO.mkRef (#[] : Array Http.Engine.Action))
+              let terminal ← liftIO (IO.mkRef false)
+              let placeholder : Http.StreamResponse :=
+                { version := Version.http11, status := { code := 0 }, headers := #[] }
+              let initial : Stream :=
+                { response := placeholder, connection, connectionMode, controls, engine, pending,
+                  terminal, generation }
+              let head : Except Error Stream ← try
+                  let stream ← takeResponseHead initial
+                  pure (.ok stream)
+                catch error => pure (.error error)
+              match head with
+              | .ok stream => pure (.ok stream)
+              | .error error =>
+                  liftIO (initial.terminal.set true)
+                  match ← connection.abandon generation with
+                  | none => return .error (.exchange error)
+                  | some cleanup => return .error (.exchange (releaseFailure error cleanup))
+
+/-- Whether the carrier can start an exchange now: it is open, no exchange is being consumed, and
+the last completed response left it reusable. A fresh carrier is eligible. -/
+def Connection.reusable? (connection : Connection) : EA Bool :=
+  liftIO (connection.state.atomically do
+    let state ← get
+    return (!state.closed && !state.inFlight && state.reusable))
+
+/-- Close the carrier: queue this side's TLS `close_notify` when a session exists, then release the
+socket and the session. The close is reserved under the carrier's mutex, so a concurrent start or a
+stream in flight is refused rather than racing the `Link`; a carrier with an exchange in flight
+must not be closed, because that exchange's next read would use a freed session. The carrier is
+marked closed only after the release succeeds, so a failed close is reported and stays retryable; a
+successful close publishes the carrier's note for `Connection.closeNote?`. -/
+def Connection.close (connection : Connection) : EA (Except ConnectionError Unit) := do
+  match ← liftIO connection.claimClose with
+  | .error error => pure (.error error)
+  | .ok false => pure (.ok ())
+  | .ok true =>
+      try
+        connection.runClose
+        pure (.ok ())
+      catch error => pure (.error (.exchange error))
+
+/-- The note this carrier's TLS release reported, after a successful close.
+
+`none` means the `close_notify` was sent, or that no notice was attempted: a plain HTTP carrier, a
+connection that has not been closed, or a close that has not succeeded. `some error` means the
+carrier was released but the TLS notice did not reach the peer: either the exchange completed and
+the peer had already closed its side, or the exchange itself ended in a TLS error, so the session
+refused further output. A failed exchange can therefore leave a note.
+
+The note is a diagnostic, not a status: it never changes the result of `Connection.close`, which
+reports only the carrier's own shutdown or close. Read it only after a `Connection.close` that
+returned `.ok ()`; before that, and after a failed close, the value is not meaningful and the
+close's own error is the report. A failed carrier close keeps the note pending inside the carrier,
+and a later close that succeeds publishes it. -/
+def Connection.closeNote? (connection : Connection) : EA (Option Error) :=
+  liftIO connection.closeNoteState.get
+
+/-- Open a carrier for `request`'s origin without starting an exchange. The request is rendered
+first, so an unrenderable request fails before a socket is made; the `https` handshake verifies the
+peer before any request byte is sent. The carrier then carries exchanges through
+`Connection.start` until its reuse disposition ends it. -/
+def connect (config : Config) (request : Request) (controls : Controls) : EA Connection := do
+  let scheme := request.url.scheme.toLower
+  let (port, secure) ←
+    match scheme with
+    | "http" =>
+        match portFor request.url 80 with
+        | .error error => throw error
+        | .ok port => pure (port, false)
+    | "https" =>
+        match portFor request.url 443 with
+        | .error error => throw error
+        | .ok port => pure (port, true)
+    | other => throw (.unsupportedScheme other)
+  if secure && config.recvChunkSize == 0 then
+    throw .invalidRecvChunkSize
+  match requestBytes (Http.Engine.start config.limits request .keepAlive) with
+  | .error error => throw error
+  | .ok _ => pure ()
+  let client ← connectClient config request.url port
+  let link ←
+    if secure then
+      tlsLink client config request.url controls
+    else
+      liftIO (plainLink client)
+  let state ← liftIO (Std.Mutex.new ({} : CarrierState))
+  let closeNoteState ← liftIO (IO.mkRef (none : Option Error))
+  pure {
+    link, config, origin := Origin.ofRequest scheme request port
+    state, closeNoteState }
+
+/-! ## The injection seam -/
+
+namespace InternalTesting
+
+/-- Build a `Connection` over a supplied carrier `Link` instead of opening one for the request's
+origin. This is a test-only seam: it exists so a check can inject a carrier whose close fails, it
+is not supported public API, and no production path may call it. The request's scheme, port, and
+renderability are validated exactly as `connect` validates them, and the returned connection owns a
+fresh mutex and carrier disposition, so every claim, start, stream, close, and generation
+transition still runs through the ordinary `Connection` methods. This constructs no carrier I/O:
+the supplied link is the carrier. -/
+def connectionWithLink (config : Config) (request : Request) (link : Link) :
+    EA Connection := do
+  let scheme := request.url.scheme.toLower
+  let (port, secure) ←
+    match scheme with
+    | "http" =>
+        match portFor request.url 80 with
+        | .error error => throw error
+        | .ok port => pure (port, false)
+    | "https" =>
+        match portFor request.url 443 with
+        | .error error => throw error
+        | .ok port => pure (port, true)
+    | other => throw (.unsupportedScheme other)
+  if secure && config.recvChunkSize == 0 then
+    throw .invalidRecvChunkSize
+  match requestBytes (Http.Engine.start config.limits request .keepAlive) with
+  | .error error => throw error
+  | .ok _ => pure ()
+  let state ← liftIO (Std.Mutex.new ({} : CarrierState))
+  let closeNoteState ← liftIO (IO.mkRef (none : Option Error))
+  pure {
+    link, config, origin := Origin.ofRequest scheme request port
+    state, closeNoteState }
+
+end InternalTesting
 
 /-- Carry one request and return the live stream positioned after the response head.
 
@@ -508,47 +956,14 @@ progress. A raw TCP end is not an HTTP end for TLS, because the session decides 
 stream closed cleanly or was truncated. -/
 def openStream (config : Config) (request : Request) (controls : Controls) :
     EA Stream := do
-  let scheme := request.url.scheme.toLower
-  let (port, secure) ←
-    match scheme with
-    | "http" =>
-        match portFor request.url 80 with
-        | .error error => throw error
-        | .ok port => pure (port, false)
-    | "https" =>
-        match portFor request.url 443 with
-        | .error error => throw error
-        | .ok port => pure (port, true)
-    | other => throw (.unsupportedScheme other)
-  if secure && config.recvChunkSize == 0 then
-    throw .invalidRecvChunkSize
-  let start := Http.Engine.start config.limits request
-  let bytes ← match requestBytes start with
-    | .error error => throw error
-    | .ok bytes => pure bytes
-  let client ← connectClient config request.url port
-  let link ←
-    if secure then
-      tlsLink client config request.url controls
-    else
-      liftIO (plainLink client controls)
-  try
-    bytes.forM fun chunk => link.write chunk
-    let engine ← liftIO (IO.mkRef start.state)
-    let pending ← liftIO (IO.mkRef (#[] : Array Http.Engine.Action))
-    let terminal ← liftIO (IO.mkRef false)
-    let closed ← liftIO (IO.mkRef false)
-    let placeholder : Http.StreamResponse :=
-      { version := Version.http11, status := { code := 0 }, headers := #[] }
-    takeResponseHead
-      { response := placeholder, link, engine, pending, terminal, closed }
-  catch error =>
-    let cleanup? ← try
-        link.close ()
-        pure none
-      catch cleanup => pure (some cleanup)
-    match cleanup? with
-    | none => throw error
-    | some cleanup => throw (releaseFailure error cleanup)
+  let connection ← connect config request controls
+  match ← connection.start request controls .closing with
+  | .ok stream => pure stream
+  | .error error =>
+      let mapped := connectionErrorToError error
+      match ← connection.close with
+      | .ok () => throw mapped
+      | .error (.exchange cleanup) => throw (releaseFailure mapped cleanup)
+      | .error _ => throw mapped
 
 end TransportLeanin

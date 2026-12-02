@@ -25,14 +25,27 @@ one octet. -/
 private def fieldValueBytes (value : String) : ByteArray :=
   ByteArray.mk (value.toList.map (fun c => UInt8.ofNat c.toNat)).toArray
 
+/-- What the request asks the peer to do with the connection after the exchange. The renderer
+decides the generated `Connection` field from it; no caller-supplied field is copied through. -/
+inductive ConnectionMode where
+  /-- Ask the peer to close the connection: exactly one generated `Connection: close` field. -/
+  | closing
+  /-- Leave the connection open for a later exchange: the generated `Connection: close` field is
+  omitted and no `Connection` field is written. -/
+  | keepAlive
+deriving Repr, BEq, DecidableEq
+
 /-- Render an origin-form request head: the request line, one `Host` bound to the URL authority,
 the caller's pass-through fields, one canonical `Content-Length` when the exchange needs one, and
-one `Connection: close`.
+exactly one `Connection: close` in the closing mode.
 
-`Host`, `Content-Length`, `Transfer-Encoding`, and `Connection` are managed fields. A caller may
-name the URL's host and port once, and may state the body's byte count once; anything else is a
-typed refusal rather than a silently normalized field. A request that carries
-`Transfer-Encoding` is refused because this renderer never writes a chunked request body.
+The connection mode is a rendering parameter, not a byte edit: the closing mode writes the
+generated field, and the keep-alive mode omits it entirely. `Host`, `Content-Length`,
+`Transfer-Encoding`, and `Connection` are managed fields. A caller may name the URL's host and
+port once, and may state the body's byte count once; anything else is a typed refusal rather than
+a silently normalized field. A caller-supplied `Connection` field is managed in both modes and is
+never copied through, so a keep-alive render carries no `Connection` field at all. A request that
+carries `Transfer-Encoding` is refused because this renderer never writes a chunked request body.
 
 The `Host` authority derived from the URL, host plus decimal port, is validated through
 `Header.of? "Host"` before it is compared with a caller field or written, so a directly
@@ -51,7 +64,8 @@ containing one is therefore refused with `.invalidRequestTarget` carrying the co
 writes no bytes; it is never stripped or percent-encoded, since rewriting the target would send a
 resource the caller did not name. An encoded `%23` is the ordinary data octet `#` and is written
 unchanged. -/
-def renderRequestHead (request : Request) : Except WireError ByteArray := do
+def renderRequestHead (request : Request) (connection : ConnectionMode := .closing) :
+    Except WireError ByteArray := do
   if request.url.host.isEmpty then
     throw .emptyHost
   let path := if request.url.path.isEmpty then "/" else request.url.path
@@ -116,7 +130,9 @@ def renderRequestHead (request : Request) : Except WireError ByteArray := do
   if request.body.size > 0 || request.method == .post || request.method == .put
       || request.method == .patch || callerLength?.isSome then
     lines := lines.push (String.toUTF8 s!"Content-Length: {request.body.size}")
-  lines := lines.push (String.toUTF8 "Connection: close")
+  match connection with
+  | .closing => lines := lines.push (String.toUTF8 "Connection: close")
+  | .keepAlive => pure ()
   let crlf := String.toUTF8 "\r\n"
   let mut pieces : Array ByteArray := #[]
   for line in lines do
