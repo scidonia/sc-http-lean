@@ -8,9 +8,13 @@ The exchange is adapted to the shared values: `TransportCurl.exchange` takes a `
 returns a complete `Http.Response`, and `TransportCurl.Error` is this engine's typed failure.
 `TransportCurl.command?` renders the argv for inspection without starting a process.
 
-The response is whole. curl writes the body to a file, so it is only complete when the process
-exits; there is no incremental delivery surface here, and a caller that needs one uses a native
-adapter. Temporary files are removed after every exchange.
+The response is whole. `exchange` waits for curl to exit and then reads the body file, so the
+result is one `Http.Response`; neither the entry point nor `Response` has a stream type. That
+boundary is this adapter's design, not a general curl limitation: this command does not request
+`--no-buffer`, so curl may buffer writes to the `-o` file; the engine waits for curl to exit before
+it reads the file or returns. Matching native body and trailer event delivery would take a
+separate streaming entry point and process lifecycle. Temporary files are removed after every
+exchange.
 
 ```lean
 import TransportCurl

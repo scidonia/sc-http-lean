@@ -11,10 +11,21 @@ process.
 
 ## Whole responses only
 
-The response body is whole. curl writes it to its `-o` file, so it is only complete once the
-process has exited, and this engine has no incremental read or cancellation surface. A caller
-that needs body pieces as they arrive, or a cancellable exchange, uses a native adapter; there is
-no stream type here to offer. `Http.Response` therefore always carries the complete body.
+`exchange` waits for its curl process to exit and then returns one complete `Http.Response`.
+That is this adapter's process lifecycle and API, not a limit of curl. This command does not
+request `--no-buffer`, so curl may buffer writes to the `-o` file; regardless, the engine starts
+curl with stdout discarded and does not open the body file until `child.wait` returns.
+The `-D` dump is parsed for the final non-informational head only, so trailing fields after
+the body are not surfaced either.
+
+Native transports expose body and trailer increments from a live handle, though their APIs differ.
+`transport-leanin` returns an `Http.StreamResponse` and pulls `Http.StreamPiece` values (`data`
+and `trailers`); `transport-std` emits `Event.head`, `Event.body`, `Event.trailers`, and
+`Event.complete`. This package exposes neither event surface. Matching them requires a distinct
+streaming entry point with a different process lifecycle — reading body bytes while curl runs,
+returning them incrementally, and defining cancellation and cleanup for a live process — rather
+than a change to the whole-response exchange. Use a native adapter when streaming or cancellation
+is required.
 
 ## API
 
@@ -46,7 +57,8 @@ whether TLS verification is skipped, and the curl executable. `Error` distinguis
   other non-zero code is an exchange failure carrying the last 400 characters of curl's stderr.
   The exit status is read before the header dump.
 - curl's `-D` dump is parsed with `Http.Wire`; informational heads before the final response are
-  skipped, and the final head's body framing is validated before the body is returned.
+  skipped, and the final head's body framing is validated before the body is returned. The parser
+  stops at that head, so trailing fields are not returned as a `StreamPiece.trailers` event.
 
 Every temporary file the engine stages is removed after the exchange. A leftover file is
 reported rather than hidden: after a failed exchange the failure is returned unchanged and the

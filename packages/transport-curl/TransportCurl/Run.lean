@@ -2,11 +2,16 @@
   One whole response, carried by one curl process.
 
   The engine creates a private temporary directory for the request body and two output paths,
-  runs the command `TransportCurl.command?` renders, and reads the parts back after the process
-  exits.
-  Because the body file is only complete when the process has exited, the response arrives as one
-  piece: `exchange` takes a `Http.Request` and returns a complete `Http.Response`. A caller that
-  needs incremental delivery uses a native adapter; this one has no incremental surface to offer.
+  runs the command `TransportCurl.command?` renders, waits for the process to exit, and only then
+  reads the parts back. `exchange` takes a `Http.Request` and returns one `Http.Response`; it has
+  no stream type, so there is nowhere to deliver a body increment or a trailing-fields event.
+
+  Waiting before reading is this adapter's process lifecycle, not an inherent curl limitation. The
+  invocation does not request `--no-buffer`, so curl may buffer writes to its `-o` file; in any
+  case, this engine does not open it until `child.wait` returns.
+  A caller that needs the native `Http.StreamResponse`/`Http.StreamPiece` shape uses a native
+  adapter; supporting it here would be a separate streaming entry point with its own process
+  lifecycle.
 
   Every staged path is recorded before anything can fail, so a failure while staging, spawning,
   or reading still removes what was created. A path that cannot be removed is reported: the
@@ -145,9 +150,11 @@ private def exchangeValidated (cfg : Config) (request : Request) :
 
 /-- Carry one request as one curl process and return the complete response.
 
-The body arrives whole: curl writes it to the `-o` file, so it is only complete once the process
-has exited. There is no incremental read and no cancellation surface on this entry point; an
-adapter that needs either uses a native transport. -/
+The response arrives after the process has exited: this entry point waits for curl, then reads
+the `-o` file, and returns one `Http.Response`. This invocation does not request `--no-buffer`,
+so curl may buffer writes; regardless, it does not read the file while curl is alive and has no
+incremental or cancellation surface; a native transport is the route to `Http.StreamPiece`
+delivery. -/
 def exchange (cfg : Config) (request : Request) : IO (Except Error Response) := do
   match validate request with
   | .error error => pure (.error error)

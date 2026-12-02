@@ -6,6 +6,10 @@
   and is not the response; a proxy or authentication exchange may put one in front of it. The
   dump is read through `Http.Wire`'s head parser, so status-line, field-line, and header-injection
   refusals are the shared ones rather than a second implementation's.
+
+  `parseDump` stops at the final response head. Trailing fields are not represented in its
+  result, so this whole-response route cannot deliver them as an `Http.StreamPiece.trailers`
+  event; that needs a transport path that reads them.
 -/
 import Http.Value
 import Http.Wire.Types
