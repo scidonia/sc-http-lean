@@ -9,7 +9,8 @@
 
   The response trailers are visible on this route as `Event.trailers`, so the chunked case binds
   the trailer field rather than reporting a gap. No retry, redirect, or pooling decision is driven
-  through the exchange here; the suite reports that integration as a `GAP` in the engine case set.
+  through the exchange here; `EngineCases` cover the Session seam with an in-memory scripted
+  transport, but concrete adapter-driven Session integration remains untested.
 -/
 import TransportStd
 import SuiteReport
