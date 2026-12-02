@@ -243,7 +243,12 @@ private partial def tlsRead (session : Tls.Session) (client : LeanIn.Net.Tcp.Cli
         | .deadline => pure .deadline
 
 /-- Write plaintext through the session, resuming at the accepted byte count and draining the
-session's output after every step. -/
+session's output after every step.
+
+The `.wantRead` branch is defensive with the pinned session: renegotiation is disabled, a TLS 1.3
+KeyUpdate is processed on a read, and the bridge maps a terminal write failure to a session error,
+so no peer input reaches a `.wantRead` write today and no fixture exercises the branch. It stays
+so that a session which does ask for input during a write is still classified correctly. -/
 private partial def tlsWrite (session : Tls.Session) (client : LeanIn.Net.Tcp.Client)
     (controls : Controls) (ended : IO.Ref Bool) (plaintext : ByteArray)
     (offset : Nat) (fuel : Nat) : EA Unit := do
