@@ -3,8 +3,10 @@
 
   One exchange is one process whose parts arrive through files: `-D` writes the response head,
   `-o` the body, and `--data-binary @` reads the request body. Files keep binary request and
-  response bytes intact and make the boundary between the parts explicit; the process must exit
-  before the body file is complete, which is why this engine is whole-response only.
+  response bytes intact and make the boundary between the parts explicit. This invocation does
+  not request `--no-buffer`, so curl may buffer writes to its body file; regardless, this engine
+  waits for the process to exit and reads files afterwards, exposing one whole response rather
+  than body pieces. That is this adapter's process lifecycle, not a curl limitation.
 
   The argv is the same instruction this engine has always written: `--proto =https,http` so a
   redirect or a scheme rewrite cannot become a `file:` read, `--tlsv1.2` as the TLS floor, the
