@@ -123,6 +123,29 @@ Its limitation is documented at the branch and the issue carries the evidence.
           ]
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#steering",
+      "reason": "The pool drives the connection each transport exposes; its real instances live in the transport packages.",
+      "changes": [
+        {
+          "item": "S2b",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Http/Session/Pool.lean",
+            "tests/suite"
+          ],
+          "to": [
+            "Http/Session/Pool.lean",
+            "packages/transport-std/TransportStd",
+            "packages/transport-leanin/TransportLeanin",
+            "tests/suite"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/session-pool",
@@ -205,7 +228,9 @@ Its limitation is documented at the branch and the issue carries the evidence.
       ],
       "ownedPaths": [
         "Http/Session/Pool.lean",
-        "tests/suite/"
+        "packages/transport-std/TransportStd",
+        "packages/transport-leanin/TransportLeanin",
+        "tests/suite"
       ],
       "overlap": "serialize",
       "order": 2,
