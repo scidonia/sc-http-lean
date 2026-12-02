@@ -31,11 +31,11 @@ require http from "../.."
 /-- LeanIn is the concurrency runtime this adapter carries its exchange over, pinned to the
 immutable commit that contains `LeanIn.Net.Tcp` and `LeanIn.Net.Transport`; the `v0.6.0` tag
 predates those APIs. -/
-require leanin from git "git@github.com:scidonia/leanin"@"be15e0f69ca6d922a05db50e3168d77bb2f314ba"
+require leanin from git "https://github.com/scidonia/leanin"@"be15e0f69ca6d922a05db50e3168d77bb2f314ba"
 
 /-- The shared TLS session, pinned to its release tag. It performs no transport I/O; this package
 keeps the socket and feeds the session. -/
-require sc_tls from git "git@github.com:scidonia/sc-tls-lean.git"@"v0.1.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.1.0"
 
 /-- The adapter library. The root module is `TransportLeanin`, and the submodule glob adds every
 module under `TransportLeanin/`, the refinement module included. The check and peer sources stay

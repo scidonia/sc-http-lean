@@ -28,7 +28,7 @@ require http from "../.."
 /-- The shared TLS session, pinned to its release tag. The `https` path drives it over the same
 socket; it is the package's only native dependency, so an executable that links this library also
 links the pinned bridge archive and OpenSSL. -/
-require sc_tls from git "git@github.com:scidonia/sc-tls-lean.git"@"v0.1.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.1.0"
 
 /-- The adapter library. The root module is `TransportStd`; the submodule glob adds every module
 under `TransportStd/`, and the peer and check sources stay out of this target. -/

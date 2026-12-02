@@ -21,7 +21,7 @@ The package depends on the root `http` package and pins the shared TLS session t
 
 ```lean
 require http from "../.."
-require sc_tls from git "git@github.com:scidonia/sc-tls-lean.git"@"v0.1.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.1.0"
 ```
 
 The `sc_tls` dependency provides the shared session and its OpenSSL bridge. TLS verification is
