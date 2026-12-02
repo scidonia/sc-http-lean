@@ -46,3 +46,7 @@ lean_exe «http-suite» where
   root := `Main
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+lean_exe «http-session-check» where
+  root := `SessionCheck
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
