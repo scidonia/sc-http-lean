@@ -62,8 +62,8 @@ inductive Decision where
   /-- Do not follow the redirect, for the reported reason. -/
   | notFollowed (reason : Reason)
 
-/-- The statuses this policy follows. -/
-private def isFollowable (status : Status) : Bool :=
+/-- The statuses a redirect response can be followed on: 301, 302, 303, 307 and 308. -/
+def isFollowable (status : Status) : Bool :=
   status.code == 301 || status.code == 302 || status.code == 303
     || status.code == 307 || status.code == 308
 
