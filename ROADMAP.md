@@ -30,6 +30,11 @@ the open issues they are.
 - **Connection reuse is the pool's decision, not the transport's.** The pool decides by
   origin, the reuse decision, the response framing and the peer's `Connection`. One
   exchange at a time per connection.
+- **The connection mode is the renderer's parameter.** `Http.Engine.start` gains an
+  explicit connection mode defaulting to closing, so a keep-alive render is requested, never
+  patched into bytes afterwards, and every existing caller keeps its behaviour.
+- **Evidence lives with the package that produces it.** A transport item owns its
+  package-local peer and check, so the keep-alive cases are written where the connection is.
 - **The suite is the acceptance surface.** Its `gap-session-decisions` row becomes real
   cases, and connection reuse gets the same treatment: an accept count at the peer is the
   observable, not an internal counter.
@@ -61,6 +66,65 @@ Its limitation is documented at the branch and the issue carries the evidence.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#steering",
+      "reason": "The peer-checked evidence lives in the package-local peers and checks, so the item owns them.",
+      "changes": [
+        {
+          "item": "S2a",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Http/Wire/Head.lean",
+            "packages/transport-std/TransportStd",
+            "packages/transport-leanin/TransportLeanin"
+          ],
+          "to": [
+            "Http/Wire/Head.lean",
+            "packages/transport-std/TransportStd",
+            "packages/transport-leanin/TransportLeanin",
+            "packages/transport-std/peer",
+            "packages/transport-std/check",
+            "packages/transport-leanin/peer",
+            "packages/transport-leanin/check"
+          ]
+        }
+      ]
+    },
+    {
+      "revision": 3,
+      "source": "#steering",
+      "reason": "The engine renders the request head, so its connection mode is a parameter of Engine.start with a closing default; the transports only choose it.",
+      "changes": [
+        {
+          "item": "S2a",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Http/Wire/Head.lean",
+            "packages/transport-std/TransportStd",
+            "packages/transport-leanin/TransportLeanin",
+            "packages/transport-std/peer",
+            "packages/transport-std/check",
+            "packages/transport-leanin/peer",
+            "packages/transport-leanin/check"
+          ],
+          "to": [
+            "Http/Wire/Head.lean",
+            "Http/Engine.lean",
+            "packages/transport-std/TransportStd",
+            "packages/transport-leanin/TransportLeanin",
+            "packages/transport-std/peer",
+            "packages/transport-std/check",
+            "packages/transport-leanin/peer",
+            "packages/transport-leanin/check"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/session-pool",
   "base": "origin/main",
   "merge": "merge",
@@ -72,7 +136,9 @@ Its limitation is documented at the branch and the issue carries the evidence.
       "id": "SESSION-TRANSPORT",
       "name": "how a session sends one exchange",
       "owner": "S1",
-      "surface": ["Http/Session/Transport.lean"]
+      "surface": [
+        "Http/Session/Transport.lean"
+      ]
     }
   ],
   "settlements": [],
@@ -82,7 +148,11 @@ Its limitation is documented at the branch and the issue carries the evidence.
       "title": "Session: apply the retry and redirect decisions",
       "outcome": "A session sends a request through a transport seam, follows a redirect chain and retries per Http.Policy, reports each attempt and redirect to a trace hook, and returns the final response or a typed failure.",
       "dependsOn": [],
-      "ownedPaths": ["Http/Session.lean", "Http/Session/", "tests/suite/"],
+      "ownedPaths": [
+        "Http/Session.lean",
+        "Http/Session/",
+        "tests/suite/"
+      ],
       "overlap": "serialize",
       "order": 1,
       "overlapNote": "tests/suite/ is edited again by S2b after this item lands",
@@ -103,8 +173,13 @@ Its limitation is documented at the branch and the issue carries the evidence.
       "dependsOn": [],
       "ownedPaths": [
         "Http/Wire/Head.lean",
-        "packages/transport-std/TransportStd/",
-        "packages/transport-leanin/TransportLeanin/"
+        "Http/Engine.lean",
+        "packages/transport-std/TransportStd",
+        "packages/transport-leanin/TransportLeanin",
+        "packages/transport-std/peer",
+        "packages/transport-std/check",
+        "packages/transport-leanin/peer",
+        "packages/transport-leanin/check"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
@@ -121,9 +196,17 @@ Its limitation is documented at the branch and the issue carries the evidence.
       "id": "S2b",
       "title": "Pool: reuse connections across exchanges",
       "outcome": "A pool acquires and releases connections by origin, and a session reuses a connection only when the reuse decision, the framing and the peer agree; idle connections expire and are closed.",
-      "dependsOn": ["S1", "S2a"],
-      "consumes": ["SESSION-TRANSPORT"],
-      "ownedPaths": ["Http/Session/Pool.lean", "tests/suite/"],
+      "dependsOn": [
+        "S1",
+        "S2a"
+      ],
+      "consumes": [
+        "SESSION-TRANSPORT"
+      ],
+      "ownedPaths": [
+        "Http/Session/Pool.lean",
+        "tests/suite/"
+      ],
       "overlap": "serialize",
       "order": 2,
       "overlapNote": "tests/suite/ was edited by S1; this item lands after it",
