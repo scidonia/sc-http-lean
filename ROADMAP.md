@@ -52,6 +52,10 @@ the open issues they are.
 | S1 | A session applies the retry and redirect decisions over a transport seam, with a trace hook | — | Assurance |
 | S2a | The renderer can leave a connection open, and both native transports carry a second exchange on one connection | — | Assurance |
 | S2b | A pool reuses connections by origin and the session drives them under the reuse decision | S1, S2a | Assurance |
+| B1 | The URL model parses and renders the authorities and request targets RFC 3986 allows | — | Assurance |
+| B2 | Response bodies decode their content coding, or refuse an unsupported one | — | Standard |
+| B3 | Request bodies stream from a source of pieces instead of one array | — | Standard |
+| B4 | The curl transport exposes response pieces and trailers | — | Focused |
 
 ## Sequencing
 
@@ -247,6 +251,82 @@ Its limitation is documented at the branch and the issue carries the evidence.
       ],
       "commit": "transport: reuse connections across exchanges"
     }
+    ,
+    {
+      "id": "B1",
+      "title": "URL: represent the authorities and targets RFC 3986 allows",
+      "outcome": "The URL model parses and renders bracketed IPv6 authorities, noncanonical ports and a path or query containing a literal ://, so such a Location resolves and its request target is rendered correctly.",
+      "dependsOn": [],
+      "ownedPaths": ["Http/Value.lean", "Http/Wire/Head.lean", "tests/wire/Check.lean"],
+      "overlap": "serialize",
+      "order": 1,
+      "overlapNote": "tests/wire/Check.lean and Http/Value.lean are edited again by B2 and B3 after this item lands",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/b1-url",
+      "evidence": [
+        "an IPv6 Location resolves and renders a bracketed Host and request target",
+        "a noncanonical port renders canonically, and a literal :// in a path is not read as a scheme",
+        "the existing wire cases are unchanged",
+        "contracts with an observed red where a pre-fix outcome exists"
+      ],
+      "commit": "url: represent the authorities and targets RFC 3986 allows"
+    },
+    {
+      "id": "B2",
+      "title": "Wire: decode response content codings",
+      "outcome": "A response body with a supported Content-Encoding decodes to its plain bytes within a bound, an unsupported coding is a typed refusal, and an Accept-Encoding policy is available to callers.",
+      "dependsOn": [],
+      "ownedPaths": ["Http/Wire/Body.lean", "Http/Wire/Coding.lean", "Http/Wire.lean", "tests/wire/Check.lean"],
+      "overlap": "serialize",
+      "order": 2,
+      "overlapNote": "tests/wire/Check.lean was edited by B1; this item lands after it",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/b2-coding",
+      "evidence": [
+        "a gzip response decodes to its plain bytes",
+        "an unsupported coding is a typed refusal, not raw bytes",
+        "a decoding bound refuses an expanding body",
+        "contracts with an observed red where a pre-fix outcome exists"
+      ],
+      "commit": "wire: decode response content codings"
+    },
+    {
+      "id": "B3",
+      "title": "Engine: stream request bodies",
+      "outcome": "A request body can be a source of pieces that the engine's write actions pull, so an upload streams without materialising the whole body, and the existing whole-body request keeps its behaviour.",
+      "dependsOn": [],
+      "ownedPaths": ["Http/Engine.lean", "Http/Value.lean", "tests/engine/Check.lean"],
+      "overlap": "serialize",
+      "order": 3,
+      "overlapNote": "Http/Value.lean was edited by B1; this item lands after it",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/b3-request-stream",
+      "evidence": [
+        "a body source larger than a bound streams, asserted at the peer by piece boundaries",
+        "a whole-body request renders the same bytes as before",
+        "contracts with an observed red where a pre-fix outcome exists"
+      ],
+      "commit": "engine: stream request bodies"
+    },
+    {
+      "id": "B4",
+      "title": "transport-curl: stream response pieces and trailers",
+      "outcome": "The curl transport exposes response pieces and trailers in the same event shape as the native transports, or records why curl's whole-response surface cannot.",
+      "dependsOn": [],
+      "ownedPaths": ["packages/transport-curl/"],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "branch": "wi/b4-curl-stream",
+      "evidence": [
+        "the suite's curl streaming row moves from GAP to PASS, or the attempt is recorded with the curl limitation and the row stays a GAP",
+        "the existing curl cases are unchanged"
+      ],
+      "commit": "transport-curl: stream response pieces and trailers"
+    }
+
   ]
 }
 ```
