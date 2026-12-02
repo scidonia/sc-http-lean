@@ -14,6 +14,24 @@
   failure is terminal for that exchange. The refusal cases bind an `ftp` URL and an
   unrenderable request to their typed failures before a socket is made.
 
+  The carrier cases bind one `TransportStd.Connection` to the request heads the peer actually
+  received. The peer reports `ACCEPT` and `REQUEST` rows, each request bound to the carrier it
+  arrived on, so the reusable case asserts two requests on one accept with no `Connection` field,
+  the `Connection: close` and close-delimited cases assert the old carrier refuses another
+  exchange while request 2 arrives on a second accept, and the origin case asserts a
+  foreign-origin request is refused before the peer sees any request or byte.
+
+  The arbitration cases drive one carrier whose first request body is larger than the loopback
+  buffers. The peer reports that request's head, announces `READY`, and reads nothing more until
+  the check releases it, so the first write is still in progress when the competing call is made:
+  a second `Connection.start` must be refused as typed busy, and a `Connection.close` must be
+  refused as typed busy without disturbing the winner. After the winning exchange completes the
+  close succeeds and a later start is refused as not reusable before writing. The peer's exact
+  byte total is the winning request head it reported plus that request's known body length, so a
+  competing request's bytes would show up rather than being discarded. The sequential reusable
+  case above runs first and shows the same request-row parser and byte counter reporting a
+  positive total.
+
   Build the peer, then run from this package's directory:
     cc -O2 -std=c11 -Wall -Wextra -o peer/transport-std-peer peer/peer.c
     lake build
@@ -209,6 +227,210 @@ def withPeer (failures : Failures) (executable mode : String)
   catch e => do
     fail failures "the loopback peer starts" (toString e)
     pure false
+
+/-! ## Structured carrier reports
+
+The carrier cases read the report the package-local peer prints on its standard output: one
+`ACCEPT <id>` row per accepted carrier, one `REQUEST <accept> <ordinal> <bytes> <hex head>` row
+per complete request head, one `BYTES <accept> <count>` row with every byte read from that
+carrier, and a `DONE` row once the peer completed its script. Parsing the rows into carrier,
+request and byte-count records before asserting binds each actual head to the carrier it arrived
+on and proves the carrier's received byte total; the head bytes are the peer's own copy, not a
+rendering of the request value. -/
+
+structure PeerRequest where
+  /-- The accepted carrier the request arrived on. -/
+  accept : Nat
+  /-- The request's ordinal on that carrier, counting from one. -/
+  ordinal : Nat
+  /-- The complete request head exactly as the peer received it. -/
+  head : ByteArray
+
+structure PeerReport where
+  /-- The accepted carriers, in accept order. -/
+  accepts : Array Nat
+  /-- The complete request heads the peer received, in arrival order. -/
+  requests : Array PeerRequest
+  /-- Every byte count the peer reported, keyed by accepted carrier. -/
+  bytes : Array (Nat × Nat)
+  /-- Whether the peer announced that its controlled pause is in effect. -/
+  ready : Bool
+  /-- Whether the peer reported that it completed its script. -/
+  settled : Bool
+
+def hexNibble? (character : Char) : Option Nat :=
+  if '0' ≤ character && character ≤ '9' then
+    some (character.toNat - '0'.toNat)
+  else if 'a' ≤ character && character ≤ 'f' then
+    some (10 + character.toNat - 'a'.toNat)
+  else if 'A' ≤ character && character ≤ 'F' then
+    some (10 + character.toNat - 'A'.toNat)
+  else
+    none
+
+def parseHex (text : String) : Option ByteArray :=
+  let rec go : List Char → Array UInt8 → Option (Array UInt8)
+    | [], bytes => some bytes
+    | high :: low :: rest, bytes =>
+        match hexNibble? high, hexNibble? low with
+        | some high, some low => go rest (bytes.push (UInt8.ofNat (high * 16 + low)))
+        | _, _ => none
+    | _, _ => none
+  (go text.toList #[]).map ByteArray.mk
+
+/-- One parsed report row. -/
+inductive PeerRow where
+  | accept (id : Nat)
+  | request (request : PeerRequest)
+  | bytes (accept : Nat) (count : Nat)
+  | ready
+  | settled
+  | malformed (row : String)
+
+def parsePeerRow (row : String) : PeerRow :=
+  match row.splitOn " " with
+  | ["ACCEPT", id] =>
+      match id.toNat? with
+      | some id => .accept id
+      | none => .malformed row
+  | ["REQUEST", accept, ordinal, byteCount, hex] =>
+      match accept.toNat?, ordinal.toNat?, byteCount.toNat?, parseHex hex with
+      | some accept, some ordinal, some byteCount, some head =>
+          if head.size == byteCount && !head.isEmpty then
+            .request { accept, ordinal, head }
+          else
+            .malformed row
+      | _, _, _, _ => .malformed row
+  | ["BYTES", accept, count] =>
+      match accept.toNat?, count.toNat? with
+      | some accept, some count => .bytes accept count
+      | _, _ => .malformed row
+  | ["READY"] => .ready
+  | ["DONE"] => .settled
+  | _ => .malformed row
+
+/-- Split the peer's output rows into accepted carriers, request records, per-carrier byte counts,
+the settle row, and any row the check could not parse. A request row whose byte count disagrees
+with its head bytes is malformed, so a truncated report is never read as a complete head. -/
+def parseReport (rows : Array String) : PeerReport × Array String :=
+  let accepts := rows.filterMap fun row =>
+    match parsePeerRow row with
+    | .accept id => some id
+    | _ => none
+  let requests := rows.filterMap fun row =>
+    match parsePeerRow row with
+    | .request request => some request
+    | _ => none
+  let bytes := rows.filterMap fun row =>
+    match parsePeerRow row with
+    | .bytes accept count => some (accept, count)
+    | _ => none
+  let ready := rows.any fun row =>
+    match parsePeerRow row with
+    | .ready => true
+    | _ => false
+  let settled := rows.any fun row =>
+    match parsePeerRow row with
+    | .settled => true
+    | _ => false
+  let malformed := rows.filter fun row =>
+    match parsePeerRow row with
+    | .malformed _ => true
+    | _ => false
+  ({ accepts, requests, bytes, ready, settled }, malformed)
+
+structure ReportPeer where
+  port : Nat
+  child : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .inherit }
+
+def startReportPeer (executable mode : String) : IO ReportPeer := do
+  let child : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .inherit } ←
+    IO.Process.spawn {
+      cmd := executable
+      args := #[mode]
+      stdin := .piped
+      stdout := .piped
+      stderr := .inherit }
+  let line ← readLineFrom child.stdout 128
+  let text := line.trimAscii.toString
+  let port? : Option Nat :=
+    if text.startsWith "PORT " then
+      (text.drop 5).toString.toNat?
+    else
+      none
+  match port? with
+  | some port => pure { port, child }
+  | none => do
+      try child.kill catch _ => pure ()
+      throw (IO.userError s!"the peer printed {reprStr text} instead of a port line")
+
+/-- Read the rest of the peer's report after the rows already consumed, and its exit status. A
+guard peer waits for a request that must never arrive, so it is released only once the driver's
+settle line reached its standard input and the carrier reached EOF; neither the settle line nor
+the close alone ends it, and no clock is used. -/
+def finishReportPeerFrom (peer : ReportPeer) (prelude : Array String) (settle : Bool) :
+    IO (PeerReport × Array String × UInt32) := do
+  if settle then do
+    peer.child.stdin.putStr "END\n"
+    peer.child.stdin.flush
+  let text ← peer.child.stdout.readToEnd
+  let exitCode ← peer.child.wait
+  let rows := prelude ++ ((text.splitOn "\n").filter (fun row => !row.isEmpty)).toArray
+  let (report, malformed) := parseReport rows
+  pure (report, malformed, exitCode)
+
+/-- Read the peer's whole report and exit status. -/
+def finishReportPeer (peer : ReportPeer) (settle : Bool) :
+    IO (PeerReport × Array String × UInt32) :=
+  finishReportPeerFrom peer #[] settle
+
+/-- Wait until the peer writes one control row, returning every row read including it. The rows
+are kept so the final report still parses them, since reading the control row consumes part of
+the peer's standard output. -/
+def waitForPeerRow (peer : ReportPeer) (control : String) : IO (Array String) := do
+  let mut rows : Array String := #[]
+  let mut found := false
+  while !found do
+    let line ← readLineFrom peer.child.stdout 131072
+    let text := line.trimAscii.toString
+    if text.isEmpty then
+      throw (IO.userError s!"the peer ended before the {control} row")
+    rows := rows.push text
+    found := text == control
+  pure rows
+
+def withReportPeer (failures : Failures) (executable mode : String)
+    (body : ReportPeer → IO Bool) : IO Bool := do
+  try
+    let peer ← startReportPeer executable mode
+    let result ←
+      try body peer
+      catch e => do
+        fail failures "the carrier case completes" (toString e)
+        try peer.child.kill catch _ => pure ()
+        pure false
+    pure result
+  catch e => do
+    fail failures "the loopback report peer starts" (toString e)
+    pure false
+
+/-- Abandon a carrier case before its carrier reached the peer, because the peer's report would
+otherwise wait for a request this run never sends. The recorded failures carry the reason. -/
+def abandonCarrierCase : IO Bool :=
+  throw (IO.userError "the carrier never reached the peer")
+
+/-- Assert the settled peer report: the peer exited successfully, every row parsed, the peer
+completed its script, and the accept ids and `(accept, ordinal)` request bindings are exactly the
+expected ones. -/
+def checkPeerReport (failures : Failures) (report : PeerReport) (malformed : Array String)
+    (exitCode : UInt32) (accepts : Array Nat) (bindings : Array (Nat × Nat)) : IO Bool := do
+  let exited ← checkEq failures "the peer exits successfully" 0 exitCode
+  let parsed ← checkTrue failures "every peer report row is well formed" malformed.isEmpty
+  let settled ← checkTrue failures "the peer completed its report" report.settled
+  let accepted ← checkEq failures "the peer's accepted carriers" accepts report.accepts
+  let bound ← checkEq failures "each request is bound to the carrier it arrived on"
+    bindings (report.requests.map fun request => (request.accept, request.ordinal))
+  pure (exited && parsed && settled && accepted && bound)
 
 /-! ## Real exchanges -/
 
@@ -430,6 +652,566 @@ def checkConnectionClose (executable : String) : IO Bool :=
                     ["close"] connections
                   pure (reported && exactlyOne && replaced)
 
+/-! ## Reusable carriers
+
+Each case drives the public `connect`/`Connection.start` carrier API over one loopback peer
+process and asserts the relation between the response events the caller sees and the request
+heads the peer reports. The one-shot `connection` case runs first in the same process and shows
+that the same field scanner finds exactly one `Connection: close` on the request the peer
+received; the fixed-length and chunked cases that precede it show the response-header scanner
+finding the fields the close-delimited case requires to be absent. -/
+
+/-- Every value of one response field, so a repeated field is not hidden by the first. -/
+def headerValues (headers : Array Header) (name : String) : Array String :=
+  headers.filterMap fun header =>
+    if header.nameEq name then some header.value else none
+
+def reportedHeadText (request : PeerRequest) : String :=
+  (String.fromUTF8? request.head).getD ""
+
+/-- The `Connection` values of one actual request head the peer reported, read with the same
+scanner as the one-shot `checkConnectionClose` control. -/
+def reportedConnectionValues (request : PeerRequest) : List String :=
+  requestHeadValues (reportedHeadText request) "connection"
+
+/-- The request line of one actual request head the peer reported. -/
+def reportedRequestLine (request : PeerRequest) : String :=
+  match (reportedHeadText request).splitOn "\r\n" with
+  | line :: _ => line
+  | [] => ""
+
+/-! ## Close outcomes
+
+`Connection.close` reports its result in the form the package currently returns for it. These two
+readings let one check body observe both the plain close note and the typed outer refusal: only a
+typed `.error .busy` is a busy refusal, while a successful result or any other refusal is not. -/
+
+/-- What one `Connection.close` call produced. -/
+inductive CloseOutcome where
+  /-- The close completed; the value is the carrier's close note. -/
+  | closed (note : Option Error)
+  /-- The carrier refused because an exchange still owns it. -/
+  | busy
+  /-- The carrier refused for another reason. -/
+  | refused (detail : String)
+  /-- The call raised an error instead of returning a result. -/
+  | threw (detail : String)
+deriving Repr, BEq
+
+/-- Read one `Connection.close` result type into a `CloseOutcome`. -/
+class CloseResult (α : Type) where
+  classifyClose : α → CloseOutcome
+
+instance : CloseResult (Option Error) where
+  classifyClose note := .closed note
+
+instance : CloseResult (Except ConnectionError (Option Error)) where
+  classifyClose
+    | .ok note => .closed note
+    | .error .busy => .busy
+    | .error other => .refused (toString other)
+
+/-- Close the carrier and read the result through the package's current close result type. A
+raised error is reported as thrown, never as a busy refusal. -/
+def closeOutcome (connection : Connection) : IO CloseOutcome := do
+  try
+    pure (CloseResult.classifyClose (← Connection.close connection))
+  catch e =>
+    pure (.threw (toString e))
+
+/-- Assert that a close completed without a close error. -/
+def checkClosedCleanly (failures : Failures) (check : String)
+    (outcome : CloseOutcome) : IO Bool :=
+  match outcome with
+  | .closed none => pure true
+  | .closed (some note) => do
+      fail failures check s!"expected no close error, got {repr note}"
+      pure false
+  | other => do
+      fail failures check s!"expected a successful close, got {repr other}"
+      pure false
+
+/-- Assert that one collected response is a fixed-length 200 carrying `fixedBody` and completes. -/
+def checkFixedResponse (failures : Failures) (label : String)
+    (events : Array Event) : IO Bool := do
+  let body ← checkEqBytes failures s!"{label}: the body arrives in order"
+    fixedBody (bodyBytes events)
+  let completed ← checkTrue failures s!"{label}: complete is the last event"
+    (lastIsComplete events)
+  match headOf? events with
+  | none => do
+      fail failures s!"{label}: a response head arrives" (s!"{events.size} events")
+      pure false
+  | some head => do
+      let status ← checkEq failures s!"{label}: the status is 200" 200 head.status.code
+      let length ← checkEq failures s!"{label}: Content-Length is fixed"
+        (some "5") (header? head.headers "content-length")
+      pure (status && length && body && completed)
+
+/-- Collect one exchange, recording a typed failure against the case. -/
+def collectExchange (failures : Failures) (label : String)
+    (exchange : Exchange) : IO (Option (Array Event)) := do
+  match ← collect exchange with
+  | .error error => do
+      fail failures s!"{label}: the response completes" (toString error)
+      pure none
+  | .ok events => pure (some events)
+
+/-- One carrier carries two same-origin requests: the peer accepts once, receives both complete
+heads on that accept, and each head carries no `Connection` field. -/
+def checkReusableSecondExchange (executable : String) : IO Bool :=
+  runCase "reusable carrier: two requests on one accept" fun failures =>
+    withReportPeer failures executable "keepalive" fun peer => do
+      let first : Url := {
+        scheme := "http", host := "127.0.0.1", port := some peer.port, path := "/first" }
+      let second : Url := { first with path := "/second" }
+      match ← connect {} { method := .get, url := first } with
+      | .error error => do
+          fail failures "the carrier opens for the request's origin" (toString error)
+          abandonCarrierCase
+      | .ok connection => do
+          let mut ok := true
+          match ← Connection.start connection { method := .get, url := first } with
+          | .error error => do
+              fail failures "the first exchange starts on the carrier" (toString error)
+              ok := false
+          | .ok live => do
+              match ← collectExchange failures "first exchange" live with
+              | none => ok := false
+              | some events =>
+                  ok := (← checkFixedResponse failures "first exchange" events) && ok
+          match ← Connection.start connection { method := .get, url := second } with
+          | .error error => do
+              fail failures "the second exchange starts on the same carrier"
+                (toString error)
+              ok := false
+          | .ok live => do
+              match ← collectExchange failures "second exchange" live with
+              | none => ok := false
+              | some events =>
+                  ok := (← checkFixedResponse failures "second exchange" events) && ok
+          let closeNote ← closeOutcome connection
+          ok := (← checkClosedCleanly failures
+            "the carrier closes without an error" closeNote) && ok
+          let (report, malformed, exitCode) ← finishReportPeer peer false
+          ok := (← checkPeerReport failures report malformed exitCode #[1]
+            #[(1, 1), (1, 2)]) && ok
+          ok := (← checkEq failures "the peer received the two named requests in order"
+            #["GET /first HTTP/1.1", "GET /second HTTP/1.1"]
+            (report.requests.map reportedRequestLine)) && ok
+          let reportedHeadBytes :=
+            report.requests.foldl (fun total request => total + request.head.size) 0
+          ok := (← checkEq failures
+            "the peer's byte count equals the request head byte total"
+            #[(1, reportedHeadBytes)] report.bytes) && ok
+          ok := (← checkEq failures "each request head carries no Connection field"
+            #[0, 0]
+            (report.requests.map fun request =>
+              (reportedConnectionValues request).length)) && ok
+          pure ok
+
+/-- A fixed-length response carrying `Connection: close` ends the carrier: the old connection
+refuses another exchange, and request 2 arrives on a newly accepted carrier. -/
+def checkCloseHeaderRefusesReuse (executable : String) : IO Bool :=
+  runCase "closing response head: another exchange is refused" fun failures =>
+    withReportPeer failures executable "closeheader" fun peer => do
+      let first : Url := {
+        scheme := "http", host := "127.0.0.1", port := some peer.port, path := "/first" }
+      let second : Url := { first with path := "/second" }
+      match ← connect {} { method := .get, url := first } with
+      | .error error => do
+          fail failures "the first carrier opens" (toString error)
+          abandonCarrierCase
+      | .ok connection => do
+          let mut ok := true
+          match ← Connection.start connection { method := .get, url := first } with
+          | .error error => do
+              fail failures "the first exchange starts" (toString error)
+              ok := false
+          | .ok live => do
+              match ← collectExchange failures "first exchange" live with
+              | none => ok := false
+              | some events => do
+                  ok := (← checkFixedResponse failures "first exchange" events) && ok
+                  match headOf? events with
+                  | none => pure ()
+                  | some head =>
+                      ok := (← checkEq failures
+                        "the first response asks the client to close"
+                        #["close"] (headerValues head.headers "connection")) && ok
+          let reusable ← Connection.reusable? connection
+          ok := (← checkTrue failures
+            "the closing response left the carrier non-reusable" (!reusable)) && ok
+          match ← Connection.start connection { method := .get, url := second } with
+          | .error (.notReusable _) =>
+              ok := (← checkTrue failures "the old carrier refuses a second exchange"
+                true) && ok
+          | .error error => do
+              fail failures "the old carrier refuses a second exchange" (toString error)
+              ok := false
+          | .ok _ => do
+              fail failures "the old carrier refuses a second exchange"
+                "an exchange started"
+              ok := false
+          let oldClose ← closeOutcome connection
+          ok := (← checkClosedCleanly failures
+            "the old carrier closes without an error" oldClose) && ok
+          match ← connect {} { method := .get, url := second } with
+          | .error error => do
+              fail failures "a new carrier opens for the second request" (toString error)
+              ok := false
+          | .ok fresh => do
+              match ← Connection.start fresh { method := .get, url := second } with
+              | .error error => do
+                  fail failures "the second exchange starts on the new carrier"
+                    (toString error)
+                  ok := false
+              | .ok live => do
+                  match ← collectExchange failures "second exchange" live with
+                  | none => ok := false
+                  | some events =>
+                      ok := (← checkFixedResponse failures "second exchange" events) && ok
+              let freshClose ← closeOutcome fresh
+              ok := (← checkClosedCleanly failures
+                "the new carrier closes without an error" freshClose) && ok
+          let (report, malformed, exitCode) ← finishReportPeer peer false
+          ok := (← checkPeerReport failures report malformed exitCode #[1, 2]
+            #[(1, 1), (2, 1)]) && ok
+          ok := (← checkEq failures "the peer received the two named requests in order"
+            #["GET /first HTTP/1.1", "GET /second HTTP/1.1"]
+            (report.requests.map reportedRequestLine)) && ok
+          pure ok
+
+/-- A close-delimited response ends the carrier even without an explicit `Connection` field: the
+first response carries none of `Content-Length`, `Transfer-Encoding` or `Connection`, the old
+connection refuses another exchange, and request 2 arrives on a newly accepted carrier. -/
+def checkCloseDelimitedRefusesReuse (executable : String) : IO Bool :=
+  runCase "close-delimited response: another exchange is refused" fun failures =>
+    withReportPeer failures executable "closedelim" fun peer => do
+      let first : Url := {
+        scheme := "http", host := "127.0.0.1", port := some peer.port, path := "/first" }
+      let second : Url := { first with path := "/second" }
+      match ← connect {} { method := .get, url := first } with
+      | .error error => do
+          fail failures "the first carrier opens" (toString error)
+          abandonCarrierCase
+      | .ok connection => do
+          let mut ok := true
+          match ← Connection.start connection { method := .get, url := first } with
+          | .error error => do
+              fail failures "the first exchange starts" (toString error)
+              ok := false
+          | .ok live => do
+              match ← collectExchange failures "first exchange" live with
+              | none => ok := false
+              | some events => do
+                  ok := (← checkTrue failures
+                    "first exchange: complete is the last event"
+                    (lastIsComplete events)) && ok
+                  ok := (← checkEqBytes failures
+                    "first exchange: the body runs to the peer's close"
+                    closeBody (bodyBytes events)) && ok
+                  match headOf? events with
+                  | none => do
+                      fail failures "first exchange: a response head arrives"
+                        (s!"{events.size} events")
+                      ok := false
+                  | some head => do
+                      ok := (← checkEq failures "first exchange: the status is 200"
+                        200 head.status.code) && ok
+                      ok := (← checkEq failures
+                        "first exchange: no Content-Length is reported"
+                        #[] (headerValues head.headers "content-length")) && ok
+                      ok := (← checkEq failures
+                        "first exchange: no Transfer-Encoding is reported"
+                        #[] (headerValues head.headers "transfer-encoding")) && ok
+                      ok := (← checkEq failures
+                        "first exchange: no Connection field is reported"
+                        #[] (headerValues head.headers "connection")) && ok
+          let reusable ← Connection.reusable? connection
+          ok := (← checkTrue failures
+            "the close-delimited response left the carrier non-reusable" (!reusable)) && ok
+          match ← Connection.start connection { method := .get, url := second } with
+          | .error (.notReusable _) =>
+              ok := (← checkTrue failures "the old carrier refuses a second exchange"
+                true) && ok
+          | .error error => do
+              fail failures "the old carrier refuses a second exchange" (toString error)
+              ok := false
+          | .ok _ => do
+              fail failures "the old carrier refuses a second exchange"
+                "an exchange started"
+              ok := false
+          let oldClose ← closeOutcome connection
+          ok := (← checkClosedCleanly failures
+            "the old carrier closes without an error" oldClose) && ok
+          match ← connect {} { method := .get, url := second } with
+          | .error error => do
+              fail failures "a new carrier opens for the second request" (toString error)
+              ok := false
+          | .ok fresh => do
+              match ← Connection.start fresh { method := .get, url := second } with
+              | .error error => do
+                  fail failures "the second exchange starts on the new carrier"
+                    (toString error)
+                  ok := false
+              | .ok live => do
+                  match ← collectExchange failures "second exchange" live with
+                  | none => ok := false
+                  | some events =>
+                      ok := (← checkFixedResponse failures "second exchange" events) && ok
+              let freshClose ← closeOutcome fresh
+              ok := (← checkClosedCleanly failures
+                "the new carrier closes without an error" freshClose) && ok
+          let (report, malformed, exitCode) ← finishReportPeer peer false
+          ok := (← checkPeerReport failures report malformed exitCode #[1, 2]
+            #[(1, 1), (2, 1)]) && ok
+          ok := (← checkEq failures "the peer received the two named requests in order"
+            #["GET /first HTTP/1.1", "GET /second HTTP/1.1"]
+            (report.requests.map reportedRequestLine)) && ok
+          pure ok
+
+/-- A request naming another origin is refused at the carrier boundary before any request byte
+reaches the peer: the error names both origins and the accepted carrier carries no request.
+`Connection.close` shuts down the socket write side, so the peer drains all bytes to EOF before
+`END` completes the report. This is not a full close; Std.Async may retain the socket resources
+until its handle is finalized. -/
+def checkForeignOriginRefused (executable : String) : IO Bool :=
+  runCase "carrier origin: a foreign-origin request is refused before a write"
+    fun failures =>
+      withReportPeer failures executable "guard" fun peer => do
+        let originA : Url := {
+          scheme := "http", host := "127.0.0.1", port := some peer.port, path := "/first" }
+        let originB : Url := { originA with host := "127.0.0.2" }
+        match ← connect {} { method := .get, url := originA } with
+        | .error error => do
+            fail failures "the carrier opens for origin A" (toString error)
+            abandonCarrierCase
+        | .ok connection => do
+            let mut ok := true
+            match ← Connection.start connection { method := .get, url := originB } with
+            | .error (.exchange (.invalidUrl detail)) => do
+                ok := (← checkTrue failures "the refusal names the carried origin"
+                  (detail.contains s!"http://127.0.0.1:{peer.port}")) && ok
+                ok := (← checkTrue failures "the refusal names the requested origin"
+                  (detail.contains s!"http://127.0.0.2:{peer.port}")) && ok
+            | .error error => do
+                fail failures
+                  "the foreign-origin request is refused as an origin mismatch"
+                  (toString error)
+                ok := false
+            | .ok _ => do
+                fail failures
+                  "the foreign-origin request is refused as an origin mismatch"
+                  "an exchange started"
+                ok := false
+            let closeNote ← closeOutcome connection
+            ok := (← checkClosedCleanly failures
+              "the carrier closes without an error" closeNote) && ok
+            let (report, malformed, exitCode) ← finishReportPeer peer true
+            ok := (← checkPeerReport failures report malformed exitCode #[1] #[]) && ok
+            ok := (← checkTrue failures "the accepted carrier carried no request"
+              report.requests.isEmpty) && ok
+            ok := (← checkEq failures "the accepted carrier received no bytes"
+              #[(1, 0)] report.bytes) && ok
+            pure ok
+
+/-! ## Start and close arbitration
+
+One carrier carries a first request whose body is larger than the loopback send and receive
+buffers. The peer reports that request's head and then stops reading until this check releases it,
+so the first public `Connection.start` is still inside its request write when the competing call
+is made. The competing call is the actor's public action: no carrier field is read, and the only
+evidence is the two public results and the peer's received bytes. -/
+
+/-- A body larger than any loopback send or receive buffer, so a peer that stops reading leaves
+the request write outstanding without any clock or elapsed-time assumption. -/
+def overlapBody : ByteArray :=
+  ByteArray.mk (Array.ofFn (fun (_ : Fin (32 * 1024 * 1024)) => (0x5A : UInt8)))
+
+def overlapUrl (port : Nat) : Url := {
+  scheme := "http", host := "127.0.0.1", port := some port, path := "/held" }
+
+/-- One public start run on a task of its own. A raised error is kept apart from the public
+result so a failure names it rather than being read as busy. -/
+abbrev StartTask := Task (Except IO.Error (Except ConnectionError Exchange))
+
+/-- Wait for a task, keeping a raised error distinct from a returned public result. -/
+def awaitTask {α : Type} (task : Task (Except IO.Error α)) : IO (Except String α) := do
+  match ← IO.wait task with
+  | .ok result => pure (.ok result)
+  | .error error => pure (.error (toString error))
+
+/-- Wait for a start task. -/
+def awaitStart (task : StartTask) : IO (Except String (Except ConnectionError Exchange)) :=
+  awaitTask task
+
+/-- The first public start, on its own task, followed by the peer's `READY` row. The row means the
+peer received the complete request head and paused, so the task that writes the body is still
+outstanding. -/
+def startWinner (connection : Connection) (request : Request) (peer : ReportPeer) :
+    IO (StartTask × Array String) := do
+  let task ← IO.asTask (do Connection.start connection request)
+  let rows ← waitForPeerRow peer "READY"
+  pure (task, rows)
+
+/-- Issue the second public start on its own task, signalling once the call has been entered, so
+the caller releases the peer only after the competing call is under way. -/
+def startCompetitor (connection : Connection) (request : Request)
+    (entered : IO.Promise Unit) : IO StartTask :=
+  IO.asTask (do
+    entered.resolve ()
+    Connection.start connection request)
+
+/-- The public start result as one line, so a failed assertion names what actually happened. -/
+def describeStart (result : Except ConnectionError Exchange) : String :=
+  match result with
+  | .ok _ => ".ok exchange"
+  | .error error => s!".error {toString error}"
+
+/-- Release the paused peer so the first request's body is read and the carrier's remaining bytes
+are drained. -/
+def releasePeer (peer : ReportPeer) : IO Unit := do
+  peer.child.stdin.putStr "RELEASE\n"
+  peer.child.stdin.flush
+
+/-- The peer's exact winning-request byte assertion: the request head it actually reported plus
+the known body length this check wrote. -/
+def checkWinningRequestBytes (failures : Failures) (bodyLength : Nat)
+    (report : PeerReport) : IO Bool :=
+  match report.requests[0]? with
+  | none => do
+      fail failures "the peer reported the winning request head" "no request row arrived"
+      pure false
+  | some request =>
+      checkEq failures
+        "the peer's byte total is the winning request head plus its known body"
+        #[(1, request.head.size + bodyLength)] report.bytes
+
+def checkOverlappingStarts (executable : String) : IO Bool :=
+  runCase "arbitration: a second start during the first write is busy" fun failures =>
+    withReportPeer failures executable "overlap" fun peer => do
+      let url := overlapUrl peer.port
+      let first : Request := { method := .post, url, body := overlapBody }
+      match ← connect {} first with
+      | .error error => do
+          fail failures "the carrier opens for the request's origin" (toString error)
+          abandonCarrierCase
+      | .ok connection => do
+          let mut ok := true
+          let (winnerTask, prelude) ← startWinner connection first peer
+          let entered ← IO.Promise.new
+          let second : Request := { method := .get, url, body := ByteArray.empty }
+          let competitor ← startCompetitor connection second entered
+          let _ ← IO.wait entered.result!
+          releasePeer peer
+          let winner ← awaitStart winnerTask
+          let competitorResult ← awaitStart competitor
+          match winner with
+          | .error detail => do
+              fail failures "the first start returns a live exchange" detail
+              ok := false
+          | .ok (.error error) => do
+              fail failures "the first start returns a live exchange" (toString error)
+              ok := false
+          | .ok (.ok live) => do
+              match ← collectExchange failures "first exchange" live with
+              | none => ok := false
+              | some events =>
+                  ok := (← checkFixedResponse failures "first exchange" events) && ok
+          ok := (← (match competitorResult with
+            | .error detail => do
+                fail failures "the second start is refused as typed busy"
+                  s!"the start task raised {detail}"
+                pure false
+            | .ok (.ok _) => do
+                fail failures "the second start is refused as typed busy"
+                  "the start returned a live exchange"
+                pure false
+            | .ok (.error .busy) => pure true
+            | .ok (.error error) => do
+                fail failures "the second start is refused as typed busy"
+                  s!"expected .error .busy, got .error {toString error}"
+                pure false)) && ok
+          let closeNote ← closeOutcome connection
+          ok := (← checkClosedCleanly failures
+            "the winning carrier closes without an error" closeNote) && ok
+          let (report, malformed, exitCode) ← finishReportPeerFrom peer prelude false
+          ok := (← checkPeerReport failures report malformed exitCode #[1]
+            #[(1, 1)]) && ok
+          ok := (← checkTrue failures "the peer announced its pause" report.ready) && ok
+          ok := (← checkEq failures "the peer received the winning request"
+            #["POST /held HTTP/1.1"] (report.requests.map reportedRequestLine)) && ok
+          ok := (← checkWinningRequestBytes failures overlapBody.size report) && ok
+          pure ok
+
+def checkStartRacingClose (executable : String) : IO Bool :=
+  runCase "arbitration: a close during the first write is busy" fun failures =>
+    withReportPeer failures executable "overlap" fun peer => do
+      let url := overlapUrl peer.port
+      let first : Request := { method := .post, url, body := overlapBody }
+      match ← connect {} first with
+      | .error error => do
+          fail failures "the carrier opens for the request's origin" (toString error)
+          abandonCarrierCase
+      | .ok connection => do
+          let mut ok := true
+          let (winnerTask, prelude) ← startWinner connection first peer
+          let entered ← IO.Promise.new
+          let closeTask ← IO.asTask (do
+            entered.resolve ()
+            closeOutcome connection)
+          let _ ← IO.wait entered.result!
+          releasePeer peer
+          let during ← awaitTask closeTask
+          match during with
+          | .error detail => do
+              fail failures "the close is observed as a typed result" detail
+              ok := false
+          | .ok outcome =>
+              ok := (← checkEq failures
+                "the close during the winning write is refused as typed busy"
+                CloseOutcome.busy outcome) && ok
+          let winner ← awaitStart winnerTask
+          match winner with
+          | .ok (.ok live) => do
+              match ← collectExchange failures "first exchange" live with
+              | none => ok := false
+              | some events =>
+                  ok := (← checkFixedResponse failures "first exchange" events) && ok
+          | .error detail => do
+              fail failures "the winning exchange completes after the refused close" detail
+              ok := false
+          | .ok (.error error) => do
+              fail failures "the winning exchange completes after the refused close"
+                (toString error)
+              ok := false
+          let after ← closeOutcome connection
+          ok := (← checkEq failures "the completed carrier closes successfully"
+            (.closed none) after) && ok
+          let later : Request := {
+            method := .get, url := { url with path := "/after" } }
+          match ← Connection.start connection later with
+          | .error (.notReusable _) =>
+              ok := (← checkTrue failures
+                "a start after the close is refused as not reusable" true) && ok
+          | .error error => do
+              fail failures "a start after the close is refused as not reusable"
+                s!"expected .error .notReusable, got .error {toString error}"
+              ok := false
+          | .ok _ => do
+              fail failures "a start after the close is refused as not reusable"
+                "an exchange started"
+              ok := false
+          let (report, malformed, exitCode) ← finishReportPeerFrom peer prelude false
+          ok := (← checkPeerReport failures report malformed exitCode #[1]
+            #[(1, 1)]) && ok
+          ok := (← checkTrue failures "the peer announced its pause" report.ready) && ok
+          ok := (← checkEq failures "the peer received the winning request"
+            #["POST /held HTTP/1.1"] (report.requests.map reportedRequestLine)) && ok
+          ok := (← checkWinningRequestBytes failures overlapBody.size report) && ok
+          pure ok
+
 /-! ## Terminal typed failure
 
 A receive failure ends the exchange: the same exchange reports the typed failure once, and the
@@ -548,6 +1330,12 @@ def run (args : List String) : IO UInt32 := do
     ok := (← checkEcho peerExecutable) && ok
     ok := (← checkHead peerExecutable) && ok
     ok := (← checkConnectionClose peerExecutable) && ok
+    ok := (← checkReusableSecondExchange peerExecutable) && ok
+    ok := (← checkCloseHeaderRefusesReuse peerExecutable) && ok
+    ok := (← checkCloseDelimitedRefusesReuse peerExecutable) && ok
+    ok := (← checkForeignOriginRefused peerExecutable) && ok
+    ok := (← checkOverlappingStarts peerExecutable) && ok
+    ok := (← checkStartRacingClose peerExecutable) && ok
     ok := (← checkTerminalReceiveFailure peerExecutable) && ok
     pure (if ok then 0 else 1)
 

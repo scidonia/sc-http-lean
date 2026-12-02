@@ -24,6 +24,12 @@ effect.
 The formal seam between carrier observations and engine inputs is `TransportLeanin.ReadSignal` in
 `TransportLeanin/Refinement.lean`, which imports only the pure HTTP package.
 
+The module also exposes one test-only constructor,
+`TransportLeanin.InternalTesting.connectionWithLink`, which builds a `Connection` over a supplied
+carrier `Link` after the same origin and render checks `connect` performs. It is not supported
+public API: a check uses it to inject a carrier whose close fails, and no production path may call
+it.
+
 ```lean
 import TransportLeanin
 

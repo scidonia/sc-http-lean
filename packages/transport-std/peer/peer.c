@@ -13,11 +13,34 @@
  *   reset    read the request, then close with SO_LINGER zero so the client sees a TCP reset
  *            instead of an HTTP response
  *   request  respond with the request head bytes this peer actually received
+ *
+ * The reusable-connection modes report structured rows on stdout, one `ACCEPT <id>` per accepted
+ * carrier, one `REQUEST <accept> <ordinal> <bytes> <hex head>` per complete request head, and one
+ * `BYTES <accept> <count>` with every byte read from that carrier, so the check binds each actual
+ * head to the carrier it arrived on and can prove the carrier's total received bytes:
+ *   keepalive   accept one carrier, read two sequential bodyless requests, answer each with a
+ *               fixed-length reusable response, and report the carrier's received byte count
+ *   closeheader accept two carriers; the first request gets a fixed-length response carrying
+ *               `Connection: close`, the second a fixed-length reusable response
+ *   closedelim  accept two carriers; the first request gets a close-delimited response with no
+ *               Content-Length, Transfer-Encoding or Connection field, the second a fixed-length
+ *               reusable response
+ *   guard       accept one carrier and drain it to EOF while waiting for the driver's `END` line
+ *               on standard input; every byte received is counted, so a partial or complete head
+ *               is reported rather than discarded, and `BYTES 1 <count>` and `DONE` are printed
+ *               only after both the socket EOF and the settle line have been observed
+ *   overlap     accept one carrier, read and report the first request head, print `READY`, and
+ *               read nothing from the socket until the driver's `RELEASE` line. The pause keeps a
+ *               first request body larger than the loopback buffers outstanding at the client.
+ *               After the release the peer reads that body, answers it with the fixed reusable
+ *               response, and drains the carrier to EOF counting every byte, so a competing
+ *               request's bytes appear in `BYTES 1 <count>` rather than being discarded.
  */
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,6 +144,384 @@ static unsigned char *read_body(int fd, const unsigned char *buffer,
   return body;
 }
 
+/* Report one accepted carrier. Flushed per row so a driver that reaps the peer still reads a
+ * settled report. */
+static void report_accept(int accept_id) {
+  printf("ACCEPT %d\n", accept_id);
+  fflush(stdout);
+}
+
+/* Report one complete request head, hex-encoded so the check parses the actual bytes the peer
+ * received rather than a rendering of them. */
+static void report_request(int accept_id, int ordinal,
+                           const unsigned char *head, size_t head_length) {
+  printf("REQUEST %d %d %zu ", accept_id, ordinal, head_length);
+  for (size_t i = 0; i < head_length; i++)
+    printf("%02x", head[i]);
+  printf("\n");
+  fflush(stdout);
+}
+
+/* Report every byte read from one accepted carrier, counting partial and complete request bytes
+ * alike. */
+static void report_bytes(int accept_id, size_t count) {
+  printf("BYTES %d %zu\n", accept_id, count);
+  fflush(stdout);
+}
+
+/* Report that the peer completed its script, so a report that ends without this row was killed
+ * rather than finished. */
+static void report_settled(void) {
+  printf("DONE\n");
+  fflush(stdout);
+}
+
+static int accept_client(int listener) {
+  int client = accept(listener, NULL, NULL);
+  if (client < 0)
+    perror("peer: accept");
+  return client;
+}
+
+/* A fixed-length 200 response with the peer's binary body, reusable unless `close_field` asks the
+ * client to end the carrier. */
+static int send_fixed(int client, int close_field) {
+  static const char reusable[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+  static const char closing[] =
+      "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n";
+  const char *reply = close_field ? closing : reusable;
+  if (send_all(client, reply, strlen(reply)) != 0)
+    return -1;
+  return send_all(client, fixed_body, sizeof(fixed_body));
+}
+
+/* Read exactly one complete bodyless request head and report it against its carrier. */
+static int read_and_report(int client, int accept_id, int ordinal) {
+  unsigned char head[HEAD_CAP];
+  size_t head_length = 0;
+  size_t total = 0;
+  if (read_head(client, head, sizeof(head), &head_length, &total) != 0) {
+    fprintf(stderr, "peer: accept %d request %d did not arrive\n", accept_id,
+            ordinal);
+    return -1;
+  }
+  if (total != head_length) {
+    fprintf(stderr, "peer: accept %d request %d carried bytes after its head\n",
+            accept_id, ordinal);
+    return -1;
+  }
+  report_request(accept_id, ordinal, head, head_length);
+  return 0;
+}
+
+/* One carrier's receive state while reading complete request heads: bytes that follow a head
+ * stay buffered for the next read, so a receive that returns part of the next request is not
+ * discarded. `total` counts every byte read from the socket. */
+struct head_reader {
+  unsigned char buffer[HEAD_CAP];
+  size_t begin;
+  size_t end;
+  size_t total;
+};
+
+/* Read one complete request head from `reader`, preserving any bytes that follow it. */
+static int read_head_buffered(int fd, struct head_reader *reader,
+                              unsigned char *head, size_t *head_length) {
+  for (;;) {
+    for (size_t i = reader->begin + 3; i < reader->end; i++) {
+      if (reader->buffer[i - 3] == '\r' && reader->buffer[i - 2] == '\n' &&
+          reader->buffer[i - 1] == '\r' && reader->buffer[i] == '\n') {
+        size_t length = i + 1 - reader->begin;
+        memcpy(head, reader->buffer + reader->begin, length);
+        *head_length = length;
+        reader->begin = i + 1;
+        return 0;
+      }
+    }
+    if (reader->end == sizeof(reader->buffer)) {
+      if (reader->begin == 0)
+        return -1;
+      memmove(reader->buffer, reader->buffer + reader->begin,
+              reader->end - reader->begin);
+      reader->end -= reader->begin;
+      reader->begin = 0;
+    }
+    ssize_t received = recv(fd, reader->buffer + reader->end,
+                            sizeof(reader->buffer) - reader->end, 0);
+    if (received <= 0)
+      return -1;
+    reader->end += (size_t)received;
+    reader->total += (size_t)received;
+  }
+}
+
+/* Serve the carrier the overlapping-start and start-vs-close cases drive. The first request's
+ * head is reported and `READY` announced while the socket is left unread: a first body larger than
+ * the loopback buffers keeps its write outstanding at the client, so the driver can call the
+ * competing public entry point while that write is still in progress. Only the driver's release
+ * line resumes reading. The body is consumed, answered with the fixed reusable response so the
+ * winning exchange can complete, and everything after it is drained and counted to EOF, so a
+ * competing request's bytes appear in the report instead of being discarded. */
+static int serve_overlap(int listener) {
+  int client = accept_client(listener);
+  if (client < 0)
+    return -1;
+  report_accept(1);
+  struct head_reader reader;
+  memset(&reader, 0, sizeof(reader));
+  unsigned char head[HEAD_CAP];
+  size_t head_length = 0;
+  if (read_head_buffered(client, &reader, head, &head_length) != 0) {
+    fprintf(stderr, "peer: overlap: the first request head did not arrive\n");
+    close(client);
+    return -1;
+  }
+  report_request(1, 1, head, head_length);
+  size_t body_length = content_length(head, head_length);
+  printf("READY\n");
+  fflush(stdout);
+
+  /* The pause: nothing is read from the socket until the driver releases the peer. */
+  int released = 0;
+  while (!released) {
+    char chunk[32];
+    ssize_t read_bytes = read(STDIN_FILENO, chunk, sizeof(chunk));
+    if (read_bytes < 0) {
+      if (errno == EINTR)
+        continue;
+      perror("peer: overlap: read");
+      return -1;
+    }
+    if (read_bytes == 0) {
+      fprintf(stderr, "peer: overlap: the driver ended before releasing\n");
+      close(client);
+      return -1;
+    }
+    if (memchr(chunk, '\n', (size_t)read_bytes) != NULL)
+      released = 1;
+  }
+
+  /* Bytes read while scanning for the head's terminator are already body content and count
+   * toward both the body and the carrier's total. */
+  size_t present = reader.total - head_length;
+  size_t body_got = present < body_length ? present : body_length;
+  while (body_got < body_length) {
+    unsigned char chunk[16384];
+    size_t want = body_length - body_got;
+    if (want > sizeof(chunk))
+      want = sizeof(chunk);
+    ssize_t received = recv(client, chunk, want, 0);
+    if (received < 0) {
+      if (errno == EINTR)
+        continue;
+      perror("peer: overlap: recv");
+      return -1;
+    }
+    if (received == 0)
+      break;
+    body_got += (size_t)received;
+    reader.total += (size_t)received;
+  }
+  /* The winning request is answered only once its complete body arrived, so a truncated first
+   * write is observable at the client as an ended carrier rather than a stray response. */
+  if (body_got == body_length && send_fixed(client, 0) != 0) {
+    close(client);
+    return -1;
+  }
+
+  /* Everything after the first request is a competing request's bytes (or nothing); count them so
+   * the driver's exact-byte assertion can see them. */
+  unsigned char scratch[16384];
+  for (;;) {
+    ssize_t received = recv(client, scratch, sizeof(scratch), 0);
+    if (received < 0) {
+      if (errno == EINTR)
+        continue;
+      perror("peer: overlap: drain");
+      return -1;
+    }
+    if (received == 0)
+      break;
+    reader.total += (size_t)received;
+  }
+  report_bytes(1, reader.total);
+  close(client);
+  report_settled();
+  return 0;
+}
+
+/* Serve a reusable-connection report mode. */
+static int serve_report(int listener, const char *mode) {
+  if (strcmp(mode, "overlap") == 0)
+    return serve_overlap(listener);
+
+  if (strcmp(mode, "keepalive") == 0) {
+    int client = accept_client(listener);
+    if (client < 0)
+      return -1;
+    report_accept(1);
+    struct head_reader reader;
+    memset(&reader, 0, sizeof(reader));
+    for (int ordinal = 1; ordinal <= 2; ordinal++) {
+      unsigned char head[HEAD_CAP];
+      size_t head_length = 0;
+      if (read_head_buffered(client, &reader, head, &head_length) != 0) {
+        fprintf(stderr, "peer: accept 1 request %d did not arrive\n", ordinal);
+        close(client);
+        return -1;
+      }
+      report_request(1, ordinal, head, head_length);
+      if (send_fixed(client, 0) != 0) {
+        close(client);
+        return -1;
+      }
+    }
+    report_bytes(1, reader.total);
+    shutdown(client, SHUT_WR);
+    close(client);
+    report_settled();
+    return 0;
+  }
+
+  if (strcmp(mode, "closeheader") == 0) {
+    for (int carrier = 1; carrier <= 2; carrier++) {
+      int client = accept_client(listener);
+      if (client < 0)
+        return -1;
+      report_accept(carrier);
+      int failed = read_and_report(client, carrier, 1) != 0 ||
+                   send_fixed(client, carrier == 1) != 0;
+      shutdown(client, SHUT_WR);
+      close(client);
+      if (failed)
+        return -1;
+    }
+    report_settled();
+    return 0;
+  }
+
+  if (strcmp(mode, "closedelim") == 0) {
+    static const char first[] = "HTTP/1.1 200 OK\r\n\r\nclose-delimited";
+    for (int carrier = 1; carrier <= 2; carrier++) {
+      int client = accept_client(listener);
+      if (client < 0)
+        return -1;
+      report_accept(carrier);
+      if (read_and_report(client, carrier, 1) != 0) {
+        close(client);
+        return -1;
+      }
+      int failed = carrier == 1 ? send_all(client, first, sizeof(first) - 1)
+                                : send_fixed(client, 0);
+      shutdown(client, SHUT_WR);
+      close(client);
+      if (failed != 0)
+        return -1;
+    }
+    report_settled();
+    return 0;
+  }
+
+  if (strcmp(mode, "guard") == 0) {
+    int client = accept_client(listener);
+    if (client < 0)
+      return -1;
+    report_accept(1);
+    unsigned char buffer[HEAD_CAP];
+    size_t begin = 0;
+    size_t end = 0;
+    size_t total = 0;
+    int ordinal = 0;
+    int socket_open = 1;
+    int end_seen = 0;
+    while (!(end_seen && !socket_open)) {
+      struct pollfd ready[2];
+      ready[0].fd = socket_open ? client : -1;
+      ready[0].events = POLLIN;
+      ready[0].revents = 0;
+      ready[1].fd = end_seen ? -1 : STDIN_FILENO;
+      ready[1].events = POLLIN;
+      ready[1].revents = 0;
+      int polled = poll(ready, 2, -1);
+      if (polled < 0) {
+        if (errno == EINTR)
+          continue;
+        perror("peer: poll");
+        return -1;
+      }
+      if (socket_open && ready[0].revents != 0) {
+        if (end == sizeof(buffer)) {
+          if (begin == 0) {
+            fprintf(stderr, "peer: guarded carrier exceeded the head bound\n");
+            return -1;
+          }
+          memmove(buffer, buffer + begin, end - begin);
+          end -= begin;
+          begin = 0;
+        }
+        ssize_t received = recv(client, buffer + end, sizeof(buffer) - end, 0);
+        if (received < 0) {
+          if (errno == EINTR)
+            continue;
+          perror("peer: recv");
+          return -1;
+        }
+        if (received == 0) {
+          socket_open = 0;
+        } else {
+          end += (size_t)received;
+          total += (size_t)received;
+          /* Report each complete head as it arrives; a partial head stays buffered and still
+           * counts toward the carrier's byte total. */
+          for (;;) {
+            size_t head_end = 0;
+            int found = 0;
+            for (size_t i = begin + 3; i < end; i++) {
+              if (buffer[i - 3] == '\r' && buffer[i - 2] == '\n' &&
+                  buffer[i - 1] == '\r' && buffer[i] == '\n') {
+                head_end = i + 1;
+                found = 1;
+                break;
+              }
+            }
+            if (!found)
+              break;
+            ordinal++;
+            report_request(1, ordinal, buffer + begin, head_end - begin);
+            begin = head_end;
+          }
+        }
+      }
+      if (!end_seen && ready[1].revents != 0) {
+        char chunk[32];
+        ssize_t read_bytes = read(STDIN_FILENO, chunk, sizeof(chunk));
+        if (read_bytes < 0) {
+          if (errno == EINTR)
+            continue;
+          perror("peer: read");
+          return -1;
+        }
+        if (read_bytes == 0 ||
+            memchr(chunk, '\n', (size_t)read_bytes) != NULL)
+          end_seen = 1;
+      }
+    }
+    report_bytes(1, total);
+    close(client);
+    report_settled();
+    return 0;
+  }
+
+  fprintf(stderr, "peer: unknown report mode %s\n", mode);
+  return -1;
+}
+
+static int is_report_mode(const char *mode) {
+  return strcmp(mode, "keepalive") == 0 || strcmp(mode, "closeheader") == 0 ||
+         strcmp(mode, "closedelim") == 0 || strcmp(mode, "guard") == 0 ||
+         strcmp(mode, "overlap") == 0;
+}
+
 static int serve(int client, const char *mode) {
   unsigned char head[HEAD_CAP];
   size_t head_length = 0;
@@ -216,7 +617,10 @@ static int serve(int client, const char *mode) {
 
 int main(int argc, char **argv) {
   if (argc != 2) {
-    fprintf(stderr, "usage: %s normal|chunked|close|echo|head|reset|request\n", argv[0]);
+    fprintf(stderr,
+            "usage: %s normal|chunked|close|echo|head|reset|request|keepalive|"
+            "closeheader|closedelim|guard|overlap\n",
+            argv[0]);
     return 2;
   }
   signal(SIGPIPE, SIG_IGN);
@@ -253,6 +657,12 @@ int main(int argc, char **argv) {
   }
   printf("PORT %u\n", (unsigned)ntohs(address.sin_port));
   fflush(stdout);
+
+  if (is_report_mode(argv[1])) {
+    int status = serve_report(listener, argv[1]);
+    close(listener);
+    return status == 0 ? 0 : 1;
+  }
 
   int client = accept(listener, NULL, NULL);
   if (client < 0) {
