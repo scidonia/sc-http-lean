@@ -5,8 +5,8 @@
 The library at `v0.1.0` speaks HTTP/1.1 through a pure exchange engine and three transports.
 It decides what to do with a response — retry, follow or reuse — but nothing applies those
 decisions, and every exchange opens and closes its own connection. This roadmap turns the
-decisions into behaviour: a session that drives them, a pool that keeps connections alive,
-and the one transport check that no fixture reaches today.
+decisions into behaviour: a session that drives them, connection reuse in the transports,
+a pool that keeps connections alive, and the one transport check that no fixture reaches.
 
 Deliberately out of scope: content codings, streaming request bodies, curl response
 streaming, native HTTP/2, and any session-level facade beyond the exchange. Those stay as
@@ -22,16 +22,17 @@ the open issues they are.
 - **The driver is written against a seam.** `Http/Session/Transport.lean` defines how a
   session sends one exchange; the per-exchange APIs of the transports satisfy it, and a
   pooled implementation later satisfies the same seam without touching the driver.
-- **Connection reuse is the pool's decision, not the transport's.** The renderer gains a
-  keep-alive mode; the transports expose a connection they can run several exchanges over;
-  the pool decides by origin, the reuse decision, the response framing and the peer's
-  `Connection`. One exchange at a time per connection.
+- **Reuse splits at the seam.** Whether a connection can carry a second exchange, and
+  whether the renderer may leave it open, is transport and wire work that needs nothing
+  from the session; deciding when to reuse one, and holding idle ones, is the pool's
+  business. One item each, so the transport work starts before the session lands and the
+  pool is not built against a moving driver.
+- **Connection reuse is the pool's decision, not the transport's.** The pool decides by
+  origin, the reuse decision, the response framing and the peer's `Connection`. One
+  exchange at a time per connection.
 - **The suite is the acceptance surface.** Its `gap-session-decisions` row becomes real
   cases, and connection reuse gets the same treatment: an accept count at the peer is the
   observable, not an internal counter.
-- **The LeanIn TLS write-EOF branch stays a coverage item.** The classification is reviewed
-  and correct; no fixture mode reaches it. A peer mode that delivers input during a write is
-  the whole deliverable.
 
 ## Interfaces
 
@@ -44,17 +45,18 @@ the open issues they are.
 | id | outcome | depends on | profile |
 | --- | --- | --- | --- |
 | S1 | A session applies the retry and redirect decisions over a transport seam, with a trace hook | — | Assurance |
-| S2 | Connections are pooled by origin and reused when the decision and the peer allow it | S1 | Assurance |
-| S3 | A peer mode drives the LeanIn transport into its TLS write-EOF classification | — | Focused |
+| S2a | The renderer can leave a connection open, and both native transports carry a second exchange on one connection | — | Assurance |
+| S2b | A pool reuses connections by origin and the session drives them under the reuse decision | S1, S2a | Assurance |
 
 ## Sequencing
 
-S1 first. S2 follows it. S3 runs beside S1 and lands independently. The suite is edited by
-S1 and again by S2, in that order.
+S1 and S2a run together. S2b follows both. The suite is edited by S1 and again by S2b,
+in that order. Every item is a build-first workflow; all three are Assurance, where a wrong
+redirect, a mis-rendered connection header or a mixed-up connection is a security defect.
 
-Every item is a build-first workflow. The Assurance items are the session and the pool,
-where a wrong redirect or a mixed-up connection is a security defect; the coverage item is
-Focused.
+The TLS write-EOF coverage item that this roadmap once carried is closed as unattainable:
+the pinned session never asks for input during a write, so no peer can reach the branch.
+Its limitation is documented at the branch and the issue carries the evidence.
 
 ```json
 {
@@ -83,7 +85,7 @@ Focused.
       "ownedPaths": ["Http/Session.lean", "Http/Session/", "tests/suite/"],
       "overlap": "serialize",
       "order": 1,
-      "overlapNote": "tests/suite/ is edited again by S2 after this item lands",
+      "overlapNote": "tests/suite/ is edited again by S2b after this item lands",
       "profile": "Assurance",
       "workflow": "build-first",
       "branch": "wi/s1-session",
@@ -95,47 +97,47 @@ Focused.
       "commit": "session: apply the retry and redirect decisions"
     },
     {
-      "id": "S2",
-      "title": "Pool: reuse connections across exchanges",
-      "outcome": "A pool acquires and releases connections by origin, the request renderer can keep a connection alive, both native transports expose a connection seam, and a connection is reused only when the reuse decision, the framing and the peer agree.",
-      "dependsOn": ["S1"],
-      "consumes": ["SESSION-TRANSPORT"],
+      "id": "S2a",
+      "title": "Transport: carry a second exchange on one connection",
+      "outcome": "The request renderer can leave a connection reusable, and both native transports expose a connection that runs another exchange on the same carrier, with the wire and the peer agreeing on keep-alive.",
+      "dependsOn": [],
       "ownedPaths": [
-        "Http/Session/Pool.lean",
         "Http/Wire/Head.lean",
         "packages/transport-std/TransportStd/",
-        "packages/transport-leanin/TransportLeanin/",
-        "tests/suite/",
-        "fixtures/suite/"
+        "packages/transport-leanin/TransportLeanin/"
       ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/s2a-keepalive",
+      "evidence": [
+        "two exchanges on one connection: one accept and two requests at the peer",
+        "a peer that sends Connection: close yields two accepts",
+        "a response whose framing ends the connection is not reused",
+        "contracts with an observed red where a pre-fix outcome exists"
+      ],
+      "commit": "transport: carry a second exchange on one connection"
+    },
+    {
+      "id": "S2b",
+      "title": "Pool: reuse connections across exchanges",
+      "outcome": "A pool acquires and releases connections by origin, and a session reuses a connection only when the reuse decision, the framing and the peer agree; idle connections expire and are closed.",
+      "dependsOn": ["S1", "S2a"],
+      "consumes": ["SESSION-TRANSPORT"],
+      "ownedPaths": ["Http/Session/Pool.lean", "tests/suite/"],
       "overlap": "serialize",
       "order": 2,
       "overlapNote": "tests/suite/ was edited by S1; this item lands after it",
       "profile": "Assurance",
       "workflow": "build-first",
-      "branch": "wi/s2-pool",
+      "branch": "wi/s2b-pool",
       "evidence": [
-        "two sequential exchanges share one connection: one accept, two requests at the peer",
+        "two session runs share one connection: one accept, two requests at the peer",
         "a peer that sends Connection: close yields two accepts",
-        "cross-origin reuse is refused, and an idle connection expires",
+        "cross-origin reuse is refused",
+        "an idle connection expires and is closed",
         "contracts with an observed red where a pre-fix outcome exists"
       ],
       "commit": "transport: reuse connections across exchanges"
-    },
-    {
-      "id": "S3",
-      "title": "LeanIn: exercise the TLS write EOF classification",
-      "outcome": "A peer mode delivers input during the client's TLS write, and a check drives the transport into the raw-EOF branch and asserts the typed classification, with every existing case unchanged.",
-      "dependsOn": [],
-      "ownedPaths": ["packages/transport-leanin/peer/", "packages/transport-leanin/check/"],
-      "profile": "Focused",
-      "workflow": "build-first",
-      "branch": "wi/s3-tls-eof",
-      "evidence": [
-        "the check fails without the mode's trigger and passes with it",
-        "the existing transport-leanin cases are unchanged"
-      ],
-      "commit": "transport-leanin: cover the TLS write EOF classification"
     }
   ]
 }
