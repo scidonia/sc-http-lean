@@ -8,7 +8,9 @@
 
   Reuse is decided from the exchange itself and only then vetoed by the adapter. A request whose
   `Connection` field lists `close` refuses reuse before the response is examined, because the
-  caller asked this exchange to end the connection. Otherwise the pool evaluates
+  caller asked this exchange to end the connection. A `101 Switching Protocols` response also
+  refuses reuse before framing is consulted, because the carrier now speaks the caller's protocol
+  rather than HTTP exchanges. Otherwise the pool evaluates
   `Http.Wire.framingFor` on the request method, response status and response headers. A framing
   refusal, close-delimited framing, or a body that is not demonstrably complete refuses reuse and
   closes the carrier. Only a completed response reaches
@@ -451,13 +453,17 @@ private def requestsConnectionClose (request : Request) : Bool :=
 exchange, decided from the exchange alone. A request whose `Connection` fields list the `close`
 token answers `false` before the response is examined: the caller asked for this exchange to end
 the connection, so even a complete response that looks reusable must not retain its carrier.
-Otherwise a framing refusal, a no-body framing that nevertheless delivered bytes, or an
+A `101 Switching Protocols` response also answers `false`, before framing is consulted: the
+carrier now carries the caller's protocol rather than HTTP exchanges, so the pool keeps no claim
+on it. Otherwise a framing refusal, a no-body framing that nevertheless delivered bytes, or an
 inconsistent fixed-length body answers `false` before the policy runs; a complete response is
 passed to `Http.Policy.Reuse.decide`, which applies the response version, every response
 `Connection` token including the peer's `close`, and the derived body state. This is the generic
 decision; the adapter's `reusable?` is a separate veto applied after it. -/
 def reusableResponse (request : Request) (response : Response) : Bool :=
   if requestsConnectionClose request then
+    false
+  else if response.status.code == 101 then
     false
   else
     match Http.Wire.framingFor request.method response.status response.headers with

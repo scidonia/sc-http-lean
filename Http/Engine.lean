@@ -17,6 +17,12 @@
   one step, validates a completed trailer section against the caller's limits before adopting
   it, and classifies post-completion bytes and end-of-input as typed outcomes.
 
+  A final `101 Switching Protocols` is decided at the head, before body framing: a clean one
+  delivers the head followed by one terminal `switchProtocols` action carrying the exact bytes
+  already read after the head, and a `101` that names `Content-Length` or `Transfer-Encoding` is
+  refused with `WireError.unsupportedProtocolSwitch`. `Http.Wire.framingFor` and the public
+  decoder still refuse `101` for callers that read a response body.
+
   The response head is delivered before any body bytes; body bytes are not accumulated; and a
   completed state emits no body chunk and does not repeat completion.
 -/
@@ -66,6 +72,11 @@ inductive Action where
   | trailers (fields : Array Header)
   /-- The exchange completed. -/
   | complete
+  /-- The response switched protocols at its head. The exchange ends here: the carrier and the
+  bytes after the response head belong to the caller, and no body, trailer, or completion action
+  follows. `prefetched` is every byte the transport had already read after the response-head
+  terminator — the caller's first payload input — including an empty array. -/
+  | switchProtocols (prefetched : ByteArray)
   /-- The exchange failed; nothing further is emitted. -/
   | fail (failure : Failure)
 deriving BEq
@@ -83,13 +94,16 @@ inductive Input where
   | cancel
 deriving BEq, DecidableEq
 
-/-- Where the exchange is. A completed or failed exchange emits nothing further; a completed one
-absorbs later input and refuses nonempty bytes without repeating completion. -/
+/-- Where the exchange is. A completed, switched, or failed exchange emits nothing further; a
+completed one absorbs later input and refuses nonempty bytes without repeating completion. -/
 inductive Mode where
   /-- The exchange is still consuming the response. -/
   | receiving
   /-- The exchange completed. -/
   | complete
+  /-- The response switched protocols at its head. The engine is out of the exchange: the caller
+  owns the carrier and the bytes after the head, and later input emits nothing. -/
+  | switched
   /-- The exchange stopped on a failure. -/
   | failed (failure : Failure)
 deriving Repr, BEq, DecidableEq
@@ -310,6 +324,79 @@ private def applyOutcome (state : State) (outcome : DecodeOutcome) : Transition 
   | .needMore next => adopt state next none
   | .data bytes next => adopt state next (some bytes)
 
+/-- The switch decision for the final response head: a `101` that switches, or one refused for
+carrying a framing field, or `none` when this input does not complete a `101` head. -/
+private inductive SwitchHead where
+  /-- A `101` with neither `Content-Length` nor `Transfer-Encoding`; `prefetched` is everything after
+  its head terminator. -/
+  | clean (head : ResponseHead) (prefetched : ByteArray)
+  /-- A `101` carrying at least one `Content-Length` or `Transfer-Encoding` field. -/
+  | refused (head : ResponseHead)
+
+/-- The final response head's switch decision, or `none` when this input does not complete a
+`101` head. Complete informational heads before the final head are validated and skipped exactly
+as the decoder does, and a syntactically invalid head returns `none` so the decoder reports its
+own typed error. Only the engine makes this decision: `Http.Wire.framingFor` and `Decoder.step`
+still refuse `101` for body-reading callers. -/
+private def finalSwitch? (limits : Limits) (method : Method) (bytes : ByteArray) :
+    Option SwitchHead := Id.run do
+  let mut start := 0
+  while true do
+    match scanHead limits (bytes.extract start bytes.size) with
+    | .error _ => return none
+    | .ok (.incomplete _) => return none
+    | .ok (.complete head rest) =>
+      if head.status.code == 101 then
+        if (headerValues head.headers "content-length").isEmpty &&
+            (headerValues head.headers "transfer-encoding").isEmpty then
+          return some (.clean head rest)
+        else
+          return some (.refused head)
+      else if head.status.isInformational then
+        match framingFor method head.status head.headers with
+        | .error _ => return none
+        | .ok _ => start := bytes.size - rest.size
+      else
+        return none
+  return none
+
+/-- The switch decision for received bytes, taken only while the decoder is still reading the
+response head. A body, chunk, or trailer phase can never switch, so its bytes are not rescanned. -/
+private def headSwitch? (state : State) (bytes : ByteArray) : Option SwitchHead :=
+  if state.decoder.phase == .head then
+    if state.decoder.retainedHead.isEmpty then
+      finalSwitch? state.limits state.decoder.method bytes
+    else
+      finalSwitch? state.limits state.decoder.method (state.decoder.retainedHead ++ bytes)
+  else
+    none
+
+/-- End the exchange at a switching response head: deliver the head, then the exact prefetched
+suffix, and hand ownership of the connection to the caller. No body, trailer, or completion
+follows. -/
+private def switchTo (state : State) (head : ResponseHead) (prefetched : ByteArray) : Transition :=
+  { state :=
+      { state with
+        mode := .switched
+        decoder :=
+          { state.decoder with phase := .terminal, retainedHead := .empty, head? := none } }
+    actions := #[.responseHead head, .switchProtocols prefetched] }
+
+/-- The transition a switch decision produces: a clean `101` delivers the head and the suffix,
+while a `101` carrying a framing field is refused with the typed wire failure and yields no
+head. -/
+private def switchTransition (state : State) : SwitchHead → Transition
+  | .clean head prefetched => switchTo state head prefetched
+  | .refused _ => stopWith state (.wire .unsupportedProtocolSwitch)
+
+/-- Read received bytes while the exchange is receiving. A `101` is decided at the head, before
+body-framing validation, so a clean one ends the exchange there and any other one is refused;
+every non-switching head and every other input is the decoder's own transition, unchanged. -/
+private def receivedStep (state : State) (bytes : ByteArray) : Transition :=
+  match headSwitch? state bytes with
+  | some decision => switchTransition state decision
+  | none => applyOutcome state (Decoder.step state.limits state.decoder bytes)
+
 /-- The transition the peer's end of input causes. This is the decoder's end-of-input
 classification: an unfinished head, a short fixed body, and an unfinished chunked body are
 distinct typed failures, while a fixed body owing nothing and a close-delimited body complete,
@@ -363,8 +450,9 @@ def start (limits : Limits) (request : Request) (connection : ConnectionMode := 
 
 /-- One exchange transition. A completed exchange absorbs later input: empty bytes and the
 signals emit nothing, and nonempty bytes yield the typed trailing-byte failure without repeating
-completion. A failed exchange emits nothing. A receiving exchange decodes received bytes (the
-decoder's own error becomes the failure) and classifies end of input, the deadline, and
+completion. A switched or failed exchange emits nothing: a switched response's bytes belong to the
+caller's protocol. A receiving exchange decides a `101` at the head and otherwise decodes received
+bytes (the decoder's own error becomes the failure), classifying end of input, the deadline, and
 cancellation. -/
 def step (state : State) (input : Input) : Transition :=
   match state.mode with
@@ -378,10 +466,11 @@ def step (state : State) (input : Input) : Transition :=
       | .endOfInput => { state := state, actions := #[] }
       | .deadline => { state := state, actions := #[] }
       | .cancel => { state := state, actions := #[] }
+  | .switched => { state := state, actions := #[] }
   | .failed _ => { state := state, actions := #[] }
   | .receiving =>
       match input with
-      | .received bytes => applyOutcome state (Decoder.step state.limits state.decoder bytes)
+      | .received bytes => receivedStep state bytes
       | .endOfInput => eofTransition state
       | .deadline => stopWith state .deadlineExpired
       | .cancel => stopWith state .cancelled
@@ -499,6 +588,8 @@ theorem no_body_bytes_after_completion (state : State) (input : Input) :
         | endOfInput => simp [step, hm, noBodyAfterComplete]
         | deadline => simp [step, hm, noBodyAfterComplete]
         | cancel => simp [step, hm, noBodyAfterComplete]
+    | switched =>
+        simp [step, hm, noBodyAfterComplete]
     | failed failure =>
         cases hi : input <;> simp [step, hm, noBodyAfterComplete]
     | receiving =>
@@ -516,51 +607,62 @@ theorem no_body_bytes_after_completion (state : State) (input : Input) :
             | _ => simp [noBodyAfterComplete]
         | received bytes =>
             simp only [step, hm]
-            cases hstep : Decoder.step state.limits state.decoder bytes with
-            | terminal trailers =>
-                unfold applyOutcome finish completeWith stopWith
-                cases href : trailerRefusal state.limits trailers with
-                | some error => simp [href, noBodyAfterComplete]
-                | none => simp [href, noBodyAfterComplete]
-            | error error =>
-                unfold applyOutcome stopWith
-                simp [noBodyAfterComplete]
-            | needMore next =>
-                unfold applyOutcome adopt completeWith stopWith
-                cases href : trailerRefusal state.limits next.trailers with
-                | some error => simp [href, noBodyAfterComplete]
-                | none =>
-                    cases hh : next.head? with
+            unfold receivedStep
+            generalize hswitch : headSwitch? state bytes = decision
+            cases decision with
+            | some found =>
+                cases found with
+                | clean head prefetched =>
+                    simp [switchTransition, switchTo, noBodyAfterComplete]
+                | refused head =>
+                    simp [switchTransition, stopWith, noBodyAfterComplete]
+            | none =>
+                dsimp only
+                cases hstep : Decoder.step state.limits state.decoder bytes with
+                | terminal trailers =>
+                    unfold applyOutcome finish completeWith stopWith
+                    cases href : trailerRefusal state.limits trailers with
+                    | some error => simp [href, noBodyAfterComplete]
+                    | none => simp [href, noBodyAfterComplete]
+                | error error =>
+                    unfold applyOutcome stopWith
+                    simp [noBodyAfterComplete]
+                | needMore next =>
+                    unfold applyOutcome adopt completeWith stopWith
+                    cases href : trailerRefusal state.limits next.trailers with
+                    | some error => simp [href, noBodyAfterComplete]
                     | none =>
-                        by_cases hp : next.phase = .complete
-                        · simp [href, hh, hp, drain_complete state.limits next hp, noBodyAfterComplete]
-                        · simp [href, hh, hp, noBodyAfterComplete]
-                    | some head =>
-                        by_cases hp : next.phase = .complete
-                        · simp [href, hh, hp, drain_complete state.limits next hp, noBodyAfterComplete]
-                        · simp [href, hh, hp, noBodyAfterComplete]
-            | data bytes next =>
-                unfold applyOutcome adopt completeWith stopWith
-                cases href : trailerRefusal state.limits next.trailers with
-                | some error => simp [href, noBodyAfterComplete]
-                | none =>
-                    cases hh : next.head? with
+                        cases hh : next.head? with
+                        | none =>
+                            by_cases hp : next.phase = .complete
+                            · simp [href, hh, hp, drain_complete state.limits next hp, noBodyAfterComplete]
+                            · simp [href, hh, hp, noBodyAfterComplete]
+                        | some head =>
+                            by_cases hp : next.phase = .complete
+                            · simp [href, hh, hp, drain_complete state.limits next hp, noBodyAfterComplete]
+                            · simp [href, hh, hp, noBodyAfterComplete]
+                | data bytes next =>
+                    unfold applyOutcome adopt completeWith stopWith
+                    cases href : trailerRefusal state.limits next.trailers with
+                    | some error => simp [href, noBodyAfterComplete]
                     | none =>
-                        by_cases hp : next.phase = .complete
-                        · by_cases hb : bytes.isEmpty = true
-                          · simp [href, hh, hp, drain_complete state.limits next hp, hb, noBodyAfterComplete]
-                          · simp [href, hh, hp, drain_complete state.limits next hp, hb, noBodyAfterComplete]
-                        · by_cases hb : bytes.isEmpty = true
-                          · simp [href, hh, hp, hb, noBodyAfterComplete]
-                          · simp [href, hh, hp, hb, noBodyAfterComplete]
-                    | some head =>
-                        by_cases hp : next.phase = .complete
-                        · by_cases hb : bytes.isEmpty = true
-                          · simp [href, hh, hp, drain_complete state.limits next hp, hb, noBodyAfterComplete]
-                          · simp [href, hh, hp, drain_complete state.limits next hp, hb, noBodyAfterComplete]
-                        · by_cases hb : bytes.isEmpty = true
-                          · simp [href, hh, hp, hb, noBodyAfterComplete]
-                          · simp [href, hh, hp, hb, noBodyAfterComplete]
+                        cases hh : next.head? with
+                        | none =>
+                            by_cases hp : next.phase = .complete
+                            · by_cases hb : bytes.isEmpty = true
+                              · simp [href, hh, hp, drain_complete state.limits next hp, hb, noBodyAfterComplete]
+                              · simp [href, hh, hp, drain_complete state.limits next hp, hb, noBodyAfterComplete]
+                            · by_cases hb : bytes.isEmpty = true
+                              · simp [href, hh, hp, hb, noBodyAfterComplete]
+                              · simp [href, hh, hp, hb, noBodyAfterComplete]
+                        | some head =>
+                            by_cases hp : next.phase = .complete
+                            · by_cases hb : bytes.isEmpty = true
+                              · simp [href, hh, hp, drain_complete state.limits next hp, hb, noBodyAfterComplete]
+                              · simp [href, hh, hp, drain_complete state.limits next hp, hb, noBodyAfterComplete]
+                            · by_cases hb : bytes.isEmpty = true
+                              · simp [href, hh, hp, hb, noBodyAfterComplete]
+                              · simp [href, hh, hp, hb, noBodyAfterComplete]
   · intro hcomplete
     cases hm : state.mode with
     | complete =>
@@ -583,6 +685,7 @@ theorem no_body_bytes_after_completion (state : State) (input : Input) :
             refine ⟨?_, ?_⟩
             · simp [step, hm]
             · simp [step, hm, bodyChunks]
+    | switched => rw [hm] at hcomplete; cases hcomplete
     | failed failure => rw [hm] at hcomplete; cases hcomplete
     | receiving => rw [hm] at hcomplete; cases hcomplete
 
@@ -617,6 +720,8 @@ theorem request_bytes_emitted_once
         | endOfInput => simp [step, hm, requestWrites]
         | deadline => simp [step, hm, requestWrites]
         | cancel => simp [step, hm, requestWrites]
+    | switched =>
+        simp [step, hm, requestWrites]
     | failed failure =>
         cases hi : input <;> simp [step, hm, requestWrites]
     | receiving =>
@@ -634,51 +739,62 @@ theorem request_bytes_emitted_once
             | _ => simp [requestWrites]
         | received bytes =>
             simp only [step, hm]
-            cases hstep : Decoder.step state.limits state.decoder bytes with
-            | terminal trailers =>
-                unfold applyOutcome finish completeWith stopWith
-                cases href : trailerRefusal state.limits trailers with
-                | some error => simp [href, requestWrites]
-                | none => simp [href, requestWrites]
-            | error error =>
-                unfold applyOutcome stopWith
-                simp [requestWrites]
-            | needMore next =>
-                unfold applyOutcome adopt completeWith stopWith
-                cases href : trailerRefusal state.limits next.trailers with
-                | some error => simp [href, requestWrites]
-                | none =>
-                    cases hh : next.head? with
+            unfold receivedStep
+            generalize hswitch : headSwitch? state bytes = decision
+            cases decision with
+            | some found =>
+                cases found with
+                | clean head prefetched =>
+                    simp [switchTransition, switchTo, requestWrites]
+                | refused head =>
+                    simp [switchTransition, stopWith, requestWrites]
+            | none =>
+                dsimp only
+                cases hstep : Decoder.step state.limits state.decoder bytes with
+                | terminal trailers =>
+                    unfold applyOutcome finish completeWith stopWith
+                    cases href : trailerRefusal state.limits trailers with
+                    | some error => simp [href, requestWrites]
+                    | none => simp [href, requestWrites]
+                | error error =>
+                    unfold applyOutcome stopWith
+                    simp [requestWrites]
+                | needMore next =>
+                    unfold applyOutcome adopt completeWith stopWith
+                    cases href : trailerRefusal state.limits next.trailers with
+                    | some error => simp [href, requestWrites]
                     | none =>
-                        by_cases hp : next.phase = .complete
-                        · simp [href, hh, hp, drain_complete state.limits next hp, requestWrites]
-                        · simp [href, hh, hp, requestWrites]
-                    | some head =>
-                        by_cases hp : next.phase = .complete
-                        · simp [href, hh, hp, drain_complete state.limits next hp, requestWrites]
-                        · simp [href, hh, hp, requestWrites]
-            | data bytes next =>
-                unfold applyOutcome adopt completeWith stopWith
-                cases href : trailerRefusal state.limits next.trailers with
-                | some error => simp [href, requestWrites]
-                | none =>
-                    cases hh : next.head? with
+                        cases hh : next.head? with
+                        | none =>
+                            by_cases hp : next.phase = .complete
+                            · simp [href, hh, hp, drain_complete state.limits next hp, requestWrites]
+                            · simp [href, hh, hp, requestWrites]
+                        | some head =>
+                            by_cases hp : next.phase = .complete
+                            · simp [href, hh, hp, drain_complete state.limits next hp, requestWrites]
+                            · simp [href, hh, hp, requestWrites]
+                | data bytes next =>
+                    unfold applyOutcome adopt completeWith stopWith
+                    cases href : trailerRefusal state.limits next.trailers with
+                    | some error => simp [href, requestWrites]
                     | none =>
-                        by_cases hp : next.phase = .complete
-                        · by_cases hb : bytes.isEmpty = true
-                          · simp [href, hh, hp, drain_complete state.limits next hp, hb, requestWrites]
-                          · simp [href, hh, hp, drain_complete state.limits next hp, hb, requestWrites]
-                        · by_cases hb : bytes.isEmpty = true
-                          · simp [href, hh, hp, hb, requestWrites]
-                          · simp [href, hh, hp, hb, requestWrites]
-                    | some head =>
-                        by_cases hp : next.phase = .complete
-                        · by_cases hb : bytes.isEmpty = true
-                          · simp [href, hh, hp, drain_complete state.limits next hp, hb, requestWrites]
-                          · simp [href, hh, hp, drain_complete state.limits next hp, hb, requestWrites]
-                        · by_cases hb : bytes.isEmpty = true
-                          · simp [href, hh, hp, hb, requestWrites]
-                          · simp [href, hh, hp, hb, requestWrites]
+                        cases hh : next.head? with
+                        | none =>
+                            by_cases hp : next.phase = .complete
+                            · by_cases hb : bytes.isEmpty = true
+                              · simp [href, hh, hp, drain_complete state.limits next hp, hb, requestWrites]
+                              · simp [href, hh, hp, drain_complete state.limits next hp, hb, requestWrites]
+                            · by_cases hb : bytes.isEmpty = true
+                              · simp [href, hh, hp, hb, requestWrites]
+                              · simp [href, hh, hp, hb, requestWrites]
+                        | some head =>
+                            by_cases hp : next.phase = .complete
+                            · by_cases hb : bytes.isEmpty = true
+                              · simp [href, hh, hp, drain_complete state.limits next hp, hb, requestWrites]
+                              · simp [href, hh, hp, drain_complete state.limits next hp, hb, requestWrites]
+                            · by_cases hb : bytes.isEmpty = true
+                              · simp [href, hh, hp, hb, requestWrites]
+                              · simp [href, hh, hp, hb, requestWrites]
 
 /-- Bounded retained state, including trailers.
 
@@ -710,6 +826,8 @@ theorem retained_state_is_bounded (limits : Limits) (request : Request) :
         | endOfInput => simpa only [step, hm] using hsame
         | deadline => simpa only [step, hm] using hsame
         | cancel => simpa only [step, hm] using hsame
+    | switched =>
+        simpa only [step, hm] using hsame
     | failed failure =>
         cases hi : input <;> simpa only [step, hm] using hsame
     | receiving =>
@@ -786,122 +904,142 @@ theorem retained_state_is_bounded (limits : Limits) (request : Request) :
                 · simp
         | received bytes =>
             simp only [step, hm]
-            generalize hstep : Decoder.step state.limits state.decoder bytes = outcome
-            cases outcome with
-            | terminal trailers =>
-                dsimp only [applyOutcome, finish, completeWith, stopWith]
-                generalize href : trailerRefusal state.limits trailers = refusal
-                cases refusal with
-                | some error =>
+            unfold receivedStep
+            generalize hswitch : headSwitch? state bytes = decision
+            cases decision with
+            | some found =>
+                cases found with
+                | clean head prefetched =>
+                    simp only [switchTransition, switchTo]
+                    refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                    · simp
+                    · simpa using hcount
+                    · intro header hmem
+                      exact hfield header (by simpa using hmem)
+                | refused head =>
+                    simp only [switchTransition, stopWith]
                     refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
                     · simpa using hret
                     · simpa using hcount
                     · simpa using hfield
-                | none =>
-                    refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
-                    · simpa using hret
-                    · have hc := trailerRefusal_none_count state.limits trailers href
-                      simpa [hlim] using hc
-                    · have hf := trailerRefusal_none_field state.limits trailers href
-                      intro header hmem
-                      have := hf header hmem
-                      simpa [hlim] using this
-            | error error =>
-                dsimp only [applyOutcome, stopWith]
-                refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
-                · simpa using hret
-                · simpa using hcount
-                · simpa using hfield
-            | needMore next =>
-                dsimp only [applyOutcome, adopt, completeWith, stopWith]
-                have hb : next.retainedHead.size ≤ state.limits.maxHeadBytes := by
-                  have hbound := step_preserves_head_bound state.limits state.decoder bytes
-                    (by simpa [hlim] using hret)
-                  rw [hstep] at hbound
-                  simpa only [DecodeOutcome.nextState?] using hbound
-                have hb' : next.retainedHead.size ≤ limits.maxHeadBytes := by
-                  rwa [hlim] at hb
-                generalize href : trailerRefusal state.limits next.trailers = refusal
-                cases refusal with
-                | some error =>
-                    refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
-                    · simpa using hret
-                    · simpa using hcount
-                    · simpa using hfield
-                | none =>
-                    have hc : next.trailers.size ≤ limits.maxHeaderFields := by
-                      have := trailerRefusal_none_count state.limits next.trailers href
-                      rwa [hlim] at this
-                    have hf : ∀ header ∈ next.trailers,
-                        fieldOctets header ≤ limits.maxHeadBytes := by
-                      intro header hmem
-                      have := trailerRefusal_none_field state.limits next.trailers href header hmem
-                      rwa [hlim] at this
-                    generalize hh : next.head? = headOpt
-                    cases headOpt with
+            | none =>
+                dsimp only
+                generalize hstep : Decoder.step state.limits state.decoder bytes = outcome
+                cases outcome with
+                | terminal trailers =>
+                    dsimp only [applyOutcome, finish, completeWith, stopWith]
+                    generalize href : trailerRefusal state.limits trailers = refusal
+                    cases refusal with
+                    | some error =>
+                        refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                        · simpa using hret
+                        · simpa using hcount
+                        · simpa using hfield
                     | none =>
-                        by_cases hp : next.phase = .complete
-                        · simp only [hp, drain_complete state.limits next hp]
-                          refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
-                          · exact hb'
-                          · exact hc
-                          · exact hf
-                        · simp only [hp]
-                          exact retainedStateWithin_of_parts limits _ hlim (by simp) hb' hc hf
-                    | some head =>
-                        by_cases hp : next.phase = .complete
-                        · simp only [hp, drain_complete state.limits next hp]
-                          refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
-                          · exact hb'
-                          · exact hc
-                          · exact hf
-                        · simp only [hp]
-                          exact retainedStateWithin_of_parts limits _ hlim (by simp) hb' hc hf
-            | data dataBytes next =>
-                dsimp only [applyOutcome, adopt, completeWith, stopWith]
-                have hb : next.retainedHead.size ≤ state.limits.maxHeadBytes := by
-                  have hbound := step_preserves_head_bound state.limits state.decoder bytes
-                    (by simpa [hlim] using hret)
-                  rw [hstep] at hbound
-                  simpa only [DecodeOutcome.nextState?] using hbound
-                have hb' : next.retainedHead.size ≤ limits.maxHeadBytes := by
-                  rwa [hlim] at hb
-                generalize href : trailerRefusal state.limits next.trailers = refusal
-                cases refusal with
-                | some error =>
+                        refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                        · simpa using hret
+                        · have hc := trailerRefusal_none_count state.limits trailers href
+                          simpa [hlim] using hc
+                        · have hf := trailerRefusal_none_field state.limits trailers href
+                          intro header hmem
+                          have := hf header hmem
+                          simpa [hlim] using this
+                | error error =>
+                    dsimp only [applyOutcome, stopWith]
                     refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
                     · simpa using hret
                     · simpa using hcount
                     · simpa using hfield
-                | none =>
-                    have hc : next.trailers.size ≤ limits.maxHeaderFields := by
-                      have := trailerRefusal_none_count state.limits next.trailers href
-                      rwa [hlim] at this
-                    have hf : ∀ header ∈ next.trailers,
-                        fieldOctets header ≤ limits.maxHeadBytes := by
-                      intro header hmem
-                      have := trailerRefusal_none_field state.limits next.trailers href header hmem
-                      rwa [hlim] at this
-                    generalize hh : next.head? = headOpt
-                    cases headOpt with
+                | needMore next =>
+                    dsimp only [applyOutcome, adopt, completeWith, stopWith]
+                    have hb : next.retainedHead.size ≤ state.limits.maxHeadBytes := by
+                      have hbound := step_preserves_head_bound state.limits state.decoder bytes
+                        (by simpa [hlim] using hret)
+                      rw [hstep] at hbound
+                      simpa only [DecodeOutcome.nextState?] using hbound
+                    have hb' : next.retainedHead.size ≤ limits.maxHeadBytes := by
+                      rwa [hlim] at hb
+                    generalize href : trailerRefusal state.limits next.trailers = refusal
+                    cases refusal with
+                    | some error =>
+                        refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                        · simpa using hret
+                        · simpa using hcount
+                        · simpa using hfield
                     | none =>
-                        by_cases hp : next.phase = .complete
-                        · simp only [hp, drain_complete state.limits next hp]
-                          refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
-                          · exact hb'
-                          · exact hc
-                          · exact hf
-                        · simp only [hp]
-                          exact retainedStateWithin_of_parts limits _ hlim (by simp) hb' hc hf
-                    | some head =>
-                        by_cases hp : next.phase = .complete
-                        · simp only [hp, drain_complete state.limits next hp]
-                          refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
-                          · exact hb'
-                          · exact hc
-                          · exact hf
-                        · simp only [hp]
-                          exact retainedStateWithin_of_parts limits _ hlim (by simp) hb' hc hf
+                        have hc : next.trailers.size ≤ limits.maxHeaderFields := by
+                          have := trailerRefusal_none_count state.limits next.trailers href
+                          rwa [hlim] at this
+                        have hf : ∀ header ∈ next.trailers,
+                            fieldOctets header ≤ limits.maxHeadBytes := by
+                          intro header hmem
+                          have := trailerRefusal_none_field state.limits next.trailers href header hmem
+                          rwa [hlim] at this
+                        generalize hh : next.head? = headOpt
+                        cases headOpt with
+                        | none =>
+                            by_cases hp : next.phase = .complete
+                            · simp only [hp, drain_complete state.limits next hp]
+                              refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                              · exact hb'
+                              · exact hc
+                              · exact hf
+                            · simp only [hp]
+                              exact retainedStateWithin_of_parts limits _ hlim (by simp) hb' hc hf
+                        | some head =>
+                            by_cases hp : next.phase = .complete
+                            · simp only [hp, drain_complete state.limits next hp]
+                              refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                              · exact hb'
+                              · exact hc
+                              · exact hf
+                            · simp only [hp]
+                              exact retainedStateWithin_of_parts limits _ hlim (by simp) hb' hc hf
+                | data dataBytes next =>
+                    dsimp only [applyOutcome, adopt, completeWith, stopWith]
+                    have hb : next.retainedHead.size ≤ state.limits.maxHeadBytes := by
+                      have hbound := step_preserves_head_bound state.limits state.decoder bytes
+                        (by simpa [hlim] using hret)
+                      rw [hstep] at hbound
+                      simpa only [DecodeOutcome.nextState?] using hbound
+                    have hb' : next.retainedHead.size ≤ limits.maxHeadBytes := by
+                      rwa [hlim] at hb
+                    generalize href : trailerRefusal state.limits next.trailers = refusal
+                    cases refusal with
+                    | some error =>
+                        refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                        · simpa using hret
+                        · simpa using hcount
+                        · simpa using hfield
+                    | none =>
+                        have hc : next.trailers.size ≤ limits.maxHeaderFields := by
+                          have := trailerRefusal_none_count state.limits next.trailers href
+                          rwa [hlim] at this
+                        have hf : ∀ header ∈ next.trailers,
+                            fieldOctets header ≤ limits.maxHeadBytes := by
+                          intro header hmem
+                          have := trailerRefusal_none_field state.limits next.trailers href header hmem
+                          rwa [hlim] at this
+                        generalize hh : next.head? = headOpt
+                        cases headOpt with
+                        | none =>
+                            by_cases hp : next.phase = .complete
+                            · simp only [hp, drain_complete state.limits next hp]
+                              refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                              · exact hb'
+                              · exact hc
+                              · exact hf
+                            · simp only [hp]
+                              exact retainedStateWithin_of_parts limits _ hlim (by simp) hb' hc hf
+                        | some head =>
+                            by_cases hp : next.phase = .complete
+                            · simp only [hp, drain_complete state.limits next hp]
+                              refine retainedStateWithin_of_parts limits _ hlim (by simp) ?_ ?_ ?_
+                              · exact hb'
+                              · exact hc
+                              · exact hf
+                            · simp only [hp]
+                              exact retainedStateWithin_of_parts limits _ hlim (by simp) hb' hc hf
 
 /-- Terminal input classification.
 
@@ -963,6 +1101,7 @@ theorem terminal_input_classification (state : State)
           | endOfInput => simp [step, hm]
           | deadline => simp [step, hm]
           | cancel => simp [step, hm]
+      | switched => rw [hm] at hcomplete; cases hcomplete
       | failed failure => rw [hm] at hcomplete; cases hcomplete
       | receiving => rw [hm] at hcomplete; cases hcomplete
     · cases hm : completed.mode with
@@ -974,6 +1113,7 @@ theorem terminal_input_classification (state : State)
           | endOfInput => simp [step, hm]
           | deadline => simp [step, hm]
           | cancel => simp [step, hm]
+      | switched => rw [hm] at hcomplete; cases hcomplete
       | failed failure => rw [hm] at hcomplete; cases hcomplete
       | receiving => rw [hm] at hcomplete; cases hcomplete
     · cases hm : completed.mode with
@@ -985,6 +1125,7 @@ theorem terminal_input_classification (state : State)
           | endOfInput => simp [step, hm, bodyChunks]
           | deadline => simp [step, hm, bodyChunks]
           | cancel => simp [step, hm, bodyChunks]
+      | switched => rw [hm] at hcomplete; cases hcomplete
       | failed failure => rw [hm] at hcomplete; cases hcomplete
       | receiving => rw [hm] at hcomplete; cases hcomplete
 

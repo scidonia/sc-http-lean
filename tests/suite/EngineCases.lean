@@ -15,11 +15,17 @@ import Http.Policy.Retry
 import Http.Policy.Redirect
 import Http.Policy.Reuse
 import Http.Session
+import TransportLeanin
+import LeanIn.Sched.Executor
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Clock
+import LeanIn.Runtime.Io
 import SuiteReport
 
 open Http
 open Http.Wire
 open Http.Engine
+open TransportLeanin
 open SuiteReport
 
 namespace SuiteEngine
@@ -92,6 +98,7 @@ def describeAction : Action → String
   | .bodyChunk bytes => s!"bodyChunk {describeBytes bytes}"
   | .trailers fields => s!"trailers {describeHeaders fields}"
   | .complete => "complete"
+  | .switchProtocols prefetched => s!"switchProtocols {describeBytes prefetched}"
   | .fail failure => s!"fail {reprStr failure}"
 
 def describeActions (actions : Array Action) : String :=
@@ -256,6 +263,383 @@ def redirectRawCase (fixtures : Fixtures) : IO Bool :=
         ByteArray.empty completion.body
       let d ← failures.eq "engine-redirect-raw: final mode" Mode.complete final.mode
       pure (a && b && c && d)
+
+/-! ## A clean 101 switches at the head -/
+
+def switchHeadBytes : ByteArray :=
+  utf8 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+
+/-- The bytes already read after the switch head. They are not valid UTF-8 and are not a response
+body, so only the exact byte-for-byte handoff satisfies the comparison. -/
+def switchPrefetched : ByteArray :=
+  ByteArray.mk #[0x00, 0x81, 0xFE, 0xFF, 0x0D, 0x0A, 0x7F]
+
+def switchResponse : ByteArray := switchHeadBytes ++ switchPrefetched
+
+def switchWithContentLengthBad : ByteArray :=
+  utf8 "HTTP/1.1 101 Switching Protocols\r\nContent-Length: bad\r\n\r\n"
+
+def switchWithTransferEncoding : ByteArray :=
+  utf8 "HTTP/1.1 101 Switching Protocols\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+def switchWithBothFramingFields : ByteArray :=
+  utf8 "HTTP/1.1 101 Switching Protocols\r\nContent-Length: bad\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+def nonSwitchContentLengthBad : ByteArray :=
+  utf8 "HTTP/1.1 200 OK\r\nContent-Length: bad\r\n\r\n"
+
+/-- A clean `101` at the engine boundary: the final head is delivered and then exactly one
+terminal switch action carries the bytes already read after the head terminator. No body chunk,
+trailer section, or normal completion follows, the exchange ends switched, and a `101` carrying
+`Content-Length`, `Transfer-Encoding`, or both fails with the exact typed switch refusal and never
+yields a head or switch. A non-101 response with the same malformed length keeps the body
+decoder's own `invalidContentLength` refusal. -/
+def w3EngineSwitchCase : IO Bool :=
+  runCase "engine-101-clean-switch" fun failures => do
+    match headersOf? #[("Upgrade", "websocket"), ("Connection", "Upgrade")] with
+    | .error error => do
+        failures.add "engine-101-clean-switch: fixture head" (reprStr error)
+        pure false
+    | .ok headers => do
+      let expectedHead : ResponseHead :=
+        { version := Version.http11, status := { code := 101 }, headers }
+      let (actions, final) :=
+        driveFrom (start defaultLimits getRequest).state [.received switchResponse]
+      let a ← failures.that
+        "engine-101-clean-switch: the 101 head then one switch carrying the exact already-read suffix"
+        (s!"got {describeActions actions}")
+        (actions == #[.responseHead expectedHead, .switchProtocols switchPrefetched])
+      let b ← failures.eq "engine-101-clean-switch: final mode" Mode.switched final.mode
+      let c ← failures.that "engine-101-clean-switch: no body chunk"
+        (s!"got {describeActions actions}") (actions.all fun action => !isBodyChunk action)
+      let d ← failures.that "engine-101-clean-switch: no trailer section or normal completion"
+        (s!"got {describeActions actions}")
+        (actions.all fun action =>
+          match action with
+          | .trailers _ => false
+          | .complete => false
+          | _ => true)
+      let (laterActions, afterLater) := driveFrom final
+        [.received (utf8 "later"), .endOfInput, .deadline, .cancel]
+      let e ← failures.that "engine-101-clean-switch: a switched exchange emits nothing later"
+        (s!"got {describeActions laterActions}") laterActions.isEmpty
+      let f ← failures.eq "engine-101-clean-switch: later input stays switched"
+        Mode.switched afterLater.mode
+      let (emptyActions, emptyFinal) :=
+        driveFrom (start defaultLimits getRequest).state [.received switchHeadBytes]
+      let g ← failures.that
+        "engine-101-clean-switch: an empty already-read suffix still switches"
+        (s!"got {describeActions emptyActions}")
+        (emptyActions == #[.responseHead expectedHead, .switchProtocols ByteArray.empty])
+      let h ← failures.eq "engine-101-clean-switch: the empty-suffix exchange ends switched"
+        Mode.switched emptyFinal.mode
+
+      let refusals : Array (String × ByteArray) :=
+        #[("Content-Length", switchWithContentLengthBad),
+          ("Transfer-Encoding", switchWithTransferEncoding),
+          ("Content-Length and Transfer-Encoding", switchWithBothFramingFields)]
+      let expectedRefusal : Array Action := #[.fail (.wire .unsupportedProtocolSwitch)]
+      let expectedRefusalMode := Mode.failed (.wire .unsupportedProtocolSwitch)
+      let mut refused := true
+      for entry in refusals do
+        let (refusalActions, refusalFinal) :=
+          driveFrom (start defaultLimits getRequest).state [.received entry.2]
+        let refusedActions ← failures.that
+          s!"engine-101-clean-switch: a 101 carrying {entry.1} fails with the exact typed refusal"
+          (s!"got {describeActions refusalActions}")
+          (refusalActions == expectedRefusal)
+        let refusedMode ← failures.eq
+          s!"engine-101-clean-switch: a 101 carrying {entry.1} leaves the exchange failed"
+          expectedRefusalMode refusalFinal.mode
+        refused := (refusedActions && refusedMode) && refused
+
+      let (controlActions, controlFinal) :=
+        driveFrom (start defaultLimits getRequest).state [.received nonSwitchContentLengthBad]
+      let controlActionsOk ← failures.that
+        "engine-101-clean-switch: a non-101 response with Content-Length bad keeps invalidContentLength"
+        (s!"got {describeActions controlActions}")
+        (controlActions == #[.fail (.wire (.invalidContentLength "bad"))])
+      let controlModeOk ← failures.eq
+        "engine-101-clean-switch: the non-101 invalid Content-Length control stays failed"
+        (.failed (.wire (.invalidContentLength "bad"))) controlFinal.mode
+      pure (a && b && c && d && e && f && g && h && refused && controlActionsOk && controlModeOk)
+
+/-! ## A clean 101 hands the LeanIn carrier to the caller -/
+
+abbrev SwitchExecutor := LeanIn.Runtime.Executor 256
+
+def runSwitchEA (e : SwitchExecutor) {α : Type}
+    (program : LeanIn.Task.EAsync Error α) : IO (Except Error α) :=
+  LeanIn.Runtime.run e program
+
+/-- Lift an `IO` action into the adapter's error channel, so the injected carrier's counters can
+be read and advanced without an external system. -/
+def switchIO {α : Type} (action : IO α) : EA α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
+
+/-- Controls over a virtual harness clock and a stop token nobody sets. The injected carrier
+ignores both; nothing in this case reads wall time or waits on a bound. -/
+def switchControls (e : SwitchExecutor) : IO Controls := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let harness ← LeanIn.Runtime.HarnessClock.new
+  Controls.withoutStop hooks
+    (LeanIn.Runtime.HarnessClock.clockWithWake harness (LeanIn.Runtime.sharedPush e))
+
+/-- The scripted carrier's observations: how many reads it served, every write it received, and
+how many releases it saw. -/
+structure SwitchCarrier where
+  reads : IO.Ref Nat
+  writes : IO.Ref (Array ByteArray)
+  closes : IO.Ref Nat
+
+/-- The injected carrier for one upgrade. Its first read returns the final `101` head together
+with the distinctive bytes already read after the terminator; its second returns a separate
+payload read; later reads are end of input. Every write and close is recorded, so the case can
+bind the raw takeover operations to this same still-open carrier. -/
+def scriptedSwitchCarrier (head prefetched payload : ByteArray) :
+    IO (SwitchCarrier × Link) := do
+  let reads ← IO.mkRef (0 : Nat)
+  let writes ← IO.mkRef (#[] : Array ByteArray)
+  let closes ← IO.mkRef (0 : Nat)
+  let link : Link :=
+    { read := fun _ () => do
+        let index ← switchIO (reads.modifyGet fun count => (count, count + 1))
+        if index == 0 then
+          pure (.data (head ++ prefetched) : RawRead)
+        else if index == 1 then
+          pure (.data payload : RawRead)
+        else
+          pure (.eof : RawRead)
+      write := fun _ bytes => switchIO (writes.modify fun seen => seen.push bytes)
+      close := fun () => do
+        switchIO (closes.modify fun count => count + 1)
+        pure (none : Option Error) }
+  pure ({ reads, writes, closes }, link)
+
+/-- The request head the public engine paints for this exchange, derived from `Engine.start` in
+the same keep-alive mode `Connection.start` uses, so the observed first request write is compared
+with the production rule rather than a retyped string. -/
+def requestHeadWrite? (request : Request) : Option ByteArray :=
+  (Http.Engine.start defaultLimits request .keepAlive).actions.toList.findSome? fun action =>
+    match action with
+    | .writeRequestHead bytes => some bytes
+    | _ => none
+
+/-- A clean `101` over the LeanIn carrier ends at the response head and one call to
+`Stream.takeover?` transfers the still-live carrier with the exact already-read suffix. The
+takeover's raw read and write reach that same injected carrier, closing it releases it exactly
+once, the original stream no longer carries an HTTP exchange, and a later `Connection.start` on
+the same connection is refused without writing any request bytes. -/
+def switchTakeoverCase (e : SwitchExecutor) : IO Bool :=
+  runCase "engine-101-leanin-handoff" fun failures => do
+    let label := "engine-101-leanin-handoff"
+    let head :=
+      utf8 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+    let prefetched := ByteArray.mk #[0x00, 0x81, 0xFE, 0xFF, 0x0D, 0x0A, 0x7F]
+    let payload := ByteArray.mk #[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x7F]
+    let rawWrite := ByteArray.mk #[0x81, 0x00, 0xFF, 0x42]
+    let request : Request :=
+      { method := .get
+        url := { scheme := "http", host := "127.0.0.1", port := some 9, path := "/upgrade" } }
+    let (carrier, link) ← scriptedSwitchCarrier head prefetched payload
+    let controls ← switchControls e
+    match ← runSwitchEA e
+        (TransportLeanin.InternalTesting.connectionWithLink {} request link) with
+    | .error error => do
+        failures.add s!"{label}: the carrier is built over the injected link" (toString error)
+        pure false
+    | .ok connection => do
+      match (← runSwitchEA e (Connection.start connection request controls) :
+          Except Error (Except ConnectionError Stream)) with
+      | .error error => do
+          failures.add s!"{label}: Connection.start returns the 101 stream" (toString error)
+          pure false
+      | .ok (.error refusal) => do
+          failures.add s!"{label}: Connection.start returns the 101 stream" (reprStr refusal)
+          pure false
+      | .ok (.ok stream) => do
+        let headOk ← failures.eq
+          s!"{label}: the clean 101 head reaches the caller through Connection.start"
+          101 stream.response.status.code
+        match ← runSwitchEA e (Stream.takeover? stream) with
+        | .error error => do
+            failures.add
+              s!"{label}: a clean 101 hands the carrier to the caller through Stream.takeover?"
+              (toString error)
+            pure false
+        | .ok none => do
+            failures.add
+              s!"{label}: a clean 101 hands the carrier to the caller through Stream.takeover?"
+              "the one-shot takeover returned no handle"
+            pure false
+        | .ok (some takeover) => do
+          let prefixOk ← failures.eqBytes
+            s!"{label}: the takeover carries the exact bytes read after the response head"
+            prefetched takeover.prefetched
+          let derivedHead := requestHeadWrite? request
+          let seenWrites ← carrier.writes.get
+          let requestWriteOk ←
+            match derivedHead with
+            | none => do
+                failures.add s!"{label}: Connection.start first writes the rendered request head"
+                  "the engine's start transition emitted no request-head write"
+                pure false
+            | some expected =>
+                failures.eqBytes
+                  s!"{label}: Connection.start first writes the rendered request head"
+                  expected (seenWrites[0]?.getD ByteArray.empty)
+          let readOk ←
+            match ← runSwitchEA e (Takeover.read? takeover) with
+            | .ok (some bytes) =>
+                failures.eqBytes
+                  s!"{label}: the takeover's raw read reaches the same live carrier"
+                  payload bytes
+            | .ok none => do
+                failures.add
+                  s!"{label}: the takeover's raw read reaches the same live carrier"
+                  "the raw read returned end of input instead of the scripted payload"
+                pure false
+            | .error error => do
+                failures.add
+                  s!"{label}: the takeover's raw read reaches the same live carrier"
+                  (toString error)
+                pure false
+          let writeOk ←
+            match ← runSwitchEA e (Takeover.write takeover rawWrite) with
+            | .ok () => pure true
+            | .error error => do
+                failures.add
+                  s!"{label}: the takeover's raw write reaches the same live carrier"
+                  (toString error)
+                pure false
+          let afterWrite ← carrier.writes.get
+          let writeRecorded ←
+            if afterWrite.size == 2 && afterWrite[1]? == some rawWrite then
+              pure true
+            else do
+              failures.add
+                s!"{label}: the scripted carrier records the request head then the raw write"
+                s!"recorded {afterWrite.size} writes: {String.intercalate "; " (afterWrite.toList.map describeBytes)}"
+              pure false
+          let openBeforeClose ← failures.eq
+            s!"{label}: the carrier stays open until the takeover closes it"
+            0 (← carrier.closes.get)
+          let streamClosedOk ←
+            match ← runSwitchEA e (Stream.close stream) with
+            | .ok () => pure true
+            | .error error => do
+                failures.add
+                  s!"{label}: closing the taken-over stream leaves the carrier to the handle"
+                  (toString error)
+                pure false
+          let noSecondClose ← failures.eq
+            s!"{label}: closing the taken-over stream does not release the carrier"
+            0 (← carrier.closes.get)
+          let bodyStopped ←
+            match ← runSwitchEA e (Stream.read? stream) with
+            | .ok none => pure true
+            | .ok (some piece) => do
+                let described :=
+                  match piece with
+                  | .data bytes => s!"data {describeBytes bytes}"
+                  | .trailers fields => s!"trailers {describeHeaders fields}"
+                failures.add
+                  s!"{label}: the original stream carries no HTTP body after takeover"
+                  s!"the stream returned a piece: {described}"
+                pure false
+            | .error error => do
+                failures.add
+                  s!"{label}: the original stream carries no HTTP body after takeover"
+                  (toString error)
+                pure false
+          let oneShot ←
+            match ← runSwitchEA e (Stream.takeover? stream) with
+            | .ok none => pure true
+            | .ok (some _) => do
+                failures.add s!"{label}: a second Stream.takeover? returns no handle"
+                  "the stream handed the carrier out twice"
+                pure false
+            | .error error => do
+                failures.add s!"{label}: a second Stream.takeover? returns no handle"
+                  (toString error)
+                pure false
+          let busyRefused ←
+            match (← runSwitchEA e (Connection.start connection request controls) :
+                Except Error (Except ConnectionError Stream)) with
+            | .ok (.error .busy) => pure true
+            | .ok (.error other) => do
+                failures.add
+                  s!"{label}: a second exchange on the connection is refused while the takeover holds it"
+                  s!"got {reprStr other}"
+                pure false
+            | .ok (.ok _) => do
+                failures.add
+                  s!"{label}: a second exchange on the connection is refused while the takeover holds it"
+                  "Connection.start returned a new stream"
+                pure false
+            | .error error => do
+                failures.add
+                  s!"{label}: a second exchange on the connection is refused while the takeover holds it"
+                  (toString error)
+                pure false
+          let noReuseWhileHeld ←
+            match ← runSwitchEA e (Connection.reusable? connection) with
+            | .ok false => pure true
+            | other => do
+                failures.add s!"{label}: the connection is not reusable while the takeover holds it"
+                  (reprStr other)
+                pure false
+          let closeOk ←
+            match ← runSwitchEA e (Takeover.close takeover) with
+            | .ok none => pure true
+            | .ok (some note) => do
+                failures.add s!"{label}: closing the takeover releases the carrier cleanly"
+                  (toString note)
+                pure false
+            | .error error => do
+                failures.add s!"{label}: closing the takeover releases the carrier cleanly"
+                  (toString error)
+                pure false
+          let closedOnce ← failures.eq
+            s!"{label}: closing the takeover releases the carrier exactly once"
+            1 (← carrier.closes.get)
+          let writesAfterClose ← carrier.writes.get
+          let closedRefused ←
+            match (← runSwitchEA e (Connection.start connection request controls) :
+                Except Error (Except ConnectionError Stream)) with
+            | .ok (.error (.notReusable detail)) =>
+                failures.eq
+                  s!"{label}: the closed connection refuses a later HTTP exchange"
+                  "the connection is closed" detail
+            | .ok (.error other) => do
+                failures.add
+                  s!"{label}: the closed connection refuses a later HTTP exchange"
+                  s!"got {reprStr other}"
+                pure false
+            | .ok (.ok _) => do
+                failures.add
+                  s!"{label}: the closed connection refuses a later HTTP exchange"
+                  "Connection.start returned a new stream"
+                pure false
+            | .error error => do
+                failures.add
+                  s!"{label}: the closed connection refuses a later HTTP exchange"
+                  (toString error)
+                pure false
+          let noRequestWriteAfterClose ← failures.eq
+            s!"{label}: the refused later exchange writes no request bytes"
+            2 writesAfterClose.size
+          let notReusable ←
+            match ← runSwitchEA e (Connection.reusable? connection) with
+            | .ok false => pure true
+            | other => do
+                failures.add s!"{label}: the released connection stays non-reusable"
+                  (reprStr other)
+                pure false
+          pure (headOk && prefixOk && requestWriteOk && readOk && writeOk && writeRecorded
+            && openBeforeClose && streamClosedOk && noSecondClose && bodyStopped && oneShot
+            && busyRefused && noReuseWhileHeld && closeOk && closedOnce && closedRefused
+            && noRequestWriteAfterClose && notReusable)
 
 /-! ## Pure decisions -/
 
@@ -1997,6 +2381,8 @@ def sessionCases : IO Bool := do
   ok := (← sessionRejectsZeroRetryBudgetBeforeTransportCase) && ok
   ok := (← sessionNormalizesAbsoluteLocationDotSegmentsCase) && ok
   ok := (← sessionNormalizesNetworkPathLocationDotSegmentsCase) && ok
+  let switchExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  ok := (← switchTakeoverCase switchExecutor) && ok
   pure ok
 
 /-- Every engine and policy case. -/
@@ -2014,6 +2400,7 @@ def run (fixtures : Fixtures) : IO Bool := do
   ok := (← retryCase) && ok
   ok := (← redirectCase) && ok
   ok := (← reuseCase) && ok
+  ok := (← w3EngineSwitchCase) && ok
   ok := (← sessionCases) && ok
   pure ok
 

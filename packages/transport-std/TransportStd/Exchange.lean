@@ -464,6 +464,8 @@ structure Exchange where
   private deadlineAt : Option Nat
   private state : IO.Ref Http.Engine.State
   private pending : IO.Ref (Array Http.Engine.Action)
+  /-- The exact bytes read after a switching response head, when the exchange ended at one. -/
+  private upgraded : IO.Ref (Option ByteArray)
   private finished : IO.Ref Bool
 
 /-- Why the adapter could not finish closing the carrier. This is not a response failure: a
@@ -778,6 +780,86 @@ private def writeBodySource (config : Config) (deadlineAt : Option Nat)
       | none =>
           writeChunkedBodySource config deadlineAt socket tls state inputEnded reader
 
+/-! ## Taking over an upgraded carrier -/
+
+/-- A carrier taken over after a switching response. The carrier is still open, and `prefetched` is
+every byte already read after the response head terminator, so it is the caller's first payload
+input. The carrier is transferred once: no further HTTP exchange may start on it, and the caller
+drives it with `read?`, `write`, and `close`. -/
+structure Takeover where
+  private mk ::
+  /-- The exact bytes read after the response head, the caller's first payload input. -/
+  prefetched : ByteArray
+  private connection : Connection
+  /-- The engine state the exchange ended in; a switched state makes a stop signal emit nothing
+  while still yielding the adapter's cancellation or deadline error. -/
+  private state : IO.Ref Http.Engine.State
+
+/-- Read one raw increment from a taken-over carrier through the exchange's own carrier read. The
+exchange deadline does not survive the handoff; the caller's cancellation handle still applies. -/
+private partial def readTakeover (takeover : Takeover) (fuel : Nat) :
+    IO (Except Error (Option ByteArray)) := do
+  if fuel = 0 then
+    pure (.error (.receiveFailed "the carrier made no read progress"))
+  else
+    let observed ←
+      match takeover.connection.tls with
+      | none =>
+          receiveRaw takeover.connection.socket takeover.connection.config none
+      | some session =>
+          readTlsPlaintext takeover.connection.socket session takeover.connection.config none
+            takeover.connection.inputEnded 4096
+    match observed with
+    | .error error => pure (.error error)
+    | .ok (.data bytes) =>
+        if bytes.isEmpty then
+          readTakeover takeover (fuel - 1)
+        else
+          pure (.ok (some bytes))
+    | .ok .endOfInput => pure (.ok none)
+    | .ok (.signal .cancel) => pure (.error .cancelled)
+    | .ok (.signal .deadline) => pure (.error .deadlineExpired)
+
+/-- Read raw bytes from a taken-over carrier. `none` is the peer's clean end of input. -/
+def Takeover.read? (takeover : Takeover) : IO (Except Error (Option ByteArray)) :=
+  readTakeover takeover 4096
+
+/-- Write raw bytes over a taken-over carrier, through the same plain-socket or TLS write the
+exchange used. -/
+def Takeover.write (takeover : Takeover) (bytes : ByteArray) : IO (Except Error Unit) :=
+  match takeover.connection.tls with
+  | none => sendBytes takeover.connection.socket #[bytes]
+  | some session =>
+      writeTls takeover.connection.socket session takeover.connection.config none
+        takeover.state takeover.connection.inputEnded bytes 0 4096
+
+/-- Close the taken-over carrier once, releasing the exchange's claim and returning the carrier's
+close note. Repeated calls leave an already-closed carrier alone. -/
+def Takeover.close (takeover : Takeover) : IO (Option Error) := do
+  closeConnection takeover.connection
+  takeover.connection.releaseClaim
+  takeover.connection.closeNote.get
+
+/-- Take over the carrier of an exchange whose response switched protocols. Call it after the
+`Event.head` for the `101` and before any other `nextEvent`: the pending
+`Http.Engine.Action.switchProtocols` transfers the still-open carrier with the exact prefetched
+suffix. After this call, `nextEvent` reports `none` and the carrier cannot carry another HTTP
+exchange. Only the first call returns a handle; later calls return `none`. -/
+def Exchange.takeover? (exchange : Exchange) : IO (Option Takeover) := do
+  match ← exchange.upgraded.get with
+  | some prefetched => do
+      exchange.upgraded.set none
+      exchange.finished.set true
+      pure (some { prefetched, connection := exchange.connection, state := exchange.state })
+  | none => do
+      let pending ← exchange.pending.get
+      match (pending[0]? : Option Http.Engine.Action) with
+      | some (.switchProtocols prefetched) => do
+          exchange.pending.set #[]
+          exchange.finished.set true
+          pure (some { prefetched, connection := exchange.connection, state := exchange.state })
+      | _ => pure none
+
 /-- Adopt one engine transition: remember its state and queue its actions in order. -/
 private def adopt (exchange : Exchange) (transition : Http.Engine.Transition) : IO Unit := do
   exchange.state.set transition.state
@@ -967,9 +1049,10 @@ private def startFrom (connection : Connection) (request : Request)
       return .error error
   | .ok () => do
       let pending ← IO.mkRef (#[] : Array Http.Engine.Action)
+      let upgraded ← IO.mkRef (none : Option ByteArray)
       let finished ← IO.mkRef false
       pure (.ok {
-        connection, connectionMode, deadlineAt, state, pending, finished })
+        connection, connectionMode, deadlineAt, state, pending, upgraded, finished })
 
 /-- Open a carrier for `request`'s origin without starting an exchange. The request is rendered
 first, so an unrenderable request fails before a socket is made; the `https` handshake verifies
@@ -1064,6 +1147,10 @@ so the carrier's reuse disposition is recorded before the engine's completion cl
 A keep-alive exchange that leaves the carrier reusable keeps it open for `Connection.start`; every
 other completion closes it.
 
+A `101` response ends at its head. After that `Event.head`, `Exchange.takeover?` transfers the
+still-open carrier with the bytes already read; a `nextEvent` that reaches the switch first ends
+the exchange with `none` and keeps the carrier available to `takeover?` alone.
+
 `exchange` writes the request actions emitted by `Http.Engine.start` before returning an exchange.
 `Http.Engine.step` does not emit request-write actions. -/
 def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
@@ -1094,6 +1181,11 @@ def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
             finishCarrier exchange
             exchange.finished.set true
             outcome := .ok (some .complete)
+            done := true
+        | .switchProtocols prefetched =>
+            exchange.upgraded.set (some prefetched)
+            exchange.finished.set true
+            outcome := .ok none
             done := true
         | .fail failure =>
             closeConnection exchange.connection

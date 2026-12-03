@@ -93,6 +93,7 @@ def describeAction : Action → String
   | .bodyChunk bytes => s!"bodyChunk {describeBytes bytes}"
   | .trailers fields => s!"trailers {describeHeaders fields}"
   | .complete => "complete"
+  | .switchProtocols prefetched => s!"switchProtocols {describeBytes prefetched}"
   | .fail failure => s!"fail {reprStr failure}"
 
 def describeActions (actions : Array Action) : String :=
@@ -217,6 +218,31 @@ def headResponse : ByteArray :=
 
 def interimThenFinal : ByteArray :=
   utf8 "HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyz"
+
+/-- A clean `101 Switching Protocols`: no `Content-Length` and no `Transfer-Encoding`, so the
+exchange ends at the head and the live carrier passes to the caller. -/
+def switchHeadBytes : ByteArray :=
+  utf8 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+
+/-- The bytes already read after the switch head. They are not valid UTF-8 and are not a response
+body, so only the exact byte-for-byte handoff satisfies the comparison. -/
+def switchPrefix : ByteArray :=
+  ByteArray.mk #[0x00, 0x81, 0xFE, 0xFF, 0x0D, 0x0A, 0x7F]
+
+def switchResponse : ByteArray := switchHeadBytes ++ switchPrefix
+
+def switchWithContentLengthBad : ByteArray :=
+  utf8 "HTTP/1.1 101 Switching Protocols\r\nContent-Length: bad\r\n\r\n"
+
+def switchWithTransferEncoding : ByteArray :=
+  utf8 "HTTP/1.1 101 Switching Protocols\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+def switchWithBothFramingFields : ByteArray :=
+  utf8 "HTTP/1.1 101 Switching Protocols\r\nContent-Length: bad\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+/-- A non-101 response with the same malformed length keeps the body-decoder's own refusal. -/
+def nonSwitchContentLengthBad : ByteArray :=
+  utf8 "HTTP/1.1 200 OK\r\nContent-Length: bad\r\n\r\n"
 
 /-- Build the expected final response head from the public `Header.of?` constructor, so a
 fixture header cannot disagree with the value the parser would produce. -/
@@ -904,6 +930,84 @@ def checkFramingPaths : IO Bool := do
     defaultLimits getRequest zeroLengthResponse zeroHead ByteArray.empty #[]
   pure (a && b && c && d && e && f && g && h)
 
+/-! ## A 101 upgrade switches at the head -/
+
+/-- The clean switch: a `101` with neither framing field delivers its final head and then exactly
+one terminal switch action whose payload is every byte already read after the head terminator. No
+body chunk, trailer section, or normal completion follows, and the switched exchange emits nothing
+on later input. The whole response arrives in one receipt, so the payload is bound to the bytes
+after the terminator rather than to a later read. -/
+def checkCleanSwitch : IO Bool := do
+  let some switchHead ← expectResponse "101 switch head" 101
+      #[("Upgrade", "websocket"), ("Connection", "Upgrade")]
+    | pure false
+  let started := start defaultLimits getRequest
+  let a ← checkEq "start leaves the exchange receiving before the 101"
+    Mode.receiving started.state.mode
+  let (actions, final) := driveFrom started.state [.received switchResponse]
+  let b ← checkActions
+    "a clean 101 delivers its head then one switch carrying the exact already-read suffix"
+    #[.responseHead switchHead, .switchProtocols switchPrefix] actions
+  let c ← checkEq "a switched exchange ends in switched mode" Mode.switched final.mode
+  let d ← checkNoBodyChunks "a clean 101 emits no body chunk" actions
+  let e ← checkActions "a clean 101 emits no trailer section" #[]
+    (actions.filter fun action =>
+      match action with
+      | .trailers _ => true
+      | _ => false)
+  let f ← checkActions "a clean 101 emits no normal completion" #[]
+    (actions.filter fun action => action == .complete)
+  let g ← checkEq "a switched exchange retains no delivered head"
+    (none : Option ResponseHead) final.decoder.head?
+  let h ← checkEqBytes "a switched exchange retains no response bytes"
+    ByteArray.empty final.decoder.retainedHead
+  let (laterActions, afterLater) := driveFrom final
+    [.received (utf8 "later"), .endOfInput, .deadline, .cancel]
+  let i ← checkActions "a switched exchange emits nothing on later input" #[] laterActions
+  let j ← checkEq "later input leaves the switched mode unchanged" Mode.switched afterLater.mode
+
+  -- The payload is the empty suffix when the receipt ends at the head terminator.
+  let (emptyActions, emptyFinal) := driveFrom started.state [.received switchHeadBytes]
+  let k ← checkActions
+    "a clean 101 with no bytes after the head switches on the empty suffix"
+    #[.responseHead switchHead, .switchProtocols ByteArray.empty] emptyActions
+  let l ← checkEq "an empty-suffix switch ends in switched mode" Mode.switched emptyFinal.mode
+  pure (a && b && c && d && e && f && g && h && i && j && k && l)
+
+/-- A final `101` carrying `Content-Length`, `Transfer-Encoding`, or both is a protocol violation:
+each fails with exactly the typed switch refusal, yields no head and no switch, and ends failed. A
+non-101 response with the same malformed length is the control that the decoder's own
+`invalidContentLength` refusal is unchanged. -/
+def checkSwitchFramingRefusals : IO Bool := do
+  let refusals : Array (String × ByteArray) :=
+    #[("Content-Length", switchWithContentLengthBad),
+      ("Transfer-Encoding", switchWithTransferEncoding),
+      ("Content-Length and Transfer-Encoding", switchWithBothFramingFields)]
+  let expected : Array Action := #[.fail (.wire .unsupportedProtocolSwitch)]
+  let expectedMode := Mode.failed (.wire .unsupportedProtocolSwitch)
+  let mut allRefused := true
+  for entry in refusals do
+    let label := entry.1
+    let (actions, final) :=
+      driveFrom (start defaultLimits getRequest).state [.received entry.2]
+    let refusedActions ← checkActions
+      s!"a 101 carrying {label} fails with exactly the typed switch refusal and no head or switch"
+      expected actions
+    let refusedMode ← checkEq
+      s!"a 101 carrying {label} leaves the exchange failed with that refusal"
+      expectedMode final.mode
+    allRefused := (refusedActions && refusedMode) && allRefused
+  let (controlActions, controlFinal) :=
+    driveFrom (start defaultLimits getRequest).state [.received nonSwitchContentLengthBad]
+  let expectedControl : Array Action := #[.fail (.wire (.invalidContentLength "bad"))]
+  let controlOk ← checkActions
+    "a non-101 response with Content-Length bad keeps the existing invalidContentLength refusal"
+    expectedControl controlActions
+  let controlMode ← checkEq
+    "the non-101 invalid Content-Length failure leaves the exchange failed"
+    (.failed (.wire (.invalidContentLength "bad"))) controlFinal.mode
+  pure (allRefused && controlOk && controlMode)
+
 /-! ## Every two-part byte cut -/
 
 def checkAllSplits : IO Bool := do
@@ -1290,6 +1394,8 @@ def main : IO Unit := do
   allOk := (← checkResponseActionOrder) && allOk
   allOk := (← checkChunksFollowReceipts) && allOk
   allOk := (← checkFramingPaths) && allOk
+  allOk := (← checkCleanSwitch) && allOk
+  allOk := (← checkSwitchFramingRefusals) && allOk
   allOk := (← checkAllSplits) && allOk
   allOk := (← checkEofAndSignals) && allOk
   allOk := (← checkTruncationEveryPrefix) && allOk
