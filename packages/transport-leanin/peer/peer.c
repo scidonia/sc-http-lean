@@ -13,6 +13,10 @@
  *             closes; print CLOSED after the FIN as telemetry only (the check observes release
  *             through the close call's own completion and never reads this line)
  *   stall     read the request, print READY, then block until the client closes
+ *   trickle   send a 200 response head with Content-Length 5, print READY, then release one body
+ *             byte per line read from standard input, so a caller holding the injected clock alone
+ *             decides at which instants `a`, `b`, `c`, `d`, and `e` arrive; after the fifth byte it
+ *             reads until the client closes
  *   request-head  report the accepted carrier and the actual request head, send a fixed-length
  *                 response with no Connection field, then drain and count the carrier through EOF
  *   reuse     one carrier carries two sequential requests, each answered with a fixed-length
@@ -64,7 +68,7 @@
  * must be `localhost`; the peer still listens on 127.0.0.1.
  *
  * Usage:
- *   peer normal|chunked|close|hold|stall|request-head|reuse|reuse-close-header|reuse-close-delimited|guard|hold-count|declared-body [--accept-log <path>]
+ *   peer normal|chunked|close|hold|stall|trickle|request-head|reuse|reuse-close-header|reuse-close-delimited|guard|hold-count|declared-body [--accept-log <path>]
  *   peer declared-body-client <port>
  *   peer tls|tls-close|tls-truncated|tls-stall|tls-alpn-h1|tls-alpn-h2|tls-alpn-first
  *        --cert <pem> --key <pem> [--accept-log <path>]
@@ -322,6 +326,30 @@ static int serve_plain(int client, const char *mode) {
     printf("READY\n");
     fflush(stdout);
     while (recv(client, discard, sizeof discard, 0) > 0) {
+    }
+    return 0;
+  }
+  if (strcmp(mode, "trickle") == 0) {
+    static const char reply[] =
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n";
+    static const unsigned char body[] = {'a', 'b', 'c', 'd', 'e'};
+    if (send_all(client, reply, sizeof(reply) - 1) != 0)
+      return -1;
+    printf("READY\n");
+    fflush(stdout);
+    for (size_t index = 0; index < sizeof body; ++index) {
+      char command[64];
+      /* The caller's clock, not this process, decides the instants: one line releases the next
+       * body byte. A caller that has failed and closed the carrier leaves this at EOF. */
+      if (fgets(command, sizeof command, stdin) == NULL)
+        return 0;
+      if (send_all(client, &body[index], 1) != 0)
+        return -1;
+    }
+    {
+      unsigned char discard[256];
+      while (recv(client, discard, sizeof discard, 0) > 0) {
+      }
     }
     return 0;
   }
@@ -1175,7 +1203,7 @@ static int serve_tls(int client, const char *mode, const char *cert, const char 
 int main(int argc, char **argv) {
   if (argc < 2) {
     fprintf(stderr,
-            "usage: %s normal|chunked|close|hold|stall|tls|tls-close|tls-truncated|tls-stall|"
+            "usage: %s normal|chunked|close|hold|stall|trickle|tls|tls-close|tls-truncated|tls-stall|"
             "tls-alpn-h1|tls-alpn-h2|tls-alpn-first [--cert pem --key pem] [--accept-log path]\n"
             "       %s declared-body-client <port>\n",
             argv[0], argv[0]);

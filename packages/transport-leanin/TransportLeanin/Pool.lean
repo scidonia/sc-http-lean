@@ -16,8 +16,8 @@
   `Takeover.close` before the head is returned.
 
   Every carrier operation runs as `EAsync` on the caller's executor, and every exchange gets its
-  own `Controls`, so a later exchange is not bound to the stop token or read bound of an earlier
-  one.
+  own `Controls`, so a later exchange is not bound to the stop token, read bound, or absolute
+  deadline of an earlier one.
 
   The module is imported directly by a caller that wants pooling; it is not re-exported from the
   package root, so the one-shot `openStream` route and its documented behaviour stay the

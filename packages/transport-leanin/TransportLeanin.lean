@@ -10,16 +10,25 @@ head and body, and returns a live `Stream` once the final response head has arri
 `Stream.response`; `Stream.read?` delivers body chunks and the trailer section in engine order and
 `none` after completion. The body is never assembled here.
 
-The caller's `Controls.hooks` and `Controls.clock` carry every carrier read, and
-`Controls.readDeadline` is that read's relative bound — not a total exchange budget. The stop token
-and an expired read bound are fed to the engine as its `.cancel` and `.deadline` inputs, so a
-cancellation, an expired bound, and a peer close remain distinct typed outcomes. For TLS, a raw
-transport end is reported with `Tls.Session.inputEof`; only the session's clean `close_notify` end
-reaches the engine as `.endOfInput`, and `.truncated` is a TLS failure. The ALPN offer preserves
-`Config.tlsAlpn`'s order and only `none` or `http/1.1` is accepted after the handshake, so another
-negotiated selection is `Error.unsupportedAlpn` before any request byte is written. An `https`
-exchange with `recvChunkSize == 0` is `Error.invalidRecvChunkSize` before any connect or request
-effect.
+The caller's `Controls.hooks` and `Controls.clock` carry every carrier read. `Controls.readDeadline`
+is that read's relative bound; `Controls.deadlineAt` is a separate absolute instant on the same
+clock, so a peer that trickles inside every per-read bound still fails once the exchange reaches
+it. Each read is bounded by the floored whole-millisecond remainder of the time left before the
+instant, a boundary already at or past it fails without starting, and a successful carrier read
+re-reads the clock and returns the typed deadline instead of its bytes when the instant has been
+reached, because buffered readiness can win the carrier's race. The same check precedes delivery of
+buffered pieces, so a late byte is not returned. The stop token, an expired
+relative bound, and the absolute deadline are fed to the engine as its `.cancel` and `.deadline`
+inputs, so a cancellation, an expired bound, and a peer close remain distinct typed outcomes.
+`deadlineAt` also reduces the connect timeout and bounds TLS protocol-input waits; the pinned
+connect API measures that timeout on the live clock, so under `Clock.live` the reduced timeout
+bounds the connect, while an injected clock cannot interrupt an in-flight TCP/DNS connect at the
+injected instant. For TLS, a raw transport end is reported with `Tls.Session.inputEof`; only the
+session's clean `close_notify` end reaches the engine as `.endOfInput`, and `.truncated` is a TLS
+failure. The ALPN offer preserves `Config.tlsAlpn`'s order and only `none` or `http/1.1` is
+accepted after the handshake, so another negotiated selection is `Error.unsupportedAlpn` before any
+request byte is written. An `https` exchange with `recvChunkSize == 0` is
+`Error.invalidRecvChunkSize` before any connect or request effect.
 
 The formal seam between carrier observations and engine inputs is `TransportLeanin.ReadSignal` in
 `TransportLeanin/Refinement.lean`, which imports only the pure HTTP package.
