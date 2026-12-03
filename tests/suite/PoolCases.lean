@@ -28,6 +28,8 @@ import Http.Session.Pool
 import Http.Wire.Types
 import PoolPeer
 import SuiteReport
+import TransportLeanin.Pool
+import TransportStd.Pool
 
 namespace SuitePool
 
@@ -104,6 +106,17 @@ structure ReleaseClockLane where
   closed : IO (Array Nat)
   clockReads : IO Nat
 
+/-- One adapter's pooled streaming lane. Both operations share one idle bucket, so a case can
+send a streamed exchange and a buffered exchange through the same pool and observe the carrier
+the pool releases between them. -/
+structure StreamLane (Error : Type) where
+  /-- Start one streamed exchange through the adapter's public pool. -/
+  sendStream : Request → IO (Except Error (Http.Session.Pool.Stream Error))
+  /-- Carry one buffered exchange through the same pool. -/
+  send : Request → IO (Except Error Response)
+  /-- How many close failures the pool's configured sink has observed for this lane. -/
+  closeFailureCount : IO Nat
+
 /-- One native adapter route: its row label, a factory for a fresh pooled transport, and a
 declared capability gap for the concurrency case when the adapter's public surface cannot
 observe it. -/
@@ -119,6 +132,9 @@ structure Routes (Error : Type) where
   per-call submit-and-await bridge for independent callers. The sequential cases and `POOL5`'s
   eligible control stay asserted. -/
   concurrentGap : Option String := none
+  /-- A fresh pooled streaming lane for this adapter. Absent means a streamed case reports a
+  named `GAP` for this route instead of passing. -/
+  stream? : Option (IO (StreamLane Error)) := none
 
 /-- One adapter's `POOL2k` lanes: the fake-veto transport and the native eligible control. -/
 structure VetoRoutes (Error : Type) where
@@ -1446,5 +1462,678 @@ def w3NoReuseCase : IO Bool :=
     pure (firstRel && secondRel && upgradeRel && afterRel && controlsOk && upgradeOk &&
       afterOk && firstCarrier && secondCarrier && upgradeCarrier && closedOnce && acquiredOk &&
       different && afterCarrier)
+
+/-! ## Pooled streamed responses -/
+
+/-- One stream piece in the comparable form the pooled-stream cases assert: the kind, the raw
+body bytes when the piece carried data, and the trailing fields in wire order. -/
+private structure StreamPieceView where
+  kind : String
+  body : Option ByteArray
+  fields : Array (String × String)
+deriving BEq
+
+/-- Print a data piece by its octet count rather than its contents, so a failure names the
+piece shape without dumping a 131072-byte body. -/
+private instance : Repr StreamPieceView where
+  reprPrec view precedence :=
+    match view.body with
+    | some bytes => Repr.reprPrec (view.kind, bytes.size, view.fields) precedence
+    | none => Repr.reprPrec (view.kind, view.fields) precedence
+
+private def StreamPieceView.ofPiece (piece : Http.StreamPiece) : StreamPieceView :=
+  match piece with
+  | .data bytes =>
+      { kind := "data"
+        body := some bytes
+        fields := #[] }
+  | .trailers headers =>
+      { kind := "trailers"
+        body := none
+        fields := headers.map fun header => (header.name, header.value) }
+
+/-- Pull every piece of a pooled stream until it reports completion, collecting the pieces in
+arrival order. A typed adapter failure is recorded as a failed assertion and ends the pull. -/
+private def pullStreamPieces {Error : Type} [Repr Error] (failures : Failures) (label : String)
+    (stream : Http.Session.Pool.Stream Error) : IO (Array StreamPieceView) := do
+  let mut pieces := (#[] : Array StreamPieceView)
+  let mut done := false
+  while !done do
+    match ← Http.Session.Pool.Stream.read? stream with
+    | .ok none => done := true
+    | .ok (some piece) => pieces := pieces.push (StreamPieceView.ofPiece piece)
+    | .error error => do
+        failures.add label s!"the stream read failed: {reprStr error}"
+        done := true
+  pure pieces
+
+/-- Assert one buffered exchange taken directly from an adapter lane returned the fixed `hello`
+response. The lane reports the adapter's own error type rather than the session's `Failure`, so
+the response is checked here instead of through the session-level helper. -/
+private def checkBufferedFixed {Error : Type} [Repr Error] (failures : Failures)
+    (label : String) (result : Except Error Response) : IO Bool :=
+  match result with
+  | .error error => do
+      failures.add label s!"the buffered exchange failed: {reprStr error}"
+      pure false
+  | .ok response => do
+      let status ← failures.eq (label ++ ": status") 200 response.status.code
+      let body ← failures.eqBytes (label ++ ": body") "hello".toUTF8 response.body
+      let length ← failures.eq (label ++ ": content-length") (some "5")
+        (headerValue? response.headers "Content-Length")
+      pure (status && body && length)
+
+/-- The body the temporary peer serves for `/chunked`: 131072 bytes, twice the adapters'
+default 65536-byte read bound, so one socket read can never carry the whole body. -/
+private def chunkedBody : String :=
+  String.join (List.replicate 8192 "0123456789abcdef")
+
+/-- The trailing fields the temporary peer sends after the terminal chunk. -/
+private def chunkedTrailerFields : Array (String × String) := #[("X-Trace", "yes")]
+
+/-- The one-chunk-plus-trailer response the temporary peer serves for `/chunked`. The body is a
+single HTTP chunk, so the number of data pieces the caller sees is not the number of transfer
+chunks: each adapter emits data per decoded input increment. -/
+private def chunkedWithTrailers : String :=
+  let size := String.ofList (Nat.toDigits 16 chunkedBody.utf8ByteSize)
+  let names := String.intercalate ", " (chunkedTrailerFields.map (·.1)).toList
+  let fields := String.join ((chunkedTrailerFields.map fun (name, value) =>
+    s!"{name}: {value}\r\n").toList)
+  "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n" ++
+    s!"Trailer: {names}\r\n\r\n" ++ size ++ "\r\n" ++ chunkedBody ++ "\r\n0\r\n" ++
+    fields ++ "\r\n"
+
+/-- Start the tracked pool peer from a temporary fixture root that copies the peer source and the
+fixed response and replaces `/chunked` with `chunkedWithTrailers`, run `body`, and always stop the
+peer and remove the root. -/
+private def withChunkedPeer {α : Type} (body : PoolPeer.Peer → IO α) : IO α := do
+  let tracked ← PoolPeer.locateFixtures
+  let sourceRoot ← IO.FS.createTempDir
+  let started ← IO.mkRef (none : Option PoolPeer.Peer)
+  let removeRoot : IO Unit := do
+    try IO.FS.removeDirAll sourceRoot catch _ => pure ()
+  let stopStarted : IO (Option IO.Error) := do
+    match ← started.get with
+    | some peer => do
+        started.set none
+        match ← SuitePeer.attempt peer.stop with
+        | .ok () => pure none
+        | .error error => pure (some error)
+    | none => pure none
+  let finish (primary : Except IO.Error α) : IO α := do
+    let stopError ← stopStarted
+    removeRoot
+    match primary with
+    | .ok value =>
+        match stopError with
+        | some error => throw (IO.userError s!"pool peer cleanup failed: {error}")
+        | none => pure value
+    | .error error =>
+        match stopError with
+        | some stopError =>
+            throw (IO.userError s!"{error}; pool peer cleanup failed: {stopError}")
+        | none => throw error
+  let primary : Except IO.Error α ←
+    try
+      IO.FS.writeFile (sourceRoot / "pool-peer.c")
+        (← IO.FS.readFile (tracked / "pool-peer.c"))
+      IO.FS.createDirAll (sourceRoot / "pool-responses")
+      IO.FS.writeFile (sourceRoot / "pool-responses" / "fixed.http")
+        (← IO.FS.readFile (tracked / "pool-responses" / "fixed.http"))
+      IO.FS.writeFile (sourceRoot / "pool-responses" / "chunked.http") chunkedWithTrailers
+      let peer ← PoolPeer.start sourceRoot
+      started.set (some peer)
+      pure (.ok (← body peer))
+    catch error => pure (.error error)
+  finish primary
+
+/-- The package-local WebSocket peer source, found from the suite directory or the repository
+root. -/
+private def locatePackagePeer : IO System.FilePath := do
+  let cwd ← IO.currentDir
+  let candidates : Array System.FilePath := #[
+    cwd / ".." / ".." / "packages" / "websocket-leanin" / "peer" / "peer.c",
+    cwd / "packages" / "websocket-leanin" / "peer" / "peer.c"]
+  let mut found : Option System.FilePath := none
+  for candidate in candidates do
+    if (← System.FilePath.pathExists candidate) then
+      if found.isNone then
+        found := some candidate
+  match found with
+  | some source => pure source
+  | none =>
+      throw (IO.userError
+        s!"the package peer source was not found from {cwd}; run the suite from tests/suite")
+
+/-- Compile the tracked package peer, start it in `disconnect`, and run `body` with its port. The
+mode sends a valid `101` and a truncated WebSocket frame, then closes the carrier. The peer and
+the temporary build directory are removed on every path. -/
+private def withDisconnectPeer {α : Type} (body : Nat → IO α) : IO α := do
+  let source ← locatePackagePeer
+  let tempDir ← IO.FS.createTempDir
+  let executable := tempDir / "websocket-leanin-peer"
+  let removeTemp : IO Unit := do
+    try IO.FS.removeDirAll tempDir catch _ => pure ()
+  let compiled ←
+    try
+      IO.Process.output {
+        cmd := "cc"
+        args := #["-O2", "-std=c11", "-Wall", "-Wextra",
+          "-o", executable.toString, source.toString, "-lssl", "-lcrypto"] }
+    catch error => do
+      removeTemp
+      throw (IO.userError s!"cc could not be started for the package peer: {error}")
+  if compiled.exitCode != 0 then do
+    removeTemp
+    throw (IO.userError
+      s!"cc failed to build the package peer: {compiled.stderr.trimAscii.toString}")
+  let child ←
+    try
+      IO.Process.spawn {
+        cmd := executable.toString
+        args := #["disconnect"]
+        stdin := .null
+        stdout := .piped
+        stderr := .piped }
+    catch error => do
+      removeTemp
+      throw (IO.userError s!"the package peer could not be started: {error}")
+  let stopped ← IO.mkRef false
+  let stop : IO Unit := do
+    let already ← stopped.modifyGet fun current => (current, true)
+    unless already do
+      try child.kill catch _ => pure ()
+      try
+        let _ ← child.wait
+        pure ()
+      catch _ => pure ()
+      removeTemp
+  let primary : Except IO.Error α ←
+    try
+      let line ← SuitePeer.readLineFrom child.stdout 128
+      let text := line.trimAscii.toString
+      let port? : Option Nat :=
+        if text.startsWith "PORT " then (text.drop 5).toString.toNat? else none
+      match port? with
+      | some port => pure (.ok (← body port))
+      | none =>
+          throw (IO.userError
+            s!"the package peer printed {reprStr text} instead of a port line")
+    catch error => pure (.error error)
+  stop
+  match primary with
+  | .ok value => pure value
+  | .error error => throw error
+
+/-- A valid WebSocket Upgrade request: the caller's `Upgrade` field and a `Sec-WebSocket-Key` the
+peer validates before sending `101`. -/
+private def websocketUpgradeRequest (port : Nat) (path : String) : IO Request := do
+  let upgrade ←
+    match Header.of? "Upgrade" "websocket" with
+    | .ok header => pure header
+    | .error error =>
+        throw (IO.userError s!"the Upgrade header is invalid: {reprStr error}")
+  let key ←
+    match Header.of? "Sec-WebSocket-Key" "dGhlIHNhbXBsZSBub25jZQ==" with
+    | .ok header => pure header
+    | .error error =>
+        throw (IO.userError s!"the Sec-WebSocket-Key header is invalid: {reprStr error}")
+  pure {
+    method := .get
+    url := {
+      scheme := "http"
+      host := "127.0.0.1"
+      port := some port
+      path }
+    headers := #[upgrade, key] }
+
+/-- `POOL6`: a caller sends one buffered `/fixed` exchange and then reads one streamed `/chunked`
+response through the same public pool. The `/chunked` body is one 131072-byte HTTP chunk, larger
+than either adapter's default read bound, followed by one trailing field. Both requests must
+arrive on the same accept, in order; the caller must receive at least two data pieces whose
+concatenation is exactly the whole body, then the fixture's trailing fields after all data. A
+data-piece boundary follows a decoded input increment, not an HTTP transfer chunk. -/
+def pool6 {Error : Type} [Repr Error] (label : String) (lane : StreamLane Error) : IO Bool :=
+  let name := s!"POOL6-{label}"
+  runCase name fun failures => do
+    withChunkedPeer fun peer => do
+      let prelude ← lane.send (requestFor peer.port "/fixed")
+      let preludeOk ← checkBufferedFixed failures
+        (name ++ ": the buffered prelude") prelude
+      match ← lane.sendStream (requestFor peer.port "/chunked") with
+      | .error error => do
+          failures.add (name ++ ": the public streamed exchange starts") (reprStr error)
+          pure false
+      | .ok stream => do
+          let headOk ← failures.eq (name ++ ": the streamed head is 200")
+            200 stream.head.status.code
+          let pieces ← pullStreamPieces failures (name ++ ": the stream completes") stream
+          let dataPieces := pieces.filter fun piece => piece.kind == "data"
+          let trailerPieces := pieces.filter fun piece => piece.kind == "trailers"
+          let dataBytes := (dataPieces.filterMap (·.body)).foldl (· ++ ·) .empty
+          let countOk ← failures.true
+            (name ++ ": the body arrives in more than one data piece")
+            (dataPieces.size >= 2)
+          let bodyOk ← failures.eqBytes
+            (name ++ ": the concatenated data is the whole 131072-byte body")
+            chunkedBody.toUTF8 dataBytes
+          let lastPiece :=
+            pieces.back? |>.getD { kind := "", body := none, fields := #[] }
+          let fieldsOk ← failures.eq
+            (name ++ ": one trailer section carries the fixture's fields after all data")
+            (some chunkedTrailerFields)
+            (if trailerPieces.size == 1 && lastPiece.kind == "trailers" then
+              some lastPiece.fields
+            else
+              none)
+          let events ← peer.waitFor fun seen => (requestRecords seen).size >= 2
+          let bound ← expectSingleAcceptTwoRequests failures
+            (name ++ ": the buffered and streamed requests share one accept")
+            events "/fixed" "/chunked"
+          pure (preludeOk && headOk && countOk && bodyOk && fieldsOk && bound)
+
+/-- `POOL7`: a streamed exchange read through completion leaves its carrier reusable. A buffered
+exchange on the same pool must then reach the peer on the same accept. -/
+def pool7 {Error : Type} [Repr Error] (label : String) (lane : StreamLane Error) : IO Bool :=
+  let name := s!"POOL7-{label}"
+  runCase name fun failures => do
+    withChunkedPeer fun peer => do
+      match ← lane.sendStream (requestFor peer.port "/chunked") with
+      | .error error => do
+          failures.add (name ++ ": the public streamed exchange starts") (reprStr error)
+          pure false
+      | .ok stream => do
+          let headOk ← failures.eq (name ++ ": the streamed head is 200")
+            200 stream.head.status.code
+          let pieces ← pullStreamPieces failures (name ++ ": the stream completes") stream
+          let dataBytes :=
+            (pieces.filterMap (·.body)).foldl (· ++ ·) .empty
+          let bodyOk ← failures.eqBytes
+            (name ++ ": the streamed response completed with the whole body")
+            chunkedBody.toUTF8 dataBytes
+          let second ← lane.send (requestFor peer.port "/fixed")
+          let secondOk ← checkBufferedFixed failures (name ++ ": the buffered response completes") second
+          let events ← peer.waitFor fun seen =>
+            (requestRecords seen).any fun (_, _, target) => target == "/fixed"
+          let reuseOk ← expectSingleAcceptTwoRequests failures name events "/chunked" "/fixed"
+          pure (headOk && bodyOk && secondOk && reuseOk)
+
+/-- `POOL-buffered-<label>`: the buffered exchange path over a stream-capable pooled route still
+returns the whole response. `/chunked`'s 131072-byte body arrives in one `Response`, so enabling
+the optional streamed route did not change what a buffered caller observes. -/
+def bufferedCompatibility {Error : Type} [Repr Error] (label : String)
+    (lane : StreamLane Error) : IO Bool :=
+  let name := s!"POOL-buffered-{label}"
+  runCase name fun failures => do
+    withChunkedPeer fun peer => do
+      match ← lane.send (requestFor peer.port "/chunked") with
+      | .error error => do
+          failures.add (name ++ ": the buffered exchange completes") (reprStr error)
+          pure false
+      | .ok response => do
+          let statusOk ← failures.eq (name ++ ": status") 200 response.status.code
+          let bodyOk ← failures.eqBytes (name ++ ": whole body")
+            chunkedBody.toUTF8 response.body
+          let codingOk ← failures.eq (name ++ ": transfer-encoding") (some "chunked")
+            (headerValue? response.headers "Transfer-Encoding")
+          pure (statusOk && bodyOk && codingOk)
+
+/-- The shared body of `POOL8` and `POOL9`: one data piece is read from a streamed `/chunked`
+response and the public `close` abandons it; a later buffered `/fixed` exchange must use a
+different accept, and abandoning the exchange must report no close failure through the sink. -/
+private def streamAbandonClose {Error : Type} [Repr Error] (name label : String)
+    (lane : StreamLane Error) : IO Bool :=
+  runCase name fun failures => do
+    withChunkedPeer fun peer => do
+      let failuresBefore ← lane.closeFailureCount
+      match ← lane.sendStream (requestFor peer.port "/chunked") with
+      | .error error => do
+          failures.add (label ++ ": the public streamed exchange starts") (reprStr error)
+          pure false
+      | .ok stream => do
+          let headOk ← failures.eq (label ++ ": the streamed head is 200")
+            200 stream.head.status.code
+          let firstOk ←
+            match ← Http.Session.Pool.Stream.read? stream with
+            | .ok (some (.data _)) => pure true
+            | .ok (some (.trailers _)) => do
+                failures.add (label ++ ": the first piece is a body data piece")
+                  "the stream delivered the trailer section first"
+                pure false
+            | .ok none => do
+                failures.add (label ++ ": the first piece is a body data piece")
+                  "the stream completed before a data piece"
+                pure false
+            | .error error => do
+                failures.add (label ++ ": the first piece is a body data piece")
+                  s!"the stream read failed: {reprStr error}"
+                pure false
+          let closed ←
+            try
+              Http.Session.Pool.Stream.close stream
+              pure true
+            catch error => do
+              failures.add (label ++ ": the public close completes") (toString error)
+              pure false
+          let failuresAfter ← lane.closeFailureCount
+          let cleanOk ← failures.eq
+            (label ++ ": abandoning the streamed exchange reports no close failure")
+            0 (failuresAfter - failuresBefore)
+          let second ← lane.send (requestFor peer.port "/fixed")
+          let secondOk ← checkBufferedFixed failures
+            (label ++ ": the later buffered response completes") second
+          let events ← peer.waitFor fun seen => (requestRecords seen).size >= 2
+          let distinctOk ← expectDistinctAccepts failures label events "/chunked" "/fixed"
+          pure (headOk && firstOk && closed && secondOk && distinctOk && cleanOk)
+
+/-- `POOL8`: the `Std.Async` lane abandons a partially read streamed exchange, the later buffered
+exchange uses a different accept, and the abandoned carrier's close is clean. `Std.Async` has no
+full client-socket close, so the caller-visible close of an abandoned stream can be deferred and
+its socket resources may be finalized later; this case asserts the pool opens a new accept and
+reports no close failure, not that the abandoned socket is physically finalized. -/
+def pool8 {Error : Type} [Repr Error] (lane : StreamLane Error) : IO Bool :=
+  streamAbandonClose "POOL8-std" "POOL8" lane
+
+/-- `POOL9`: the LeanIn lane abandons a partially read streamed exchange, the later buffered
+exchange uses a different accept, and the abandoned carrier's close is clean. -/
+def pool9 {Error : Type} [Repr Error] (lane : StreamLane Error) : IO Bool :=
+  streamAbandonClose "POOL9-leanin" "POOL9" lane
+
+/-- `POOL10`: a WebSocket Upgrade through a pool whose peer answers `101` and then disconnects.
+Before the upgrade, the same detector reads a chunked response through the same public lane and
+must find HTTP pieces, so the empty-piece assertion on the switched response is affirmative
+rather than vacuous: the public head is that `101`, no HTTP body or trailer piece follows the
+switch, and releasing the switched carrier reports no close failure. -/
+def pool10 {Error : Type} [Repr Error] (label : String) (lane : StreamLane Error) : IO Bool :=
+  let name := s!"POOL10-{label}"
+  runCase name fun failures => do
+    let controlOk ← withChunkedPeer fun peer => do
+      match ← lane.sendStream (requestFor peer.port "/chunked") with
+      | .error error => do
+          failures.add (name ++ ": the chunked detector control starts") (reprStr error)
+          pure false
+      | .ok stream => do
+          let pieces ← pullStreamPieces failures
+            (name ++ ": the chunked detector control completes") stream
+          failures.true
+            (name ++ ": the chunked detector control delivers HTTP pieces")
+            (pieces.size > 0)
+    withDisconnectPeer fun port => do
+      let request ← websocketUpgradeRequest port "/upgrade"
+      let failuresBefore ← lane.closeFailureCount
+      match ← lane.sendStream request with
+      | .error error => do
+          failures.add (name ++ ": the public streamed head succeeds") (reprStr error)
+          pure false
+      | .ok stream => do
+          let headOk ← failures.eq
+            (name ++ ": the public head is 101 Switching Protocols")
+            101 stream.head.status.code
+          let pieces ← pullStreamPieces failures (name ++ ": the switch completes") stream
+          let piecesOk ← failures.eq
+            (name ++ ": a switched response delivers no HTTP pieces")
+            (#[] : Array StreamPieceView) pieces
+          let failuresAfter ← lane.closeFailureCount
+          let cleanOk ← failures.eq
+            (name ++ ": releasing the switched carrier reports no close failure")
+            0 (failuresAfter - failuresBefore)
+          pure (controlOk && headOk && piecesOk && cleanOk)
+
+/-- `POOL-stream-read-failure`: a streamed exchange whose source reports the chosen typed failure
+at its first pull ends at that exact failure. The failed carrier's source is abandoned and the
+carrier is closed exactly once; a later buffered exchange acquires a fresh carrier rather than
+reusing the failed one. The failed head is chunked so a cut that treats the failure as completion
+would otherwise make the failed carrier look reusable. -/
+def streamReadFailureCleanup : IO Bool :=
+  let name := "POOL-stream-read-failure"
+  runCase name fun failures => do
+    let chunkedHeader ←
+      match Header.of? "Transfer-Encoding" "chunked" with
+      | .ok header => pure header
+      | .error error =>
+          throw (IO.userError s!"the failed stream head is invalid: {reprStr error}")
+    let contentLength ←
+      match Header.of? "Content-Length" "5" with
+      | .ok header => pure header
+      | .error error =>
+          throw (IO.userError s!"the later response header is invalid: {reprStr error}")
+    let fixed : Response := {
+      version := Version.http11
+      status := { code := 200 }
+      headers := #[contentLength]
+      body := "hello".toUTF8 }
+    let next ← IO.mkRef 0
+    let acquired ← IO.mkRef (#[] : Array Nat)
+    let exchanges ← IO.mkRef (#[] : Array (Nat × String))
+    let closed ← IO.mkRef (#[] : Array Nat)
+    let abandoned ← IO.mkRef 0
+    let readOnce ← IO.mkRef false
+    let carrier : Http.Session.Pool.Carrier Nat FakeError := {
+      acquire := fun _ => do
+        let id ← next.modifyGet fun current => (current + 1, current + 1)
+        acquired.modify fun seen => seen.push id
+        pure (.ok id),
+      exchange := fun id request => do
+        exchanges.modify fun seen => seen.push (id, request.url.path)
+        pure (.ok fixed),
+      reusable? := fun _ => pure (.ok true),
+      close := fun id => do
+        closed.modify fun seen => seen.push id
+        pure none,
+      exchangeStream := some fun id request => do
+        exchanges.modify fun seen => seen.push (id, request.url.path)
+        pure (.ok {
+          head := {
+            version := Version.http11
+            status := { code := 200 }
+            headers := #[chunkedHeader] }
+          read? := do
+            let seen ← readOnce.modifyGet fun current => (current, true)
+            if seen then pure (.ok none) else pure (.error FakeError.chosen)
+          close := abandoned.modify fun count => count + 1 }) }
+    let config : Http.Session.Pool.Config FakeError :=
+      { maxIdlePerOrigin := 1, now := pure 0 }
+    let pool ← Http.Session.Pool.new config carrier
+    match ← Http.Session.Pool.sendStream pool (requestFor 8080 "/stream") with
+    | .error error => do
+        failures.add (name ++ ": the public streamed exchange starts") (reprStr error)
+        pure false
+    | .ok stream => do
+        let headOk ← failures.eq (name ++ ": the streamed head is 200")
+          200 stream.head.status.code
+        let failureOk ←
+          match ← Http.Session.Pool.Stream.read? stream with
+          | .error .chosen => pure true
+          | .ok _ => do
+              failures.add (name ++ ": the first pull reports the chosen typed failure")
+                "the pull delivered a piece or completion"
+              pure false
+        let endOk ←
+          match ← Http.Session.Pool.Stream.read? stream with
+          | .ok none => pure true
+          | .ok (some _) => do
+              failures.add (name ++ ": the stream reports completion after the failure")
+                "a later pull delivered another piece"
+              pure false
+          | .error error => do
+              failures.add (name ++ ": the stream reports completion after the failure")
+                s!"a later pull reported {reprStr error}"
+              pure false
+        let abandonedAfter ← abandoned.get
+        let closedAfter ← closed.get
+        let abandonedOk ← failures.eq
+          (name ++ ": the failed exchange's source is abandoned exactly once")
+          1 abandonedAfter
+        let closedOnce ← failures.eq
+          (name ++ ": the failed carrier is closed exactly once") #[1] closedAfter
+        let later ← Http.Session.Pool.send pool (requestFor 8080 "/later")
+        let laterOk ← checkBufferedFixed failures
+          (name ++ ": the later buffered exchange completes") later
+        let acquiredAfter ← acquired.get
+        let exchangesAfter ← exchanges.get
+        let freshOk ← failures.eq
+          (name ++ ": the failed carrier is not returned to the idle bucket")
+          #[1, 2] acquiredAfter
+        let laterCarrier :=
+          exchangesAfter.findSome? fun (id, target) =>
+            if target == "/later" then some id else none
+        let laterCarrierOk ← failures.eq
+          (name ++ ": the later exchange runs on the fresh carrier")
+          (some 2) laterCarrier
+        let closedFinal ← closed.get
+        let notReopened ← failures.eq
+          (name ++ ": the later exchange leaves only the failed carrier closed")
+          #[1] closedFinal
+        pure (headOk && failureOk && endOk && abandonedOk && closedOnce && laterOk &&
+          freshOk && laterCarrierOk && notReopened)
+
+/-- `POOL-stream-buffered-fallback`: a carrier that supplies no `exchangeStream` keeps the
+source-compatible stream. Through the public pool it exposes its buffered response's whole body
+as one data piece and then completes. -/
+def legacyBufferedStream : IO Bool :=
+  let name := "POOL-stream-buffered-fallback"
+  runCase name fun failures => do
+    let contentLength ←
+      match Header.of? "Content-Length" "5" with
+      | .ok header => pure header
+      | .error error =>
+          throw (IO.userError s!"the legacy response header is invalid: {reprStr error}")
+    let response : Response := {
+      version := Version.http11
+      status := { code := 200 }
+      headers := #[contentLength]
+      body := "hello".toUTF8 }
+    let carrier : Http.Session.Pool.Carrier Nat FakeError := {
+      acquire := fun _ => pure (.ok 0),
+      exchange := fun _ _ => pure (.ok response),
+      reusable? := fun _ => pure (.ok true),
+      close := fun _ => pure none }
+    let config : Http.Session.Pool.Config FakeError :=
+      { maxIdlePerOrigin := 1, now := pure 0 }
+    let pool ← Http.Session.Pool.new config carrier
+    match ← Http.Session.Pool.sendStream pool (requestFor 8080 "/fixed") with
+    | .error error => do
+        failures.add (name ++ ": the public streamed exchange starts") (reprStr error)
+        pure false
+    | .ok stream => do
+        let headOk ← failures.eq (name ++ ": the buffered head is 200")
+          200 stream.head.status.code
+        let firstOk ←
+          match ← Http.Session.Pool.Stream.read? stream with
+          | .ok (some (.data bytes)) =>
+              failures.eqBytes
+                (name ++ ": the whole buffered body is one data piece")
+                "hello".toUTF8 bytes
+          | .ok (some (.trailers _)) => do
+              failures.add (name ++ ": the whole buffered body is one data piece")
+                "the stream delivered a trailer section"
+              pure false
+          | .ok none => do
+              failures.add (name ++ ": the whole buffered body is one data piece")
+                "the stream completed before a data piece"
+              pure false
+          | .error error => do
+              failures.add (name ++ ": the whole buffered body is one data piece")
+                s!"the stream read failed: {reprStr error}"
+              pure false
+        let endOk ←
+          match ← Http.Session.Pool.Stream.read? stream with
+          | .ok none => pure true
+          | .ok (some _) => do
+              failures.add (name ++ ": the buffered stream completes after one piece")
+                "the stream delivered a second piece"
+              pure false
+          | .error error => do
+              failures.add (name ++ ": the buffered stream completes after one piece")
+                s!"the stream read failed: {reprStr error}"
+              pure false
+        pure (headOk && firstOk && endOk)
+
+/-! ## Pooled streaming lanes and the pooled-stream case set -/
+
+/-- A fresh `Std.Async` pooled streaming lane over one pool, so its streamed and buffered
+operations share the idle bucket. -/
+def makeStdStreamLane : IO (StreamLane TransportStd.Error) := do
+  let closeFailures ← IO.mkRef 0
+  let pool ← TransportStd.pooledPool
+    { maxIdlePerOrigin := 1
+      onCloseFailure := fun _ _ => closeFailures.modify fun count => count + 1 } {}
+  pure {
+    sendStream := Http.Session.Pool.sendStream pool
+    send := Http.Session.Pool.send pool
+    closeFailureCount := closeFailures.get }
+
+/-- A fresh LeanIn pooled streaming lane over one pool, with the hooks, clock, and per-exchange
+stop tokens the buffered route uses, so its streamed and buffered operations share the idle
+bucket. -/
+def makeLeanInStreamLane (executor : LeanIn.Runtime.Executor 256) :
+    IO (StreamLane TransportLeanin.Error) := do
+  let closeFailures ← IO.mkRef 0
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let clock := LeanIn.Runtime.Clock.live hooks
+  let controls : IO TransportLeanin.Controls := TransportLeanin.Controls.withoutStop hooks clock
+  let pool ← TransportLeanin.pooledPool
+    { maxIdlePerOrigin := 1
+      onCloseFailure := fun _ _ => closeFailures.modify fun count => count + 1 }
+    { connectTimeout := Std.Time.Millisecond.Offset.ofNat 3600000 } executor controls
+  pure {
+    sendStream := Http.Session.Pool.sendStream pool
+    send := Http.Session.Pool.send pool
+    closeFailureCount := closeFailures.get }
+
+/-- The abandonment case for one lane: `POOL8-std` for the `Std.Async` lane and `POOL9-<label>`
+for another adapter's route. -/
+def streamAbandonCase {Error : Type} [Repr Error] (label : String)
+    (lane : StreamLane Error) : IO Bool :=
+  if label == "std" then
+    streamAbandonClose "POOL8-std" "POOL8" lane
+  else
+    streamAbandonClose s!"POOL9-{label}" s!"POOL9-{label}" lane
+
+/-- Run the streamed, buffered-compatibility and abandonment cases for one adapter lane, executing
+each even when an earlier case failed and reporting whether all of them passed. -/
+def runStreamLane {Error : Type} [Repr Error] (label : String) (lane : StreamLane Error) :
+    IO Bool := do
+  let mut ok := true
+  ok := (← pool6 label lane) && ok
+  ok := (← pool7 label lane) && ok
+  ok := (← bufferedCompatibility label lane) && ok
+  ok := (← streamAbandonCase label lane) && ok
+  ok := (← pool10 label lane) && ok
+  pure ok
+
+/-- The route-independent fake-carrier cases: the typed read-failure cleanup and the buffered
+fallback for a carrier that supplies no `exchangeStream`. -/
+def runFakeStreamCases : IO Bool := do
+  let mut ok := true
+  ok := (← streamReadFailureCleanup) && ok
+  ok := (← legacyBufferedStream) && ok
+  pure ok
+
+/-- Run the pooled streaming cases for one adapter route. A route with no `stream?` lane reports
+one named `GAP` for the missing optional operation; a route that supplies a lane runs its cases.
+The route-independent fake-carrier cases are run once with `runFakeStreamCases`. -/
+def runStream {Error : Type} [Repr Error] (routes : Routes Error) : IO Bool :=
+  match routes.stream? with
+  | none =>
+      runGapCase s!"POOL-stream-{routes.label}"
+        "the adapter's pooled route supplies no streamed lane, so incremental delivery through the public pool is not observable"
+        fun _ => pure true
+  | some makeLane => do
+      let lane ← makeLane
+      runStreamLane routes.label lane
+
+/-- Run every pooled-stream case over both adapter lanes, the route-independent fake-carrier
+cases, and the generic no-reuse control, executing each even when an earlier case failed and
+reporting whether all of them passed. -/
+def runP1StreamCases
+    (std : StreamLane TransportStd.Error)
+    (leanin : StreamLane TransportLeanin.Error) : IO Bool := do
+  let mut ok := true
+  ok := (← runStreamLane "std" std) && ok
+  ok := (← runStreamLane "leanin" leanin) && ok
+  ok := (← runFakeStreamCases) && ok
+  ok := (← w3NoReuseCase) && ok
+  pure ok
 
 end SuitePool

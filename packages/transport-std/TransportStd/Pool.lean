@@ -6,8 +6,17 @@
   `Http.Session.Pool`: open a carrier with `connect`, drain one exchange with
   `Connection.start`/`nextEvent`, expose `Connection.reusable?` as the post-drain veto with its
   boolean answer wrapped as `.ok`, and close with `Connection.close`. The pool, not this adapter,
-  decides origin keying, the response framing and the reuse policy; this module only assembles the
-  whole `Http.Response` the pool evaluates.
+  decides origin keying, the response framing and the reuse policy; for the buffered route this
+  module only assembles the whole `Http.Response` the pool evaluates.
+
+  The optional `exchangeStream` operation is the pooled incremental route: the response head is
+  available before the body, each pull is one `nextEvent`, and an abandoned stream drains and
+  discards the remainder through a terminal event before the pool closes the carrier. A switched
+  `101` carrier is released through `Exchange.takeover?` and `Takeover.close`, never an ordinary
+  close while the exchange still holds it; a takeover that reports a close note is that exchange's
+  typed failure rather than a clean completion. `Std.Async` has no full client-socket close, so the
+  caller-visible close of an abandoned stream can be deferred and the socket's resources may be
+  finalized later.
 
   The module is imported directly by a caller that wants pooling; it is not re-exported from the
   package root, so the one-shot `exchange` route and its documented behaviour stay the package's
@@ -70,6 +79,103 @@ private def exchangeOn (connection : Connection) (request : Request) :
           | none =>
               pure (.error (.receiveFailed "the exchange completed without a response head"))
 
+/-- Read the response head of one exchange, leaving the exchange positioned at the first body
+piece. -/
+private def readStreamHead (exchange : Exchange) :
+    IO (Except Error Http.Wire.ResponseHead) := do
+  match ← nextEvent exchange with
+  | .error error => pure (.error error)
+  | .ok none =>
+      pure (.error (.receiveFailed "the exchange completed without a response head"))
+  | .ok (some (.head head)) => pure (.ok head)
+  | .ok (some (.body _)) =>
+      pure (.error (.receiveFailed "the exchange delivered a body piece before a response head"))
+  | .ok (some (.trailers _)) =>
+      pure (.error (.receiveFailed "the exchange delivered trailers before a response head"))
+  | .ok (some .complete) =>
+      pure (.error (.receiveFailed "the exchange completed without a response head"))
+
+/-- Release a carrier whose response switched protocols. The exchange's pending switch keeps the
+carrier claim after the head, so it is taken over and closed through `Takeover.close`; an ordinary
+`Connection.close` refuses the busy carrier. The takeover's close note is returned as the typed
+failure it is, so a caller that still has a result to deliver does not report a clean release. -/
+private def releaseSwitch (exchange : Exchange) : IO (Except Error Unit) := do
+  match ← Exchange.takeover? exchange with
+  | some takeover =>
+      match ← Takeover.close takeover with
+      | some error => pure (.error error)
+      | none => pure (.ok ())
+  | none => pure (.ok ())
+
+/-- Drain and discard an abandoned exchange through a terminal event. A completed exchange already
+released its claim and may have kept a reusable carrier open for the pool's close; a switched one
+still holds its claim and is released through the takeover path. A release close note is not
+reported here: the drain either keeps an earlier failure or has no result to deliver, and the note
+stays on the carrier for the pool's `Carrier.close` to report. -/
+private def abandonExchange (exchange : Exchange) : IO Unit := do
+  let mut done := false
+  while !done do
+    match ← nextEvent exchange with
+    | .error _ => done := true
+    | .ok none => do
+        done := true
+        -- This source's `close` has no error channel, and a drain that is already abandoning a
+        -- failed exchange has a failure to keep. A takeover close note stays on the carrier, so
+        -- the pool's later `Carrier.close` observes and reports it.
+        let _ ← releaseSwitch exchange
+        pure ()
+    | .ok (some _) => pure ()
+
+/-- Pull the next piece of a streamed response. A switch reaches `nextEvent` as `none` while the
+carrier claim is still held, so that path releases the takeover handle instead of reporting a
+completed exchange; a close note from that release is the pull's typed failure. -/
+private def streamPiece (exchange : Exchange) :
+    IO (Except Error (Option Http.StreamPiece)) := do
+  match ← nextEvent exchange with
+  | .error error => pure (.error error)
+  | .ok none => do
+      match ← releaseSwitch exchange with
+      | .error error => pure (.error error)
+      | .ok () => pure (.ok none)
+  | .ok (some (.head _)) =>
+      pure (.error (.receiveFailed "the exchange delivered a second response head"))
+  | .ok (some (.body bytes)) => pure (.ok (some (.data bytes)))
+  | .ok (some (.trailers fields)) => pure (.ok (some (.trailers fields)))
+  | .ok (some .complete) => pure (.ok none)
+
+/-- Start one exchange and return its head with a pull-based piece source. The request uses the
+keep-alive rendering, so a completed response leaves the carrier for the pool's reuse decision. A
+switching response has no HTTP body: its carrier is released through the takeover path before the
+head is returned, and a release that reports the carrier's close note fails the start with that
+exact error instead of returning a head. Otherwise the source then reports completion. -/
+private def exchangeStreamOn (connection : Connection) (request : Request) :
+    IO (Except Error (Http.Session.Pool.CarrierStream Error)) := do
+  match ← Connection.start connection request .keepAlive with
+  | .error error => pure (.error (connectionErrorToError error))
+  | .ok exchange => do
+      match ← readStreamHead exchange with
+      | .error error => do
+          abandonExchange exchange
+          pure (.error error)
+      | .ok head =>
+          let response : Http.StreamResponse := {
+            version := head.version
+            status := head.status
+            headers := head.headers }
+          if response.status.code == 101 then do
+            match ← releaseSwitch exchange with
+            | .error error => pure (.error error)
+            | .ok () =>
+                pure (.ok {
+                  head := response
+                  read? := pure (.ok none)
+                  close := pure () })
+          else
+            pure (.ok {
+              head := response
+              read? := streamPiece exchange
+              close := abandonExchange exchange })
+
 /-- The adapter operations the generic pool drives. A close failure is a carrier-teardown
 diagnostic, not an exchange outcome: a pooled exchange has already returned its response or
 failure before the pool closes the carrier, so `close` reports the typed failure or the close
@@ -78,6 +184,7 @@ it. -/
 def pooledCarrier (config : Config) : Http.Session.Pool.Carrier Connection Error where
   acquire := fun request => connect config request
   exchange := exchangeOn
+  exchangeStream := some exchangeStreamOn
   reusable? := fun connection => do
     pure (.ok (← Connection.reusable? connection))
   close := fun connection => do

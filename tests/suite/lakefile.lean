@@ -54,3 +54,9 @@ lean_exe «http-session-check» where
   root := `SessionCheck
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The focused pooled-streaming check: the pooled stream cases and the W3 no-reuse control only. -/
+lean_exe «http-pool-stream-check» where
+  root := `PoolStreamCheck
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
