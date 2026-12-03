@@ -142,6 +142,6 @@ path, so it inherits the same pins:
 - `sc_tls` is pinned to the `v0.1.0` release tag, so the delivered tree builds without a sibling
   checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep the
   socket and feed the session.
-- `transport-leanin` pins LeanIn to the immutable commit
-  `be15e0f69ca6d922a05db50e3168d77bb2f314ba`. The `v0.6.0` tag predates `LeanIn.Net.Tcp` and
-  `LeanIn.Net.Transport`, which the adapter imports.
+- `transport-leanin` pins LeanIn to the `v0.6.1` release tag (`c1f95f0`), which carries the
+  C read-buffer growth fix across `alloc_cb` chunks on top of the earlier work. `v0.6.0`
+  predates `LeanIn.Net.Tcp` and `LeanIn.Net.Transport`, which the adapter imports.
