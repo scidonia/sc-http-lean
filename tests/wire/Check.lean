@@ -28,7 +28,14 @@
   start, so a literal `://` in the path or query is data that round-trips. A consumer's session
   follows a 302 whose `Location` carries such an authority and target and sends exactly the
   resolved request: the observed destination's `Url` re-renders canonically, and its rendered
-  head names the bracketed `Host` and the origin-form target.
+  head names the bracketed `Host` and the origin-form target. A response's `Content-Encoding` is
+  reduced by one opt-in call over a complete body: a single `gzip` body decodes to exactly its
+  plain bytes, and consecutive members under one coding decode as a sequence. A coding other than
+  `gzip` is `unsupportedCoding`, truncated or inconsistent gzip framing is `malformedGzip`, and
+  an expansion past `CodingLimits.maxDecodedBodyBytes` is `decodedBodyTooLarge`; each refusal is
+  paired with a valid decode in the same run. The opt-in `Accept-Encoding` policy names `gzip`,
+  and applying it to a request replaces the caller's existing `Accept-Encoding` field while
+  leaving an unrelated field in place.
 
   Run from the repository root:
     nix develop "path:$PWD" -c lake env lean --run tests/wire/Check.lean
@@ -37,6 +44,7 @@ import Http.Value
 import Http.Wire.Types
 import Http.Wire.Body
 import Http.Wire.Head
+import Http.Wire
 import Http.Session
 
 open Http
@@ -1701,6 +1709,256 @@ def checkSegmentationInvariance : IO Bool := do
     (DecoderState.initialFor .head) sweepHeadResponse expectedSweepHead
   pure (a && b && c && d && e)
 
+/-! ## Content-coding decode -/
+
+/-- One static gzip member: a ten-byte header, one fixed-Huffman DEFLATE block, and the eight-byte
+trailer whose CRC32 and ISIZE cover the sixty-four plain `0x41` octets the block expands to. -/
+def gzipMemberA64 : ByteArray :=
+  ByteArray.mk
+    #[0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03,
+      0x73, 0x74, 0xA4, 0x0C, 0x00, 0x00,
+      0x3C, 0x62, 0x4C, 0x41, 0x40, 0x00, 0x00, 0x00]
+
+/-- The plain bytes the gzip fixture expands to. -/
+def gzipPlainA64 : ByteArray := ByteArray.mk (Array.replicate 64 0x41)
+
+/-- The plain bytes two concatenated gzip fixtures expand to. -/
+def gzipPlainA128 : ByteArray := ByteArray.mk (Array.replicate 128 0x41)
+
+/-- Two consecutive gzip members, which one `gzip` content coding covers. -/
+def gzipTwoMembers : ByteArray := gzipMemberA64 ++ gzipMemberA64
+
+/-- The distance from a member's start to the first byte of its trailer: the CRC32 and ISIZE
+fields are the last eight bytes of the member. -/
+def gzipTrailerOffset : Nat := gzipMemberA64.size - 8
+
+/-- Two members whose second copy carries its first CRC32 trailer byte flipped. The second member
+inflates, but its trailer no longer covers the bytes the member produced. -/
+def gzipCorruptSecondMember : ByteArray :=
+  let corruptAt := gzipMemberA64.size + gzipTrailerOffset
+  gzipTwoMembers.set! corruptAt (gzipTwoMembers.get! corruptAt ^^^ 0x01)
+
+/-- A body that ends before a gzip member's ten-byte header is complete. -/
+def gzipTruncatedHeader : ByteArray := ByteArray.mk #[0x1F, 0x8B]
+
+/-- One complete gzip member whose single dynamic-Huffman block declares a 5-bit HDIST field of
+31, so its header carries 32 distance-code lengths even though RFC 1951 defines only 30 distance
+symbols. Every distance length is zero, and the block's data symbols are only the literal `A`
+and end-of-block, so the reserved distance symbols 30 and 31 are never decoded. The ten-byte
+gzip header, the DEFLATE stream, and the CRC32/ISIZE trailer cover one plain `0x41` octet. -/
+def gzipDynamicHdist32Member : ByteArray :=
+  ByteArray.mk
+    #[0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x05, 0xFF,
+      0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x10, 0x8B, 0x9E, 0xD9, 0xD3,
+      0x01, 0x00, 0x00, 0x00]
+
+/-- Decode a body through the public content-coding entry point for a response whose
+`Content-Encoding` carries the single token `coding`. A refused fixture header is reported here,
+so a check that expects a decode cannot pass because the fixture field was dropped. -/
+def codingResult? (label coding : String) (limits : CodingLimits) (body : ByteArray) :
+    IO (Option (Except CodingError ByteArray)) :=
+  match headersOf? #[("Content-Encoding", coding)] with
+  | .error error => do
+    reportFailure label s!"the Content-Encoding fixture was refused: {repr error}"
+    pure none
+  | .ok headers => pure (some (decodeContentEncoding limits headers body))
+
+/-- Require the decode to have succeeded with exactly `expected` plain bytes, so a refusal is
+distinguished from an empty, truncated, or differently decoded success. -/
+def checkCodingDecoded (label : String) (expected : ByteArray)
+    (result : Except CodingError ByteArray) : IO Bool :=
+  match result with
+  | .ok actual => checkEqBytes label expected actual
+  | .error error => do
+    reportFailure label
+      s!"expected the decoded bytes {describeBytes expected}, got the coding error {repr error}"
+    pure false
+
+/-- Require the exact typed coding refusal, distinguishing it from success and from any other
+refusal. -/
+def checkCodingError (label : String) (expected : CodingError)
+    (result : Except CodingError ByteArray) : IO Bool :=
+  match result with
+  | .error actual => checkEq label expected actual
+  | .ok bytes => do
+    reportFailure label
+      s!"expected the coding error {repr expected}, got the bytes {describeBytes bytes}"
+    pure false
+
+/-- Require a `malformedGzip` refusal without pinning its diagnostic detail, and require that no
+partial output accompanies it. -/
+def checkCodingMalformed (label : String)
+    (result : Except CodingError ByteArray) : IO Bool :=
+  match result with
+  | .error (.malformedGzip _) => do
+    IO.println s!"PASS {label}"
+    pure true
+  | .error other => do
+    reportFailure label s!"expected a malformedGzip refusal, got {repr other}"
+    pure false
+  | .ok bytes => do
+    reportFailure label
+      s!"expected a malformedGzip refusal, got the bytes {describeBytes bytes}"
+    pure false
+
+/-- A gzip member decodes to its plain bytes, and consecutive members under one `gzip` token
+decode as a sequence rather than only the first. -/
+def checkGzipDecode : IO Bool := do
+  let singleLabel := "coding: one gzip member decodes to exactly 64 plain octets"
+  let single ← match (← codingResult? singleLabel "gzip" { maxDecodedBodyBytes := 64 }
+      gzipMemberA64) with
+    | some result => checkCodingDecoded singleLabel gzipPlainA64 result
+    | none => pure false
+  let concatenatedLabel :=
+    "coding: two concatenated members under one gzip token decode to exactly 128 plain octets"
+  let concatenated ← match (← codingResult? concatenatedLabel "gzip"
+      { maxDecodedBodyBytes := 128 } gzipTwoMembers) with
+    | some result => checkCodingDecoded concatenatedLabel gzipPlainA128 result
+    | none => pure false
+  pure (single && concatenated)
+
+/-- A coding this package does not decode is a typed refusal, never the same body returned as if
+it were plain; the gzip decode of the same bytes is the affirmative control. -/
+def checkUnsupportedCoding : IO Bool := do
+  let refusedLabel :=
+    "coding: Content-Encoding br is exactly unsupportedCoding, not the raw bytes"
+  let refused ← match (← codingResult? refusedLabel "br" { maxDecodedBodyBytes := 64 }
+      gzipMemberA64) with
+    | some result => checkCodingError refusedLabel (.unsupportedCoding #["br"]) result
+    | none => pure false
+  let controlLabel :=
+    "coding: the same body decodes under gzip, so the br refusal is not a dead decoder"
+  let control ← match (← codingResult? controlLabel "gzip" { maxDecodedBodyBytes := 64 }
+      gzipMemberA64) with
+    | some result => checkCodingDecoded controlLabel gzipPlainA64 result
+    | none => pure false
+  pure (refused && control)
+
+/-- The output bound is the cumulative plain bytes the whole body may produce, and it is enforced
+at the byte that would cross it: the limit holding exactly the expansion succeeds, one less is a
+typed refusal naming that limit. -/
+def checkCodingOutputBound : IO Bool := do
+  let single63Label :=
+    "coding: a 64-octet gzip expansion is refused with decodedBodyTooLarge 63 at limit 63"
+  let single63 ← match (← codingResult? single63Label "gzip" { maxDecodedBodyBytes := 63 }
+      gzipMemberA64) with
+    | some result => checkCodingError single63Label (.decodedBodyTooLarge 63) result
+    | none => pure false
+  let single64Label := "coding: the same member decodes at limit 64, so the bound is exact"
+  let single64 ← match (← codingResult? single64Label "gzip" { maxDecodedBodyBytes := 64 }
+      gzipMemberA64) with
+    | some result => checkCodingDecoded single64Label gzipPlainA64 result
+    | none => pure false
+  let concatenated127Label :=
+    "coding: a 128-octet expansion across two members is refused with decodedBodyTooLarge 127 at limit 127"
+  let concatenated127 ← match (← codingResult? concatenated127Label "gzip"
+      { maxDecodedBodyBytes := 127 } gzipTwoMembers) with
+    | some result =>
+      checkCodingError concatenated127Label (.decodedBodyTooLarge 127) result
+    | none => pure false
+  let concatenated128Label :=
+    "coding: the same two members decode at limit 128, so the cumulative cap is exact"
+  let concatenated128 ← match (← codingResult? concatenated128Label "gzip"
+      { maxDecodedBodyBytes := 128 } gzipTwoMembers) with
+    | some result => checkCodingDecoded concatenated128Label gzipPlainA128 result
+    | none => pure false
+  pure (single63 && single64 && concatenated127 && concatenated128)
+
+/-- A body that is not a complete gzip member is a typed refusal, and the full member in the same
+run proves the detector is reachable rather than the decoder being dead. -/
+def checkMalformedGzip : IO Bool := do
+  let refusedLabel := "coding: a two-byte gzip body is refused as malformedGzip, not decoded"
+  let refused ← match (← codingResult? refusedLabel "gzip" { maxDecodedBodyBytes := 64 }
+      gzipTruncatedHeader) with
+    | some result => checkCodingMalformed refusedLabel result
+    | none => pure false
+  let controlLabel := "coding: the full member decodes in the truncated refusal's run"
+  let control ← match (← codingResult? controlLabel "gzip" { maxDecodedBodyBytes := 64 }
+      gzipMemberA64) with
+    | some result => checkCodingDecoded controlLabel gzipPlainA64 result
+    | none => pure false
+  pure (refused && control)
+
+/-- Every consecutive member's trailer is validated: a flipped CRC32 byte in the second member's
+trailer refuses the whole body instead of returning the first member's bytes, and the valid
+two-member control decodes entirely. -/
+def checkConcatenatedMemberTrailer : IO Bool := do
+  let refusedLabel :=
+    "coding: a flipped CRC32 trailer byte in the second member is refused as malformedGzip with no partial output"
+  let refused ← match (← codingResult? refusedLabel "gzip" { maxDecodedBodyBytes := 128 }
+      gzipCorruptSecondMember) with
+    | some result => checkCodingMalformed refusedLabel result
+    | none => pure false
+  let controlLabel :=
+    "coding: the valid two-member body decodes to exactly 128 plain octets, so the trailer check localizes to the corrupt copy"
+  let control ← match (← codingResult? controlLabel "gzip" { maxDecodedBodyBytes := 128 }
+      gzipTwoMembers) with
+    | some result => checkCodingDecoded controlLabel gzipPlainA128 result
+    | none => pure false
+  pure (refused && control)
+
+/-- A dynamic block that declares 32 distance-code entries but uses none of them decodes to
+exactly its literal octet. The declaration is legal even though the distance alphabet defines 30
+symbols, because a dynamic header may carry lengths for reserved symbols 30 and 31; using one
+would be the malformed case. -/
+def checkDynamicDistanceAlphabet : IO Bool := do
+  let label :=
+    "GZ2: a dynamic block declaring 32 distance-code entries with all-zero lengths decodes to exactly the literal A"
+  match (← codingResult? label "gzip" { maxDecodedBodyBytes := 64 }
+      gzipDynamicHdist32Member) with
+  | some result => checkCodingDecoded label (ByteArray.mk #[0x41]) result
+  | none => pure false
+
+/-- The opt-in policy field names the coding the decoder accepts, read from the same constructed
+header. -/
+def checkAcceptEncodingPolicy : IO Bool := do
+  match acceptEncodingHeader? with
+  | .error error => do
+    reportFailure "coding: the gzip Accept-Encoding field is constructible"
+      s!"expected a header, got the header error {repr error}"
+    pure false
+  | .ok header => do
+    let name ← checkTrue "coding: the policy header names Accept-Encoding"
+      (header.nameEq "Accept-Encoding")
+    let value ← checkEq "coding: the policy header's value is gzip" "gzip" header.value
+    pure (name && value)
+
+/-- Applying the policy to a request replaces the caller's existing Accept-Encoding value and
+leaves an unrelated field untouched. -/
+def checkAcceptEncodingRequest : IO Bool := do
+  match requestOf? .get opaqueRequestUrl
+      #[("Accept-Encoding", "br"), ("X-Trace", "keep")] ByteArray.empty with
+  | .error error => do
+    reportFailure "coding: a request carrying Accept-Encoding and X-Trace is built"
+      s!"expected a request fixture, got the header error {repr error}"
+    pure false
+  | .ok request =>
+    match withAcceptEncoding? request with
+    | .error error => do
+      reportFailure "coding: withAcceptEncoding? accepts the gzip value"
+        s!"expected a request, got the header error {repr error}"
+      pure false
+    | .ok updated => do
+      let acceptFields := updated.headers.filter fun header =>
+        header.nameEq "Accept-Encoding"
+      let acceptValues := acceptFields.toList.map fun header => header.value
+      let traceValues := (updated.headers.filter fun header =>
+        header.nameEq "X-Trace").toList.map fun header => header.value
+      let count ← checkEq
+        "coding: withAcceptEncoding? leaves exactly one Accept-Encoding field"
+        1 acceptValues.length
+      let value ← checkEq "coding: withAcceptEncoding? replaces the caller's br with gzip"
+        ["gzip"] acceptValues
+      let trace ← checkEq "coding: withAcceptEncoding? retains the unrelated X-Trace field"
+        ["keep"] traceValues
+      let names ← checkTrue
+        "coding: the retained Accept-Encoding field's name matches case-insensitively"
+        (acceptFields.toList.all fun header => header.nameEq "Accept-Encoding")
+      pure (count && value && trace && names)
+
 end WireCheck
 
 open WireCheck
@@ -1717,6 +1975,12 @@ open WireCheck
 #check @Http.Wire.renderRequestHead
 #check Http.Wire.parseResponseHead
 #check @Http.Url.parse?
+#check @Http.Wire.decodeContentEncoding
+#check Http.Wire.CodingLimits
+#check Http.Wire.CodingError
+#check Http.Wire.acceptEncodingValue
+#check Http.Wire.acceptEncodingHeader?
+#check @Http.Wire.withAcceptEncoding?
 
 /-! ## Axiom reports for the kernel-checked framing invariants -/
 
@@ -1753,6 +2017,14 @@ def main : IO Unit := do
   allOk := (← checkSegmentationInvariance) && allOk
   allOk := (← checkInformationalDecoding) && allOk
   allOk := (← checkInformationalSegmentation) && allOk
+  allOk := (← checkGzipDecode) && allOk
+  allOk := (← checkUnsupportedCoding) && allOk
+  allOk := (← checkCodingOutputBound) && allOk
+  allOk := (← checkMalformedGzip) && allOk
+  allOk := (← checkConcatenatedMemberTrailer) && allOk
+  allOk := (← checkDynamicDistanceAlphabet) && allOk
+  allOk := (← checkAcceptEncodingPolicy) && allOk
+  allOk := (← checkAcceptEncodingRequest) && allOk
   if allOk then
     IO.println "wire check: all assertions passed"
   else
