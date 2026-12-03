@@ -996,6 +996,152 @@ def checkRawFieldRendering : IO Bool := do
         expectedAsciiFieldRequest)
   pure (fromParse && constructed && ascii)
 
+/-! ## HC1: proof-valid headers compose without `Except` -/
+
+/-- Two headers whose literal name/value pairs are known valid, collected directly as a header
+array. No `Except` appears in this builder. -/
+def traceHeaders : Array Header :=
+  #[Header.ofValid "X-Trace" "kept" (by decide),
+    Header.ofValid "X-Mode" "raw" (by decide)]
+
+def traceRequestUrl : Url :=
+  { scheme := "http", host := "api.example", port := some 8080
+    path := "/v1/things", query := Query.raw "page=2" }
+
+def expectedTraceRequest : ByteArray :=
+  utf8 "GET /v1/things?page=2 HTTP/1.1\r\nHost: api.example:8080\r\nX-Trace: kept\r\nX-Mode: raw\r\nConnection: close\r\n\r\n"
+
+/-- The downstream builder's array pairs each field name with its exact value, and a request
+rendered from it writes those pairs in order. -/
+def checkValidHeaderComposition : IO Bool := do
+  let pairs ← checkEq
+    "HC1: proof-valid headers pair each field name with its exact value"
+    #[("X-Trace", "kept"), ("X-Mode", "raw")]
+    (traceHeaders.map fun header => (header.name, header.value))
+  let rendered ←
+    match renderRequestHead
+        { method := .get, url := traceRequestUrl, headers := traceHeaders } with
+    | .ok bytes =>
+      checkEqBytes
+        "HC1: a request rendered from the proof-built array writes each exact name and value"
+        expectedTraceRequest bytes
+    | .error error => do
+      reportFailure
+        "HC1: a request rendered from the proof-built array writes each exact name and value"
+        s!"expected a rendered head, got {repr error}"
+      pure false
+  pure (pairs && rendered)
+
+/-! ## HC2: UTF-8 text field values carry their bytes one for one -/
+
+/-- A text as the one-character-per-octet carrier: each UTF-8 byte becomes the character of the
+same code point, so a fixture spells exactly the octets the wire carries. -/
+def carrierOf (text : String) : String :=
+  String.ofList (text.toUTF8.toList.map fun b => Char.ofNat b.toNat)
+
+def expectedCaféRequest : ByteArray :=
+  utf8 "GET / HTTP/1.1\r\nHost: example.test\r\nX-Text: " ++ utf8 "café"
+    ++ utf8 "\r\nConnection: close\r\n\r\n"
+
+/-- `Header.ofText?` stores `café` as the five carrier code points of its UTF-8 bytes, decodes
+back to the same text, and renders those bytes onto the wire. -/
+def checkTextHeaderEncoding : IO Bool := do
+  match Header.ofText? "X-Text" "café" with
+  | .error error => do
+    reportFailure "HC2: Header.ofText? encodes UTF-8 text into its carrier"
+      s!"expected a built header, got {repr error}"
+    pure false
+  | .ok header => do
+    let carrier ← checkEq
+      "HC2: Header.ofText? stores the UTF-8 octets 63 61 66 C3 A9 as carrier code points"
+      [0x63, 0x61, 0x66, 0xC3, 0xA9] (header.value.toList.map Char.toNat)
+    let decoded ← checkEq
+      "HC2: Header.textValue? decodes the carrier back to the original text"
+      (some "café") (Header.textValue? header)
+    let rendered ←
+      match renderRequestHead
+          { method := .get, url := opaqueRequestUrl, headers := #[header] } with
+      | .ok bytes =>
+        checkEqBytes
+          "HC2: the rendered field value is exactly the input text's UTF-8 bytes"
+          expectedCaféRequest bytes
+      | .error error => do
+        reportFailure "HC2: the rendered field value is exactly the input text's UTF-8 bytes"
+          s!"expected a rendered head, got {repr error}"
+        pure false
+    pure (carrier && decoded && rendered)
+
+/-! ## HC3: a text header still refuses an invalid field name -/
+
+/-- A non-token name is refused with the exact typed error, while a token name with the same
+value is accepted in the same run. -/
+def checkTextHeaderNameRefusal : IO Bool := do
+  let refused ← match Header.ofText? "X Test" "value" with
+    | .error error =>
+      checkEq "HC3: Header.ofText? refuses a non-token name as .nonTokenName"
+        (.nonTokenName "X Test") error
+    | .ok header => do
+      reportFailure "HC3: Header.ofText? refuses a non-token name as .nonTokenName"
+        s!"expected .nonTokenName, but it built {repr header.name} / {repr header.value}"
+      pure false
+  let accepted ← match Header.ofText? "X-Test" "value" with
+    | .error error => do
+      reportFailure "HC3: a token name and the same value are accepted in the same run"
+        s!"expected an accepted header, got {repr error}"
+      pure false
+    | .ok header =>
+      checkEq "HC3: the accepted text header keeps the name and value it was given"
+        ("X-Test", "value") (header.name, header.value)
+  pure (refused && accepted)
+
+/-! ## HC4: a text header still refuses a prohibited field-value octet -/
+
+/-- CR/LF in a text value is refused with the exact typed error, while a safe value of the same
+name is accepted in the same run. -/
+def checkTextHeaderValueRefusal : IO Bool := do
+  let refused ← match Header.ofText? "X-Test" "a\r\nInjected: 1" with
+    | .error error =>
+      checkEq "HC4: Header.ofText? refuses CR/LF in a text value as .controlInValue"
+        (.controlInValue "X-Test") error
+    | .ok header => do
+      reportFailure "HC4: Header.ofText? refuses CR/LF in a text value as .controlInValue"
+        s!"expected .controlInValue, but it built {repr header.name} / {repr header.value}"
+      pure false
+  let accepted ← match Header.ofText? "X-Test" "safe value" with
+    | .error error => do
+      reportFailure "HC4: a safe value of the same name is accepted in the same run"
+        s!"expected an accepted header, got {repr error}"
+      pure false
+    | .ok header =>
+      checkEq "HC4: the accepted text header keeps the safe name and value"
+        ("X-Test", "safe value") (header.name, header.value)
+  pure (refused && accepted)
+
+/-! ## HC5: text decoding refuses a carrier that is not UTF-8 -/
+
+/-- A raw `0x80` carrier is valid as a field value but has no UTF-8 decoding, while a carrier
+holding `café`'s bytes decodes to the text. -/
+def checkTextValueDecoding : IO Bool := do
+  let rawOpaque ← match Header.of? "X-Opaque" rawChar0x80 with
+    | .error error => do
+      reportFailure "HC5: a raw 0x80 carrier header is built"
+        s!"expected a built header, got {repr error}"
+      pure false
+    | .ok header =>
+      checkEq
+        "HC5: Header.textValue? is none for a raw 0x80 carrier that is not UTF-8 text"
+        (none : Option String) (Header.textValue? header)
+  let utf8Control ← match Header.of? "X-Text" (carrierOf "café") with
+    | .error error => do
+      reportFailure "HC5: a carrier holding café's UTF-8 bytes is built"
+        s!"expected a built header, got {repr error}"
+      pure false
+    | .ok header =>
+      checkEq
+        "HC5: Header.textValue? decodes a carrier holding valid UTF-8 bytes to the text"
+        (some "café") (Header.textValue? header)
+  pure (rawOpaque && utf8Control)
+
 def checkHeadParsing : IO Bool := do
   -- The valid-head control exercises the same status/field grammar as the malformed cases.
   let valid ← checkParsedHead
@@ -1991,6 +2137,11 @@ def main : IO Unit := do
   let mut allOk := true
   allOk := (← checkValueTypes) && allOk
   allOk := (← checkHeaderConstruction) && allOk
+  allOk := (← checkValidHeaderComposition) && allOk
+  allOk := (← checkTextHeaderEncoding) && allOk
+  allOk := (← checkTextHeaderNameRefusal) && allOk
+  allOk := (← checkTextHeaderValueRefusal) && allOk
+  allOk := (← checkTextValueDecoding) && allOk
   allOk := (← checkUrlEncoding) && allOk
   allOk := (← checkUrlParsing) && allOk
   allOk := (← checkRequestHeads) && allOk
