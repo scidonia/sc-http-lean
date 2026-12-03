@@ -127,7 +127,7 @@ pinned contract for each public outcome.
       ]
     }
   ],
-  "collector": "dag/websocket",
+  "collector": "feat/websocket",
   "base": "origin/main",
   "merge": "merge",
   "delivery": "branch",
