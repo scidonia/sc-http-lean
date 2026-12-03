@@ -49,6 +49,40 @@ W1–W3 own disjoint paths and run together; W4 consumes all three.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "the switching-protocols outcome reaches the two native adapters' action handling and the pool's reuse decision; the transport interface itself does not change",
+      "changes": [
+        {
+          "item": "W3",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Http/Engine.lean",
+            "Http/Value.lean",
+            "Http/Wire/Body.lean",
+            "Http/Session.lean",
+            "tests/engine/Check.lean",
+            "tests/suite/EngineCases.lean"
+          ],
+          "to": [
+            "Http/Engine.lean",
+            "Http/Value.lean",
+            "Http/Wire/Body.lean",
+            "Http/Session.lean",
+            "Http/Session/Pool.lean",
+            "packages/transport-std/TransportStd/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "tests/engine/Check.lean",
+            "tests/suite/EngineCases.lean",
+            "tests/suite/PoolCases.lean"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/websocket",
   "base": "origin/main",
   "merge": "merge",
@@ -60,19 +94,25 @@ W1–W3 own disjoint paths and run together; W4 consumes all three.
       "id": "WS-FRAME",
       "name": "RFC 6455 frame codec",
       "owner": "W1",
-      "surface": ["Http/WebSocket/Frame.lean"]
+      "surface": [
+        "Http/WebSocket/Frame.lean"
+      ]
     },
     {
       "id": "WS-HANDSHAKE",
       "name": "upgrade handshake and accept check",
       "owner": "W2",
-      "surface": ["Http/WebSocket/Handshake.lean"]
+      "surface": [
+        "Http/WebSocket/Handshake.lean"
+      ]
     },
     {
       "id": "WS-UPGRADE",
       "name": "switching-protocols outcome that hands back the carrier",
       "owner": "W3",
-      "surface": ["Http/Engine.lean"]
+      "surface": [
+        "Http/Engine.lean"
+      ]
     }
   ],
   "settlements": [],
@@ -82,12 +122,17 @@ W1–W3 own disjoint paths and run together; W4 consumes all three.
       "title": "WebSocket frame codec",
       "outcome": "Client-side RFC 6455 frames encode and decode as pure values: masked client frames in all length forms, fragmentation, control frames, close codes, and every protocol violation as a typed refusal.",
       "dependsOn": [],
-      "ownedPaths": ["Http/WebSocket/Frame.lean", "tests/websocket/FrameCheck.lean"],
+      "ownedPaths": [
+        "Http/WebSocket/Frame.lean",
+        "tests/websocket/FrameCheck.lean"
+      ],
       "overlap": "advisory",
       "order": 1,
       "profile": "Standard",
       "workflow": "build-first",
-      "evidence": ["wire vectors, round trips, and invalid-frame refusals beside valid controls in tests/websocket/FrameCheck.lean"],
+      "evidence": [
+        "wire vectors, round trips, and invalid-frame refusals beside valid controls in tests/websocket/FrameCheck.lean"
+      ],
       "commit": "websocket: encode and decode RFC 6455 frames"
     },
     {
@@ -95,12 +140,19 @@ W1–W3 own disjoint paths and run together; W4 consumes all three.
       "title": "Upgrade handshake and accept check",
       "outcome": "A caller-supplied key renders the upgrade request, and a 101 response is accepted only when Sec-WebSocket-Accept equals base64(SHA-1(key ++ GUID)); a mismatch, missing or duplicated fields, a wrong status, and a chosen subprotocol that the peer did not echo are typed refusals. SHA-1 matches the NIST vectors.",
       "dependsOn": [],
-      "ownedPaths": ["Http/WebSocket/Sha1.lean", "Http/WebSocket/Handshake.lean", "tests/websocket/HandshakeCheck.lean"],
+      "ownedPaths": [
+        "Http/WebSocket/Sha1.lean",
+        "Http/WebSocket/Handshake.lean",
+        "tests/websocket/HandshakeCheck.lean"
+      ],
       "overlap": "advisory",
       "order": 2,
       "profile": "Assurance",
       "workflow": "build-first",
-      "evidence": ["NIST SHA-1 vectors", "accepted control beside each refusal, with an assertion-level red on the pre-item base"],
+      "evidence": [
+        "NIST SHA-1 vectors",
+        "accepted control beside each refusal, with an assertion-level red on the pre-item base"
+      ],
       "commit": "websocket: verify the upgrade handshake"
     },
     {
@@ -108,26 +160,56 @@ W1–W3 own disjoint paths and run together; W4 consumes all three.
       "title": "A 101 upgrade leaves an open carrier",
       "outcome": "An exchange answered with 101 ends at the response head and hands the caller the connection with the bytes already read as the first payload input; that connection is never pooled or reused, and every other status keeps its current framing.",
       "dependsOn": [],
-      "ownedPaths": ["Http/Engine.lean", "Http/Value.lean", "Http/Wire/Body.lean", "Http/Session.lean", "tests/engine/Check.lean", "tests/suite/EngineCases.lean"],
+      "ownedPaths": [
+        "Http/Engine.lean",
+        "Http/Value.lean",
+        "Http/Wire/Body.lean",
+        "Http/Session.lean",
+        "Http/Session/Pool.lean",
+        "packages/transport-std/TransportStd/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "tests/engine/Check.lean",
+        "tests/suite/EngineCases.lean",
+        "tests/suite/PoolCases.lean"
+      ],
       "overlap": "advisory",
       "order": 3,
       "profile": "Assurance",
       "workflow": "build-first",
-      "evidence": ["an engine case where a 101 yields the carrier and leftover bytes", "a session case asserting the upgraded connection is not pooled", "existing cases unchanged"],
+      "evidence": [
+        "an engine case where a 101 yields the carrier and leftover bytes",
+        "a session case asserting the upgraded connection is not pooled",
+        "existing cases unchanged"
+      ],
       "commit": "session: surface a switching-protocols upgrade"
     },
     {
       "id": "W4",
       "title": "LeanIn-backed WebSocket client",
       "outcome": "A caller connects to ws:// or wss:// over the LeanIn carrier, completes the upgrade, and exchanges text and binary messages with fragmentation and control frames answered, under a message bound, a deadline, and a stop; each failure is typed and the carrier closes on failure.",
-      "dependsOn": ["W1", "W2", "W3"],
-      "consumes": ["WS-FRAME", "WS-HANDSHAKE", "WS-UPGRADE"],
-      "ownedPaths": ["packages/websocket-leanin/", "tests/suite/WebSocketCases.lean", "tests/suite/Main.lean", "tests/suite/lakefile.lean"],
+      "dependsOn": [
+        "W1",
+        "W2",
+        "W3"
+      ],
+      "consumes": [
+        "WS-FRAME",
+        "WS-HANDSHAKE",
+        "WS-UPGRADE"
+      ],
+      "ownedPaths": [
+        "packages/websocket-leanin/",
+        "tests/suite/WebSocketCases.lean",
+        "tests/suite/Main.lean",
+        "tests/suite/lakefile.lean"
+      ],
       "overlap": "advisory",
       "order": 4,
       "profile": "Assurance",
       "workflow": "build-first",
-      "evidence": ["a loopback RFC 6455 peer check: echo, fragmentation, ping/pong, close, accept mismatch, message bound, deadline and stop"],
+      "evidence": [
+        "a loopback RFC 6455 peer check: echo, fragmentation, ping/pong, close, accept mismatch, message bound, deadline and stop"
+      ],
       "commit": "websocket-leanin: a client over the LeanIn carrier"
     }
   ]
