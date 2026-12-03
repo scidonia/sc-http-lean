@@ -375,10 +375,17 @@ deriving Repr, BEq
 
 namespace Url
 
+/-- Whether the host text carries a colon. The scan is structural over the characters, so a
+concrete host reduces definitionally; `String.contains` is opaque to the kernel and blocks the
+request renderer's concrete byte checks. -/
+private def hostHasColon : List Char → Bool
+  | [] => false
+  | c :: rest => c == ':' || hostHasColon rest
+
 /-- Render host text as an authority host: colon-bearing host text is enclosed in brackets, and
 any other host is emitted as stored. Parsed IPv6 address text is unbracketed for transport use. -/
 def authorityHost (host : String) : String :=
-  if host.contains ":" then "[" ++ host ++ "]" else host
+  if hostHasColon host.toList then "[" ++ host ++ "]" else host
 
 /-- Render the URL. The authority brackets colon-bearing host text and emits any numeric port in
 canonical decimal form. `path` is emitted as stored; an empty path becomes `/`. The query
