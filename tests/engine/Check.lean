@@ -1384,6 +1384,80 @@ example :
   · with_unfolding_all rfl
   · with_unfolding_all rfl
 
+/-! ## Request-head accessors
+
+Actor: a Lean HTTP client (a request caller) that constructs a `Url` and a `Request` and obtains
+request-head values through the public `Http.Wire` boundary — `requestAuthority`,
+`requestTarget`, and `renderRequestHead`. Each check compares what those public entry points
+return for one URL with the `Host` value and request-line target the rendered head carries for
+the same URL, and compares the complete head with its expected bytes. -/
+
+/-- The target token of a rendered request head's first line, taken from the
+`METHOD SP target SP HTTP-version` form. `none` means the bytes carry no such line. -/
+def requestLineTarget? (head : ByteArray) : Option String :=
+  let text := String.fromUTF8? head |>.getD ""
+  match text.splitOn "\r\n" with
+  | line :: _ =>
+      match line.splitOn " " with
+      | [_method, target, _version] => some target
+      | _ => none
+  | [] => none
+
+/-- Check one URL as a Lean HTTP client's request caller sees it through the public `Http.Wire`
+request-head boundary: `renderRequestHead` renders the `Request` the caller built, the
+`requestAuthority` accessor equals the sole `Host` value in that head, the `requestTarget`
+accessor equals the target token of that head's request line, and each accessor and the complete
+rendered head carry the expected value. -/
+def checkRequestHeadAccessorsFor (label : String) (url : Url)
+    (expectedAuthority expectedTarget expectedHead : String) : IO Bool := do
+  let request : Request := { method := .get, url }
+  match renderRequestHead request with
+  | .error error => do
+      reportFailure s!"{label}: the request renders a head"
+        s!"renderRequestHead refused: {repr error}"
+      pure false
+  | .ok head => do
+      let hostValues := headFieldValues head "host"
+      let parsedTarget := requestLineTarget? head
+      let a ← checkEqBytes s!"{label}: the rendered head carries the exact expected bytes"
+        (utf8 expectedHead) head
+      let b ← checkEq s!"{label}: the authority accessor equals the rendered Host value"
+        [requestAuthority url] hostValues
+      let c ← checkEq s!"{label}: the target accessor equals the rendered request-line target"
+        (some (requestTarget url)) parsedTarget
+      let d ← checkEq s!"{label}: the authority accessor carries the expected value"
+        expectedAuthority (requestAuthority url)
+      let e ← checkEq s!"{label}: the target accessor carries the expected value"
+        expectedTarget (requestTarget url)
+      pure (a && b && c && d && e)
+
+/-- A request head a Lean HTTP client renders: its `Host` and request-line target equal the
+public `Http.Wire` `requestAuthority` and `requestTarget` values for a bracketed IPv6 authority
+with an empty path and a present-but-empty raw query, and for a plain host with a path and a raw
+query that itself carries a `?`. -/
+
+def checkRequestHeadAccessors : IO Bool := do
+  let ipv6 : Url :=
+    { scheme := "http"
+      host := "2001:db8::1"
+      port := some 80
+      path := ""
+      query := .raw "" }
+  let a ← checkRequestHeadAccessorsFor "bracketed IPv6 request with an empty path" ipv6
+    "[2001:db8::1]:80"
+    "/?"
+    "GET /? HTTP/1.1\r\nHost: [2001:db8::1]:80\r\nConnection: close\r\n\r\n"
+  let plain : Url :=
+    { scheme := "http"
+      host := "example.test"
+      path := "/p"
+      query := .raw "x?y" }
+  let b ← checkRequestHeadAccessorsFor "plain-host request with a raw query" plain
+    "example.test"
+    "/p?x?y"
+    "GET /p?x?y HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
+  pure (a && b)
+
 def main : IO Unit := do
   let mut allOk := true
   allOk := (← checkRequestWrites) && allOk
@@ -1401,6 +1475,7 @@ def main : IO Unit := do
   allOk := (← checkTruncationEveryPrefix) && allOk
   allOk := (← checkPostCompletionAbsorption) && allOk
   allOk := (← checkBounds) && allOk
+  allOk := (← checkRequestHeadAccessors) && allOk
   if allOk then
     IO.println "engine check: all assertions passed"
   else

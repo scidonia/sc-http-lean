@@ -199,6 +199,21 @@ def renderRequestHead (request : Request) (connection : ConnectionMode := .closi
   | some source => renderHeadWithFraming request connection (sourceBodyFraming request source)
   | none => renderHeadWithFraming request connection (wholeBodyFraming request)
 
+/-- The `Host` authority a request head writes for `url`: `Url.authorityHost url.host` with the
+decimal port appended only when the URL carries one. This composes the written value; it is not a
+validator, so a control-bearing host text is still refused at `renderRequestHead`. -/
+def requestAuthority (url : Url) : String :=
+  Url.authorityHost url.host ++
+    (match url.port with
+     | some port => ":" ++ toString port
+     | none => "")
+
+/-- The origin-form target a request head writes for `url`: the path, `/` when the path is empty,
+followed by the query's own rendered text. This composes the written value; it is not a validator,
+so a target that `renderRequestHead` would refuse is still returned unchanged here. -/
+def requestTarget (url : Url) : String :=
+  (if url.path.isEmpty then "/" else url.path) ++ url.query.render
+
 /-- Parse one response head and return it with the bytes after it. An input that ends inside the
 head is `.headIncomplete`; bytes that follow the head are returned as the remainder for the body
 reader or the connection owner. -/
