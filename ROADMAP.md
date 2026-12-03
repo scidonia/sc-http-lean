@@ -56,7 +56,8 @@ effect parameter, and the transport-streaming issues follow them. U1 exposes the
 authority and target alongside the client's renderer work, additively. P1 streams
 a pooled response body; the transport observability and body-bound issues follow it.
 W5 mirrors the WebSocket client over the Std.Async transport, which owns TCP and
-the shared TLS session; nats-lean waits for it. the last two land after the client because they share its transport
+the shared TLS session; W6 adds the per-read controls the LeanIn carrier needs;
+nats-lean waits for both. the last two land after the client because they share its transport
 paths. W2 and W3 are
 Assurance: the accept check is a security boundary and the switch decides whether a
 connection may be reused. W4 is Standard, under the boundary-inventory rule, with a
@@ -467,6 +468,29 @@ pinned contract for each public outcome.
         "the README states the connection the client owns, its TLS configuration and the Std deferred-close limit"
       ],
       "commit": "websocket-std: a client over the std transport"
+    },
+    {
+      "id": "W6",
+      "title": "Per-read controls for the LeanIn client",
+      "outcome": "A caller receives over the LeanIn WebSocket client with its own stop token and per-read relative deadline: a stop or expiry ends that read as a typed cancellation or deadline without consuming a message and releases the read admission, an answered ping does not reset the caller's budget, and clean EOF, a peer close and a delivered message keep their current shapes.",
+      "dependsOn": [
+        "W5"
+      ],
+      "ownedPaths": [
+        "packages/websocket-leanin/WebSocketLeanin/Client.lean",
+        "tests/suite/WebSocketCases.lean"
+      ],
+      "overlap": "advisory",
+      "order": 14,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a parked read stopped by the caller consumes no message and a later receive proceeds",
+        "an expired per-read bound is a typed deadline with the admission released",
+        "a ping answered inside the call leaves the caller's next budget unchanged",
+        "clean EOF, a peer close and a message keep their shapes"
+      ],
+      "commit": "websocket-leanin: receive with the caller's controls"
     }
   ]
 }
