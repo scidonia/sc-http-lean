@@ -150,6 +150,31 @@ Its limitation is documented at the branch and the issue carries the evidence.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "#steering",
+      "reason": "An upload streams only when the adapters consume pulled request pieces, so the item owns both adapter write paths.",
+      "changes": [
+        {
+          "item": "B3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Http/Engine.lean",
+            "Http/Value.lean",
+            "tests/engine/Check.lean"
+          ],
+          "to": [
+            "Http/Engine.lean",
+            "Http/Value.lean",
+            "tests/engine/Check.lean",
+            "packages/transport-std/TransportStd/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/session-pool",
@@ -250,14 +275,17 @@ Its limitation is documented at the branch and the issue carries the evidence.
         "contracts with an observed red where a pre-fix outcome exists"
       ],
       "commit": "transport: reuse connections across exchanges"
-    }
-    ,
+    },
     {
       "id": "B1",
       "title": "URL: represent the authorities and targets RFC 3986 allows",
       "outcome": "The URL model parses and renders bracketed IPv6 authorities, noncanonical ports and a path or query containing a literal ://, so such a Location resolves and its request target is rendered correctly.",
       "dependsOn": [],
-      "ownedPaths": ["Http/Value.lean", "Http/Wire/Head.lean", "tests/wire/Check.lean"],
+      "ownedPaths": [
+        "Http/Value.lean",
+        "Http/Wire/Head.lean",
+        "tests/wire/Check.lean"
+      ],
       "overlap": "serialize",
       "order": 1,
       "overlapNote": "tests/wire/Check.lean and Http/Value.lean are edited again by B2 and B3 after this item lands",
@@ -277,9 +305,14 @@ Its limitation is documented at the branch and the issue carries the evidence.
       "title": "Wire: decode response content codings",
       "outcome": "A response body with a supported Content-Encoding decodes to its plain bytes within a bound, an unsupported coding is a typed refusal, and an Accept-Encoding policy is available to callers.",
       "dependsOn": [],
-      "ownedPaths": ["Http/Wire/Body.lean", "Http/Wire/Coding.lean", "Http/Wire.lean", "tests/wire/Check.lean"],
+      "ownedPaths": [
+        "Http/Wire/Body.lean",
+        "Http/Wire/Coding.lean",
+        "Http/Wire.lean",
+        "tests/wire/Check.lean"
+      ],
       "overlap": "serialize",
-      "order": 2,
+      "order": 4,
       "overlapNote": "tests/wire/Check.lean was edited by B1; this item lands after it",
       "profile": "Standard",
       "workflow": "build-first",
@@ -297,7 +330,13 @@ Its limitation is documented at the branch and the issue carries the evidence.
       "title": "Engine: stream request bodies",
       "outcome": "A request body can be a source of pieces that the engine's write actions pull, so an upload streams without materialising the whole body, and the existing whole-body request keeps its behaviour.",
       "dependsOn": [],
-      "ownedPaths": ["Http/Engine.lean", "Http/Value.lean", "tests/engine/Check.lean"],
+      "ownedPaths": [
+        "Http/Engine.lean",
+        "Http/Value.lean",
+        "tests/engine/Check.lean",
+        "packages/transport-std/TransportStd/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean"
+      ],
       "overlap": "serialize",
       "order": 3,
       "overlapNote": "Http/Value.lean was edited by B1; this item lands after it",
@@ -316,7 +355,9 @@ Its limitation is documented at the branch and the issue carries the evidence.
       "title": "transport-curl: stream response pieces and trailers",
       "outcome": "The curl transport exposes response pieces and trailers in the same event shape as the native transports, or records why curl's whole-response surface cannot.",
       "dependsOn": [],
-      "ownedPaths": ["packages/transport-curl/"],
+      "ownedPaths": [
+        "packages/transport-curl/"
+      ],
       "profile": "Focused",
       "workflow": "build-first",
       "branch": "wi/b4-curl-stream",
@@ -326,7 +367,6 @@ Its limitation is documented at the branch and the issue carries the evidence.
       ],
       "commit": "transport-curl: stream response pieces and trailers"
     }
-
   ]
 }
 ```
