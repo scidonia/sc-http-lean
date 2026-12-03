@@ -14,8 +14,12 @@ An `https` exchange drives the shared `Tls.Session` over the same socket, so the
 streaming through the same engine and the peer's certificate is verified before a request byte is
 written. A deadline and a cancellation handle are carried per exchange: a parked read races
 `recvSelector` against the deadline timer and the cancellation selector, and the signal that wins
-is fed to the engine. The exact limit is stated in the [README](README.md): a connect or a write
-already in flight cannot be preempted, so it can outlast a deadline or a cancellation signal.
+is fed to the engine. `Config.connectTimeout` bounds how long `exchange` or `connect` waits for name
+resolution and for each TCP connect attempt, with one budget shared across every resolved address;
+the exchange deadline also bounds that wait when it is earlier. The exact limit is stated in the
+[README](README.md): the setup race bounds the caller, not the native call, so a lookup or connect
+already in flight continues and may retain its resources, and a write already in flight cannot be
+preempted either.
 
 ```lean
 import TransportStd

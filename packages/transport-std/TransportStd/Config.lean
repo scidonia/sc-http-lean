@@ -2,10 +2,11 @@
   What one exchange is told about its response bounds, its reads, its deadline and its TLS trust.
 
   A `Config` carries only what the adapter performs: the engine's head and trailer bounds, the size
-  of one parked read, the exchange-wide deadline, the cancellation handle, and the trust an `https`
-  exchange verifies against. It carries no timer of its own: the deadline is measured by one
-  exchange from the moment it starts, and a cancelled exchange stops at a parked read or at the next
-  phase boundary.
+  of one parked read, the exchange-wide deadline, the carrier-setup timeout, the cancellation
+  handle, and the trust an `https` exchange verifies against. It carries no timer of its own: the
+  deadline is measured by one exchange from the moment it starts, and a cancelled exchange stops at
+  a parked read or at the next phase boundary. Setup waiting is bounded by the earlier of the setup
+  timeout and the exchange deadline; the native lookup and connect themselves are not cancelled.
 -/
 import Http.Wire.Types
 import Std.Time
@@ -22,10 +23,18 @@ structure Config where
   limits : Http.Wire.Limits := {}
   /-- The most bytes one parked read asks the socket for. -/
   recvChunkSize : UInt64 := 65536
-  /-- The exchange-wide deadline, measured from the moment `exchange` starts. A parked read races
-  the remaining time, so the deadline is absolute rather than restarted per read. `none` is no
-  deadline. -/
+  /-- The exchange-wide deadline, measured from the moment `exchange` starts or, on a reused
+  carrier, from the moment `Connection.start` starts. A parked read races the remaining time, so
+  the deadline is absolute rather than restarted per read. `none` is no deadline. -/
   deadline : Option Std.Time.Millisecond.Offset := none
+  /-- The budget for establishing the carrier: name resolution and every TCP connect attempt,
+  measured once from the moment `exchange` or `connect` starts and shared by every resolved-address
+  attempt rather than restarted per attempt. It stops applying once a TCP connection exists, so
+  the TLS handshake, request writes, and response reads are governed by `deadline` alone. A setup
+  that does not finish by the earlier of this budget and `deadline` is reported as
+  `Error.deadlineExpired`; the native lookup or connect is not cancelled. `none` leaves the
+  exchange deadline as the setup bound. -/
+  connectTimeout : Option Std.Time.Millisecond.Offset := none
   /-- The cancellation handle a caller fires from another thread or task. `none` is no
   cancellation. -/
   cancel : Option Cancel := none

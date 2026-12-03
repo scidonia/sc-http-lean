@@ -90,6 +90,18 @@ Run every command through the flake from the repository root.
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/policy/Check.lean
   ```
+- UTC date and time formatting:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/time/Check.lean
+  ```
+- WebSocket upgrade handshake:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/websocket/HandshakeCheck.lean
+  ```
+- Session driver over the caller's effect:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/session/Check.lean
+  ```
 - Conformance suite (one invocation, one row per case, nonzero on a failed assertion):
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
@@ -134,6 +146,18 @@ Run every command through the flake from the repository root.
     lake exe transport-leanin-check "$ARTIFACTS/transport-leanin-peer" "$ARTIFACTS/certificates"'
   ```
 
+- `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn
+  fixtures directory; no public network. Its LeanIn deadline case is the third real-clock
+  case (a 100 ms deadline under a 10 s outer ceiling), and the stop path is tested
+  separately.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/websocket-leanin &&
+    cc -O2 -std=c11 -Wall -Wextra -o /tmp/websocket-leanin-peer peer/peer.c -lssl -lcrypto &&
+    lake build websocket-leanin-check &&
+    lake exe websocket-leanin-check /tmp/websocket-leanin-peer ../transport-leanin/peer/fixtures'
+  ```
+
 ## Dependencies
 
 The adapter packages pin their native dependencies, and the suite requires those packages by
@@ -142,6 +166,9 @@ path, so it inherits the same pins:
 - `sc_tls` is pinned to the `v0.1.0` release tag, so the delivered tree builds without a sibling
   checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep the
   socket and feed the session.
-- `transport-leanin` pins LeanIn to the immutable commit
-  `be15e0f69ca6d922a05db50e3168d77bb2f314ba`. The `v0.6.0` tag predates `LeanIn.Net.Tcp` and
-  `LeanIn.Net.Transport`, which the adapter imports.
+- `transport-leanin` and `websocket-leanin` pin LeanIn to the `v0.6.1` release tag
+  (`c1f95f0`), which carries the C read-buffer growth fix across `alloc_cb` chunks.
+  `LeanIn` `main` carries size-aware cancelable reads (`recvSized?`) but that fix is not
+  merged into it; pinning `main` reproduced `ENOBUFS` on a large response read. Move the
+  pin to a release that carries both when LeanIn merges them. `v0.6.0` predates
+  `LeanIn.Net.Tcp` and `LeanIn.Net.Transport`, which the adapter imports.

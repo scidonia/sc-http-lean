@@ -93,6 +93,7 @@ def describeAction : Action → String
   | .bodyChunk bytes => s!"bodyChunk {describeBytes bytes}"
   | .trailers fields => s!"trailers {describeHeaders fields}"
   | .complete => "complete"
+  | .switchProtocols prefetched => s!"switchProtocols {describeBytes prefetched}"
   | .fail failure => s!"fail {reprStr failure}"
 
 def describeActions (actions : Array Action) : String :=
@@ -217,6 +218,31 @@ def headResponse : ByteArray :=
 
 def interimThenFinal : ByteArray :=
   utf8 "HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nxyz"
+
+/-- A clean `101 Switching Protocols`: no `Content-Length` and no `Transfer-Encoding`, so the
+exchange ends at the head and the live carrier passes to the caller. -/
+def switchHeadBytes : ByteArray :=
+  utf8 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+
+/-- The bytes already read after the switch head. They are not valid UTF-8 and are not a response
+body, so only the exact byte-for-byte handoff satisfies the comparison. -/
+def switchPrefix : ByteArray :=
+  ByteArray.mk #[0x00, 0x81, 0xFE, 0xFF, 0x0D, 0x0A, 0x7F]
+
+def switchResponse : ByteArray := switchHeadBytes ++ switchPrefix
+
+def switchWithContentLengthBad : ByteArray :=
+  utf8 "HTTP/1.1 101 Switching Protocols\r\nContent-Length: bad\r\n\r\n"
+
+def switchWithTransferEncoding : ByteArray :=
+  utf8 "HTTP/1.1 101 Switching Protocols\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+def switchWithBothFramingFields : ByteArray :=
+  utf8 "HTTP/1.1 101 Switching Protocols\r\nContent-Length: bad\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+/-- A non-101 response with the same malformed length keeps the body-decoder's own refusal. -/
+def nonSwitchContentLengthBad : ByteArray :=
+  utf8 "HTTP/1.1 200 OK\r\nContent-Length: bad\r\n\r\n"
 
 /-- Build the expected final response head from the public `Header.of?` constructor, so a
 fixture header cannot disagree with the value the parser would produce. -/
@@ -641,6 +667,89 @@ def checkRequestWrites : IO Bool := do
       (requestWrites (started.actions ++ stepActions)).size
     pure (a && b && c && d && e && f && g)
 
+/-- A render result is compared by typed error or exact emitted bytes. -/
+def describeRenderResult : Except WireError ByteArray → String
+  | .error error => s!"error {reprStr error}"
+  | .ok bytes => s!"ok {describeBytes bytes}"
+
+/-! Compare a public `renderRequestHead request mode` result with its exact expected value. The
+mode defaults to `.closing`, preserving existing assertions; upgrade and keep-alive contracts
+select their mode explicitly. The constructor and payload are both compared, so a different typed
+error, count, or rendered head fails the assertion. `ByteArray` has no `BEq (Except …)` instance
+in this toolchain, so success payloads use `checkEqBytes`. -/
+def checkRenderRequestHead (label : String) (request : Request)
+    (expected : Except WireError ByteArray)
+    (mode : ConnectionMode := .closing) : IO Bool :=
+  match expected, renderRequestHead request mode with
+  | .error expectedError, .error actualError => checkEq label expectedError actualError
+  | .ok expectedBytes, .ok actualBytes => checkEqBytes label expectedBytes actualBytes
+  | _, actual => do
+    reportFailure label
+      s!"expected {describeRenderResult expected}, got {describeRenderResult actual}"
+    pure false
+
+/-! ## Upgrade rendering -/
+
+/-- The upgrade fixture carries an `Upgrade` field, a caller `Connection` field that must be
+stripped, and one ordinary field that must pass through. -/
+def upgradeHeaders : Except HeaderError (Array Header) :=
+  headersOf? #[("Upgrade", "websocket"), ("Connection", "keep-alive"), ("X-Test", "1")]
+
+/-- The same fixture without an `Upgrade` field, for the typed refusal. -/
+def noUpgradeHeaders : Except HeaderError (Array Header) :=
+  headersOf? #[("Connection", "keep-alive"), ("X-Test", "1")]
+
+def upgradeUrl : Url := { scheme := "http", host := "example.test", path := "/chat" }
+
+/-- Assert the upgrade renderer's exact bytes, its missing-`Upgrade` refusal, the engine's head
+write, and the unchanged default modes. Each exact expected head carries exactly one
+`Connection: Upgrade`; the caller's `Connection: keep-alive` never appears. -/
+def checkUpgradeRendering : IO Bool := do
+  match upgradeHeaders, noUpgradeHeaders with
+  | .error error, _ => do
+      reportFailure "the upgrade fixture headers are accepted"
+        s!"the fixture header was refused: {repr error}"
+      pure false
+  | _, .error error => do
+      reportFailure "the missing-upgrade fixture headers are accepted"
+        s!"the fixture header was refused: {repr error}"
+      pure false
+  | .ok headers, .ok missing => do
+      let request : Request := { method := .get, url := upgradeUrl, headers }
+      let missingRequest : Request := { method := .get, url := upgradeUrl, headers := missing }
+      let expectedUpgrade := utf8
+        "GET /chat HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nX-Test: 1\r\nConnection: Upgrade\r\n\r\n"
+      let expectedClosing := utf8
+        "GET /chat HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nX-Test: 1\r\nConnection: close\r\n\r\n"
+      let expectedKeepAlive := utf8
+        "GET /chat HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nX-Test: 1\r\n\r\n"
+      let a ← checkRenderRequestHead
+        "the upgrade mode writes exactly the caller fields and one generated Connection: Upgrade"
+        request (.ok expectedUpgrade) .upgrade
+      let b ← checkRenderRequestHead
+        "the upgrade mode without an Upgrade field is exactly missingUpgrade"
+        missingRequest (.error .missingUpgrade) .upgrade
+      let c ← checkRenderRequestHead
+        "the closing mode is byte-identical and strips the caller Connection"
+        request (.ok expectedClosing)
+      let d ← checkRenderRequestHead
+        "the keep-alive mode is byte-identical and writes no Connection field"
+        request (.ok expectedKeepAlive) .keepAlive
+      let started := start defaultLimits request .upgrade
+      let e ← checkActions
+        "Engine.start in upgrade mode writes exactly the rendered head then the body"
+        #[.writeRequestHead expectedUpgrade, .writeRequestBody ByteArray.empty]
+        started.actions
+      let failed := start defaultLimits missingRequest .upgrade
+      let f ← checkActions
+        "Engine.start in upgrade mode without Upgrade emits exactly the typed failure"
+        #[.fail (.wire .missingUpgrade)] failed.actions
+      let g ← checkEq "the refused start writes no request bytes" 0
+        (requestWrites failed.actions).size
+      let h ← checkEq "the refused start leaves the exchange failed"
+        (Mode.failed (.wire .missingUpgrade)) failed.state.mode
+      pure (a && b && c && d && e && f && g && h)
+
 /-- Every value of one request-head field, matched without case, from the rendered bytes. -/
 def headFieldValues (bytes : ByteArray) (name : String) : List String :=
   let text := String.fromUTF8? bytes |>.getD ""
@@ -681,25 +790,6 @@ def checkKnownLengthSourceHead : IO Bool := do
         "a known-length source does not emit chunked framing"
         encodings.isEmpty
       pure (a && b && c)
-
-/-- A render result is compared by typed error or exact emitted bytes. -/
-def describeRenderResult : Except WireError ByteArray → String
-  | .error error => s!"error {reprStr error}"
-  | .ok bytes => s!"ok {describeBytes bytes}"
-
-/-- Compare a public `renderRequestHead` result against the exact expected value. The constructor
-and its payload are both compared, so a different typed error, a different count, or a rendered
-head all fail the same assertion. `ByteArray` has no `BEq (Except …)` instance in this toolchain,
-so the success payload is compared with `checkEqBytes`. -/
-def checkRenderRequestHead (label : String) (request : Request)
-    (expected : Except WireError ByteArray) : IO Bool :=
-  match expected, renderRequestHead request with
-  | .error expectedError, .error actualError => checkEq label expectedError actualError
-  | .ok expectedBytes, .ok actualBytes => checkEqBytes label expectedBytes actualBytes
-  | _, actual => do
-    reportFailure label
-      s!"expected {describeRenderResult expected}, got {describeRenderResult actual}"
-    pure false
 
 /-- A caller's explicit `Content-Length` that disagrees with a known-length source is a typed
 refusal, never a silently normalized field: the source's declared length is the framing the
@@ -903,6 +993,84 @@ def checkFramingPaths : IO Bool := do
     "a fixed body of length zero completes with no body action"
     defaultLimits getRequest zeroLengthResponse zeroHead ByteArray.empty #[]
   pure (a && b && c && d && e && f && g && h)
+
+/-! ## A 101 upgrade switches at the head -/
+
+/-- The clean switch: a `101` with neither framing field delivers its final head and then exactly
+one terminal switch action whose payload is every byte already read after the head terminator. No
+body chunk, trailer section, or normal completion follows, and the switched exchange emits nothing
+on later input. The whole response arrives in one receipt, so the payload is bound to the bytes
+after the terminator rather than to a later read. -/
+def checkCleanSwitch : IO Bool := do
+  let some switchHead ← expectResponse "101 switch head" 101
+      #[("Upgrade", "websocket"), ("Connection", "Upgrade")]
+    | pure false
+  let started := start defaultLimits getRequest
+  let a ← checkEq "start leaves the exchange receiving before the 101"
+    Mode.receiving started.state.mode
+  let (actions, final) := driveFrom started.state [.received switchResponse]
+  let b ← checkActions
+    "a clean 101 delivers its head then one switch carrying the exact already-read suffix"
+    #[.responseHead switchHead, .switchProtocols switchPrefix] actions
+  let c ← checkEq "a switched exchange ends in switched mode" Mode.switched final.mode
+  let d ← checkNoBodyChunks "a clean 101 emits no body chunk" actions
+  let e ← checkActions "a clean 101 emits no trailer section" #[]
+    (actions.filter fun action =>
+      match action with
+      | .trailers _ => true
+      | _ => false)
+  let f ← checkActions "a clean 101 emits no normal completion" #[]
+    (actions.filter fun action => action == .complete)
+  let g ← checkEq "a switched exchange retains no delivered head"
+    (none : Option ResponseHead) final.decoder.head?
+  let h ← checkEqBytes "a switched exchange retains no response bytes"
+    ByteArray.empty final.decoder.retainedHead
+  let (laterActions, afterLater) := driveFrom final
+    [.received (utf8 "later"), .endOfInput, .deadline, .cancel]
+  let i ← checkActions "a switched exchange emits nothing on later input" #[] laterActions
+  let j ← checkEq "later input leaves the switched mode unchanged" Mode.switched afterLater.mode
+
+  -- The payload is the empty suffix when the receipt ends at the head terminator.
+  let (emptyActions, emptyFinal) := driveFrom started.state [.received switchHeadBytes]
+  let k ← checkActions
+    "a clean 101 with no bytes after the head switches on the empty suffix"
+    #[.responseHead switchHead, .switchProtocols ByteArray.empty] emptyActions
+  let l ← checkEq "an empty-suffix switch ends in switched mode" Mode.switched emptyFinal.mode
+  pure (a && b && c && d && e && f && g && h && i && j && k && l)
+
+/-- A final `101` carrying `Content-Length`, `Transfer-Encoding`, or both is a protocol violation:
+each fails with exactly the typed switch refusal, yields no head and no switch, and ends failed. A
+non-101 response with the same malformed length is the control that the decoder's own
+`invalidContentLength` refusal is unchanged. -/
+def checkSwitchFramingRefusals : IO Bool := do
+  let refusals : Array (String × ByteArray) :=
+    #[("Content-Length", switchWithContentLengthBad),
+      ("Transfer-Encoding", switchWithTransferEncoding),
+      ("Content-Length and Transfer-Encoding", switchWithBothFramingFields)]
+  let expected : Array Action := #[.fail (.wire .unsupportedProtocolSwitch)]
+  let expectedMode := Mode.failed (.wire .unsupportedProtocolSwitch)
+  let mut allRefused := true
+  for entry in refusals do
+    let label := entry.1
+    let (actions, final) :=
+      driveFrom (start defaultLimits getRequest).state [.received entry.2]
+    let refusedActions ← checkActions
+      s!"a 101 carrying {label} fails with exactly the typed switch refusal and no head or switch"
+      expected actions
+    let refusedMode ← checkEq
+      s!"a 101 carrying {label} leaves the exchange failed with that refusal"
+      expectedMode final.mode
+    allRefused := (refusedActions && refusedMode) && allRefused
+  let (controlActions, controlFinal) :=
+    driveFrom (start defaultLimits getRequest).state [.received nonSwitchContentLengthBad]
+  let expectedControl : Array Action := #[.fail (.wire (.invalidContentLength "bad"))]
+  let controlOk ← checkActions
+    "a non-101 response with Content-Length bad keeps the existing invalidContentLength refusal"
+    expectedControl controlActions
+  let controlMode ← checkEq
+    "the non-101 invalid Content-Length failure leaves the exchange failed"
+    (.failed (.wire (.invalidContentLength "bad"))) controlFinal.mode
+  pure (allRefused && controlOk && controlMode)
 
 /-! ## Every two-part byte cut -/
 
@@ -1280,9 +1448,84 @@ example :
   · with_unfolding_all rfl
   · with_unfolding_all rfl
 
+/-! ## Request-head accessors
+
+Actor: a Lean HTTP client (a request caller) that constructs a `Url` and a `Request` and obtains
+request-head values through the public `Http.Wire` boundary — `requestAuthority`,
+`requestTarget`, and `renderRequestHead`. Each check compares what those public entry points
+return for one URL with the `Host` value and request-line target the rendered head carries for
+the same URL, and compares the complete head with its expected bytes. -/
+
+/-- The target token of a rendered request head's first line, taken from the
+`METHOD SP target SP HTTP-version` form. `none` means the bytes carry no such line. -/
+def requestLineTarget? (head : ByteArray) : Option String :=
+  let text := String.fromUTF8? head |>.getD ""
+  match text.splitOn "\r\n" with
+  | line :: _ =>
+      match line.splitOn " " with
+      | [_method, target, _version] => some target
+      | _ => none
+  | [] => none
+
+/-- Check one URL as a Lean HTTP client's request caller sees it through the public `Http.Wire`
+request-head boundary: `renderRequestHead` renders the `Request` the caller built, the
+`requestAuthority` accessor equals the sole `Host` value in that head, the `requestTarget`
+accessor equals the target token of that head's request line, and each accessor and the complete
+rendered head carry the expected value. -/
+def checkRequestHeadAccessorsFor (label : String) (url : Url)
+    (expectedAuthority expectedTarget expectedHead : String) : IO Bool := do
+  let request : Request := { method := .get, url }
+  match renderRequestHead request with
+  | .error error => do
+      reportFailure s!"{label}: the request renders a head"
+        s!"renderRequestHead refused: {repr error}"
+      pure false
+  | .ok head => do
+      let hostValues := headFieldValues head "host"
+      let parsedTarget := requestLineTarget? head
+      let a ← checkEqBytes s!"{label}: the rendered head carries the exact expected bytes"
+        (utf8 expectedHead) head
+      let b ← checkEq s!"{label}: the authority accessor equals the rendered Host value"
+        [requestAuthority url] hostValues
+      let c ← checkEq s!"{label}: the target accessor equals the rendered request-line target"
+        (some (requestTarget url)) parsedTarget
+      let d ← checkEq s!"{label}: the authority accessor carries the expected value"
+        expectedAuthority (requestAuthority url)
+      let e ← checkEq s!"{label}: the target accessor carries the expected value"
+        expectedTarget (requestTarget url)
+      pure (a && b && c && d && e)
+
+/-- A request head a Lean HTTP client renders: its `Host` and request-line target equal the
+public `Http.Wire` `requestAuthority` and `requestTarget` values for a bracketed IPv6 authority
+with an empty path and a present-but-empty raw query, and for a plain host with a path and a raw
+query that itself carries a `?`. -/
+
+def checkRequestHeadAccessors : IO Bool := do
+  let ipv6 : Url :=
+    { scheme := "http"
+      host := "2001:db8::1"
+      port := some 80
+      path := ""
+      query := .raw "" }
+  let a ← checkRequestHeadAccessorsFor "bracketed IPv6 request with an empty path" ipv6
+    "[2001:db8::1]:80"
+    "/?"
+    "GET /? HTTP/1.1\r\nHost: [2001:db8::1]:80\r\nConnection: close\r\n\r\n"
+  let plain : Url :=
+    { scheme := "http"
+      host := "example.test"
+      path := "/p"
+      query := .raw "x?y" }
+  let b ← checkRequestHeadAccessorsFor "plain-host request with a raw query" plain
+    "example.test"
+    "/p?x?y"
+    "GET /p?x?y HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n"
+  pure (a && b)
+
 def main : IO Unit := do
   let mut allOk := true
   allOk := (← checkRequestWrites) && allOk
+  allOk := (← checkUpgradeRendering) && allOk
   allOk := (← checkKnownLengthSourceHead) && allOk
   allOk := (← checkExplicitContentLengthConflict) && allOk
   allOk := (← checkConflictingBodyRequest) && allOk
@@ -1290,11 +1533,14 @@ def main : IO Unit := do
   allOk := (← checkResponseActionOrder) && allOk
   allOk := (← checkChunksFollowReceipts) && allOk
   allOk := (← checkFramingPaths) && allOk
+  allOk := (← checkCleanSwitch) && allOk
+  allOk := (← checkSwitchFramingRefusals) && allOk
   allOk := (← checkAllSplits) && allOk
   allOk := (← checkEofAndSignals) && allOk
   allOk := (← checkTruncationEveryPrefix) && allOk
   allOk := (← checkPostCompletionAbsorption) && allOk
   allOk := (← checkBounds) && allOk
+  allOk := (← checkRequestHeadAccessors) && allOk
   if allOk then
     IO.println "engine check: all assertions passed"
   else

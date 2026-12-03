@@ -3,9 +3,10 @@
 
   Each network case names an HTTP client and acts at the public `Http.Session.Session.run`
   boundary over a pooled `Http.Session.Transport` supplied by one native adapter. The transport
-  factories are supplied by the suite entry point: this module does not import
-  `Http.Session.Pool`, so the same case bodies can run in the reconstructed base archive, whose
-  adapters expose only the one-shot route. Requests, scripted responses, and peer observations
+  factories are supplied by the suite entry point. This module also imports `Http.Session.Pool`
+  directly for the W3 no-reuse case, which builds a deterministic fake carrier inline and drives
+  it through `Pool.toTransport`; the adapter cases keep their factories so their bodies stay
+  independent of any one adapter's carrier type. Requests, scripted responses, and peer observations
   are joined by the request target and the peer's accept ID and ordinal; assertions parse the
   peer's records rather than counting tokens in assembled text.
 
@@ -19,10 +20,11 @@
   exception-path case: a throwing `exchange`, a throwing `reusable?` after a complete reusable
   response, and a throwing release-time clock must each close the carrier exactly once and leave
   the caller with the exact original exception, with the probe's close diagnostic still reaching
-  the sink. The fake carriers themselves are constructed by the suite entry point; this module
-  owns the assertions over their records.
+  the sink. The POOL2/POOL4 fake carriers are constructed by the suite entry point; the W3
+  101 no-reuse carrier is built inline here. This module owns the assertions over every record.
 -/
 import Http.Session
+import Http.Session.Pool
 import Http.Wire.Types
 import PoolPeer
 import SuiteReport
@@ -1311,5 +1313,138 @@ def pool4 (makeLane : Nat → Option Nat → IO ClockLane) (makeBatchLane : IO B
     let batch ← pool4Batch failures makeBatchLane
     let sweep ← pool4Sweep failures makeBatchLane
     pure (primary && defaultLane && zero && batch && sweep)
+
+/-! ## W3 — a switched 101 carrier is never returned to the pool -/
+
+/-- One fake-carrier exchange for the W3 no-reuse contract: the carrier the pool selected, the
+request target, and the status that carrier answered. The three fields are recorded together so a
+status assertion is bound to the same record that names its carrier and target. -/
+structure W3Exchange where
+  carrier : Nat
+  target : String
+  status : Nat
+deriving Repr, BEq
+
+/-- The fake carrier's acquisition, exchange, and close records for the W3 no-reuse contract. -/
+structure W3Trace where
+  acquired : Array Nat
+  exchanges : Array W3Exchange
+  closed : Array Nat
+deriving Repr, BEq
+
+def w3ExchangeFor? (trace : W3Trace) (target : String) : Option W3Exchange :=
+  trace.exchanges.findSome? fun exchange =>
+    if exchange.target == target then some exchange else none
+
+def w3CarrierFor? (trace : W3Trace) (target : String) : Option Nat :=
+  (w3ExchangeFor? trace target).map fun exchange => exchange.carrier
+
+def w3StatusOf? (result : Except (Failure FakeError) Response) : Option Nat :=
+  match result with
+  | .ok response => some response.status.code
+  | .error _ => none
+
+/-- The returned status is compared with the status in the fake carrier's own
+`(carrier, target, status)` exchange record for that target. -/
+def w3CheckStatus (failures : Failures) (label : String) (trace : W3Trace)
+    (target : String) (result : Except (Failure FakeError) Response) : IO Bool :=
+  match w3ExchangeFor? trace target, result with
+  | some exchange, .ok response =>
+      failures.eq
+        s!"{label}: returned status matches carrier {exchange.carrier}'s record for {target}"
+        exchange.status response.status.code
+  | some _, .error failure => do
+      failures.add label s!"the request failed instead of returning a response: {reprStr failure}"
+      pure false
+  | none, _ => do
+      failures.add label s!"the carrier recorded no exchange for {target}"
+      pure false
+
+/-- A `101 Switching Protocols` ends the HTTP carrier. Two completed `200` controls share carrier
+1; `/upgrade` is answered `101` on carrier 1, which is closed exactly once and never idle; the
+next HTTP request is carried by a different carrier, 2, and completes with `200`. Every returned
+status is asserted against the status in the carrier's `(carrier, target, status)` record, and the
+control, switch, and later-request carriers are read from those same records. -/
+def w3NoReuseCase : IO Bool :=
+  runCase "pool-101-no-reuse" fun failures => do
+    let next ← IO.mkRef 0
+    let acquired ← IO.mkRef (#[] : Array Nat)
+    let exchanges ← IO.mkRef (#[] : Array W3Exchange)
+    let closed ← IO.mkRef (#[] : Array Nat)
+    let contentLength ←
+      match Header.of? "Content-Length" "5" with
+      | .ok header => pure header
+      | .error error =>
+          throw (IO.userError s!"the W3 fake response header is invalid: {reprStr error}")
+    let completed : Response :=
+      { version := Version.http11
+        status := { code := 200 }
+        headers := #[contentLength]
+        body := "hello".toUTF8 }
+    let switched : Response :=
+      { version := Version.http11
+        status := { code := 101 }
+        headers := #[]
+        body := ByteArray.empty }
+    let carrier : Http.Session.Pool.Carrier Nat FakeError := {
+      acquire := fun _ => do
+        let id ← next.modifyGet fun current => (current + 1, current + 1)
+        acquired.modify fun seen => seen.push id
+        pure (.ok id),
+      exchange := fun id request => do
+        let status := if request.url.path == "/upgrade" then 101 else 200
+        exchanges.modify fun seen =>
+          seen.push { carrier := id, target := request.url.path, status := status }
+        pure (.ok (if status == 101 then switched else completed)),
+      reusable? := fun _ => pure (.ok true),
+      close := fun id => do
+        closed.modify fun seen => seen.push id
+        pure none }
+    let config : Http.Session.Pool.Config FakeError :=
+      { maxIdlePerOrigin := 1, idleTtlMs := 30_000, now := pure 0 }
+    let pool ← Http.Session.Pool.new config carrier
+    let transport := Http.Session.Pool.toTransport pool
+    let first ← runSession transport (requestFor 8080 "/control-first")
+    let second ← runSession transport (requestFor 8080 "/control-reuse")
+    let upgrade ← runSession transport (requestFor 8080 "/upgrade")
+    let after ← runSession transport (requestFor 8080 "/after")
+    let trace : W3Trace := {
+      acquired := (← acquired.get)
+      exchanges := (← exchanges.get)
+      closed := (← closed.get) }
+    let firstRel ← w3CheckStatus failures "W3 101 no-reuse: /control-first"
+      trace "/control-first" first
+    let secondRel ← w3CheckStatus failures "W3 101 no-reuse: /control-reuse"
+      trace "/control-reuse" second
+    let upgradeRel ← w3CheckStatus failures "W3 101 no-reuse: /upgrade"
+      trace "/upgrade" upgrade
+    let afterRel ← w3CheckStatus failures "W3 101 no-reuse: /after"
+      trace "/after" after
+    let controlsOk ← failures.eq "W3 101 no-reuse: both controls return 200"
+      #[some 200, some 200] #[w3StatusOf? first, w3StatusOf? second]
+    let upgradeOk ← failures.eq "W3 101 no-reuse: /upgrade returns 101"
+      (some 101) (w3StatusOf? upgrade)
+    let afterOk ← failures.eq "W3 101 no-reuse: /after returns 200"
+      (some 200) (w3StatusOf? after)
+    let firstCarrier ← failures.eq "W3 101 no-reuse: /control-first runs on carrier 1"
+      (some 1) (w3CarrierFor? trace "/control-first")
+    let secondCarrier ← failures.eq "W3 101 no-reuse: /control-reuse reuses carrier 1"
+      (some 1) (w3CarrierFor? trace "/control-reuse")
+    let upgradeCarrier ← failures.eq "W3 101 no-reuse: /upgrade runs on carrier 1"
+      (some 1) (w3CarrierFor? trace "/upgrade")
+    let closedOnce ← failures.eq
+      "W3 101 no-reuse: the switched carrier 1 is closed exactly once" #[1] trace.closed
+    let acquiredOk ← failures.eq
+      "W3 101 no-reuse: exactly carriers 1 and 2 are acquired" #[1, 2] trace.acquired
+    let different ← failures.true
+      "W3 101 no-reuse: /after does not reuse the switched carrier"
+      (match w3CarrierFor? trace "/upgrade", w3CarrierFor? trace "/after" with
+       | some switchedCarrier, some laterCarrier => switchedCarrier != laterCarrier
+       | _, _ => false)
+    let afterCarrier ← failures.eq "W3 101 no-reuse: /after runs on fresh carrier 2"
+      (some 2) (w3CarrierFor? trace "/after")
+    pure (firstRel && secondRel && upgradeRel && afterRel && controlsOk && upgradeOk &&
+      afterOk && firstCarrier && secondCarrier && upgradeCarrier && closedOnce && acquiredOk &&
+      different && afterCarrier)
 
 end SuitePool

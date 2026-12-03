@@ -20,6 +20,14 @@ connections by origin; and three transports over the shared engine — `Std.Asyn
 LeanIn's carrier, and the `curl` process — each with its own package and check. A conformance
 suite drives the same cases across them.
 
+A WebSocket client over the LeanIn carrier lives in `packages/websocket-leanin`: it upgrades
+`ws://` or `wss://` through the native transport, takes the open carrier and its prefetched
+bytes from the engine's switching-protocols outcome, and then reassembles text and binary
+messages under byte and fragment bounds with UTF-8 validated across fragments, answers ping,
+performs a bounded close, and lets a stop or deadline cancel only a parked read. The handshake
+and frame codecs are pure under `Http/WebSocket`, and the request renderer gained the upgrade
+mode that writes `Connection: Upgrade`.
+
 ## Design target
 
 - The wire codecs and exchange engine are pure; an adapter owns the socket, the clock,

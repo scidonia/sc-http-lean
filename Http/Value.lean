@@ -21,9 +21,12 @@
   * Path segments are encoded from UTF-8 bytes, with `/` preserved only where a path separator
     belongs. `String.length` is never a byte count.
 
-  A `Header` has no public constructor. `Header.of?` is the only way to build one, so a name or
-  value that could inject a second field or a second message never becomes a `Header` in the
-  first place.
+  A `Header` has no public constructor. `Header.of?` checks a raw octet carrier,
+  `Header.ofText?` encodes a UTF-8 text value into that carrier before checking it, and
+  `Header.ofValid` takes a proof of the same check, so a name or value that could inject a
+  second field or a second message never becomes a `Header` in the first place. The raw and the
+  text route are distinct: `of?` stores the value's characters as octets, while `ofText?` stores
+  the UTF-8 bytes of its text and `Header.textValue?` decodes them back.
 -/
 
 namespace Http
@@ -164,8 +167,10 @@ inductive HeaderError where
   | controlInValue (name : String)
 deriving Repr, BEq, DecidableEq
 
-/-- One header field. The constructor is private: a caller builds a field only through
-`Header.of?`, which refuses a name or value that could inject a second field.
+/-- One header field. The constructor is private, and every construction route establishes the
+same name-and-value validity: `Header.of?` checks a raw octet carrier, `Header.ofText?` encodes a
+UTF-8 text value into that carrier and checks it, and `Header.ofValid` takes a `Header.Valid`
+proof. No route admits a name or value that could inject a second field.
 
 `value` is a one-character-per-octet carrier, not a UTF-8 text view. Each stored `Char` has a
 code point from 0 through 255 and denotes exactly that octet: a raw field octet `0x80` is the
@@ -181,7 +186,7 @@ deriving Repr, BEq
 
 namespace Header
 
-/-- The name-and-value check behind `of?` and `validate`. -/
+/-- The name-and-value check behind `Header.Valid`, `of?`, `ofText?`, and `validate`. -/
 def validateNameValue (name value : String) : Except HeaderError Unit :=
   if name.isEmpty then
     .error .emptyName
@@ -192,14 +197,79 @@ def validateNameValue (name value : String) : Except HeaderError Unit :=
   else
     .ok ()
 
-/-- Build a header from a name and a value, refusing anything that is not a token name and
-permitted field value. The value is validated as its octet carrier: it may hold HTAB, SP, VCHAR,
-or obs-text (code points `0x80` through `0xFF`), and a code point above `0xFF` or a prohibited
-control such as CR, LF, NUL, or DEL is refused. -/
+/-- The proposition that a name and a raw octet carrier pass `Header.validateNameValue`: the name
+is a nonempty token, and every value character is a permitted field octet. Value validity is
+about octets, not text: a raw obs-text carrier such as `String.singleton (Char.ofNat 0x80)`
+satisfies this predicate even though it has no UTF-8 text decoding.
+
+The proposition is decidable, so a builder that knows its literal pairs can collect headers
+directly instead of threading `Except`:
+
+```lean
+def traceHeaders : Array Header :=
+  #[Header.ofValid "X-Trace" "kept" (by decide),
+    Header.ofValid "X-Mode" "raw" (by decide)]
+```
+-/
+def Valid (name value : String) : Prop :=
+  validateNameValue name value = .ok ()
+
+/-- `Header.Valid` is decided by running the same validator, so `by decide` checks a literal
+name and value in the kernel. -/
+instance (name value : String) : Decidable (Valid name value) :=
+  match h : validateNameValue name value with
+  | .ok () => isTrue h
+  | .error _ =>
+      isFalse (by
+        intro valid
+        change validateNameValue name value = .ok () at valid
+        rw [h] at valid
+        cases valid)
+
+/-- Build a header from a name and a raw octet carrier value, refusing anything that is not a
+token name and permitted field value. The value is validated as its octet carrier: it may hold
+HTAB, SP, VCHAR, or obs-text (code points `0x80` through `0xFF`), and a code point above `0xFF`
+or a prohibited control such as CR, LF, NUL, or DEL is refused. For a UTF-8 text value, use
+`Header.ofText?`, which encodes the text's bytes into this carrier first. -/
 def of? (name value : String) : Except HeaderError Header :=
   match validateNameValue name value with
   | .error e => .error e
   | .ok () => .ok ⟨name, value⟩
+
+/-- Build a header from a name, a raw octet carrier value, and a proof that both pass the same
+check as `Header.of?`. The result is a `Header`, not an `Except`, so a builder that already knows
+its literal pairs can collect them directly; dynamic input still goes through `Header.of?` or
+`Header.ofText?`. The private constructor remains inaccessible. -/
+def ofValid (name value : String) (_valid : Valid name value) : Header :=
+  ⟨name, value⟩
+
+/-- A text as the one-character-per-octet carrier: each UTF-8 byte becomes the character of the
+same code point. -/
+private def carrierOfText (text : String) : String :=
+  String.ofList (text.toUTF8.toList.map fun b => Char.ofNat b.toNat)
+
+/-- Build a header whose value is a UTF-8 text. The text's UTF-8 bytes become carrier characters
+one for one, so non-ASCII text reaches the wire as its UTF-8 spelling and `Header.textValue?`
+returns the same text. For example, `"café"` becomes the five characters `c`, `a`, `f`, U+00C3,
+U+00A9, which render as the octets `63 61 66 C3 A9`; the raw constructor `Header.of?` would
+instead store the four-character obs-text value ending in U+00E9.
+
+The name is not encoded: it must already be a token. A value text whose bytes include a prohibited
+field octet, such as CR, LF, NUL, or DEL, is refused with the same typed `HeaderError` as
+`Header.of?`; an invalid name is refused as `.emptyName` or `.nonTokenName`. -/
+def ofText? (name text : String) : Except HeaderError Header :=
+  of? name (carrierOfText text)
+
+/-- A carrier as its octets: each character's code point is the octet written. -/
+private def carrierBytes (carrier : String) : ByteArray :=
+  ByteArray.mk (carrier.toList.map fun c => UInt8.ofNat c.toNat).toArray
+
+/-- Decode a header's raw carrier as UTF-8 text. Each carrier character is read as its octet and
+the octet sequence is decoded only when it is valid UTF-8, so a raw obs-text carrier such as
+`String.singleton (Char.ofNat 0x80)` yields `none` rather than a replacement character. A value
+built by `Header.ofText?` decodes back to the text it was built from. -/
+def textValue? (header : Header) : Option String :=
+  String.fromUTF8? (carrierBytes header.value)
 
 /-- Re-check a header. A `Header` is already validated by construction; a renderer calls this
 before writing one so the check sits at the point the bytes leave. -/
@@ -353,6 +423,23 @@ def render : Query → String
     else "?" ++ String.intercalate "&"
       (pairs.toList.map fun (k, v) => percentEncode k ++ "=" ++ percentEncode v)
   | .raw text => "?" ++ text
+
+/-- The query's pairs, encoded as they reach the wire and in the order the query carries them.
+`Query.empty` has no pairs, and neither has a received query whose text is empty, so `Query.raw ""`
+yields `#[]` although it still renders its `?`. `Query.params` yields each name and value
+percent-encoded exactly as `render` writes them. `Query.raw` is not decoded: its text is split on
+`&` and each item at its first `=`, keeping the spelling the message carried — percent escapes,
+`+`, and a missing `=` — and an item with no `=` has an empty value. -/
+def encodedPairs : Query → Array (String × String)
+  | .empty => #[]
+  | .params pairs => pairs.map fun (k, v) => (percentEncode k, percentEncode v)
+  | .raw text =>
+    if text.isEmpty then #[]
+    else
+      (text.splitOn "&").toArray.map fun item =>
+        match item.splitOn "=" with
+        | [] => (item, "")
+        | name :: rest => (name, String.intercalate "=" rest)
 
 /-- Add one pair. An already-encoded query keeps its bytes and gains an encoded pair, which is
 what a page token on a signed link needs. -/
@@ -525,9 +612,25 @@ def bodyConflict? (r : Request) : Option String :=
       if r.body.isEmpty then none
       else some "the request carries both whole-body bytes and a body source"
 
-/-- A header's value, matched case-insensitively. -/
+/-- A header's first value, matched case-insensitively. Use `Request.headerValues` to read every
+value of a repeated field. -/
 def header? (r : Request) (name : String) : Option String :=
   r.headers.findSome? fun h => if h.nameEq name then some h.value else none
+
+/-- Every value a header carries for `name`, matched case-insensitively and kept in the order the
+message carried them. Nothing is trimmed, decoded, or combined, so a repeated field stays as many
+values as it has field lines; `header?` returns only the first.
+
+Multiple values are combined for interpretation the way RFC 9110 §§5.2–5.3 describes: append them
+in received order separated by a comma and read the result as one field value. The canonical
+spelling of that separator is a comma followed by a space (`, `), and the values themselves are
+neither trimmed nor reordered. Combine only where the field's definition permits it, because a
+field that is not defined as a list cannot be recovered from the concatenation: `Set-Cookie` is
+not combinable, and a field the message expects once (a singleton such as `Content-Length`) must be
+checked as a duplicate rather than folded together. This accessor therefore returns the separate
+values, and a caller combines only the fields whose definitions allow it. -/
+def headerValues (r : Request) (name : String) : Array String :=
+  r.headers.filterMap fun h => if h.nameEq name then some h.value else none
 
 /-- Replace a header, or add it when absent. -/
 def withHeader? (r : Request) (name value : String) : Except HeaderError Request := do
@@ -542,9 +645,17 @@ end Request
 
 namespace Response
 
-/-- A header's value, matched case-insensitively. -/
+/-- A header's first value, matched case-insensitively. Use `Response.headerValues` to read every
+value of a repeated field. -/
 def header? (r : Response) (name : String) : Option String :=
   r.headers.findSome? fun h => if h.nameEq name then some h.value else none
+
+/-- Every value a header carries for `name`, matched case-insensitively and kept in the order the
+message carried them. Nothing is trimmed, decoded, or combined, so a repeated field stays as many
+values as it has field lines; `header?` returns only the first. See `Request.headerValues` for the
+RFC 9110 §§5.2–5.3 rule on when separate values may be combined. -/
+def headerValues (r : Response) (name : String) : Array String :=
+  r.headers.filterMap fun h => if h.nameEq name then some h.value else none
 
 /-- The body as text, when it is UTF-8. -/
 def text? (r : Response) : Option String := String.fromUTF8? r.body

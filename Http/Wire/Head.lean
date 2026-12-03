@@ -33,6 +33,10 @@ inductive ConnectionMode where
   /-- Leave the connection open for a later exchange: the generated `Connection: close` field is
   omitted and no `Connection` field is written. -/
   | keepAlive
+  /-- Ask the peer to switch protocols: exactly one generated `Connection: Upgrade` field. The
+  request must carry at least one `Upgrade` field naming the protocol the caller wants; a
+  caller-supplied `Connection` field is still stripped. -/
+  | upgrade
 deriving Repr, BEq, DecidableEq
 
 /-- Parse a caller's single `Content-Length` field, when present. Duplicate counts and a count
@@ -141,6 +145,11 @@ private def renderHeadWithFraming (request : Request) (connection : ConnectionMo
   match connection with
   | .closing => lines := lines.push (String.toUTF8 "Connection: close")
   | .keepAlive => pure ()
+  | .upgrade =>
+      if (headerValues request.headers "upgrade").isEmpty then
+        throw .missingUpgrade
+      else
+        lines := lines.push (String.toUTF8 "Connection: Upgrade")
   let crlf := String.toUTF8 "\r\n"
   let mut pieces : Array ByteArray := #[]
   for line in lines do
@@ -153,11 +162,15 @@ the caller's pass-through fields, one canonical body-framing field, and exactly 
 `Connection: close` in the closing mode.
 
 The connection mode is a rendering parameter, not a byte edit: the closing mode writes the
-generated field, and the keep-alive mode omits it entirely. `Host`, `Content-Length`,
+generated field, the keep-alive mode omits it entirely, and the upgrade mode writes exactly one
+generated `Connection: Upgrade`. The upgrade mode requires the request to carry at least one
+caller `Upgrade` field, so an upgrade head never promises a switch the request does not name; a
+request without one is refused with `.missingUpgrade` and no bytes. `Host`, `Content-Length`,
 `Transfer-Encoding`, and `Connection` are managed fields. A caller may name the URL's host and
 port once, and may state the body's byte count once; anything else is a typed refusal rather than
-a silently normalized field. A caller-supplied `Connection` field is managed in both modes and is
-never copied through, so a keep-alive render carries no `Connection` field at all.
+a silently normalized field. A caller-supplied `Connection` field is managed in every mode and is
+never copied through, so a keep-alive render carries no `Connection` field at all and upgrade
+renders carry only the generated one.
 
 A whole-body request keeps its established framing: `Content-Length` carries the array's byte
 count when the body or method needs one. A source-backed request is framed from the source's own
@@ -198,6 +211,21 @@ def renderRequestHead (request : Request) (connection : ConnectionMode := .closi
   match request.bodySource with
   | some source => renderHeadWithFraming request connection (sourceBodyFraming request source)
   | none => renderHeadWithFraming request connection (wholeBodyFraming request)
+
+/-- The `Host` authority a request head writes for `url`: `Url.authorityHost url.host` with the
+decimal port appended only when the URL carries one. This composes the written value; it is not a
+validator, so a control-bearing host text is still refused at `renderRequestHead`. -/
+def requestAuthority (url : Url) : String :=
+  Url.authorityHost url.host ++
+    (match url.port with
+     | some port => ":" ++ toString port
+     | none => "")
+
+/-- The origin-form target a request head writes for `url`: the path, `/` when the path is empty,
+followed by the query's own rendered text. This composes the written value; it is not a validator,
+so a target that `renderRequestHead` would refuse is still returned unchanged here. -/
+def requestTarget (url : Url) : String :=
+  (if url.path.isEmpty then "/" else url.path) ++ url.query.render
 
 /-- Parse one response head and return it with the bytes after it. An input that ends inside the
 head is `.headIncomplete`; bytes that follow the head are returned as the remainder for the body

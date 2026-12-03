@@ -64,6 +64,15 @@ constructed directly, so
   policy's `.resolved destination (.notFollowed (.hopLimit limit))` without sending another
   request, and a response with no `Location` reports no redirect event. An exception a hook raises
   propagates from `Session.run` unchanged, so a hook is expected not to fail.
+
+  The driver is `IO`-typed. A caller whose own runtime is another monad drives the same
+  `Session.run` through `Session.runIO`, which applies the caller's call-scoped lift from `IO` to
+  that one action; `Session` and `Pool` store no runner, and `Config`, `Transport`, and every pool
+  seam keep their `IO` signatures. The lift decides how the action occupies the caller's runtime,
+  so this module adds no scheduling of its own, and an exception raised inside the run, such as a
+  hook's, is raised inside the action the lift receives rather than converted to a typed
+  `Failure`. A runtime adapter may still capture an executor inside its own `IO` transport or
+  carrier; the bridge does not remove that, as `Session.runIO` documents.
 -/
 import Http.Session.Transport
 import Http.Policy.Redirect
@@ -410,6 +419,43 @@ def run (session : Session Error) (request : Request) :
   | .error failure => pure (.error failure)
   | .ok response =>
       follow session request 0 session.redirectLimits.maxRedirects response
+
+/-- Run `session` on `request` in the caller's effect `m`, applying the caller's `lift` to the one
+`IO` action `run session request`.
+
+`run` is unchanged and stays the direct `IO` entry point; this bridge is additive. It does not
+re-implement the driver or thread a second effect through it: `lift` is applied exactly once per
+call, to that whole action. The result is therefore exactly the value `run` produces for that
+call, including `Failure.invalidRetryBudget` before any send, and the `TraceEvent` order and the
+retry and redirect decisions are the ones `run`, `Http.Policy.Retry`, and
+`Http.Policy.Redirect` already define.
+
+The runner is call-scoped. It is supplied on this call and is not stored in the `Session` or the
+`Pool`: neither structure gains an effect type or a field, so the same value can be driven by an
+`IO` caller and through a caller's lift, and every `Config`, `Transport`, `Pool.Config`,
+`Pool.Carrier`, and `Pool.toTransport` signature is the `IO` one it was before.
+
+The bridge also does not lift each transport send or hook separately. Every effect of a run — the
+transport sends, a replay's `Config.sleep` wait and `Config.jitter` sample, the `Config.trace`
+events, and, for a pooled transport, the pool's mutex, clock, and close-failure sink — executes
+inside the single action `lift` receives. How that action occupies the caller's runtime is the
+runner's decision, and this function adds no scheduling of its own: a runner that executes the
+action directly blocks the calling thread for the run's duration, including while it waits on a
+pool mutex, while a runner that schedules the action elsewhere keeps that thread free. An
+exception raised inside the run, including one a hook raises, is raised inside the action the
+lift receives, so the caller sees whatever its runner makes of a raised `IO` action; it is never
+converted to a typed `Failure`.
+
+This bridge does not promise that no executor is captured beneath a session. An `IO` transport or
+`Pool.Carrier` is built by an adapter, and an adapter may hold the executor its own carrier
+operations run on: the out-of-package `TransportLeanin.pooledCarrier` does exactly that, so a
+session carrying it keeps that capture under `runIO` as under `run`. Only the adapter's own
+interface decides otherwise; the pool and session structures themselves retain nothing from
+`lift`. -/
+def runIO {m : Type → Type} (lift : {α : Type} → IO α → m α)
+    (session : Session Error) (request : Request) :
+    m (Except (Failure Error) Response) :=
+  lift (run session request)
 
 end Session
 

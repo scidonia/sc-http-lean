@@ -1,71 +1,64 @@
-# HTTP client: a session, connection reuse, and the last transport gap
+# WebSocket client: frames, the upgrade, and a LeanIn transport
 
 ## What this is
 
-The library at `v0.2.0` speaks HTTP/1.1 through a pure exchange engine and three transports.
-A session applies the retry, redirect and reuse decisions over an exchange stream with the
-caller's budget, deadline and cancellation signals, and a pool keeps connections alive for
-reuse across exchanges. The roadmap below records how that was built and what remains.
+A WebSocket client for this library. RFC 6455 starts as an HTTP/1.1 upgrade: the client
+renders an upgrade request, a peer answers `101 Switching Protocols` with a
+`Sec-WebSocket-Accept` derived from the client's key, and every byte after the response
+head is an RFC 6455 frame stream. The handshake and the frames are protocol codecs and
+belong in `Http`, which stays runtime-free; the client that moves bytes belongs in a
+package beside the transports.
 
-Delivered: RFC 3986 authorities and request targets, opt-in response content coding, and
-incremental request bodies that stream from a replayable source. Deliberately out of scope:
-curl response streaming, native HTTP/2, multipart encoding, and any session-level facade
-beyond the exchange. Those stay as the open issues they are.
+The delivered HTTP client roadmap stays in `ROADMAP.http-client.md`; this file is the plan
+of record for the WebSocket work.
 
 ## Decisions
 
-- **The session driver belongs in the library.** Redirect and retry semantics are
-  correctness- and security-sensitive — cross-origin credential stripping, `Host`
-  re-derivation, hop caps, idempotence, `Retry-After` — and a consumer that reimplements
-  them gets one wrong. The driver is also the natural place for the trace hook a proxy or
-  client needs per attempt.
-- **The driver is written against a seam.** `Http/Session/Transport.lean` defines how a
-  session sends one exchange; the per-exchange APIs of the transports satisfy it, and a
-  pooled implementation later satisfies the same seam without touching the driver.
-- **Reuse splits at the seam.** Whether a connection can carry a second exchange, and
-  whether the renderer may leave it open, is transport and wire work that needs nothing
-  from the session; deciding when to reuse one, and holding idle ones, is the pool's
-  business. One item each, so the transport work starts before the session lands and the
-  pool is not built against a moving driver.
-- **Connection reuse is the pool's decision, not the transport's.** The pool decides by
-  origin, the reuse decision, the response framing and the peer's `Connection`. One
-  exchange at a time per connection.
-- **The connection mode is the renderer's parameter.** `Http.Engine.start` gains an
-  explicit connection mode defaulting to closing, so a keep-alive render is requested, never
-  patched into bytes afterwards, and every existing caller keeps its behaviour.
-- **Evidence lives with the package that produces it.** A transport item owns its
-  package-local peer and check, so the keep-alive cases are written where the connection is.
-- **The suite is the acceptance surface.** Its `gap-session-decisions` row becomes real
-  cases, and connection reuse gets the same treatment: an accept count at the peer is the
-  observable, not an internal counter.
-
-## Interfaces
-
-| id | name | owner | surface |
-| --- | --- | --- | --- |
-| SESSION-TRANSPORT | how a session sends one exchange | S1 | `Http/Session/Transport.lean` |
+- **Pure codecs in `Http`.** Frame encoding and decoding, the accept computation, and the
+  close-code and control-frame rules are pure values with typed refusals. They carry no
+  `IO`, no `LeanIn`, and no `Std.Async`, matching the library's import rule.
+- **An upgrade request carries a rendering mode.** The HTTP renderer strips every
+  caller `Connection` field, so an upgrade request needs an explicit mode that writes
+  `Connection: Upgrade` beside the request's `Upgrade` field; the engine accepts that
+  mode and the transports select it for an upgrade request. The caller-supplied field
+  stays managed.
+- **The upgrade is an engine outcome, not a body.** `101` ends an exchange at the head and
+  hands back the carrier with the bytes already read; that connection is never pooled. The
+  response body reader keeps refusing `101` as a body-bearing response.
+- **One client runtime first.** The client lives in `packages/websocket-leanin/` over the
+  LeanIn carrier: reads are the carrier's own `recv?`, so a stop or deadline cancels only
+  a parked read, which is the property LeanIn's own client documents. A std-backed package
+  can follow the same seam; curl cannot upgrade.
+- **SHA-1 is written here.** The accept value needs SHA-1, which the tree does not have;
+  it is a small pure function checked against the NIST vectors.
+- **`nats-lean` is the consumer, not this repository's work.** Its `transport-ws` can move
+  from `theoriclabs/leanws` to this client once it lands; that integration is a change in
+  its repository.
+- **Out of scope**: permessage-deflate, server side, extensions, subprotocol negotiation
+  beyond echoing the caller's choice, and `wss` policy beyond the transport's existing TLS
+  verification.
 
 ## Items
 
-| id | outcome | depends on | profile |
-| --- | --- | --- | --- |
-| S1 | A session applies the retry and redirect decisions over a transport seam, with a trace hook | — | Assurance |
-| S2a | The renderer can leave a connection open, and both native transports carry a second exchange on one connection | — | Assurance |
-| S2b | A pool reuses connections by origin and the session drives them under the reuse decision | S1, S2a | Assurance |
-| B1 | The URL model parses and renders the authorities and request targets RFC 3986 allows | — | Assurance |
-| B2 | Response bodies decode their content coding, or refuse an unsupported one | — | Standard |
-| B3 | Request bodies stream from a source of pieces instead of one array | — | Standard |
-| B4 | The curl transport exposes response pieces and trailers | — | Focused |
+- **W1** frame codec (pure): masked client frames, length forms, fragmentation, control
+  frames, close codes, typed violations.
+- **W2** handshake (pure): upgrade request, accept computation, `101` validation and
+  refusals, SHA-1 vectors.
+- **W3** upgrade outcome in the engine and session: `101` yields the carrier with leftover
+  bytes, never pooled; other statuses unchanged.
+- **W4** the LeanIn client: connect, upgrade, send and receive under a message bound,
+  deadline and stop, with a loopback peer check.
 
-## Sequencing
-
-S1 and S2a run together. S2b follows both. The suite is edited by S1 and again by S2b,
-in that order. Every item is a build-first workflow; all three are Assurance, where a wrong
-redirect, a mis-rendered connection header or a mixed-up connection is a security defect.
-
-The TLS write-EOF coverage item that this roadmap once carried is closed as unattainable:
-the pinned session never asks for input during a write, so no peer can reach the branch.
-Its limitation is documented at the branch and the issue carries the evidence.
+W1–W3 own disjoint paths and run together; W4 consumes all three. Three follow-up items
+carry filed issues: the header surface, the std connect timeout, and the LeanIn absolute
+exchange deadline; T1, C1 and S1 add date formatting, canonical accessors, and the session's
+effect parameter, and the transport-streaming issues follow them. U1 exposes the request
+authority and target alongside the client's renderer work, additively. P1 streams
+a pooled response body; the transport observability and body-bound issues follow it. the last two land after the client because they share its transport
+paths. W2 and W3 are
+Assurance: the accept check is a security boundary and the switch decides whether a
+connection may be reused. W4 is Standard, under the boundary-inventory rule, with a
+pinned contract for each public outcome.
 
 ```json
 {
@@ -73,101 +66,58 @@ Its limitation is documented at the branch and the issue carries the evidence.
   "amendments": [
     {
       "revision": 2,
-      "source": "#steering",
-      "reason": "The peer-checked evidence lives in the package-local peers and checks, so the item owns them.",
+      "source": "#proposal",
+      "reason": "the switching-protocols outcome reaches the two native adapters' action handling and the pool's reuse decision; the transport interface itself does not change",
       "changes": [
         {
-          "item": "S2a",
+          "item": "W3",
           "field": "ownedPaths",
           "kind": "scope",
           "from": [
-            "Http/Wire/Head.lean",
-            "packages/transport-std/TransportStd",
-            "packages/transport-leanin/TransportLeanin"
+            "Http/Engine.lean",
+            "Http/Value.lean",
+            "Http/Wire/Body.lean",
+            "Http/Session.lean",
+            "tests/engine/Check.lean",
+            "tests/suite/EngineCases.lean"
           ],
           "to": [
-            "Http/Wire/Head.lean",
-            "packages/transport-std/TransportStd",
-            "packages/transport-leanin/TransportLeanin",
-            "packages/transport-std/peer",
-            "packages/transport-std/check",
-            "packages/transport-leanin/peer",
-            "packages/transport-leanin/check"
+            "Http/Engine.lean",
+            "Http/Value.lean",
+            "Http/Wire/Body.lean",
+            "Http/Session.lean",
+            "Http/Session/Pool.lean",
+            "packages/transport-std/TransportStd/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "tests/engine/Check.lean",
+            "tests/suite/EngineCases.lean",
+            "tests/suite/PoolCases.lean"
           ]
         }
       ]
     },
     {
       "revision": 3,
-      "source": "#steering",
-      "reason": "The engine renders the request head, so its connection mode is a parameter of Engine.start with a closing default; the transports only choose it.",
+      "source": "#proposal",
+      "reason": "the renderer strips Connection, so an upgrade request cannot reach the wire; the client needs a Connection: Upgrade rendering mode and the engine and adapters to select it",
       "changes": [
         {
-          "item": "S2a",
-          "field": "ownedPaths",
-          "kind": "scope",
-          "from": [
-            "Http/Wire/Head.lean",
-            "packages/transport-std/TransportStd",
-            "packages/transport-leanin/TransportLeanin",
-            "packages/transport-std/peer",
-            "packages/transport-std/check",
-            "packages/transport-leanin/peer",
-            "packages/transport-leanin/check"
-          ],
-          "to": [
-            "Http/Wire/Head.lean",
-            "Http/Engine.lean",
-            "packages/transport-std/TransportStd",
-            "packages/transport-leanin/TransportLeanin",
-            "packages/transport-std/peer",
-            "packages/transport-std/check",
-            "packages/transport-leanin/peer",
-            "packages/transport-leanin/check"
-          ]
-        }
-      ]
-    },
-    {
-      "revision": 4,
-      "source": "#steering",
-      "reason": "The pool drives the connection each transport exposes; its real instances live in the transport packages.",
-      "changes": [
-        {
-          "item": "S2b",
+          "item": "W4",
           "field": "ownedPaths",
           "kind": "ownership",
           "from": [
-            "Http/Session/Pool.lean",
-            "tests/suite"
+            "packages/websocket-leanin",
+            "tests/suite/WebSocketCases.lean",
+            "tests/suite/Main.lean",
+            "tests/suite/lakefile.lean"
           ],
           "to": [
-            "Http/Session/Pool.lean",
-            "packages/transport-std/TransportStd",
-            "packages/transport-leanin/TransportLeanin",
-            "tests/suite"
-          ],
-          "basis": "boundary"
-        }
-      ]
-    },
-    {
-      "revision": 5,
-      "source": "#steering",
-      "reason": "An upload streams only when the adapters consume pulled request pieces, so the item owns both adapter write paths.",
-      "changes": [
-        {
-          "item": "B3",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
+            "packages/websocket-leanin",
+            "tests/suite/WebSocketCases.lean",
+            "tests/suite/Main.lean",
+            "tests/suite/lakefile.lean",
+            "Http/Wire/Head.lean",
             "Http/Engine.lean",
-            "Http/Value.lean",
-            "tests/engine/Check.lean"
-          ],
-          "to": [
-            "Http/Engine.lean",
-            "Http/Value.lean",
             "tests/engine/Check.lean",
             "packages/transport-std/TransportStd/Exchange.lean",
             "packages/transport-leanin/TransportLeanin/Exchange.lean"
@@ -177,195 +127,318 @@ Its limitation is documented at the branch and the issue carries the evidence.
       ]
     }
   ],
-  "collector": "dag/session-pool",
+  "collector": "feat/websocket",
   "base": "origin/main",
   "merge": "merge",
-  "delivery": "pr",
+  "delivery": "branch",
   "ci": "advisory",
-  "gate": "nix develop path:$PWD -c bash -c \"set -e; lake build; for f in tests/*/Check.lean; do lake env lean --run \\\"$f\\\"; done; cd tests/suite && lake build && lake exe http-suite\"",
+  "gate": "nix develop \"path:$PWD\" -c lake build",
   "interfaces": [
     {
-      "id": "SESSION-TRANSPORT",
-      "name": "how a session sends one exchange",
-      "owner": "S1",
+      "id": "WS-FRAME",
+      "name": "RFC 6455 frame codec",
+      "owner": "W1",
       "surface": [
-        "Http/Session/Transport.lean"
+        "Http/WebSocket/Frame.lean"
+      ]
+    },
+    {
+      "id": "WS-HANDSHAKE",
+      "name": "upgrade handshake and accept check",
+      "owner": "W2",
+      "surface": [
+        "Http/WebSocket/Handshake.lean"
+      ]
+    },
+    {
+      "id": "WS-UPGRADE",
+      "name": "switching-protocols outcome that hands back the carrier",
+      "owner": "W3",
+      "surface": [
+        "Http/Engine.lean"
       ]
     }
   ],
-  "settlements": [],
+  "settlements": [
+    {
+      "interface": "WS-FRAME",
+      "commit": "c20ea7c",
+      "reason": "frame codec landed"
+    },
+    {
+      "interface": "WS-HANDSHAKE",
+      "commit": "7ba70c4",
+      "reason": "handshake landed"
+    },
+    {
+      "interface": "WS-UPGRADE",
+      "commit": "08690ed",
+      "reason": "switch outcome landed"
+    }
+  ],
   "items": [
     {
-      "id": "S1",
-      "title": "Session: apply the retry and redirect decisions",
-      "outcome": "A session sends a request through a transport seam, follows a redirect chain and retries per Http.Policy, reports each attempt and redirect to a trace hook, and returns the final response or a typed failure.",
+      "id": "W1",
+      "title": "WebSocket frame codec",
+      "outcome": "Client-side RFC 6455 frames encode and decode as pure values: masked client frames in all length forms, fragmentation, control frames, close codes, and every protocol violation as a typed refusal.",
       "dependsOn": [],
       "ownedPaths": [
-        "Http/Session.lean",
-        "Http/Session/",
-        "tests/suite/"
+        "Http/WebSocket/Frame.lean",
+        "tests/websocket/FrameCheck.lean"
       ],
-      "overlap": "serialize",
+      "overlap": "advisory",
       "order": 1,
-      "overlapNote": "tests/suite/ is edited again by S2b after this item lands",
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "branch": "wi/s1-session",
-      "evidence": [
-        "contracts for a redirect chain, cross-origin credential stripping, the hop cap, idempotent retry and non-idempotent refusal, each with an observed red where a pre-fix outcome exists",
-        "suite cases replacing gap-session-decisions, one line per case",
-        "the trace hook observed with attempt and redirect events"
-      ],
-      "commit": "session: apply the retry and redirect decisions"
-    },
-    {
-      "id": "S2a",
-      "title": "Transport: carry a second exchange on one connection",
-      "outcome": "The request renderer can leave a connection reusable, and both native transports expose a connection that runs another exchange on the same carrier, with the wire and the peer agreeing on keep-alive.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "Http/Wire/Head.lean",
-        "Http/Engine.lean",
-        "packages/transport-std/TransportStd",
-        "packages/transport-leanin/TransportLeanin",
-        "packages/transport-std/peer",
-        "packages/transport-std/check",
-        "packages/transport-leanin/peer",
-        "packages/transport-leanin/check"
-      ],
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "branch": "wi/s2a-keepalive",
-      "evidence": [
-        "two exchanges on one connection: one accept and two requests at the peer",
-        "a peer that sends Connection: close yields two accepts",
-        "a response whose framing ends the connection is not reused",
-        "contracts with an observed red where a pre-fix outcome exists"
-      ],
-      "commit": "transport: carry a second exchange on one connection"
-    },
-    {
-      "id": "S2b",
-      "title": "Pool: reuse connections across exchanges",
-      "outcome": "A pool acquires and releases connections by origin, and a session reuses a connection only when the reuse decision, the framing and the peer agree; idle connections expire and are closed.",
-      "dependsOn": [
-        "S1",
-        "S2a"
-      ],
-      "consumes": [
-        "SESSION-TRANSPORT"
-      ],
-      "ownedPaths": [
-        "Http/Session/Pool.lean",
-        "packages/transport-std/TransportStd",
-        "packages/transport-leanin/TransportLeanin",
-        "tests/suite"
-      ],
-      "overlap": "serialize",
-      "order": 2,
-      "overlapNote": "tests/suite/ was edited by S1; this item lands after it",
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "branch": "wi/s2b-pool",
-      "evidence": [
-        "two session runs share one connection: one accept, two requests at the peer",
-        "a peer that sends Connection: close yields two accepts",
-        "cross-origin reuse is refused",
-        "an idle connection expires and is closed",
-        "contracts with an observed red where a pre-fix outcome exists"
-      ],
-      "commit": "transport: reuse connections across exchanges"
-    },
-    {
-      "id": "B1",
-      "title": "URL: represent the authorities and targets RFC 3986 allows",
-      "outcome": "The URL model parses and renders bracketed IPv6 authorities, noncanonical ports and a path or query containing a literal ://, so such a Location resolves and its request target is rendered correctly.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "Http/Value.lean",
-        "Http/Wire/Head.lean",
-        "tests/wire/Check.lean"
-      ],
-      "overlap": "serialize",
-      "order": 1,
-      "overlapNote": "tests/wire/Check.lean and Http/Value.lean are edited again by B2 and B3 after this item lands",
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "branch": "wi/b1-url",
-      "evidence": [
-        "an IPv6 Location resolves and renders a bracketed Host and request target",
-        "a noncanonical port renders canonically, and a literal :// in a path is not read as a scheme",
-        "the existing wire cases are unchanged",
-        "contracts with an observed red where a pre-fix outcome exists"
-      ],
-      "commit": "url: represent the authorities and targets RFC 3986 allows"
-    },
-    {
-      "id": "B2",
-      "title": "Wire: decode response content codings",
-      "outcome": "A response body with a supported Content-Encoding decodes to its plain bytes within a bound, an unsupported coding is a typed refusal, and an Accept-Encoding policy is available to callers.",
-      "dependsOn": [],
-      "ownedPaths": [
-        "Http/Wire/Body.lean",
-        "Http/Wire/Coding.lean",
-        "Http/Wire.lean",
-        "tests/wire/Check.lean"
-      ],
-      "overlap": "serialize",
-      "order": 4,
-      "overlapNote": "tests/wire/Check.lean was edited by B1; this item lands after it",
       "profile": "Standard",
       "workflow": "build-first",
-      "branch": "wi/b2-coding",
       "evidence": [
-        "a gzip response decodes to its plain bytes",
-        "an unsupported coding is a typed refusal, not raw bytes",
-        "a decoding bound refuses an expanding body",
-        "contracts with an observed red where a pre-fix outcome exists"
+        "wire vectors, round trips, and invalid-frame refusals beside valid controls in tests/websocket/FrameCheck.lean"
       ],
-      "commit": "wire: decode response content codings"
+      "commit": "websocket: encode and decode RFC 6455 frames"
     },
     {
-      "id": "B3",
-      "title": "Engine: stream request bodies",
-      "outcome": "A request body can be a source of pieces that the engine's write actions pull, so an upload streams without materialising the whole body, and the existing whole-body request keeps its behaviour.",
+      "id": "W2",
+      "title": "Upgrade handshake and accept check",
+      "outcome": "A caller-supplied key renders the upgrade request, and a 101 response is accepted only when Sec-WebSocket-Accept equals base64(SHA-1(key ++ GUID)); a mismatch, missing or duplicated fields, a wrong status, and a chosen subprotocol that the peer did not echo are typed refusals. SHA-1 matches the NIST vectors.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/WebSocket/Sha1.lean",
+        "Http/WebSocket/Handshake.lean",
+        "tests/websocket/HandshakeCheck.lean"
+      ],
+      "overlap": "advisory",
+      "order": 2,
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "NIST SHA-1 vectors",
+        "accepted control beside each refusal, with an assertion-level red on the pre-item base"
+      ],
+      "commit": "websocket: verify the upgrade handshake"
+    },
+    {
+      "id": "W3",
+      "title": "A 101 upgrade leaves an open carrier",
+      "outcome": "An exchange answered with 101 ends at the response head and hands the caller the connection with the bytes already read as the first payload input; that connection is never pooled or reused, and every other status keeps its current framing.",
       "dependsOn": [],
       "ownedPaths": [
         "Http/Engine.lean",
         "Http/Value.lean",
+        "Http/Wire/Body.lean",
+        "Http/Session.lean",
+        "Http/Session/Pool.lean",
+        "packages/transport-std/TransportStd/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "tests/engine/Check.lean",
+        "tests/suite/EngineCases.lean",
+        "tests/suite/PoolCases.lean"
+      ],
+      "overlap": "advisory",
+      "order": 3,
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "an engine case where a 101 yields the carrier and leftover bytes",
+        "a session case asserting the upgraded connection is not pooled",
+        "existing cases unchanged"
+      ],
+      "commit": "session: surface a switching-protocols upgrade"
+    },
+    {
+      "id": "W4",
+      "title": "LeanIn-backed WebSocket client",
+      "outcome": "A caller connects to ws:// or wss:// over the LeanIn carrier, completes the upgrade, and exchanges text and binary messages with fragmentation and control frames answered, under a message bound, a deadline, and a stop; each failure is typed and the carrier closes on failure.",
+      "dependsOn": [
+        "W1",
+        "W2",
+        "W3"
+      ],
+      "consumes": [
+        "WS-FRAME",
+        "WS-HANDSHAKE",
+        "WS-UPGRADE"
+      ],
+      "ownedPaths": [
+        "packages/websocket-leanin",
+        "tests/suite/WebSocketCases.lean",
+        "tests/suite/Main.lean",
+        "tests/suite/lakefile.lean",
+        "Http/Wire/Head.lean",
+        "Http/Engine.lean",
         "tests/engine/Check.lean",
         "packages/transport-std/TransportStd/Exchange.lean",
         "packages/transport-leanin/TransportLeanin/Exchange.lean"
       ],
-      "overlap": "serialize",
-      "order": 3,
-      "overlapNote": "Http/Value.lean was edited by B1; this item lands after it",
+      "overlap": "advisory",
+      "order": 4,
       "profile": "Standard",
       "workflow": "build-first",
-      "branch": "wi/b3-request-stream",
       "evidence": [
-        "a body source larger than a bound streams, asserted at the peer by piece boundaries",
-        "a whole-body request renders the same bytes as before",
-        "contracts with an observed red where a pre-fix outcome exists"
+        "a loopback RFC 6455 peer check: echo, fragmentation, ping/pong, close, accept mismatch, message bound, deadline and stop"
       ],
-      "commit": "engine: stream request bodies"
+      "commit": "websocket-leanin: a client over the LeanIn carrier"
     },
     {
-      "id": "B4",
-      "title": "transport-curl: stream response pieces and trailers",
-      "outcome": "The curl transport exposes response pieces and trailers in the same event shape as the native transports, or records why curl's whole-response surface cannot.",
+      "id": "H1",
+      "title": "Header construction and UTF-8 text conversion",
+      "outcome": "A downstream module composes known-valid headers without threading `Except` through every builder, and converts UTF-8 text header values to and from the octet carrier losslessly; invalid names and values still refuse.",
       "dependsOn": [],
       "ownedPaths": [
-        "packages/transport-curl/"
+        "Http/Value.lean",
+        "tests/wire/Check.lean"
       ],
-      "profile": "Focused",
+      "overlap": "advisory",
+      "order": 5,
+      "profile": "Standard",
       "workflow": "build-first",
-      "branch": "wi/b4-curl-stream",
       "evidence": [
-        "the suite's curl streaming row moves from GAP to PASS, or the attempt is recorded with the curl limitation and the row stays a GAP",
-        "the existing curl cases are unchanged"
+        "known-valid construction and composition through the public API",
+        "UTF-8 round trip through the carrier with the wire bytes preserved",
+        "invalid name and value refusals beside the accepted controls"
       ],
-      "commit": "transport-curl: stream response pieces and trailers"
+      "commit": "header: compose validated headers and convert UTF-8 text"
+    },
+    {
+      "id": "H2",
+      "title": "transport-std: connect timeout",
+      "outcome": "A caller sets a connect timeout independent of the exchange deadline; name resolution and connect are bounded by it, and a connect that exceeds it fails with the typed deadline failure while the exchange deadline still bounds the whole exchange.",
+      "dependsOn": [
+        "W4"
+      ],
+      "ownedPaths": [
+        "packages/transport-std/",
+        "tests/suite/StdCases.lean"
+      ],
+      "overlap": "advisory",
+      "order": 6,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the timeout bounds a connect that does not complete",
+        "a refused connect still fails promptly with its own typed failure",
+        "the exchange deadline still applies across the whole exchange"
+      ],
+      "commit": "transport-std: bound connection establishment"
+    },
+    {
+      "id": "H3",
+      "title": "transport-leanin: exchange-wide absolute deadline",
+      "outcome": "An exchange deadline bounds connection establishment and every response read in absolute time; a peer that trickles bytes within each per-read bound still fails at the absolute instant, while a per-read bound remains available.",
+      "dependsOn": [
+        "W4"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/",
+        "tests/suite/LeaninCases.lean"
+      ],
+      "overlap": "advisory",
+      "order": 7,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a trickling loopback peer and an absolute deadline; the exchange reports the total deadline at the instant and stops",
+        "the per-read bound still behaves as before"
+      ],
+      "commit": "transport-leanin: hold an absolute exchange deadline"
+    },
+    {
+      "id": "T1",
+      "title": "Pure UTC date and time formatting",
+      "outcome": "A caller formats an epoch instant as RFC 1123 and as the basic ISO form that signing schemes need, in UTC, without reading a clock; out-of-range instants are rejected or documented.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Time.lean",
+        "tests/time/Check.lean"
+      ],
+      "overlap": "advisory",
+      "order": 8,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "vector instants for both forms at epoch 0, a leap day, 2038 and 2100",
+        "the module imports no clock and reads no wall time"
+      ],
+      "commit": "time: format UTC instants for signing"
+    },
+    {
+      "id": "C1",
+      "title": "Canonical header and query accessors",
+      "outcome": "A signer reads every value of a header in wire order, combines repeated fields canonically, and obtains a query's encoded pairs exactly as received or rendered, without changing the wire bytes.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Value.lean",
+        "tests/wire/Check.lean"
+      ],
+      "overlap": "advisory",
+      "order": 9,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "every value in wire order and the absent case",
+        "the combined canonical form for repeated fields",
+        "raw-query pairs preserving bytes, and params encoded as the renderer writes them"
+      ],
+      "commit": "header: expose canonical values and query pairs"
+    },
+    {
+      "id": "S1",
+      "title": "Session driver in the caller's monad",
+      "outcome": "A caller whose runtime is not IO drives the session and the pool through the same logic without capturing the executor, while the existing IO surface stays source-compatible; the pure retry and redirect policy is unchanged.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Session.lean",
+        "Http/Session/Pool.lean",
+        "tests/session/Check.lean"
+      ],
+      "overlap": "advisory",
+      "order": 10,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the same session and pool scenarios over a non-IO carrier",
+        "the IO cases unchanged and source-compatible",
+        "the policy modules unchanged"
+      ],
+      "commit": "session: parameterize the driver over its effect"
+    },
+    {
+      "id": "U1",
+      "title": "Expose the request authority and origin-form target",
+      "outcome": "A signer obtains the exact `Host` authority and origin-form request target that the renderer writes, for every URL shape the renderer accepts, without changing the wire bytes.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Wire/Head.lean",
+        "tests/engine/Check.lean"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Http/Wire/Head.lean and tests/engine/Check.lean are also edited concurrently by W4",
+      "order": 11,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the exposed authority and target equal the bytes the renderer writes for bracketed hosts, default ports, an empty path and a raw empty query",
+        "existing renderer cases unchanged"
+      ],
+      "commit": "url: expose the authority and origin-form target"
+    },
+    {
+      "id": "P1",
+      "title": "Pool: stream a response body over a pooled carrier",
+      "outcome": "A large response read through the pool streams its body by pieces over a reused connection instead of buffering the whole body, while the existing buffered exchange keeps working for callers that want a whole response.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Session/Pool.lean",
+        "tests/suite/PoolCases.lean"
+      ],
+      "overlap": "advisory",
+      "order": 12,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a pool-reused carrier delivers a body by pieces in order to the caller",
+        "the buffered exchange path is unchanged",
+        "the pool's reuse decision still holds after a streamed response"
+      ],
+      "commit": "pool: stream a response body over a reused carrier"
     }
   ]
 }

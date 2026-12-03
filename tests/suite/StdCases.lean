@@ -1,11 +1,13 @@
 /-
   The `TransportStd` public-route cases.
 
-  Each case starts a real exchange against the tracked loopback fixture peer and observes the
-  public `Event` stream: fixed, chunked-with-trailer, close-delimited, 204/304, HEAD, a malformed
-  response paired with a valid control, a preflight request refusal paired with a valid control,
-  a raw 302 response, and one authorised real-clock deadline against `/stall`. No case asserts
-  elapsed time except the deadline's hard ten-second ceiling.
+  The peer cases each start a real exchange against the tracked loopback fixture peer and observe
+  the public `Event` stream: fixed, chunked-with-trailer, close-delimited, 204/304, HEAD, a
+  malformed response paired with a valid control, a preflight request refusal paired with a valid
+  control, a raw 302 response, and one authorised real-clock deadline against `/stall`. The guarded
+  `std-connect` case is the exception: it drives the deterministic carrier-setup seam with fake
+  resolution, connect, clock and wait selectors, so it uses no peer and reads no wall time. No case
+  asserts elapsed time except the deadline's hard ten-second ceiling.
 
   The response trailers are visible on this route as `Event.trailers`, so the chunked case binds
   the trailer field rather than reporting a gap.
@@ -294,6 +296,272 @@ def deadlineCase (port : Nat) : IO Bool :=
       | .ok _ => do
         failures.add "std-deadline: exact typed deadline error" "an event arrived"
         pure false
+
+/-! ## Carrier-setup connect timeout -/
+
+/-- A one-shot selector that becomes ready when `pulse` is resolved. It stands in for the real
+setup timer in the deterministic carrier-setup seam and owns no native timer to cancel. -/
+private def pulseSelector (pulse : IO.Promise Unit) : Std.Async.Selector Unit :=
+  {
+    tryFn := do
+      if ← pulse.isResolved then
+        return some ()
+      else
+        return none,
+    registerFn := fun waiter => do
+      BaseIO.chainTask pulse.result? fun
+        | none => return ()
+        | some () =>
+          let lose := return ()
+          let win promise := promise.resolve (.ok ())
+          waiter.race lose win,
+    unregisterFn := pure () }
+
+/-- The fake setup wait: every call returns a selector over the same caller-resolved pulse, so the
+case decides when the setup bound passes without reading a clock. -/
+private def pulseWait (pulse : IO.Promise Unit) : Nat → IO (Std.Async.Selector Unit) :=
+  fun _ => pure (pulseSelector pulse)
+
+/-- One caller running on its own task. `done` is resolved after the call returns and `result`
+holds what it returned, so a case can observe the carrier-setup gates and the fake clock while the
+caller is in flight. -/
+private structure PendingCall (α : Type) where
+  done : IO.Promise Unit
+  result : IO.Ref (Option α)
+  task : Task (Except IO.Error Unit)
+
+private def startCall {α : Type} (call : IO α) : IO (PendingCall α) := do
+  let done ← (IO.Promise.new : IO (IO.Promise Unit))
+  let result ← IO.mkRef (none : Option α)
+  let task ← IO.asTask do
+    try
+      result.set (some (← call))
+    finally
+      done.resolve ()
+  pure { done, result, task }
+
+private def finishCall {α : Type} (call : PendingCall α) :
+    IO (Except IO.Error (Option α)) := do
+  match ← IO.wait call.done.result? with
+  | none => pure (.ok none)
+  | some () =>
+      match ← IO.wait call.task with
+      | .error error => pure (.error error)
+      | .ok () => pure (.ok (← call.result.get))
+
+private def runCall {α : Type} (call : IO α) : IO (Except IO.Error (Option α)) := do
+  finishCall (← startCall call)
+
+private def loopbackAddress (port : Nat) : Std.Net.SocketAddress :=
+  .v4 { addr := .ofParts 127 0 0 1, port := UInt16.ofNat port }
+
+/-- One hundred milliseconds is the fake setup bound every case configures. The fake clock starts
+at zero, so the bound is reached exactly when a case sets that reading. -/
+private def setupBoundMs : Nat := 100
+
+private def setupConfig : Config :=
+  { connectTimeout := some (Std.Time.Millisecond.Offset.ofNat setupBoundMs) }
+
+private def expectSetupDeadline (failures : Failures) (label : String) {α : Type}
+    (result : Except Error α) : IO Bool :=
+  match result with
+  | .error .deadlineExpired => pure true
+  | .error error => do
+      failures.add (label ++ ": exact typed deadline error")
+        s!"expected {repr (Error.deadlineExpired)}, got {repr error}"
+      pure false
+  | .ok _ => do
+      failures.add (label ++ ": exact typed deadline error")
+        "the caller returned a carrier instead of a setup deadline"
+      pure false
+
+private def expectSetupConnectFailure (failures : Failures) (label detail : String)
+    {α : Type} (result : Except Error α) : IO Bool :=
+  match result with
+  | .error (.connectFailed actual) =>
+      failures.eq (label ++ ": exact typed connect failure") detail actual
+  | .error error => do
+      failures.add (label ++ ": exact typed connect failure")
+        s!"expected {repr (Error.connectFailed detail)}, got {repr error}"
+      pure false
+  | .ok _ => do
+      failures.add (label ++ ": exact typed connect failure")
+        "the caller returned a carrier instead of a connect failure"
+      pure false
+
+/-- A connection error that completes at or after the setup bound is classified as the setup
+deadline, not as a connect failure. It runs first: on a tree without setup enforcement the gated
+cases below cannot complete, so a failure here is reported without waiting on them. -/
+private def lateCompletionCase (failures : Failures) (port : Nat) : IO Bool := do
+  let label := "std-connect-timeout: late completion is a setup deadline"
+  let clock ← IO.mkRef (0 : Nat)
+  let entered ← (IO.Promise.new : IO (IO.Promise Unit))
+  let gate ← (IO.Promise.new : IO (IO.Promise Unit))
+  let pulse ← (IO.Promise.new : IO (IO.Promise Unit))
+  let detail := "the connector refused at the setup bound"
+  let address := loopbackAddress port
+  let hooks : InternalTesting.SetupHooks := {
+    now := clock.get,
+    resolve := fun _ _ _ => pure (.ok #[address]),
+    connect := fun _ => do
+      entered.resolve ()
+      let _ ← IO.wait gate.result?
+      pure (.error (.connectFailed detail)),
+    waitUntil := pulseWait pulse }
+  let pending ← startCall (InternalTesting.connectWith hooks setupConfig (requestFor port "/late"))
+  let _ ← IO.wait entered.result?
+  clock.set setupBoundMs
+  gate.resolve ()
+  let outcome ← finishCall pending
+  pulse.resolve ()
+  match outcome with
+  | .error error => do
+      failures.add (label ++ ": caller task") (toString error)
+      pure false
+  | .ok none => do
+      failures.add label "the caller task completed without a result"
+      pure false
+  | .ok (some result) => expectSetupDeadline failures label result
+
+/-- A name resolution that is still gated when the fake setup bound passes is reported as the
+setup deadline, and the gate is still closed when the caller returns. -/
+private def pendingResolveCase (failures : Failures) (port : Nat) : IO Bool := do
+  let label := "std-connect-timeout: pending name resolution is a setup deadline"
+  let clock ← IO.mkRef (0 : Nat)
+  let entered ← (IO.Promise.new : IO (IO.Promise Unit))
+  let gate ← (IO.Promise.new : IO (IO.Promise Unit))
+  let pulse ← (IO.Promise.new : IO (IO.Promise Unit))
+  let finished ← (IO.Promise.new : IO (IO.Promise Unit))
+  let address := loopbackAddress port
+  let hooks : InternalTesting.SetupHooks := {
+    now := clock.get,
+    resolve := fun _ _ _ => do
+      entered.resolve ()
+      let _ ← IO.wait gate.result?
+      finished.resolve ()
+      pure (.ok #[address]),
+    connect := fun _ =>
+      pure (.error (.connectFailed "the resolution gate released after the bound")),
+    waitUntil := pulseWait pulse }
+  let pending ← startCall (InternalTesting.connectWith hooks setupConfig (requestFor port "/resolve-gate"))
+  let _ ← IO.wait entered.result?
+  clock.set setupBoundMs
+  pulse.resolve ()
+  let outcome ← finishCall pending
+  match outcome with
+  | .error error => do
+      failures.add (label ++ ": caller task") (toString error)
+      pure false
+  | .ok none => do
+      failures.add label "the caller task completed without a result"
+      pure false
+  | .ok (some result) => do
+      let a ← expectSetupDeadline failures label result
+      let held ← gate.isResolved
+      let b ← failures.true
+        "std-connect-timeout: the resolution gate was still closed when the caller returned"
+        (!held)
+      gate.resolve ()
+      let completed? ← IO.wait finished.result?
+      let c ← failures.true
+        "std-connect-timeout: the pending resolution finished after its gate was released"
+        completed?.isSome
+      pure (a && b && c)
+
+/-- A connect attempt that is still gated when the fake setup bound passes is reported as the
+setup deadline, and the gate is still closed when the caller returns. -/
+private def pendingConnectCase (failures : Failures) (port : Nat) : IO Bool := do
+  let label := "std-connect-timeout: pending connect is a setup deadline"
+  let clock ← IO.mkRef (0 : Nat)
+  let entered ← (IO.Promise.new : IO (IO.Promise Unit))
+  let gate ← (IO.Promise.new : IO (IO.Promise Unit))
+  let pulse ← (IO.Promise.new : IO (IO.Promise Unit))
+  let finished ← (IO.Promise.new : IO (IO.Promise Unit))
+  let address := loopbackAddress port
+  let hooks : InternalTesting.SetupHooks := {
+    now := clock.get,
+    resolve := fun _ _ _ => pure (.ok #[address]),
+    connect := fun _ => do
+      entered.resolve ()
+      let _ ← IO.wait gate.result?
+      finished.resolve ()
+      pure (.error (.connectFailed "the connector gate released after the bound")),
+    waitUntil := pulseWait pulse }
+  let pending ← startCall (InternalTesting.exchangeWith hooks setupConfig (requestFor port "/connect-gate"))
+  let _ ← IO.wait entered.result?
+  clock.set setupBoundMs
+  pulse.resolve ()
+  let outcome ← finishCall pending
+  match outcome with
+  | .error error => do
+      failures.add (label ++ ": caller task") (toString error)
+      pure false
+  | .ok none => do
+      failures.add label "the caller task completed without a result"
+      pure false
+  | .ok (some result) => do
+      let a ← expectSetupDeadline failures label result
+      let held ← gate.isResolved
+      let b ← failures.true
+        "std-connect-timeout: the connect gate was still closed when the caller returned"
+        (!held)
+      gate.resolve ()
+      let completed? ← IO.wait finished.result?
+      let c ← failures.true
+        "std-connect-timeout: the pending connect finished after its gate was released"
+        completed?.isSome
+      pure (a && b && c)
+
+/-- A refused connect that completes before the fake setup bound keeps its own typed connect
+failure; the fake clock reading is the only bound evidence, and no elapsed time is measured. -/
+private def preBoundRefusalCase (failures : Failures) (port : Nat) : IO Bool := do
+  let label := "std-connect-timeout: pre-bound refusal is typed connectFailed"
+  let clock ← IO.mkRef (0 : Nat)
+  let pulse ← (IO.Promise.new : IO (IO.Promise Unit))
+  let finished ← (IO.Promise.new : IO (IO.Promise Unit))
+  let detail := "the connector refused before the setup bound"
+  let address := loopbackAddress port
+  let hooks : InternalTesting.SetupHooks := {
+    now := clock.get,
+    resolve := fun _ _ _ => pure (.ok #[address]),
+    connect := fun _ => do
+      finished.resolve ()
+      pure (.error (.connectFailed detail)),
+    waitUntil := pulseWait pulse }
+  let outcome ← runCall (InternalTesting.connectWith hooks setupConfig (requestFor port "/refusal"))
+  pulse.resolve ()
+  match outcome with
+  | .error error => do
+      failures.add (label ++ ": caller task") (toString error)
+      pure false
+  | .ok none => do
+      failures.add label "the caller task completed without a result"
+      pure false
+  | .ok (some result) => do
+      let a ← expectSetupConnectFailure failures label detail result
+      let before ← clock.get
+      let b ← failures.true
+        "std-connect-timeout: the refusal was observed before the setup bound"
+        (before < setupBoundMs)
+      let completed? ← IO.wait finished.result?
+      let c ← failures.true
+        "std-connect-timeout: the refused connector completed"
+        completed?.isSome
+      pure (a && b && c)
+
+/-- The guarded `std-connect` child. A name resolution and a connect each stay gated while the
+fake clock advances to the setup bound; a refusal completes before the bound; and a connection
+error completing at the bound is classified as the setup deadline. No case reads wall time. -/
+def connectTimeoutCase (port : Nat) : IO Bool :=
+  runCase "std-connect-timeout" fun failures => do
+    if !(← lateCompletionCase failures port) then
+      pure false
+    else if !(← pendingResolveCase failures port) then
+      pure false
+    else if !(← pendingConnectCase failures port) then
+      pure false
+    else
+      preBoundRefusalCase failures port
 
 def redirectCase (port : Nat) : IO Bool :=
   runCase "std-redirect-raw" fun failures => do

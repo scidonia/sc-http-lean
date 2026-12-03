@@ -20,6 +20,11 @@
   body chunks and the trailer section in engine order. Completion yields `none`; a typed failure
   replaces every later pull.
 
+  A `101 Switching Protocols` response ends at its head. When the stream's head is a `101`, call
+  `Stream.takeover?` before any body pull: it hands back a `Takeover` holding the still-open
+  carrier, the exact bytes already read after the head, and raw `read?`, `write`, and `close`
+  operations. The carrier never carries another HTTP exchange after that handoff.
+
   The same carrier can carry sequential exchanges. `connect` opens it for one request's origin and
   `Connection.start` runs one exchange at a time over it, handing each exchange its own `Controls`.
   A start for a different origin is refused before any request byte is written. A connection
@@ -48,6 +53,17 @@ namespace TransportLeanin
 abbrev EA := LeanIn.Task.EAsync Error
 
 open Http
+
+/-- The connection mode a request head is rendered with. A request carrying an `Upgrade` field is
+rendered in the upgrade mode so the generated `Connection: Upgrade` field is written; every other
+request keeps the caller's lifecycle mode. The carrier's own connection mode stays the caller's:
+rendering an upgrade does not make the carrier close or stay open after a non-switching response. -/
+private def requestHeadMode (request : Request) (connectionMode : Http.Wire.ConnectionMode) :
+    Http.Wire.ConnectionMode :=
+  if request.headers.any (fun header => header.nameEq "upgrade") then
+    .upgrade
+  else
+    connectionMode
 
 /-! ## Small lifts and the carrier seam -/
 
@@ -609,6 +625,8 @@ structure Stream where
   private engine : IO.Ref Http.Engine.State
   private pending : IO.Ref (Array Http.Engine.Action)
   private terminal : IO.Ref Bool
+  /-- Whether a `Takeover` now owns the carrier. A taken-over stream never closes it. -/
+  private takenOver : IO.Ref Bool
   /-- The carrier claim this stream holds. A stream whose generation was superseded never affects a
   later exchange's carrier. -/
   private generation : Nat
@@ -659,11 +677,14 @@ private def Stream.finish (stream : Stream) : EA Unit := do
 stream terminates its exchange and the carrier it runs on; a stream whose claim was superseded
 leaves the carrier to its current owner and to `Connection.close`. -/
 def Stream.close (stream : Stream) : EA Unit := do
-  liftIO (stream.terminal.set true)
-  if ← liftIO (stream.connection.endClaim stream.generation) then
-    stream.connection.runClose
-  else
+  if ← liftIO stream.takenOver.get then
     pure ()
+  else do
+    liftIO (stream.terminal.set true)
+    if ← liftIO (stream.connection.endClaim stream.generation) then
+      stream.connection.runClose
+    else
+      pure ()
 
 /-- One pull, after the head. A response head here is an engine invariant violation, reported
 loudly rather than ignored. -/
@@ -683,6 +704,9 @@ private partial def Stream.pull (stream : Stream) :
         | .complete =>
             stream.finish
             pure none
+        | .switchProtocols _ =>
+            throw (.receiveFailed
+              "the response switched protocols; take over the carrier with Stream.takeover?")
         | .fail failure =>
             throw (.protocolFailed failure)
         | .responseHead _ =>
@@ -699,10 +723,12 @@ private partial def Stream.pull (stream : Stream) :
         Stream.pull stream
 
 /-- Deliver the next response piece: one body chunk, the trailer section, or `none` after
-completion. The head is already on `response`. A typed failure replaces every later pull; an
-exchange failure that still holds its claim is reported first, with a failed carrier release named
-beside it. A failure raised by the completion close is reported alone: that close ended the claim,
-so it is not retried here, and the carrier stays retryable through `Connection.close`. -/
+completion. The head is already on `response`. A switching response has no HTTP body: after its
+head, take the carrier with `Stream.takeover?` instead of pulling here, which refuses the switch
+and ends the exchange. A typed failure replaces every later pull; an exchange failure that still
+holds its claim is reported first, with a failed carrier release named beside it. A failure raised
+by the completion close is reported alone: that close ended the claim, so it is not retried here,
+and the carrier stays retryable through `Connection.close`. -/
 def Stream.read? (stream : Stream) : EA (Option Http.StreamPiece) := do
   try
     Stream.pull stream
@@ -711,6 +737,71 @@ def Stream.read? (stream : Stream) : EA (Option Http.StreamPiece) := do
     match ← stream.releaseQuietly with
     | some cleanup => throw (releaseFailure error cleanup)
     | none => throw error
+
+/-! ## Taking over an upgraded carrier -/
+
+/-- A carrier taken over after a switching response. The carrier is still open, and `prefetched` is
+every byte already read after the response head terminator, so it is the caller's first payload
+input. The carrier is transferred once: no further HTTP exchange may start on it, and the caller
+drives it with `read?`, `write`, and `close`. -/
+structure Takeover where
+  private mk ::
+  /-- The exact bytes read after the response head, the caller's first payload input. -/
+  prefetched : ByteArray
+  private connection : Connection
+  private link : Link
+  private controls : Controls
+  private generation : Nat
+
+/-- Read raw bytes from a taken-over carrier. `none` is the peer's clean end of input; a stopped
+read is `Error.protocolFailed .cancelled` and an expired read bound is
+`Error.protocolFailed .deadlineExpired`. -/
+def Takeover.read? (takeover : Takeover) : EA (Option ByteArray) := do
+  match ← takeover.link.read takeover.controls () with
+  | .data bytes => pure (some bytes)
+  | .eof => pure none
+  | .stopped => throw (.protocolFailed .cancelled)
+  | .deadline => throw (.protocolFailed .deadlineExpired)
+
+/-- Write raw bytes over a taken-over carrier. -/
+def Takeover.write (takeover : Takeover) (bytes : ByteArray) : EA Unit :=
+  takeover.link.write takeover.controls bytes
+
+/-- Release the taken-over carrier once, ending the exchange's claim. A release failure is
+returned as a value so the caller can report it without losing the carrier's own note. -/
+def Takeover.close (takeover : Takeover) : EA (Option Error) := do
+  if ← liftIO (takeover.connection.endClaim takeover.generation) then
+    try
+      takeover.connection.runClose
+      pure none
+    catch error => pure (some error)
+  else
+    pure none
+
+/-- Take over the carrier of a stream whose response switched protocols. Call it after
+`Connection.start` has returned the stream for the `101` and before any `Stream.read?`: the pending
+`Http.Engine.Action.switchProtocols` transfers the still-open carrier with the exact prefetched
+suffix. After this call, `Stream.read?` reports `none` and `Stream.close` leaves the carrier to the
+handle. Only the first call returns a handle; later calls return `none`. -/
+def Stream.takeover? (stream : Stream) : EA (Option Takeover) := do
+  if ← liftIO stream.terminal.get then
+    pure none
+  else if ← liftIO stream.takenOver.get then
+    pure none
+  else do
+    let pending ← liftIO stream.pending.get
+    match (pending[0]? : Option Http.Engine.Action) with
+    | some (.switchProtocols prefetched) => do
+        liftIO (stream.pending.set #[])
+        liftIO (stream.terminal.set true)
+        liftIO (stream.takenOver.set true)
+        pure (some {
+          prefetched
+          connection := stream.connection
+          link := stream.connection.link
+          controls := stream.controls
+          generation := stream.generation })
+    | _ => pure none
 
 /-! ## Opening the exchange -/
 
@@ -831,6 +922,8 @@ private partial def takeResponseHead (stream : Stream) : EA Stream := do
           takeResponseHead stream
       | .writeRequestBodySource _ =>
           throw (.sendFailed "the request body source action appeared after the request write")
+      | .switchProtocols _ =>
+          throw (.receiveFailed "the engine switched protocols before a response head")
       | _ =>
           throw (.receiveFailed "the engine delivered body pieces before a response head")
   | none =>
@@ -869,7 +962,8 @@ def Connection.start (connection : Connection) (request : Request) (controls : C
     let carried := Origin.describe connection.origin
     return .error (.exchange (.invalidUrl
       s!"the request names {requested}, but the connection carries {carried}"))
-  let start := Http.Engine.start connection.config.limits request connectionMode
+  let start := Http.Engine.start connection.config.limits request
+    (requestHeadMode request connectionMode)
   match requestBytes start with
   | .error error => return .error (.exchange error)
   | .ok bytes =>
@@ -892,11 +986,12 @@ def Connection.start (connection : Connection) (request : Request) (controls : C
               let engine ← liftIO (IO.mkRef start.state)
               let pending ← liftIO (IO.mkRef (#[] : Array Http.Engine.Action))
               let terminal ← liftIO (IO.mkRef false)
+              let takenOver ← liftIO (IO.mkRef false)
               let placeholder : Http.StreamResponse :=
                 { version := Version.http11, status := { code := 0 }, headers := #[] }
               let initial : Stream :=
                 { response := placeholder, connection, connectionMode, controls, engine, pending,
-                  terminal, generation }
+                  terminal, takenOver, generation }
               let head : Except Error Stream ← try
                   let stream ← takeResponseHead initial
                   pure (.ok stream)
@@ -967,7 +1062,8 @@ def connect (config : Config) (request : Request) (controls : Controls) : EA Con
     | other => throw (.unsupportedScheme other)
   if secure && config.recvChunkSize == 0 then
     throw .invalidRecvChunkSize
-  match requestBytes (Http.Engine.start config.limits request .keepAlive) with
+  match requestBytes (Http.Engine.start config.limits request
+      (requestHeadMode request .keepAlive)) with
   | .error error => throw error
   | .ok _ => pure ()
   let client ← connectClient config request.url port
@@ -1009,7 +1105,8 @@ def connectionWithLink (config : Config) (request : Request) (link : Link) :
     | other => throw (.unsupportedScheme other)
   if secure && config.recvChunkSize == 0 then
     throw .invalidRecvChunkSize
-  match requestBytes (Http.Engine.start config.limits request .keepAlive) with
+  match requestBytes (Http.Engine.start config.limits request
+      (requestHeadMode request .keepAlive)) with
   | .error error => throw error
   | .ok _ => pure ()
   let state ← liftIO (Std.Mutex.new ({} : CarrierState))

@@ -7,10 +7,12 @@
   prose.
 
   The deadline and cancellation variants are the adapter's reading of the engine's own
-  `Failure.deadlineExpired` and `Failure.cancelled`. The signal travels through the engine (it is an
-  `Http.Engine.Input`), and the class a caller sees is the engine's, not a second decision made
-  here. A TLS refusal stays a `Tls.Error`, so truncation, an untrusted chain and a hostname
-  mismatch are never folded into a string.
+  `Failure.deadlineExpired` and `Failure.cancelled` when a response path is running. The signal
+  travels through the engine (it is an `Http.Engine.Input`), and the class a caller sees is the
+  engine's, not a second decision made here. `deadlineExpired` also reports a carrier setup that did
+  not finish by `Config.connectTimeout` or the exchange deadline; that bound is decided before an
+  `Exchange` exists, so no engine input is involved. A TLS refusal stays a `Tls.Error`, so
+  truncation, an untrusted chain and a hostname mismatch are never folded into a string.
 -/
 import Http.Engine
 import Tls.Config
@@ -41,8 +43,10 @@ inductive Error where
   /-- The peer selected an ALPN protocol this adapter does not speak. Only `http/1.1` is carried,
   so another selection is refused instead of sending HTTP/1.1 bytes under a different protocol. -/
   | alpnMismatch (protocol : String)
-  /-- The exchange's deadline passed. The engine observed the `.deadline` input and stopped, so the
-  exchange is terminal. -/
+  /-- A deadline that applies to this operation expired before it completed. A response path that
+  got as far as the engine observed the `.deadline` input and stopped, so the exchange is terminal;
+  a carrier setup that did not finish by its bound is reported directly, before an `Exchange`
+  exists. -/
   | deadlineExpired
   /-- The exchange's cancellation handle was signalled. The engine observed the `.cancel` input and
   stopped, so the exchange is terminal. -/
@@ -64,7 +68,7 @@ def Error.toString : Error → String
   | .tls error => s!"TLS failure: {reprStr error}"
   | .alpnMismatch protocol =>
       s!"the peer selected ALPN protocol {protocol}, but this adapter carries http/1.1"
-  | .deadlineExpired => "the exchange deadline expired"
+  | .deadlineExpired => "a configured deadline expired"
   | .cancelled => "the exchange was cancelled"
   | .protocolFailed failure => s!"protocol failure: {reprStr failure}"
 

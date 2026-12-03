@@ -25,6 +25,7 @@ import LeaninCases
 import CurlCases
 import PoolCases
 import PoolPeer
+import WebSocketCases
 import TransportStd.Pool
 import TransportLeanin.Pool
 
@@ -421,10 +422,10 @@ def loadFixtures (fixturesDir : System.FilePath) : IO SuiteEngine.Fixtures := do
 def oneLine (text : String) : Option String :=
   (text.splitOn "\n").find? fun line => !(line.trimAscii.toString.isEmpty)
 
-/-- Run one stalled-peer deadline case in a child invocation under the ten-second guard. The
-child is the same suite executable; `/proc/$PPID/exe` is this process's binary, resolved inside
-the shell before `timeout` replaces it. A timeout or a child without a PASS/FAIL row becomes one
-FAIL row for the case. -/
+/-- Run one guarded stalled-peer deadline or synthetic connection-setup case in a child
+invocation under the ten-second guard. The child is the same suite executable; `/proc/$PPID/exe`
+is this process's binary, resolved inside the shell before `timeout` replaces it. A timeout or a
+child without a PASS/FAIL row becomes one FAIL row for the case. -/
 def guardDeadline (kind : String) (port : Nat) : IO Bool := do
   let script :=
     "exec timeout --kill-after=1s 10s \"/proc/$PPID/exe\" --deadline-case "
@@ -467,6 +468,7 @@ def runAll : IO Bool := do
     ok := (← SuiteEngine.run fixtures) && ok
     ok := (← SuiteStd.run peer.port) && ok
     ok := (← guardDeadline "std" peer.port) && ok
+    ok := (← guardDeadline "std-connect" peer.port) && ok
     ok := (← SuiteLeanin.run executor peer.port) && ok
     let closeLane ← makeCloseLane
     ok := (← SuitePool.runCloseDiagnostic closeLane) && ok
@@ -479,6 +481,8 @@ def runAll : IO Bool := do
     ok := (← SuiteMain.runPool4) && ok
     ok := (← SuitePool.run stdPoolRoutes stdVetoRoutes) && ok
     ok := (← SuitePool.run (leaninPoolRoutes executor) (leaninVetoRoutes executor)) && ok
+    ok := (← SuitePool.w3NoReuseCase) && ok
+    ok := (← SuiteWebSocket.run executor) && ok
     ok := (← SuiteCurl.run peer.port) && ok
     ok := (← guardDeadline "curl" peer.port) && ok
     pure ok) #[
@@ -496,17 +500,38 @@ def runDeadlineChild (kind portText : String) : IO UInt32 := do
     let ok ←
       match kind with
       | "std" => SuiteStd.deadlineCase port
+      | "std-connect" => SuiteStd.connectTimeoutCase port
       | "curl" => SuiteCurl.deadlineCase port
       | other => do
         IO.println s!"FAIL {other}-deadline: unknown guarded case"
         pure false
     pure (if ok then 0 else 1)
 
+/-- Run one focused WebSocket case: the child invocation observes a single case without the
+whole suite, so a fixed and an isolated-mutant tree can be measured separately. -/
+def runWebsocketChild (label : String) (case : LeanIn.Runtime.Executor 256 → IO Bool) :
+    IO UInt32 := do
+  let result ←
+    try
+      let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let ok ← case executor
+      pure (if ok then 0 else 1)
+    catch error => do
+      IO.println s!"FAIL {label}: {error}"
+      pure 1
+  LeanIn.Runtime.Io.stop
+  pure result
+
+/-- Run only the WebSocket clean-close case. -/
+def runWebsocketCloseCase : IO UInt32 :=
+  runWebsocketChild "websocket-close" SuiteWebSocket.closeCase
+
 end SuiteMain
 
 def main (args : List String) : IO UInt32 :=
   match args with
   | ["--deadline-case", kind, portText] => SuiteMain.runDeadlineChild kind portText
+  | ["--websocket-close-case"] => SuiteMain.runWebsocketCloseCase
   | ["--pool4-case"] => do
     try
       let ok ← SuiteMain.runPool4
