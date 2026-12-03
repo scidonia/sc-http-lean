@@ -34,14 +34,20 @@ always enabled; a caller can add a CA file to the platform trust store through `
 | `exchange : Config → Request → IO (Except Error Exchange)` | Resolve, connect, perform the verified TLS handshake for `https`, and write the request before returning the live exchange. |
 | `nextEvent : Exchange → IO (Except Error (Option Event))` | Pull the next response increment; `none` after completion or terminal failure. |
 | `Event` | `.head ResponseHead`, `.body ByteArray`, `.trailers (Array Header)`, or `.complete`. |
-| `Config` | `limits`, `recvChunkSize`, `deadline`, `cancel`, `tlsCaFile`, and `tlsAlpn`. |
+| `Config` | `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, `tlsCaFile`, and `tlsAlpn`. |
 | `Error` | Typed URL, resolve, connect, send, receive, TLS, ALPN, deadline, cancellation, and engine protocol failures. |
 | `Cancel.new` / `Cancel.signal` | Create a one-shot cancellation handle and signal it from another task or thread. |
 
 `Config.deadline` is an optional absolute `Std.Time.Millisecond.Offset` measured from the start of
-`exchange`. A parked read waits only for the remaining time; the deadline is not restarted for each
-read. `Config.cancel` is an optional `Cancel` handle, initially unsignalled. Calling
-`Cancel.signal token` is idempotent.
+`exchange` or, on a reused carrier, from the start of `Connection.start`. A parked read waits only
+for the remaining time; the deadline is not restarted for each read. `Config.connectTimeout` is an optional absolute budget, measured from the start of `exchange`
+or `connect`, for establishing the carrier: name resolution and every resolved-address TCP connect
+attempt share this one budget rather than restarting it per attempt. It stops applying once a TCP
+connection exists, so the TLS handshake, request writes, and response reads are governed by
+`deadline` alone. A setup operation that has not finished by the effective bound — the earlier of
+`connectTimeout` and the exchange deadline — returns the typed `Error.deadlineExpired`. With
+`connectTimeout` unset, the exchange deadline is that bound. `Config.cancel` is an optional `Cancel`
+handle, initially unsignalled. Calling `Cancel.signal token` is idempotent.
 
 For HTTPS, `tlsCaFile` adds a CA file to the platform trust roots; when it is `none`, only the
 platform roots are used. Verification cannot be disabled. `tlsAlpn` offers protocols in preference
@@ -79,11 +85,22 @@ the caller's cancellation selector. If either signal wins, it is fed to `Http.En
 typed error. The same signals are checked at phase boundaries, including after name resolution,
 between resolved-address connection attempts, after connect, before writes, and between reads.
 
-These signals do not impose a hard cutoff on work already in flight. The DNS call
-`Std.Async.DNS.getAddrInfo`, TCP connect, and socket writes use APIs with no selector for cancelling
-that operation. A name lookup, connect, or write already in progress can therefore outlast a
-deadline or cancellation signal; the signal is observed at the next phase boundary after control
-returns. Parked socket reads are cancellable and are not subject to this limitation.
+If either `Config.connectTimeout` or the exchange deadline is set, the earlier of the set bounds
+limits the caller's wait for carrier setup. Cancellation is observed only at phase boundaries and
+does not independently bound an in-flight lookup or connect. `exchange` and `connect` race name
+resolution and each TCP connect attempt against that limit, and report the typed
+`Error.deadlineExpired` when it passes.
+`Std.Async` has no selector for `DNS.getAddrInfo` or TCP connect and no close for a client socket,
+so a lookup or connect already in flight continues after the caller has the failure and retains its
+own resources until it completes. Its eventual result is not adopted, and a completion observed at
+or after the bound is reported as `Error.deadlineExpired` rather than a connect or resolve failure.
+The connect budget ends at the TCP connection and does not cover the TLS handshake, request writes,
+or response reads.
+
+Socket writes use an API with no selector for cancelling that operation, so a write already in
+progress can outlast a deadline or cancellation signal; the signal is observed at the next phase
+boundary after control returns. Parked socket reads are cancellable and are not subject to this
+limitation.
 
 `Std.Async` also exposes no close operation for a client socket. Plain HTTP asks the peer to close
 the one-request connection; the adapter cannot eagerly close its socket handle. For HTTPS, the

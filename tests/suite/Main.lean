@@ -422,10 +422,10 @@ def loadFixtures (fixturesDir : System.FilePath) : IO SuiteEngine.Fixtures := do
 def oneLine (text : String) : Option String :=
   (text.splitOn "\n").find? fun line => !(line.trimAscii.toString.isEmpty)
 
-/-- Run one stalled-peer deadline case in a child invocation under the ten-second guard. The
-child is the same suite executable; `/proc/$PPID/exe` is this process's binary, resolved inside
-the shell before `timeout` replaces it. A timeout or a child without a PASS/FAIL row becomes one
-FAIL row for the case. -/
+/-- Run one guarded stalled-peer deadline or synthetic connection-setup case in a child
+invocation under the ten-second guard. The child is the same suite executable; `/proc/$PPID/exe`
+is this process's binary, resolved inside the shell before `timeout` replaces it. A timeout or a
+child without a PASS/FAIL row becomes one FAIL row for the case. -/
 def guardDeadline (kind : String) (port : Nat) : IO Bool := do
   let script :=
     "exec timeout --kill-after=1s 10s \"/proc/$PPID/exe\" --deadline-case "
@@ -468,6 +468,7 @@ def runAll : IO Bool := do
     ok := (← SuiteEngine.run fixtures) && ok
     ok := (← SuiteStd.run peer.port) && ok
     ok := (← guardDeadline "std" peer.port) && ok
+    ok := (← guardDeadline "std-connect" peer.port) && ok
     ok := (← SuiteLeanin.run executor peer.port) && ok
     let closeLane ← makeCloseLane
     ok := (← SuitePool.runCloseDiagnostic closeLane) && ok
@@ -499,6 +500,7 @@ def runDeadlineChild (kind portText : String) : IO UInt32 := do
     let ok ←
       match kind with
       | "std" => SuiteStd.deadlineCase port
+      | "std-connect" => SuiteStd.connectTimeoutCase port
       | "curl" => SuiteCurl.deadlineCase port
       | other => do
         IO.println s!"FAIL {other}-deadline: unknown guarded case"

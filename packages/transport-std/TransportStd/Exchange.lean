@@ -43,10 +43,20 @@
   observed directly and fed the same way.
 
   `Std.Async` offers no selector for name resolution, for a connect, or for a write, and no close
-  for a client socket. A name resolution, a connect, or a write already in flight therefore cannot
-  be preempted and can outlast a deadline or a cancellation signal; the signal is observed at the
-  next phase boundary instead. Closing is the write-half `close_notify` of a TLS session; the
-  socket handle is finalized rather than eagerly closed.
+  for a client socket. Carrier setup therefore bounds the caller's wait instead of interrupting the
+  native call: `exchange` and `connect` run name resolution and every resolved-address connect
+  attempt as a task, and select that task's completion against a timer for the setup bound — the
+  earlier of `Config.connectTimeout` and the exchange deadline — reporting the typed
+  `Error.deadlineExpired` when the timer wins. A completing operation cancels that timer through
+  the selection's cleanup instead of leaving it to fire, while the operation itself is never
+  cancelled: a lookup or connect already in flight continues after the failure and keeps its own
+  resources until it completes. A completion observed at or after the bound is not adopted, so a
+  late connect refusal cannot be reported as a connect failure. `Config.connectTimeout` ends at
+  the TCP connection: the TLS handshake, request writes, and response reads are governed by
+  `Config.deadline` alone. A write already in flight cannot be preempted and can outlast a deadline
+  or cancellation signal; the signal is observed at the next phase boundary. Closing is the
+  write-half `close_notify` of a TLS session; the socket handle is finalized rather than eagerly
+  closed.
 
   A response is never assembled into one whole body here: body actions are delivered exactly as
   the engine emits them.
@@ -67,6 +77,39 @@ open Http
 open Std
 open Std.Async
 open Std.Net
+
+/-! ## Test seam -/
+
+namespace InternalTesting
+
+/-- Deterministic substitutes for the operations, clock and wait that carrier setup uses.
+
+  This is a test seam, not a supported API: its shape and meaning may change without notice, and
+  no production route reads it. `exchangeWith` and `connectWith` run the same carrier-setup code as
+  `exchange` and `connect`, including the same bound machinery, with these operations in place of
+  the real name resolver, socket connect, monotonic clock and sleep selector. Call `exchange` or
+  `connect` for the production behaviour.
+
+  `now` must report monotonic milliseconds in the same domain as `Config.deadline`. A test that
+  supplies a non-wall clock must leave the exchange deadline unset, because the response-path
+  deadline checks continue to read the process clock. -/
+structure SetupHooks where
+  /-- The current monotonic millisecond reading. Production reads `IO.monoMsNow`. -/
+  now : IO Nat
+  /-- Resolve a host and service to socket addresses. Production calls
+  `Std.Async.DNS.getAddrInfo` and installs the effective port on every result. -/
+  resolve : String → String → UInt16 → IO (Except Error (Array SocketAddress))
+  /-- One TCP connect attempt to a resolved address, with a fresh client socket. Production makes
+  the socket and calls `Std.Async.TCP.Socket.Client.connect`. -/
+  connect : SocketAddress → IO (Except Error TCP.Socket.Client)
+  /-- A selector that resolves once the absolute monotonic instant, or later, has passed.
+  Production creates a fresh sleep selector for the remaining time. Called only while a bounded
+  carrier-setup operation is in flight. The selector's `unregisterFn` cancels the wait; the
+  selection runs it whenever it ends with the wait still registered, including when the setup
+  operation wins. -/
+  waitUntil : Nat → IO (Selector Unit)
+
+end InternalTesting
 
 /-- The connection mode a request head is rendered with. A request carrying an `Upgrade` field is
 rendered in the upgrade mode so the generated `Connection: Upgrade` field is written; every other
@@ -153,6 +196,32 @@ private def firedSignal (deadlineAt : Option Nat) (cancel : Option Cancel) :
 private def boundaryStop (state : IO.Ref Http.Engine.State) (deadlineAt : Option Nat)
     (cancel : Option Cancel) : IO (Option Error) := do
   match ← firedSignal deadlineAt cancel with
+  | some signal => do
+      let error ← stopState state signal
+      pure (some error)
+  | none => pure none
+
+/-- The signal that has fired at a carrier-setup phase boundary, judged against the clock the
+setup bound uses. Cancellation is checked first, as it is for a parked read. -/
+private def setupFiredSignal (hooks : InternalTesting.SetupHooks) (deadlineAt : Option Nat)
+    (cancel : Option Cancel) : IO (Option StopSignal) := do
+  match cancel with
+  | some token =>
+      if ← token.signalled? then return some .cancel
+  | none => pure ()
+  match deadlineAt with
+  | none => pure ()
+  | some instant =>
+      if instant ≤ (← hooks.now) then return some .deadline
+  pure none
+
+/-- The engine's failure when a signal has fired at a carrier-setup phase boundary. During setup
+the deadline is judged against the setup clock, which is the process clock on the production
+route, and a fired signal is recorded in the engine state the same way a parked read records it. -/
+private def setupBoundaryStop (hooks : InternalTesting.SetupHooks)
+    (state : IO.Ref Http.Engine.State) (deadlineAt : Option Nat) (cancel : Option Cancel) :
+    IO (Option Error) := do
+  match ← setupFiredSignal hooks deadlineAt cancel with
   | some signal => do
       let error ← stopState state signal
       pure (some error)
@@ -624,7 +693,9 @@ private def portFor (scheme : String) (url : Url) : Except Error UInt16 :=
       .ok (UInt16.ofNat port)
 
 /-- Resolve the host and service to socket addresses. Every resolved address is offered to the
-connect loop, so a host with several addresses is not given up on after the first refusal. -/
+connect loop, so a host with several addresses is not given up on after the first refusal. The
+caller bounds its wait with `awaitSetup`; the lookup itself runs to completion even when the bound
+wins. -/
 private def resolve (host service : String) (port : UInt16) :
     IO (Except Error (Array SocketAddress)) := do
   try
@@ -639,41 +710,151 @@ private def resolve (host service : String) (port : UInt16) :
   catch e =>
     pure (.error (.resolveFailed s!"{host}:{service}: {e}"))
 
+/-- Connect one resolved address with a fresh client socket. A refusal or transport error is the
+typed connect failure; the caller bounds its wait, so a connect that outlasts the bound is reported
+as the deadline failure instead and this call keeps running to completion. -/
+private def connectAddress (address : SocketAddress) : IO (Except Error TCP.Socket.Client) := do
+  try
+    let socket ← TCP.Socket.Client.mk
+    Async.block (TCP.Socket.Client.connect socket address)
+    pure (.ok socket)
+  catch e =>
+    pure (.error (.connectFailed s!"{address}: {e}"))
+
+/-- The production body of the carrier-setup wait bound: a fresh sleep selector that resolves at
+the absolute monotonic instant, or a little later. A zero or elapsed remaining time yields a
+selector that is already resolved. -/
+private def setupTimeoutSelector (instant : Nat) : IO (Selector Unit) := do
+  let remaining := instant - (← IO.monoMsNow)
+  Async.block (Selector.sleep (Std.Time.Millisecond.Offset.ofNat remaining))
+
+/-- The absolute monotonic instant a duration starting at `now` names, `none` without a duration. -/
+private def instantFromNow (now : Nat) (duration : Option Std.Time.Millisecond.Offset) :
+    Option Nat :=
+  match duration with
+  | none => none
+  | some duration => some (now + duration.toInt.toNat)
+
+/-- The absolute instant carrier setup must finish by: the earlier of the connect timeout's budget
+and the exchange deadline. With neither, `none`. -/
+private def setupBound (now : Nat) (connectTimeout : Option Std.Time.Millisecond.Offset)
+    (deadlineAt : Option Nat) : Option Nat :=
+  match connectTimeout with
+  | none => deadlineAt
+  | some timeout =>
+      let budget := now + timeout.toInt.toNat
+      match deadlineAt with
+      | none => some budget
+      | some deadline => some (min budget deadline)
+
+/-- The operations and clock the production route uses to establish a carrier. -/
+private def productionSetupHooks : InternalTesting.SetupHooks where
+  now := IO.monoMsNow
+  resolve := resolve
+  connect := connectAddress
+  waitUntil := setupTimeoutSelector
+
+/-- Whether the caller's carrier-setup bound has passed. -/
+private def setupExpired (hooks : InternalTesting.SetupHooks) (setupAt : Option Nat) :
+    IO Bool := do
+  match setupAt with
+  | none => pure false
+  | some instant => pure (instant ≤ (← hooks.now))
+
+/-- A selector that resolves with `task`'s result once it finishes. Its `unregisterFn` does
+nothing: this selector owns only the observation, so a selection that ends some other way leaves
+the task running. -/
+private def taskSelector {α : Type} (task : Task α) : Selector α where
+  tryFn := do
+    if ← IO.hasFinished task then
+      return some task.get
+    else
+      return none
+  registerFn waiter := do
+    discard <| BaseIO.mapTask (fun result =>
+      let lose := pure ()
+      let win promise := promise.resolve (.ok result)
+      waiter.race lose win) task
+  unregisterFn := pure ()
+
+/-- Run one carrier-setup operation under the caller's wait bound, if there is one. The bound is an
+absolute monotonic instant: when it passes before the operation finishes, the caller gets the typed
+deadline failure. The operation runs in its own task and is not cancelled when the wait wins, so a
+native lookup or connect continues and keeps its resources. Selecting that task's completion
+against the bound's selector cancels the bound's timer when the operation wins, so a completing
+operation does not leave it running. A result observed at or after the bound is not adopted either,
+so a late refusal cannot be reported as a connect failure. -/
+private def awaitSetup {α : Type} (hooks : InternalTesting.SetupHooks) (setupAt : Option Nat)
+    (operation : IO (Except Error α)) : IO (Except Error α) := do
+  match setupAt with
+  | none => operation
+  | some instant => do
+      if ← setupExpired hooks setupAt then
+        return .error .deadlineExpired
+      let task ← IO.asTask operation
+      let attempt : Selectable (Except IO.Error (Except Error α)) :=
+        { selector := taskSelector task, cont := fun result => pure result }
+      let timeoutSelector ← hooks.waitUntil instant
+      let timeout : Selectable (Except IO.Error (Except Error α)) :=
+        { selector := timeoutSelector
+          cont := fun () => pure (.ok (.error .deadlineExpired)) }
+      match ← Async.block (Selectable.one #[attempt, timeout]) with
+      | .error error => throw error
+      | .ok result =>
+          if ← setupExpired hooks setupAt then
+            pure (.error .deadlineExpired)
+          else
+            pure result
+
 /-- Connect the first address that accepts. A fresh client socket is made per attempt, so a
-refused address does not leave the next attempt with the previous one's state. A signal is
-observed before each attempt after the first and once more after the last attempt fails: a connect
-cannot be preempted, so a signal that arrives while one is in flight stops the exchange instead of
-starting another attempt or being reported as a connect failure. -/
-private def connectAddresses (config : Config) (deadlineAt : Option Nat)
-    (state : IO.Ref Http.Engine.State) (addresses : Array SocketAddress) :
-    IO (Except Error TCP.Socket.Client) := do
+refused address does not leave the next attempt with the previous one's state. Every attempt is
+raced against the one shared setup bound, so an attempt that does not finish by the bound reports
+the typed deadline failure instead of a connect failure, and a refusal observed before the bound
+keeps its own typed connect failure. That bound limits only the caller's wait: an attempt still in
+flight when it passes is left to complete in the background and keeps its socket until its callback
+runs, after which the handle is only eligible for finalization; the caller receives the deadline
+failure at once. Cancellation is not a wait bound and cannot preempt a connect: it is observed at
+the boundary each attempt leaves — before another attempt is started and once more after the last
+attempt fails — so a cancellation that arrives while a connect is in flight is reported only after
+that connect finishes. When the bound wins and cancellation has also been signalled, the
+cancellation is reported instead. -/
+private def connectAddresses (hooks : InternalTesting.SetupHooks) (config : Config)
+    (deadlineAt setupAt : Option Nat) (state : IO.Ref Http.Engine.State)
+    (addresses : Array SocketAddress) : IO (Except Error TCP.Socket.Client) := do
   let mut connected : Option TCP.Socket.Client := none
-  let mut lastFailure : Option String := none
+  let mut lastFailure : Option Error := none
   let mut attempted := false
   for address in addresses do
     match connected with
     | some _ => pure ()
     | none => do
         if attempted then
-          match ← boundaryStop state deadlineAt config.cancel with
+          match ← setupBoundaryStop hooks state deadlineAt config.cancel with
           | some error => return .error error
           | none => pure ()
         attempted := true
-        try
-          let socket ← TCP.Socket.Client.mk
-          Async.block (TCP.Socket.Client.connect socket address)
-          connected := some socket
-        catch e =>
-          lastFailure := some s!"{address}: {e}"
+        match ← awaitSetup hooks setupAt (hooks.connect address) with
+        | .error Error.deadlineExpired => do
+            -- The wait bound fired at a phase boundary; a cancellation signalled while the
+            -- connect was in flight keeps its boundary priority.
+            match ← setupBoundaryStop hooks state deadlineAt config.cancel with
+            | some error => return .error error
+            | none => return .error .deadlineExpired
+        | .error error => lastFailure := some error
+        | .ok socket => connected := some socket
   match connected with
   | some socket => pure (.ok socket)
   | none => do
       -- The last connect cannot be preempted; observe a signal it may have outlasted before
       -- reporting the transport failure.
-      match ← boundaryStop state deadlineAt config.cancel with
+      match ← setupBoundaryStop hooks state deadlineAt config.cancel with
       | some error => pure (.error error)
-      | none => pure (.error (.connectFailed
-          (lastFailure.getD "no resolved address could be connected to")))
+      | none => do
+          if ← setupExpired hooks setupAt then
+            pure (.error .deadlineExpired)
+          else
+            pure (.error (lastFailure.getD
+              (.connectFailed "no resolved address could be connected to")))
 
 /-- Write plaintext request bytes over the socket directly. An empty write set performs no socket
 call. -/
@@ -935,9 +1116,7 @@ private def readExchange (exchange : Exchange) : IO (Except Error ReadResult) :=
 private def deadlineFromNow (deadline : Option Std.Time.Millisecond.Offset) : IO (Option Nat) := do
   match deadline with
   | none => pure none
-  | some duration => do
-      let now ← IO.monoMsNow
-      pure (some (now + duration.toInt.toNat))
+  | some duration => pure (instantFromNow (← IO.monoMsNow) (some duration))
 
 /-- The engine failure a started exchange carries in its first actions, if any. -/
 private def startFailure? (start : Http.Engine.Transition) : Option Http.Engine.Failure :=
@@ -947,10 +1126,12 @@ private def startFailure? (start : Http.Engine.Transition) : Option Http.Engine.
     | _ => none
 
 /-- Open a carrier for the request's authority: resolve, connect, and, for `https`, perform the
-verified TLS handshake. The engine state is the sink for a deadline or cancellation signal
-observed before or during resolution, connection, or the handshake. Nothing of a request or a
-response is written or read here. -/
-private def openCarrier (config : Config) (request : Request) (deadlineAt : Option Nat)
+verified TLS handshake. Name resolution and every connect attempt share the one setup bound.
+The engine state is the sink for a deadline or cancellation signal observed before or during
+resolution, connection, or the handshake. Nothing of a request or a response is written or read
+here. -/
+private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
+    (request : Request) (deadlineAt setupAt : Option Nat)
     (state : IO.Ref Http.Engine.State) : IO (Except Error Connection) := do
   let scheme := request.url.scheme.toLower
   if scheme != "http" && scheme != "https" then
@@ -958,26 +1139,27 @@ private def openCarrier (config : Config) (request : Request) (deadlineAt : Opti
   match portFor scheme request.url with
   | .error error => return .error error
   | .ok port => do
-      match ← boundaryStop state deadlineAt config.cancel with
+      match ← setupBoundaryStop hooks state deadlineAt config.cancel with
       | some error => return .error error
       | none => pure ()
-      match ← resolve request.url.host (toString port.toNat) port with
+      match ← awaitSetup hooks setupAt
+          (hooks.resolve request.url.host (toString port.toNat) port) with
       | .error error => do
-          -- The lookup cannot be preempted; a signal it outlasted is the engine's decision and
-          -- is observed before the transport error chosen after it.
-          match ← boundaryStop state deadlineAt config.cancel with
+          -- The lookup cannot be preempted; a signal or the setup bound it outlasted is the
+          -- decision, and is observed before the transport error chosen after it.
+          match ← setupBoundaryStop hooks state deadlineAt config.cancel with
           | some stop => return .error stop
           | none => return .error error
       | .ok addresses => do
-          match ← boundaryStop state deadlineAt config.cancel with
+          match ← setupBoundaryStop hooks state deadlineAt config.cancel with
           | some error => return .error error
           | none => pure ()
-          match ← connectAddresses config deadlineAt state addresses with
+          match ← connectAddresses hooks config deadlineAt setupAt state addresses with
           | .error error => return .error error
           | .ok socket => do
               -- A connect cannot be preempted by a selector; observe the signal at the boundary
               -- the connect leaves.
-              match ← boundaryStop state deadlineAt config.cancel with
+              match ← setupBoundaryStop hooks state deadlineAt config.cancel with
               | some error => return .error error
               | none => pure ()
               let inputEnded ← IO.mkRef false
@@ -1065,12 +1247,13 @@ private def startFrom (connection : Connection) (request : Request)
       pure (.ok {
         connection, connectionMode, deadlineAt, state, pending, upgraded, finished })
 
-/-- Open a carrier for `request`'s origin without starting an exchange. The request is rendered
-first, so an unrenderable request fails before a socket is made; the `https` handshake verifies
-the peer before any request byte is sent. The carrier then carries exchanges through
-`Connection.start` until its reuse disposition ends it. -/
-def connect (config : Config) (request : Request) : IO (Except Error Connection) := do
-  let deadlineAt ← deadlineFromNow config.deadline
+/-- Open a carrier over the given setup hooks. This is the shared route behind `connect` and the
+test seam, so both run the same bound machinery. -/
+private def connectSetup (hooks : InternalTesting.SetupHooks) (config : Config)
+    (request : Request) : IO (Except Error Connection) := do
+  let now ← hooks.now
+  let deadlineAt := instantFromNow now config.deadline
+  let setupAt := setupBound now config.connectTimeout deadlineAt
   let scheme := request.url.scheme.toLower
   if scheme != "http" && scheme != "https" then
     return .error (.unsupportedScheme request.url.scheme)
@@ -1082,7 +1265,15 @@ def connect (config : Config) (request : Request) : IO (Except Error Connection)
       | some failure => return .error (errorOfFailure failure)
       | none => do
           let state ← IO.mkRef start.state
-          openCarrier config request deadlineAt state
+          openCarrier hooks config request deadlineAt setupAt state
+
+/-- Open a carrier for `request`'s origin without starting an exchange. The request is rendered
+first, so an unrenderable request fails before a socket is made; the `https` handshake verifies
+the peer before any request byte is sent. Name resolution and every connect attempt are bounded by
+the earlier of `Config.connectTimeout` and the exchange deadline. The carrier then carries
+exchanges through `Connection.start` until its reuse disposition ends it. -/
+def connect (config : Config) (request : Request) : IO (Except Error Connection) :=
+  connectSetup productionSetupHooks config request
 
 /-- Start one exchange over an open carrier. The request must name the carrier's origin, because
 the socket and the verified TLS session are for that origin alone. Each exchange carries its own
@@ -1119,16 +1310,13 @@ def Connection.start (connection : Connection) (request : Request)
           | .error error => pure (.error (.exchange error))
           | .ok exchange => pure (.ok exchange)
 
-/-- Start one exchange and return it positioned to deliver the response. The request actions from
-`Engine.start` are written before this returns; nothing of the response is read yet. This is the
-one-shot route: it opens a carrier for the request, renders the request in the closing mode, and
-closes the carrier when the exchange ends.
-
-A request the renderer refuses fails before any socket is made. An `https` exchange verifies the
-peer through the shared session before the request is written, so an untrusted chain, a hostname
-mismatch or a protocol refusal is reported as `Error.tls` and no request byte is sent. -/
-def exchange (config : Config) (request : Request) : IO (Except Error Exchange) := do
-  let deadlineAt ← deadlineFromNow config.deadline
+/-- Start one exchange over the given setup hooks. This is the shared route behind `exchange` and
+the test seam, so both run the same bound machinery. -/
+private def exchangeSetup (hooks : InternalTesting.SetupHooks) (config : Config)
+    (request : Request) : IO (Except Error Exchange) := do
+  let now ← hooks.now
+  let deadlineAt := instantFromNow now config.deadline
+  let setupAt := setupBound now config.connectTimeout deadlineAt
   let scheme := request.url.scheme.toLower
   if scheme != "http" && scheme != "https" then
     return .error (.unsupportedScheme request.url.scheme)
@@ -1140,11 +1328,25 @@ def exchange (config : Config) (request : Request) : IO (Except Error Exchange) 
       | some failure => return .error (errorOfFailure failure)
       | none => do
           let state ← IO.mkRef start.state
-          match ← openCarrier config request deadlineAt state with
+          match ← openCarrier hooks config request deadlineAt setupAt state with
           | .error error => return .error error
           | .ok connection => do
               reserveFresh connection
               startFrom connection request .closing deadlineAt start state
+
+/-- Start one exchange and return it positioned to deliver the response. The request actions from
+`Engine.start` are written before this returns; nothing of the response is read yet. This is the
+one-shot route: it opens a carrier for the request, renders the request in the closing mode, and
+closes the carrier when the exchange ends.
+
+Name resolution and every connect attempt are bounded by the earlier of `Config.connectTimeout`
+and the exchange deadline; the exchange deadline continues to bound the handshake, writes, and
+response reads. A request the renderer refuses fails before any socket is made. An `https`
+exchange verifies the peer through the shared session before the request is written, so an
+untrusted chain, a hostname mismatch or a protocol refusal is reported as `Error.tls` and no
+request byte is sent. -/
+def exchange (config : Config) (request : Request) : IO (Except Error Exchange) :=
+  exchangeSetup productionSetupHooks config request
 
 /-- Deliver the next response increment, or `none` once the exchange has completed, failed, or been
 stopped by a deadline or cancellation signal.
@@ -1229,5 +1431,25 @@ def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
                 adoptInput exchange (.received bytes)
                 noteFraming exchange
   return outcome
+
+/-! ## Test-only entry points -/
+
+namespace InternalTesting
+
+/-- Run one `exchange` with the supplied carrier-setup hooks. This is a test seam, not a supported
+API: it runs the same setup and bound code as `exchange` so a test can decide, without a real
+network or real timing, when name resolution and connect complete and when the setup bound passes.
+Call `exchange` for the production behaviour. -/
+def exchangeWith (hooks : SetupHooks) (config : Config) (request : Request) :
+    IO (Except Error Exchange) :=
+  exchangeSetup hooks config request
+
+/-- Run one `connect` with the supplied carrier-setup hooks. This is a test seam, not a supported
+API, for the same reason as `exchangeWith`. Call `connect` for the production behaviour. -/
+def connectWith (hooks : SetupHooks) (config : Config) (request : Request) :
+    IO (Except Error Connection) :=
+  connectSetup hooks config request
+
+end InternalTesting
 
 end TransportStd

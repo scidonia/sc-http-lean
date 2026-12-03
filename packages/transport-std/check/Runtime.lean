@@ -38,12 +38,13 @@
   external input: it is compiled under the temporary directory and never copied into this package.
 
   The parked-read cases exercise the read race only. The phase-boundary case observes the same
-  signal where no read is parked yet. A name resolution, a connect, or a write already in flight
-  is not preemptible, so no case claims those can be interrupted; the adapter documents that
-  limit. The HTTPS exchange sends a 2 MiB POST body, above the pinned bridge's 1 MiB per-call
-  write clamp, so the adapter's offset loop is exercised; the accepted count is not observable
-  through the HTTP API, so the check claims only that the whole request was written before
-  `exchange` returned.
+  signal where no read is parked yet. These cases do not exercise the carrier-setup bound:
+  `exchange` and `connect` bound how long the caller waits for name resolution and connect, but
+  the native operation is not interrupted, and a write already in flight is still not
+  preemptible, so no case claims those can be interrupted; the adapter documents that limit. The
+  HTTPS exchange sends a 2 MiB POST body, above the pinned bridge's 1 MiB per-call write clamp,
+  so the adapter's offset loop is exercised; the accepted count is not observable through the
+  HTTP API, so the check claims only that the whole request was written before `exchange` returned.
 
   Build the HTTP peer, then run from this package's directory:
     cc -O2 -std=c11 -Wall -Wextra -o peer/transport-std-runtime-peer peer/runtime-peer.c
