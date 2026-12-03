@@ -8,9 +8,10 @@
   elapsed time except the deadline's hard ten-second ceiling.
 
   The response trailers are visible on this route as `Event.trailers`, so the chunked case binds
-  the trailer field rather than reporting a gap. No retry, redirect, or pooling decision is driven
-  through the exchange here; `EngineCases` cover the Session seam with an in-memory scripted
-  transport, but concrete adapter-driven Session integration remains untested.
+  the trailer field rather than reporting a gap.
+  No retry or redirect decision is driven through these exchanges. `EngineCases` covers
+  the in-memory Session seam, and `PoolCases` covers pooled transport through the concrete
+  adapters; adapter-driven Session retry and redirect remain untested.
 -/
 import TransportStd
 import SuiteReport

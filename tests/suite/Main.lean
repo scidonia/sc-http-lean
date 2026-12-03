@@ -23,10 +23,388 @@ import EngineCases
 import StdCases
 import LeaninCases
 import CurlCases
+import PoolCases
+import PoolPeer
+import TransportStd.Pool
+import TransportLeanin.Pool
 
 open SuiteReport
 
 namespace SuiteMain
+
+/-- The complete HTTP/1.1 response the fake carriers return: a fixed body the framing and reuse
+decision both accept. -/
+private def fixedFakeResponse : IO Http.Response := do
+  let contentLength ←
+    match Http.Header.of? "Content-Length" "5" with
+    | .ok header => pure header
+    | .error error =>
+        throw (IO.userError s!"the fixed fake response header is invalid: {reprStr error}")
+  pure {
+    version := Http.Version.http11
+    status := { code := 200 }
+    headers := #[contentLength]
+    body := "hello".toUTF8 }
+
+/-- A fake carrier that permits the generic reuse decision but vetoes every carrier, so the pool
+must close each finished carrier and a later run must acquire a different one. -/
+private def makeFakeLane : IO SuitePool.FakeLane := do
+  let next ← IO.mkRef 0
+  let carriers ← IO.mkRef (#[] : Array Nat)
+  let closed ← IO.mkRef (#[] : Array Nat)
+  let response ← fixedFakeResponse
+  let carrier : Http.Session.Pool.Carrier Nat SuitePool.FakeError := {
+    acquire := fun _ => do
+      let id ← next.modifyGet fun current => (current + 1, current + 1)
+      carriers.modify fun seen => seen.push id
+      pure (.ok id),
+    exchange := fun _ _ => pure (.ok response),
+    reusable? := fun _ => pure (.ok false),
+    close := fun id => do
+      closed.modify fun seen => seen.push id
+      pure none }
+  let config : Http.Session.Pool.Config SuitePool.FakeError := { maxIdlePerOrigin := 1 }
+  let pool ← Http.Session.Pool.new config carrier
+  pure {
+    transport := Http.Session.Pool.toTransport pool,
+    trace := do
+      pure { carriers := (← carriers.get), closed := (← closed.get) } }
+
+/-- A fake carrier whose close reports one chosen typed error. With `maxIdlePerOrigin = 0` the
+pool closes it before returning the completed response, and the configured sink receives the
+canonical origin and that error. -/
+private def makeCloseLane : IO SuitePool.CloseLane := do
+  let captured ← IO.mkRef (#[] : Array SuitePool.FakeClose)
+  let response ← fixedFakeResponse
+  let carrier : Http.Session.Pool.Carrier Nat SuitePool.FakeError := {
+    acquire := fun _ => pure (.ok 0),
+    exchange := fun _ _ => pure (.ok response),
+    reusable? := fun _ => pure (.ok true),
+    close := fun _ => pure (some .chosen) }
+  let config : Http.Session.Pool.Config SuitePool.FakeError :=
+    { maxIdlePerOrigin := 0,
+      onCloseFailure := fun origin error => do
+        captured.modify fun seen => seen.push {
+          origin := { scheme := origin.scheme, host := origin.host, port := origin.port },
+          error } }
+  let pool ← Http.Session.Pool.new config carrier
+  pure {
+    transport := Http.Session.Pool.toTransport pool,
+    captures := captured.get }
+
+/-- A fake carrier for POOL2m: it returns the complete fixed response and then the selected
+probe error from `reusable?`, records the clean close, and captures the non-throwing close hook's
+canonical origin and error. -/
+private def makeProbeLane : IO SuitePool.ProbeLane := do
+  let closed ← IO.mkRef (#[] : Array Nat)
+  let captured ← IO.mkRef (#[] : Array SuitePool.FakeClose)
+  let response ← fixedFakeResponse
+  let carrier : Http.Session.Pool.Carrier Nat SuitePool.FakeError := {
+    acquire := fun _ => pure (.ok 0),
+    exchange := fun _ _ => pure (.ok response),
+    reusable? := fun _ => pure (.error .chosen),
+    close := fun id => do
+      closed.modify fun seen => seen.push id
+      pure none }
+  let config : Http.Session.Pool.Config SuitePool.FakeError :=
+    { maxIdlePerOrigin := 1,
+      onCloseFailure := fun origin error => do
+        captured.modify fun seen => seen.push {
+          origin := { scheme := origin.scheme, host := origin.host, port := origin.port },
+          error } }
+  let pool ← Http.Session.Pool.new config carrier
+  pure {
+    transport := Http.Session.Pool.toTransport pool,
+    captures := captured.get,
+    closed := closed.get }
+
+/-- A fake carrier for POOL2n's exchange lane: acquisition yields the stable ID 0, the exchange
+throws the lane's original `IO.userError`, and the clean close records its ID. -/
+private def makeExchangeThrowLane : IO SuitePool.ExchangeThrowLane := do
+  let closed ← IO.mkRef (#[] : Array Nat)
+  let failure : IO.Error := IO.userError "pool2n exchange: injected exchange failure"
+  let carrier : Http.Session.Pool.Carrier Nat SuitePool.FakeError := {
+    acquire := fun _ => pure (.ok 0),
+    exchange := fun _ _ => throw failure,
+    reusable? := fun _ => pure (.ok true),
+    close := fun id => do
+      closed.modify fun seen => seen.push id
+      pure none }
+  let config : Http.Session.Pool.Config SuitePool.FakeError :=
+    { maxIdlePerOrigin := 1, now := pure 0 }
+  let pool ← Http.Session.Pool.new config carrier
+  pure {
+    transport := Http.Session.Pool.toTransport pool,
+    expected := failure,
+    closed := closed.get }
+
+/-- A fake carrier for POOL2n's probe lane: it returns the complete fixed response, then throws
+the lane's original `IO.userError` from `reusable?`; the close reports `FakeError.chosen` and
+records its stable ID, and the sink records the canonical origin and that chosen error. -/
+private def makeProbeThrowLane : IO SuitePool.ProbeThrowLane := do
+  let closed ← IO.mkRef (#[] : Array Nat)
+  let captured ← IO.mkRef (#[] : Array SuitePool.FakeClose)
+  let response ← fixedFakeResponse
+  let failure : IO.Error := IO.userError "pool2n probe: injected probe failure"
+  let carrier : Http.Session.Pool.Carrier Nat SuitePool.FakeError := {
+    acquire := fun _ => pure (.ok 0),
+    exchange := fun _ _ => pure (.ok response),
+    reusable? := fun _ => throw failure,
+    close := fun id => do
+      closed.modify fun seen => seen.push id
+      pure (some .chosen) }
+  let config : Http.Session.Pool.Config SuitePool.FakeError :=
+    { maxIdlePerOrigin := 1,
+      now := pure 0,
+      onCloseFailure := fun origin error => do
+        captured.modify fun seen => seen.push {
+          origin := { scheme := origin.scheme, host := origin.host, port := origin.port },
+          error } }
+  let pool ← Http.Session.Pool.new config carrier
+  pure {
+    transport := Http.Session.Pool.toTransport pool,
+    expected := failure,
+    closed := closed.get,
+    captures := captured.get }
+
+/-- A fake carrier for POOL2n's release lane: the injected clock answers its first read (the
+acquisition pass) and throws the lane's original `IO.userError` on the release read; the
+exchange returns the complete fixed response, reuse is permitted, and the clean close records
+its stable ID. -/
+private def makeReleaseThrowLane : IO SuitePool.ReleaseClockLane := do
+  let closed ← IO.mkRef (#[] : Array Nat)
+  let reads ← IO.mkRef 0
+  let failure : IO.Error := IO.userError "pool2n release: injected clock failure"
+  let now : IO Nat := do
+    let count ← reads.modifyGet fun current => (current + 1, current + 1)
+    if count == 1 then pure 0 else throw failure
+  let response ← fixedFakeResponse
+  let carrier : Http.Session.Pool.Carrier Nat SuitePool.FakeError := {
+    acquire := fun _ => pure (.ok 0),
+    exchange := fun _ _ => pure (.ok response),
+    reusable? := fun _ => pure (.ok true),
+    close := fun id => do
+      closed.modify fun seen => seen.push id
+      pure none }
+  let config : Http.Session.Pool.Config SuitePool.FakeError :=
+    { maxIdlePerOrigin := 1, now := now }
+  let pool ← Http.Session.Pool.new config carrier
+  pure {
+    transport := Http.Session.Pool.toTransport pool,
+    expected := failure,
+    closed := closed.get,
+    clockReads := reads.get }
+
+/-- A fake-carrier lane over the generic pool with a caller-driven clock. The carrier hands out
+monotonically increasing IDs, answers every exchange with the fixed complete response, permits
+reuse, and records each acquisition, exchange, and close in order; the clock reading is whatever
+the case last set. -/
+private def makeClockLane (maxIdlePerOrigin : Nat) (idleTtlMs : Option Nat) :
+    IO SuitePool.ClockLane := do
+  let now ← IO.mkRef 0
+  let next ← IO.mkRef 0
+  let events ← IO.mkRef (#[] : Array SuitePool.CarrierEvent)
+  let response ← fixedFakeResponse
+  let carrier : Http.Session.Pool.Carrier Nat SuitePool.FakeError := {
+    acquire := fun _ => do
+      let id ← next.modifyGet fun current => (current + 1, current + 1)
+      events.modify fun seen => seen.push (.acquire id)
+      pure (.ok id),
+    exchange := fun id request => do
+      events.modify fun seen => seen.push (.exchange id request.url.path)
+      pure (.ok response),
+    reusable? := fun _ => pure (.ok true),
+    close := fun id => do
+      events.modify fun seen => seen.push (.close id)
+      pure none }
+  let config : Http.Session.Pool.Config SuitePool.FakeError :=
+    match idleTtlMs with
+    | some ttl => { maxIdlePerOrigin := maxIdlePerOrigin, idleTtlMs := ttl, now := now.get }
+    | none => { maxIdlePerOrigin := maxIdlePerOrigin, now := now.get }
+  let pool ← Http.Session.Pool.new config carrier
+  pure {
+    transport := Http.Session.Pool.toTransport pool,
+    setNow := fun value => now.set value,
+    events := events.get,
+    idleTtlMs := config.idleTtlMs }
+
+/-- A fresh fake-carrier lane for the POOL4 batch and sweep subcases. `maxIdlePerOrigin = 3`, a
+10 ms TTL, and an injected clock let three gated overlapping runs fill the buckets: the first two
+release at one stamp, the third after the clock advances. Acquisition expiry and the wired
+whole-pool `Pool.sweep` close the two expired carriers through hooks whose first invocation
+throws; each close returns its own typed error in expiration order, and each hook records the
+canonical origin and its error before throwing. -/
+private def makeBatchLane : IO SuitePool.BatchLane := do
+  let now ← IO.mkRef 0
+  let next ← IO.mkRef 0
+  let events ← IO.mkRef (#[] : Array SuitePool.CarrierEvent)
+  let hooks ← IO.mkRef (#[] : Array SuitePool.BatchHook)
+  let closes ← IO.mkRef 0
+  let arrivedA ← (IO.Promise.new : IO (IO.Promise Unit))
+  let arrivedB ← (IO.Promise.new : IO (IO.Promise Unit))
+  let arrivedC ← (IO.Promise.new : IO (IO.Promise Unit))
+  let gateB ← (IO.Promise.new : IO (IO.Promise Unit))
+  let gateC ← (IO.Promise.new : IO (IO.Promise Unit))
+  let response ← fixedFakeResponse
+  let firstError : IO.Error := IO.userError "batch close: first hook failure"
+  let secondError : IO.Error := IO.userError "batch close: second hook failure"
+  let carrier : Http.Session.Pool.Carrier Nat SuitePool.BatchError := {
+    acquire := fun _ => do
+      let id ← next.modifyGet fun current => (current + 1, current + 1)
+      events.modify fun seen => seen.push (.acquire id)
+      pure (.ok id),
+    exchange := fun id request => do
+      events.modify fun seen => seen.push (.exchange id request.url.path)
+      if request.url.path == "/batch-a" then do
+        IO.Promise.resolve () arrivedA
+        let _ ← IO.wait arrivedB.result!
+        let _ ← IO.wait arrivedC.result!
+        pure (.ok response)
+      else if request.url.path == "/batch-b" then do
+        IO.Promise.resolve () arrivedB
+        let _ ← IO.wait arrivedA.result!
+        let _ ← IO.wait arrivedC.result!
+        let _ ← IO.wait gateB.result!
+        pure (.ok response)
+      else if request.url.path == "/batch-c" then do
+        IO.Promise.resolve () arrivedC
+        let _ ← IO.wait arrivedA.result!
+        let _ ← IO.wait arrivedB.result!
+        let _ ← IO.wait gateC.result!
+        pure (.ok response)
+      else if request.url.path == "/sweep-a" then do
+        IO.Promise.resolve () arrivedA
+        let _ ← IO.wait arrivedB.result!
+        let _ ← IO.wait arrivedC.result!
+        pure (.ok response)
+      else if request.url.path == "/sweep-b" then do
+        IO.Promise.resolve () arrivedB
+        let _ ← IO.wait arrivedA.result!
+        let _ ← IO.wait arrivedC.result!
+        let _ ← IO.wait gateB.result!
+        pure (.ok response)
+      else if request.url.path == "/sweep-c" then do
+        IO.Promise.resolve () arrivedC
+        let _ ← IO.wait arrivedA.result!
+        let _ ← IO.wait arrivedB.result!
+        let _ ← IO.wait gateC.result!
+        pure (.ok response)
+      else
+        pure (.ok response),
+    reusable? := fun _ => pure (.ok true),
+    close := fun id => do
+      let ordinal ← closes.modifyGet fun current => (current + 1, current + 1)
+      events.modify fun seen => seen.push (.close id)
+      pure (.some (if ordinal == 1 then .first else .second)) }
+  let config : Http.Session.Pool.Config SuitePool.BatchError :=
+    { maxIdlePerOrigin := 3,
+      idleTtlMs := 10,
+      now := now.get,
+      onCloseFailure := fun origin error => do
+        hooks.modify fun seen => seen.push {
+          origin := { scheme := origin.scheme, host := origin.host, port := origin.port },
+          error }
+        match error with
+        | .first => throw firstError
+        | .second => throw secondError }
+  let pool ← Http.Session.Pool.new config carrier
+  pure {
+    transport := Http.Session.Pool.toTransport pool,
+    setNow := fun value => now.set value,
+    events := events.get,
+    hooks := hooks.get,
+    sweep := Http.Session.Pool.sweep pool,
+    releaseB := IO.Promise.resolve () gateB,
+    releaseC := IO.Promise.resolve () gateC,
+    abort := do
+      IO.Promise.resolve () arrivedA
+      IO.Promise.resolve () arrivedB
+      IO.Promise.resolve () arrivedC
+      IO.Promise.resolve () gateB
+      IO.Promise.resolve () gateC,
+    firstFailure := toString firstError,
+    secondFailure := toString secondError,
+    canonicalOrigin? := fun url =>
+      (Http.Session.Pool.Origin.ofUrl? url).map fun origin =>
+        { scheme := origin.scheme, host := origin.host, port := origin.port } }
+
+/-- The deterministic idle-expiry case on an injected clock: entries expire at the configured
+bound (the default when none is configured), a zero bound expires every idle entry, and expired
+closes report their failures. -/
+def runPool4 : IO Bool :=
+  SuitePool.pool4 makeClockLane makeBatchLane
+
+/-- The `Std.Async` pooled route: a fresh pool per case, with a finite idle bound of one. -/
+private def stdPoolRoutes : SuitePool.Routes TransportStd.Error where
+  label := "std"
+  make := do
+    let pool ← TransportStd.pooledPool { maxIdlePerOrigin := 1 } {}
+    pure (Http.Session.Pool.toTransport pool)
+  wireFailure? := fun error =>
+    match error with
+    | .protocolFailed (.wire wire) => some wire
+    | _ => none
+
+/-- The `Std.Async` pooled route for the missing-fixture peer case: the same finite idle bound,
+on a fixed clock, so that case's acquisition and cleanup do not depend on wall time. -/
+private def stdPeerFailureRoutes : SuitePool.Routes TransportStd.Error where
+  label := "std"
+  make := do
+    let pool ← TransportStd.pooledPool { maxIdlePerOrigin := 1, now := pure 0 } {}
+    pure (Http.Session.Pool.toTransport pool)
+  wireFailure? := fun error =>
+    match error with
+    | .protocolFailed (.wire wire) => some wire
+    | _ => none
+
+private def stdVetoRoutes : SuitePool.VetoRoutes TransportStd.Error where
+  label := "std"
+  makeFake := makeFakeLane
+  makeNative := do
+    let pool ← TransportStd.pooledPool { maxIdlePerOrigin := 1 } {}
+    pure (Http.Session.Pool.toTransport pool)
+
+/-- One fresh LeanIn pooled transport. The caller's hooks and clock are created with the pool,
+and the `Controls` factory supplies each exchange its own stop token. -/
+private def makeLeaninTransport (executor : LeanIn.Runtime.Executor 256) :
+    IO (Http.Session.Transport TransportLeanin.Error) := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let clock := LeanIn.Runtime.Clock.live hooks
+  let controls : IO TransportLeanin.Controls := TransportLeanin.Controls.withoutStop hooks clock
+  let pool ← TransportLeanin.pooledPool { maxIdlePerOrigin := 1 }
+    { connectTimeout := Std.Time.Millisecond.Offset.ofNat 3600000 } executor controls
+  pure (Http.Session.Pool.toTransport pool)
+
+/-- The declared capability gap for `POOL5` on the LeanIn route. Two independent IO callers each
+entering `TransportLeanin`'s `Runtime.run` on the same captured executor are unsupported:
+`Runtime.run` takes over the single-carrier loop and the executor has one driver flag, producing
+the observed libuv assertion before any peer event. `LeanIn.Runtime.runCarriers` can drive one
+rooted computation, so the missing capability is a supported off-carrier per-call submit-and-await
+API for independent IO callers on one executor. The sequential LeanIn cases and `POOL5-std`
+stay asserted. Upstream: scidonia/leanin#58. -/
+private def leaninConcurrencyGap : String :=
+  "two independent IO callers each entering TransportLeanin's Runtime.run on the same captured " ++
+    "executor are unsupported: Runtime.run takes over the single-carrier loop and the executor " ++
+    "has one driver flag, producing the observed libuv assertion before any peer event; " ++
+    "LeanIn.Runtime.runCarriers can drive one rooted computation, so the missing capability is " ++
+    "a supported off-carrier per-call submit-and-await API for independent IO callers on one " ++
+    "executor (upstream: scidonia/leanin#58)"
+
+private def leaninPoolRoutes (executor : LeanIn.Runtime.Executor 256) :
+    SuitePool.Routes TransportLeanin.Error where
+  label := "leanin"
+  make := makeLeaninTransport executor
+  wireFailure? := fun error =>
+    match error with
+    | .protocolFailed (.wire wire) => some wire
+    | _ => none
+  concurrentGap := some leaninConcurrencyGap
+
+private def leaninVetoRoutes (executor : LeanIn.Runtime.Executor 256) :
+    SuitePool.VetoRoutes TransportLeanin.Error where
+  label := "leanin"
+  makeFake := makeFakeLane
+  makeNative := makeLeaninTransport executor
 
 def loadFixtures (fixturesDir : System.FilePath) : IO SuiteEngine.Fixtures := do
   let fixed ← SuitePeer.readResponse fixturesDir "fixed.http"
@@ -83,10 +461,24 @@ def runAll : IO Bool := do
   SuitePeer.withCleanup (do
     let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
     let mut ok := true
+    ok := (← PoolPeer.runReaderContract) && ok
+    ok := (← SuitePool.runPeerServeFailure stdPeerFailureRoutes) && ok
+    ok := (← SuitePool.pool2o stdPeerFailureRoutes) && ok
     ok := (← SuiteEngine.run fixtures) && ok
     ok := (← SuiteStd.run peer.port) && ok
     ok := (← guardDeadline "std" peer.port) && ok
     ok := (← SuiteLeanin.run executor peer.port) && ok
+    let closeLane ← makeCloseLane
+    ok := (← SuitePool.runCloseDiagnostic closeLane) && ok
+    let probeLane ← makeProbeLane
+    ok := (← SuitePool.runProbe probeLane) && ok
+    let exchangeThrowLane ← makeExchangeThrowLane
+    let probeThrowLane ← makeProbeThrowLane
+    let releaseThrowLane ← makeReleaseThrowLane
+    ok := (← SuitePool.runPool2n exchangeThrowLane probeThrowLane releaseThrowLane) && ok
+    ok := (← SuiteMain.runPool4) && ok
+    ok := (← SuitePool.run stdPoolRoutes stdVetoRoutes) && ok
+    ok := (← SuitePool.run (leaninPoolRoutes executor) (leaninVetoRoutes executor)) && ok
     ok := (← SuiteCurl.run peer.port) && ok
     ok := (← guardDeadline "curl" peer.port) && ok
     pure ok) #[
@@ -115,6 +507,13 @@ end SuiteMain
 def main (args : List String) : IO UInt32 :=
   match args with
   | ["--deadline-case", kind, portText] => SuiteMain.runDeadlineChild kind portText
+  | ["--pool4-case"] => do
+    try
+      let ok ← SuiteMain.runPool4
+      pure (if ok then 0 else 1)
+    catch error => do
+      IO.println s!"FAIL POOL4: {error}"
+      pure 1
   | _ => do
     try
       let ok ← SuiteMain.runAll

@@ -7,11 +7,8 @@
   paired with a valid control, the abstract deadline and cancellation inputs, and a raw 302
   response. The policy cases call the pure retry, redirect, and reuse decisions directly.
 
-  The Session cases cover the public seam directly with an in-memory scripted transport;
-  concrete adapter-driven Session integration for retry, redirect, or pooling is not exercised.
-
-  The session cases drive `Http.Session.Session.run` over an in-memory scripted transport. They
-  open no socket, read no clock, and use no adapter.
+  The Session cases exercise the in-memory public seam. Adapter-driven Session retry and
+  redirect are not exercised here; pooled concrete-adapter integration is covered in `PoolCases`.
 -/
 import Http.Engine
 import Http.Policy.Retry
@@ -993,7 +990,7 @@ def sessionPreservesTypedFailureCase : IO Bool :=
 
 def sessionFailsOnUnrepresentableLocationCase : IO Bool :=
   runCase "session-fails-on-unrepresentable-location" fun failures => do
-    let reference := "https://destination.example/next://x"
+    let reference := "https:///next"
     match headersOf? #[("Location", reference)] with
     | .error error => do
       failures.add "session-fails-on-unrepresentable-location: fixture headers" (reprStr error)
@@ -1474,7 +1471,7 @@ def sessionTracesFollowedRedirectCase : IO Bool :=
 def sessionReturnsNonFollowableResponseWithoutRedirectTraceCase : IO Bool :=
   runCase "session-returns-non-followable-response-without-redirect-trace" fun failures => do
     let label := "session-returns-non-followable-response-without-redirect-trace"
-    let reference := "https://destination.example/next://x"
+    let reference := "https:///next"
     let received ← IO.mkRef (#[] : Array Request)
     let events ← IO.mkRef (#[] : Array (Http.Session.TraceEvent SessionTestError))
     match headersOf? #[("Location", "/within")],
@@ -1600,7 +1597,7 @@ def sessionReturnsNonFollowableResponseWithoutRedirectTraceCase : IO Bool :=
 def sessionTracesUnsupportedLocationCase : IO Bool :=
   runCase "session-traces-unsupported-location" fun failures => do
     let label := "session-traces-unsupported-location"
-    let reference := "https://destination.example/next://x"
+    let reference := "https:///next"
     let received ← IO.mkRef (#[] : Array Request)
     let events ← IO.mkRef (#[] : Array (Http.Session.TraceEvent SessionTestError))
     match headersOf? #[("Location", reference)] with

@@ -1,0 +1,112 @@
+/-
+  A pooled `Http.Session.Transport` over the LeanIn adapter.
+
+  `Connection` already carries one exchange at a time and records the response's reuse
+  disposition as it is consumed. This module supplies that carrier type to the generic
+  `Http.Session.Pool`: open a carrier with `connect`, drain one exchange with
+  `Connection.start`/`Stream.read?`, expose `Connection.reusable?` as the post-drain veto, and
+  close with `Connection.close`. The pool, not this adapter, decides origin keying, the response
+  framing and the reuse policy; this module only assembles the whole `Http.Response` the pool
+  evaluates.
+
+  Every carrier operation runs as `EAsync` on the caller's executor, and every exchange gets its
+  own `Controls`, so a later exchange is not bound to the stop token or read bound of an earlier
+  one.
+
+  The module is imported directly by a caller that wants pooling; it is not re-exported from the
+  package root, so the one-shot `openStream` route and its documented behaviour stay the
+  package's advertised surface.
+-/
+import Http.Session.Pool
+import LeanIn.Runtime.Basic
+import LeanIn.Sched.Executor
+import TransportLeanin.Config
+import TransportLeanin.Error
+import TransportLeanin.Exchange
+
+namespace TransportLeanin
+
+open Http
+
+/-- Map a connection refusal, including a typed close refusal, onto this adapter's error
+channel. -/
+private def connectionErrorToError : ConnectionError → Error
+  | .exchange error => error
+  | .busy =>
+      .connectFailed "the connection was already carrying an exchange or releasing its carrier"
+  | .notReusable detail => .connectFailed detail
+
+/-- Join body chunks in arrival order into the whole body the pool's reuse decision reads. -/
+private def joinBody (chunks : Array ByteArray) : ByteArray :=
+  chunks.foldl (fun body chunk => body ++ chunk) .empty
+
+/-- Pull the rest of one exchange after its head and assemble the whole response the pool
+evaluates. `Stream.read?` ends the exchange's claim on the carrier; a failure is thrown so the
+carrier is not returned to the pool. -/
+private partial def drainStream (stream : Stream) (chunks : Array ByteArray) : EA Response := do
+  match ← Stream.read? stream with
+  | none =>
+      pure {
+        version := stream.response.version
+        status := stream.response.status
+        headers := stream.response.headers
+        body := joinBody chunks }
+  | some (.data bytes) => drainStream stream (chunks.push bytes)
+  | some (.trailers _) => drainStream stream chunks
+
+/-- Start and drain one exchange on an open carrier. -/
+private def exchangeProgram (controls : Controls) (connection : Connection)
+    (request : Request) : EA Response := do
+  match ← Connection.start connection request controls .keepAlive with
+  | .error error => throw (connectionErrorToError error)
+  | .ok stream => drainStream stream #[]
+
+/-- Carry one exchange over an open carrier and drain it to completion. The request uses the
+keep-alive rendering, so the adapter leaves a reusable carrier open; a response that ends the
+carrier is closed by the adapter at completion and reported by `Connection.reusable?` as the
+pool's veto. -/
+private def exchangeOn {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+    (controls : IO Controls) (connection : Connection) (request : Request) :
+    IO (Except Error Response) := do
+  let exchangeControls ← controls
+  LeanIn.Runtime.run executor (exchangeProgram exchangeControls connection request)
+
+/-- The adapter operations the generic pool drives. `reusable?` lifts the carrier's query and
+returns a `Runtime.run` failure as `.error error`, never as a false answer, so the pool vetoes,
+closes and reports the diagnostic rather than merely closing. A close failure is a carrier-teardown
+diagnostic, not an exchange outcome: a pooled exchange has already returned its response or
+failure before the pool closes the carrier, so `close` reports the typed failure or the published
+close note as `some error` and a clean close as `none`, and the pool's sink decides what to do with
+it. The note is read only after a successful close, because a failed close leaves it pending and
+reports its own error. -/
+def pooledCarrier {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor cap)
+    (controls : IO Controls) : Http.Session.Pool.Carrier Connection Error where
+  acquire := fun request => do
+    let exchangeControls ← controls
+    LeanIn.Runtime.run executor (connect config request exchangeControls)
+  exchange := fun connection request => exchangeOn executor controls connection request
+  reusable? := fun connection => do
+    match ← LeanIn.Runtime.run executor (Connection.reusable? connection) with
+    | .ok eligible => pure (.ok eligible)
+    | .error error => pure (.error error)
+  close := fun connection => do
+    match ← LeanIn.Runtime.run executor (Connection.close connection) with
+    | .error error => pure (some error)
+    | .ok (.error error) => pure (some (connectionErrorToError error))
+    | .ok (.ok ()) =>
+        match ← LeanIn.Runtime.run executor (Connection.closeNote? connection) with
+        | .error error => pure (some error)
+        | .ok note => pure note
+
+/-- The pooled LeanIn adapter as an `Http.Session.Pool.Pool`. Callers obtain the unchanged
+`Http.Session.Transport` seam with `Http.Session.Pool.toTransport` and may keep the returned pool
+to invoke `Http.Session.Pool.sweep`. Acquisition expires only the origin it selects, so a
+long-lived caller should call `sweep` explicitly when it may stop acquiring an origin; the pool
+runs no timer or background task. The caller still supplies the executor and `Controls` factory
+its runtime requires. -/
+def pooledPool {cap : Nat} (poolConfig : Http.Session.Pool.Config Error) (config : Config)
+    (executor : LeanIn.Runtime.Executor cap) (controls : IO Controls) :
+    IO (Http.Session.Pool Connection Error) :=
+  Http.Session.Pool.new poolConfig (pooledCarrier config executor controls)
+
+end TransportLeanin
