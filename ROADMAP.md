@@ -17,6 +17,11 @@ of record for the WebSocket work.
 - **Pure codecs in `Http`.** Frame encoding and decoding, the accept computation, and the
   close-code and control-frame rules are pure values with typed refusals. They carry no
   `IO`, no `LeanIn`, and no `Std.Async`, matching the library's import rule.
+- **An upgrade request carries a rendering mode.** The HTTP renderer strips every
+  caller `Connection` field, so an upgrade request needs an explicit mode that writes
+  `Connection: Upgrade` beside the request's `Upgrade` field; the engine accepts that
+  mode and the transports select it for an upgrade request. The caller-supplied field
+  stays managed.
 - **The upgrade is an engine outcome, not a body.** `101` ends an exchange at the head and
   hands back the carrier with the bytes already read; that connection is never pooled. The
   response body reader keeps refusing `101` as a body-bearing response.
@@ -82,6 +87,36 @@ pinned contract for each public outcome.
             "tests/suite/EngineCases.lean",
             "tests/suite/PoolCases.lean"
           ]
+        }
+      ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "the renderer strips Connection, so an upgrade request cannot reach the wire; the client needs a Connection: Upgrade rendering mode and the engine and adapters to select it",
+      "changes": [
+        {
+          "item": "W4",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/websocket-leanin",
+            "tests/suite/WebSocketCases.lean",
+            "tests/suite/Main.lean",
+            "tests/suite/lakefile.lean"
+          ],
+          "to": [
+            "packages/websocket-leanin",
+            "tests/suite/WebSocketCases.lean",
+            "tests/suite/Main.lean",
+            "tests/suite/lakefile.lean",
+            "Http/Wire/Head.lean",
+            "Http/Engine.lean",
+            "tests/engine/Check.lean",
+            "packages/transport-std/TransportStd/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean"
+          ],
+          "basis": "boundary"
         }
       ]
     }
@@ -217,10 +252,15 @@ pinned contract for each public outcome.
         "WS-UPGRADE"
       ],
       "ownedPaths": [
-        "packages/websocket-leanin/",
+        "packages/websocket-leanin",
         "tests/suite/WebSocketCases.lean",
         "tests/suite/Main.lean",
-        "tests/suite/lakefile.lean"
+        "tests/suite/lakefile.lean",
+        "Http/Wire/Head.lean",
+        "Http/Engine.lean",
+        "tests/engine/Check.lean",
+        "packages/transport-std/TransportStd/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean"
       ],
       "overlap": "advisory",
       "order": 4,
