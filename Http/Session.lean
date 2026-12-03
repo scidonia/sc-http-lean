@@ -14,10 +14,11 @@
   dot-segments removed from a merged path. A reference `Http.Value.Url.parse?` refuses is not
   followed and not guessed at: the caller receives the typed `Failure.unsupportedLocation`
   carrying the raw `Location` value, and no such redirect is followed to a guessed destination.
-  `Url.parse?` refuses an absolute or network reference whose path or query contains a literal
-  `://`, such as `https://destination.example/next://x`, and it also refuses IPv6 literals,
-  noncanonical decimal ports, and an empty host. Those are limits of the parser, not of the `Url`
-  record: the path-relative forms are merged onto the base and constructed directly, so
+  The URL model accepts absolute or network references with a literal `://` in the path or query,
+  bracketed IPv6 literals, and decimal ports with leading zeros, which render canonically. Parsed
+  IPv6 host text is stored without brackets for transport use and bracketed in URL and `Host`
+  authorities. An empty host remains unsupported; relative path forms are merged onto the base and
+constructed directly, so
   `./a://b` resolves to `/dir/a://b` against a base whose directory is `/dir`. A status outside
   that set is returned as the response it is, without reading or resolving its `Location`, so even
   an unrepresentable value there never becomes a failure.
