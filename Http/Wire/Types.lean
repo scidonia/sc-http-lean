@@ -39,6 +39,9 @@ inductive WireError where
   | conflictingHost (caller expected : String)
   /-- The request carries `Transfer-Encoding`, which this renderer does not encode. -/
   | requestTransferEncoding
+  /-- The request asks for an upgrade connection mode but carries no `Upgrade` field naming the
+  protocol to switch to. -/
+  | missingUpgrade
   /-- The input ended before a complete response head arrived. -/
   | headIncomplete
   /-- The response head is larger than `Limits.maxHeadBytes`. -/

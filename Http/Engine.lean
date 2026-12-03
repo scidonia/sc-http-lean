@@ -418,7 +418,10 @@ private def eofTransition (state : State) : Transition :=
 
 /-- Start one exchange: render the request head with the chosen connection mode, emit it followed
 by exactly one request-body write, and begin receiving the response. The mode defaults to closing,
-so a caller that names no mode keeps its one-exchange-per-connection behaviour.
+so a caller that names no mode keeps its one-exchange-per-connection behaviour. The upgrade mode
+writes the generated `Connection: Upgrade` field and requires the request to carry an `Upgrade`
+field; a request without one starts failed with the renderer's typed `.missingUpgrade` and emits
+no write action.
 
 A request that carries both whole-body bytes and a body source is refused first, with
 `Failure.invalidRequestBody`, before the head is rendered and before any write action is emitted,

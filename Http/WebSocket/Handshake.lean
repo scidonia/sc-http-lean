@@ -77,6 +77,9 @@ inductive HandshakeError where
   | invalidHeader (error : HeaderError)
   /-- A selected subprotocol is not a token (RFC 6455 §4.1). -/
   | invalidProtocol (value : String)
+  /-- The response HTTP version is not `HTTP/1.1`; RFC 6455 §4.1 requires a `101` response at
+  HTTP/1.1. -/
+  | unsupportedVersion (version : Version)
   /-- The response status is not `101 Switching Protocols`. -/
   | wrongStatus (status : Status)
   /-- The response carries no `Upgrade` field. -/
@@ -178,16 +181,20 @@ def renderRequest (url : Url) (key : String) (protocol : Option String := none) 
 
 /-- Validate a peer's response to the upgrade request that carried `key`.
 
-On success the response is a `101` whose handshake fields and accept value are consistent with
-the request. `requestedProtocol` is the subprotocol the caller selected, if any; the peer must
-echo exactly that value, and a peer that names a subprotocol the caller did not request is
-refused. Each required field is a strict singleton: a missing or repeated `Upgrade`,
-`Connection`, `Sec-WebSocket-Accept`, or selected `Sec-WebSocket-Protocol` is a typed refusal
-under the handshake's occurrence policy. The accept comparison trims optional whitespace from the
-received value, so a parsed head and a directly constructed `Response` agree on an otherwise
-valid response. -/
+On success the response is a `101` at `HTTP/1.1` whose handshake fields and accept value are
+consistent with the request. RFC 6455 §4.1 defines the upgrade response as a `101` at HTTP/1.1,
+so a response carrying valid handshake fields at any other version, such as a `101` at
+`HTTP/1.0`, is refused rather than taken over. `requestedProtocol` is the subprotocol the caller
+selected, if any; the peer must echo exactly that value, and a peer that names a subprotocol the
+caller did not request is refused. Each required field is a strict singleton: a missing or
+repeated `Upgrade`, `Connection`, `Sec-WebSocket-Accept`, or selected `Sec-WebSocket-Protocol` is
+a typed refusal under the handshake's occurrence policy. The accept comparison trims optional
+whitespace from the received value, so a parsed head and a directly constructed `Response` agree
+on an otherwise valid response. -/
 def validateResponse (key : String) (requestedProtocol : Option String)
     (response : Response) : Except HandshakeError Unit := do
+  if response.version != Version.http11 then
+    throw (.unsupportedVersion response.version)
   if response.status.code != 101 then
     throw (.wrongStatus response.status)
   let upgrades := Http.Wire.headerValues response.headers "upgrade"

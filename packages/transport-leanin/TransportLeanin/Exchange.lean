@@ -54,6 +54,17 @@ abbrev EA := LeanIn.Task.EAsync Error
 
 open Http
 
+/-- The connection mode a request head is rendered with. A request carrying an `Upgrade` field is
+rendered in the upgrade mode so the generated `Connection: Upgrade` field is written; every other
+request keeps the caller's lifecycle mode. The carrier's own connection mode stays the caller's:
+rendering an upgrade does not make the carrier close or stay open after a non-switching response. -/
+private def requestHeadMode (request : Request) (connectionMode : Http.Wire.ConnectionMode) :
+    Http.Wire.ConnectionMode :=
+  if request.headers.any (fun header => header.nameEq "upgrade") then
+    .upgrade
+  else
+    connectionMode
+
 /-! ## Small lifts and the carrier seam -/
 
 /-- An `IO` action that this adapter models as infallible. Native calls that can fail return an
@@ -951,7 +962,8 @@ def Connection.start (connection : Connection) (request : Request) (controls : C
     let carried := Origin.describe connection.origin
     return .error (.exchange (.invalidUrl
       s!"the request names {requested}, but the connection carries {carried}"))
-  let start := Http.Engine.start connection.config.limits request connectionMode
+  let start := Http.Engine.start connection.config.limits request
+    (requestHeadMode request connectionMode)
   match requestBytes start with
   | .error error => return .error (.exchange error)
   | .ok bytes =>
@@ -1050,7 +1062,8 @@ def connect (config : Config) (request : Request) (controls : Controls) : EA Con
     | other => throw (.unsupportedScheme other)
   if secure && config.recvChunkSize == 0 then
     throw .invalidRecvChunkSize
-  match requestBytes (Http.Engine.start config.limits request .keepAlive) with
+  match requestBytes (Http.Engine.start config.limits request
+      (requestHeadMode request .keepAlive)) with
   | .error error => throw error
   | .ok _ => pure ()
   let client ← connectClient config request.url port
@@ -1092,7 +1105,8 @@ def connectionWithLink (config : Config) (request : Request) (link : Link) :
     | other => throw (.unsupportedScheme other)
   if secure && config.recvChunkSize == 0 then
     throw .invalidRecvChunkSize
-  match requestBytes (Http.Engine.start config.limits request .keepAlive) with
+  match requestBytes (Http.Engine.start config.limits request
+      (requestHeadMode request .keepAlive)) with
   | .error error => throw error
   | .ok _ => pure ()
   let state ← liftIO (Std.Mutex.new ({} : CarrierState))

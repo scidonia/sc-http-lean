@@ -667,6 +667,89 @@ def checkRequestWrites : IO Bool := do
       (requestWrites (started.actions ++ stepActions)).size
     pure (a && b && c && d && e && f && g)
 
+/-- A render result is compared by typed error or exact emitted bytes. -/
+def describeRenderResult : Except WireError ByteArray → String
+  | .error error => s!"error {reprStr error}"
+  | .ok bytes => s!"ok {describeBytes bytes}"
+
+/-! Compare a public `renderRequestHead request mode` result with its exact expected value. The
+mode defaults to `.closing`, preserving existing assertions; upgrade and keep-alive contracts
+select their mode explicitly. The constructor and payload are both compared, so a different typed
+error, count, or rendered head fails the assertion. `ByteArray` has no `BEq (Except …)` instance
+in this toolchain, so success payloads use `checkEqBytes`. -/
+def checkRenderRequestHead (label : String) (request : Request)
+    (expected : Except WireError ByteArray)
+    (mode : ConnectionMode := .closing) : IO Bool :=
+  match expected, renderRequestHead request mode with
+  | .error expectedError, .error actualError => checkEq label expectedError actualError
+  | .ok expectedBytes, .ok actualBytes => checkEqBytes label expectedBytes actualBytes
+  | _, actual => do
+    reportFailure label
+      s!"expected {describeRenderResult expected}, got {describeRenderResult actual}"
+    pure false
+
+/-! ## Upgrade rendering -/
+
+/-- The upgrade fixture carries an `Upgrade` field, a caller `Connection` field that must be
+stripped, and one ordinary field that must pass through. -/
+def upgradeHeaders : Except HeaderError (Array Header) :=
+  headersOf? #[("Upgrade", "websocket"), ("Connection", "keep-alive"), ("X-Test", "1")]
+
+/-- The same fixture without an `Upgrade` field, for the typed refusal. -/
+def noUpgradeHeaders : Except HeaderError (Array Header) :=
+  headersOf? #[("Connection", "keep-alive"), ("X-Test", "1")]
+
+def upgradeUrl : Url := { scheme := "http", host := "example.test", path := "/chat" }
+
+/-- Assert the upgrade renderer's exact bytes, its missing-`Upgrade` refusal, the engine's head
+write, and the unchanged default modes. Each exact expected head carries exactly one
+`Connection: Upgrade`; the caller's `Connection: keep-alive` never appears. -/
+def checkUpgradeRendering : IO Bool := do
+  match upgradeHeaders, noUpgradeHeaders with
+  | .error error, _ => do
+      reportFailure "the upgrade fixture headers are accepted"
+        s!"the fixture header was refused: {repr error}"
+      pure false
+  | _, .error error => do
+      reportFailure "the missing-upgrade fixture headers are accepted"
+        s!"the fixture header was refused: {repr error}"
+      pure false
+  | .ok headers, .ok missing => do
+      let request : Request := { method := .get, url := upgradeUrl, headers }
+      let missingRequest : Request := { method := .get, url := upgradeUrl, headers := missing }
+      let expectedUpgrade := utf8
+        "GET /chat HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nX-Test: 1\r\nConnection: Upgrade\r\n\r\n"
+      let expectedClosing := utf8
+        "GET /chat HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nX-Test: 1\r\nConnection: close\r\n\r\n"
+      let expectedKeepAlive := utf8
+        "GET /chat HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nX-Test: 1\r\n\r\n"
+      let a ← checkRenderRequestHead
+        "the upgrade mode writes exactly the caller fields and one generated Connection: Upgrade"
+        request (.ok expectedUpgrade) .upgrade
+      let b ← checkRenderRequestHead
+        "the upgrade mode without an Upgrade field is exactly missingUpgrade"
+        missingRequest (.error .missingUpgrade) .upgrade
+      let c ← checkRenderRequestHead
+        "the closing mode is byte-identical and strips the caller Connection"
+        request (.ok expectedClosing)
+      let d ← checkRenderRequestHead
+        "the keep-alive mode is byte-identical and writes no Connection field"
+        request (.ok expectedKeepAlive) .keepAlive
+      let started := start defaultLimits request .upgrade
+      let e ← checkActions
+        "Engine.start in upgrade mode writes exactly the rendered head then the body"
+        #[.writeRequestHead expectedUpgrade, .writeRequestBody ByteArray.empty]
+        started.actions
+      let failed := start defaultLimits missingRequest .upgrade
+      let f ← checkActions
+        "Engine.start in upgrade mode without Upgrade emits exactly the typed failure"
+        #[.fail (.wire .missingUpgrade)] failed.actions
+      let g ← checkEq "the refused start writes no request bytes" 0
+        (requestWrites failed.actions).size
+      let h ← checkEq "the refused start leaves the exchange failed"
+        (Mode.failed (.wire .missingUpgrade)) failed.state.mode
+      pure (a && b && c && d && e && f && g && h)
+
 /-- Every value of one request-head field, matched without case, from the rendered bytes. -/
 def headFieldValues (bytes : ByteArray) (name : String) : List String :=
   let text := String.fromUTF8? bytes |>.getD ""
@@ -707,25 +790,6 @@ def checkKnownLengthSourceHead : IO Bool := do
         "a known-length source does not emit chunked framing"
         encodings.isEmpty
       pure (a && b && c)
-
-/-- A render result is compared by typed error or exact emitted bytes. -/
-def describeRenderResult : Except WireError ByteArray → String
-  | .error error => s!"error {reprStr error}"
-  | .ok bytes => s!"ok {describeBytes bytes}"
-
-/-- Compare a public `renderRequestHead` result against the exact expected value. The constructor
-and its payload are both compared, so a different typed error, a different count, or a rendered
-head all fail the same assertion. `ByteArray` has no `BEq (Except …)` instance in this toolchain,
-so the success payload is compared with `checkEqBytes`. -/
-def checkRenderRequestHead (label : String) (request : Request)
-    (expected : Except WireError ByteArray) : IO Bool :=
-  match expected, renderRequestHead request with
-  | .error expectedError, .error actualError => checkEq label expectedError actualError
-  | .ok expectedBytes, .ok actualBytes => checkEqBytes label expectedBytes actualBytes
-  | _, actual => do
-    reportFailure label
-      s!"expected {describeRenderResult expected}, got {describeRenderResult actual}"
-    pure false
 
 /-- A caller's explicit `Content-Length` that disagrees with a known-length source is a typed
 refusal, never a silently normalized field: the source's declared length is the framing the
@@ -1461,6 +1525,7 @@ def checkRequestHeadAccessors : IO Bool := do
 def main : IO Unit := do
   let mut allOk := true
   allOk := (← checkRequestWrites) && allOk
+  allOk := (← checkUpgradeRendering) && allOk
   allOk := (← checkKnownLengthSourceHead) && allOk
   allOk := (← checkExplicitContentLengthConflict) && allOk
   allOk := (← checkConflictingBodyRequest) && allOk

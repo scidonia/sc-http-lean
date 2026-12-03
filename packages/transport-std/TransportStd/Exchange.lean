@@ -68,6 +68,17 @@ open Std
 open Std.Async
 open Std.Net
 
+/-- The connection mode a request head is rendered with. A request carrying an `Upgrade` field is
+rendered in the upgrade mode so the generated `Connection: Upgrade` field is written; every other
+request keeps the caller's lifecycle mode. The carrier's own connection mode stays the caller's:
+rendering an upgrade does not make the carrier close or stay open after a non-switching response. -/
+private def requestHeadMode (request : Request) (connectionMode : Http.Wire.ConnectionMode) :
+    Http.Wire.ConnectionMode :=
+  if request.headers.any (fun header => header.nameEq "upgrade") then
+    .upgrade
+  else
+    connectionMode
+
 /-! ## Signals -/
 
 /-- A deadline or cancellation signal the adapter observed. The engine calls these inputs: a signal
@@ -1066,7 +1077,7 @@ def connect (config : Config) (request : Request) : IO (Except Error Connection)
   match portFor scheme request.url with
   | .error error => return .error error
   | .ok _ => do
-      let start := Http.Engine.start config.limits request .keepAlive
+      let start := Http.Engine.start config.limits request (requestHeadMode request .keepAlive)
       match startFailure? start with
       | some failure => return .error (errorOfFailure failure)
       | none => do
@@ -1096,7 +1107,8 @@ def Connection.start (connection : Connection) (request : Request)
       | .error error => return .error error
       | .ok () => pure ()
       let deadlineAt ← deadlineFromNow connection.config.deadline
-      let start := Http.Engine.start connection.config.limits request connectionMode
+      let start := Http.Engine.start connection.config.limits request
+        (requestHeadMode request connectionMode)
       match startFailure? start with
       | some failure => do
           connection.releaseClaim
@@ -1123,7 +1135,7 @@ def exchange (config : Config) (request : Request) : IO (Except Error Exchange) 
   match portFor scheme request.url with
   | .error error => return .error error
   | .ok _ => do
-      let start := Http.Engine.start config.limits request .closing
+      let start := Http.Engine.start config.limits request (requestHeadMode request .closing)
       match startFailure? start with
       | some failure => return .error (errorOfFailure failure)
       | none => do

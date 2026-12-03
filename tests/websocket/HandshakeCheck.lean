@@ -153,6 +153,16 @@ def checkRefusal (label : String) (requested : Option String) (response : Respon
     reportFailure label s!"expected the refusal {repr expected}, but the response was accepted"
     pure false
 
+/-- Require some typed refusal, distinguishing it from acceptance. -/
+def checkRefused (label : String) (requested : Option String) (response : Response) : IO Bool :=
+  match validateResponse sampleKey requested response with
+  | .error _ => do
+    IO.println s!"PASS {label}"
+    pure true
+  | .ok () => do
+    reportFailure label "expected a typed refusal, but the response was accepted"
+    pure false
+
 /-- Require acceptance, distinguishing it from any typed refusal. -/
 def checkAccepted (label : String) (requested : Option String) (response : Response) : IO Bool :=
   match validateResponse sampleKey requested response with
@@ -468,6 +478,44 @@ def checkParsedOwsAccept : IO Bool := do
       none { version := head.version, status := head.status, headers := head.headers }
     pure (remainder && accepted)
 
+/-- A response constructed at a chosen HTTP version from a status code and field pairs, using the
+same fixture-header reporting as `responseOf?`. -/
+def responseAtVersionOf? (label : String) (version : Version) (code : Nat)
+    (pairs : Array (String × String)) : IO (Option Response) := do
+  match pairs.toList.mapM (fun (name, value) => Header.of? name value) with
+  | .error error => do
+    reportFailure label s!"a fixture header was refused: {repr error}"
+    pure none
+  | .ok headers =>
+    pure (some { version := version, status := { code := code }, headers := headers.toArray })
+
+/-! ## Response version -/
+
+/-- A response whose status, handshake fields and accept value are exactly the accepted fixture's,
+but whose HTTP version is 1.0, is refused before acceptance; the HTTP/1.1 variant differing only
+by version is accepted in the same invocation. -/
+def checkHttp10ResponseRefused : IO (Bool × Bool) := do
+  let http10 : Version := { major := 1, minor := some 0 }
+  let refused ←
+    match (← responseAtVersionOf?
+        "WH20: the HTTP/1.0 refusal fixture is constructible" http10 101
+        (acceptedFields (some sampleProtocol))) with
+    | some response =>
+      checkRefused
+        "WH20: a valid 101 with every handshake field correct but an HTTP/1.0 response version is refused"
+        (some sampleProtocol) response
+    | none => pure false
+  let control ←
+    match (← responseAtVersionOf?
+        "WH20 control: the HTTP/1.1 acceptance fixture is constructible" Version.http11 101
+        (acceptedFields (some sampleProtocol))) with
+    | some response =>
+      checkAccepted
+        "WH20 control: the same valid 101 at HTTP/1.1 is accepted"
+        (some sampleProtocol) response
+    | none => pure false
+  pure (refused, control)
+
 end WebSocketCheck
 
 open WebSocketCheck
@@ -540,6 +588,10 @@ def main : IO Unit := do
 
   allOk := (← checkDirectOwsAccept) && allOk
   allOk := (← checkParsedOwsAccept) && allOk
+
+  let wh20 ← checkHttp10ResponseRefused
+  allOk := wh20.1 && allOk
+  controlsOk := wh20.2 && controlsOk
 
   let controls ←
     if controlsOk then do

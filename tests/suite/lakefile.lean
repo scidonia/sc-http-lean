@@ -30,6 +30,9 @@ require «transport-leanin» from "../../packages/transport-leanin"
 /-- The curl process adapter, whose public response is whole rather than streamed. -/
 require «transport-curl» from "../../packages/transport-curl"
 
+/-- The RFC 6455 client over the LeanIn carrier. -/
+require «websocket-leanin» from "../../packages/websocket-leanin"
+
 /-- The suite's own source modules. A `lean_exe` compiles only its root module, so the modules
 the root imports are registered here as a library; without this the executable cannot resolve
 `SuiteReport` or the case modules. `Main` stays the executable's root and is not a library root. -/
@@ -37,7 +40,7 @@ the root imports are registered here as a library; without this the executable c
 lean_lib «http-suite-modules» where
   srcDir := "."
   roots := #[`SuiteReport, `Peer, `EngineCases, `StdCases, `LeaninCases, `CurlCases,
-    `PoolPeer, `PoolCases]
+    `PoolPeer, `PoolCases, `WebSocketCases]
 
 /-- The suite executable. `-luv` is LeanIn's libuv shim; `-lssl -lcrypto` are the OpenSSL
 libraries the shared TLS bridge wraps. The suite compiles and starts its C fixture peer itself,
