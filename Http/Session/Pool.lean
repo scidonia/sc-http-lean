@@ -61,6 +61,15 @@
   replaces it nor lets the batch finish as a success. The entries of such a batch have already
   left shared state before the batch runs, and no entry outside the batch is removed, so a raised
   batch neither resurrects the carriers it attempted nor consumes an entry it was not given.
+
+  The pool's operations on its state and carriers are `IO`-typed: the idle state is guarded by
+  `Std.Mutex`, the expiry clock and the close-failure sink are `IO` seams, and an adapter's four
+  carrier operations are `IO`. A caller whose own runtime is another monad keeps that boundary. It
+  lifts `new`, `sweep`, and the pool's carrier work with its own call-scoped runner, and a session
+  whose transport is `Pool.toTransport pool` is driven through `Http.Session.Session.runIO`; the
+  pool stores no runner and no effect type. That lift cannot remove an executor a carrier adapter
+  captures inside its own `IO` operations — a native adapter may run every carrier operation on an
+  executor it holds — so only the adapter's interface decides whether its capture exists.
 -/
 import Http.Session.Transport
 import Http.Policy.Redirect
@@ -536,7 +545,10 @@ def send (pool : Pool Connection Error) (request : Request) :
             pure (.ok response)
 
 /-- The pool as a session transport. The session driver sees one send per exchange and keeps
-owning retry, redirect and trace decisions. -/
+owning retry, redirect and trace decisions. This transport is `IO`-typed like the pool behind it:
+a caller whose own runtime is another monad does not obtain a transport in that effect, it lifts
+the whole run through `Http.Session.Session.runIO`. The pool neither observes nor stores the
+caller's runner, and a carrier adapter that holds its own executor keeps holding it. -/
 def toTransport (pool : Pool Connection Error) : Http.Session.Transport Error :=
   { send := pool.send }
 
