@@ -118,7 +118,23 @@ pinned contract for each public outcome.
       ]
     }
   ],
-  "settlements": [],
+  "settlements": [
+    {
+      "interface": "WS-FRAME",
+      "commit": "c20ea7c",
+      "reason": "frame codec landed"
+    },
+    {
+      "interface": "WS-HANDSHAKE",
+      "commit": "7ba70c4",
+      "reason": "handshake landed"
+    },
+    {
+      "interface": "WS-UPGRADE",
+      "commit": "08690ed",
+      "reason": "switch outcome landed"
+    }
+  ],
   "items": [
     {
       "id": "W1",
