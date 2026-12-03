@@ -251,23 +251,78 @@ def splitAuthority (s : String) : String × String :=
       else go cs (c :: acc)
   go s.toList []
 
-/-- Split `host[:port]`. The port is accepted only in its canonical decimal spelling: its text
-must parse to some `n` and equal `toString n` exactly. A leading-zero `080`, a signed `+80`, an
-empty port, and any non-decimal text are therefore refused. `Url.render` writes a port back from
-the `Nat` with `toString`, so accepting another spelling would re-render the URL differently
-from the bytes it was parsed from; refusing the spelling keeps every accepted input
-byte-identical on re-render instead of silently rewriting its authority. A colon that is not
-followed by such a port is refused, which also refuses IPv6 literals rather than misreading
-them. -/
+private def isHexDigitChar (c : Char) : Bool :=
+  let n := c.toNat
+  (48 ≤ n && n ≤ 57) || (65 ≤ n && n ≤ 70) || (97 ≤ n && n ≤ 102)
+
+private def isH16 (s : String) : Bool :=
+  !s.isEmpty && s.length ≤ 4 && s.toList.all isHexDigitChar
+
+private def isDecOctet (s : String) : Bool :=
+  if s.length > 1 && s.startsWith "0" then false
+  else isDecimal s && (match s.toNat? with
+                       | some n => n ≤ 255
+                       | none => false)
+
+private def isIPv4 (s : String) : Bool :=
+  match s.splitOn "." with
+  | [a, b, c, d] => isDecOctet a && isDecOctet b && isDecOctet c && isDecOctet d
+  | _ => false
+
+private def countH16Run (run : String) : Option Nat :=
+  let groups := run.splitOn ":"
+  if groups.all isH16 then some groups.length else none
+
+private def countMixedRun (run : String) : Option Nat :=
+  match (run.splitOn ":").reverse with
+  | [] => some 0
+  | last :: rest =>
+    let init := rest.reverse
+    if !init.all isH16 then none
+    else if isH16 last then some (init.length + 1)
+    else if isIPv4 last then some (init.length + 2)
+    else none
+
+private def isIPv6 (s : String) : Bool :=
+  match s.splitOn "::" with
+  | [left, right] =>
+    match (if left.isEmpty then some 0 else countH16Run left),
+          (if right.isEmpty then some 0 else countMixedRun right) with
+    | some l, some r => l + r < 8
+    | _, _ => false
+  | [plain] => (match countMixedRun plain with
+                | some 8 => true
+                | _ => false)
+  | _ => false
+
+private def parsePort (host port : String) : Option (String × Option Nat) :=
+  if isDecimal port then
+    match port.toNat? with
+    | some p => some (host, some p)
+    | none => none
+  else none
+
+/-- Split a host and optional port, with IPv6 literals written in brackets. A bracketed address
+is validated against RFC 3986's `IPv6address` grammar and stored without brackets for transport
+use. A port consists of one or more ASCII decimal digits; leading zeros are accepted and its
+numeric value renders canonically. Empty, signed, and non-decimal ports, malformed IPv6 literals,
+and trailing authority text are refused. -/
 def parseHostPort (authority : String) : Option (String × Option Nat) :=
-  match authority.splitOn ":" with
-  | [host] => if host.isEmpty then none else some (host, none)
-  | [host, port] =>
-    if host.isEmpty then none
-    else match port.toNat? with
-      | some p => if toString p == port then some (host, some p) else none
-      | none => none
-  | _ => none
+  if authority.startsWith "[" then
+    match authority.splitOn "]" with
+    | [bracketed, suffix] =>
+      let host := (bracketed.drop 1).toString
+      if !isIPv6 host then none
+      else if suffix.isEmpty then some (host, none)
+      else if suffix.startsWith ":" then
+        parsePort host (suffix.drop 1).toString
+      else none
+    | _ => none
+  else
+    match authority.splitOn ":" with
+    | [host] => if host.isEmpty then none else some (host, none)
+    | [host, port] => if host.isEmpty then none else parsePort host port
+    | _ => none
 
 /-- The query string. Its two constructing forms carry no delimiter when they have nothing to
 write, while the received form always carries the one it arrived with. -/
@@ -320,47 +375,48 @@ deriving Repr, BEq
 
 namespace Url
 
-/-- Render the URL. `path` is emitted as stored; an empty path becomes `/`. The query supplies
-its own delimiter: `Query.empty` and an empty `Query.params` add none, and `Query.raw ""` adds
-exactly `?`. -/
+/-- Render host text as an authority host: colon-bearing host text is enclosed in brackets, and
+any other host is emitted as stored. Parsed IPv6 address text is unbracketed for transport use. -/
+def authorityHost (host : String) : String :=
+  if host.contains ":" then "[" ++ host ++ "]" else host
+
+/-- Render the URL. The authority brackets colon-bearing host text and emits any numeric port in
+canonical decimal form. `path` is emitted as stored; an empty path becomes `/`. The query
+supplies its own delimiter: `Query.empty` and an empty `Query.params` add none, and
+`Query.raw ""` adds exactly `?`. -/
 def render (u : Url) : String :=
-  u.scheme ++ "://" ++ u.host
+  u.scheme ++ "://" ++ authorityHost u.host
     ++ (match u.port with
         | some p => ":" ++ toString p
         | none => "")
     ++ (if u.path.isEmpty then "/" else u.path)
     ++ u.query.render
 
-/-- Parse an absolute URL. Relative references, an empty host, a port that is not in canonical
-decimal spelling (a leading-zero `080`, a signed `+80`, the empty port, and any non-decimal text
-included), and IPv6 literals are refused rather than guessed: a relative reference is resolved
-by the caller that knows its base, and an authority with more than one colon is not split
-ambiguously. A port is accepted only when its text parses to some `n` and equals `toString n`,
-so `https://host:80/path` keeps its port while `https://host:080/path` and
-`https://host:/path` are refused. Refusing is deliberate: `render` writes the port from the
-`Nat`, so a noncanonical spelling would re-render the URL differently from the bytes it arrived
-as, and silently rewriting an authority is not this parser's job.
+/-- Parse an absolute URL. The first `://` separates a nonempty scheme; once parsing reaches the
+path or query, further occurrences are preserved as literal data. The authority ends at the
+first `/` or `?`. A bracketed host must be a valid RFC 3986 `IPv6address`; its stored text omits
+the brackets for transport use, and URL and HTTP `Host` rendering add them. A port must be
+nonempty ASCII decimal text; leading zeros are accepted and the numeric port renders canonically.
+An empty host, malformed authority, signed port, and non-decimal port are refused.
 
-The supported subset is narrow. The string is split on every `://`, and a form that is not
-exactly one scheme plus one rest is refused, so a literal `://` in the path or query fails
-rather than being mis-split. The authority ends at the first `/` or `?`; an absent or empty
-path becomes `/`. The path and query split at the first `?`, and the remainder is kept as
-`Query.raw` verbatim, including any later `?`. A `?` with nothing after it is a
-present-but-empty query, stored as `Query.raw ""`, so the URL re-renders with that trailing
-`?`. A `#fragment` is not recognised: it stays part of the path, or of the query once a `?`
-has appeared, because this type carries a request target rather than a document reference.
+An absent or empty path becomes `/`. Path and query split at the first `?`, and any remainder is
+kept verbatim as `Query.raw`, including later `?` and `://`. A trailing `?` is a present-but-empty
+query. A `#fragment` is not recognised: it stays in the path or query because this type carries a
+request target rather than a document reference.
 
-The parsed authority's complete `Host` value, host plus decimal port, must pass
-`Header.of? "Host"`. An authority carrying a field control character such as CR, LF, or NUL
-therefore parses to `none`, so a parsed URL cannot inject a field through its host. -/
+The authority value written in `Host`, including IPv6 brackets and the numeric port, must pass
+`Header.of? "Host"`. A control-bearing authority therefore parses to `none` and cannot inject a
+field. -/
 def parse? (s : String) : Option Url := do
   let (scheme, rest) ←
     match s.splitOn "://" with
-    | [scheme, rest] => if scheme.isEmpty then none else some (scheme, rest)
-    | _ => none
+    | scheme :: rest =>
+      if scheme.isEmpty then none
+      else some (scheme, String.intercalate "://" rest)
+    | [] => none
   let (authority, pathAndQuery) := splitAuthority rest
   let (host, port) ← parseHostPort authority
-  let renderedAuthority := host ++
+  let renderedAuthority := authorityHost host ++
     (match port with
      | some p => ":" ++ toString p
      | none => "")

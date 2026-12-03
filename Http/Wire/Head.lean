@@ -47,10 +47,11 @@ a silently normalized field. A caller-supplied `Connection` field is managed in 
 never copied through, so a keep-alive render carries no `Connection` field at all. A request that
 carries `Transfer-Encoding` is refused because this renderer never writes a chunked request body.
 
-The `Host` authority derived from the URL, host plus decimal port, is validated through
-`Header.of? "Host"` before it is compared with a caller field or written, so a directly
-constructed `Url` whose host carries a field control character is refused with
-`.invalidHeader` rather than emitting a second field or message.
+The `Host` authority derived from the URL uses `Url.authorityHost` to bracket colon-bearing host
+text, then appends the decimal port. It is validated through `Header.of? "Host"` before it is
+compared with a caller field or written, so a directly constructed `Url` whose host carries a
+field control character is refused with `.invalidHeader` rather than emitting a second field or
+message.
 
 A field value is written from its octet carrier: each `Header.value` character leaves as the
 octet of its own code point, never as its UTF-8 encoding, so a value that arrived as a raw
@@ -78,7 +79,7 @@ def renderRequestHead (request : Request) (connection : ConnectionMode := .closi
     let n := c.toNat
     if n < 0x21 || n > 0x7E then
       throw (.invalidRequestTarget target)
-  let authority := request.url.host ++
+  let authority := Url.authorityHost request.url.host ++
     (match request.url.port with
      | some port => ":" ++ toString port
      | none => "")
