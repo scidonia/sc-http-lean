@@ -90,6 +90,18 @@ Run every command through the flake from the repository root.
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/policy/Check.lean
   ```
+- UTC date and time formatting:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/time/Check.lean
+  ```
+- WebSocket upgrade handshake:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/websocket/HandshakeCheck.lean
+  ```
+- Session driver over the caller's effect:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/session/Check.lean
+  ```
 - Conformance suite (one invocation, one row per case, nonzero on a failed assertion):
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
@@ -132,6 +144,18 @@ Run every command through the flake from the repository root.
     lake build &&
     lake build transport-leanin-check &&
     lake exe transport-leanin-check "$ARTIFACTS/transport-leanin-peer" "$ARTIFACTS/certificates"'
+  ```
+
+- `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn
+  fixtures directory; no public network. Its LeanIn deadline case is the third real-clock
+  case (a 100 ms deadline under a 10 s outer ceiling), and the stop path is tested
+  separately.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/websocket-leanin &&
+    cc -O2 -std=c11 -Wall -Wextra -o /tmp/websocket-leanin-peer peer/peer.c -lssl -lcrypto &&
+    lake build websocket-leanin-check &&
+    lake exe websocket-leanin-check /tmp/websocket-leanin-peer ../transport-leanin/peer/fixtures'
   ```
 
 ## Dependencies

@@ -2,7 +2,7 @@
 
 ## What this is
 
-The library at `v0.2.0` speaks HTTP/1.1 through a pure exchange engine and three transports.
+The library at `v0.3.0` speaks HTTP/1.1 through a pure exchange engine and three transports.
 A session applies the retry, redirect and reuse decisions over an exchange stream with the
 caller's budget, deadline and cancellation signals, and a pool keeps connections alive for
 reuse across exchanges. The roadmap below records how that was built and what remains.
