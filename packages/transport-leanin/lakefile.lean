@@ -31,7 +31,7 @@ require http from "../.."
 /-- LeanIn is the concurrency runtime this adapter carries its exchange over, pinned to the
 immutable commit that contains `LeanIn.Net.Tcp` and `LeanIn.Net.Transport`; the `v0.6.0` tag
 predates those APIs. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.6.1"
+require leanin from git "https://github.com/scidonia/leanin"@"a4381a947ddd0a1dba97e48bca58cebbcdec1f57"
 
 /-- The shared TLS session, pinned to its release tag. It performs no transport I/O; this package
 keeps the socket and feeds the session. -/
