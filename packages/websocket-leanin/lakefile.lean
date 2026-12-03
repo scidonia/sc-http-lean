@@ -28,7 +28,7 @@ require http from "../.."
 require «transport-leanin» from "../transport-leanin"
 
 /-- The LeanIn TCP carrier/runtime, pinned to the size-aware cancelable-read change. -/
-require leanin from git "https://github.com/scidonia/leanin"@"a4381a947ddd0a1dba97e48bca58cebbcdec1f57"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.6.1"
 
 /-- The client library. The root module is `WebSocketLeanin`, and the submodule glob adds every
 module under `WebSocketLeanin/`. The check and peer sources stay out of this target. -/
