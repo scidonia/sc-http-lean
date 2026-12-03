@@ -49,7 +49,10 @@ of record for the WebSocket work.
 - **W4** the LeanIn client: connect, upgrade, send and receive under a message bound,
   deadline and stop, with a loopback peer check.
 
-W1–W3 own disjoint paths and run together; W4 consumes all three. W2 and W3 are
+W1–W3 own disjoint paths and run together; W4 consumes all three. Three follow-up items
+carry filed issues: the header surface, the std connect timeout, and the LeanIn absolute
+exchange deadline; the last two land after the client because they share its transport
+paths. W2 and W3 are
 Assurance: the accept check is a security boundary and the switch decides whether a
 connection may be reused. W4 is Standard, under the boundary-inventory rule, with a
 pinned contract for each public outcome.
@@ -270,6 +273,69 @@ pinned contract for each public outcome.
         "a loopback RFC 6455 peer check: echo, fragmentation, ping/pong, close, accept mismatch, message bound, deadline and stop"
       ],
       "commit": "websocket-leanin: a client over the LeanIn carrier"
+    },
+    {
+      "id": "H1",
+      "title": "Header construction and UTF-8 text conversion",
+      "outcome": "A downstream module composes known-valid headers without threading `Except` through every builder, and converts UTF-8 text header values to and from the octet carrier losslessly; invalid names and values still refuse.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Value.lean",
+        "tests/wire/Check.lean"
+      ],
+      "overlap": "advisory",
+      "order": 5,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "known-valid construction and composition through the public API",
+        "UTF-8 round trip through the carrier with the wire bytes preserved",
+        "invalid name and value refusals beside the accepted controls"
+      ],
+      "commit": "header: compose validated headers and convert UTF-8 text"
+    },
+    {
+      "id": "H2",
+      "title": "transport-std: connect timeout",
+      "outcome": "A caller sets a connect timeout independent of the exchange deadline; name resolution and connect are bounded by it, and a connect that exceeds it fails with the typed deadline failure while the exchange deadline still bounds the whole exchange.",
+      "dependsOn": [
+        "W4"
+      ],
+      "ownedPaths": [
+        "packages/transport-std/",
+        "tests/suite/StdCases.lean"
+      ],
+      "overlap": "advisory",
+      "order": 6,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the timeout bounds a connect that does not complete",
+        "a refused connect still fails promptly with its own typed failure",
+        "the exchange deadline still applies across the whole exchange"
+      ],
+      "commit": "transport-std: bound connection establishment"
+    },
+    {
+      "id": "H3",
+      "title": "transport-leanin: exchange-wide absolute deadline",
+      "outcome": "An exchange deadline bounds connection establishment and every response read in absolute time; a peer that trickles bytes within each per-read bound still fails at the absolute instant, while a per-read bound remains available.",
+      "dependsOn": [
+        "W4"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/",
+        "tests/suite/LeaninCases.lean"
+      ],
+      "overlap": "advisory",
+      "order": 7,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a trickling loopback peer and an absolute deadline; the exchange reports the total deadline at the instant and stops",
+        "the per-read bound still behaves as before"
+      ],
+      "commit": "transport-leanin: hold an absolute exchange deadline"
     }
   ]
 }
