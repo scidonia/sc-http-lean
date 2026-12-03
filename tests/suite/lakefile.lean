@@ -36,7 +36,8 @@ the root imports are registered here as a library; without this the executable c
 @[default_target]
 lean_lib «http-suite-modules» where
   srcDir := "."
-  roots := #[`SuiteReport, `Peer, `EngineCases, `StdCases, `LeaninCases, `CurlCases]
+  roots := #[`SuiteReport, `Peer, `EngineCases, `StdCases, `LeaninCases, `CurlCases,
+    `PoolPeer, `PoolCases]
 
 /-- The suite executable. `-luv` is LeanIn's libuv shim; `-lssl -lcrypto` are the OpenSSL
 libraries the shared TLS bridge wraps. The suite compiles and starts its C fixture peer itself,
