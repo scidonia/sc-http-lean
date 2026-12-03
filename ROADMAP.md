@@ -53,7 +53,8 @@ W1–W3 own disjoint paths and run together; W4 consumes all three. Three follow
 carry filed issues: the header surface, the std connect timeout, and the LeanIn absolute
 exchange deadline; T1, C1 and S1 add date formatting, canonical accessors, and the session's
 effect parameter, and the transport-streaming issues follow them. U1 exposes the request
-authority and target alongside the client's renderer work, additively. the last two land after the client because they share its transport
+authority and target alongside the client's renderer work, additively. P1 streams
+a pooled response body; the transport observability and body-bound issues follow it. the last two land after the client because they share its transport
 paths. W2 and W3 are
 Assurance: the accept check is a security boundary and the switch decides whether a
 connection may be reused. W4 is Standard, under the boundary-inventory rule, with a
@@ -418,6 +419,26 @@ pinned contract for each public outcome.
         "existing renderer cases unchanged"
       ],
       "commit": "url: expose the authority and origin-form target"
+    },
+    {
+      "id": "P1",
+      "title": "Pool: stream a response body over a pooled carrier",
+      "outcome": "A large response read through the pool streams its body by pieces over a reused connection instead of buffering the whole body, while the existing buffered exchange keeps working for callers that want a whole response.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Session/Pool.lean",
+        "tests/suite/PoolCases.lean"
+      ],
+      "overlap": "advisory",
+      "order": 12,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a pool-reused carrier delivers a body by pieces in order to the caller",
+        "the buffered exchange path is unchanged",
+        "the pool's reuse decision still holds after a streamed response"
+      ],
+      "commit": "pool: stream a response body over a reused carrier"
     }
   ]
 }
