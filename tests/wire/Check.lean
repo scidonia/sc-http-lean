@@ -6,10 +6,16 @@
   incrementally. These checks bind the rendered request line to the request's method, origin-form
   target and HTTP/1.1 version, bind the single `Host` line to the URL authority, bind the single
   `Content-Length` line to the request body's byte count, and require exactly one
-  `Connection: close`. Response bytes are fed at every split position and must yield the same
-  newly delivered head, its selected body framing, concatenated body bytes, trailers and terminal
-  result as the unsplit input. A status line carries exactly three status digits, the mandatory
-  separator after the code, and a reason phrase of HTAB, SP, VCHAR or raw obs-text bytes. A field
+  `Connection: close`. A repeated field's values are read in received order, matched
+  case-insensitively, and kept distinct rather than trimmed, decoded, or joined, so a caller
+  combines only the fields whose definitions allow it and `Set-Cookie` stays two values. A
+  query's encoded pairs are exactly the pairs it renders: a constructed query encodes each name
+  and value, a received query keeps its spelling, and a present-but-empty received query has no
+  pairs while still rendering its `?`. Response bytes are fed at every split position and must
+  yield the same newly delivered head, its selected body framing, concatenated body bytes,
+  trailers and terminal result as the unsplit input. A status line carries exactly three status
+  digits, the mandatory separator after the code, and a reason phrase of HTAB, SP, VCHAR or raw
+  obs-text bytes. A field
   value is a one-character-per-octet carrier: a raw `0x80` parse, request-head rendering, and
   chunk trailer each carry that single octet rather than its UTF-8 spelling. An informational
   `1xx` head is not a final response: 103 never selects close-delimited framing, and a 103 head
@@ -155,6 +161,116 @@ def checkValueTypes : IO Bool := do
     | .data bytes => checkEqBytes "C1: a stream piece carries body bytes" (utf8 "ok") bytes
     | .trailers trailers => checkTrue "C1: a stream data piece was expected" trailers.isEmpty)
   pure (a && b && c && d && e && f)
+
+/-! ## C1: repeated field values and encoded query pairs -/
+
+/-- A URL used by the repeated-field checks; its origin and target are incidental to the
+accessors, which read only the header array. -/
+def repeatedFieldUrl : Url :=
+  { scheme := "http", host := "api.example", path := "/v1" }
+
+/-- A request's repeated `Accept` field yields every value in received order, matched
+case-insensitively, while the single-field accessor keeps returning only the first. The `X-Trace`
+field between the two `Accept` lines is unrelated; it must not appear among the values. -/
+def checkRequestHeaderValues : IO Bool := do
+  match requestOf? .get repeatedFieldUrl
+      #[("Accept", "text/plain"), ("X-Trace", "keep"), ("accept", "application/json")]
+      ByteArray.empty with
+  | .error error => do
+    reportFailure "C1: a request's repeated Accept field yields both values"
+      s!"fixture header refused: {repr error}"
+    pure false
+  | .ok request => do
+    let values := Request.headerValues request "ACCEPT"
+    let a ← checkEq
+      "C1: Request.headerValues yields both Accept values in received order, skipping X-Trace"
+      #["text/plain", "application/json"] values
+    let b ← checkEq "C1: Request.headerValues yields no values for an absent field"
+      (#[] : Array String) (Request.headerValues request "X-Missing")
+    let c ← checkEq "C1: Request.header? still returns only the first Accept value"
+      (some "text/plain") (Request.header? request "ACCEPT")
+    let d ← checkEq
+      "C1: a consumer combines the two Accept values with the canonical comma-space separator"
+      "text/plain, application/json" (String.intercalate ", " values.toList)
+    pure (a && b && c && d)
+
+/-- A response's repeated `Set-Cookie` field yields both values as distinct field lines, matched
+case-insensitively, and the single-field accessor returns only the first. `Set-Cookie` is not a
+list field, so the two values must not be joined into one. -/
+def checkResponseHeaderValues : IO Bool := do
+  match headersOf? #[("Set-Cookie", "a=1"), ("X-Unrelated", "kept"), ("set-cookie", "b=2")] with
+  | .error error => do
+    reportFailure "C1: a response's repeated Set-Cookie field yields both values"
+      s!"fixture header refused: {repr error}"
+    pure false
+  | .ok headers => do
+    let response : Response := { status := { code := 200 }, headers := headers }
+    let values := Response.headerValues response "SET-cookie"
+    let a ← checkEq
+      "C1: Response.headerValues keeps both Set-Cookie values distinct and in received order"
+      #["a=1", "b=2"] values
+    let b ← checkEq "C1: Response.headerValues yields no values for an absent field"
+      (#[] : Array String) (Response.headerValues response "X-Missing")
+    let c ← checkEq "C1: Response.header? returns only the first Set-Cookie value"
+      (some "a=1") (Response.header? response "SET-COOKIE")
+    pure (a && b && c)
+
+/-- The query's encoded pairs are the pairs `render` writes: constructing forms encode each name
+and value, while a received form keeps its escape spelling, its `+`, its first `=` separator, and
+its empty value for an item with no `=`. `Query.raw ""` is present-but-empty: no pairs, but its
+delimiter remains. -/
+def checkQueryEncodedPairs : IO Bool := do
+  let a ← checkEq "C1: an empty query has no encoded pairs"
+    (#[] : Array (String × String)) (Query.encodedPairs .empty)
+  let constructed := Query.params #[("a b", "c/d"), ("x", "")]
+  let b ← checkEq "C1: constructed pairs are percent-encoded exactly as render writes them"
+    #[("a%20b", "c%2Fd"), ("x", "")] (Query.encodedPairs constructed)
+  let c ← checkEq "C1: the constructed pairs render the exact query"
+    "?a%20b=c%2Fd&x=" (Query.render constructed)
+  let received := Query.raw "sig=a%2fb&plus=a+b&extra=x=y&flag"
+  let d ← checkEq
+    "C1: a received query keeps its escape case, plus signs, first =, and absent ="
+    #[("sig", "a%2fb"), ("plus", "a+b"), ("extra", "x=y"), ("flag", "")]
+    (Query.encodedPairs received)
+  let e ← checkEq "C1: an empty received query has no encoded pairs"
+    (#[] : Array (String × String)) (Query.encodedPairs (Query.raw ""))
+  let f ← checkEq "C1: an empty received query still renders its bare delimiter"
+    "?" (Query.render (Query.raw ""))
+  pure (a && b && c && d && e && f)
+
+/-- A signed link's raw query reaches an origin-form request head unchanged, after the accessors
+have read the request's repeated `Accept` field. The exact head binds the target to the request
+line, `Host` to the URL authority, both caller field lines in received order, and exactly one
+`Connection: close`. -/
+def signedHeadUrl : Url :=
+  { scheme := "http", host := "api.example", path := "/v1"
+    query := Query.raw "sig=a%2fb&plus=a+b" }
+
+def expectedSignedHead : ByteArray :=
+  utf8 "GET /v1?sig=a%2fb&plus=a+b HTTP/1.1\r\nHost: api.example\r\nAccept: text/plain\r\naccept: application/json\r\nConnection: close\r\n\r\n"
+
+def checkSignedHeadThroughAccessors : IO Bool := do
+  match requestOf? .get signedHeadUrl
+      #[("Accept", "text/plain"), ("accept", "application/json")] ByteArray.empty with
+  | .error error => do
+    reportFailure "C1: a signed request renders its exact request head"
+      s!"fixture header refused: {repr error}"
+    pure false
+  | .ok request => do
+    let values ← checkEq
+      "C1: the signed request's repeated Accept field yields both values before rendering"
+      #["text/plain", "application/json"] (Request.headerValues request "ACCEPT")
+    let first ← checkEq "C1: the signed request's first Accept value is text/plain"
+      (some "text/plain") (Request.header? request "Accept")
+    let rendered ←
+      match renderRequestHead request with
+      | .ok actual =>
+        checkEqBytes "C1: the signed request renders the exact origin-form head" expectedSignedHead actual
+      | .error error => do
+        reportFailure "C1: the signed request renders the exact origin-form head"
+          s!"expected a rendered head, got {repr error}"
+        pure false
+    pure (values && first && rendered)
 
 /-! ## C2: unsafe headers cannot be constructed -/
 
@@ -2111,6 +2227,11 @@ open WireCheck
 
 /-! ## Public signatures the checks rest on -/
 
+#check @Http.Request.headerValues
+#check @Http.Request.header?
+#check @Http.Response.headerValues
+#check @Http.Response.header?
+#check @Http.Query.encodedPairs
 #check @Http.Wire.Decoder.step
 #check @Http.Wire.Decoder.endOfInput
 #check Http.Wire.DecodeOutcome
@@ -2136,6 +2257,10 @@ open WireCheck
 def main : IO Unit := do
   let mut allOk := true
   allOk := (← checkValueTypes) && allOk
+  allOk := (← checkRequestHeaderValues) && allOk
+  allOk := (← checkResponseHeaderValues) && allOk
+  allOk := (← checkQueryEncodedPairs) && allOk
+  allOk := (← checkSignedHeadThroughAccessors) && allOk
   allOk := (← checkHeaderConstruction) && allOk
   allOk := (← checkValidHeaderComposition) && allOk
   allOk := (← checkTextHeaderEncoding) && allOk

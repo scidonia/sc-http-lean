@@ -424,6 +424,23 @@ def render : Query → String
       (pairs.toList.map fun (k, v) => percentEncode k ++ "=" ++ percentEncode v)
   | .raw text => "?" ++ text
 
+/-- The query's pairs, encoded as they reach the wire and in the order the query carries them.
+`Query.empty` has no pairs, and neither has a received query whose text is empty, so `Query.raw ""`
+yields `#[]` although it still renders its `?`. `Query.params` yields each name and value
+percent-encoded exactly as `render` writes them. `Query.raw` is not decoded: its text is split on
+`&` and each item at its first `=`, keeping the spelling the message carried — percent escapes,
+`+`, and a missing `=` — and an item with no `=` has an empty value. -/
+def encodedPairs : Query → Array (String × String)
+  | .empty => #[]
+  | .params pairs => pairs.map fun (k, v) => (percentEncode k, percentEncode v)
+  | .raw text =>
+    if text.isEmpty then #[]
+    else
+      (text.splitOn "&").toArray.map fun item =>
+        match item.splitOn "=" with
+        | [] => (item, "")
+        | name :: rest => (name, String.intercalate "=" rest)
+
 /-- Add one pair. An already-encoded query keeps its bytes and gains an encoded pair, which is
 what a page token on a signed link needs. -/
 def append (q : Query) (name value : String) : Query :=
@@ -595,9 +612,25 @@ def bodyConflict? (r : Request) : Option String :=
       if r.body.isEmpty then none
       else some "the request carries both whole-body bytes and a body source"
 
-/-- A header's value, matched case-insensitively. -/
+/-- A header's first value, matched case-insensitively. Use `Request.headerValues` to read every
+value of a repeated field. -/
 def header? (r : Request) (name : String) : Option String :=
   r.headers.findSome? fun h => if h.nameEq name then some h.value else none
+
+/-- Every value a header carries for `name`, matched case-insensitively and kept in the order the
+message carried them. Nothing is trimmed, decoded, or combined, so a repeated field stays as many
+values as it has field lines; `header?` returns only the first.
+
+Multiple values are combined for interpretation the way RFC 9110 §§5.2–5.3 describes: append them
+in received order separated by a comma and read the result as one field value. The canonical
+spelling of that separator is a comma followed by a space (`, `), and the values themselves are
+neither trimmed nor reordered. Combine only where the field's definition permits it, because a
+field that is not defined as a list cannot be recovered from the concatenation: `Set-Cookie` is
+not combinable, and a field the message expects once (a singleton such as `Content-Length`) must be
+checked as a duplicate rather than folded together. This accessor therefore returns the separate
+values, and a caller combines only the fields whose definitions allow it. -/
+def headerValues (r : Request) (name : String) : Array String :=
+  r.headers.filterMap fun h => if h.nameEq name then some h.value else none
 
 /-- Replace a header, or add it when absent. -/
 def withHeader? (r : Request) (name value : String) : Except HeaderError Request := do
@@ -612,9 +645,17 @@ end Request
 
 namespace Response
 
-/-- A header's value, matched case-insensitively. -/
+/-- A header's first value, matched case-insensitively. Use `Response.headerValues` to read every
+value of a repeated field. -/
 def header? (r : Response) (name : String) : Option String :=
   r.headers.findSome? fun h => if h.nameEq name then some h.value else none
+
+/-- Every value a header carries for `name`, matched case-insensitively and kept in the order the
+message carried them. Nothing is trimmed, decoded, or combined, so a repeated field stays as many
+values as it has field lines; `header?` returns only the first. See `Request.headerValues` for the
+RFC 9110 §§5.2–5.3 rule on when separate values may be combined. -/
+def headerValues (r : Response) (name : String) : Array String :=
+  r.headers.filterMap fun h => if h.nameEq name then some h.value else none
 
 /-- The body as text, when it is UTF-8. -/
 def text? (r : Response) : Option String := String.fromUTF8? r.body
