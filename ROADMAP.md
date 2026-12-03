@@ -52,7 +52,8 @@ of record for the WebSocket work.
 W1–W3 own disjoint paths and run together; W4 consumes all three. Three follow-up items
 carry filed issues: the header surface, the std connect timeout, and the LeanIn absolute
 exchange deadline; T1, C1 and S1 add date formatting, canonical accessors, and the session's
-effect parameter, and the transport-streaming issues follow them; the last two land after the client because they share its transport
+effect parameter, and the transport-streaming issues follow them. U1 exposes the request
+authority and target alongside the client's renderer work, additively. the last two land after the client because they share its transport
 paths. W2 and W3 are
 Assurance: the accept check is a security boundary and the switch decides whether a
 connection may be reused. W4 is Standard, under the boundary-inventory rule, with a
@@ -397,6 +398,26 @@ pinned contract for each public outcome.
         "the policy modules unchanged"
       ],
       "commit": "session: parameterize the driver over its effect"
+    },
+    {
+      "id": "U1",
+      "title": "Expose the request authority and origin-form target",
+      "outcome": "A signer obtains the exact `Host` authority and origin-form request target that the renderer writes, for every URL shape the renderer accepts, without changing the wire bytes.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Wire/Head.lean",
+        "tests/engine/Check.lean"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "Http/Wire/Head.lean and tests/engine/Check.lean are also edited concurrently by W4",
+      "order": 11,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the exposed authority and target equal the bytes the renderer writes for bracketed hosts, default ports, an empty path and a raw empty query",
+        "existing renderer cases unchanged"
+      ],
+      "commit": "url: expose the authority and origin-form target"
     }
   ]
 }
