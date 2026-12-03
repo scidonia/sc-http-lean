@@ -51,7 +51,8 @@ of record for the WebSocket work.
 
 W1–W3 own disjoint paths and run together; W4 consumes all three. Three follow-up items
 carry filed issues: the header surface, the std connect timeout, and the LeanIn absolute
-exchange deadline; the last two land after the client because they share its transport
+exchange deadline; T1, C1 and S1 add date formatting, canonical accessors, and the session's
+effect parameter, and the transport-streaming issues follow them; the last two land after the client because they share its transport
 paths. W2 and W3 are
 Assurance: the accept check is a security boundary and the switch decides whether a
 connection may be reused. W4 is Standard, under the boundary-inventory rule, with a
@@ -336,6 +337,66 @@ pinned contract for each public outcome.
         "the per-read bound still behaves as before"
       ],
       "commit": "transport-leanin: hold an absolute exchange deadline"
+    },
+    {
+      "id": "T1",
+      "title": "Pure UTC date and time formatting",
+      "outcome": "A caller formats an epoch instant as RFC 1123 and as the basic ISO form that signing schemes need, in UTC, without reading a clock; out-of-range instants are rejected or documented.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Time.lean",
+        "tests/time/Check.lean"
+      ],
+      "overlap": "advisory",
+      "order": 8,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "vector instants for both forms at epoch 0, a leap day, 2038 and 2100",
+        "the module imports no clock and reads no wall time"
+      ],
+      "commit": "time: format UTC instants for signing"
+    },
+    {
+      "id": "C1",
+      "title": "Canonical header and query accessors",
+      "outcome": "A signer reads every value of a header in wire order, combines repeated fields canonically, and obtains a query's encoded pairs exactly as received or rendered, without changing the wire bytes.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Value.lean",
+        "tests/wire/Check.lean"
+      ],
+      "overlap": "advisory",
+      "order": 9,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "every value in wire order and the absent case",
+        "the combined canonical form for repeated fields",
+        "raw-query pairs preserving bytes, and params encoded as the renderer writes them"
+      ],
+      "commit": "header: expose canonical values and query pairs"
+    },
+    {
+      "id": "S1",
+      "title": "Session driver in the caller's monad",
+      "outcome": "A caller whose runtime is not IO drives the session and the pool through the same logic without capturing the executor, while the existing IO surface stays source-compatible; the pure retry and redirect policy is unchanged.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Session.lean",
+        "Http/Session/Pool.lean",
+        "tests/session/Check.lean"
+      ],
+      "overlap": "advisory",
+      "order": 10,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the same session and pool scenarios over a non-IO carrier",
+        "the IO cases unchanged and source-compatible",
+        "the policy modules unchanged"
+      ],
+      "commit": "session: parameterize the driver over its effect"
     }
   ]
 }
