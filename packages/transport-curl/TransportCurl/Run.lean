@@ -154,7 +154,11 @@ The response arrives after the process has exited: this entry point waits for cu
 the `-o` file, and returns one `Http.Response`. This invocation does not request `--no-buffer`,
 so curl may buffer writes; regardless, it does not read the file while curl is alive and has no
 incremental or cancellation surface; a native transport is the route to `Http.StreamPiece`
-delivery. -/
+delivery.
+
+A request whose body is an incremental source is refused with `Error.invalidRequest` before a
+temporary path is made or a process is started: this adapter materialises a whole upload file, and
+an empty upload would silently send a different request. -/
 def exchange (cfg : Config) (request : Request) : IO (Except Error Response) := do
   match validate request with
   | .error error => pure (.error error)

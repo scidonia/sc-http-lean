@@ -35,6 +35,14 @@
  *               After the release the peer reads that body, answers it with the fixed reusable
  *               response, and drains the carrier to EOF counting every byte, so a competing
  *               request's bytes appear in `BYTES 1 <count>` rather than being discarded.
+ *   length      accept one carrier, report its request head, answer a request that declares no
+ *               body as soon as the head arrives, and for a declared body send the empty response
+ *               as soon as the received count reaches that declaration while continuing to drain
+ *               and count through EOF; a short body gets no response. The exact received total is
+ *               reported and the peer settles without waiting for a driver line. It exists so a
+ *               writer that completed its body is not left waiting for a response, a writer that
+ *               stopped short is reported as partial, and an overrun still appears after the
+ *               response.
  */
 
 #include <arpa/inet.h>
@@ -92,6 +100,149 @@ static int read_head(int fd, unsigned char *buffer, size_t capacity,
     }
   }
   return -1;
+}
+
+/* Read the request head one byte at a time, so no body or chunk byte is consumed before the
+ * stream mode parses the framing. */
+static int read_head_exact(int fd, unsigned char *buffer, size_t capacity,
+                           size_t *head_length) {
+  size_t used = 0;
+  while (used < capacity) {
+    ssize_t received = recv(fd, buffer + used, 1, 0);
+    if (received <= 0)
+      return -1;
+    used += 1;
+    if (used >= 4 && buffer[used - 4] == '\r' && buffer[used - 3] == '\n' &&
+        buffer[used - 2] == '\r' && buffer[used - 1] == '\n') {
+      *head_length = used;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+/* Whether the request head carries the named field, compared without case. */
+static int header_present(const unsigned char *head, size_t head_length, const char *name) {
+  size_t name_length = strlen(name);
+  const char *p = (const char *)head;
+  const char *end = p + head_length;
+  while (p < end) {
+    const char *line_end = memchr(p, '\n', (size_t)(end - p));
+    if (line_end == NULL)
+      break;
+    if ((size_t)(line_end - p) > name_length &&
+        strncasecmp(p, name, name_length) == 0)
+      return 1;
+    p = line_end + 1;
+  }
+  return 0;
+}
+
+/* Read one CRLF-terminated line, one byte at a time, so a chunk's payload stays unread. */
+static int read_crlf_line(int fd, unsigned char *line, size_t capacity, size_t *length) {
+  size_t used = 0;
+  while (used < capacity) {
+    ssize_t received = recv(fd, line + used, 1, 0);
+    if (received <= 0)
+      return -1;
+    used += 1;
+    if (line[used - 1] == '\n') {
+      *length = used;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+/* The chunk-size line's hexadecimal count, or -1 when the line carries no digits. */
+static int parse_chunk_size(const unsigned char *line, size_t length, size_t *size) {
+  size_t value = 0;
+  int digits = 0;
+  for (size_t i = 0; i < length; i++) {
+    unsigned char c = line[i];
+    unsigned int digit;
+    if (c >= '0' && c <= '9')
+      digit = (unsigned int)(c - '0');
+    else if (c >= 'a' && c <= 'f')
+      digit = (unsigned int)(c - 'a') + 10;
+    else if (c >= 'A' && c <= 'F')
+      digit = (unsigned int)(c - 'A') + 10;
+    else
+      break;
+    value = value * 16 + digit;
+    digits++;
+  }
+  if (digits == 0)
+    return -1;
+  *size = value;
+  return 0;
+}
+
+/* Read exactly count bytes, or fail. */
+static int read_exact(int fd, unsigned char *buffer, size_t count) {
+  size_t got = 0;
+  while (got < count) {
+    ssize_t received = recv(fd, buffer + got, count - got, 0);
+    if (received <= 0)
+      return -1;
+    got += (size_t)received;
+  }
+  return 0;
+}
+
+/* Consume every nonempty request chunk and report its payload. A request that carries no
+ * `Transfer-Encoding` and no body is reported as zero chunks and answered immediately, so a
+ * source the sender ignored cannot leave the peer waiting for framing that will not arrive. */
+static int read_chunked_request(int fd, int accept_id) {
+  unsigned char line[256];
+  int ordinal = 0;
+  for (;;) {
+    size_t line_length = 0;
+    if (read_crlf_line(fd, line, sizeof(line), &line_length) != 0) {
+      fprintf(stderr, "peer: a chunk size line did not arrive\n");
+      return -1;
+    }
+    size_t chunk_size = 0;
+    if (parse_chunk_size(line, line_length, &chunk_size) != 0) {
+      fprintf(stderr, "peer: a chunk size line did not carry a count\n");
+      return -1;
+    }
+    if (chunk_size == 0) {
+      /* Consume the trailer section, ending at the blank line. */
+      for (;;) {
+        size_t trailer_length = 0;
+        if (read_crlf_line(fd, line, sizeof(line), &trailer_length) != 0) {
+          fprintf(stderr, "peer: the chunked trailer section did not arrive\n");
+          return -1;
+        }
+        if (trailer_length == 2 && line[0] == '\r' && line[1] == '\n')
+          break;
+      }
+      return 0;
+    }
+    if (chunk_size > BODY_CAP) {
+      fprintf(stderr, "peer: a request chunk is larger than the peer's bound\n");
+      return -1;
+    }
+    unsigned char *payload = malloc(chunk_size);
+    if (payload == NULL)
+      return -1;
+    unsigned char terminator[2];
+    if (read_exact(fd, payload, chunk_size) != 0 ||
+        read_exact(fd, terminator, sizeof(terminator)) != 0 ||
+        terminator[0] != '\r' || terminator[1] != '\n') {
+      free(payload);
+      fprintf(stderr, "peer: a request chunk ended without its CRLF\n");
+      return -1;
+    }
+    ordinal += 1;
+    printf("CHUNK %d %d %zu ", accept_id, ordinal, chunk_size);
+    for (size_t i = 0; i < chunk_size; i++)
+      printf("%02x", payload[i]);
+    printf("\n");
+    fflush(stdout);
+    free(payload);
+  }
 }
 
 /* The decimal Content-Length value in the request head, or 0 when absent. */
@@ -350,10 +501,72 @@ static int serve_overlap(int listener) {
   return 0;
 }
 
+/* Serve the declared-length cases. A request that declares no body is answered as soon as its
+ * complete head arrives, because an adapter that writes an empty-bodied request and then waits for
+ * a response never produces the EOF such a peer would otherwise wait for. A request that declares
+ * body bytes is answered the moment the received count reaches that declaration, so a writer that
+ * completed its body and waits for the response is not left waiting; the peer then keeps draining
+ * and counting through EOF, so bytes beyond the declaration still appear in its report. A short
+ * body that ends before the declaration gets no response at all and is reported as the partial
+ * count it was. Either way the peer reports its received total and settles without needing a
+ * driver line. */
+static int serve_length(int listener) {
+  int client = accept_client(listener);
+  if (client < 0)
+    return -1;
+  report_accept(1);
+  unsigned char head[HEAD_CAP];
+  size_t head_length = 0;
+  if (read_head_exact(client, head, sizeof(head), &head_length) != 0) {
+    fprintf(stderr, "peer: length: the request head did not arrive\n");
+    close(client);
+    return -1;
+  }
+  report_request(1, 1, head, head_length);
+  size_t declared = content_length(head, head_length);
+  size_t body = 0;
+  int responded = 0;
+  static const char reply[] =
+      "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  if (declared == 0) {
+    report_bytes(1, head_length + body);
+    (void)send_all(client, reply, sizeof(reply) - 1);
+  } else {
+    unsigned char scratch[16384];
+    for (;;) {
+      ssize_t received = recv(client, scratch, sizeof(scratch), 0);
+      if (received < 0) {
+        if (errno == EINTR)
+          continue;
+        perror("peer: length: recv");
+        close(client);
+        return -1;
+      }
+      if (received == 0)
+        break;
+      body += (size_t)received;
+      if (!responded && body >= declared) {
+        /* The writer may already be gone once it has refused its own body, so a failed send is
+         * not this peer's failure; the report and settle rows are the observation that matters. */
+        (void)send_all(client, reply, sizeof(reply) - 1);
+        responded = 1;
+      }
+    }
+    report_bytes(1, head_length + body);
+  }
+  shutdown(client, SHUT_WR);
+  close(client);
+  report_settled();
+  return 0;
+}
+
 /* Serve a reusable-connection report mode. */
 static int serve_report(int listener, const char *mode) {
   if (strcmp(mode, "overlap") == 0)
     return serve_overlap(listener);
+
+  if (strcmp(mode, "length") == 0)
+    return serve_length(listener);
 
   if (strcmp(mode, "keepalive") == 0) {
     int client = accept_client(listener);
@@ -519,13 +732,47 @@ static int serve_report(int listener, const char *mode) {
 static int is_report_mode(const char *mode) {
   return strcmp(mode, "keepalive") == 0 || strcmp(mode, "closeheader") == 0 ||
          strcmp(mode, "closedelim") == 0 || strcmp(mode, "guard") == 0 ||
-         strcmp(mode, "overlap") == 0;
+         strcmp(mode, "overlap") == 0 || strcmp(mode, "length") == 0;
 }
 
 static int serve(int client, const char *mode) {
   unsigned char head[HEAD_CAP];
   size_t head_length = 0;
   size_t total = 0;
+  if (strcmp(mode, "stream") == 0) {
+    if (read_head_exact(client, head, sizeof(head), &head_length) != 0) {
+      fprintf(stderr, "peer: the request head did not arrive\n");
+      return -1;
+    }
+    report_accept(1);
+    report_request(1, 1, head, head_length);
+    int chunked = header_present(head, head_length, "Transfer-Encoding:");
+    if (chunked) {
+      if (read_chunked_request(client, 1) != 0)
+        return -1;
+    } else {
+      size_t body_length = content_length(head, head_length);
+      if (body_length > BODY_CAP) {
+        fprintf(stderr, "peer: the request body is larger than the peer's bound\n");
+        return -1;
+      }
+      if (body_length > 0) {
+        unsigned char *body = malloc(body_length);
+        if (body == NULL || read_exact(client, body, body_length) != 0) {
+          free(body);
+          fprintf(stderr, "peer: the request body did not arrive\n");
+          return -1;
+        }
+        free(body);
+      }
+    }
+    static const char reply[] =
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+    if (send_all(client, reply, sizeof(reply) - 1) != 0)
+      return -1;
+    report_settled();
+    return 0;
+  }
   if (read_head(client, head, sizeof(head), &head_length, &total) != 0) {
     fprintf(stderr, "peer: the request head did not arrive\n");
     return -1;
@@ -615,11 +862,58 @@ static int serve(int client, const char *mode) {
   return -1;
 }
 
+/* The raw local control client for the overlong-length case. It connects to the guard peer the
+ * driver started, sends one request head declaring five body bytes followed by seven, and ends the
+ * write side so the guard observes EOF. The extra two bytes are the positive control the guard's
+ * report must detect; no shell utility and no public network are involved. */
+static int run_control_client(const char *port_text) {
+  char *end = NULL;
+  unsigned long port = strtoul(port_text, &end, 10);
+  if (end == port_text || end == NULL || *end != '\0' || port == 0 ||
+      port > 65535) {
+    fprintf(stderr, "peer: control-client: invalid port %s\n", port_text);
+    return 2;
+  }
+  int client = socket(AF_INET, SOCK_STREAM, 0);
+  if (client < 0) {
+    perror("peer: control-client: socket");
+    return 1;
+  }
+  struct sockaddr_in address;
+  memset(&address, 0, sizeof(address));
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = htons((unsigned short)port);
+  if (connect(client, (struct sockaddr *)&address, sizeof(address)) != 0) {
+    perror("peer: control-client: connect");
+    close(client);
+    return 1;
+  }
+  static const char head[] = "POST /control HTTP/1.1\r\n"
+                             "Host: 127.0.0.1\r\n"
+                             "Content-Length: 5\r\n"
+                             "\r\n";
+  static const unsigned char body[] = {0x41, 0x00, 0xFF, 0x42,
+                                       0x43, 0xDE, 0xAD};
+  int failed = send_all(client, head, sizeof(head) - 1) != 0 ||
+               send_all(client, body, sizeof(body)) != 0;
+  if (shutdown(client, SHUT_WR) != 0) {
+    perror("peer: control-client: shutdown");
+    failed = 1;
+  }
+  close(client);
+  return failed ? 1 : 0;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], "control-client") == 0) {
+    signal(SIGPIPE, SIG_IGN);
+    return run_control_client(argv[2]);
+  }
   if (argc != 2) {
     fprintf(stderr,
             "usage: %s normal|chunked|close|echo|head|reset|request|keepalive|"
-            "closeheader|closedelim|guard|overlap\n",
+            "closeheader|closedelim|guard|length|overlap|control-client <port>\n",
             argv[0]);
     return 2;
   }

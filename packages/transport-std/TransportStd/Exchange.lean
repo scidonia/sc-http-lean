@@ -695,6 +695,89 @@ private def writeTransport (config : Config) (deadlineAt : Option Nat)
               | .ok () => pure ()
           pure (.ok ())
 
+/-- One CRLF, written after a chunk's data. -/
+private def crlf : ByteArray := String.toUTF8 "\r\n"
+
+/-- Open a request body source, keeping an IO failure as the typed write failure it is. -/
+private def openBodySource (source : Http.BodySource) : IO (Except Error Http.BodyReader) := do
+  try
+    pure (.ok (← source.openReader))
+  catch e =>
+    pure (.error (.sendFailed s!"opening the request body source: {e}"))
+
+/-- Pull one observation from a request body cursor, keeping an IO failure typed. -/
+private def nextBodyRead (reader : Http.BodyReader) : IO (Except Error Http.BodyRead) := do
+  try
+    pure (.ok (← reader.next))
+  catch e =>
+    pure (.error (.sendFailed s!"reading the request body source: {e}"))
+
+/-- Write a known-length source raw, one pulled piece at a time. The running total is checked
+before each piece, so the peer never sees more bytes than `Content-Length` promised, and the
+source's end is checked against the declared count, so a short source fails instead of leaving the
+peer waiting for bytes that will not arrive. -/
+private partial def writeFixedBodySource (config : Config) (deadlineAt : Option Nat)
+    (socket : TCP.Socket.Client) (tls : Option Tls.Session)
+    (state : IO.Ref Http.Engine.State) (inputEnded : IO.Ref Bool)
+    (reader : Http.BodyReader) (declared written : Nat) : IO (Except Error Unit) := do
+  match ← nextBodyRead reader with
+  | .error error => pure (.error error)
+  | .ok .end =>
+      if written == declared then
+        pure (.ok ())
+      else
+        pure (.error (.sendFailed
+          s!"the request body source ended after {written} of {declared} declared bytes"))
+  | .ok (.error detail) =>
+      pure (.error (.sendFailed s!"the request body source failed: {detail}"))
+  | .ok (.piece bytes) =>
+      if bytes.isEmpty then
+        writeFixedBodySource config deadlineAt socket tls state inputEnded reader declared written
+      else if written + bytes.size > declared then
+        pure (.error (.sendFailed
+          s!"the request body source supplied more than its declared {declared} bytes"))
+      else
+        match ← writeTransport config deadlineAt socket tls state inputEnded #[bytes] with
+        | .error error => pure (.error error)
+        | .ok () =>
+            writeFixedBodySource config deadlineAt socket tls state inputEnded reader declared
+              (written + bytes.size)
+
+/-- Write an unknown-length source with chunked transfer coding. Every nonempty pulled piece is
+its own wire chunk, and the empty final chunk follows the source's end. -/
+private partial def writeChunkedBodySource (config : Config) (deadlineAt : Option Nat)
+    (socket : TCP.Socket.Client) (tls : Option Tls.Session)
+    (state : IO.Ref Http.Engine.State) (inputEnded : IO.Ref Bool)
+    (reader : Http.BodyReader) : IO (Except Error Unit) := do
+  match ← nextBodyRead reader with
+  | .error error => pure (.error error)
+  | .ok .end =>
+      writeTransport config deadlineAt socket tls state inputEnded #[Http.Engine.chunkTerminator]
+  | .ok (.error detail) =>
+      pure (.error (.sendFailed s!"the request body source failed: {detail}"))
+  | .ok (.piece bytes) =>
+      if bytes.isEmpty then
+        writeChunkedBodySource config deadlineAt socket tls state inputEnded reader
+      else
+        match ← writeTransport config deadlineAt socket tls state inputEnded
+            #[Http.Engine.chunkSizeLine bytes.size, bytes, crlf] with
+        | .error error => pure (.error error)
+        | .ok () => writeChunkedBodySource config deadlineAt socket tls state inputEnded reader
+
+/-- Open the source and write it under the framing its declared length selects. -/
+private def writeBodySource (config : Config) (deadlineAt : Option Nat)
+    (socket : TCP.Socket.Client) (tls : Option Tls.Session)
+    (state : IO.Ref Http.Engine.State) (inputEnded : IO.Ref Bool)
+    (source : Http.BodySource) : IO (Except Error Unit) := do
+  match ← openBodySource source with
+  | .error error => pure (.error error)
+  | .ok reader =>
+      match source.length with
+      | some declared =>
+          writeFixedBodySource config deadlineAt socket tls state inputEnded reader declared 0
+      | none =>
+          writeChunkedBodySource config deadlineAt socket tls state inputEnded reader
+
 /-- Adopt one engine transition: remember its state and queue its actions in order. -/
 private def adopt (exchange : Exchange) (transition : Http.Engine.Transition) : IO Unit := do
   exchange.state.set transition.state
@@ -840,8 +923,13 @@ private def openCarrier (config : Config) (request : Request) (deadlineAt : Opti
                     inputEnded, closeNote, state })
 
 /-- Write an already-started exchange's request actions over the carrier and return the live
-exchange. The caller holds the carrier's exchange reservation and has heard no signal yet. -/
-private def startFrom (connection : Connection)
+exchange. The caller holds the carrier's exchange reservation and has heard no signal yet.
+
+A whole-body request keeps its established single write set. A source-backed request writes the
+rendered head first, then pulls the request's own source and writes each piece as it arrives; an
+unknown-length source is framed as one wire chunk per nonempty piece, and a known-length source is
+written raw under its declared count. -/
+private def startFrom (connection : Connection) (request : Request)
     (connectionMode : Http.Wire.ConnectionMode) (deadlineAt : Option Nat)
     (start : Http.Engine.Transition) (state : IO.Ref Http.Engine.State) :
     IO (Except Error Exchange) := do
@@ -850,14 +938,29 @@ private def startFrom (connection : Connection)
       connection.releaseClaim
       return .error error
   | none => pure ()
-  let requestBytes := start.actions.filterMap fun action =>
-    match action with
-    | .writeRequestHead bytes => some bytes
-    | .writeRequestBody bytes =>
-        if bytes.isEmpty then none else some bytes
-    | _ => none
-  match ← writeTransport connection.config deadlineAt connection.socket connection.tls state
-      connection.inputEnded requestBytes with
+  let writeRequest : IO (Except Error Unit) := do
+    match request.bodySource with
+    | none =>
+        let requestBytes := start.actions.filterMap fun action =>
+          match action with
+          | .writeRequestHead bytes => some bytes
+          | .writeRequestBody bytes =>
+              if bytes.isEmpty then none else some bytes
+          | _ => none
+        writeTransport connection.config deadlineAt connection.socket connection.tls state
+          connection.inputEnded requestBytes
+    | some source =>
+        let headBytes := start.actions.filterMap fun action =>
+          match action with
+          | .writeRequestHead bytes => some bytes
+          | _ => none
+        match ← writeTransport connection.config deadlineAt connection.socket connection.tls state
+            connection.inputEnded headBytes with
+        | .error error => pure (.error error)
+        | .ok () =>
+            writeBodySource connection.config deadlineAt connection.socket connection.tls state
+              connection.inputEnded source
+  match ← writeRequest with
   | .error error => do
       closeConnection connection
       connection.releaseClaim
@@ -917,7 +1020,7 @@ def Connection.start (connection : Connection) (request : Request)
           return .error (.exchange (errorOfFailure failure))
       | none => do
           let state ← IO.mkRef start.state
-          match ← startFrom connection connectionMode deadlineAt start state with
+          match ← startFrom connection request connectionMode deadlineAt start state with
           | .error error => pure (.error (.exchange error))
           | .ok exchange => pure (.ok exchange)
 
@@ -946,7 +1049,7 @@ def exchange (config : Config) (request : Request) : IO (Except Error Exchange) 
           | .error error => return .error error
           | .ok connection => do
               reserveFresh connection
-              startFrom connection .closing deadlineAt start state
+              startFrom connection request .closing deadlineAt start state
 
 /-- Deliver the next response increment, or `none` once the exchange has completed, failed, or been
 stopped by a deadline or cancellation signal.
@@ -998,7 +1101,7 @@ def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
             exchange.finished.set true
             outcome := .error (errorOfFailure failure)
             done := true
-        | .writeRequestHead _ | .writeRequestBody _ =>
+        | .writeRequestHead _ | .writeRequestBody _ | .writeRequestBodySource _ =>
             throw (IO.userError "Http.Engine.step emitted a request-write action after start")
     | none =>
         if ← exchange.finished.get then

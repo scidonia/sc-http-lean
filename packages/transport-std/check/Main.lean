@@ -85,6 +85,18 @@ def checkEqBytes (failures : Failures) (check : String)
     fail failures check s!"expected {describeBytes expected}, got {describeBytes actual}"
     pure false
 
+def describeBytesArray (pieces : Array ByteArray) : String :=
+  "[" ++ String.intercalate "; " (pieces.toList.map describeBytes) ++ "]"
+
+def checkEqBytesArray (failures : Failures) (check : String)
+    (expected actual : Array ByteArray) : IO Bool :=
+  if expected == actual then
+    pure true
+  else do
+    fail failures check
+      s!"expected {describeBytesArray expected}, got {describeBytesArray actual}"
+    pure false
+
 /-- Run one case and print exactly one line: its name on success, or its name and the failed
 checks on failure. -/
 def runCase (name : String) (body : Failures → IO Bool) : IO Bool := do
@@ -246,11 +258,19 @@ structure PeerRequest where
   /-- The complete request head exactly as the peer received it. -/
   head : ByteArray
 
+/-- One request-body chunk the peer parsed: its carrier, its chunk ordinal, and its payload. -/
+structure PeerChunk where
+  accept : Nat
+  ordinal : Nat
+  bytes : ByteArray
+
 structure PeerReport where
   /-- The accepted carriers, in accept order. -/
   accepts : Array Nat
   /-- The complete request heads the peer received, in arrival order. -/
   requests : Array PeerRequest
+  /-- The request-body chunks the peer parsed, in arrival order. -/
+  chunks : Array PeerChunk
   /-- Every byte count the peer reported, keyed by accepted carrier. -/
   bytes : Array (Nat × Nat)
   /-- Whether the peer announced that its controlled pause is in effect. -/
@@ -282,6 +302,7 @@ def parseHex (text : String) : Option ByteArray :=
 inductive PeerRow where
   | accept (id : Nat)
   | request (request : PeerRequest)
+  | chunk (chunk : PeerChunk)
   | bytes (accept : Nat) (count : Nat)
   | ready
   | settled
@@ -298,6 +319,14 @@ def parsePeerRow (row : String) : PeerRow :=
       | some accept, some ordinal, some byteCount, some head =>
           if head.size == byteCount && !head.isEmpty then
             .request { accept, ordinal, head }
+          else
+            .malformed row
+      | _, _, _, _ => .malformed row
+  | ["CHUNK", accept, ordinal, byteCount, hex] =>
+      match accept.toNat?, ordinal.toNat?, byteCount.toNat?, parseHex hex with
+      | some accept, some ordinal, some byteCount, some bytes =>
+          if bytes.size == byteCount then
+            .chunk { accept, ordinal, bytes }
           else
             .malformed row
       | _, _, _, _ => .malformed row
@@ -321,6 +350,10 @@ def parseReport (rows : Array String) : PeerReport × Array String :=
     match parsePeerRow row with
     | .request request => some request
     | _ => none
+  let chunks := rows.filterMap fun row =>
+    match parsePeerRow row with
+    | .chunk chunk => some chunk
+    | _ => none
   let bytes := rows.filterMap fun row =>
     match parsePeerRow row with
     | .bytes accept count => some (accept, count)
@@ -337,7 +370,7 @@ def parseReport (rows : Array String) : PeerReport × Array String :=
     match parsePeerRow row with
     | .malformed _ => true
     | _ => false
-  ({ accepts, requests, bytes, ready, settled }, malformed)
+  ({ accepts, requests, chunks, bytes, ready, settled }, malformed)
 
 structure ReportPeer where
   port : Nat
@@ -436,6 +469,31 @@ def checkPeerReport (failures : Failures) (report : PeerReport) (malformed : Arr
 
 def fixedBody : ByteArray := ByteArray.mk #[0x00, 0x01, 0xFF, 0x6F, 0x6B]
 def echoBody : ByteArray := ByteArray.mk #[0x00, 0x0A, 0xFE, 0x42]
+
+/-- Three distinct 2048-byte upload pieces, so the 6144-byte total exceeds 4 KiB while each
+piece stays within 4 KiB and an unknown-length source must frame one wire chunk per piece. -/
+def uploadPieces : Array ByteArray :=
+  #[ByteArray.mk (Array.ofFn (fun (_ : Fin 2048) => (0x11 : UInt8))),
+    ByteArray.mk (Array.ofFn (fun (_ : Fin 2048) => (0x22 : UInt8))),
+    ByteArray.mk (Array.ofFn (fun (_ : Fin 2048) => (0x33 : UInt8)))]
+
+/-- An unknown-length source that starts a fresh cursor at piece zero each time it is opened. -/
+def uploadSource : BodySource :=
+  { length := none
+    openReader := do
+      let cursor ← IO.mkRef (0 : Nat)
+      pure { next := do
+        let index ← cursor.get
+        match uploadPieces[index]? with
+        | some piece =>
+            cursor.set (index + 1)
+            pure (.piece piece)
+        | none => pure .end } }
+
+def uploadRequest (port : Nat) : Request :=
+  { method := .post
+    url := { scheme := "http", host := "127.0.0.1", port := some port, path := "/upload" }
+    bodySource := some uploadSource }
 def closeBody : ByteArray := "close-delimited".toUTF8
 
 def checkNormal (executable : String) : IO Bool :=
@@ -573,6 +631,47 @@ def checkEcho (executable : String) : IO Bool :=
                         (lastIsComplete events)
                       pure (status && length && body && completed)
 
+/-- An unknown-length body source larger than 4 KiB is written as one HTTP chunk per nonempty
+source piece. The peer parses the request's chunked framing and reports each payload, so the check
+binds the actual wire chunk boundaries to the source's pieces rather than to the request value. -/
+def checkStreamingUpload (executable : String) : IO Bool :=
+  runCase "streaming upload: each source piece is one peer-observed chunk" fun failures =>
+    withReportPeer failures executable "stream" fun peer => do
+      match ← exchange {} (uploadRequest peer.port) with
+      | .error error => do
+          fail failures "the exchange returns a response" (toString error)
+          abandonCarrierCase
+      | .ok stream => do
+          let responseOk ←
+            match ← collect stream with
+            | .error error => do
+                fail failures "the event stream completes" (toString error)
+                pure false
+            | .ok events => do
+                let body ← checkEqBytes failures "the response body arrives"
+                  "ok".toUTF8 (bodyBytes events)
+                let completed ← checkTrue failures "complete is the last event"
+                  (lastIsComplete events)
+                pure (body && completed)
+          let (report, malformed, exitCode) ← finishReportPeer peer false
+          let exited ← checkEq failures "the peer exits successfully" 0 exitCode
+          let parsed ← checkTrue failures "every peer report row is well formed"
+            malformed.isEmpty
+          let settled ← checkTrue failures "the peer completed its report" report.settled
+          let oneRequest ← checkEq failures "the peer saw one request"
+            1 report.requests.size
+          let count ← checkEq failures "one chunk per nonempty source piece"
+            uploadPieces.size report.chunks.size
+          let payloads ← checkEqBytesArray failures
+            "the chunk payloads are the source pieces exactly and in order"
+            uploadPieces (report.chunks.map (fun chunk => chunk.bytes))
+          let bindings ← checkEq failures
+            "each chunk belongs to the one carrier, in order"
+            ((List.range uploadPieces.size).toArray.map (fun index => (1, index + 1)))
+            (report.chunks.map (fun chunk => (chunk.accept, chunk.ordinal)))
+          pure (responseOk && exited && parsed && settled && oneRequest && count
+            && payloads && bindings)
+
 def checkHead (executable : String) : IO Bool :=
   runCase "HEAD" fun failures =>
     withPeer failures executable "head" fun port => do
@@ -679,6 +778,210 @@ def reportedRequestLine (request : PeerRequest) : String :=
   match (reportedHeadText request).splitOn "\r\n" with
   | line :: _ => line
   | [] => ""
+
+/-! ## Declared-length request body sources
+
+A known-length source promises a byte count in `Content-Length` and supplies pieces until it
+ends. The peer reports the raw head it received and every byte it read from the carrier through
+EOF, so the body count is the carrier total minus that head. A source whose pieces end short or
+exceed the declared count is refused by the adapter, and the peer report shows what actually
+reached the wire.
+
+The overlong case first drives the same declared-length peer with a raw local control client that
+sends the declared five bytes and then two more. That control proves the peer's received-count and
+excess reading detect an overrun at all; the adapter's own source is then run against a fresh peer
+instance and must show no overrun. The peer answers a request that declares no body as soon as its
+head arrives, so an adapter that ignores a body source still completes instead of waiting for a
+response the peer would otherwise send only after an EOF. -/
+
+/-- The pieces of a source that declares five body bytes but supplies only three: two bytes, then
+one, then its end. -/
+def shortPieces : Array ByteArray :=
+  #[ByteArray.mk #[0x41, 0x00], ByteArray.mk #[0xFF]]
+
+/-- The pieces of a source that declares five body bytes but supplies seven: one five-byte piece
+that fits the declaration, then a two-byte piece that does not. -/
+def overlongPieces : Array ByteArray :=
+  #[ByteArray.mk #[0x41, 0x00, 0xFF, 0x42, 0x43], ByteArray.mk #[0xDE, 0xAD]]
+
+/-- A known-length source over fixed pieces that counts every body byte it supplies. Each
+`openReader` starts a fresh cursor at piece zero, and the counter is shared with the check so the
+bytes the source actually yielded can be compared with the bytes the peer actually read. -/
+def countedSource (pieces : Array ByteArray) (declared : Nat) (yielded : IO.Ref Nat) :
+    BodySource :=
+  { length := some declared
+    openReader := do
+      let cursor ← IO.mkRef (0 : Nat)
+      pure { next := do
+        let index ← cursor.get
+        match pieces[index]? with
+        | some piece =>
+            cursor.set (index + 1)
+            yielded.modify (fun total => total + piece.size)
+            pure (.piece piece)
+        | none => pure .end } }
+
+/-- One POST request carrying a counted body source at the loopback peer's port. -/
+def sourceRequest (port : Nat) (path : String) (source : BodySource) : Request :=
+  { method := .post
+    url := { scheme := "http", host := "127.0.0.1", port := some port, path }
+    bodySource := some source }
+
+/-- The `Content-Length` value of one request head the peer reported. -/
+def reportedContentLength (request : PeerRequest) : Option Nat :=
+  match requestHeadValues (reportedHeadText request) "content-length" with
+  | [value] => value.toNat?
+  | _ => none
+
+/-- The body byte count the peer reported for one request: the carrier's received total minus the
+request head the peer also reported. -/
+def reportedBodyCount (report : PeerReport) (request : PeerRequest) : Option Nat :=
+  match report.bytes.findSome? (fun entry =>
+      if entry.1 == request.accept then some entry else none) with
+  | some (_, total) => some (total - request.head.size)
+  | none => none
+
+/-- Body bytes the peer received beyond the head's declared count, or zero when the body is short
+or exactly the declared count. -/
+def excessOverDeclared (declared body : Nat) : Nat :=
+  if declared < body then body - declared else 0
+
+/-- Run the package peer in its raw local control-client mode against one declared-length peer.
+The client writes a request that declares five body bytes and then sends seven, ending the write
+side so the peer observes EOF; it reports no bytes of its own. -/
+def runControlClient (executable : String) (port : Nat) : IO Bool := do
+  let child ← IO.Process.spawn {
+    cmd := executable
+    args := #["control-client", toString port]
+    stdin := .null
+    stdout := .null
+    stderr := .inherit }
+  let exitCode ← child.wait
+  pure (exitCode == 0)
+
+/-- Assert the one-request declared-length peer report shared by the declared-length cases: the
+peer exited, every row parsed, it settled, one carrier accepted exactly one request bound to it,
+the observed head carries the declared `Content-Length`, and a `BYTES` row arrived. Returns
+whether those held and the body byte count the report implies. -/
+def checkLengthReport (failures : Failures) (report : PeerReport) (malformed : Array String)
+    (exitCode : UInt32) (declared : Nat) : IO (Bool × Option Nat) := do
+  let exited ← checkEq failures "the peer exits successfully" 0 exitCode
+  let parsed ← checkTrue failures "every peer report row is well formed" malformed.isEmpty
+  let settled ← checkTrue failures "the peer completed its report" report.settled
+  let accepted ← checkEq failures "the peer accepted the carrier" #[1] report.accepts
+  let oneRequest ← checkEq failures "the peer saw one request" 1 report.requests.size
+  let bound ← checkEq failures "the request is bound to the carrier it arrived on"
+    #[(1, 1)] (report.requests.map fun request => (request.accept, request.ordinal))
+  match report.requests[0]? with
+  | none => do
+      fail failures "the peer reported the request head" "no request row arrived"
+      pure (false, none)
+  | some request => do
+      let contentLength ← checkEq failures "the peer read the declared Content-Length"
+        (some declared) (reportedContentLength request)
+      let body := reportedBodyCount report request
+      let bodyReported ← checkTrue failures
+        "the peer reported the carrier's received byte count" body.isSome
+      pure (exited && parsed && settled && accepted && oneRequest && bound && contentLength
+        && bodyReported, body)
+
+/-- A known-length source that ends after fewer bytes than it declared is refused before the peer
+can wait for the missing bytes, and the peer's receipt through EOF shows exactly the bytes the
+source supplied. An adapter that instead ignores the source and writes an empty-bodied request
+still receives the peer's response, so the mismatch is the typed failure rather than a stalled
+read. -/
+def checkShortBodySource (executable : String) : IO Bool :=
+  runCase "request body source: a short source is refused with the peer at EOF" fun failures => do
+    let yielded ← IO.mkRef (0 : Nat)
+    withReportPeer failures executable "length" fun peer => do
+      let source := countedSource shortPieces 5 yielded
+      match ← exchange {} (sourceRequest peer.port "/short" source) with
+      | .error (.sendFailed _) => do
+          let (report, malformed, exitCode) ← finishReportPeer peer false
+          let sourceTotal ← yielded.get
+          let supplied ← checkEq failures "the source supplied the bytes it actually had" 3 sourceTotal
+          let (reportOk, body?) ← checkLengthReport failures report malformed exitCode 5
+          let bodyOk ←
+            match body? with
+            | some body => do
+                let received ← checkEq failures
+                  "the peer's body count is the source's actual total" sourceTotal body
+                let short ← checkTrue failures
+                  "the peer's body count is short of the declared length" (decide (body < 5))
+                pure (received && short)
+            | none => pure false
+          pure (supplied && reportOk && bodyOk)
+      | .error error => do
+          fail failures "the adapter reports a typed send failure" (toString error)
+          abandonCarrierCase
+      | .ok stream => do
+          -- The peer answered the empty-bodied request, so this exchange completes and the typed
+          -- failure is what records the mismatch instead of a stalled read.
+          let _ ←
+            match ← collect stream with
+            | .error error => fail failures "the exchange completes" (toString error)
+            | .ok _ => pure ()
+          let _ ← finishReportPeer peer false
+          fail failures "the adapter reports a typed send failure"
+            "the exchange succeeded with a short body source"
+          pure false
+
+/-- An overlong source is refused at the piece that would pass its declared count, so the peer
+receives exactly the declared bytes and sees no overrun. A raw local control client first sends
+the same declared count with two extra body bytes to the same peer mode, proving the peer's
+report distinguishes an overrun from an exact body. An adapter that ignores the source instead
+gets the same peer's response, so its mismatch is the typed failure rather than a stalled read. -/
+def checkOverlongBodySource (executable : String) : IO Bool :=
+  runCase "request body source: an overlong piece is refused before it reaches the peer"
+    fun failures => do
+    let controlOk ← withReportPeer failures executable "length" fun peer => do
+      let clientOk ← runControlClient executable peer.port
+      let clientDone ← checkTrue failures "the raw control client completed" clientOk
+      let (report, malformed, exitCode) ← finishReportPeer peer false
+      let (reportOk, body?) ← checkLengthReport failures report malformed exitCode 5
+      let controlBodyOk ←
+        match body? with
+        | some body => do
+            let received ← checkEq failures "the overrun control's received body count" 7 body
+            let excess ← checkEq failures
+              "the overrun control's excess over the declared count" 2 (excessOverDeclared 5 body)
+            pure (received && excess)
+        | none => pure false
+      pure (clientDone && reportOk && controlBodyOk)
+    let adapterOk ← withReportPeer failures executable "length" fun peer => do
+      let yielded ← IO.mkRef (0 : Nat)
+      let source := countedSource overlongPieces 5 yielded
+      match ← exchange {} (sourceRequest peer.port "/overlong" source) with
+      | .error (.sendFailed _) => do
+          let (report, malformed, exitCode) ← finishReportPeer peer false
+          let sourceTotal ← yielded.get
+          let supplied ← checkEq failures "the source supplied both pieces before the refusal"
+            7 sourceTotal
+          let (reportOk, body?) ← checkLengthReport failures report malformed exitCode 5
+          let bodyOk ←
+            match body? with
+            | some body => do
+                let received ← checkEq failures
+                  "the peer received exactly the declared body bytes" 5 body
+                let excess ← checkEq failures "the peer saw no overrun" 0 (excessOverDeclared 5 body)
+                pure (received && excess)
+            | none => pure false
+          pure (supplied && reportOk && bodyOk)
+      | .error error => do
+          fail failures "the adapter reports a typed send failure" (toString error)
+          abandonCarrierCase
+      | .ok stream => do
+          -- The peer answered the empty-bodied request, so this exchange completes and the typed
+          -- failure is what records the mismatch instead of a stalled read.
+          let _ ←
+            match ← collect stream with
+            | .error error => fail failures "the exchange completes" (toString error)
+            | .ok _ => pure ()
+          let _ ← finishReportPeer peer false
+          fail failures "the adapter reports a typed send failure"
+            "the exchange succeeded with an overlong body source"
+          pure false
+    pure (controlOk && adapterOk)
 
 /-! ## Close outcomes
 
@@ -1328,6 +1631,9 @@ def run (args : List String) : IO UInt32 := do
     ok := (← checkChunked peerExecutable) && ok
     ok := (← checkCloseDelimited peerExecutable) && ok
     ok := (← checkEcho peerExecutable) && ok
+    ok := (← checkStreamingUpload peerExecutable) && ok
+    ok := (← checkShortBodySource peerExecutable) && ok
+    ok := (← checkOverlongBodySource peerExecutable) && ok
     ok := (← checkHead peerExecutable) && ok
     ok := (← checkConnectionClose peerExecutable) && ok
     ok := (← checkReusableSecondExchange peerExecutable) && ok

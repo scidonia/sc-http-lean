@@ -37,6 +37,9 @@ cancellation failures carry the adapter's abstract signals. -/
 inductive Failure where
   /-- The response decoder refused the bytes it read. -/
   | wire (error : WireError)
+  /-- The request itself cannot be written: it names both whole-body bytes and a body source, so
+  neither body form can be chosen without silently discarding the other. Nothing was written. -/
+  | invalidRequestBody (detail : String)
   /-- The adapter reported that the deadline passed. -/
   | deadlineExpired
   /-- The adapter reported that the exchange was cancelled. -/
@@ -47,8 +50,14 @@ deriving Repr, BEq, DecidableEq
 inductive Action where
   /-- Write the rendered request head. Emitted exactly once, by `start`. -/
   | writeRequestHead (bytes : ByteArray)
-  /-- Write the request body. Emitted exactly once, by `start`, even when it is empty. -/
+  /-- Write the whole request body. Emitted exactly once, by `start`, even when it is empty, for
+  a request that carries no body source. -/
   | writeRequestBody (bytes : ByteArray)
+  /-- Write a request body pulled from the request's own source, one piece at a time. Emitted
+  exactly once, by `start`, for a source-backed request, instead of `writeRequestBody`. The
+  declared length is the source's own metadata: equality of this action compares that metadata
+  only, never the source or its pieces, which a transport checks separately. -/
+  | writeRequestBodySource (declaredLength : Option Nat)
   /-- Deliver the newly parsed final response head, exactly once. -/
   | responseHead (head : ResponseHead)
   /-- Deliver one nonempty body chunk as it arrived. -/
@@ -105,12 +114,40 @@ structure Transition where
 
 /-! ## Shared observations -/
 
+/-- The request-body write action `start` emits for `request`: the whole-body form when no source
+is present, and the source marker otherwise. The caller must first establish that the request's two
+body forms do not conflict, which `Request.bodyConflict?` reports. -/
+def requestBodyAction (request : Request) : Action :=
+  match request.bodySource with
+  | some source => .writeRequestBodySource source.length
+  | none => .writeRequestBody request.body
+
 /-- The request-write actions in an action trace. -/
 def requestWrites (actions : Array Action) : Array Action :=
   actions.filter fun action =>
     match action with
-    | .writeRequestHead _ | .writeRequestBody _ => true
+    | .writeRequestHead _ | .writeRequestBody _ | .writeRequestBodySource _ => true
     | _ => false
+
+/-- One lowercase hexadecimal digit. -/
+private def hexDigitChar (n : Nat) : Char :=
+  if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
+
+/-- A decimal count as lowercase hexadecimal digits, most significant first. -/
+private def hexDigits (n : Nat) : List Char :=
+  let rec go (n : Nat) (acc : List Char) : List Char :=
+    if n < 16 then hexDigitChar n :: acc
+    else go (n / 16) (hexDigitChar (n % 16) :: acc)
+  go n []
+
+/-- The size line of one HTTP chunk: its lowercase hexadecimal byte count and CRLF. A transport
+writing an unknown-length source emits this before each nonempty piece. -/
+def chunkSizeLine (size : Nat) : ByteArray :=
+  String.toUTF8 (String.ofList (hexDigits size) ++ "\r\n")
+
+/-- The empty final chunk that ends a chunked request body. -/
+def chunkTerminator : ByteArray :=
+  String.toUTF8 "0\r\n\r\n"
 
 /-- The body chunks in an action trace. -/
 def bodyChunks (actions : Array Action) : Array ByteArray :=
@@ -293,23 +330,36 @@ private def eofTransition (state : State) : Transition :=
 /-! ## The public entry points -/
 
 /-- Start one exchange: render the request head with the chosen connection mode, emit it followed
-by the request body exactly once, and begin receiving the response. The mode defaults to closing,
-so a caller that names no mode keeps its one-exchange-per-connection behaviour. On a render refusal
-the exchange starts failed and emits only the failure. -/
+by exactly one request-body write, and begin receiving the response. The mode defaults to closing,
+so a caller that names no mode keeps its one-exchange-per-connection behaviour.
+
+A request that carries both whole-body bytes and a body source is refused first, with
+`Failure.invalidRequestBody`, before the head is rendered and before any write action is emitted,
+so neither body form can silently win. On a render refusal the exchange starts failed and emits
+only the failure. A source-backed request emits `writeRequestBodySource` instead of
+`writeRequestBody`; the transport pulls the pieces from the request's own source. -/
 def start (limits : Limits) (request : Request) (connection : ConnectionMode := .closing) :
     Transition :=
-  match renderRequestHead request connection with
-  | .error error =>
+  match request.bodyConflict? with
+  | some detail =>
       { state :=
           { limits := limits
             decoder := DecoderState.initialFor request.method
-            mode := .failed (.wire error) }
-        actions := #[.fail (.wire error)] }
-  | .ok head =>
-      { state :=
-          { limits := limits
-            decoder := DecoderState.initialFor request.method }
-        actions := #[.writeRequestHead head, .writeRequestBody request.body] }
+            mode := .failed (.invalidRequestBody detail) }
+        actions := #[.fail (.invalidRequestBody detail)] }
+  | none =>
+      match renderRequestHead request connection with
+      | .error error =>
+          { state :=
+              { limits := limits
+                decoder := DecoderState.initialFor request.method
+                mode := .failed (.wire error) }
+            actions := #[.fail (.wire error)] }
+      | .ok head =>
+          { state :=
+              { limits := limits
+                decoder := DecoderState.initialFor request.method }
+            actions := #[.writeRequestHead head, requestBodyAction request] }
 
 /-- One exchange transition. A completed exchange absorbs later input: empty bytes and the
 signals emit nothing, and nonempty bytes yield the typed trailing-byte failure without repeating
@@ -538,17 +588,25 @@ theorem no_body_bytes_after_completion (state : State) (input : Input) :
 
 /-- Request bytes emitted once.
 
-A successfully rendered request's head and body actions occur exactly once, at `start`, and no
-step emits a request-write action. -/
+An exclusive, successfully rendered request's head and one body write action occur exactly once,
+at `start`, and no step emits a request-write action. The body write is the whole-body form for a
+request without a source and the source marker otherwise. -/
 theorem request_bytes_emitted_once
     (limits : Limits) (request : Request) (head : ByteArray)
-    (rendered : Http.Wire.renderRequestHead request = .ok head) :
+    (rendered : Http.Wire.renderRequestHead request = .ok head)
+    (exclusive : request.bodyConflict? = none) :
     requestWrites (start limits request).actions =
-      #[.writeRequestHead head, .writeRequestBody request.body] ∧
+      #[.writeRequestHead head, requestBodyAction request] ∧
     ∀ (state : State) (input : Input),
       requestWrites (step state input).actions = #[] := by
   constructor
-  · simp [start, rendered, requestWrites]
+  · cases hsource : request.bodySource with
+    | none =>
+        have hconflict : request.bodyConflict? = none := by
+          simp [Request.bodyConflict?, hsource]
+        simp [start, rendered, requestWrites, requestBodyAction, hsource, hconflict]
+    | some source =>
+        simp [start, rendered, requestWrites, requestBodyAction, hsource, exclusive]
   · intro state input
     cases hm : state.mode with
     | complete =>
@@ -634,7 +692,9 @@ theorem retained_state_is_bounded (limits : Limits) (request : Request) :
       retainedStateWithin limits (step state input).state := by
   constructor
   · unfold start
-    split <;> simp [retainedStateWithin, retainedOctets, DecoderState.initialFor]
+    split
+    · simp [retainedStateWithin, retainedOctets, DecoderState.initialFor]
+    · split <;> simp [retainedStateWithin, retainedOctets, DecoderState.initialFor]
   · intro state input h
     unfold retainedStateWithin at h
     obtain ⟨hlim, hhead, hret, hcount, hfield, htotal⟩ := h

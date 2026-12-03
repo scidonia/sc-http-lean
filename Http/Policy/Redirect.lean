@@ -129,10 +129,14 @@ private def nextRequest (request : Request) (status : Status) (destination : Url
     else if dropsBody then Method.get
     else request.method
   let body := if dropsBody then ByteArray.empty else request.body
+  -- A source is the body's incremental form, so it is preserved exactly when the body is and
+  -- cleared when the body is dropped; the next attempt opens a fresh cursor over it.
+  let bodySource := if dropsBody then none else request.bodySource
   let headers := if dropsBody then withoutFraming request.headers else request.headers
   let headers := if crossOrigin then withoutCredentials headers else headers
   let headers := withoutHost headers
-  { method := method, url := destination, headers := headers, body := body }
+  { method := method, url := destination, headers := headers, body := body
+    bodySource := bodySource }
 
 /-- Decide whether to follow a response's redirect. The status is classified first, so an
 unsupported 3xx reports the status rather than the hop count; a followable status is then

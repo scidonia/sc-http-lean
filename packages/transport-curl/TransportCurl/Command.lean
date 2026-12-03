@@ -82,11 +82,18 @@ private def validateHeader (header : Header) : Except Error Unit :=
   | .error (.controlInValue name) =>
     .error (.invalidRequest s!"header {name} carries a control character in its value")
 
-/-- Everything this engine refuses before starting a process: an unrenderable URL, a HEAD
+/-- Everything this engine refuses before starting a process: an unrenderable URL, a request that
+names two body forms, an incremental body source this whole-response engine cannot stage, a HEAD
 request with a body, a header that fails its re-check, and a chunked request body, which curl is
 not told to encode. -/
 def validate (request : Request) : Except Error Unit := do
   validateUrl request.url
+  match request.bodyConflict? with
+  | some detail => throw (.invalidRequest detail)
+  | none => pure ()
+  if request.bodySource.isSome then
+    throw (.invalidRequest
+      "the curl engine cannot carry an incremental request body source; use a native transport")
   if request.method == .head && request.body.size > 0 then
     throw (.invalidRequest "a HEAD request carries no body")
   for header in request.headers do

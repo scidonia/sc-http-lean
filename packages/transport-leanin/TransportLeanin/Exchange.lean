@@ -690,6 +690,8 @@ private partial def Stream.pull (stream : Stream) :
         | .writeRequestHead bytes | .writeRequestBody bytes =>
             stream.connection.link.write stream.controls bytes
             Stream.pull stream
+        | .writeRequestBodySource _ =>
+            throw (.sendFailed "the request body source action appeared after the request write")
     | none =>
         let state ← liftIO stream.engine.get
         let observation ← stream.connection.link.read stream.controls ()
@@ -723,8 +725,8 @@ private def portFor (url : Url) (fallback : Nat) : Except Error UInt16 :=
     else
       .ok (UInt16.ofNat port)
 
-/-- The request actions `Engine.start` emits, with an empty body write omitted. A render refusal
-is returned before any socket is made. -/
+/-- The request actions `Engine.start` emits, with an empty body write omitted and a source
+marker left for the caller to stream. A render refusal is returned before any socket is made. -/
 private def requestBytes (start : Http.Engine.Transition) : Except Error (Array ByteArray) :=
   match start.actions.findSome? (fun action =>
       match action with
@@ -736,7 +738,79 @@ private def requestBytes (start : Http.Engine.Transition) : Except Error (Array 
         match action with
         | .writeRequestHead bytes => some bytes
         | .writeRequestBody bytes => if bytes.isEmpty then none else some bytes
+        | .writeRequestBodySource _ => none
         | _ => none)
+
+/-- One CRLF, written after a chunk's data. -/
+private def crlf : ByteArray := String.toUTF8 "\r\n"
+
+/-- Open a request body source, keeping an IO failure as the typed write failure it is. -/
+private def openBodySource (source : Http.BodySource) : IO (Except Error Http.BodyReader) := do
+  try
+    pure (.ok (← source.openReader))
+  catch e =>
+    pure (.error (.sendFailed s!"opening the request body source: {e}"))
+
+/-- Pull one observation from a request body cursor, keeping an IO failure typed. -/
+private def nextBodyRead (reader : Http.BodyReader) : IO (Except Error Http.BodyRead) := do
+  try
+    pure (.ok (← reader.next))
+  catch e =>
+    pure (.error (.sendFailed s!"reading the request body source: {e}"))
+
+/-- Write a known-length source raw, one pulled piece at a time. The running total is checked
+before each piece, so the carrier never carries more bytes than `Content-Length` promised, and
+the source's end is checked against the declared count, so a short source fails instead of leaving
+the peer waiting. -/
+private partial def writeFixedBodySource (link : Link) (controls : Controls)
+    (reader : Http.BodyReader) (declared written : Nat) : EA Unit := do
+  match ← liftIO (nextBodyRead reader) with
+  | .error error => throw error
+  | .ok .end =>
+      if written == declared then
+        pure ()
+      else
+        throw (.sendFailed
+          s!"the request body source ended after {written} of {declared} declared bytes")
+  | .ok (.error detail) =>
+      throw (.sendFailed s!"the request body source failed: {detail}")
+  | .ok (.piece bytes) =>
+      if bytes.isEmpty then
+        writeFixedBodySource link controls reader declared written
+      else if written + bytes.size > declared then
+        throw (.sendFailed
+          s!"the request body source supplied more than its declared {declared} bytes")
+      else do
+        link.write controls bytes
+        writeFixedBodySource link controls reader declared (written + bytes.size)
+
+/-- Write an unknown-length source with chunked transfer coding. Every nonempty pulled piece is
+its own wire chunk, and the empty final chunk follows the source's end. -/
+private partial def writeChunkedBodySource (link : Link) (controls : Controls)
+    (reader : Http.BodyReader) : EA Unit := do
+  match ← liftIO (nextBodyRead reader) with
+  | .error error => throw error
+  | .ok .end => link.write controls Http.Engine.chunkTerminator
+  | .ok (.error detail) =>
+      throw (.sendFailed s!"the request body source failed: {detail}")
+  | .ok (.piece bytes) =>
+      if bytes.isEmpty then
+        writeChunkedBodySource link controls reader
+      else do
+        link.write controls (Http.Engine.chunkSizeLine bytes.size)
+        link.write controls bytes
+        link.write controls crlf
+        writeChunkedBodySource link controls reader
+
+/-- Open the source and write it under the framing its declared length selects. -/
+private def writeBodySource (link : Link) (controls : Controls)
+    (source : Http.BodySource) : EA Unit := do
+  match ← liftIO (openBodySource source) with
+  | .error error => throw error
+  | .ok reader =>
+      match source.length with
+      | some declared => writeFixedBodySource link controls reader declared 0
+      | none => writeChunkedBodySource link controls reader
 
 /-- Pump the engine until the final response head arrives. A head is delivered before any body
 bytes, so the returned stream is positioned at the first piece after it. -/
@@ -755,6 +829,8 @@ private partial def takeResponseHead (stream : Stream) : EA Stream := do
       | .writeRequestHead bytes | .writeRequestBody bytes =>
           stream.connection.link.write stream.controls bytes
           takeResponseHead stream
+      | .writeRequestBodySource _ =>
+          throw (.sendFailed "the request body source action appeared after the request write")
       | _ =>
           throw (.receiveFailed "the engine delivered body pieces before a response head")
   | none =>
@@ -802,6 +878,9 @@ def Connection.start (connection : Connection) (request : Request) (controls : C
       | .ok generation =>
           let writeResult : Except Error Unit ← try
               bytes.forM fun chunk => connection.link.write controls chunk
+              match request.bodySource with
+              | some source => writeBodySource connection.link controls source
+              | none => pure ()
               pure (.ok ())
             catch error => pure (.error error)
           match writeResult with

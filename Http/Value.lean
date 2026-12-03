@@ -5,6 +5,10 @@
   and a `Response` is what it would read back. The adapters own the effects; keeping the exchange
   as data is what lets a request be built and a response be inspected without a network.
 
+  A request body may instead be a `BodySource`, whose `openReader` effect this module only
+  carries. Nothing here opens it: the transport calls it once per exchange attempt and pulls one
+  piece at a time, so a retry or a body-preserving redirect can replay the same request.
+
   Two encoding rules are load-bearing:
 
   * `Url.path` is stored already percent-encoded and `Query.raw` is stored byte-for-byte. A
@@ -445,12 +449,46 @@ end Url
 
 /-! ## Requests, responses, and streamed responses -/
 
-/-- A request as a transport would send it. -/
+/-- One observation from a request body cursor. -/
+inductive BodyRead where
+  /-- Body bytes as the source supplied them. -/
+  | piece (bytes : ByteArray)
+  /-- The source has no more pieces. -/
+  | end
+  /-- The source failed; the detail says why. -/
+  | error (detail : String)
+deriving BEq
+
+/-- A fresh cursor over one request body source. The transport pulls `next` until it reports
+`end` or `error`; a cursor advances only itself. Opening the source again starts a new cursor over
+the same pieces, which is what a retry or a body-preserving redirect needs. -/
+structure BodyReader where
+  /-- The next observation from this cursor. -/
+  next : IO BodyRead
+
+/-- A request body delivered piece by piece instead of as one array, so an upload need not be
+materialised as a whole. `openReader` starts a fresh cursor over the same pieces and is called once
+per exchange attempt; the adapter keeps only the piece it is writing. `length`, when present, is the
+exact total byte count the transport writes in `Content-Length` and validates against the pieces
+it pulls. When it is absent the transport frames the pieces with chunked transfer coding rather
+than inventing a count. `openReader` is an effect the adapter performs; this value only carries
+it. -/
+structure BodySource where
+  /-- The exact total byte count, when the source knows it. -/
+  length : Option Nat := none
+  /-- Open a fresh cursor over the pieces. -/
+  openReader : IO BodyReader
+
+/-- A request as a transport would send it. A request carries exactly one body form: the whole-body
+`body` array, or an incremental `bodySource`. `Request.bodyConflict?` reports a request that
+carries both, and no route writes such a request. -/
 structure Request where
   method : Method := .get
   url : Url
   headers : Array Header := #[]
   body : ByteArray := .empty
+  /-- The incremental alternative to `body`; `none` keeps the whole-body form. -/
+  bodySource : Option BodySource := none
 
 /-- A response as a transport read it. -/
 structure Response where
@@ -475,6 +513,17 @@ inductive StreamPiece where
   | trailers (trailers : Array Header)
 
 namespace Request
+
+/-- Why a request's two body alternatives conflict, or `none` when at most one is present. An
+empty whole-body array alongside a source is the ordinary source form; nonempty bytes alongside a
+source describe two different bodies, so the request is refused rather than letting either form
+silently win. -/
+def bodyConflict? (r : Request) : Option String :=
+  match r.bodySource with
+  | none => none
+  | some _ =>
+      if r.body.isEmpty then none
+      else some "the request carries both whole-body bytes and a body source"
 
 /-- A header's value, matched case-insensitively. -/
 def header? (r : Request) (name : String) : Option String :=

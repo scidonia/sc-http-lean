@@ -8,9 +8,9 @@ decisions, and every exchange opens and closes its own connection. This roadmap 
 decisions into behaviour: a session that drives them, connection reuse in the transports,
 a pool that keeps connections alive, and the one transport check that no fixture reaches.
 
-Deliberately out of scope: content codings, streaming request bodies, curl response
-streaming, native HTTP/2, and any session-level facade beyond the exchange. Those stay as
-the open issues they are.
+Delivered in this pass: opt-in response content coding and incremental request bodies.
+Deliberately out of scope: curl response streaming, native HTTP/2, multipart encoding, and
+any session-level facade beyond the exchange. Those stay as the open issues they are.
 
 ## Decisions
 

@@ -35,38 +35,63 @@ inductive ConnectionMode where
   | keepAlive
 deriving Repr, BEq, DecidableEq
 
-/-- Render an origin-form request head: the request line, one `Host` bound to the URL authority,
-the caller's pass-through fields, one canonical `Content-Length` when the exchange needs one, and
-exactly one `Connection: close` in the closing mode.
+/-- Parse a caller's single `Content-Length` field, when present. Duplicate counts and a count
+that is not ASCII decimal text are refused here; whether the number agrees with the body form is
+the caller's check. -/
+private def callerContentLength? (request : Request) : Except WireError (Option Nat) := do
+  let lengths := headerValues request.headers "content-length"
+  if lengths.size > 1 then
+    throw .duplicateContentLength
+  match lengths[0]? with
+  | none => pure none
+  | some text =>
+    let trimmed := text.trimAscii.toString
+    if !isDecimal trimmed then
+      throw (.invalidContentLength text)
+    else
+      match trimmed.toNat? with
+      | none => throw (.invalidContentLength text)
+      | some declared => pure (some declared)
 
-The connection mode is a rendering parameter, not a byte edit: the closing mode writes the
-generated field, and the keep-alive mode omits it entirely. `Host`, `Content-Length`,
-`Transfer-Encoding`, and `Connection` are managed fields. A caller may name the URL's host and
-port once, and may state the body's byte count once; anything else is a typed refusal rather than
-a silently normalized field. A caller-supplied `Connection` field is managed in both modes and is
-never copied through, so a keep-alive render carries no `Connection` field at all. A request that
-carries `Transfer-Encoding` is refused because this renderer never writes a chunked request body.
+/-- The framing lines a whole-body request needs: its caller count checked against the array's
+byte count, then one canonical `Content-Length` where the request needs one. -/
+private def wholeBodyFraming (request : Request) : Except WireError (Array ByteArray) := do
+  let callerLength? ← callerContentLength? request
+  match callerLength? with
+  | some declared =>
+      if declared != request.body.size then
+        throw (.mismatchedContentLength declared request.body.size)
+  | none => pure ()
+  if request.body.size > 0 || request.method == .post || request.method == .put
+      || request.method == .patch || callerLength?.isSome then
+    pure #[String.toUTF8 s!"Content-Length: {request.body.size}"]
+  else
+    pure #[]
 
-The `Host` authority derived from the URL uses `Url.authorityHost` to bracket colon-bearing host
-text, then appends the decimal port. It is validated through `Header.of? "Host"` before it is
-compared with a caller field or written, so a directly constructed `Url` whose host carries a
-field control character is refused with `.invalidHeader` rather than emitting a second field or
-message.
+/-- The framing lines a source-backed request needs: its declared length as `Content-Length` when
+known, or generated chunked framing when not. A caller count must agree with a known declaration;
+beside an unknown length it conflicts with the chunked framing this renderer would write. -/
+private def sourceBodyFraming (request : Request) (source : BodySource) :
+    Except WireError (Array ByteArray) := do
+  let callerLength? ← callerContentLength? request
+  match source.length with
+  | some declared =>
+      match callerLength? with
+      | some caller =>
+          if caller != declared then
+            throw (.mismatchedContentLength caller declared)
+      | none => pure ()
+      pure #[String.toUTF8 s!"Content-Length: {declared}"]
+  | none =>
+      match callerLength? with
+      | some _ => throw .conflictingFraming
+      | none => pure ()
+      pure #[String.toUTF8 "Transfer-Encoding: chunked"]
 
-A field value is written from its octet carrier: each `Header.value` character leaves as the
-octet of its own code point, never as its UTF-8 encoding, so a value that arrived as a raw
-`0x80` leaves as that same single octet. A field name is ASCII by construction, and the request
-line, `Host`, `Content-Length`, and `Connection` are written from ASCII text.
-
-The target is the complete origin-form target, path plus raw query. A literal `#` is data the
-`Url` preserves, because this type carries a request target rather than a document reference, but
-in a request line it would begin a fragment, which origin-form does not carry. A target
-containing one is therefore refused with `.invalidRequestTarget` carrying the complete target and
-writes no bytes; it is never stripped or percent-encoded, since rewriting the target would send a
-resource the caller did not name. An encoded `%23` is the ordinary data octet `#` and is written
-unchanged. -/
-def renderRequestHead (request : Request) (connection : ConnectionMode := .closing) :
-    Except WireError ByteArray := do
+/-- Render the request line, `Host`, the caller's pass-through fields, and the framing lines the
+body form supplies, then close the head with its connection field. -/
+private def renderHeadWithFraming (request : Request) (connection : ConnectionMode)
+    (framing : Except WireError (Array ByteArray)) : Except WireError ByteArray := do
   if request.url.host.isEmpty then
     throw .emptyHost
   let path := if request.url.path.isEmpty then "/" else request.url.path
@@ -96,24 +121,7 @@ def renderRequestHead (request : Request) (connection : ConnectionMode := .closi
   | none => pure ()
   if request.headers.any (fun h => h.nameEq "transfer-encoding") then
     throw .requestTransferEncoding
-  let lengths := headerValues request.headers "content-length"
-  if lengths.size > 1 then
-    throw .duplicateContentLength
-  let callerLength? ←
-    match lengths[0]? with
-    | none => pure none
-    | some text =>
-      let trimmed := text.trimAscii.toString
-      if !isDecimal trimmed then
-        throw (.invalidContentLength text)
-      else
-        match trimmed.toNat? with
-        | none => throw (.invalidContentLength text)
-        | some declared =>
-          if declared != request.body.size then
-            throw (.mismatchedContentLength declared request.body.size)
-          else
-            pure (some declared)
+  let framing ← framing
   let mut lines : Array ByteArray :=
     #[String.toUTF8 s!"{request.method.toString} {target} HTTP/1.1"]
   lines := lines.push (String.toUTF8 "Host: " ++ fieldValueBytes authority)
@@ -128,9 +136,8 @@ def renderRequestHead (request : Request) (connection : ConnectionMode := .closi
       | .ok () =>
         lines := lines.push
           (header.name.toUTF8 ++ String.toUTF8 ": " ++ fieldValueBytes header.value)
-  if request.body.size > 0 || request.method == .post || request.method == .put
-      || request.method == .patch || callerLength?.isSome then
-    lines := lines.push (String.toUTF8 s!"Content-Length: {request.body.size}")
+  for line in framing do
+    lines := lines.push line
   match connection with
   | .closing => lines := lines.push (String.toUTF8 "Connection: close")
   | .keepAlive => pure ()
@@ -140,6 +147,57 @@ def renderRequestHead (request : Request) (connection : ConnectionMode := .closi
     pieces := pieces.push line
     pieces := pieces.push crlf
   pure (concatBytes (pieces.push crlf))
+
+/-- Render an origin-form request head: the request line, one `Host` bound to the URL authority,
+the caller's pass-through fields, one canonical body-framing field, and exactly one
+`Connection: close` in the closing mode.
+
+The connection mode is a rendering parameter, not a byte edit: the closing mode writes the
+generated field, and the keep-alive mode omits it entirely. `Host`, `Content-Length`,
+`Transfer-Encoding`, and `Connection` are managed fields. A caller may name the URL's host and
+port once, and may state the body's byte count once; anything else is a typed refusal rather than
+a silently normalized field. A caller-supplied `Connection` field is managed in both modes and is
+never copied through, so a keep-alive render carries no `Connection` field at all.
+
+A whole-body request keeps its established framing: `Content-Length` carries the array's byte
+count when the body or method needs one. A source-backed request is framed from the source's own
+declared length: `Content-Length` carries that count when the source knows it, and
+`Transfer-Encoding: chunked` is written when it does not. A caller-supplied `Content-Length` must
+agree with a known source length, duplicate counts are refused, and a caller-supplied count beside
+an unknown-length source is refused as `.conflictingFraming` because the generated chunked framing
+would contradict it. A caller-supplied `Transfer-Encoding` is refused with
+`.requestTransferEncoding` because this renderer is the only writer of the request body's framing;
+that error names a caller field, not the generated chunked framing this renderer now writes for an
+unknown-length source.
+
+The two body forms are exclusive. This is a low-level renderer: `Engine.start` refuses a request
+that carries both a nonempty `body` and a `bodySource` with a typed failure before calling it, and
+no supported route reaches this renderer with both. A caller that invokes this renderer directly
+must supply at most one form; the renderer emits the source framing when a source is present.
+
+The `Host` authority derived from the URL uses `Url.authorityHost` to bracket colon-bearing host
+text, then appends the decimal port. It is validated through `Header.of? "Host"` before it is
+compared with a caller field or written, so a directly constructed `Url` whose host carries a
+field control character is refused with `.invalidHeader` rather than emitting a second field or
+message.
+
+A field value is written from its octet carrier: each `Header.value` character leaves as the
+octet of its own code point, never as its UTF-8 encoding, so a value that arrived as a raw
+`0x80` leaves as that same single octet. A field name is ASCII by construction, and the request
+line, `Host`, `Content-Length`, and `Connection` are written from ASCII text.
+
+The target is the complete origin-form target, path plus raw query. A literal `#` is data the
+`Url` preserves, because this type carries a request target rather than a document reference, but
+in a request line it would begin a fragment, which origin-form does not carry. A target
+containing one is therefore refused with `.invalidRequestTarget` carrying the complete target and
+writes no bytes; it is never stripped or percent-encoded, since rewriting the target would send a
+resource the caller did not name. An encoded `%23` is the ordinary data octet `#` and is written
+unchanged. -/
+def renderRequestHead (request : Request) (connection : ConnectionMode := .closing) :
+    Except WireError ByteArray :=
+  match request.bodySource with
+  | some source => renderHeadWithFraming request connection (sourceBodyFraming request source)
+  | none => renderHeadWithFraming request connection (wholeBodyFraming request)
 
 /-- Parse one response head and return it with the bytes after it. An input that ends inside the
 head is `.headIncomplete`; bytes that follow the head are returned as the remainder for the body

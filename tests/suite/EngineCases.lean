@@ -86,6 +86,8 @@ def completionOf? (actions : Array Action) : Option Completion :=
 def describeAction : Action → String
   | .writeRequestHead bytes => s!"writeRequestHead {describeBytes bytes}"
   | .writeRequestBody bytes => s!"writeRequestBody {describeBytes bytes}"
+  | .writeRequestBodySource declaredLength =>
+      s!"writeRequestBodySource {reprStr declaredLength}"
   | .responseHead head => s!"responseHead {head.status.code} {describeHeaders head.headers}"
   | .bodyChunk bytes => s!"bodyChunk {describeBytes bytes}"
   | .trailers fields => s!"trailers {describeHeaders fields}"
@@ -1137,6 +1139,102 @@ def sessionRetriesIdempotentRequestCase : IO Bool :=
     let jitter ← failures.eq s!"{label}: the zero jitter cap never samples" 0 jitterCount
     pure (initial && attempts && replay && response && waits && positiveJitter && jitter)
 
+/-- An idempotent upload retried by the session opens a fresh cursor for each send and delivers
+the complete payload both times. The transport is scripted in memory: it returns 503 and then 200,
+and pulls the request's own source on each call. -/
+def sessionReopensSourceOnRetryCase : IO Bool :=
+  runCase "session-reopens-source-on-retry" fun failures => do
+    let label := "session-reopens-source-on-retry"
+    let payload : ByteArray := ByteArray.mk #[0x41, 0x00, 0xFF, 0x42]
+    let pieces : Array ByteArray :=
+      #[ByteArray.mk #[0x41, 0x00], ByteArray.mk #[0xFF, 0x42]]
+    let opens ← IO.mkRef (0 : Nat)
+    let payloads ← IO.mkRef (#[] : Array ByteArray)
+    let source : Http.BodySource :=
+      { length := some payload.size
+        openReader := do
+          opens.modify fun count => count + 1
+          let cursor ← IO.mkRef (0 : Nat)
+          pure { next := do
+            let index ← cursor.get
+            match pieces[index]? with
+            | some piece =>
+                cursor.set (index + 1)
+                pure (.piece piece)
+            | none => pure .end } }
+    let first : Response := { status := { code := 503 } }
+    let second : Response := { status := { code := 200 }, body := utf8 "retried-source" }
+    let queue ← IO.mkRef (#[first, second])
+    let transport : Http.Session.Transport SessionTestError :=
+      { send := fun request => do
+          let payload ←
+            match request.bodySource with
+            | none => pure ByteArray.empty
+            | some source => do
+                let reader ← source.openReader
+                let mut accumulated := ByteArray.empty
+                let mut finished := false
+                while !finished do
+                  match ← reader.next with
+                  | .piece bytes => accumulated := accumulated ++ bytes
+                  | .end => finished := true
+                  | .error detail => throw (IO.userError detail)
+                pure accumulated
+          payloads.modify fun seen => seen.push payload
+          let pending ← queue.get
+          match pending.toList with
+          | [] => pure (.error SessionTestError.unreachable)
+          | response :: rest => do
+              queue.set rest.toArray
+              pure (.ok response) }
+    let config : Http.Session.Config SessionTestError :=
+      { classify := fun _ => .permanent
+        policy :=
+          { maxAttempts := 2
+            jitterCapMs := 0
+            retryableCodes := [503] }
+        sleep := fun _ => pure ()
+        jitter := pure 0 }
+    let session : Http.Session.Session SessionTestError := { config, transport }
+    let request : Request :=
+      { method := .put
+        url := { scheme := "https", host := "origin.example", path := "/upload" }
+        bodySource := some source }
+    let result ← Http.Session.Session.run session request
+    let openCount ← opens.get
+    let seen ← payloads.get
+    let opened ← failures.eq
+      s!"{label}: each send opens a fresh source cursor" 2 openCount
+    let attempts ← failures.eq
+      s!"{label}: the idempotent upload is sent twice" 2 seen.size
+    let firstPayload ←
+      match seen[0]? with
+      | some actual => do
+          failures.eqBytes
+            s!"{label}: the first send carries the complete payload" payload actual
+      | none => do
+          failures.add s!"{label}: the first send carries the complete payload"
+            "the transport received no first payload"
+          pure false
+    let secondPayload ←
+      match seen[1]? with
+      | some actual => do
+          failures.eqBytes
+            s!"{label}: the retry carries the complete payload" payload actual
+      | none => do
+          failures.add s!"{label}: the retry carries the complete payload"
+            "the transport received no second payload"
+          pure false
+    let response ←
+      match result with
+      | .error failure => do
+          failures.add s!"{label}: the caller receives the retried response" (reprStr failure)
+          pure false
+      | .ok actual => do
+          failures.eq
+            s!"{label}: the caller receives the retried status" 200 actual.status.code
+    pure (opened && attempts && firstPayload && secondPayload && response)
+
 def sessionDoesNotReplayNonIdempotentRequestCase : IO Bool :=
   runCase "session-does-not-replay-non-idempotent-request" fun failures => do
     let label := "session-does-not-replay-non-idempotent-request"
@@ -1889,6 +1987,7 @@ def sessionCases : IO Bool := do
   ok := (← sessionPreservesTypedFailureCase) && ok
   ok := (← sessionFailsOnUnrepresentableLocationCase) && ok
   ok := (← sessionRetriesIdempotentRequestCase) && ok
+  ok := (← sessionReopensSourceOnRetryCase) && ok
   ok := (← sessionDoesNotReplayNonIdempotentRequestCase) && ok
   ok := (← sessionTracesAttemptsBeforeRetryCase) && ok
   ok := (← sessionTracesFollowedRedirectCase) && ok
