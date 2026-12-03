@@ -52,9 +52,11 @@
   injected `LeanIn.Runtime.HarnessClock` and reads no wall clock.
 - The suite covers the session's retry and redirect through an in-memory transport seam: a
   redirect chain, cross-origin credential stripping, the hop cap, idempotence, the trace order,
-  and the refusals. It also checks a raw 302 response and the pure retry, redirect, and reuse
-  decisions as separate surfaces. It does not drive those decisions through a real adapter;
-  that integration is not covered and the suite does not claim it.
+  and the refusals. The pooled transport is driven end to end in `PoolCases` — origin-keyed
+  reuse, a peer that closes, a request that asks to close, idle expiry, sweep, and exception
+  safety — with accepts counted at the peer. It also checks a raw 302 response and the pure
+  retry, redirect, and reuse decisions as separate surfaces. Adapter-driven redirect and retry
+  through a session are still not covered, and the suite does not claim them.
 - The session-only entrypoint is `tests/suite/SessionCheck.lean` as the `http-session-check`
   executable:
   ```bash
