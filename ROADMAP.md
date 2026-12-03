@@ -44,7 +44,10 @@ of record for the WebSocket work.
 - **W4** the LeanIn client: connect, upgrade, send and receive under a message bound,
   deadline and stop, with a loopback peer check.
 
-W1–W3 own disjoint paths and run together; W4 consumes all three.
+W1–W3 own disjoint paths and run together; W4 consumes all three. W2 and W3 are
+Assurance: the accept check is a security boundary and the switch decides whether a
+connection may be reused. W4 is Standard, under the boundary-inventory rule, with a
+pinned contract for each public outcome.
 
 ```json
 {
@@ -205,7 +208,7 @@ W1–W3 own disjoint paths and run together; W4 consumes all three.
       ],
       "overlap": "advisory",
       "order": 4,
-      "profile": "Assurance",
+      "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
         "a loopback RFC 6455 peer check: echo, fragmentation, ping/pong, close, accept mismatch, message bound, deadline and stop"
