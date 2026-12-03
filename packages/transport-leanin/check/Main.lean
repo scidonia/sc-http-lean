@@ -4,11 +4,23 @@
   Actor: a caller of the package holding an `Http.Request` and the package's `Config` and `Controls`.
   Boundary: the public `openStream`/`Stream.response`/`Stream.read?`/`Stream.close` surface, exercised
   against the package-local loopback peer over `127.0.0.1` and, for the TLS cases, the same peer behind
-  the shared `Tls.Session`. No public network, no host HTTP tool, no language model.
+  the shared `Tls.Session`. The completion-close and close-note cases inject an inline
+  callback-backed `Link` instead of the peer, because no real peer can deterministically fail the
+  client's local close. No public network, no host HTTP tool, no language model.
 
   Each case is a promise of the API, named as such:
 
   * a fixed-length response delivers its header, binary body, and completion;
+  * a known-length request source that supplies three bytes under a declaration of five is refused
+    at the carrier: the peer reads the actual request head's five-byte `Content-Length` and exactly
+    the three bytes the source yielded, reaches EOF, and observes no excess, while the exchange
+    returns the typed body-length refusal;
+  * a known-length request source that supplies seven bytes under a declaration of five is refused
+    before the second whole piece is written: a raw loopback control request with the same
+    declaration and a seven-byte body first proves the peer's through-EOF excess detector positive,
+    then the actual request's peer reads exactly the five declared bytes and observes no excess,
+    while the source's counter shows all seven yielded and the exchange returns the typed
+    body-length refusal;
   * a chunked response returns exactly one `.data "hello"`, then exactly one `.trailers` carrying
     `X-Trailer: yes`, then completion — every returned piece is kept and the order is asserted;
   * a close-delimited response completes at the peer's clean close while the caller's stop is unset
@@ -23,7 +35,8 @@
   * a TLS response under a trusted anchor delivers its fixed body and completes;
   * a close-delimited TLS response completed by the peer's `close_notify` delivers its body and
     completes;
-  * a TLS stream that ends without `close_notify` is the session's truncation, never completion;
+  * a TLS stream that ends without `close_notify` is the session's truncation, never completion,
+    and a close that succeeds on that carrier exposes the unsent TLS close notice as a TLS failure;
   * a TLS exchange under an untrusted anchor is a typed TLS failure, never a silent downgrade;
   * a TLS exchange that offers only `h2` and whose peer selects it is exactly
     `unsupportedAlpn "h2"` and the peer's decrypted HTTP-request detector reports no request, while
@@ -34,7 +47,25 @@
   * a TLS exchange configured with a zero `recvChunkSize` is exactly `invalidRecvChunkSize` and is
     refused before any TCP connection is accepted: the peer's append-only accept log is empty,
     while the ordinary verified HTTPS case ahead of it, through the same peer executable and the
-    same log reader, records exactly one accepted connection.
+    same log reader, records exactly one accepted connection;
+  * the one-shot `openStream` route replaces a caller-supplied `Connection: keep-alive`, so the
+    request head the peer actually received carries exactly one `Connection: close` (the
+    request-field detector's positive control);
+  * `Connection.start` starts two sequential same-origin exchanges on one accepted carrier once the
+    first completes reusable, and the peer binds both actual request heads to accept 1 with no
+    `Connection` field and a byte total equal to their lengths;
+  * a fixed-length response carrying `Connection: close`, and separately a header-free
+    close-delimited response, leave the carrier non-reusable: the next start on it is refused and
+    the later request arrives on a second accept;
+  * a request naming another origin is refused before any request byte reaches the peer, and the
+    accepted carrier's all-byte count through EOF is zero; and
+  * while a first stream is live, a second start is `.busy` before writing, and closing that stream
+    ends the carrier with exactly its one request on one accept;
+  * a closing-mode exchange whose completion close fails surfaces that failure from one
+    `Stream.read?` without retrying the close for the same generation, while a later explicit
+    `Connection.close` retries the release and advances the same counter;
+  * a fresh carrier whose first `Connection.close` fails reports the typed carrier failure, and the
+    retried close that succeeds exposes exactly that pending notice.
 
   Every case uses the caller's injected `LeanIn.Runtime.Clock`: the check composes
   `HarnessClock.clockWithWake` with the executor's wake, so no case reads wall time and no carrier
@@ -129,6 +160,18 @@ def describeBytes (bytes : ByteArray) : String :=
     s!"<{bytes.size} octets: "
       ++ String.intercalate " " (bytes.toList.map fun b => toString b.toNat) ++ ">"
 
+def describeBytesArray (pieces : Array ByteArray) : String :=
+  "[" ++ String.intercalate "; " (pieces.toList.map describeBytes) ++ "]"
+
+def checkEqBytesArray (label : String) (expected actual : Array ByteArray) : IO Bool :=
+  if expected == actual then do
+    IO.println s!"PASS {label}"
+    pure true
+  else do
+    reportFailure label
+      s!"expected {describeBytesArray expected}, got {describeBytesArray actual}"
+    pure false
+
 def checkEqBytes (label : String) (expected actual : ByteArray) : IO Bool :=
   if expected == actual then do
     IO.println s!"PASS {label}"
@@ -208,6 +251,89 @@ def tlsUrl (port : Nat) : Url :=
   { scheme := "https", host := "localhost", port := some port, path := "/ok" }
 
 def getRequest (url : Url) : Request := { method := .get, url := url }
+
+/-- Three distinct 2048-byte upload pieces, so the 6144-byte total exceeds 4 KiB while each
+piece stays within 4 KiB and an unknown-length source must frame one wire chunk per piece. -/
+def uploadPieces : Array ByteArray :=
+  #[ByteArray.mk (Array.ofFn (fun (_ : Fin 2048) => (0x11 : UInt8))),
+    ByteArray.mk (Array.ofFn (fun (_ : Fin 2048) => (0x22 : UInt8))),
+    ByteArray.mk (Array.ofFn (fun (_ : Fin 2048) => (0x33 : UInt8)))]
+
+/-- An unknown-length source that starts a fresh cursor at piece zero each time it is opened. -/
+def uploadSource : BodySource :=
+  { length := none
+    openReader := do
+      let cursor ← IO.mkRef (0 : Nat)
+      pure { next := do
+        let index ← cursor.get
+        match uploadPieces[index]? with
+        | some piece =>
+            cursor.set (index + 1)
+            pure (.piece piece)
+        | none => pure .end } }
+
+def uploadRequest (port : Nat) : Request :=
+  { method := .post
+    url := { plainUrl port with path := "/upload" }
+    bodySource := some uploadSource }
+
+/-- A source over fixed pieces with a declared length, starting a fresh cursor at piece zero on
+every open. -/
+def fixedBodySource (length : Nat) (pieces : Array ByteArray) : BodySource :=
+  { length := some length
+    openReader := do
+      let cursor ← IO.mkRef (0 : Nat)
+      pure { next := do
+        let index ← cursor.get
+        match pieces[index]? with
+        | some piece =>
+            cursor.set (index + 1)
+            pure (.piece piece)
+        | none => pure .end } }
+
+/-- The short body source: five declared bytes supplied as two pieces totalling three. -/
+def shortBodyPieces : Array ByteArray :=
+  #[ByteArray.mk #[0x41, 0x00], ByteArray.mk #[0xFF]]
+
+/-- The short source's actual bytes, which are all the carrier may carry under its declaration. -/
+def shortBody : ByteArray := ByteArray.mk #[0x41, 0x00, 0xFF]
+
+/-- The short source's declared `Content-Length`: more than the three bytes it supplies. -/
+def shortBodyDeclared : Nat := 5
+
+/-- The overlong body source: five declared bytes supplied as two pieces totalling seven. Its first
+piece fills the declaration exactly, so the adapter must refuse the second piece whole. -/
+def overlongBodyPieces : Array ByteArray :=
+  #[ByteArray.mk #[0x41, 0x00, 0xFF, 0x42, 0x43], ByteArray.mk #[0xDE, 0xAD]]
+
+/-- The overlong source's first piece, which is exactly what the carrier may receive under its
+declaration. -/
+def overlongBody : ByteArray := ByteArray.mk #[0x41, 0x00, 0xFF, 0x42, 0x43]
+
+/-- The overlong source's declared `Content-Length`: less than the seven bytes it supplies. -/
+def overlongBodyDeclared : Nat := 5
+
+/-- The raw control request's seven body bytes, declared as five by the control client. -/
+def controlBody : ByteArray := ByteArray.mk #[0x43, 0x54, 0x4C, 0x30, 0x31, 0x32, 0x33]
+
+/-- A source over fixed pieces that counts every byte it actually yields. The counter binds the
+carrier's received body to the source rather than to the request value. -/
+def countedBodySource (length : Nat) (pieces : Array ByteArray) :
+    IO (BodySource × IO.Ref Nat) := do
+  let yielded ← IO.mkRef (0 : Nat)
+  let source : BodySource :=
+    { length := some length
+      openReader := do
+        let cursor ← IO.mkRef (0 : Nat)
+        pure { next := do
+          let index ← cursor.get
+          match pieces[index]? with
+          | some piece =>
+              cursor.set (index + 1)
+              yielded.set ((← yielded.get) + piece.size)
+              pure (.piece piece)
+          | none => pure .end } }
+  pure (source, yielded)
 
 /-- The connection timeout is effectively disabled: a one-hour bound cannot interfere with a read
 bound the case scripts on the harness clock. -/
@@ -353,6 +479,311 @@ def readAcceptLog (path : String) : IO (Array String) := do
     pure ((text.splitOn "\n").filter (fun line => !line.isEmpty)).toArray
   else
     pure #[]
+
+/-! ## The structured loopback report
+
+The carrier cases read the rows the package-local peer prints on its standard output: one
+`ACCEPT <id>` row per accepted carrier, one `REQUEST <accept> <ordinal> <bytes> <hex head>` row
+per complete request head, one `BODY <accept> <declared> <received> <excess> <hex body>` row from
+the declared-body detector, one `BYTES <accept> <count>` row with every byte read through EOF, and
+a `DONE` row once the peer completed its script. Parsing the rows into carrier, request, body and
+byte records before asserting binds each actual head and body row to the carrier it arrived on and
+proves the carrier's received body total; the head and body bytes are the peer's own copy, not a
+rendering of the request value. -/
+
+structure PeerRequest where
+  /-- The accepted carrier the request arrived on. -/
+  accept : Nat
+  /-- The request's ordinal on that carrier, counting from one. -/
+  ordinal : Nat
+  /-- The complete request head exactly as the peer received it. -/
+  head : ByteArray
+
+/-- One request-body chunk the peer parsed: its carrier, its chunk ordinal, and its payload. -/
+structure PeerChunk where
+  accept : Nat
+  ordinal : Nat
+  bytes : ByteArray
+
+/-- One declared-body report row: the carrier, the request head's declared count, every body byte
+the peer read through EOF, the bytes beyond the declaration, and the body bytes themselves. -/
+structure PeerBody where
+  accept : Nat
+  declared : Nat
+  received : Nat
+  excess : Nat
+  payload : ByteArray
+
+structure PeerReport where
+  /-- The accepted carriers, in accept order. -/
+  accepts : Array Nat
+  /-- The complete request heads the peer received, in arrival order. -/
+  requests : Array PeerRequest
+  /-- The request-body chunks the peer parsed, in arrival order. -/
+  chunks : Array PeerChunk
+  /-- The declared-body rows the peer reported, in arrival order. -/
+  bodies : Array PeerBody
+  /-- Every byte count the peer reported, keyed by accepted carrier. -/
+  bytes : Array (Nat × Nat)
+  /-- Whether the peer reported that it completed its script. -/
+  settled : Bool
+
+def hexNibble? (character : Char) : Option Nat :=
+  if '0' ≤ character && character ≤ '9' then
+    some (character.toNat - '0'.toNat)
+  else if 'a' ≤ character && character ≤ 'f' then
+    some (10 + character.toNat - 'a'.toNat)
+  else if 'A' ≤ character && character ≤ 'F' then
+    some (10 + character.toNat - 'A'.toNat)
+  else
+    none
+
+def parseHex (text : String) : Option ByteArray :=
+  let rec go : List Char → Array UInt8 → Option (Array UInt8)
+    | [], bytes => some bytes
+    | high :: low :: rest, bytes =>
+        match hexNibble? high, hexNibble? low with
+        | some high, some low => go rest (bytes.push (UInt8.ofNat (high * 16 + low)))
+        | _, _ => none
+    | _, _ => none
+  (go text.toList #[]).map ByteArray.mk
+
+/-- One parsed report row. -/
+inductive PeerRow where
+  | accept (id : Nat)
+  | request (request : PeerRequest)
+  | chunk (chunk : PeerChunk)
+  | body (body : PeerBody)
+  | bytes (accept : Nat) (count : Nat)
+  | settled
+  | malformed (row : String)
+
+def parsePeerRow (row : String) : PeerRow :=
+  match row.splitOn " " with
+  | ["ACCEPT", id] =>
+      match id.toNat? with
+      | some id => .accept id
+      | none => .malformed row
+  | ["REQUEST", accept, ordinal, byteCount, hex] =>
+      match accept.toNat?, ordinal.toNat?, byteCount.toNat?, parseHex hex with
+      | some accept, some ordinal, some byteCount, some head =>
+          if head.size == byteCount && !head.isEmpty then
+            .request { accept, ordinal, head }
+          else
+            .malformed row
+      | _, _, _, _ => .malformed row
+  | ["CHUNK", accept, ordinal, byteCount, hex] =>
+      match accept.toNat?, ordinal.toNat?, byteCount.toNat?, parseHex hex with
+      | some accept, some ordinal, some byteCount, some bytes =>
+          if bytes.size == byteCount then
+            .chunk { accept, ordinal, bytes }
+          else
+            .malformed row
+      | _, _, _, _ => .malformed row
+  | ["BODY", accept, declared, received, excess, hex] =>
+      match accept.toNat?, declared.toNat?, received.toNat?, excess.toNat?, parseHex hex with
+      | some accept, some declared, some received, some excess, some payload =>
+          if payload.size == received then
+            .body { accept, declared, received, excess, payload }
+          else
+            .malformed row
+      | _, _, _, _, _ => .malformed row
+  | ["BYTES", accept, count] =>
+      match accept.toNat?, count.toNat? with
+      | some accept, some count => .bytes accept count
+      | _, _ => .malformed row
+  | ["DONE"] => .settled
+  | _ => .malformed row
+
+/-- Split the peer's output rows into accepted carriers, request records, declared-body records,
+per-carrier byte counts, the settle row, and any row the check could not parse. A request row whose
+byte count disagrees with its head bytes is malformed, and so is a declared-body row whose received
+count disagrees with its payload bytes, so a truncated report is never read as a complete head or a
+complete body. -/
+def parseReport (rows : Array String) : PeerReport × Array String :=
+  let accepts := rows.filterMap fun row =>
+    match parsePeerRow row with
+    | .accept id => some id
+    | _ => none
+  let requests := rows.filterMap fun row =>
+    match parsePeerRow row with
+    | .request request => some request
+    | _ => none
+  let chunks := rows.filterMap fun row =>
+    match parsePeerRow row with
+    | .chunk chunk => some chunk
+    | _ => none
+  let bodies := rows.filterMap fun row =>
+    match parsePeerRow row with
+    | .body body => some body
+    | _ => none
+  let bytes := rows.filterMap fun row =>
+    match parsePeerRow row with
+    | .bytes accept count => some (accept, count)
+    | _ => none
+  let settled := rows.any fun row =>
+    match parsePeerRow row with
+    | .settled => true
+    | _ => false
+  let malformed := rows.filter fun row =>
+    match parsePeerRow row with
+    | .malformed _ => true
+    | _ => false
+  ({ accepts, requests, chunks, bodies, bytes, settled }, malformed)
+
+structure ReportPeer where
+  port : Nat
+  child : IO.Process.Child { stdin := .null, stdout := .piped, stderr := .inherit }
+
+/-- Start the peer in one structured report mode and read the port it binds. The peer prints its
+report rows after the port line; the check reads them once the carrier path it drives has ended. -/
+def startReportPeer (executable mode : String) : IO ReportPeer := do
+  let child : IO.Process.Child { stdin := .null, stdout := .piped, stderr := .inherit } ←
+    IO.Process.spawn {
+      cmd := executable
+      args := #[mode]
+      stdin := .null
+      stdout := .piped
+      stderr := .inherit }
+  let line ← readLineFrom child.stdout 128
+  let text := line.trimAscii.toString
+  let port? : Option Nat :=
+    if text.startsWith "PORT " then
+      (text.drop 5).toString.toNat?
+    else
+      none
+  match port? with
+  | some port => pure { port, child }
+  | none => do
+      try child.kill catch _ => pure ()
+      throw (IO.userError s!"the peer printed {reprStr text} instead of a port line")
+
+/-- Read the peer's settled report: every row it printed, its exit status, and the parsed records.
+The peer exits after the carrier reaches EOF, so reading to the end of its standard output is the
+same observation as its completion. -/
+def finishReportPeer (peer : ReportPeer) : IO (PeerReport × Array String × UInt32) := do
+  let text ← peer.child.stdout.readToEnd
+  let exitCode ← peer.child.wait
+  let rows := ((text.splitOn "\n").filter (fun row => !row.isEmpty)).toArray
+  let (report, malformed) := parseReport rows
+  pure (report, malformed, exitCode)
+
+/-- Run one report case against a peer the check starts. A case that throws before its carrier
+reached the peer leaves the report unread; the peer is then killed so the run cannot wait for a
+request that is never sent. -/
+def withReportPeer (executable mode : String) (body : ReportPeer → IO Bool) : IO Bool := do
+  try
+    let peer ← startReportPeer executable mode
+    let result ←
+      try body peer
+      catch error => do
+        reportFailure s!"peer {mode}: the report case completes" (toString error)
+        try peer.child.kill catch _ => pure ()
+        pure false
+    pure result
+  catch error => do
+    reportFailure s!"peer {mode}: the report peer starts" (toString error)
+    pure false
+
+/-- Abandon a report case before its carrier reached the peer, because the peer's report would
+otherwise wait for a request this run never sends. The recorded failures carry the reason. -/
+def abandonCarrierCase : IO Bool :=
+  throw (IO.userError "the carrier never reached the peer")
+
+/-- Every value of one response field, so a repeated field is not hidden by the first. -/
+def headerValues (headers : Array Header) (name : String) : Array String :=
+  headers.filterMap fun header =>
+    if header.nameEq name then some header.value else none
+
+def reportedHeadText (request : PeerRequest) : String :=
+  (String.fromUTF8? request.head).getD ""
+
+/-- Every value of one field in an actual request head the peer received. This is the detector the
+one-shot case affirms with exactly one `Connection: close` before the reusable case asserts the
+field's absence. -/
+def requestHeadValues (head name : String) : List String :=
+  (head.splitOn "\r\n").filterMap fun line =>
+    match line.splitOn ":" with
+    | field :: value :: rest =>
+        if field.trimAscii.toString.toLower == name.toLower then
+          some (String.intercalate ":" (value :: rest)).trimAscii.toString
+        else
+          none
+    | _ => none
+
+/-- The `Connection` values of one actual request head the peer reported. -/
+def reportedConnectionValues (request : PeerRequest) : List String :=
+  requestHeadValues (reportedHeadText request) "connection"
+
+/-- The request line of one actual request head the peer reported. -/
+def reportedRequestLine (request : PeerRequest) : String :=
+  match (reportedHeadText request).splitOn "\r\n" with
+  | line :: _ => line
+  | [] => ""
+
+/-- The decimal `Content-Length` the peer parsed from one actual request head. -/
+def reportedContentLength? (request : PeerRequest) : Option Nat :=
+  match requestHeadValues (reportedHeadText request) "content-length" with
+  | [value] => value.toNat?
+  | _ => none
+
+/-- The one declared-body row of a settled report, or `none` when the peer reported another
+count. -/
+def onlyBody? (report : PeerReport) : Option PeerBody :=
+  match report.bodies with
+  | #[body] => some body
+  | _ => none
+
+/-- Assert one declared-body row against the request head the peer parsed: the row belongs to that
+head's carrier, its declaration is that head's `Content-Length`, and its received body, excess and
+payload are the expected ones. -/
+def checkDeclaredBody (label : String) (report : PeerReport) (declaredCount : Nat)
+    (expected : ByteArray) (expectedExcess : Nat) : IO Bool :=
+  match report.requests, onlyBody? report with
+  | #[head], some body => do
+      let carrier ← checkEq s!"{label}: the body row belongs to the request's carrier"
+        head.accept body.accept
+      let declaration ← checkEq
+        s!"{label}: the body row's declaration is the head's Content-Length"
+        (reportedContentLength? head) (some body.declared)
+      let declared ← checkEq s!"{label}: the peer read the declared {declaredCount} bytes"
+        declaredCount body.declared
+      let received ← checkEq s!"{label}: the peer received every body byte through EOF"
+        expected.size body.received
+      let excess ← checkEq s!"{label}: the peer reported the bytes beyond the declaration"
+        expectedExcess body.excess
+      let payload ← checkEqBytes s!"{label}: the received body bytes are the source's bytes"
+        expected body.payload
+      pure (carrier && declaration && declared && received && excess && payload)
+  | _, _ => do
+      reportFailure s!"{label}: the peer reported one request head and one body row"
+        s!"got {report.requests.size} request rows and {report.bodies.size} body rows"
+      pure false
+
+/-- Run the peer executable as the raw control client for one declared-body port and return its
+exit status. The client is the same program's own loopback socket path, so the detector's positive
+control uses no shell utility and no public network. -/
+def runPeerControl (executable : String) (port : Nat) : IO UInt32 := do
+  let child ← IO.Process.spawn {
+    cmd := executable
+    args := #["declared-body-client", toString port]
+    stdin := .null
+    stdout := .inherit
+    stderr := .inherit }
+  child.wait
+
+/-- Assert the settled peer report: the peer exited successfully, every row parsed, the peer
+completed its script, and the accept ids and `(accept, ordinal)` request bindings are exactly the
+expected ones. -/
+def checkPeerReport (label : String) (report : PeerReport) (malformed : Array String)
+    (exitCode : UInt32) (accepts : Array Nat) (bindings : Array (Nat × Nat)) : IO Bool := do
+  let exited ← checkEq s!"{label}: the peer exits successfully" 0 exitCode
+  let parsed ← checkTrue s!"{label}: every peer report row is well formed" malformed.isEmpty
+  let settled ← checkTrue s!"{label}: the peer completed its script" report.settled
+  let accepted ← checkEq s!"{label}: the accepted carriers" accepts report.accepts
+  let bound ← checkEq s!"{label}: each request is bound to the carrier it arrived on"
+    bindings (report.requests.map fun request => (request.accept, request.ordinal))
+  pure (exited && parsed && settled && accepted && bound)
 
 /-! ## Readiness barrier and the harness clock -/
 
@@ -532,6 +963,193 @@ def checkFixedLength (e : CheckExecutor) (executable : String) : IO Bool :=
       let complete ← checkCompleted "fixed-length exchange: the exchange completes after the body"
         drained.outcome
       pure (status && length && body && trailers && complete)
+
+/-- An unknown-length body source larger than 4 KiB is written as one HTTP chunk per nonempty
+source piece. The peer parses the request's chunked framing and reports each payload, so the check
+binds the actual wire chunk boundaries to the source's pieces rather than to the request value. -/
+def checkStreamingUpload (e : CheckExecutor) (executable : String) : IO Bool :=
+  withReportPeer executable "stream-upload" fun peer => do
+    let controls ← unscriptedControls e
+    let request := uploadRequest peer.port
+    match ← runEA e (openStream (exchangeConfig none) request controls) with
+    | .error error => do
+        reportFailure "streaming upload: the exchange returns a stream" (toString error)
+        abandonCarrierCase
+    | .ok stream => do
+        let status ← checkEq "streaming upload: the status is 200"
+          200 stream.response.status.code
+        let drained ← drain e stream #[]
+        let body ← checkEqBytes "streaming upload: the response body arrives whole"
+          fixedBody (dataBytes drained.pieces)
+        let complete ← checkCompleted "streaming upload: the exchange completes"
+          drained.outcome
+        let closed ← checkCompleted "streaming upload: the stream closes explicitly"
+          (← runEA e (Stream.close stream))
+        let (report, malformed, exitCode) ← finishReportPeer peer
+        let exited ← checkEq "streaming upload: the peer exits successfully" 0 exitCode
+        let parsed ← checkTrue "streaming upload: every peer report row is well formed"
+          malformed.isEmpty
+        let settled ← checkTrue "streaming upload: the peer completed its report"
+          report.settled
+        let oneRequest ← checkEq "streaming upload: the peer saw one request"
+          1 report.requests.size
+        let count ← checkEq "streaming upload: one chunk per nonempty source piece"
+          uploadPieces.size report.chunks.size
+        let payloads ← checkEqBytesArray
+          "streaming upload: the chunk payloads are the source pieces exactly and in order"
+          uploadPieces (report.chunks.map (fun chunk => chunk.bytes))
+        let bindings ← checkEq "streaming upload: each chunk belongs to the one carrier, in order"
+          ((List.range uploadPieces.size).toArray.map (fun index => (1, index + 1)))
+          (report.chunks.map (fun chunk => (chunk.accept, chunk.ordinal)))
+        pure (status && body && complete && closed && exited && parsed && settled
+          && oneRequest && count && payloads && bindings)
+
+/-- A short known-length source supplies three bytes under a declared five. The peer reads the
+actual request head and the body through EOF, reports the partial body without waiting for more,
+and exits successfully; the exchange returns the typed body-length refusal, and the source's own
+counter confirms the three bytes it yielded. -/
+def checkShortBodySource (e : CheckExecutor) (executable : String) : IO Bool :=
+  withReportPeer executable "declared-body" fun peer => do
+    let controls ← unscriptedControls e
+    let (source, yielded) ← countedBodySource shortBodyDeclared shortBodyPieces
+    let request : Request :=
+      { method := .post
+        url := { plainUrl peer.port with path := "/body" }
+        bodySource := some source }
+    match ← runEA e (openStream (exchangeConfig none) request controls) with
+    | .ok stream => do
+        reportFailure
+          "short body source: the exchange returns the typed body-length refusal"
+          "the exchange returned a stream instead"
+        let _ ← runEA e (Stream.close stream)
+        let _ ← finishReportPeer peer
+        pure false
+    | .error error => do
+        let refused ←
+          match error with
+          | .sendFailed _ =>
+              checkTrue "short body source: the exchange returns the typed body-length refusal" true
+          | other =>
+              checkThat "short body source: the exchange returns the typed body-length refusal"
+                s!"the exchange ended as {reprStr other}" false
+        let (report, malformed, exitCode) ← finishReportPeer peer
+        let reportOk ← checkPeerReport "short body source" report malformed exitCode #[1] #[(1, 1)]
+        let headOk ←
+          match report.requests with
+          | #[head] =>
+              checkEq "short body source: the request head declares five bytes"
+                (some shortBodyDeclared) (reportedContentLength? head)
+          | _ => do
+              reportFailure "short body source: the peer reported one request head"
+                s!"got {report.requests.size} request rows"
+              pure false
+        let bodyOk ← checkDeclaredBody "short body source" report shortBodyDeclared shortBody 0
+        let shorter ←
+          match onlyBody? report with
+          | some body =>
+              checkTrue "short body source: the received body is shorter than its declaration"
+                (body.received < body.declared)
+          | none => pure false
+        let got ← yielded.get
+        let sourceOk ←
+          match onlyBody? report with
+          | some body =>
+              checkEq "short body source: the received body equals the source's yielded total"
+                got body.received
+          | none => pure false
+        let counted ← checkEq "short body source: the source yielded exactly three bytes"
+          shortBody.size got
+        pure (refused && reportOk && headOk && bodyOk && shorter && sourceOk && counted)
+
+/-- An overlong known-length source supplies seven bytes under a declared five. Before the actual
+adapter request, the same peer mode receives a raw loopback control request declaring five bytes
+with a seven-byte body; its through-EOF detector reports seven received with two excess, which is
+the positive control for the no-excess report on the adapter's request. The adapter refuses the
+second whole piece before writing: the peer reads exactly the declared five bytes with no excess,
+the source's counter shows all seven yielded, and the exchange returns the typed body-length
+refusal. -/
+def checkOverlongBodySource (e : CheckExecutor) (executable : String) : IO Bool := do
+  let controlOk ← withReportPeer executable "declared-body" fun peer => do
+    let clientExit ← runPeerControl executable peer.port
+    let clientExited ← checkEq
+      "overlong body source control: the raw client exits successfully" 0 clientExit
+    let (report, malformed, exitCode) ← finishReportPeer peer
+    let reportOk ← checkPeerReport "overlong body source control" report malformed exitCode
+      #[1] #[(1, 1)]
+    let headOk ←
+      match report.requests with
+      | #[head] =>
+          checkEq "overlong body source control: the request head declares five bytes"
+            (some overlongBodyDeclared) (reportedContentLength? head)
+      | _ => do
+          reportFailure "overlong body source control: the peer reported one request head"
+            s!"got {report.requests.size} request rows"
+          pure false
+    let positive ←
+      match onlyBody? report with
+      | some body =>
+          checkTrue "overlong body source control: the detector reports the body beyond its declaration"
+            (body.received > body.declared &&
+              body.excess == body.received - body.declared)
+      | none => pure false
+    let bodyOk ← checkDeclaredBody "overlong body source control" report overlongBodyDeclared
+      controlBody (controlBody.size - overlongBodyDeclared)
+    pure (clientExited && reportOk && headOk && positive && bodyOk)
+  let sourceOk ← withReportPeer executable "declared-body" fun peer => do
+    let controls ← unscriptedControls e
+    let (source, yielded) ← countedBodySource overlongBodyDeclared overlongBodyPieces
+    let request : Request :=
+      { method := .post
+        url := { plainUrl peer.port with path := "/body" }
+        bodySource := some source }
+    match ← runEA e (openStream (exchangeConfig none) request controls) with
+    | .ok stream => do
+        reportFailure
+          "overlong body source: the exchange returns the typed body-length refusal"
+          "the exchange returned a stream instead"
+        let _ ← runEA e (Stream.close stream)
+        let _ ← finishReportPeer peer
+        pure false
+    | .error error => do
+        let refused ←
+          match error with
+          | .sendFailed _ =>
+              checkTrue "overlong body source: the exchange returns the typed body-length refusal" true
+          | other =>
+              checkThat "overlong body source: the exchange returns the typed body-length refusal"
+                s!"the exchange ended as {reprStr other}" false
+        let (report, malformed, exitCode) ← finishReportPeer peer
+        let reportOk ← checkPeerReport "overlong body source" report malformed exitCode
+          #[1] #[(1, 1)]
+        let headOk ←
+          match report.requests with
+          | #[head] =>
+              checkEq "overlong body source: the request head declares five bytes"
+                (some overlongBodyDeclared) (reportedContentLength? head)
+          | _ => do
+              reportFailure "overlong body source: the peer reported one request head"
+                s!"got {report.requests.size} request rows"
+              pure false
+        let bodyOk ← checkDeclaredBody "overlong body source" report overlongBodyDeclared
+          overlongBody 0
+        let noExcess ←
+          match onlyBody? report with
+          | some body =>
+              checkEq "overlong body source: the peer observed no body excess"
+                0 body.excess
+          | none => pure false
+        let refusedWhole ←
+          match onlyBody? report with
+          | some body =>
+              checkTrue "overlong body source: the refused second piece never reached the carrier"
+                (body.payload == overlongBody)
+          | none => pure false
+        let got ← yielded.get
+        let counted ← checkEq
+          "overlong body source: the source yielded all seven bytes"
+          (overlongBodyPieces.foldl (fun total piece => total + piece.size) 0) got
+        pure (refused && reportOk && headOk && bodyOk && noExcess && refusedWhole && counted)
+  pure (controlOk && sourceOk)
 
 def checkChunked (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "chunked" none fun peer => do
@@ -759,25 +1377,65 @@ def checkTlsClose (e : CheckExecutor) (executable certsDir : String) : IO Bool :
       pure (body && complete)
 
 /-- A raw transport end without `close_notify` is the session's truncation. A check that accepted
-completion here would hide a truncated message as a whole one. -/
+completion here would hide a truncated message as a whole one. The same carrier is then closed
+through the public API: the release succeeds, and only then does the carrier expose the TLS close
+notice the session could not send. -/
 def checkTlsTruncation (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
   withPeer executable "tls-truncated" (tlsMaterial certsDir) fun peer => do
     let controls ← unscriptedControls e
     let config : Config := exchangeConfig (some (certsDir ++ "/ca.crt"))
-    match ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls) with
+    let request := getRequest (tlsUrl peer.port)
+    match ← runEA e (connect config request controls) with
     | .error error => do
-      reportFailure "TLS truncation: a response head was expected" (toString error)
+      reportFailure "TLS truncation: the carrier opens for the request's origin"
+        (toString error)
       pure false
-    | .ok stream => do
-      let drained ← drain e stream #[]
-      let body ← checkEqBytes "TLS truncation: the body before the transport end arrives"
-        closeBody (dataBytes drained.pieces)
-      let truncated ← checkTrue
-        "TLS truncation: a transport end without close_notify is the session's truncation, not completion"
-        (match drained.outcome with
-         | .error error => error.isTlsTruncated
-         | .ok () => false)
-      pure (body && truncated)
+    | .ok connection => do
+      match ← runEA e (Connection.start connection request controls) with
+      | .error error => do
+        reportFailure "TLS truncation: a response head was expected" (toString error)
+        let _ ← runEA e (Connection.close connection)
+        pure false
+      | .ok (.error error) => do
+        reportFailure "TLS truncation: a response head was expected" (reprStr error)
+        let _ ← runEA e (Connection.close connection)
+        pure false
+      | .ok (.ok stream) => do
+        let drained ← drain e stream #[]
+        let body ← checkEqBytes "TLS truncation: the body before the transport end arrives"
+          closeBody (dataBytes drained.pieces)
+        let truncated ← checkTrue
+          "TLS truncation: a transport end without close_notify is the session's truncation, not completion"
+          (match drained.outcome with
+           | .error error => error.isTlsTruncated
+           | .ok () => false)
+        let closed ←
+          match ← runEA e (Connection.close connection) with
+          | .ok (.ok ()) =>
+              checkTrue "TLS truncation: the carrier's close succeeds" true
+          | .ok (.error error) => do
+              reportFailure "TLS truncation: the carrier's close succeeds" (reprStr error)
+              pure false
+          | .error error => do
+              reportFailure "TLS truncation: the carrier's close succeeds" (toString error)
+              pure false
+        if !closed then
+          pure false
+        else
+          match ← runEA e (Connection.closeNote? connection) with
+          | .error error => do
+              reportFailure
+                "TLS truncation: the successful close exposes the unsent TLS close notice"
+                (toString error)
+              pure false
+          | .ok observed =>
+              let noteOk ← checkThat
+                "TLS truncation: the successful close exposes the unsent TLS close notice"
+                s!"the close note was {reprStr observed}"
+                (match observed with
+                 | some (.tlsFailed _) => true
+                 | _ => false)
+              pure (body && truncated && closed && noteOk)
 
 /-- An untrusted anchor refuses the exchange with a typed TLS failure; it never downgrades to
 plaintext or accepts an unverified peer. -/
@@ -1078,6 +1736,669 @@ def checkTlsZeroChunk (e : CheckExecutor) (executable certsDir : String) : IO Bo
       (#[] : Array String) accepted
     pure (outcome && noConnection)
 
+/-! ## One-shot closing default -/
+
+/-- The one-shot `openStream` route keeps closing as its default: a caller-supplied
+`Connection: keep-alive` is replaced, so the request head the peer actually received carries exactly
+one `Connection: close`. This is the positive control for the request-head detector the reusable
+case uses to assert the field's absence, and it is not two-exchange evidence. The returned stream is
+closed explicitly, so the case does not depend on the carrier being left open. -/
+def checkOneShotClosingDefault (e : CheckExecutor) (executable : String) : IO Bool :=
+  withReportPeer executable "request-head" fun peer => do
+    let controls ← unscriptedControls e
+    match Header.of? "Connection" "keep-alive" with
+    | .error error => do
+        reportFailure "one-shot closing default: the caller header is built" (reprStr error)
+        abandonCarrierCase
+    | .ok callerConnection => do
+        let url : Url := { plainUrl peer.port with path := "/one-shot" }
+        let request : Request := {
+          method := .get, url, headers := #[callerConnection] }
+        match ← runEA e (openStream (exchangeConfig none) request controls) with
+        | .error error => do
+            reportFailure "one-shot closing default: the exchange returns a stream"
+              (toString error)
+            abandonCarrierCase
+        | .ok stream => do
+            let mut ok := true
+            ok := (← checkEq "one-shot closing default: the status is 200"
+              200 stream.response.status.code) && ok
+            let drained ← drain e stream #[]
+            ok := (← checkEqBytes "one-shot closing default: the body arrives whole"
+              fixedBody (dataBytes drained.pieces)) && ok
+            ok := (← checkCompleted "one-shot closing default: the exchange completes"
+              drained.outcome) && ok
+            ok := (← checkCompleted "one-shot closing default: the stream closes explicitly"
+              (← runEA e (Stream.close stream))) && ok
+            let (report, malformed, exitCode) ← finishReportPeer peer
+            ok := (← checkPeerReport "one-shot closing default" report malformed exitCode
+              #[1] #[(1, 1)]) && ok
+            ok := (← checkEq "one-shot closing default: the peer received the named request"
+              #["GET /one-shot HTTP/1.1"]
+              (report.requests.map reportedRequestLine)) && ok
+            ok := (← checkEq
+              "one-shot closing default: the actual request head carries exactly one Connection: close"
+              #[["close"]]
+              (report.requests.map fun request => reportedConnectionValues request)) && ok
+            pure ok
+
+/-- Assert one live stream delivers a fixed-length 200 carrying `fixedBody` and completes. -/
+def checkFixedExchange (e : CheckExecutor) (label : String) (stream : Stream) : IO Bool := do
+  let status ← checkEq s!"{label}: the status is 200" 200 stream.response.status.code
+  let length ← checkEq s!"{label}: Content-Length is fixed"
+    (some "5") (headerOf? stream.response.headers "content-length")
+  let drained ← drain e stream #[]
+  let body ← checkEqBytes s!"{label}: the body arrives whole"
+    fixedBody (dataBytes drained.pieces)
+  let complete ← checkCompleted s!"{label}: the exchange completes" drained.outcome
+  pure (status && length && body && complete)
+
+/-- One carrier carries two same-origin requests: after the first completes the carrier reports
+itself reusable, the second starts on that carrier, and the peer binds both complete heads to accept
+1. Each actual head carries no `Connection` field, and the peer's all-byte total equals the two head
+lengths. The one-shot case ran first and showed the same detector finding exactly one
+`Connection: close`, so the absence assertion is not vacuous. -/
+def checkReusableSecondExchange (e : CheckExecutor) (executable : String) : IO Bool :=
+  withReportPeer executable "reuse" fun peer => do
+    let controls ← unscriptedControls e
+    let first : Url := { plainUrl peer.port with path := "/first" }
+    let second : Url := { first with path := "/second" }
+    match ← runEA e (connect (exchangeConfig none) (getRequest first) controls) with
+    | .error error => do
+        reportFailure "reusable carrier: the carrier opens for the request's origin"
+          (toString error)
+        abandonCarrierCase
+    | .ok connection => do
+        let mut ok := true
+        match ← runEA e (Connection.start connection (getRequest first) controls) with
+        | .error error => do
+            reportFailure "reusable carrier: the first exchange starts on the carrier"
+              (toString error)
+            ok := false
+        | .ok (.error error) => do
+            reportFailure "reusable carrier: the first exchange starts on the carrier"
+              (reprStr error)
+            ok := false
+        | .ok (.ok stream) =>
+            ok := (← checkFixedExchange e "first exchange" stream) && ok
+        match ← runEA e (Connection.reusable? connection) with
+        | .ok true =>
+            ok := (← checkTrue
+              "reusable carrier: the carrier is reusable after the first completion"
+              true) && ok
+        | .ok false => do
+            reportFailure
+              "reusable carrier: the carrier is reusable after the first completion"
+              "the carrier reported itself non-reusable"
+            ok := false
+        | .error error => do
+            reportFailure
+              "reusable carrier: the carrier is reusable after the first completion"
+              (toString error)
+            ok := false
+        match ← runEA e (Connection.start connection (getRequest second) controls) with
+        | .error error => do
+            reportFailure "reusable carrier: the second exchange starts on the same carrier"
+              (toString error)
+            ok := false
+        | .ok (.error error) => do
+            reportFailure "reusable carrier: the second exchange starts on the same carrier"
+              (reprStr error)
+            ok := false
+        | .ok (.ok stream) =>
+            ok := (← checkFixedExchange e "second exchange" stream) && ok
+        match ← runEA e (Connection.close connection) with
+        | .ok (.ok ()) =>
+            ok := (← checkTrue "reusable carrier: the carrier closes without an error"
+              true) && ok
+        | other => do
+            reportFailure "reusable carrier: the carrier closes without an error"
+              (reprStr other)
+            ok := false
+        let (report, malformed, exitCode) ← finishReportPeer peer
+        ok := (← checkPeerReport "reusable carrier" report malformed exitCode
+          #[1] #[(1, 1), (1, 2)]) && ok
+        ok := (← checkEq "reusable carrier: the peer received the two named requests in order"
+          #["GET /first HTTP/1.1", "GET /second HTTP/1.1"]
+          (report.requests.map reportedRequestLine)) && ok
+        ok := (← checkEq "reusable carrier: each request head carries no Connection field"
+          #[0, 0]
+          (report.requests.map fun request => (reportedConnectionValues request).length)) && ok
+        let reportedHeadBytes :=
+          report.requests.foldl (fun total request => total + request.head.size) 0
+        ok := (← checkTrue "reusable carrier: the peer's byte count is positive"
+          (reportedHeadBytes > 0)) && ok
+        ok := (← checkEq "reusable carrier: the byte count equals the request head byte total"
+          #[(1, reportedHeadBytes)] report.bytes) && ok
+        pure ok
+
+/-- A fixed-length response carrying `Connection: close` ends the carrier: the caller sees the
+field on the first response, the old carrier is not reusable, its next start is refused, and
+request 2 arrives on a newly accepted carrier. -/
+def checkCloseHeaderRefusesReuse (e : CheckExecutor) (executable : String) : IO Bool :=
+  withReportPeer executable "reuse-close-header" fun peer => do
+    let controls ← unscriptedControls e
+    let first : Url := { plainUrl peer.port with path := "/first" }
+    let second : Url := { first with path := "/second" }
+    match ← runEA e (connect (exchangeConfig none) (getRequest first) controls) with
+    | .error error => do
+        reportFailure "closing response head: the first carrier opens" (toString error)
+        abandonCarrierCase
+    | .ok connection => do
+        let mut ok := true
+        match ← runEA e (Connection.start connection (getRequest first) controls .keepAlive) with
+        | .error error => do
+            reportFailure "closing response head: the first exchange starts" (toString error)
+            ok := false
+        | .ok (.error error) => do
+            reportFailure "closing response head: the first exchange starts" (reprStr error)
+            ok := false
+        | .ok (.ok stream) => do
+            ok := (← checkFixedExchange e "first exchange" stream) && ok
+            ok := (← checkEq
+              "closing response head: the first response carries exactly one Connection: close"
+              #["close"] (headerValues stream.response.headers "connection")) && ok
+        match ← runEA e (Connection.reusable? connection) with
+        | .ok false =>
+            ok := (← checkTrue
+              "closing response head: the old carrier is not reusable" true) && ok
+        | .ok true => do
+            reportFailure "closing response head: the old carrier is not reusable"
+              "the carrier reported itself reusable"
+            ok := false
+        | .error error => do
+            reportFailure "closing response head: the old carrier is not reusable"
+              (toString error)
+            ok := false
+        match ← runEA e (Connection.start connection (getRequest second) controls .keepAlive) with
+        | .ok (.error (.notReusable _)) =>
+            ok := (← checkTrue "closing response head: the old carrier refuses request 2"
+              true) && ok
+        | .ok (.error error) => do
+            reportFailure "closing response head: the old carrier refuses request 2"
+              (reprStr error)
+            ok := false
+        | .ok (.ok _) => do
+            reportFailure "closing response head: the old carrier refuses request 2"
+              "an exchange started"
+            ok := false
+        | .error error => do
+            reportFailure "closing response head: the old carrier refuses request 2"
+              (toString error)
+            ok := false
+        match ← runEA e (Connection.close connection) with
+        | .ok (.ok ()) =>
+            ok := (← checkTrue "closing response head: the old carrier closes without an error"
+              true) && ok
+        | other => do
+            reportFailure "closing response head: the old carrier closes without an error"
+              (reprStr other)
+            ok := false
+        match ← runEA e (connect (exchangeConfig none) (getRequest second) controls) with
+        | .error error => do
+            reportFailure "closing response head: a new carrier opens for request 2"
+              (toString error)
+            ok := false
+        | .ok fresh => do
+            match ← runEA e (Connection.start fresh (getRequest second) controls) with
+            | .error error => do
+                reportFailure "closing response head: request 2 starts on the new carrier"
+                  (toString error)
+                ok := false
+            | .ok (.error error) => do
+                reportFailure "closing response head: request 2 starts on the new carrier"
+                  (reprStr error)
+                ok := false
+            | .ok (.ok stream) =>
+                ok := (← checkFixedExchange e "second exchange" stream) && ok
+            match ← runEA e (Connection.close fresh) with
+            | .ok (.ok ()) =>
+                ok := (← checkTrue
+                  "closing response head: the new carrier closes without an error"
+                  true) && ok
+            | other => do
+                reportFailure
+                  "closing response head: the new carrier closes without an error"
+                  (reprStr other)
+                ok := false
+        let (report, malformed, exitCode) ← finishReportPeer peer
+        ok := (← checkPeerReport "closing response head" report malformed exitCode
+          #[1, 2] #[(1, 1), (2, 1)]) && ok
+        ok := (← checkEq
+          "closing response head: the peer received the two named requests in order"
+          #["GET /first HTTP/1.1", "GET /second HTTP/1.1"]
+          (report.requests.map reportedRequestLine)) && ok
+        pure ok
+
+/-- A close-delimited response ends the carrier even without an explicit `Connection` field: the
+first response carries none of `Content-Length`, `Transfer-Encoding` or `Connection`, its body
+completes at the peer's close, the old carrier is not reusable and refuses request 2, and request 2
+arrives on a newly accepted carrier. The fixed-length and closing-header cases ran earlier, so the
+absent-field assertions use detectors shown working in this run. -/
+def checkCloseDelimitedRefusesReuse (e : CheckExecutor) (executable : String) : IO Bool :=
+  withReportPeer executable "reuse-close-delimited" fun peer => do
+    let controls ← unscriptedControls e
+    let first : Url := { plainUrl peer.port with path := "/first" }
+    let second : Url := { first with path := "/second" }
+    match ← runEA e (connect (exchangeConfig none) (getRequest first) controls) with
+    | .error error => do
+        reportFailure "close-delimited response: the first carrier opens" (toString error)
+        abandonCarrierCase
+    | .ok connection => do
+        let mut ok := true
+        match ← runEA e (Connection.start connection (getRequest first) controls .keepAlive) with
+        | .error error => do
+            reportFailure "close-delimited response: the first exchange starts"
+              (toString error)
+            ok := false
+        | .ok (.error error) => do
+            reportFailure "close-delimited response: the first exchange starts"
+              (reprStr error)
+            ok := false
+        | .ok (.ok stream) => do
+            let status ← checkEq "first exchange: the status is 200"
+              200 stream.response.status.code
+            ok := status && ok
+            ok := (← checkEq "first exchange: no Content-Length is reported"
+              (none : Option String)
+              (headerOf? stream.response.headers "content-length")) && ok
+            ok := (← checkEq "first exchange: no Transfer-Encoding is reported"
+              (none : Option String)
+              (headerOf? stream.response.headers "transfer-encoding")) && ok
+            ok := (← checkEq "first exchange: no Connection field is reported"
+              #[] (headerValues stream.response.headers "connection")) && ok
+            let drained ← drain e stream #[]
+            ok := (← checkEqBytes "first exchange: the body runs to the peer's close"
+              closeBody (dataBytes drained.pieces)) && ok
+            ok := (← checkCompleted "first exchange: the peer's close completes the body"
+              drained.outcome) && ok
+        match ← runEA e (Connection.reusable? connection) with
+        | .ok false =>
+            ok := (← checkTrue
+              "close-delimited response: the old carrier is not reusable" true) && ok
+        | .ok true => do
+            reportFailure "close-delimited response: the old carrier is not reusable"
+              "the carrier reported itself reusable"
+            ok := false
+        | .error error => do
+            reportFailure "close-delimited response: the old carrier is not reusable"
+              (toString error)
+            ok := false
+        match ← runEA e (Connection.start connection (getRequest second) controls .keepAlive) with
+        | .ok (.error (.notReusable _)) =>
+            ok := (← checkTrue
+              "close-delimited response: the old carrier refuses request 2" true) && ok
+        | .ok (.error error) => do
+            reportFailure "close-delimited response: the old carrier refuses request 2"
+              (reprStr error)
+            ok := false
+        | .ok (.ok _) => do
+            reportFailure "close-delimited response: the old carrier refuses request 2"
+              "an exchange started"
+            ok := false
+        | .error error => do
+            reportFailure "close-delimited response: the old carrier refuses request 2"
+              (toString error)
+            ok := false
+        match ← runEA e (Connection.close connection) with
+        | .ok (.ok ()) =>
+            ok := (← checkTrue
+              "close-delimited response: the old carrier closes without an error" true) && ok
+        | other => do
+            reportFailure "close-delimited response: the old carrier closes without an error"
+              (reprStr other)
+            ok := false
+        match ← runEA e (connect (exchangeConfig none) (getRequest second) controls) with
+        | .error error => do
+            reportFailure "close-delimited response: a new carrier opens for request 2"
+              (toString error)
+            ok := false
+        | .ok fresh => do
+            match ← runEA e (Connection.start fresh (getRequest second) controls) with
+            | .error error => do
+                reportFailure
+                  "close-delimited response: request 2 starts on the new carrier"
+                  (toString error)
+                ok := false
+            | .ok (.error error) => do
+                reportFailure
+                  "close-delimited response: request 2 starts on the new carrier"
+                  (reprStr error)
+                ok := false
+            | .ok (.ok stream) =>
+                ok := (← checkFixedExchange e "second exchange" stream) && ok
+            match ← runEA e (Connection.close fresh) with
+            | .ok (.ok ()) =>
+                ok := (← checkTrue
+                  "close-delimited response: the new carrier closes without an error"
+                  true) && ok
+            | other => do
+                reportFailure
+                  "close-delimited response: the new carrier closes without an error"
+                  (reprStr other)
+                ok := false
+        let (report, malformed, exitCode) ← finishReportPeer peer
+        ok := (← checkPeerReport "close-delimited response" report malformed exitCode
+          #[1, 2] #[(1, 1), (2, 1)]) && ok
+        ok := (← checkEq
+          "close-delimited response: the peer received the two named requests in order"
+          #["GET /first HTTP/1.1", "GET /second HTTP/1.1"]
+          (report.requests.map reportedRequestLine)) && ok
+        pure ok
+
+/-- A request naming another origin is refused at the carrier boundary before any request byte
+reaches the peer: the error names both origins, and the peer counts every client byte through EOF
+and reports one accepted carrier carrying none. The reusable case ran first and showed the same
+byte counter reporting a positive total. -/
+def checkForeignOriginRefused (e : CheckExecutor) (executable : String) : IO Bool :=
+  withReportPeer executable "guard" fun peer => do
+    let controls ← unscriptedControls e
+    let originA : Url := { plainUrl peer.port with path := "/first" }
+    let originB : Url := { originA with host := "127.0.0.2" }
+    match ← runEA e (connect (exchangeConfig none) (getRequest originA) controls) with
+    | .error error => do
+        reportFailure "carrier origin: the carrier opens for origin A" (toString error)
+        abandonCarrierCase
+    | .ok connection => do
+        let mut ok := true
+        match ← runEA e (Connection.start connection (getRequest originB) controls) with
+        | .ok (.error (.exchange (.invalidUrl detail))) => do
+            ok := (← checkTrue "carrier origin: the refusal names the carried origin"
+              (detail.contains s!"http://127.0.0.1:{peer.port}")) && ok
+            ok := (← checkTrue "carrier origin: the refusal names the requested origin"
+              (detail.contains s!"http://127.0.0.2:{peer.port}")) && ok
+        | .ok (.error error) => do
+            reportFailure
+              "carrier origin: the foreign-origin request is refused as an origin mismatch"
+              (reprStr error)
+            ok := false
+        | .ok (.ok stream) => do
+            let _ ← runEA e (Stream.close stream)
+            reportFailure
+              "carrier origin: the foreign-origin request is refused as an origin mismatch"
+              "an exchange started"
+            ok := false
+        | .error error => do
+            reportFailure
+              "carrier origin: the foreign-origin request is refused as an origin mismatch"
+              (toString error)
+            ok := false
+        match ← runEA e (Connection.close connection) with
+        | .ok (.ok ()) =>
+            ok := (← checkTrue "carrier origin: the carrier closes without an error"
+              true) && ok
+        | other => do
+            reportFailure "carrier origin: the carrier closes without an error"
+              (reprStr other)
+            ok := false
+        let (report, malformed, exitCode) ← finishReportPeer peer
+        ok := (← checkPeerReport "carrier origin" report malformed exitCode #[1] #[]) && ok
+        ok := (← checkTrue "carrier origin: the accepted carrier carried no request"
+          report.requests.isEmpty) && ok
+        ok := (← checkEq "carrier origin: the accepted carrier received no bytes"
+          #[(1, 0)] report.bytes) && ok
+        pure ok
+
+/-- While a first stream is live, a second start on the same connection is refused as `.busy`
+before writing. Closing the first stream ends the carrier, and the peer reports one accept, one
+request, and a byte total equal to the first actual request head's length. The reusable case ran
+first and showed the same counter reporting a positive total. -/
+def checkBusyWhileActive (e : CheckExecutor) (executable : String) : IO Bool :=
+  withReportPeer executable "hold-count" fun peer => do
+    let controls ← unscriptedControls e
+    let url : Url := { plainUrl peer.port with path := "/held" }
+    match ← runEA e (connect (exchangeConfig none) (getRequest url) controls) with
+    | .error error => do
+        reportFailure "active stream: the carrier opens for the request's origin"
+          (toString error)
+        abandonCarrierCase
+    | .ok connection => do
+        let mut ok := true
+        match ← runEA e (Connection.start connection (getRequest url) controls) with
+        | .error error => do
+            reportFailure "active stream: the first exchange returns a live stream"
+              (toString error)
+            ok := false
+        | .ok (.error error) => do
+            reportFailure "active stream: the first exchange returns a live stream"
+              (reprStr error)
+            ok := false
+        | .ok (.ok stream) => do
+            match ← runEA e (Connection.start connection (getRequest url) controls) with
+            | .ok (.error .busy) =>
+                ok := (← checkTrue
+                  "active stream: a second start is refused as busy" true) && ok
+            | .ok (.error error) => do
+                reportFailure "active stream: a second start is refused as busy"
+                  (reprStr error)
+                ok := false
+            | .ok (.ok second) => do
+                let _ ← runEA e (Stream.close second)
+                reportFailure "active stream: a second start is refused as busy"
+                  "a second exchange started"
+                ok := false
+            | .error error => do
+                reportFailure "active stream: a second start is refused as busy"
+                  (toString error)
+                ok := false
+            match ← runEA e (Stream.close stream) with
+            | .ok () =>
+                ok := (← checkTrue "active stream: closing the first stream ends the carrier"
+                  true) && ok
+            | .error error => do
+                reportFailure "active stream: closing the first stream ends the carrier"
+                  (toString error)
+                ok := false
+        let _ ← runEA e (Connection.close connection)
+        let (report, malformed, exitCode) ← finishReportPeer peer
+        ok := (← checkPeerReport "active stream" report malformed exitCode #[1] #[(1, 1)]) && ok
+        let firstHeadBytes :=
+          match report.requests[0]? with
+          | some request => request.head.size
+          | none => 0
+        ok := (← checkEq "active stream: the byte count equals the first request head's length"
+          #[(1, firstHeadBytes)] report.bytes) && ok
+        pure ok
+
+/-! ## Completion-close failure -/
+
+/-- Lift one `IO` action into the adapter's error channel. A test-only carrier `Link` needs it to
+count its own closes and to answer one read without an external system. -/
+def eaIO {α : Type} (action : IO α) : EA α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
+
+/-- A carrier `Link` in place of the peer: the write succeeds, the first read delivers a complete
+`HTTP/1.1 204 No Content` response, so the exchange has no data pieces and its trailer section
+arrives on the next read, and `close` counts its calls — the first fails with the injected cleanup
+failure and the second succeeds with no note. The counter is what the case reads to see how many
+releases the API attempted. -/
+def completionCloseLink (response : ByteArray) : IO (IO.Ref Nat × Link) := do
+  let closes ← IO.mkRef (0 : Nat)
+  let reads ← IO.mkRef (0 : Nat)
+  let link : Link :=
+    { read := fun _ () => do
+        let n ← eaIO (reads.modifyGet fun n => (n, n + 1))
+        if n == 0 then pure (.data response) else pure (.eof : RawRead)
+      write := fun _ _ => pure ()
+      close := fun () => do
+        let n ← eaIO (closes.modifyGet fun n => (n + 1, n + 1))
+        if n == 1 then
+          throw (.cleanupFailed "injected completion-close failure")
+        else
+          pure none }
+  pure (closes, link)
+
+/-- A closing-mode exchange whose completion close fails reports that failure from the
+`Stream.read?` that consumes completion, without another close attempt for the same generation; a
+later explicit `Connection.close` performs the retry and succeeds. The no-body response delivers
+its empty trailer section on the first read, and the following read consumes completion. The
+close counter is the positive control that a release was attempted, and the retry advances that
+same counter. -/
+def checkCompletionCloseFailure (e : CheckExecutor) : IO Bool := do
+  let controls ← unscriptedControls e
+  let (closes, link) ← completionCloseLink (utf8 "HTTP/1.1 204 No Content\r\n\r\n")
+  let url : Url :=
+    { scheme := "http", host := "127.0.0.1", port := some 9, path := "/completion-close" }
+  let request := getRequest url
+  match ← runEA e
+      (TransportLeanin.InternalTesting.connectionWithLink (exchangeConfig none) request link) with
+  | .error error => do
+      reportFailure
+        "completion close failure: the carrier is built over the injected link" (toString error)
+      pure false
+  | .ok connection => do
+      let mut ok := true
+      match ← runEA e (Connection.start connection request controls .closing) with
+      | .error error => do
+          reportFailure
+            "completion close failure: the closing-mode exchange returns its stream"
+            (toString error)
+          pure false
+      | .ok (.error error) => do
+          reportFailure
+            "completion close failure: the closing-mode exchange returns its stream"
+            (reprStr error)
+          pure false
+      | .ok (.ok stream) => do
+          ok := (← checkEq "completion close failure: the no-body response head arrives"
+            204 stream.response.status.code) && ok
+          match ← runEA e (Stream.read? stream) with
+          | .ok (some (.trailers fields)) =>
+              ok := (← checkThat
+                "completion close failure: the first read yields the empty trailer piece"
+                s!"the trailer piece carried {fields.size} fields" (fields.size == 0)) && ok
+          | .ok (some piece) => do
+              reportFailure
+                "completion close failure: the first read yields the empty trailer piece"
+                s!"the read returned {describePiece piece}"
+              ok := false
+          | .ok none => do
+              reportFailure
+                "completion close failure: the first read yields the empty trailer piece"
+                "the stream completed without a trailer piece"
+              ok := false
+          | .error error => do
+              reportFailure
+                "completion close failure: the first read yields the empty trailer piece"
+                s!"the read ended as {reprStr error}"
+              ok := false
+          match ← runEA e (Stream.read? stream) with
+          | .error (.cleanupFailed detail) =>
+              ok := (← checkEq
+                "completion close failure: the completion read reports the injected cleanup failure"
+                "injected completion-close failure" detail) && ok
+          | .error error => do
+              reportFailure
+                "completion close failure: the completion read reports the injected cleanup failure"
+                s!"the read ended as {reprStr error}"
+              ok := false
+          | .ok _ => do
+              reportFailure
+                "completion close failure: the completion read reports the injected cleanup failure"
+                "the read returned a response piece instead of the cleanup failure"
+              ok := false
+          ok := (← checkEq
+            "completion close failure: the completion read leaves the close attempted exactly once"
+            1 (← closes.get)) && ok
+          match ← runEA e (Connection.close connection) with
+          | .ok (.ok ()) =>
+              ok := (← checkTrue
+                "completion close failure: the explicit close retries successfully" true) && ok
+          | other => do
+              reportFailure
+                "completion close failure: the explicit close retries successfully"
+                (reprStr other)
+              ok := false
+          ok := (← checkEq
+            "completion close failure: the explicit retry advances the same counter"
+            2 (← closes.get)) && ok
+          pure ok
+
+/-- A carrier `Link` whose close counter fails the first release with the injected cleanup failure
+and reports `note` as its close note on the second, successful release. The counter is what the
+case reads to show that the first close attempted a release and the retry performed a new one. -/
+def closeNoteLink (note : Error) : IO (IO.Ref Nat × Link) := do
+  let closes ← IO.mkRef (0 : Nat)
+  let link : Link :=
+    { read := fun _ () => pure (.eof : RawRead)
+      write := fun _ _ => pure ()
+      close := fun () => do
+        let n ← eaIO (closes.modifyGet fun n => (n + 1, n + 1))
+        if n == 1 then
+          throw (.cleanupFailed "injected carrier close failure")
+        else
+          pure (some note) }
+  pure (closes, link)
+
+/-- A fresh carrier whose first `Connection.close` fails keeps its pending close notice, and the
+retried close that succeeds exposes exactly that notice. The typed carrier failure and the
+advancing close counter are the positive controls: the first close really attempted a release, and
+the second really performed a new one, so the note assertion is not vacuous about the retry. The
+note is read only after the retry succeeds. -/
+def checkCloseNoteAfterRetry (e : CheckExecutor) : IO Bool := do
+  let note : Error := .tlsFailed .record
+  let (closes, link) ← closeNoteLink note
+  let url : Url :=
+    { scheme := "http", host := "127.0.0.1", port := some 9, path := "/close-note" }
+  let request := getRequest url
+  match ← runEA e
+      (TransportLeanin.InternalTesting.connectionWithLink
+        (exchangeConfig none) request link) with
+  | .error error => do
+      reportFailure "close note after retry: the carrier is built over the injected link"
+        (toString error)
+      pure false
+  | .ok connection => do
+      let mut ok := true
+      match ← runEA e (Connection.close connection) with
+      | .ok (.error (.exchange error)) =>
+          ok := (← checkEq
+            "close note after retry: the first close reports the typed carrier failure"
+            (.cleanupFailed "injected carrier close failure") error) && ok
+      | .ok (.error other) => do
+          reportFailure
+            "close note after retry: the first close reports the typed carrier failure"
+            s!"the close did not report the carrier error: {reprStr other}"
+          ok := false
+      | .ok (.ok ()) => do
+          reportFailure
+            "close note after retry: the first close reports the typed carrier failure"
+            "the close reported success"
+          ok := false
+      | .error error => do
+          reportFailure
+            "close note after retry: the first close reports the typed carrier failure"
+            (toString error)
+          ok := false
+      ok := (← checkEq "close note after retry: the first close attempted one release"
+        1 (← closes.get)) && ok
+      let retryOk ←
+        match ← runEA e (Connection.close connection) with
+        | .ok (.ok ()) =>
+            checkTrue "close note after retry: the retried close releases the carrier" true
+        | other => do
+            reportFailure "close note after retry: the retried close releases the carrier"
+              (reprStr other)
+            pure false
+      ok := retryOk && ok
+      ok := (← checkEq "close note after retry: the retry advanced the same close counter"
+        2 (← closes.get)) && ok
+      if !retryOk then
+        pure false
+      else
+        match ← runEA e (Connection.closeNote? connection) with
+        | .error error => do
+            reportFailure
+              "close note after retry: the successful retry exposes exactly the pending close notice"
+              (toString error)
+            pure false
+        | .ok observed =>
+            ok := (← checkThat
+              "close note after retry: the successful retry exposes exactly the pending close notice"
+              s!"the close note was {reprStr observed}"
+              (observed == some note)) && ok
+            pure ok
+
 /-! ## Entry point -/
 
 def credentialsPresent (certsDir : String) : IO Bool := do
@@ -1102,8 +2423,19 @@ def runCases (executable certsDir : String) : IO UInt32 := do
   else do
     let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
     let mut ok := true
+    ok := (← checkOneShotClosingDefault e executable) && ok
+    ok := (← checkReusableSecondExchange e executable) && ok
+    ok := (← checkCloseHeaderRefusesReuse e executable) && ok
     ok := (← checkFixedLength e executable) && ok
+    ok := (← checkStreamingUpload e executable) && ok
+    ok := (← checkShortBodySource e executable) && ok
+    ok := (← checkOverlongBodySource e executable) && ok
     ok := (← checkChunked e executable) && ok
+    ok := (← checkCloseDelimitedRefusesReuse e executable) && ok
+    ok := (← checkForeignOriginRefused e executable) && ok
+    ok := (← checkBusyWhileActive e executable) && ok
+    ok := (← checkCompletionCloseFailure e) && ok
+    ok := (← checkCloseNoteAfterRetry e) && ok
     ok := (← checkCloseDelimited e executable) && ok
     ok := (← checkStreamClose e executable) && ok
     ok := (← checkDeadline e executable) && ok

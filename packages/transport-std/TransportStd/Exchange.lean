@@ -1,5 +1,15 @@
 /-
-  One HTTP/1.1 exchange over a `Std.Async` TCP client, plain or verified TLS.
+  HTTP/1.1 exchanges over a `Std.Async` TCP client, plain or verified TLS.
+
+  A `Connection` is one open carrier: the connected client socket and, for `https`, one verified
+  TLS session. It carries one exchange at a time, and `Connection.start` writes another exchange's
+  request over the same socket and TLS session while the carrier is reusable. The carrier records
+  a reuse disposition, so the caller never reconstructs it from the response: a response whose
+  `Connection` field lists `close`, an HTTP/1.0 response that does not list `keep-alive`, a
+  close-delimited body, an input that ends, any failure, or an explicit close ends the carrier.
+  `TransportStd.exchange` remains the one-shot route over the same implementation: it opens a
+  carrier for the request, runs one closing exchange over it, and closes the carrier at
+  completion.
 
   The pure `Http.Engine` owns the exchange state. This module owns the effects around it: resolve
   the URL's authority, connect a client socket, establish a TLS session for `https`, write the
@@ -19,7 +29,9 @@
   `Exchange.closeError?` reports it. The session is released only when the exchange reaches a
   terminal event, so a caller that abandons an exchange without pulling until completion leaves the
   native session and socket unreleased: Lean has no destructor, and `Std.Async` offers no close to
-  call from elsewhere.
+  call from elsewhere. Such a carrier also keeps the exchange reservation that was taken before its
+  request was written, so a later `Connection.start` or `Connection.close` is refused as `.busy`
+  until that exchange is driven to a terminal event.
 
   ## Deadlines and cancellation
 
@@ -40,7 +52,9 @@
   the engine emits them.
 -/
 import Std.Async
+import Std.Sync.Mutex
 import Http.Engine
+import Http.Policy.Reuse
 import Tls
 import TransportStd.Cancel
 import TransportStd.Config
@@ -362,33 +376,227 @@ private partial def readTlsPlaintext (socket : TCP.Socket.Client) (session : Tls
                           Tls.Session.inputEof session
                           readTlsPlaintext socket session config deadlineAt inputEnded (fuel - 1)
 
-/-! ## The exchange -/
+/-! ## Carriers and exchanges -/
 
-/-- One live exchange. The socket, the TLS session, the engine state and the unconsumed actions are
-private: a caller advances the exchange through `nextEvent` and inspects the close through
-`closeError?`. -/
-structure Exchange where
+/-- The origin a carrier is bound to: the lowercased scheme, the lowercased host, and the
+effective port. The carrier's connection and, for `https`, its certificate verification are for
+this origin alone, so a further exchange must name the same origin. -/
+private structure Origin where
+  scheme : String
+  host : String
+  port : UInt16
+
+namespace Origin
+
+private def ofRequest (scheme : String) (request : Request) (port : UInt16) : Origin :=
+  { scheme, host := request.url.host.toLower, port }
+
+private def describe (origin : Origin) : String :=
+  s!"{origin.scheme}://{origin.host}:{origin.port.toNat}"
+
+/-- Whether a request, with its scheme already lowercased and its effective port resolved, names
+the same origin. -/
+private def isSameOrigin (origin : Origin) (scheme : String) (request : Request) (port : UInt16) :
+    Bool :=
+  origin.scheme == scheme && origin.host == request.url.host.toLower && origin.port == port
+
+end Origin
+
+/-- The mutable disposition of one carrier, guarded by its connection's mutex. Start and close
+decide from this one value, so a second start cannot pass the eligibility check while the first is
+still writing, and a close cannot mark a carrier a start has already reserved. -/
+private structure CarrierState where
+  /-- The carrier's close reserved or ran: no exchange may start and the session may be freed. -/
+  closed : Bool := false
+  /-- Whether the last completed exchange left the carrier eligible for another exchange. -/
+  reusable : Bool := true
+  /-- Whether an exchange holds the carrier; the carrier carries at most one at a time. -/
+  inFlight : Bool := false
+
+/-- One open carrier: a connected client socket and, for `https`, one verified TLS session. It
+carries one exchange at a time, and only while the previous response leaves it reusable. The
+reuse disposition is recorded here as the response is read, so a caller never reconstructs it
+from framing the engine has already cleared. -/
+structure Connection where
   private mk ::
   private socket : TCP.Socket.Client
-  /-- The TLS session of an `https` exchange, `none` for `http`. -/
+  /-- The TLS session of an `https` carrier, `none` for `http`. -/
   private tls : Option Tls.Session
   private config : Config
+  /-- The origin the carrier was opened for. -/
+  private origin : Origin
+  /-- Whether the transport's end was reported to the session with `inputEof`. -/
+  private inputEnded : IO.Ref Bool
+  /-- Why the carrier's close could not finish, when it could not. -/
+  private closeNote : IO.Ref (Option Error)
+  /-- The carrier's closed, reuse, and in-flight disposition, guarded by this mutex. Every start,
+  close, and exchange transition decides from this one value rather than reading separate fields
+  across an asynchronous carrier step. -/
+  private state : Std.Mutex CarrierState
+
+/-- Why a carrier could not start an exchange. -/
+inductive ConnectionError where
+  /-- The carrier is already carrying an exchange; that exchange must be drained first. -/
+  | busy
+  /-- The carrier is closed, or its last response ended or refused the connection. -/
+  | notReusable (detail : String)
+  /-- The exchange's own transport failure, before its response began. -/
+  | exchange (error : Error)
+deriving Repr, BEq
+
+/-- The refusal as one line, naming its class and detail. -/
+def ConnectionError.toString : ConnectionError → String
+  | .busy => "the connection is already carrying an exchange"
+  | .notReusable detail => s!"the connection cannot carry another exchange: {detail}"
+  | .exchange error => error.toString
+
+instance : ToString ConnectionError := ⟨ConnectionError.toString⟩
+
+/-- One live exchange. The carrier, the engine state and the unconsumed actions are private: a
+caller advances the exchange through `nextEvent` and inspects the close through `closeError?`. -/
+structure Exchange where
+  private mk ::
+  /-- The carrier this exchange reads from and writes to. -/
+  private connection : Connection
+  /-- The connection mode the request head was rendered with. -/
+  private connectionMode : Http.Wire.ConnectionMode
   /-- The absolute monotonic instant the exchange deadline names, `none` without a deadline. -/
   private deadlineAt : Option Nat
   private state : IO.Ref Http.Engine.State
   private pending : IO.Ref (Array Http.Engine.Action)
   private finished : IO.Ref Bool
-  /-- Whether the session's close has run, so it runs once. -/
-  private closed : IO.Ref Bool
-  /-- Whether the transport's end was reported to the session with `inputEof`. -/
-  private inputEnded : IO.Ref Bool
-  /-- Why the session's close could not finish, when it could not. -/
-  private closeNote : IO.Ref (Option Error)
 
-/-- Why the adapter could not finish closing the TLS session. This is not a response failure: a
+/-- Why the adapter could not finish closing the carrier. This is not a response failure: a
 response that completed is complete, and the close runs after its outcome is decided. -/
 def Exchange.closeError? (exchange : Exchange) : IO (Option Error) :=
-  exchange.closeNote.get
+  exchange.connection.closeNote.get
+
+/-- Mark the carrier closed under its mutex. `true` means this caller owns the teardown; `false`
+means another path already reserved the close, so the session must not be freed twice. -/
+private def Connection.claimClose (connection : Connection) : IO Bool :=
+  connection.state.atomically do
+    let state ← get
+    if state.closed then
+      return false
+    else do
+      set { state with closed := true, reusable := false }
+      return true
+
+/-- Tear down a carrier whose close this caller reserved: queue this side's `close_notify`, send
+what the close queued, and free the session, then shut down the socket's write side. Closing is
+best effort because the exchange outcome is already decided when it runs; a failure is preserved
+in the carrier's close note rather than replacing that outcome. `Std.Async` has no full
+client-socket close, so its remaining resources may be finalized later. -/
+private def releaseCarrier (connection : Connection) : IO Unit := do
+  match connection.tls with
+  | none => pure ()
+  | some session => do
+      let note ← IO.mkRef (none : Option Error)
+      match ← Tls.Session.shutdown session with
+      | .error error => note.set (some (.tls error))
+      | .ok () => pure ()
+      let rec drain (fuel : Nat) : IO Unit := do
+        if fuel = 0 then
+          pure ()
+        else do
+          let bytes ← Tls.Session.takeOutput session
+          if bytes.isEmpty then
+            pure ()
+          else do
+            let sent : Except Error Unit ←
+              try
+                Async.block (TCP.Socket.Client.sendAll connection.socket #[bytes])
+                pure (.ok ())
+              catch e =>
+                pure (.error (.sendFailed s!"sending the TLS close_notify: {e}"))
+            match sent with
+            | .error error => do
+                if (← note.get).isNone then
+                  note.set (some error)
+            | .ok () => pure ()
+            drain (fuel - 1)
+      drain 64
+      Tls.Session.free session
+      connection.closeNote.set (← note.get)
+  let socketShutdown : Except Error Unit ←
+    try
+      Async.block (TCP.Socket.Client.shutdown connection.socket)
+      pure (.ok ())
+    catch e =>
+      pure (.error (.sendFailed s!"shutting down the socket write side: {e}"))
+  match socketShutdown with
+  | .error error => do
+      if (← connection.closeNote.get).isNone then
+        connection.closeNote.set (some error)
+  | .ok () => pure ()
+
+/-- Close the carrier once: the caller that reserves the close tears it down, and every later call
+leaves it alone. -/
+private def closeConnection (connection : Connection) : IO Unit := do
+  if ← connection.claimClose then
+    releaseCarrier connection
+
+/-- Reserve the carrier for one exchange, atomically and before the request's first write. The
+refusals are the eligibility checks this one decision replaces, so a second start cannot pass them
+while the first still writes. -/
+private def Connection.claimExchange (connection : Connection) :
+    IO (Except ConnectionError Unit) :=
+  connection.state.atomically do
+    let state ← get
+    if state.closed then
+      return .error (.notReusable "the connection is closed")
+    else if state.inFlight then
+      return .error .busy
+    else if !state.reusable then
+      return .error (.notReusable "the previous response ended the connection")
+    else do
+      set { state with inFlight := true }
+      return .ok ()
+
+/-- Record the exchange reservation on a carrier that has not been returned to a caller yet, so
+nothing can compete for it. The same mutex and the same reservation are used as for a reused
+carrier, which keeps the one-shot route on one release path. -/
+private def reserveFresh (connection : Connection) : IO Unit :=
+  connection.state.atomically do
+    let state ← get
+    set { state with inFlight := true }
+
+/-- Release the exchange's reservation, on every terminal path: a start whose request write failed,
+a completed response, and a terminal exchange failure. -/
+private def Connection.releaseClaim (connection : Connection) : IO Unit :=
+  connection.state.atomically do
+    let state ← get
+    set { state with inFlight := false }
+
+/-- Whether the carrier can start an exchange now: it is open, no exchange holds it, and the last
+completed response left it reusable. A fresh carrier is eligible. -/
+def Connection.reusable? (connection : Connection) : IO Bool :=
+  connection.state.atomically do
+    let state ← get
+    return !state.closed && !state.inFlight && state.reusable
+
+/-- Close the carrier: queue this side's TLS `close_notify` when a session exists, then shut down
+the socket's write side. This lets the peer observe EOF after queued writes without promising that
+the full client socket's resources have been reclaimed. A carrier an exchange holds is refused as
+`.error .busy` without touching it, because that exchange's next read would use a freed session and
+because the caller driving the exchange may be the one calling here. A close that ran returns its
+close note. -/
+def Connection.close (connection : Connection) : IO (Except ConnectionError (Option Error)) := do
+  let claimed ← connection.state.atomically do
+    let state ← get
+    if state.inFlight then
+      return (.error .busy : Except ConnectionError Bool)
+    else if state.closed then
+      return .ok false
+    else do
+      set { state with closed := true, reusable := false }
+      return .ok true
+  match claimed with
+  | .error error => pure (.error error)
+  | .ok owned => do
+      if owned then
+        releaseCarrier connection
+      pure (.ok (← connection.closeNote.get))
 
 /-- The port the URL names, defaulting to 80 for `http` and 443 for `https`, or why it cannot be
 used. -/
@@ -487,6 +695,89 @@ private def writeTransport (config : Config) (deadlineAt : Option Nat)
               | .ok () => pure ()
           pure (.ok ())
 
+/-- One CRLF, written after a chunk's data. -/
+private def crlf : ByteArray := String.toUTF8 "\r\n"
+
+/-- Open a request body source, keeping an IO failure as the typed write failure it is. -/
+private def openBodySource (source : Http.BodySource) : IO (Except Error Http.BodyReader) := do
+  try
+    pure (.ok (← source.openReader))
+  catch e =>
+    pure (.error (.sendFailed s!"opening the request body source: {e}"))
+
+/-- Pull one observation from a request body cursor, keeping an IO failure typed. -/
+private def nextBodyRead (reader : Http.BodyReader) : IO (Except Error Http.BodyRead) := do
+  try
+    pure (.ok (← reader.next))
+  catch e =>
+    pure (.error (.sendFailed s!"reading the request body source: {e}"))
+
+/-- Write a known-length source raw, one pulled piece at a time. The running total is checked
+before each piece, so the peer never sees more bytes than `Content-Length` promised, and the
+source's end is checked against the declared count, so a short source fails instead of leaving the
+peer waiting for bytes that will not arrive. -/
+private partial def writeFixedBodySource (config : Config) (deadlineAt : Option Nat)
+    (socket : TCP.Socket.Client) (tls : Option Tls.Session)
+    (state : IO.Ref Http.Engine.State) (inputEnded : IO.Ref Bool)
+    (reader : Http.BodyReader) (declared written : Nat) : IO (Except Error Unit) := do
+  match ← nextBodyRead reader with
+  | .error error => pure (.error error)
+  | .ok .end =>
+      if written == declared then
+        pure (.ok ())
+      else
+        pure (.error (.sendFailed
+          s!"the request body source ended after {written} of {declared} declared bytes"))
+  | .ok (.error detail) =>
+      pure (.error (.sendFailed s!"the request body source failed: {detail}"))
+  | .ok (.piece bytes) =>
+      if bytes.isEmpty then
+        writeFixedBodySource config deadlineAt socket tls state inputEnded reader declared written
+      else if written + bytes.size > declared then
+        pure (.error (.sendFailed
+          s!"the request body source supplied more than its declared {declared} bytes"))
+      else
+        match ← writeTransport config deadlineAt socket tls state inputEnded #[bytes] with
+        | .error error => pure (.error error)
+        | .ok () =>
+            writeFixedBodySource config deadlineAt socket tls state inputEnded reader declared
+              (written + bytes.size)
+
+/-- Write an unknown-length source with chunked transfer coding. Every nonempty pulled piece is
+its own wire chunk, and the empty final chunk follows the source's end. -/
+private partial def writeChunkedBodySource (config : Config) (deadlineAt : Option Nat)
+    (socket : TCP.Socket.Client) (tls : Option Tls.Session)
+    (state : IO.Ref Http.Engine.State) (inputEnded : IO.Ref Bool)
+    (reader : Http.BodyReader) : IO (Except Error Unit) := do
+  match ← nextBodyRead reader with
+  | .error error => pure (.error error)
+  | .ok .end =>
+      writeTransport config deadlineAt socket tls state inputEnded #[Http.Engine.chunkTerminator]
+  | .ok (.error detail) =>
+      pure (.error (.sendFailed s!"the request body source failed: {detail}"))
+  | .ok (.piece bytes) =>
+      if bytes.isEmpty then
+        writeChunkedBodySource config deadlineAt socket tls state inputEnded reader
+      else
+        match ← writeTransport config deadlineAt socket tls state inputEnded
+            #[Http.Engine.chunkSizeLine bytes.size, bytes, crlf] with
+        | .error error => pure (.error error)
+        | .ok () => writeChunkedBodySource config deadlineAt socket tls state inputEnded reader
+
+/-- Open the source and write it under the framing its declared length selects. -/
+private def writeBodySource (config : Config) (deadlineAt : Option Nat)
+    (socket : TCP.Socket.Client) (tls : Option Tls.Session)
+    (state : IO.Ref Http.Engine.State) (inputEnded : IO.Ref Bool)
+    (source : Http.BodySource) : IO (Except Error Unit) := do
+  match ← openBodySource source with
+  | .error error => pure (.error error)
+  | .ok reader =>
+      match source.length with
+      | some declared =>
+          writeFixedBodySource config deadlineAt socket tls state inputEnded reader declared 0
+      | none =>
+          writeChunkedBodySource config deadlineAt socket tls state inputEnded reader
+
 /-- Adopt one engine transition: remember its state and queue its actions in order. -/
 private def adopt (exchange : Exchange) (transition : Http.Engine.Transition) : IO Unit := do
   exchange.state.set transition.state
@@ -497,168 +788,281 @@ private def adoptInput (exchange : Exchange) (input : Http.Engine.Input) : IO Un
   let state ← exchange.state.get
   adopt exchange (Http.Engine.step state input)
 
-/-- Close the session once: queue this side's `close_notify`, send what the close queued, and free
-the session. Closing is best effort because the response outcome is already decided when it runs;
-a failure is preserved in `closeNote` rather than replacing that outcome. The socket is not
-closed: `Std.Async` offers no close, so its handle is finalized. -/
-private def closeTransport (exchange : Exchange) : IO Unit := do
-  if ← exchange.closed.get then
+/-- Record that the carrier must not carry another exchange. -/
+private def refuseReuse (exchange : Exchange) : IO Unit := do
+  exchange.connection.state.atomically do
+    let state ← get
+    set { state with reusable := false }
+
+/-- Apply the pure reuse policy to the response head the engine just delivered. The header and
+version reasons are final once the head is known; the body is judged from its framing instead,
+because completion normalizes the decoder before the body's own state could be read. -/
+private def noteResponseHead (exchange : Exchange) (head : Http.Wire.ResponseHead) : IO Unit := do
+  match Http.Policy.Reuse.decide head.version head.headers .noBody with
+  | .reusable => pure ()
+  | .notReusable _ => refuseReuse exchange
+
+/-- Mark the carrier non-reusable when the decoder selected close-delimited framing. Completion
+normalizes the decoder to its terminal phase, so the framing is read while it is still carried. -/
+private def noteFraming (exchange : Exchange) : IO Unit := do
+  let state ← exchange.state.get
+  if state.decoder.phase == .untilClose then
+    refuseReuse exchange
+
+/-- End an exchange's claim on its carrier. A completed keep-alive exchange whose response left
+the carrier reusable stays open for the next exchange; every other outcome closes it. -/
+private def finishCarrier (exchange : Exchange) : IO Unit := do
+  let carrier ← exchange.connection.state.atomically do
+    let state ← get
+    return state
+  if exchange.connectionMode == .keepAlive && carrier.reusable then
     pure ()
-  else do
-    exchange.closed.set true
-    match exchange.tls with
-    | none => pure ()
-    | some session => do
-        let note ← IO.mkRef (none : Option Error)
-        match ← Tls.Session.shutdown session with
-        | .error error => note.set (some (.tls error))
-        | .ok () => pure ()
-        let rec drain (fuel : Nat) : IO Unit := do
-          if fuel = 0 then
-            pure ()
-          else do
-            let bytes ← Tls.Session.takeOutput session
-            if bytes.isEmpty then
-              pure ()
-            else do
-              let sent : Except Error Unit ←
-                try
-                  Async.block (TCP.Socket.Client.sendAll exchange.socket #[bytes])
-                  pure (.ok ())
-                catch e =>
-                  pure (.error (.sendFailed s!"sending the TLS close_notify: {e}"))
-              match sent with
-              | .error error => do
-                  if (← note.get).isNone then
-                    note.set (some error)
-              | .ok () => pure ()
-              drain (fuel - 1)
-        drain 64
-        Tls.Session.free session
-        exchange.closeNote.set (← note.get)
+  else
+    closeConnection exchange.connection
+  exchange.connection.releaseClaim
 
 /-- End the exchange after a typed transport failure: queued actions are dropped and every later
 pull reports that no further increment will arrive, so the failure is reported exactly once. The
-TLS session, when there is one, is closed and freed here. -/
+carrier is closed, freed, and released here. -/
 private def terminate (exchange : Exchange) : IO Unit := do
-  closeTransport exchange
+  closeConnection exchange.connection
+  exchange.connection.releaseClaim
   exchange.pending.set #[]
   exchange.finished.set true
 
-/-- Read the next increment from the exchange's transport. -/
+/-- Read the next increment from the exchange's carrier. -/
 private def readExchange (exchange : Exchange) : IO (Except Error ReadResult) :=
-  match exchange.tls with
-  | none => receiveRaw exchange.socket exchange.config exchange.deadlineAt
+  match exchange.connection.tls with
+  | none => receiveRaw exchange.connection.socket exchange.connection.config exchange.deadlineAt
   | some session =>
-      readTlsPlaintext exchange.socket session exchange.config exchange.deadlineAt
-        exchange.inputEnded 4096
+      readTlsPlaintext exchange.connection.socket session exchange.connection.config
+        exchange.deadlineAt exchange.connection.inputEnded 4096
 
-/-- Start one exchange and return it positioned to deliver the response. The request actions from
-`Engine.start` are written before this returns; nothing of the response is read yet.
+/-- The absolute monotonic instant a deadline starting now names, `none` without a deadline. -/
+private def deadlineFromNow (deadline : Option Std.Time.Millisecond.Offset) : IO (Option Nat) := do
+  match deadline with
+  | none => pure none
+  | some duration => do
+      let now ← IO.monoMsNow
+      pure (some (now + duration.toInt.toNat))
 
-A request the renderer refuses fails before any socket is made. An `https` exchange verifies the
-peer through the shared session before the request is written, so an untrusted chain, a hostname
-mismatch or a protocol refusal is reported as `Error.tls` and no request byte is sent. -/
-def exchange (config : Config) (request : Request) : IO (Except Error Exchange) := do
-  let deadlineAt : Option Nat ←
-    match config.deadline with
-    | none => pure none
-    | some duration => do
-        let now ← IO.monoMsNow
-        pure (some (now + duration.toInt.toNat))
+/-- The engine failure a started exchange carries in its first actions, if any. -/
+private def startFailure? (start : Http.Engine.Transition) : Option Http.Engine.Failure :=
+  start.actions.findSome? fun action =>
+    match action with
+    | .fail failure => some failure
+    | _ => none
+
+/-- Open a carrier for the request's authority: resolve, connect, and, for `https`, perform the
+verified TLS handshake. The engine state is the sink for a deadline or cancellation signal
+observed before or during resolution, connection, or the handshake. Nothing of a request or a
+response is written or read here. -/
+private def openCarrier (config : Config) (request : Request) (deadlineAt : Option Nat)
+    (state : IO.Ref Http.Engine.State) : IO (Except Error Connection) := do
   let scheme := request.url.scheme.toLower
   if scheme != "http" && scheme != "https" then
     return .error (.unsupportedScheme request.url.scheme)
   match portFor scheme request.url with
   | .error error => return .error error
   | .ok port => do
-      let start := Http.Engine.start config.limits request
-      match start.actions.findSome? (fun action =>
-          match action with
-          | .fail failure => some failure
-          | _ => none) with
-      | some failure => return .error (errorOfFailure failure)
-      | none => do
-          let state ← IO.mkRef start.state
+      match ← boundaryStop state deadlineAt config.cancel with
+      | some error => return .error error
+      | none => pure ()
+      match ← resolve request.url.host (toString port.toNat) port with
+      | .error error => do
+          -- The lookup cannot be preempted; a signal it outlasted is the engine's decision and
+          -- is observed before the transport error chosen after it.
+          match ← boundaryStop state deadlineAt config.cancel with
+          | some stop => return .error stop
+          | none => return .error error
+      | .ok addresses => do
           match ← boundaryStop state deadlineAt config.cancel with
           | some error => return .error error
           | none => pure ()
-          match ← resolve request.url.host (toString port.toNat) port with
-          | .error error => do
-              -- The lookup cannot be preempted; a signal it outlasted is the engine's decision and
-              -- is observed before the transport error chosen after it.
-              match ← boundaryStop state deadlineAt config.cancel with
-              | some stop => return .error stop
-              | none => return .error error
-          | .ok addresses => do
+          match ← connectAddresses config deadlineAt state addresses with
+          | .error error => return .error error
+          | .ok socket => do
+              -- A connect cannot be preempted by a selector; observe the signal at the boundary
+              -- the connect leaves.
               match ← boundaryStop state deadlineAt config.cancel with
               | some error => return .error error
               | none => pure ()
-              match ← connectAddresses config deadlineAt state addresses with
-              | .error error => return .error error
-              | .ok socket => do
-                  -- A connect cannot be preempted by a selector; observe the signal at the
-                  -- boundary the connect leaves.
-                  match ← boundaryStop state deadlineAt config.cancel with
-                  | some error => return .error error
-                  | none => pure ()
-                  let inputEnded ← IO.mkRef false
-                  let requestBytes := start.actions.filterMap fun action =>
-                    match action with
-                    | .writeRequestHead bytes => some bytes
-                    | .writeRequestBody bytes =>
-                        if bytes.isEmpty then none else some bytes
-                    | _ => none
-                  let tls? : Except Error (Option Tls.Session) ←
-                    if scheme == "http" then
-                      pure (.ok (none : Option Tls.Session))
-                    else do
-                      match ← Tls.Session.new {
-                          host := request.url.host
-                          caFile := config.tlsCaFile
-                          alpn := config.tlsAlpn } with
-                      | .error error => pure (.error (.tls error))
-                      | .ok session => do
-                          match ← pumpHandshake socket session config deadlineAt
-                              state inputEnded 65536 with
-                          | .error error => do
-                              Tls.Session.free session
-                              pure (.error error)
-                          | .ok () => do
-                              match ← Tls.Session.negotiatedAlpn session with
-                              | some protocol =>
-                                  if protocol == "http/1.1" then
-                                    pure (.ok (some session))
-                                  else do
-                                    Tls.Session.free session
-                                    pure (.error (.alpnMismatch protocol))
-                              | none => pure (.ok (some session))
-                  match tls? with
-                  | .error error => return .error error
-                  | .ok tls => do
-                      match ← writeTransport config deadlineAt socket tls state inputEnded
-                          requestBytes with
+              let inputEnded ← IO.mkRef false
+              let tls? : Except Error (Option Tls.Session) ←
+                if scheme == "http" then
+                  pure (.ok (none : Option Tls.Session))
+                else do
+                  match ← Tls.Session.new {
+                      host := request.url.host
+                      caFile := config.tlsCaFile
+                      alpn := config.tlsAlpn } with
+                  | .error error => pure (.error (.tls error))
+                  | .ok session => do
+                      match ← pumpHandshake socket session config deadlineAt
+                          state inputEnded 65536 with
                       | .error error => do
-                          match tls with
-                          | some session => Tls.Session.free session
-                          | none => pure ()
-                          return .error error
+                          Tls.Session.free session
+                          pure (.error error)
                       | .ok () => do
-                          let pending ← IO.mkRef (#[] : Array Http.Engine.Action)
-                          let finished ← IO.mkRef false
-                          let closed ← IO.mkRef false
-                          let closeNote ← IO.mkRef (none : Option Error)
-                          pure (.ok {
-                            socket, tls, config, deadlineAt, state, pending, finished,
-                            closed, inputEnded, closeNote })
+                          match ← Tls.Session.negotiatedAlpn session with
+                          | some protocol =>
+                              if protocol == "http/1.1" then
+                                pure (.ok (some session))
+                              else do
+                                Tls.Session.free session
+                                pure (.error (.alpnMismatch protocol))
+                          | none => pure (.ok (some session))
+              match tls? with
+              | .error error => return .error error
+              | .ok tls => do
+                  let closeNote ← IO.mkRef (none : Option Error)
+                  let state ← Std.Mutex.new ({} : CarrierState)
+                  pure (.ok {
+                    socket, tls, config
+                    origin := Origin.ofRequest scheme request port
+                    inputEnded, closeNote, state })
+
+/-- Write an already-started exchange's request actions over the carrier and return the live
+exchange. The caller holds the carrier's exchange reservation and has heard no signal yet.
+
+A whole-body request keeps its established single write set. A source-backed request writes the
+rendered head first, then pulls the request's own source and writes each piece as it arrives; an
+unknown-length source is framed as one wire chunk per nonempty piece, and a known-length source is
+written raw under its declared count. -/
+private def startFrom (connection : Connection) (request : Request)
+    (connectionMode : Http.Wire.ConnectionMode) (deadlineAt : Option Nat)
+    (start : Http.Engine.Transition) (state : IO.Ref Http.Engine.State) :
+    IO (Except Error Exchange) := do
+  match ← boundaryStop state deadlineAt connection.config.cancel with
+  | some error => do
+      connection.releaseClaim
+      return .error error
+  | none => pure ()
+  let writeRequest : IO (Except Error Unit) := do
+    match request.bodySource with
+    | none =>
+        let requestBytes := start.actions.filterMap fun action =>
+          match action with
+          | .writeRequestHead bytes => some bytes
+          | .writeRequestBody bytes =>
+              if bytes.isEmpty then none else some bytes
+          | _ => none
+        writeTransport connection.config deadlineAt connection.socket connection.tls state
+          connection.inputEnded requestBytes
+    | some source =>
+        let headBytes := start.actions.filterMap fun action =>
+          match action with
+          | .writeRequestHead bytes => some bytes
+          | _ => none
+        match ← writeTransport connection.config deadlineAt connection.socket connection.tls state
+            connection.inputEnded headBytes with
+        | .error error => pure (.error error)
+        | .ok () =>
+            writeBodySource connection.config deadlineAt connection.socket connection.tls state
+              connection.inputEnded source
+  match ← writeRequest with
+  | .error error => do
+      closeConnection connection
+      connection.releaseClaim
+      return .error error
+  | .ok () => do
+      let pending ← IO.mkRef (#[] : Array Http.Engine.Action)
+      let finished ← IO.mkRef false
+      pure (.ok {
+        connection, connectionMode, deadlineAt, state, pending, finished })
+
+/-- Open a carrier for `request`'s origin without starting an exchange. The request is rendered
+first, so an unrenderable request fails before a socket is made; the `https` handshake verifies
+the peer before any request byte is sent. The carrier then carries exchanges through
+`Connection.start` until its reuse disposition ends it. -/
+def connect (config : Config) (request : Request) : IO (Except Error Connection) := do
+  let deadlineAt ← deadlineFromNow config.deadline
+  let scheme := request.url.scheme.toLower
+  if scheme != "http" && scheme != "https" then
+    return .error (.unsupportedScheme request.url.scheme)
+  match portFor scheme request.url with
+  | .error error => return .error error
+  | .ok _ => do
+      let start := Http.Engine.start config.limits request .keepAlive
+      match startFailure? start with
+      | some failure => return .error (errorOfFailure failure)
+      | none => do
+          let state ← IO.mkRef start.state
+          openCarrier config request deadlineAt state
+
+/-- Start one exchange over an open carrier. The request must name the carrier's origin, because
+the socket and the verified TLS session are for that origin alone. Each exchange carries its own
+deadline, measured from this call. A keep-alive exchange whose response leaves the carrier
+reusable leaves it open for the next exchange; a closing exchange ends the carrier at completion.
+`Connection.reusable?` reports the carrier's eligibility between exchanges. -/
+def Connection.start (connection : Connection) (request : Request)
+    (connectionMode : Http.Wire.ConnectionMode := .keepAlive) :
+    IO (Except ConnectionError Exchange) := do
+  let scheme := request.url.scheme.toLower
+  if scheme != "http" && scheme != "https" then
+    return .error (.exchange (.unsupportedScheme request.url.scheme))
+  match portFor scheme request.url with
+  | .error error => return .error (.exchange error)
+  | .ok port => do
+      if !connection.origin.isSameOrigin scheme request port then
+        let requested := Origin.describe (Origin.ofRequest scheme request port)
+        let carried := Origin.describe connection.origin
+        return .error (.exchange (.invalidUrl
+          s!"the request names {requested}, but the connection carries {carried}"))
+      match ← connection.claimExchange with
+      | .error error => return .error error
+      | .ok () => pure ()
+      let deadlineAt ← deadlineFromNow connection.config.deadline
+      let start := Http.Engine.start connection.config.limits request connectionMode
+      match startFailure? start with
+      | some failure => do
+          connection.releaseClaim
+          return .error (.exchange (errorOfFailure failure))
+      | none => do
+          let state ← IO.mkRef start.state
+          match ← startFrom connection request connectionMode deadlineAt start state with
+          | .error error => pure (.error (.exchange error))
+          | .ok exchange => pure (.ok exchange)
+
+/-- Start one exchange and return it positioned to deliver the response. The request actions from
+`Engine.start` are written before this returns; nothing of the response is read yet. This is the
+one-shot route: it opens a carrier for the request, renders the request in the closing mode, and
+closes the carrier when the exchange ends.
+
+A request the renderer refuses fails before any socket is made. An `https` exchange verifies the
+peer through the shared session before the request is written, so an untrusted chain, a hostname
+mismatch or a protocol refusal is reported as `Error.tls` and no request byte is sent. -/
+def exchange (config : Config) (request : Request) : IO (Except Error Exchange) := do
+  let deadlineAt ← deadlineFromNow config.deadline
+  let scheme := request.url.scheme.toLower
+  if scheme != "http" && scheme != "https" then
+    return .error (.unsupportedScheme request.url.scheme)
+  match portFor scheme request.url with
+  | .error error => return .error error
+  | .ok _ => do
+      let start := Http.Engine.start config.limits request .closing
+      match startFailure? start with
+      | some failure => return .error (errorOfFailure failure)
+      | none => do
+          let state ← IO.mkRef start.state
+          match ← openCarrier config request deadlineAt state with
+          | .error error => return .error error
+          | .ok connection => do
+              reserveFresh connection
+              startFrom connection request .closing deadlineAt start state
 
 /-- Deliver the next response increment, or `none` once the exchange has completed, failed, or been
 stopped by a deadline or cancellation signal.
 
 A typed response-path transport failure is reported once as `.error` and ends the exchange: queued
-actions are dropped, the TLS session is freed, and every later call reports `.ok none`. A deadline
+actions are dropped, the carrier is closed, and every later call reports `.ok none`. A deadline
 or cancellation signal is fed to the engine as `.deadline` or `.cancel`; the engine stops the
 exchange and its failure is likewise terminal.
+
+The response head and the body framing are judged against the pure reuse policy as they arrive,
+so the carrier's reuse disposition is recorded before the engine's completion clears the framing.
+A keep-alive exchange that leaves the carrier reusable keeps it open for `Connection.start`; every
+other completion closes it.
 
 `exchange` writes the request actions emitted by `Http.Engine.start` before returning an exchange.
 `Http.Engine.step` does not emit request-write actions. -/
@@ -674,6 +1078,7 @@ def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
         exchange.pending.set (pending.extract 1 pending.size)
         match action with
         | .responseHead head =>
+            noteResponseHead exchange head
             outcome := .ok (some (.head head))
             done := true
         | .bodyChunk bytes =>
@@ -686,16 +1091,17 @@ def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
             outcome := .ok (some (.trailers fields))
             done := true
         | .complete =>
-            closeTransport exchange
+            finishCarrier exchange
             exchange.finished.set true
             outcome := .ok (some .complete)
             done := true
         | .fail failure =>
-            closeTransport exchange
+            closeConnection exchange.connection
+            exchange.connection.releaseClaim
             exchange.finished.set true
             outcome := .error (errorOfFailure failure)
             done := true
-        | .writeRequestHead _ | .writeRequestBody _ =>
+        | .writeRequestHead _ | .writeRequestBody _ | .writeRequestBodySource _ =>
             throw (IO.userError "Http.Engine.step emitted a request-write action after start")
     | none =>
         if ← exchange.finished.get then
@@ -711,11 +1117,13 @@ def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
               adoptInput exchange signal.input
           | .ok .endOfInput =>
               adoptInput exchange .endOfInput
+              refuseReuse exchange
           | .ok (.data bytes) =>
               if bytes.isEmpty then
                 pure ()
-              else
+              else do
                 adoptInput exchange (.received bytes)
+                noteFraming exchange
   return outcome
 
 end TransportStd

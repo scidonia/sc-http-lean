@@ -50,9 +50,18 @@
   under `timeout --kill-after=1s 10s`; the suite process itself is not wrapped. No other case uses
   `IO.sleep`, waits on wall time, or asserts elapsed time. The LeanIn deadline is driven by the
   injected `LeanIn.Runtime.HarnessClock` and reads no wall clock.
-- The suite checks a raw 302 response and the pure retry, redirect, and reuse decisions as
-  separate surfaces. No adapter drives a retry, redirect, or pooling decision through a session;
-  that integration is a named `GAP`, not a pass. The suite does not claim a session route for it.
+- The suite covers the session's retry and redirect through an in-memory transport seam: a
+  redirect chain, cross-origin credential stripping, the hop cap, idempotence, the trace order,
+  and the refusals. The pooled transport is driven end to end in `PoolCases` — origin-keyed
+  reuse, a peer that closes, a request that asks to close, idle expiry, sweep, and exception
+  safety — with accepts counted at the peer. It also checks a raw 302 response and the pure
+  retry, redirect, and reuse decisions as separate surfaces. Adapter-driven redirect and retry
+  through a session are still not covered, and the suite does not claim them.
+- The session-only entrypoint is `tests/suite/SessionCheck.lean` as the `http-session-check`
+  executable:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build http-session-check && lake exe http-session-check'
+  ```
 - The `http-contract` executable declared in the root `lakefile.lean` (root module `Main`,
   `srcDir := "tests/suite"`) is not the suite entry point: the root package does not depend on
   the adapter packages, so that target cannot link them. The suite is the `http-suite` executable

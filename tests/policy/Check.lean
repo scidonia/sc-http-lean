@@ -14,7 +14,9 @@
   307 and 308 preservation, the unsupported 3xx reasons, the hop boundary, body and stale
   framing-field changes, credential stripping for same- and cross-origin destinations including
   case and default-port spellings, and removal of a caller-supplied Host after every followed
-  redirect with the returned URL bound to the destination. Reuse cases bind the HTTP/1.1 and
+  redirect, with the returned URL bound to the destination. Redirect cases also bind a preserved
+  body source to the caller's own factory and ordered pieces, and a dropped body to a source that
+  is positively cleared. Reuse cases bind the HTTP/1.1 and
   HTTP/1.0
   defaults, `close` winning over `keep-alive`, comma-separated and mixed-case tokens, no-body
   completion, and incomplete or close-delimited bodies.
@@ -68,6 +70,38 @@ def checkEqBytes (label : String) (expected actual : ByteArray) : IO Bool :=
     pure true
   else do
     reportFailure label s!"expected {describeBytes expected}, got {describeBytes actual}"
+    pure false
+
+/-- The first position at which two piece arrays differ, counting a length difference as a
+difference at the shorter array's size. `none` means the arrays hold the same pieces in the same
+order. -/
+partial def firstPieceMismatch (expected actual : Array ByteArray) (index : Nat := 0)
+    : Option Nat :=
+  if index < expected.size && index < actual.size then
+    if expected[index]! == actual[index]! then
+      firstPieceMismatch expected actual (index + 1)
+    else
+      some index
+  else if expected.size == actual.size then
+    none
+  else
+    some index
+
+/-- Compare two piece arrays structurally, without flattening: the same number of pieces, each
+byte-identical and in the same order. A mismatch names the first differing position, so a
+lookalike that yields the same total bytes with different boundaries fails. -/
+def checkEqPieces (label : String) (expected actual : Array ByteArray) : IO Bool :=
+  match firstPieceMismatch expected actual with
+  | none => do
+    IO.println s!"PASS {label}"
+    pure true
+  | some index => do
+    let expectedPiece := expected[index]?.getD ByteArray.empty
+    let actualPiece := actual[index]?.getD ByteArray.empty
+    reportFailure label
+      (s!"piece {index}: expected {describeBytes expectedPiece}, "
+        ++ s!"got {describeBytes actualPiece} "
+        ++ s!"(expected {expected.size} pieces, got {actual.size})")
     pure false
 
 /-! ## Fixtures -/
@@ -252,6 +286,46 @@ def staleHeaders : Array (String × String) :=
     ("Transfer-Encoding", "chunked")]
 
 def redirectBody : ByteArray := utf8 "abc"
+
+/-- The caller's pieces, distinctive so that a body of the same declared length cannot pass for
+them. -/
+def redirectSourcePieces : Array ByteArray :=
+  #[utf8 "first-piece-of-input-source", utf8 "second-piece-of-input-source"]
+
+def redirectSourceLength : Nat :=
+  redirectSourcePieces.foldl (fun total piece => total + piece.size) 0
+
+/-- The caller's body source factory, together with the input-owned probe its factory sets when it
+runs. Retaining this source means the followed request opens this factory; a lookalike source of
+the same declared length neither touches the probe nor yields these pieces. -/
+def redirectSourceWithProbe (pieces : Array ByteArray) : IO (BodySource × IO.Ref Bool) := do
+  let probe ← IO.mkRef false
+  let length := pieces.foldl (fun total piece => total + piece.size) 0
+  let source : BodySource :=
+    { length := some length
+      openReader := do
+        probe.set true
+        let cursor ← IO.mkRef (0 : Nat)
+        pure { next := do
+          let index ← cursor.get
+          match pieces[index]? with
+          | some piece =>
+              cursor.set (index + 1)
+              pure (.piece piece)
+          | none => pure .end } }
+  pure (source, probe)
+
+/-- The caller's framing field agrees with the source's declared length, and no chunked field
+contradicts it. -/
+def sourceHeaders : Array (String × String) :=
+  #[("Content-Type", "text/plain"), ("Content-Length", toString redirectSourceLength)]
+
+def sourceRequestOf? (method : Method) (url : Url)
+    (pairs : Array (String × String)) (source : BodySource)
+    : Except HeaderError Request := do
+  let headers ← headersOf? pairs
+  pure { method := method, url := url, headers := headers
+         bodySource := some source }
 
 def checkFollowWith (label : String) (limits : Http.Policy.Redirect.Limits) (hops : Nat)
     (fixture : Except HeaderError Request) (status : Status) (destination : Url)
@@ -463,6 +537,102 @@ def checkOriginComparison : IO Bool := do
     (!(Http.Policy.Redirect.sameOrigin policyOrigin explicitPortDestination))
   pure (a && b && c && d)
 
+/-- Pull every piece from a fresh cursor, reporting the first source error. -/
+partial def drainBody (reader : BodyReader) (pieces : Array ByteArray := #[])
+    : IO (Array ByteArray × Option String) := do
+  let observation ← reader.next
+  match observation with
+  | .piece piece => drainBody reader (pieces.push piece)
+  | .end => pure (pieces, none)
+  | .error detail => pure (pieces, some detail)
+
+/-- Assert that the source a followed request carries is the caller's own factory. Opening it runs
+the caller's input-owned probe, and draining it yields the caller's original pieces in their
+original order and boundaries, so a lookalike source of the same declared length fails even when it
+yields the same total byte count. -/
+def checkFollowedSource (label : String) (probe : IO.Ref Bool)
+    (pieces : Array ByteArray) (carried : Option BodySource) : IO Bool := do
+  let (drained, failure) ← match carried with
+    | some source => do
+      let reader ← source.openReader
+      drainBody reader
+    | none => pure ((#[] : Array ByteArray), none)
+  let touched ← probe.get
+  let factoryRan ← checkTrue
+    s!"{label}: the followed request runs the caller's own source factory" touched
+  let yielded ←
+    match failure with
+    | some detail => do
+      reportFailure
+        s!"{label}: the followed request yields the caller's original ordered pieces" detail
+      pure false
+    | none =>
+      checkEqPieces
+        s!"{label}: the followed request yields exactly the caller's original pieces in order"
+        pieces drained
+  pure (factoryRan && yielded)
+
+/-- Positively observe that the input request's body source is live: opening it runs its own
+input-owned probe and drains exactly its original pieces in order. This makes a body-dropping
+redirect's cleared source a real observation rather than an absence that was vacuous from the
+start. -/
+def checkInputSource (label : String) (probe : IO.Ref Bool)
+    (pieces : Array ByteArray) (fixture : Except HeaderError Request) : IO Bool :=
+  match fixture with
+  | .error error => do
+    reportFailure label s!"a fixture header was refused: {repr error}"
+    pure false
+  | .ok request =>
+    match request.bodySource with
+    | none => do
+      reportFailure label "expected the input request to carry a body source, but it carried none"
+      pure false
+    | some source => do
+      let reader ← source.openReader
+      let (drained, failure) ← drainBody reader
+      let touched ← probe.get
+      let present ← checkTrue s!"{label}: the input request's own source factory runs" touched
+      let yielded ←
+        match failure with
+        | some detail => do
+          reportFailure s!"{label}: the input request yields its original ordered pieces" detail
+          pure false
+        | none =>
+          checkEqPieces
+            s!"{label}: the input request yields exactly its original pieces in order"
+            pieces drained
+      pure (present && yielded)
+
+/-- A redirect that preserves the body preserves its source with its piece boundaries, and a
+redirect that drops the body clears the source and the whole-body bytes. The preserving hop opens
+the caller's own source factory and compares pieces one by one. The dropping hop uses a separate
+input source, opened through its own probe before the decision, so its cleared source is a
+positive absence rather than an unobserved field. -/
+def checkRedirectSourceFate : IO Bool := do
+  let (preservedSource, preservedProbe) ← redirectSourceWithProbe redirectSourcePieces
+  let preservedPost := sourceRequestOf? .post policyOrigin sourceHeaders preservedSource
+  let preserved ← checkFollowWith "D9: a body-preserving 307 retains the body source"
+    { maxRedirects := 10 } 0 preservedPost (statusOf 307) sameOriginDestination (fun next => do
+      let identity ← checkFollowedSource
+        "D9: the followed 307 request retains the caller's body source"
+        preservedProbe redirectSourcePieces next.request.bodySource
+      let body ← checkEqBytes "D9: the followed 307 request invents no whole-body duplicate"
+        ByteArray.empty next.request.body
+      pure (identity && body))
+  let (droppedSource, droppedProbe) ← redirectSourceWithProbe redirectSourcePieces
+  let droppedPost := sourceRequestOf? .post policyOrigin sourceHeaders droppedSource
+  let inputControl ← checkInputSource
+    "D9: the body-dropping 303 input carries a live source of its own"
+    droppedProbe redirectSourcePieces droppedPost
+  let dropped ← checkFollowWith "D9: a body-dropping 303 clears the body source"
+    { maxRedirects := 10 } 0 droppedPost (statusOf 303) sameOriginDestination (fun next => do
+      let cleared ← checkTrue "D9: the followed 303 request carries no body source"
+        next.request.bodySource.isNone
+      let body ← checkEqBytes "D9: the followed 303 request carries no whole-body body"
+        ByteArray.empty next.request.body
+      pure (cleared && body))
+  pure (preserved && inputControl && dropped)
+
 def checkRedirectRefusals : IO Bool := do
   let get := requestOf? .get policyOrigin #[] ByteArray.empty
   let a ← checkRefusedWith "D6: 300 is not followed"
@@ -613,6 +783,7 @@ def main : IO Unit := do
   allOk := (← checkRedirect307308) && allOk
   allOk := (← checkRedirectCrossOrigin) && allOk
   allOk := (← checkRedirectHostAuthority) && allOk
+  allOk := (← checkRedirectSourceFate) && allOk
   allOk := (← checkOriginComparison) && allOk
   allOk := (← checkRedirectRefusals) && allOk
   allOk := (← checkRedirectHops) && allOk

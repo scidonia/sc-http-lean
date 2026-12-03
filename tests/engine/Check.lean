@@ -87,6 +87,8 @@ def describeHeaders (headers : Array Header) : String :=
 def describeAction : Action → String
   | .writeRequestHead bytes => s!"writeRequestHead {describeBytes bytes}"
   | .writeRequestBody bytes => s!"writeRequestBody {describeBytes bytes}"
+  | .writeRequestBodySource declaredLength =>
+      s!"writeRequestBodySource {reprStr declaredLength}"
   | .responseHead head => s!"responseHead {head.status.code} {describeHeaders head.headers}"
   | .bodyChunk bytes => s!"bodyChunk {describeBytes bytes}"
   | .trailers fields => s!"trailers {describeHeaders fields}"
@@ -139,6 +141,33 @@ def emptyBodyRequest : Request :=
 
 def headRequest : Request :=
   { method := .head, url := { scheme := "http", host := "example.test", path := "/" } }
+
+/-- Distinct pieces for a known-length body source. The declared length is derived from the pieces
+so the fixture cannot disagree with the count the source reports. -/
+def sourcePieces : Array ByteArray :=
+  #[utf8 "hello", ByteArray.mk #[0x00, 0xFF], utf8 "tail"]
+
+def sourceDeclaredLength : Nat :=
+  sourcePieces.foldl (fun total piece => total + piece.size) 0
+
+/-- A fresh cursor over `sourcePieces`, opened once per exchange attempt. -/
+def knownLengthSource : BodySource :=
+  { length := some sourceDeclaredLength
+    openReader := do
+      let cursor ← IO.mkRef (0 : Nat)
+      pure { next := do
+        let index ← cursor.get
+        match sourcePieces[index]? with
+        | some piece =>
+            cursor.set (index + 1)
+            pure (.piece piece)
+        | none => pure .end } }
+
+/-- A POST whose body is the known-length source rather than whole-body bytes. -/
+def knownLengthSourceRequest : Request :=
+  { method := .post
+    url := { scheme := "http", host := "example.test", path := "/upload" }
+    bodySource := some knownLengthSource }
 
 def defaultLimits : Limits := {}
 
@@ -612,6 +641,156 @@ def checkRequestWrites : IO Bool := do
       (requestWrites (started.actions ++ stepActions)).size
     pure (a && b && c && d && e && f && g)
 
+/-- Every value of one request-head field, matched without case, from the rendered bytes. -/
+def headFieldValues (bytes : ByteArray) (name : String) : List String :=
+  let text := String.fromUTF8? bytes |>.getD ""
+  (text.splitOn "\r\n").filterMap fun line =>
+    match line.splitOn ":" with
+    | field :: value :: rest =>
+        if field.trimAscii.toString.toLower == name.toLower then
+          some (String.intercalate ":" (value :: rest)).trimAscii.toString
+        else
+          none
+    | _ => none
+
+/-- A request head rendered from a known-length body source carries exactly one
+`Content-Length`, and its value is the source's declared length. A renderer that falls back to the
+empty whole-body array would write `Content-Length: 0` for this POST. -/
+def checkKnownLengthSourceHead : IO Bool := do
+  match renderRequestHead knownLengthSourceRequest with
+  | .error error => do
+      reportFailure "the source-backed request renders a head"
+        s!"renderRequestHead refused: {repr error}"
+      pure false
+  | .ok head => do
+      let lengths := headFieldValues head "content-length"
+      let encodings := headFieldValues head "transfer-encoding"
+      let a ← checkEq
+        "the source-backed request emits exactly one Content-Length field"
+        1 lengths.length
+      let b ←
+        match lengths with
+        | [declared] =>
+            checkEq "the emitted Content-Length equals the source's declared length"
+              (toString sourceDeclaredLength) declared
+        | _ => do
+            reportFailure "the emitted Content-Length equals the source's declared length"
+              s!"expected one field carrying {sourceDeclaredLength}, got {repr lengths}"
+            pure false
+      let c ← checkTrue
+        "a known-length source does not emit chunked framing"
+        encodings.isEmpty
+      pure (a && b && c)
+
+/-- A render result is compared by typed error or exact emitted bytes. -/
+def describeRenderResult : Except WireError ByteArray → String
+  | .error error => s!"error {reprStr error}"
+  | .ok bytes => s!"ok {describeBytes bytes}"
+
+/-- Compare a public `renderRequestHead` result against the exact expected value. The constructor
+and its payload are both compared, so a different typed error, a different count, or a rendered
+head all fail the same assertion. `ByteArray` has no `BEq (Except …)` instance in this toolchain,
+so the success payload is compared with `checkEqBytes`. -/
+def checkRenderRequestHead (label : String) (request : Request)
+    (expected : Except WireError ByteArray) : IO Bool :=
+  match expected, renderRequestHead request with
+  | .error expectedError, .error actualError => checkEq label expectedError actualError
+  | .ok expectedBytes, .ok actualBytes => checkEqBytes label expectedBytes actualBytes
+  | _, actual => do
+    reportFailure label
+      s!"expected {describeRenderResult expected}, got {describeRenderResult actual}"
+    pure false
+
+/-- A caller's explicit `Content-Length` that disagrees with a known-length source is a typed
+refusal, never a silently normalized field: the source's declared length is the framing the
+renderer writes. The fixture source's pieces total 11 bytes while the caller says 0, so a renderer
+that falls back to the empty legacy body would accept the caller's count instead of refusing it.
+The expected result binds both operands to their intended sources: the caller's `0` and the
+source's own derived declared length. -/
+def checkExplicitContentLengthConflict : IO Bool := do
+  match headersOf? #[("Content-Length", "0")] with
+  | .error error => do
+      reportFailure "the explicit Content-Length fixture is accepted"
+        s!"the fixture header was refused: {repr error}"
+      pure false
+  | .ok headers => do
+      let request : Request :=
+        { method := .post
+          url := { scheme := "http", host := "example.test", path := "/upload" }
+          headers
+          bodySource := some knownLengthSource }
+      checkRenderRequestHead
+        "a source-backed request with the caller's Content-Length 0 is refused with exactly mismatchedContentLength 0 at the source's derived length"
+        request
+        (.error (.mismatchedContentLength 0 sourceDeclaredLength))
+
+/-- A request that names both nonempty whole-body bytes and a body source is refused by `start`
+with exactly one typed failure action and no write action, and the source is not opened. The
+fixture's two body operands are asserted nonempty, so the conflict is the request's rather than a
+missing body's, and the failure detail is the request's own `bodyConflict?` description rather
+than a retyped prose. The source's open callback flips a marker; the marker is asserted false
+immediately after `start`, and a manual open of the same source afterwards is the positive control
+that flips it true in this same run, so the no-open assertion cannot pass vacuously. -/
+def checkConflictingBodyRequest : IO Bool := do
+  let opened ← IO.mkRef false
+  let body : ByteArray := ByteArray.mk #[0x41]
+  let piece : ByteArray := ByteArray.mk #[0x41]
+  let source : BodySource :=
+    { length := some piece.size
+      openReader := do
+        opened.set true
+        let cursor ← IO.mkRef (some piece)
+        pure { next := do
+          match ← cursor.get with
+          | some bytes =>
+            cursor.set none
+            pure (.piece bytes)
+          | none => pure .end } }
+  let url : Url := { scheme := "http", host := "example.test", path := "/upload" }
+  let request : Request :=
+    { method := .post, url, body, bodySource := some source }
+  let a ← checkTrue "the conflict fixture carries a nonempty whole body" (!body.isEmpty)
+  let b ← checkTrue "the conflict fixture carries a body source"
+    request.bodySource.isSome
+  let started := start defaultLimits request
+  let c ←
+    match started.actions, Request.bodyConflict? request with
+    | #[.fail (.invalidRequestBody detail)], some expected =>
+        checkEq
+          "start refuses a two-body request with exactly the typed invalidRequestBody action"
+          expected detail
+    | actions, conflict =>
+        reportFailure
+          "start refuses a two-body request with exactly the typed invalidRequestBody action"
+          s!"expected exactly [.fail (.invalidRequestBody {reprStr conflict})], got {describeActions actions}"
+        pure false
+  let d ← checkEq "start refuses a two-body request before writing the head" 0
+    (countRequestHeadWrites started.actions)
+  let e ← checkEq "start refuses a two-body request before writing any request bytes" 0
+    (requestWrites started.actions).size
+  let touched ← opened.get
+  let f ← checkTrue "start does not open the source of a two-body request" (!touched)
+  let reader ← source.openReader
+  let openedAfterControl ← opened.get
+  let g ← checkTrue "opening the same source flips the marker (positive control)"
+    openedAfterControl
+  let first ← reader.next
+  let second ← reader.next
+  let h ← checkTrue "the same source's fresh reader yields the body byte"
+    (first == .piece piece)
+  let i ← checkTrue "the same source's fresh reader then yields end" (second == .end)
+  let j ←
+    match started.state.mode with
+    | .failed (.invalidRequestBody detail) =>
+        checkEq "start leaves the exchange failed with the request's own conflict detail"
+          (Request.bodyConflict? request) (some detail)
+    | other => do
+        reportFailure
+          "start leaves the exchange failed with the request's own conflict detail"
+          s!"expected the invalidRequestBody failure, got mode {repr other}"
+        pure false
+  pure (a && b && c && d && e && f && g && h && i && j)
+
 def checkEmptyBodyRequest : IO Bool := do
   match renderRequestHead emptyBodyRequest with
   | .error error => do
@@ -1051,7 +1230,8 @@ example :
         Http.Wire.renderRequestHead postRequest =
           .ok (utf8 "POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1\r\nConnection: close\r\n\r\n") := by
       decide +kernel
-    simp [start, requestWrites, hhead]
+    have hsource : postRequest.bodySource = none := rfl
+    simp [start, requestWrites, hhead, hsource, Request.bodyConflict?, requestBodyAction]
 
 example :
   let initial := (start tightLimits postRequest).state
@@ -1065,8 +1245,10 @@ example :
       Http.Wire.renderRequestHead postRequest =
         .ok (utf8 "POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 1\r\nConnection: close\r\n\r\n") := by
     decide +kernel
+  have hsource : postRequest.bodySource = none := rfl
   have hinitial : retainedStateWithin tightLimits (start tightLimits postRequest).state := by
-    simp [start, hhead, retainedStateWithin, retainedOctets, DecoderState.initialFor]
+    simp [start, hhead, hsource, Request.bodyConflict?, requestBodyAction,
+      retainedStateWithin, retainedOctets, DecoderState.initialFor]
   refine ⟨hinitial, ?_, ?_, ?_⟩
   · exact (retained_state_is_bounded tightLimits postRequest).2 _ .deadline hinitial
   · decide +kernel
@@ -1101,6 +1283,9 @@ example :
 def main : IO Unit := do
   let mut allOk := true
   allOk := (← checkRequestWrites) && allOk
+  allOk := (← checkKnownLengthSourceHead) && allOk
+  allOk := (← checkExplicitContentLengthConflict) && allOk
+  allOk := (← checkConflictingBodyRequest) && allOk
   allOk := (← checkEmptyBodyRequest) && allOk
   allOk := (← checkResponseActionOrder) && allOk
   allOk := (← checkChunksFollowReceipts) && allOk

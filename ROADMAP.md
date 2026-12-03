@@ -1,229 +1,371 @@
-# Roadmap: an HTTP/1.1 client for Lean
+# HTTP client: a session, connection reuse, and the last transport gap
 
 ## What this is
 
-A runtime-free HTTP/1.1 client: values and wire codecs, a pure exchange engine, policy decisions,
-and adapters for the runtimes the services use. The HTTP types live here; `scidonia-cloud-lean`
-depends on this package for its client, and `sc-tls-lean` supplies TLS.
+The library at `v0.1.0` speaks HTTP/1.1 through a pure exchange engine and three transports.
+It decides what to do with a response — retry, follow or reuse — but nothing applies those
+decisions, and every exchange opens and closes its own connection. This roadmap turns the
+decisions into behaviour: a session that drives them, connection reuse in the transports,
+a pool that keeps connections alive, and the one transport check that no fixture reaches.
 
-Much of the wire and engine already exists in `scidonia-cloud-lean` under `packages/transport/`
-— the pure wire codecs, an HTTP/1.1 engine over `Std.Async.TCP`, a curl process engine, and a
-loopback conformance suite. This roadmap extracts what is there into a repository of its own,
-separates the protocol from the runtime, and replaces the curl TLS path with the shared TLS
-session.
+Delivered in this pass: opt-in response content coding and incremental request bodies.
+Deliberately out of scope: curl response streaming, native HTTP/2, multipart encoding, and
+any session-level facade beyond the exchange. Those stay as the open issues they are.
 
 ## Decisions
 
-- **Types live here.** `Http.Method`, `Status`, `Header`, `Url`, `Request`, `Response` and the
-  stream type are defined in this package. `scidonia-cloud-lean` will re-export or migrate to
-  them; it does not define a second model.
-- **Protocol over data, effects at the edge.** The wire codecs and the exchange engine are pure;
-  an adapter owns the socket, the clock, cancellation and the TLS session, and pumps the engine.
-- **TLS is `sc-tls-lean`.** The `https` path drives a `Tls.Session` over the adapter's own
-  transport; `curl` remains a fallback for HTTP/2 and for peers the native path cannot serve.
-- **One request per connection** in this milestone. Reuse is a policy decision the engine and
-  the adapter both report; pooling itself is not built here.
-- **No compression negotiation.** `Accept-Encoding` is not sent and no decoding is performed;
-  a client that advertises an encoding must decode it, and that is a later package.
-- **Out of scope for this milestone:** HTTP/2 framing and HPACK, gRPC, S3 signing, proxy CONNECT,
-  and cookie jars.
-- **HTTP/2 later, in this repository.** A separate package will add HTTP/2 framing, HPACK and the
-  multiplexed session the cloud client needs for gRPC and streaming. It builds on the session
-  seam and the TLS package's ALPN support, and no item here depends on it.
-- **S3 and the service protocols** stay separate packages; this repository owns the HTTP core.
-- **Extraction, not reimplementation.** The wire checks and the loopback peer from
-  `packages/transport` are the starting conformance material; where an existing behaviour is
-  kept, its check moves with it.
-- **Dependency on `sc-tls-lean`.** The adapter packages consume it as a Lake path dependency
-  during development, because the TLS package may still change while this work runs. Before
-  the final pull request the requirement is pinned to a tag of that repository — `v0.1.0`
-  today, or a later tag once any late TLS change has landed — so the delivered tree builds
-  without a sibling checkout.
+- **The session driver belongs in the library.** Redirect and retry semantics are
+  correctness- and security-sensitive — cross-origin credential stripping, `Host`
+  re-derivation, hop caps, idempotence, `Retry-After` — and a consumer that reimplements
+  them gets one wrong. The driver is also the natural place for the trace hook a proxy or
+  client needs per attempt.
+- **The driver is written against a seam.** `Http/Session/Transport.lean` defines how a
+  session sends one exchange; the per-exchange APIs of the transports satisfy it, and a
+  pooled implementation later satisfies the same seam without touching the driver.
+- **Reuse splits at the seam.** Whether a connection can carry a second exchange, and
+  whether the renderer may leave it open, is transport and wire work that needs nothing
+  from the session; deciding when to reuse one, and holding idle ones, is the pool's
+  business. One item each, so the transport work starts before the session lands and the
+  pool is not built against a moving driver.
+- **Connection reuse is the pool's decision, not the transport's.** The pool decides by
+  origin, the reuse decision, the response framing and the peer's `Connection`. One
+  exchange at a time per connection.
+- **The connection mode is the renderer's parameter.** `Http.Engine.start` gains an
+  explicit connection mode defaulting to closing, so a keep-alive render is requested, never
+  patched into bytes afterwards, and every existing caller keeps its behaviour.
+- **Evidence lives with the package that produces it.** A transport item owns its
+  package-local peer and check, so the keep-alive cases are written where the connection is.
+- **The suite is the acceptance surface.** Its `gap-session-decisions` row becomes real
+  cases, and connection reuse gets the same treatment: an accept count at the peer is the
+  observable, not an internal counter.
 
 ## Interfaces
 
 | id | name | owner | surface |
 | --- | --- | --- | --- |
-| HTTP-VALUES | request, response and stream values | H1 | `Http/Value.lean` |
-| HTTP-WIRE | head and framing codecs | H1 | `Http/Wire/` |
-| HTTP-ENGINE | the pure exchange machine | H2 | `Http/Engine.lean` |
-| HTTP-POLICY | retry, redirect and reuse decisions | H3 | `Http/Policy/` |
+| SESSION-TRANSPORT | how a session sends one exchange | S1 | `Http/Session/Transport.lean` |
 
 ## Items
 
 | id | outcome | depends on | profile |
 | --- | --- | --- | --- |
-| H0 | Buildable package: library, flake, license, test decisions, and the contract executable declared | — | Focused |
-| H1 | Values and wire codecs: request target and header validation, head encoding and parsing, body framing, with the smuggling and injection cases refused | H0 | Assurance |
-| H2 | The pure exchange machine: bytes in, actions out, with head, framing, streaming, trailers and completion states | H1 | Assurance |
-| H3 | Pure policy: retry by failure class and idempotence, redirects with re-signing point and auth stripping, reuse decisions | H1 | Standard |
-| H4 | `transport-std`: an adapter over `Std.Async` TCP and the shared TLS session, pumping the engine | H2 | Standard |
-| H5 | `transport-leanin`: the same adapter over LeanIn's carrier and the shared TLS session | H2 | Standard |
-| H6 | Conformance suite and repository test decisions, including the public client route | H4, H5 | Standard |
-| H7 | `transport-curl`: the process engine as a fallback for HTTP/2 and peers the native path cannot serve | H1 | Focused |
+| S1 | A session applies the retry and redirect decisions over a transport seam, with a trace hook | — | Assurance |
+| S2a | The renderer can leave a connection open, and both native transports carry a second exchange on one connection | — | Assurance |
+| S2b | A pool reuses connections by origin and the session drives them under the reuse decision | S1, S2a | Assurance |
+| B1 | The URL model parses and renders the authorities and request targets RFC 3986 allows | — | Assurance |
+| B2 | Response bodies decode their content coding, or refuse an unsupported one | — | Standard |
+| B3 | Request bodies stream from a source of pieces instead of one array | — | Standard |
+| B4 | The curl transport exposes response pieces and trailers | — | Focused |
 
 ## Sequencing
 
-H0 first. Then H1. H2 and H3 run together. H4, H5 and H7 run together. H6 last.
-Every item is a build-first workflow; the Assurance items are the wire and the engine, where a
-parse or framing defect is a security defect.
+S1 and S2a run together. S2b follows both. The suite is edited by S1 and again by S2b,
+in that order. Every item is a build-first workflow; all three are Assurance, where a wrong
+redirect, a mis-rendered connection header or a mixed-up connection is a security defect.
 
-## Evidence
-
-The wire and engine items carry executable checks and kernel-checked invariants in their own
-`tests/` subtrees: segmentation invariance for the parsers, framing totality, bounded retained
-memory, and refusal of ambiguous framing. The adapters carry the same conformance suite run
-against loopback peers, and the TLS path is exercised against the shared TLS package's peer
-material. H6 collects the suite and records the commands in `AGENTS.md`, with the public
-`Client` route pinned there before it is advertised.
+The TLS write-EOF coverage item that this roadmap once carried is closed as unattainable:
+the pinned session never asks for input during a write, so no peer can reach the branch.
+Its limitation is documented at the branch and the issue carries the evidence.
 
 ```json
 {
   "version": 2,
-  "collector": "dag/http-client",
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#steering",
+      "reason": "The peer-checked evidence lives in the package-local peers and checks, so the item owns them.",
+      "changes": [
+        {
+          "item": "S2a",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Http/Wire/Head.lean",
+            "packages/transport-std/TransportStd",
+            "packages/transport-leanin/TransportLeanin"
+          ],
+          "to": [
+            "Http/Wire/Head.lean",
+            "packages/transport-std/TransportStd",
+            "packages/transport-leanin/TransportLeanin",
+            "packages/transport-std/peer",
+            "packages/transport-std/check",
+            "packages/transport-leanin/peer",
+            "packages/transport-leanin/check"
+          ]
+        }
+      ]
+    },
+    {
+      "revision": 3,
+      "source": "#steering",
+      "reason": "The engine renders the request head, so its connection mode is a parameter of Engine.start with a closing default; the transports only choose it.",
+      "changes": [
+        {
+          "item": "S2a",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Http/Wire/Head.lean",
+            "packages/transport-std/TransportStd",
+            "packages/transport-leanin/TransportLeanin",
+            "packages/transport-std/peer",
+            "packages/transport-std/check",
+            "packages/transport-leanin/peer",
+            "packages/transport-leanin/check"
+          ],
+          "to": [
+            "Http/Wire/Head.lean",
+            "Http/Engine.lean",
+            "packages/transport-std/TransportStd",
+            "packages/transport-leanin/TransportLeanin",
+            "packages/transport-std/peer",
+            "packages/transport-std/check",
+            "packages/transport-leanin/peer",
+            "packages/transport-leanin/check"
+          ]
+        }
+      ]
+    },
+    {
+      "revision": 4,
+      "source": "#steering",
+      "reason": "The pool drives the connection each transport exposes; its real instances live in the transport packages.",
+      "changes": [
+        {
+          "item": "S2b",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Http/Session/Pool.lean",
+            "tests/suite"
+          ],
+          "to": [
+            "Http/Session/Pool.lean",
+            "packages/transport-std/TransportStd",
+            "packages/transport-leanin/TransportLeanin",
+            "tests/suite"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 5,
+      "source": "#steering",
+      "reason": "An upload streams only when the adapters consume pulled request pieces, so the item owns both adapter write paths.",
+      "changes": [
+        {
+          "item": "B3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Http/Engine.lean",
+            "Http/Value.lean",
+            "tests/engine/Check.lean"
+          ],
+          "to": [
+            "Http/Engine.lean",
+            "Http/Value.lean",
+            "tests/engine/Check.lean",
+            "packages/transport-std/TransportStd/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    }
+  ],
+  "collector": "dag/session-pool",
   "base": "origin/main",
   "merge": "merge",
   "delivery": "pr",
   "ci": "advisory",
-  "gate": "nix develop -c lake build",
+  "gate": "nix develop path:$PWD -c bash -c \"set -e; lake build; for f in tests/*/Check.lean; do lake env lean --run \\\"$f\\\"; done; cd tests/suite && lake build && lake exe http-suite\"",
   "interfaces": [
-    { "id": "HTTP-VALUES", "name": "request, response and stream values", "owner": "H1", "surface": ["Http/Value.lean"] },
-    { "id": "HTTP-WIRE", "name": "head and framing codecs", "owner": "H1", "surface": ["Http/Wire/"] },
-    { "id": "HTTP-ENGINE", "name": "the pure exchange machine", "owner": "H2", "surface": ["Http/Engine.lean"] },
-    { "id": "HTTP-POLICY", "name": "retry, redirect and reuse decisions", "owner": "H3", "surface": ["Http/Policy/"] }
+    {
+      "id": "SESSION-TRANSPORT",
+      "name": "how a session sends one exchange",
+      "owner": "S1",
+      "surface": [
+        "Http/Session/Transport.lean"
+      ]
+    }
   ],
   "settlements": [],
   "items": [
     {
-      "id": "H0",
-      "title": "Buildable package",
-      "outcome": "A clean checkout builds with the pinned toolchain: Lake manifest, flake, license, test decisions, an empty Http library whose globs include its submodules, and a contract executable declared for later sources.",
+      "id": "S1",
+      "title": "Session: apply the retry and redirect decisions",
+      "outcome": "A session sends a request through a transport seam, follows a redirect chain and retries per Http.Policy, reports each attempt and redirect to a trace hook, and returns the final response or a typed failure.",
       "dependsOn": [],
-      "ownedPaths": [".gitignore", "AGENTS.md", "LICENSE", "NOTICE", "README.md", "flake.nix", "flake.lock", "lakefile.lean", "lake-manifest.json", "lean-toolchain", "Http.lean"],
-      "profile": "Focused",
-      "workflow": "build-first",
-      "evidence": ["`nix develop -c lake build` from a clean checkout", "`nix flake check`", "the declared executable is listed and has no source yet"],
-      "commit": "scaffold: Lake package, flake, and test decisions"
-    },
-    {
-      "id": "H1",
-      "title": "Values and wire codecs",
-      "outcome": "The request, response and stream values exist, and the wire codecs encode an origin-form request and parse a response head and body framing: status line and fields, Content-Length, chunked with trailers, and close-delimited bodies. Ambiguous framing is refused rather than guessed, and header names and values that could inject are refused by construction.",
-      "dependsOn": ["H0"],
-      "consumes": [],
-      "ownedPaths": ["Http/Value.lean", "Http/Wire/", "tests/wire/"],
+      "ownedPaths": [
+        "Http/Session.lean",
+        "Http/Session/",
+        "tests/suite/"
+      ],
+      "overlap": "serialize",
+      "order": 1,
+      "overlapNote": "tests/suite/ is edited again by S2b after this item lands",
       "profile": "Assurance",
       "workflow": "build-first",
+      "branch": "wi/s1-session",
       "evidence": [
-        "ported wire checks from the cloud transport's pure checks, extended with request-smuggling cases (duplicate Content-Length, Content-Length with Transfer-Encoding, obs-fold)",
-        "segmentation invariance: the same bytes split at every boundary parse to the same head and framing",
-        "header injection refused: CR, LF, NUL and bare non-token names produce typed errors",
-        "kernel-checked invariants for framing totality and bounded head retention"
+        "contracts for a redirect chain, cross-origin credential stripping, the hop cap, idempotent retry and non-idempotent refusal, each with an observed red where a pre-fix outcome exists",
+        "suite cases replacing gap-session-decisions, one line per case",
+        "the trace hook observed with attempt and redirect events"
       ],
-      "commit": "http: values and wire codecs"
+      "commit": "session: apply the retry and redirect decisions"
     },
     {
-      "id": "H2",
-      "title": "Exchange engine",
-      "outcome": "A pure exchange machine consumes the request, feeds received bytes, and emits actions: write the request head and body, deliver the response head, deliver body chunks and trailers, complete, or fail. It handles interim 1xx responses, no-body statuses, and truncation, and retains no more than the configured limits.",
-      "dependsOn": ["H1"],
-      "consumes": ["HTTP-VALUES", "HTTP-WIRE"],
-      "ownedPaths": ["Http/Engine.lean", "tests/engine/"],
+      "id": "S2a",
+      "title": "Transport: carry a second exchange on one connection",
+      "outcome": "The request renderer can leave a connection reusable, and both native transports expose a connection that runs another exchange on the same carrier, with the wire and the peer agreeing on keep-alive.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Wire/Head.lean",
+        "Http/Engine.lean",
+        "packages/transport-std/TransportStd",
+        "packages/transport-leanin/TransportLeanin",
+        "packages/transport-std/peer",
+        "packages/transport-std/check",
+        "packages/transport-leanin/peer",
+        "packages/transport-leanin/check"
+      ],
       "profile": "Assurance",
       "workflow": "build-first",
+      "branch": "wi/s2a-keepalive",
       "evidence": [
-        "scripted byte exchanges for every framing and completion path, including a response split at every byte",
-        "interim 1xx before the final response, and no-body handling for HEAD, 204 and 304",
-        "truncation and close-delimited end distinguished by typed outcomes",
-        "kernel-checked invariants: no body bytes after completion, bounded retained state, request bytes emitted exactly once"
+        "two exchanges on one connection: one accept and two requests at the peer",
+        "a peer that sends Connection: close yields two accepts",
+        "a response whose framing ends the connection is not reused",
+        "contracts with an observed red where a pre-fix outcome exists"
       ],
-      "commit": "http: pure exchange engine"
+      "commit": "transport: carry a second exchange on one connection"
     },
     {
-      "id": "H3",
-      "title": "Policy decisions",
-      "outcome": "Pure decisions decide whether a failed exchange is retried (by failure class and the call's idempotence), whether and how a redirect is followed, and whether a connection may be reused. Each returns a decision value; none performs I/O or reads a clock.",
-      "dependsOn": ["H1"],
-      "consumes": ["HTTP-VALUES"],
-      "ownedPaths": ["Http/Policy/", "tests/policy/"],
+      "id": "S2b",
+      "title": "Pool: reuse connections across exchanges",
+      "outcome": "A pool acquires and releases connections by origin, and a session reuses a connection only when the reuse decision, the framing and the peer agree; idle connections expire and are closed.",
+      "dependsOn": [
+        "S1",
+        "S2a"
+      ],
+      "consumes": [
+        "SESSION-TRANSPORT"
+      ],
+      "ownedPaths": [
+        "Http/Session/Pool.lean",
+        "packages/transport-std/TransportStd",
+        "packages/transport-leanin/TransportLeanin",
+        "tests/suite"
+      ],
+      "overlap": "serialize",
+      "order": 2,
+      "overlapNote": "tests/suite/ was edited by S1; this item lands after it",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/s2b-pool",
+      "evidence": [
+        "two session runs share one connection: one accept, two requests at the peer",
+        "a peer that sends Connection: close yields two accepts",
+        "cross-origin reuse is refused",
+        "an idle connection expires and is closed",
+        "contracts with an observed red where a pre-fix outcome exists"
+      ],
+      "commit": "transport: reuse connections across exchanges"
+    },
+    {
+      "id": "B1",
+      "title": "URL: represent the authorities and targets RFC 3986 allows",
+      "outcome": "The URL model parses and renders bracketed IPv6 authorities, noncanonical ports and a path or query containing a literal ://, so such a Location resolves and its request target is rendered correctly.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Value.lean",
+        "Http/Wire/Head.lean",
+        "tests/wire/Check.lean"
+      ],
+      "overlap": "serialize",
+      "order": 1,
+      "overlapNote": "tests/wire/Check.lean and Http/Value.lean are edited again by B2 and B3 after this item lands",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/b1-url",
+      "evidence": [
+        "an IPv6 Location resolves and renders a bracketed Host and request target",
+        "a noncanonical port renders canonically, and a literal :// in a path is not read as a scheme",
+        "the existing wire cases are unchanged",
+        "contracts with an observed red where a pre-fix outcome exists"
+      ],
+      "commit": "url: represent the authorities and targets RFC 3986 allows"
+    },
+    {
+      "id": "B2",
+      "title": "Wire: decode response content codings",
+      "outcome": "A response body with a supported Content-Encoding decodes to its plain bytes within a bound, an unsupported coding is a typed refusal, and an Accept-Encoding policy is available to callers.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Wire/Body.lean",
+        "Http/Wire/Coding.lean",
+        "Http/Wire.lean",
+        "tests/wire/Check.lean"
+      ],
+      "overlap": "serialize",
+      "order": 4,
+      "overlapNote": "tests/wire/Check.lean was edited by B1; this item lands after it",
       "profile": "Standard",
       "workflow": "build-first",
+      "branch": "wi/b2-coding",
       "evidence": [
-        "ported retry decisions from the cloud core, with idempotence-refusal and jitter-free delay cases",
-        "redirect decisions: 303 method change, 307/308 method preservation, cross-origin authorization stripping, hop cap",
-        "reuse decisions: Connection header, HTTP/1.0 defaults, and no-body cases",
-        "decision-table checks that print one line per case"
+        "a gzip response decodes to its plain bytes",
+        "an unsupported coding is a typed refusal, not raw bytes",
+        "a decoding bound refuses an expanding body",
+        "contracts with an observed red where a pre-fix outcome exists"
       ],
-      "commit": "http: retry, redirect and reuse decisions"
+      "commit": "wire: decode response content codings"
     },
     {
-      "id": "H4",
-      "title": "Std adapter",
-      "outcome": "`transport-std` carries an exchange over `Std.Async` TCP and, for `https`, over a `sc-tls-lean` session, pumping the pure engine with deadlines and cancellation, and reporting typed transport failures.",
-      "dependsOn": ["H2"],
-      "consumes": ["HTTP-VALUES", "HTTP-ENGINE"],
-      "ownedPaths": ["packages/transport-std/"],
+      "id": "B3",
+      "title": "Engine: stream request bodies",
+      "outcome": "A request body can be a source of pieces that the engine's write actions pull, so an upload streams without materialising the whole body, and the existing whole-body request keeps its behaviour.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/Engine.lean",
+        "Http/Value.lean",
+        "tests/engine/Check.lean",
+        "packages/transport-std/TransportStd/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean"
+      ],
+      "overlap": "serialize",
+      "order": 3,
+      "overlapNote": "Http/Value.lean was edited by B1; this item lands after it",
       "profile": "Standard",
       "workflow": "build-first",
+      "branch": "wi/b3-request-stream",
       "evidence": [
-        "the conformance exchanges from the cloud transport's loops moved onto this adapter: head, chunked, close-delimited, streaming",
-        "deadline and cancellation observed on reads and at phase boundaries, with the stated limit recorded",
-        "an `https` exchange against the shared TLS package's loopback peer",
-        "one line per case and a nonzero exit on mismatch"
+        "a body source larger than a bound streams, asserted at the peer by piece boundaries",
+        "a whole-body request renders the same bytes as before",
+        "contracts with an observed red where a pre-fix outcome exists"
       ],
-      "commit": "transport-std: HTTP/1.1 over Std.Async and the shared TLS session"
+      "commit": "engine: stream request bodies"
     },
     {
-      "id": "H5",
-      "title": "LeanIn adapter",
-      "outcome": "`transport-leanin` carries the same exchange over LeanIn's TCP carrier and a `sc-tls-lean` session, with the engine pumped from the carrier's async operations and deadlines and stop tokens mapped to the engine's inputs.",
-      "dependsOn": ["H2"],
-      "consumes": ["HTTP-VALUES", "HTTP-ENGINE"],
-      "ownedPaths": ["packages/transport-leanin/"],
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "the same conformance cases under the LeanIn carrier, with the adapter's own loopback peer",
-        "a parked read cancelled by the caller's stop token, and a deadline observed on the read",
-        "an `https` exchange against the shared TLS package's peer",
-        "the package's import closure contains no `Std.Async`"
+      "id": "B4",
+      "title": "transport-curl: stream response pieces and trailers",
+      "outcome": "The curl transport exposes response pieces and trailers in the same event shape as the native transports, or records why curl's whole-response surface cannot.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/transport-curl/"
       ],
-      "commit": "transport-leanin: HTTP/1.1 over the LeanIn carrier"
-    },
-    {
-      "id": "H6",
-      "title": "Conformance suite",
-      "outcome": "The repository has one conformance executable that drives the wire checks, the engine scripted exchanges, the policy decisions, and both adapters against loopback peers, plus a public client route exercised end to end. `AGENTS.md` records the run commands and the library's import rule.",
-      "dependsOn": ["H4", "H5"],
-      "consumes": ["HTTP-VALUES", "HTTP-WIRE", "HTTP-ENGINE"],
-      "ownedPaths": ["tests/suite/", "fixtures/suite/", "AGENTS.md"],
-      "overlap": "advisory",
-      "overlapNote": "AGENTS.md is shared with H0",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "`lake exe http-contract` runs every group and exits nonzero on any mismatch",
-        "the public route: a request through the client surface reaches a loopback peer and returns its response; the retry and redirect policy decides on that response, while driving the decision through a session route is a named gap",
-        "each refusal case paired with a passing exchange on the same peer configuration",
-        "AGENTS.md records the commands and that the library target imports no concurrency runtime"
-      ],
-      "commit": "tests: HTTP conformance suite and public route"
-    },
-    {
-      "id": "H7",
-      "title": "Curl fallback",
-      "outcome": "`transport-curl` carries an exchange through the `curl` process for HTTP/2 and for peers the native path cannot serve, using the shared values and reporting typed failures and deadlines.",
-      "dependsOn": ["H1"],
-      "consumes": ["HTTP-VALUES"],
-      "ownedPaths": ["packages/transport-curl/"],
       "profile": "Focused",
       "workflow": "build-first",
+      "branch": "wi/b4-curl-stream",
       "evidence": [
-        "the process argv rendering and exit classification checks moved from the cloud transport",
-        "a whole-response exchange and a deadline case against a local peer",
-        "the body is delivered whole and the limitation is documented"
+        "the suite's curl streaming row moves from GAP to PASS, or the attempt is recorded with the curl limitation and the row stays a GAP",
+        "the existing curl cases are unchanged"
       ],
-      "commit": "transport-curl: process fallback for HTTP/2"
+      "commit": "transport-curl: stream response pieces and trailers"
     }
   ]
 }

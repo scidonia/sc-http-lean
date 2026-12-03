@@ -12,17 +12,22 @@ TLS from `sc-tls-lean`, driving a `Tls.Session` over the socket it already owns.
 
 ## Status
 
-This tree is the package scaffold. The `Http` library's root module imports nothing and defines
-no values yet, and the conformance executable `http-contract` is declared with its sources
-arriving later, so there is no runnable client here.
+The library is delivered: request and response values with percent-encoding and header
+validation; the HTTP/1.1 head and body codecs, with the smuggling and injection cases refused;
+a pure exchange engine; the retry, redirect and reuse policy; a session that applies those
+decisions with RFC 3986 `Location` resolution and an ordered trace; a pool that reuses
+connections by origin; and three transports over the shared engine — `Std.Async` TCP,
+LeanIn's carrier, and the `curl` process — each with its own package and check. A conformance
+suite drives the same cases across them.
 
 ## Design target
 
-- The wire codecs and exchange engine will be pure; an adapter will own the socket, the clock,
+- The wire codecs and exchange engine are pure; an adapter owns the socket, the clock,
   cancellation and the TLS session.
-- The initial milestone is one request per connection. Reuse will be a policy decision the engine
-  and adapter report; connection pooling is not planned.
-- The client will not negotiate compression: it will not send `Accept-Encoding` or decode
+- A pool reuses a connection by origin only when the response framing, the peer's `Connection`
+  and the reuse decision agree, and the transport may only veto; a request carrying
+  `Connection: close` is never reused.
+- The client does not yet negotiate compression: it does not send `Accept-Encoding` or decode
   compressed bodies.
 
 ## Non-goals

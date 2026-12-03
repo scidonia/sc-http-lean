@@ -3,8 +3,10 @@
 
   One exchange is one process whose parts arrive through files: `-D` writes the response head,
   `-o` the body, and `--data-binary @` reads the request body. Files keep binary request and
-  response bytes intact and make the boundary between the parts explicit; the process must exit
-  before the body file is complete, which is why this engine is whole-response only.
+  response bytes intact and make the boundary between the parts explicit. This invocation does
+  not request `--no-buffer`, so curl may buffer writes to its body file; regardless, this engine
+  waits for the process to exit and reads files afterwards, exposing one whole response rather
+  than body pieces. That is this adapter's process lifecycle, not a curl limitation.
 
   The argv is the same instruction this engine has always written: `--proto =https,http` so a
   redirect or a scheme rewrite cannot become a `file:` read, `--tlsv1.2` as the TLS floor, the
@@ -80,11 +82,18 @@ private def validateHeader (header : Header) : Except Error Unit :=
   | .error (.controlInValue name) =>
     .error (.invalidRequest s!"header {name} carries a control character in its value")
 
-/-- Everything this engine refuses before starting a process: an unrenderable URL, a HEAD
+/-- Everything this engine refuses before starting a process: an unrenderable URL, a request that
+names two body forms, an incremental body source this whole-response engine cannot stage, a HEAD
 request with a body, a header that fails its re-check, and a chunked request body, which curl is
 not told to encode. -/
 def validate (request : Request) : Except Error Unit := do
   validateUrl request.url
+  match request.bodyConflict? with
+  | some detail => throw (.invalidRequest detail)
+  | none => pure ()
+  if request.bodySource.isSome then
+    throw (.invalidRequest
+      "the curl engine cannot carry an incremental request body source; use a native transport")
   if request.method == .head && request.body.size > 0 then
     throw (.invalidRequest "a HEAD request carries no body")
   for header in request.headers do

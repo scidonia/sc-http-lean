@@ -1,6 +1,6 @@
 /-
-  Wire behavior checks for the H1 values and codecs, through the public `Http.Value` and
-  `Http.Wire` entry points only.
+  Wire behavior checks for the H1 values and codecs, through the public `Http.Value`,
+  `Http.Wire` and `Http.Session` entry points only.
 
   Actor: an HTTP package consumer that renders one request head and consumes one response
   incrementally. These checks bind the rendered request line to the request's method, origin-form
@@ -20,10 +20,22 @@
   such data, kept in the received path or raw query and re-rendered unchanged, while an
   origin-form request head refuses it as `invalidRequestTarget` for the complete target and
   emits no bytes, and a percent-encoded `%23` renders as the ordinary data octet it is. A
-  relative reference, an IPv6 authority, or an empty host, port or scheme parses to `none`
-  rather than to an error. A port is accepted only in canonical decimal spelling: the text must
-  parse as a `Nat` and equal that number's `toString`, so a canonical `:80` round-trips while a
-  leading-zero `:080`, a signed `:+80`, and an empty `:` are refused.
+  relative reference or an empty host or scheme parses to `none` rather than to an error, and a
+  bracketed IPv6 authority parses with its address stored unbracketed and re-renders bracketed.
+  A port is accepted whenever its text parses as a `Nat`, and it re-renders in canonical decimal
+  spelling: a canonical `:80` round-trips, a leading-zero `:080` parses to 80 and renders `:80`,
+  while a signed `:+80` and an empty `:` are refused. The scheme delimiter is read only at the
+  start, so a literal `://` in the path or query is data that round-trips. A consumer's session
+  follows a 302 whose `Location` carries such an authority and target and sends exactly the
+  resolved request: the observed destination's `Url` re-renders canonically, and its rendered
+  head names the bracketed `Host` and the origin-form target. A response's `Content-Encoding` is
+  reduced by one opt-in call over a complete body: a single `gzip` body decodes to exactly its
+  plain bytes, and consecutive members under one coding decode as a sequence. A coding other than
+  `gzip` is `unsupportedCoding`, truncated or inconsistent gzip framing is `malformedGzip`, and
+  an expansion past `CodingLimits.maxDecodedBodyBytes` is `decodedBodyTooLarge`; each refusal is
+  paired with a valid decode in the same run. The opt-in `Accept-Encoding` policy names `gzip`,
+  and applying it to a request replaces the caller's existing `Accept-Encoding` field while
+  leaving an unrelated field in place.
 
   Run from the repository root:
     nix develop "path:$PWD" -c lake env lean --run tests/wire/Check.lean
@@ -32,6 +44,8 @@ import Http.Value
 import Http.Wire.Types
 import Http.Wire.Body
 import Http.Wire.Head
+import Http.Wire
+import Http.Session
 
 open Http
 open Http.Wire
@@ -272,6 +286,76 @@ def checkUrlParsing : IO Bool := do
     let rendered ← checkEq "C3: a canonical decimal port re-renders byte-for-byte"
       canonicalPort (Url.render parsed)
     pure (port && rendered)
+  -- A noncanonical decimal port is its numeric value; the render is canonical, so the input's
+  -- leading zeros are gone rather than preserved.
+  let paddedPort := "https://host:080/path"
+  let paddedPortParsed ← checkUrlParsed "C3: a leading-zero decimal port parses" paddedPort fun parsed => do
+    let port ← checkEq "C3: a leading-zero port carries its numeric value" (some 80) parsed.port
+    let rendered ← checkEq "C3: a leading-zero port renders canonically"
+      "https://host:80/path" (Url.render parsed)
+    pure (port && rendered)
+  -- A bracketed IPv6 literal is parsed as one authority: the colons inside the brackets are
+  -- address text, not port separators, and the stored host omits the brackets.
+  let ipv6 := "https://[2001:db8::1]/a"
+  let ipv6Parsed ← checkUrlParsed "C3: a bracketed IPv6 authority parses" ipv6 fun parsed => do
+    let host ← checkEq "C3: a bracketed IPv6 authority stores its address unbracketed"
+      "2001:db8::1" parsed.host
+    let port ← checkEq "C3: an IPv6 authority without a port has no port field"
+      (none : Option Nat) parsed.port
+    let rendered ← checkEq "C3: an IPv6 authority re-renders with brackets" ipv6 (Url.render parsed)
+    pure (host && port && rendered)
+  let ipv6Port := "https://[::1]:8443/a"
+  let ipv6PortParsed ← checkUrlParsed "C3: an IPv6 authority with a port parses" ipv6Port fun parsed => do
+    let host ← checkEq "C3: an IPv6 authority with a port stores its address unbracketed"
+      "::1" parsed.host
+    let port ← checkEq "C3: an IPv6 authority carries its decimal port" (some 8443) parsed.port
+    let rendered ← checkEq "C3: an IPv6 authority with a port re-renders with brackets"
+      ipv6Port (Url.render parsed)
+    pure (host && port && rendered)
+  let ipv6Padded := "https://[2001:db8::1]:080/a"
+  let ipv6PaddedParsed ← checkUrlParsed
+    "C3: an IPv6 authority with a leading-zero port parses" ipv6Padded fun parsed => do
+      let port ← checkEq "C3: an IPv6 authority's leading-zero port carries its numeric value"
+        (some 80) parsed.port
+      let rendered ← checkEq "C3: an IPv6 authority's port renders canonically"
+        "https://[2001:db8::1]:80/a" (Url.render parsed)
+      pure (port && rendered)
+  -- The scheme delimiter is read only at the start: a later literal `://` is path or query data
+  -- and re-renders unchanged.
+  let pathDelimiter := "https://api.example/a://b"
+  let pathDelimiterParsed ← checkUrlParsed "C3: a literal :// in the path parses" pathDelimiter fun parsed => do
+    let host ← checkEq "C3: a path's literal :// leaves the authority at the first delimiter"
+      "api.example" parsed.host
+    let path ← checkEq "C3: a literal :// in the path stays in the path"
+      "/a://b" parsed.path
+    let rendered ← checkEq "C3: a literal :// in the path re-renders byte-for-byte"
+      pathDelimiter (Url.render parsed)
+    pure (host && path && rendered)
+  let queryDelimiter := "https://api.example/a?next=https://b/x://y"
+  let queryDelimiterParsed ← checkUrlParsed "C3: a literal :// in the query parses" queryDelimiter fun parsed => do
+    let path ← checkEq "C3: a literal :// in the query leaves the path" "/a" parsed.path
+    let query ← checkEq "C3: a literal :// in the query stays in the raw query"
+      (Query.raw "next=https://b/x://y") parsed.query
+    let rendered ← checkEq "C3: a literal :// in the query re-renders byte-for-byte"
+      queryDelimiter (Url.render parsed)
+    pure (path && query && rendered)
+  -- The bracketed form accepts every RFC 3986 `IPv6address` shape this check names: a full
+  -- eight-group address, a compressed address, and an IPv4-embedded address.
+  let ipv6Full := "https://[1:2:3:4:5:6:7:8]/a"
+  let ipv6FullParsed ← checkUrlParsed "C3: a full eight-group IPv6 authority parses" ipv6Full fun parsed => do
+    let host ← checkEq "C3: a full eight-group IPv6 authority stores its address"
+      "1:2:3:4:5:6:7:8" parsed.host
+    let rendered ← checkEq "C3: a full eight-group IPv6 authority re-renders with brackets"
+      ipv6Full (Url.render parsed)
+    pure (host && rendered)
+  let ipv4Embedded := "https://[::ffff:192.0.2.1]:443/a"
+  let ipv4EmbeddedParsed ← checkUrlParsed "C3: an IPv4-embedded IPv6 authority parses" ipv4Embedded fun parsed => do
+    let host ← checkEq "C3: an IPv4-embedded IPv6 authority stores its address"
+      "::ffff:192.0.2.1" parsed.host
+    let port ← checkEq "C3: an IPv4-embedded IPv6 authority carries its port" (some 443) parsed.port
+    let rendered ← checkEq "C3: an IPv4-embedded IPv6 authority re-renders with brackets"
+      ipv4Embedded (Url.render parsed)
+    pure (host && port && rendered)
   -- The valid absolute URL is the affirmative control for the refusals below: this same reader
   -- accepted a well-formed input in this run, so a `none` below is a refusal, not a dead reader.
   let controlUrl : Url :=
@@ -280,28 +364,53 @@ def checkUrlParsing : IO Bool := do
     (some controlUrl) (Url.parse? "https://api.example:8443/a")
   let relative ← checkEq "C3: a relative reference is none, not an error"
     (none : Option Url) (Url.parse? "/v1/things?page=2")
-  let ipv6 ← checkEq "C3: a multi-colon IPv6 authority is none, not misinterpreted"
-    (none : Option Url) (Url.parse? "https://[::1]:8443/a")
   let emptyHost ← checkEq "C3: an empty host is none"
     (none : Option Url) (Url.parse? "https:///a")
   let emptyPort ← checkEq "C3: an empty port is none"
     (none : Option Url) (Url.parse? "https://host:/path")
-  let leadingZeroPort ← checkEq "C3: a noncanonical leading-zero port is none"
-    (none : Option Url) (Url.parse? "https://host:080/path")
   let signedPort ← checkEq "C3: a signed port is none"
     (none : Option Url) (Url.parse? "https://host:+80/path")
   let malformedPort ← checkEq "C3: a non-decimal port is none"
     (none : Option Url) (Url.parse? "https://api.example:8o80/a")
+  let malformedIpv6Port ← checkEq "C3: a non-decimal IPv6 authority port is none"
+    (none : Option Url) (Url.parse? "https://[::1]:8o80/a")
+  let unbracketedIpv6 ← checkEq "C3: an unbracketed multi-colon authority is none"
+    (none : Option Url) (Url.parse? "https://::1/a")
+  let unclosedBracket ← checkEq "C3: an unclosed IPv6 bracket is none"
+    (none : Option Url) (Url.parse? "https://[::1/a")
+  let emptyBracket ← checkEq "C3: an empty bracketed authority is none"
+    (none : Option Url) (Url.parse? "https://[]/a")
+  let bracketWithoutColon ← checkEq "C3: a bracketed authority with no address colon is none"
+    (none : Option Url) (Url.parse? "https://[abc]/a")
+  let malformedIPv6 ← checkEq "C3: a bracketed authority that is not an IPv6 address is none"
+    (none : Option Url) (Url.parse? "https://[a:b]/a")
+  let bracketTrailing ← checkEq "C3: trailing text after an IPv6 bracket is none"
+    (none : Option Url) (Url.parse? "https://[::1]x/a")
+  let shortIPv6 ← checkEq "C3: an IPv6 authority with too few groups is none"
+    (none : Option Url) (Url.parse? "https://[1:2:3]/a")
+  let longIPv6 ← checkEq "C3: an IPv6 authority with too many groups is none"
+    (none : Option Url) (Url.parse? "https://[1:2:3:4:5:6:7:8:9]/a")
+  let doubleCompression ← checkEq "C3: an IPv6 authority with two :: runs is none"
+    (none : Option Url) (Url.parse? "https://[2001:db8::1::2]/a")
+  let overlongGroup ← checkEq "C3: an IPv6 authority with an overlong group is none"
+    (none : Option Url) (Url.parse? "https://[12345::]/a")
+  let badOctet ← checkEq "C3: an IPv4-embedded authority with an out-of-range octet is none"
+    (none : Option Url) (Url.parse? "https://[::ffff:256.0.0.1]/a")
+  let leadingZeroOctet ← checkEq "C3: an IPv4-embedded authority with a leading-zero octet is none"
+    (none : Option Url) (Url.parse? "https://[::ffff:192.168.001.1]/a")
   let emptyScheme ← checkEq "C3: an empty scheme is none"
     (none : Option Url) (Url.parse? "://api.example/a")
-  let secondDelimiter ← checkEq "C3: a second :// is none, not mis-split"
-    (none : Option Url) (Url.parse? "https://api.example/a://b")
   let controlHost ← checkEq "C3: a control-bearing host is none, not a header injection"
     (none : Option Url) (Url.parse? "https://api.example\r\nInjected/v1")
   pure (a && b && noPortParsed && fragmentPath && trailingQuery && absentQuery
-    && canonicalPortParsed && control && relative && ipv6 && emptyHost && emptyPort
-    && leadingZeroPort && signedPort && malformedPort && emptyScheme
-    && secondDelimiter && controlHost)
+    && canonicalPortParsed && paddedPortParsed && ipv6Parsed && ipv6PortParsed
+    && ipv6PaddedParsed && ipv6FullParsed && ipv4EmbeddedParsed
+    && pathDelimiterParsed && queryDelimiterParsed && control
+    && relative && emptyHost && emptyPort && signedPort && malformedPort
+    && malformedIpv6Port && unbracketedIpv6 && unclosedBracket && emptyBracket
+    && bracketWithoutColon && malformedIPv6 && bracketTrailing && shortIPv6
+    && longIPv6 && doubleCompression && overlongGroup && badOctet
+    && leadingZeroOctet && emptyScheme && controlHost)
 
 /-! ## C4: request-head rendering -/
 
@@ -448,6 +557,32 @@ def checkRequestHeads : IO Bool := do
   let noPort ← checkRendered
     "C4: Host synthesis carries the URL host and omits an absent port"
     (requestOf? .get getUrlWithoutPort #[] ByteArray.empty) expectedGetWithoutPort
+  let ipv6Url : Url :=
+    { scheme := "http", host := "2001:db8::1", port := some 8080
+      path := "/v1/things", query := Query.raw "page=2" }
+  let ipv6Head ← checkRendered
+    "C4: an IPv6 host renders its address bracketed in Host"
+    (requestOf? .post ipv6Url #[] postBody)
+    (utf8 "POST /v1/things?page=2 HTTP/1.1\r\nHost: [2001:db8::1]:8080\r\nContent-Length: 3\r\nConnection: close\r\n\r\n")
+  let ipv6WithoutPortUrl : Url :=
+    { scheme := "http", host := "::1", path := "/v1/things", query := Query.raw "page=2" }
+  let ipv6WithoutPortHead ← checkRendered
+    "C4: an IPv6 host without a port renders a bracketed Host"
+    (requestOf? .get ipv6WithoutPortUrl #[] ByteArray.empty)
+    (utf8 "GET /v1/things?page=2 HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n")
+  let ipv6HostMatching ← checkRenderHost
+    "C4: a caller Host matches the bracketed IPv6 authority"
+    (requestOf? .post ipv6Url #[("Host", "[2001:db8::1]:8080")] postBody) "[2001:db8::1]:8080"
+  let ipv6HostUnbracketed ← checkRenderRefused
+    "C4: a caller Host that omits the IPv6 brackets is a typed refusal"
+    (requestOf? .post ipv6Url #[("Host", "2001:db8::1:8080")] postBody)
+    (.conflictingHost "2001:db8::1:8080" "[2001:db8::1]:8080")
+  let delimiterUrl : Url :=
+    { scheme := "http", host := "api.example", path := "/next://x", query := Query.raw "q=1" }
+  let delimiterHead ← checkRendered
+    "C4: a literal :// in the path stays in the origin-form target"
+    (requestOf? .get delimiterUrl #[] ByteArray.empty)
+    (utf8 "GET /next://x?q=1 HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\n\r\n")
   let getWithBody ← checkRendered
     "C4: a non-empty body determines the synthesized Content-Length for GET"
     (requestOf? .get postUrl #[] postBody) expectedGetWithBody
@@ -506,6 +641,8 @@ def checkRequestHeads : IO Bool := do
       #[] ByteArray.empty)
     (.invalidHeader (.controlInValue "Host"))
   pure (dedup && synthesized && utf8Body && hostMatching && hostCaseInsensitive && noPort
+    && ipv6Head && ipv6WithoutPortHead && ipv6HostMatching && ipv6HostUnbracketed
+    && delimiterHead
     && getWithBody && putEmpty && callerConnection && mismatch && duplicateLength
     && duplicateHost && conflictingHost && missingPort && requestTransferEncoding
     && invalidLength && emptyHost && hostCrLf && hostBareCr && hostBareLf && hostNul)
@@ -583,6 +720,86 @@ def checkOriginFormFragment : IO Bool := do
         (utf8 "GET /p?q=%23 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")
       pure (target && rendered)
   pure (pathFragmentChecked && queryFragmentChecked && ordinaryChecked && encodedChecked)
+
+/-! ## C1: an IPv6 Location resolves to a request -/
+
+/-- A consumer's session follows one redirect whose `Location` carries a bracketed IPv6
+authority, a noncanonical port, and a literal `://` in its path. The in-memory transport is the
+only effect: it queues the 302 then the 200 and records every request it is asked to send, so
+the check binds the Location's components to the destination the session resolved, the `Url`
+that destination re-renders as, and the head rendered for that same request. -/
+def checkIpv6LocationResolution : IO Bool := do
+  let location := "https://[2001:db8::1]:080/next://x?q=1"
+  match headersOf? #[("Location", location)] with
+  | .error error => do
+    reportFailure "C1: an IPv6 Location resolves at the session boundary"
+      s!"fixture header refused: {repr error}"
+    pure false
+  | .ok locationHeaders => do
+    let received ← IO.mkRef (#[] : Array Request)
+    let queue ← IO.mkRef
+      (#[Except.ok ({ status := { code := 302 }, headers := locationHeaders } : Response),
+         Except.ok ({ status := { code := 200 }, body := utf8 "ok" } : Response)]
+        : Array (Except Unit Response))
+    let transport : Http.Session.Transport Unit :=
+      { send := fun request => do
+          received.modify fun requests => requests.push request
+          let pending ← queue.get
+          match pending.toList with
+          | [] => pure (Except.error ())
+          | outcome :: rest => do
+            queue.set rest.toArray
+            pure outcome }
+    let session : Http.Session.Session Unit :=
+      { config := { classify := fun _ => .permanent, policy := { maxAttempts := 1 } }
+        transport, redirectLimits := { maxRedirects := 5 } }
+    let initial : Request :=
+      { method := .get
+        url := { scheme := "https", host := "origin.example", path := "/start" } }
+    let result ← Http.Session.Session.run session initial
+    let finalStatus :=
+      match result with
+      | .ok response => some response.status.code
+      | .error _ => none
+    let final ← checkEq "C1: the IPv6 Location redirect returns the final response"
+      (some 200) finalStatus
+    let requests ← received.get
+    let count ← checkEq "C1: following the Location sends exactly two requests"
+      2 requests.size
+    let destination ←
+      match requests[1]? with
+      | none => do
+        reportFailure "C1: the resolved destination carries the IPv6 authority and target"
+          s!"the transport received {requests.size} request(s)"
+        pure false
+      | some request => do
+        let host ← checkEq "C1: the resolved destination stores the address unbracketed"
+          "2001:db8::1" request.url.host
+        let port ← checkEq "C1: the resolved destination carries the port's numeric value"
+          (some 80) request.url.port
+        let path ← checkEq "C1: the resolved destination keeps a literal :// in the path"
+          "/next://x" request.url.path
+        let query ← checkEq "C1: the resolved destination keeps the raw query"
+          (Query.raw "q=1") request.url.query
+        let rendered ← checkEq "C1: the resolved destination re-renders canonically"
+          "https://[2001:db8::1]:80/next://x?q=1" (Url.render request.url)
+        pure (host && port && path && query && rendered)
+    let head ←
+      match requests[1]? with
+      | none => pure false
+      | some request =>
+        match renderRequestHead request with
+        | .ok bytes =>
+          checkEqBytes
+            "C1: the resolved request renders a bracketed Host and an origin-form target"
+            (utf8 "GET /next://x?q=1 HTTP/1.1\r\nHost: [2001:db8::1]:80\r\nConnection: close\r\n\r\n")
+            bytes
+        | .error error => do
+          reportFailure
+            "C1: the resolved request renders a bracketed Host and an origin-form target"
+            s!"expected a rendered head, got {repr error}"
+          pure false
+    pure (final && count && destination && head)
 
 /-! ## C5: response-head parsing -/
 
@@ -1492,6 +1709,256 @@ def checkSegmentationInvariance : IO Bool := do
     (DecoderState.initialFor .head) sweepHeadResponse expectedSweepHead
   pure (a && b && c && d && e)
 
+/-! ## Content-coding decode -/
+
+/-- One static gzip member: a ten-byte header, one fixed-Huffman DEFLATE block, and the eight-byte
+trailer whose CRC32 and ISIZE cover the sixty-four plain `0x41` octets the block expands to. -/
+def gzipMemberA64 : ByteArray :=
+  ByteArray.mk
+    #[0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03,
+      0x73, 0x74, 0xA4, 0x0C, 0x00, 0x00,
+      0x3C, 0x62, 0x4C, 0x41, 0x40, 0x00, 0x00, 0x00]
+
+/-- The plain bytes the gzip fixture expands to. -/
+def gzipPlainA64 : ByteArray := ByteArray.mk (Array.replicate 64 0x41)
+
+/-- The plain bytes two concatenated gzip fixtures expand to. -/
+def gzipPlainA128 : ByteArray := ByteArray.mk (Array.replicate 128 0x41)
+
+/-- Two consecutive gzip members, which one `gzip` content coding covers. -/
+def gzipTwoMembers : ByteArray := gzipMemberA64 ++ gzipMemberA64
+
+/-- The distance from a member's start to the first byte of its trailer: the CRC32 and ISIZE
+fields are the last eight bytes of the member. -/
+def gzipTrailerOffset : Nat := gzipMemberA64.size - 8
+
+/-- Two members whose second copy carries its first CRC32 trailer byte flipped. The second member
+inflates, but its trailer no longer covers the bytes the member produced. -/
+def gzipCorruptSecondMember : ByteArray :=
+  let corruptAt := gzipMemberA64.size + gzipTrailerOffset
+  gzipTwoMembers.set! corruptAt (gzipTwoMembers.get! corruptAt ^^^ 0x01)
+
+/-- A body that ends before a gzip member's ten-byte header is complete. -/
+def gzipTruncatedHeader : ByteArray := ByteArray.mk #[0x1F, 0x8B]
+
+/-- One complete gzip member whose single dynamic-Huffman block declares a 5-bit HDIST field of
+31, so its header carries 32 distance-code lengths even though RFC 1951 defines only 30 distance
+symbols. Every distance length is zero, and the block's data symbols are only the literal `A`
+and end-of-block, so the reserved distance symbols 30 and 31 are never decoded. The ten-byte
+gzip header, the DEFLATE stream, and the CRC32/ISIZE trailer cover one plain `0x41` octet. -/
+def gzipDynamicHdist32Member : ByteArray :=
+  ByteArray.mk
+    #[0x1F, 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x05, 0xFF,
+      0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x10, 0x8B, 0x9E, 0xD9, 0xD3,
+      0x01, 0x00, 0x00, 0x00]
+
+/-- Decode a body through the public content-coding entry point for a response whose
+`Content-Encoding` carries the single token `coding`. A refused fixture header is reported here,
+so a check that expects a decode cannot pass because the fixture field was dropped. -/
+def codingResult? (label coding : String) (limits : CodingLimits) (body : ByteArray) :
+    IO (Option (Except CodingError ByteArray)) :=
+  match headersOf? #[("Content-Encoding", coding)] with
+  | .error error => do
+    reportFailure label s!"the Content-Encoding fixture was refused: {repr error}"
+    pure none
+  | .ok headers => pure (some (decodeContentEncoding limits headers body))
+
+/-- Require the decode to have succeeded with exactly `expected` plain bytes, so a refusal is
+distinguished from an empty, truncated, or differently decoded success. -/
+def checkCodingDecoded (label : String) (expected : ByteArray)
+    (result : Except CodingError ByteArray) : IO Bool :=
+  match result with
+  | .ok actual => checkEqBytes label expected actual
+  | .error error => do
+    reportFailure label
+      s!"expected the decoded bytes {describeBytes expected}, got the coding error {repr error}"
+    pure false
+
+/-- Require the exact typed coding refusal, distinguishing it from success and from any other
+refusal. -/
+def checkCodingError (label : String) (expected : CodingError)
+    (result : Except CodingError ByteArray) : IO Bool :=
+  match result with
+  | .error actual => checkEq label expected actual
+  | .ok bytes => do
+    reportFailure label
+      s!"expected the coding error {repr expected}, got the bytes {describeBytes bytes}"
+    pure false
+
+/-- Require a `malformedGzip` refusal without pinning its diagnostic detail, and require that no
+partial output accompanies it. -/
+def checkCodingMalformed (label : String)
+    (result : Except CodingError ByteArray) : IO Bool :=
+  match result with
+  | .error (.malformedGzip _) => do
+    IO.println s!"PASS {label}"
+    pure true
+  | .error other => do
+    reportFailure label s!"expected a malformedGzip refusal, got {repr other}"
+    pure false
+  | .ok bytes => do
+    reportFailure label
+      s!"expected a malformedGzip refusal, got the bytes {describeBytes bytes}"
+    pure false
+
+/-- A gzip member decodes to its plain bytes, and consecutive members under one `gzip` token
+decode as a sequence rather than only the first. -/
+def checkGzipDecode : IO Bool := do
+  let singleLabel := "coding: one gzip member decodes to exactly 64 plain octets"
+  let single ← match (← codingResult? singleLabel "gzip" { maxDecodedBodyBytes := 64 }
+      gzipMemberA64) with
+    | some result => checkCodingDecoded singleLabel gzipPlainA64 result
+    | none => pure false
+  let concatenatedLabel :=
+    "coding: two concatenated members under one gzip token decode to exactly 128 plain octets"
+  let concatenated ← match (← codingResult? concatenatedLabel "gzip"
+      { maxDecodedBodyBytes := 128 } gzipTwoMembers) with
+    | some result => checkCodingDecoded concatenatedLabel gzipPlainA128 result
+    | none => pure false
+  pure (single && concatenated)
+
+/-- A coding this package does not decode is a typed refusal, never the same body returned as if
+it were plain; the gzip decode of the same bytes is the affirmative control. -/
+def checkUnsupportedCoding : IO Bool := do
+  let refusedLabel :=
+    "coding: Content-Encoding br is exactly unsupportedCoding, not the raw bytes"
+  let refused ← match (← codingResult? refusedLabel "br" { maxDecodedBodyBytes := 64 }
+      gzipMemberA64) with
+    | some result => checkCodingError refusedLabel (.unsupportedCoding #["br"]) result
+    | none => pure false
+  let controlLabel :=
+    "coding: the same body decodes under gzip, so the br refusal is not a dead decoder"
+  let control ← match (← codingResult? controlLabel "gzip" { maxDecodedBodyBytes := 64 }
+      gzipMemberA64) with
+    | some result => checkCodingDecoded controlLabel gzipPlainA64 result
+    | none => pure false
+  pure (refused && control)
+
+/-- The output bound is the cumulative plain bytes the whole body may produce, and it is enforced
+at the byte that would cross it: the limit holding exactly the expansion succeeds, one less is a
+typed refusal naming that limit. -/
+def checkCodingOutputBound : IO Bool := do
+  let single63Label :=
+    "coding: a 64-octet gzip expansion is refused with decodedBodyTooLarge 63 at limit 63"
+  let single63 ← match (← codingResult? single63Label "gzip" { maxDecodedBodyBytes := 63 }
+      gzipMemberA64) with
+    | some result => checkCodingError single63Label (.decodedBodyTooLarge 63) result
+    | none => pure false
+  let single64Label := "coding: the same member decodes at limit 64, so the bound is exact"
+  let single64 ← match (← codingResult? single64Label "gzip" { maxDecodedBodyBytes := 64 }
+      gzipMemberA64) with
+    | some result => checkCodingDecoded single64Label gzipPlainA64 result
+    | none => pure false
+  let concatenated127Label :=
+    "coding: a 128-octet expansion across two members is refused with decodedBodyTooLarge 127 at limit 127"
+  let concatenated127 ← match (← codingResult? concatenated127Label "gzip"
+      { maxDecodedBodyBytes := 127 } gzipTwoMembers) with
+    | some result =>
+      checkCodingError concatenated127Label (.decodedBodyTooLarge 127) result
+    | none => pure false
+  let concatenated128Label :=
+    "coding: the same two members decode at limit 128, so the cumulative cap is exact"
+  let concatenated128 ← match (← codingResult? concatenated128Label "gzip"
+      { maxDecodedBodyBytes := 128 } gzipTwoMembers) with
+    | some result => checkCodingDecoded concatenated128Label gzipPlainA128 result
+    | none => pure false
+  pure (single63 && single64 && concatenated127 && concatenated128)
+
+/-- A body that is not a complete gzip member is a typed refusal, and the full member in the same
+run proves the detector is reachable rather than the decoder being dead. -/
+def checkMalformedGzip : IO Bool := do
+  let refusedLabel := "coding: a two-byte gzip body is refused as malformedGzip, not decoded"
+  let refused ← match (← codingResult? refusedLabel "gzip" { maxDecodedBodyBytes := 64 }
+      gzipTruncatedHeader) with
+    | some result => checkCodingMalformed refusedLabel result
+    | none => pure false
+  let controlLabel := "coding: the full member decodes in the truncated refusal's run"
+  let control ← match (← codingResult? controlLabel "gzip" { maxDecodedBodyBytes := 64 }
+      gzipMemberA64) with
+    | some result => checkCodingDecoded controlLabel gzipPlainA64 result
+    | none => pure false
+  pure (refused && control)
+
+/-- Every consecutive member's trailer is validated: a flipped CRC32 byte in the second member's
+trailer refuses the whole body instead of returning the first member's bytes, and the valid
+two-member control decodes entirely. -/
+def checkConcatenatedMemberTrailer : IO Bool := do
+  let refusedLabel :=
+    "coding: a flipped CRC32 trailer byte in the second member is refused as malformedGzip with no partial output"
+  let refused ← match (← codingResult? refusedLabel "gzip" { maxDecodedBodyBytes := 128 }
+      gzipCorruptSecondMember) with
+    | some result => checkCodingMalformed refusedLabel result
+    | none => pure false
+  let controlLabel :=
+    "coding: the valid two-member body decodes to exactly 128 plain octets, so the trailer check localizes to the corrupt copy"
+  let control ← match (← codingResult? controlLabel "gzip" { maxDecodedBodyBytes := 128 }
+      gzipTwoMembers) with
+    | some result => checkCodingDecoded controlLabel gzipPlainA128 result
+    | none => pure false
+  pure (refused && control)
+
+/-- A dynamic block that declares 32 distance-code entries but uses none of them decodes to
+exactly its literal octet. The declaration is legal even though the distance alphabet defines 30
+symbols, because a dynamic header may carry lengths for reserved symbols 30 and 31; using one
+would be the malformed case. -/
+def checkDynamicDistanceAlphabet : IO Bool := do
+  let label :=
+    "GZ2: a dynamic block declaring 32 distance-code entries with all-zero lengths decodes to exactly the literal A"
+  match (← codingResult? label "gzip" { maxDecodedBodyBytes := 64 }
+      gzipDynamicHdist32Member) with
+  | some result => checkCodingDecoded label (ByteArray.mk #[0x41]) result
+  | none => pure false
+
+/-- The opt-in policy field names the coding the decoder accepts, read from the same constructed
+header. -/
+def checkAcceptEncodingPolicy : IO Bool := do
+  match acceptEncodingHeader? with
+  | .error error => do
+    reportFailure "coding: the gzip Accept-Encoding field is constructible"
+      s!"expected a header, got the header error {repr error}"
+    pure false
+  | .ok header => do
+    let name ← checkTrue "coding: the policy header names Accept-Encoding"
+      (header.nameEq "Accept-Encoding")
+    let value ← checkEq "coding: the policy header's value is gzip" "gzip" header.value
+    pure (name && value)
+
+/-- Applying the policy to a request replaces the caller's existing Accept-Encoding value and
+leaves an unrelated field untouched. -/
+def checkAcceptEncodingRequest : IO Bool := do
+  match requestOf? .get opaqueRequestUrl
+      #[("Accept-Encoding", "br"), ("X-Trace", "keep")] ByteArray.empty with
+  | .error error => do
+    reportFailure "coding: a request carrying Accept-Encoding and X-Trace is built"
+      s!"expected a request fixture, got the header error {repr error}"
+    pure false
+  | .ok request =>
+    match withAcceptEncoding? request with
+    | .error error => do
+      reportFailure "coding: withAcceptEncoding? accepts the gzip value"
+        s!"expected a request, got the header error {repr error}"
+      pure false
+    | .ok updated => do
+      let acceptFields := updated.headers.filter fun header =>
+        header.nameEq "Accept-Encoding"
+      let acceptValues := acceptFields.toList.map fun header => header.value
+      let traceValues := (updated.headers.filter fun header =>
+        header.nameEq "X-Trace").toList.map fun header => header.value
+      let count ← checkEq
+        "coding: withAcceptEncoding? leaves exactly one Accept-Encoding field"
+        1 acceptValues.length
+      let value ← checkEq "coding: withAcceptEncoding? replaces the caller's br with gzip"
+        ["gzip"] acceptValues
+      let trace ← checkEq "coding: withAcceptEncoding? retains the unrelated X-Trace field"
+        ["keep"] traceValues
+      let names ← checkTrue
+        "coding: the retained Accept-Encoding field's name matches case-insensitively"
+        (acceptFields.toList.all fun header => header.nameEq "Accept-Encoding")
+      pure (count && value && trace && names)
+
 end WireCheck
 
 open WireCheck
@@ -1508,6 +1975,12 @@ open WireCheck
 #check @Http.Wire.renderRequestHead
 #check Http.Wire.parseResponseHead
 #check @Http.Url.parse?
+#check @Http.Wire.decodeContentEncoding
+#check Http.Wire.CodingLimits
+#check Http.Wire.CodingError
+#check Http.Wire.acceptEncodingValue
+#check Http.Wire.acceptEncodingHeader?
+#check @Http.Wire.withAcceptEncoding?
 
 /-! ## Axiom reports for the kernel-checked framing invariants -/
 
@@ -1522,6 +1995,7 @@ def main : IO Unit := do
   allOk := (← checkUrlParsing) && allOk
   allOk := (← checkRequestHeads) && allOk
   allOk := (← checkOriginFormFragment) && allOk
+  allOk := (← checkIpv6LocationResolution) && allOk
   allOk := (← checkHeadParsing) && allOk
   allOk := (← checkRawFieldParsing) && allOk
   allOk := (← checkRawFieldRendering) && allOk
@@ -1543,6 +2017,14 @@ def main : IO Unit := do
   allOk := (← checkSegmentationInvariance) && allOk
   allOk := (← checkInformationalDecoding) && allOk
   allOk := (← checkInformationalSegmentation) && allOk
+  allOk := (← checkGzipDecode) && allOk
+  allOk := (← checkUnsupportedCoding) && allOk
+  allOk := (← checkCodingOutputBound) && allOk
+  allOk := (← checkMalformedGzip) && allOk
+  allOk := (← checkConcatenatedMemberTrailer) && allOk
+  allOk := (← checkDynamicDistanceAlphabet) && allOk
+  allOk := (← checkAcceptEncodingPolicy) && allOk
+  allOk := (← checkAcceptEncodingRequest) && allOk
   if allOk then
     IO.println "wire check: all assertions passed"
   else

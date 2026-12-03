@@ -62,8 +62,8 @@ inductive Decision where
   /-- Do not follow the redirect, for the reported reason. -/
   | notFollowed (reason : Reason)
 
-/-- The statuses this policy follows. -/
-private def isFollowable (status : Status) : Bool :=
+/-- The statuses a redirect response can be followed on: 301, 302, 303, 307 and 308. -/
+def isFollowable (status : Status) : Bool :=
   status.code == 301 || status.code == 302 || status.code == 303
     || status.code == 307 || status.code == 308
 
@@ -129,10 +129,14 @@ private def nextRequest (request : Request) (status : Status) (destination : Url
     else if dropsBody then Method.get
     else request.method
   let body := if dropsBody then ByteArray.empty else request.body
+  -- A source is the body's incremental form, so it is preserved exactly when the body is and
+  -- cleared when the body is dropped; the next attempt opens a fresh cursor over it.
+  let bodySource := if dropsBody then none else request.bodySource
   let headers := if dropsBody then withoutFraming request.headers else request.headers
   let headers := if crossOrigin then withoutCredentials headers else headers
   let headers := withoutHost headers
-  { method := method, url := destination, headers := headers, body := body }
+  { method := method, url := destination, headers := headers, body := body
+    bodySource := bodySource }
 
 /-- Decide whether to follow a response's redirect. The status is classified first, so an
 unsupported 3xx reports the status rather than the hop count; a followable status is then

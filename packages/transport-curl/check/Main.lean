@@ -111,6 +111,20 @@ def checkCommandError (label : String) (expected : Error)
     reportFailure label s!"expected {reprStr expected}, got a command"
     pure false
 
+/-- Assert that the inspection entry point refused the request with a typed `invalidRequest`,
+binding the error class rather than its prose. -/
+def checkInvalidRequest (label : String) (result : Except Error Command) : IO Bool :=
+  match result with
+  | .error (.invalidRequest _) => do
+    IO.println s!"PASS {label}"
+    pure true
+  | .error error => do
+    reportFailure label s!"expected an invalidRequest refusal, got {toString error}"
+    pure false
+  | .ok _ => do
+    reportFailure label "a command was rendered instead of being refused"
+    pure false
+
 /-! ## Argv rendering -/
 
 def checkCommandEncoding : IO Bool := do
@@ -185,6 +199,73 @@ def checkCommandRefusals : IO Bool := do
       (.invalidRequest "the URL has no host")
       (command? {} { method := .get, url := emptyHost } pathsNoUpload)
   pure (headWithBody && chunked && control && noHost)
+
+/-- A request whose body is an incremental source is a typed refusal at the inspection entry
+point: no path is staged, no temporary file is made, and no process is started. The source is a
+valid one — a single two-byte piece and then `end`, with the declared length derived from that
+piece — so the refusal is the engine's rather than a malformed fixture's. The assertion binds the
+error class only, so the refusal's prose is free to change without weakening it. -/
+def checkSourceRefusal : IO Bool :=
+  let piece : ByteArray := ByteArray.mk #[0x00, 0xFF]
+  let source : BodySource :=
+    { length := some piece.size
+      openReader := do
+        let cursor ← IO.mkRef (some piece)
+        pure { next := do
+          match ← cursor.get with
+          | some bytes =>
+            cursor.set none
+            pure (.piece bytes)
+          | none => pure .end } }
+  let url : Url := { scheme := "https", host := "example.test", path := "/upload" }
+  let request : Request := { method := .post, url, bodySource := some source }
+  checkInvalidRequest
+    "command: a request whose body is an incremental source is refused as invalidRequest"
+    (command? {} request pathsNoUpload)
+
+/-- A request that names both a nonempty whole-body array and a valid incremental source names two
+bodies, so the pure inspection entry point refuses it with exactly the typed `invalidRequest`
+refusal rather than starting a process or staging a path. The source is a valid one-byte source
+carrying the whole body's own byte, and its open callback flips a marker: the marker is asserted
+false immediately after `command?`, and a manual open of the same source afterwards is the positive
+control that flips it true in this same run. The assertion binds the error constructor and ignores
+its prose. -/
+def checkConflictingBodyRefusal : IO Bool := do
+  let opened ← IO.mkRef false
+  let body : ByteArray := ByteArray.mk #[0x41]
+  let piece : ByteArray := ByteArray.mk #[0x41]
+  let source : BodySource :=
+    { length := some piece.size
+      openReader := do
+        opened.set true
+        let cursor ← IO.mkRef (some piece)
+        pure { next := do
+          match ← cursor.get with
+          | some bytes =>
+            cursor.set none
+            pure (.piece bytes)
+          | none => pure .end } }
+  let url : Url := { scheme := "https", host := "example.test", path := "/upload" }
+  let request : Request :=
+    { method := .post, url, body, bodySource := some source }
+  let a ← checkTrue "the conflict fixture carries a nonempty whole body" (!body.isEmpty)
+  let b ← checkTrue "the conflict fixture carries a body source"
+    request.bodySource.isSome
+  let refused ← checkInvalidRequest
+    "command: a two-body request is refused as exactly invalidRequest"
+    (TransportCurl.command? {} request pathsNoUpload)
+  let touched ← opened.get
+  let c ← checkTrue "command? does not open the source of a two-body request" (!touched)
+  let reader ← source.openReader
+  let openedAfterControl ← opened.get
+  let d ← checkTrue "opening the same source flips the marker (positive control)"
+    openedAfterControl
+  let first ← reader.next
+  let second ← reader.next
+  let e ← checkTrue "the same source's fresh reader yields the body byte"
+    (first == .piece piece)
+  let f ← checkTrue "the same source's fresh reader then yields end" (second == .end)
+  pure (a && b && refused && c && d && e && f)
 
 def checkDeadlineSeconds : IO Bool := do
   let a ← checkEq "deadline: 0 ms renders 0.000" "0.000" (deadlineSeconds 0)
@@ -362,6 +443,8 @@ def run (args : List String) : IO UInt32 := do
   let mut ok := true
   ok := (← checkCommandEncoding) && ok
   ok := (← checkCommandRefusals) && ok
+  ok := (← checkSourceRefusal) && ok
+  ok := (← checkConflictingBodyRefusal) && ok
   ok := (← checkDeadlineSeconds) && ok
   ok := (← checkExitClassification) && ok
   ok := (← checkReasonlessHttp2Dump) && ok
