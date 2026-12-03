@@ -54,7 +54,9 @@ carry filed issues: the header surface, the std connect timeout, and the LeanIn 
 exchange deadline; T1, C1 and S1 add date formatting, canonical accessors, and the session's
 effect parameter, and the transport-streaming issues follow them. U1 exposes the request
 authority and target alongside the client's renderer work, additively. P1 streams
-a pooled response body; the transport observability and body-bound issues follow it. the last two land after the client because they share its transport
+a pooled response body; the transport observability and body-bound issues follow it.
+W5 adds the same WebSocket client over the Std.Async carrier, which nats-lean
+waits for. the last two land after the client because they share its transport
 paths. W2 and W3 are
 Assurance: the accept check is a security boundary and the switch decides whether a
 connection may be reused. W4 is Standard, under the boundary-inventory rule, with a
@@ -439,6 +441,32 @@ pinned contract for each public outcome.
         "the pool's reuse decision still holds after a streamed response"
       ],
       "commit": "pool: stream a response body over a reused carrier"
+    },
+    {
+      "id": "W5",
+      "title": "WebSocket client over Std.Async",
+      "outcome": "A caller upgrades ws:// or wss:// over the Std.Async carrier, takes the open carrier and prefetched bytes, and exchanges messages with the same bounds, UTF-8 validation and close behaviour as the LeanIn client; a stop or deadline cancels only a parked read, and the documented Std limitations are stated.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/WebSocket/Message.lean",
+        "packages/websocket-std/",
+        "packages/websocket-leanin/WebSocketLeanin/Client.lean",
+        "packages/transport-std/TransportStd/Exchange.lean",
+        "tests/suite/WebSocketCases.lean",
+        "tests/suite/Main.lean",
+        "tests/suite/lakefile.lean"
+      ],
+      "overlap": "advisory",
+      "order": 13,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback std upgrade with text and binary messages, fragmentation and control frames",
+        "the shared message layer used by both clients",
+        "stop and deadline cancel only a parked read",
+        "close and the documented Std deferred-close limit"
+      ],
+      "commit": "websocket-std: a client over the std carrier"
     }
   ]
 }
