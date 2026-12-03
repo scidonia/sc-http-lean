@@ -55,8 +55,8 @@ exchange deadline; T1, C1 and S1 add date formatting, canonical accessors, and t
 effect parameter, and the transport-streaming issues follow them. U1 exposes the request
 authority and target alongside the client's renderer work, additively. P1 streams
 a pooled response body; the transport observability and body-bound issues follow it.
-W5 adds the same WebSocket client over the Std.Async carrier, which nats-lean
-waits for. the last two land after the client because they share its transport
+W5 adds a runtime-free WebSocket session over a carrier the caller owns, so a
+consumer keeps its own socket and TLS; nats-lean waits for it. the last two land after the client because they share its transport
 paths. W2 and W3 are
 Assurance: the accept check is a security boundary and the switch decides whether a
 connection may be reused. W4 is Standard, under the boundary-inventory rule, with a
@@ -444,14 +444,15 @@ pinned contract for each public outcome.
     },
     {
       "id": "W5",
-      "title": "WebSocket client over Std.Async",
-      "outcome": "A caller upgrades ws:// or wss:// over the Std.Async carrier, takes the open carrier and prefetched bytes, and exchanges messages with the same bounds, UTF-8 validation and close behaviour as the LeanIn client; a stop or deadline cancels only a parked read, and the documented Std limitations are stated.",
+      "title": "WebSocket client over a caller-supplied carrier",
+      "outcome": "A caller drives a WebSocket conversation over a carrier it already owns \u2014 a read that yields chunks or a clean end, a write, and a close \u2014 through one runtime-free session: the upgrade request is written and its 101 validated (HTTP/1.1, accept, singleton fields), messages are exchanged with client masking, fragment ordering, text UTF-8 and binary, ping answered, close bounded, and message and fragment bounds enforced, with typed errors. One outstanding read; a clean peer end reported as no more messages; a peer close frame surfaced as an observation; a stop or deadline cancelling only a parked read.",
       "dependsOn": [],
       "ownedPaths": [
+        "Http/WebSocket/Session.lean",
         "Http/WebSocket/Message.lean",
         "packages/websocket-std/",
-        "packages/websocket-leanin/WebSocketLeanin/Client.lean",
         "packages/transport-std/TransportStd/Exchange.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Client.lean",
         "tests/suite/WebSocketCases.lean",
         "tests/suite/Main.lean",
         "tests/suite/lakefile.lean"
@@ -461,12 +462,12 @@ pinned contract for each public outcome.
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "a loopback std upgrade with text and binary messages, fragmentation and control frames",
+        "a loopback carrier exercises the upgrade, masking, fragmentation, ping, close, bounds and typed refusals",
         "the shared message layer used by both clients",
-        "stop and deadline cancel only a parked read",
-        "close and the documented Std deferred-close limit"
+        "a TransportStd adaptation proves the carrier seam, and a fake carrier proves stop and deadline cancel only a parked read",
+        "the supported LeanIn route is stated: websocket-leanin replaces the carrier and TLS, or the session is driven over the carrier the consumer owns"
       ],
-      "commit": "websocket-std: a client over the std carrier"
+      "commit": "websocket: a client over a caller-owned carrier"
     }
   ]
 }
