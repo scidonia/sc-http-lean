@@ -185,6 +185,817 @@ private def headFieldValues (head : ByteArray) (name : String) : List String :=
           none
     | _ => none
 
+/-! ## Std text-send conversion cases -/
+
+/-- Await a spawned result task, surfacing an `IO` failure rather than discarding it. -/
+private def awaitStdTask {α : Type} (task : Task (Except IO.Error α)) : IO α := do
+  match ← IO.wait task with
+  | .ok value => pure value
+  | .error error => throw error
+
+/-- Run `action` once after a delay on its own task, so a gated wait fails its row instead of
+hanging the focused command. -/
+private def stdDelayTask (milliseconds : Nat) (action : IO Unit) :
+    IO (Task (Except IO.Error Unit)) :=
+  IO.asTask do
+    Std.Async.Async.block (Std.Async.sleep (Std.Time.Millisecond.Offset.ofNat milliseconds))
+    action
+
+/-- A readable rendering of a received message for a failure row. -/
+private def describeStdMessage : Option WebSocketStd.Message → String
+  | none => "end of stream"
+  | some (.text value) => s!"text {reprStr value}"
+  | some (.binary value) => s!"binary {describeBytes value}"
+  | some (.close code reason) => s!"close {reprStr code} {reprStr reason}"
+
+/-- A readable rendering of a `sendText` outcome for a failure row. -/
+private def describeStdOutcome : Except WebSocketStd.Error Unit → String
+  | .ok () => "ok ()"
+  | .error error => "error: " ++ toString error
+
+/-- `C1-STD-BUSY-NO-CONVERSION`: a second public `sendText` against a client whose first send is
+held at the carrier write gate is refused with `.busy` before its text payload is converted.
+
+The gate holds the admitted first frame inside its carrier write reservation. While it is held, the
+first send has converted its text exactly once and has not finished; the second call is awaited
+synchronously and must leave the conversion count unchanged. The gate is then released, and the
+first send's echoed text, the close, and the carrier release complete the case. -/
+def stdBusyNoConversionCase : IO Bool :=
+  runCase "C1-STD-BUSY-NO-CONVERSION" fun failures => do
+    withPeer "echo" fun peer => do
+      let config : WebSocketStd.Config :=
+        { transport := { deadline := some (Std.Time.Millisecond.Offset.ofNat 10000) } }
+      match ← WebSocketStd.connect config s!"ws://127.0.0.1:{peer.port}/c1-busy" with
+      | .error error => do
+          failures.that "C1-STD-BUSY-NO-CONVERSION the handshake completes"
+            (toString error) false
+      | .ok client => do
+          let headLine ← peer.nextLine
+          let headOk ← failures.that
+            "C1-STD-BUSY-NO-CONVERSION the peer observes the upgrade request head"
+            s!"the peer printed {reprStr headLine} instead of a HEAD row"
+            (headLine.startsWith "HEAD ")
+          let conversions ← IO.mkRef (0 : Nat)
+          let observed := WebSocketStd.InternalTesting.withTextConversionObserver client
+            (fun _ => conversions.modify fun count => count + 1)
+          let entered ← (IO.Promise.new : IO (IO.Promise Unit))
+          let release ← (IO.Promise.new : IO (IO.Promise Unit))
+          let gateReached ← IO.mkRef false
+          let gateSignalled ← IO.mkRef false
+          let gateReleased ← IO.mkRef false
+          let signalGateReached : IO Unit := do
+            gateReached.set true
+            let already ← gateSignalled.modifyGet fun done => (done, true)
+            unless already do
+              let _ ← IO.Promise.resolve () entered
+          let releaseGate : IO Unit := do
+            let already ← gateReleased.modifyGet fun done => (done, true)
+            unless already do
+              let _ ← IO.Promise.resolve () release
+          let gate : TransportStd.InternalTesting.WriteGate :=
+            { beforeWrite := do
+                signalGateReached
+                let _ ← IO.wait release.result? }
+          let gated := WebSocketStd.InternalTesting.withWriteGate observed gate
+          let firstDone ← IO.mkRef (none : Option (Except WebSocketStd.Error Unit))
+          let firstTask ← IO.asTask do
+            let outcome ← WebSocketStd.sendText gated "x"
+            firstDone.set (some outcome)
+            pure outcome
+          let guard ← stdDelayTask 1500 do
+            let already ← gateSignalled.modifyGet fun done => (done, true)
+            unless already do
+              let _ ← IO.Promise.resolve () entered
+            releaseGate
+          let _ ← IO.wait entered.result?
+          let gateOk ← failures.that
+            "C1-STD-BUSY-NO-CONVERSION the admitted first send is held at the carrier write gate"
+            "the write gate was not entered before the cleanup bound"
+            (← gateReached.get)
+          let pending? ← firstDone.get
+          let pendingOk ← failures.that
+            "C1-STD-BUSY-NO-CONVERSION the first send is still pending behind the gate"
+            (match pending? with
+             | none => "the first send was still pending"
+             | some outcome => s!"the first send already finished: {describeStdOutcome outcome}")
+            pending?.isNone
+          let firstCount ← conversions.get
+          let firstCountOk ← failures.eq
+            "C1-STD-BUSY-NO-CONVERSION the held first send converted its text exactly once"
+            1 firstCount
+          let beforeSecond ← conversions.get
+          let second ← WebSocketStd.sendText gated "refused"
+          let afterSecond ← conversions.get
+          let secondOk ←
+            match second with
+            | .error .busy => pure true
+            | _ => do
+                failures.that
+                  "C1-STD-BUSY-NO-CONVERSION the second send is refused with `.busy`"
+                  s!"got {repr second}" false
+          let unchangedOk ← failures.that
+            "C1-STD-BUSY-NO-CONVERSION the refused second send converts nothing"
+            s!"beforeSecond = {beforeSecond}, afterSecond = {afterSecond}"
+            (beforeSecond == 1 && afterSecond == beforeSecond)
+          releaseGate
+          let first ← awaitStdTask firstTask
+          let firstOk ←
+            match first with
+            | .ok () => pure true
+            | .error error => do
+                failures.that
+                  "C1-STD-BUSY-NO-CONVERSION the released first send completes"
+                  (toString error) false
+          let echoed ← WebSocketStd.receive? gated
+          let echoedOk ←
+            match echoed with
+            | .ok (some (.text "x")) => pure true
+            | .ok message => do
+                failures.that
+                  "C1-STD-BUSY-NO-CONVERSION the gate-released text is echoed"
+                  s!"got {describeStdMessage message}" false
+            | .error error => do
+                failures.that
+                  "C1-STD-BUSY-NO-CONVERSION the gate-released text is echoed"
+                  (toString error) false
+          let closed ← WebSocketStd.close gated
+          let closeOk ←
+            match closed with
+            | .ok () => pure true
+            | .error error => do
+                failures.that
+                  "C1-STD-BUSY-NO-CONVERSION the client closes after the exchange"
+                  (toString error) false
+          let closedLine ← peer.nextLine
+          let releasedOk ← failures.eq
+            "C1-STD-BUSY-NO-CONVERSION the peer observes the release after the close"
+            "CLOSED" closedLine
+          let guardOk ←
+            match ← IO.wait guard with
+            | .ok () => pure true
+            | .error error => do
+                failures.that
+                  "C1-STD-BUSY-NO-CONVERSION the cleanup bound is joined"
+                  (toString error) false
+          pure (headOk && gateOk && pendingOk && firstCountOk && secondOk && unchangedOk
+            && firstOk && echoedOk && closeOk && releasedOk && guardOk)
+
+/-- `C1-STD-CLOSED-NO-CONVERSION`: a public `sendText` after the client's public `close` returned
+successfully is refused, and it converts no text.
+
+The same observer counts the affirmative pre-close text send and its echo, so the absence
+assertion is made by a detector already shown to observe a real conversion in this run. The
+successful close result establishes the completed handshake before the refused call. -/
+def stdClosedNoConversionCase : IO Bool :=
+  runCase "C1-STD-CLOSED-NO-CONVERSION" fun failures => do
+    withPeer "echo" fun peer => do
+      let config : WebSocketStd.Config :=
+        { transport := { deadline := some (Std.Time.Millisecond.Offset.ofNat 10000) } }
+      match ← WebSocketStd.connect config s!"ws://127.0.0.1:{peer.port}/c1-closed" with
+      | .error error => do
+          failures.that "C1-STD-CLOSED-NO-CONVERSION the handshake completes"
+            (toString error) false
+      | .ok client => do
+          let headLine ← peer.nextLine
+          let headOk ← failures.that
+            "C1-STD-CLOSED-NO-CONVERSION the peer observes the upgrade request head"
+            s!"the peer printed {reprStr headLine} instead of a HEAD row"
+            (headLine.startsWith "HEAD ")
+          let conversions ← IO.mkRef (0 : Nat)
+          let observed := WebSocketStd.InternalTesting.withTextConversionObserver client
+            (fun _ => conversions.modify fun count => count + 1)
+          let sentControl ← WebSocketStd.sendText observed "c"
+          let sentControlOk ←
+            match sentControl with
+            | .ok () => pure true
+            | .error error => do
+                failures.that
+                  "C1-STD-CLOSED-NO-CONVERSION the affirmative pre-close text send is admitted"
+                  (toString error) false
+          let echoed ← WebSocketStd.receive? observed
+          let echoedOk ←
+            match echoed with
+            | .ok (some (.text "c")) => pure true
+            | .ok message => do
+                failures.that
+                  "C1-STD-CLOSED-NO-CONVERSION the affirmative pre-close text is echoed"
+                  s!"got {describeStdMessage message}" false
+            | .error error => do
+                failures.that
+                  "C1-STD-CLOSED-NO-CONVERSION the affirmative pre-close text is echoed"
+                  (toString error) false
+          let controlCount ← conversions.get
+          let controlCountOk ← failures.eq
+            "C1-STD-CLOSED-NO-CONVERSION the pre-close text send converts exactly once"
+            1 controlCount
+          let closed ← WebSocketStd.close observed
+          let closeOk ←
+            match closed with
+            | .ok () => pure true
+            | .error error => do
+                failures.that
+                  "C1-STD-CLOSED-NO-CONVERSION the close completes"
+                  (toString error) false
+          let closedLine ← peer.nextLine
+          let releasedOk ← failures.eq
+            "C1-STD-CLOSED-NO-CONVERSION the peer observes the release before the refused send"
+            "CLOSED" closedLine
+          let beforeClosedSend ← conversions.get
+          let refused ← WebSocketStd.sendText observed "after-close"
+          let afterClosedSend ← conversions.get
+          let refusedOk ←
+            match refused with
+            | .error _ => pure true
+            | .ok () => do
+                failures.that
+                  "C1-STD-CLOSED-NO-CONVERSION the send after close is refused"
+                  s!"got {describeStdOutcome refused}" false
+          let unchangedOk ← failures.that
+            "C1-STD-CLOSED-NO-CONVERSION the refused send after close converts nothing"
+            s!"beforeClosedSend = {beforeClosedSend}, afterClosedSend = {afterClosedSend}"
+            (beforeClosedSend == 1 && afterClosedSend == beforeClosedSend)
+          pure (headOk && sentControlOk && echoedOk && controlCountOk && closeOk && releasedOk
+            && refusedOk && unchangedOk)
+
+/-! ## LeanIn receive-control cases over an injected carrier -/
+
+/-- Lift one `IO` action into the injected carrier's error channel. -/
+private def liftInjectedIO {α : Type} (action : IO α) : TransportLeanin.EA α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
+
+/-- A stop token this case never sets. -/
+private def unsetStop : IO (LeanIn.Task.Task Unit) := do
+  let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let token ← LeanIn.Task.Cancel.new
+  pure { cell := cell, token := token }
+
+/-- Resolve a promise once, so a cleanup path cannot race a case that already signalled or
+released the same gate. -/
+private def resolveGateOnce (signalled : IO.Ref Bool) (promise : IO.Promise Unit) : IO Unit := do
+  let already ← signalled.modifyGet fun done => (done, true)
+  unless already do
+    let _ ← IO.Promise.resolve () promise
+
+/-- One test-owned gate: the signal that a carrier or client step is parked on it, the release the
+case owns, and the once-flags that bound both. -/
+private structure TestGate where
+  entered : IO.Promise Unit
+  release : IO.Promise Unit
+  enteredOnce : IO.Ref Bool
+  releasedOnce : IO.Ref Bool
+
+private def TestGate.new : IO TestGate := do
+  let entered ← (IO.Promise.new : IO (IO.Promise Unit))
+  let release ← (IO.Promise.new : IO (IO.Promise Unit))
+  let enteredOnce ← IO.mkRef false
+  let releasedOnce ← IO.mkRef false
+  pure { entered, release, enteredOnce, releasedOnce }
+
+private def TestGate.signal (gate : TestGate) : IO Unit :=
+  resolveGateOnce gate.enteredOnce gate.entered
+
+private def TestGate.releaseGate (gate : TestGate) : IO Unit :=
+  resolveGateOnce gate.releasedOnce gate.release
+
+/-- The fixed `HTTP/1.1 101` head the injected carrier answers with. -/
+private def injectedUpgradeHead : String :=
+  "HTTP/1.1 101 Switching Protocols\r\n"
+    ++ "Upgrade: websocket\r\n"
+    ++ "Connection: Upgrade\r\n\r\n"
+
+/-- An unmasked server ping with no payload. -/
+private def serverPingFrame : ByteArray := ByteArray.mk #[0x89, 0x00]
+
+/-- One unmasked server text frame. The cases' messages are shorter than 126 octets, so the
+seven-bit length form is exact. -/
+private def serverTextFrame (text : String) : ByteArray :=
+  let payload := text.toUTF8
+  ByteArray.mk (([0x81, UInt8.ofNat payload.size] ++ payload.toList).toArray)
+
+/-- The upgrade request the injected carrier's exchange carries. -/
+private def injectedUpgradeRequest : Except String Http.Request :=
+  match Http.Header.of? "Upgrade" "websocket" with
+  | .error error => .error (reprStr error)
+  | .ok header =>
+      .ok {
+        method := .get
+        url := {
+          scheme := "http"
+          host := "127.0.0.1"
+          port := some 9
+          path := "/c1-receive" }
+        headers := #[header] }
+
+private abbrev ReceiveOutcome :=
+  Except WebSocketLeanin.Error (Option WebSocketLeanin.Message)
+
+private abbrev SingleReceiveResult := Except String ReceiveOutcome
+
+private abbrev TwoReceiveResult := Except String (ReceiveOutcome × ReceiveOutcome)
+
+/-- A readable rendering of a public receive result for a failure row. -/
+private def describeReceiveOutcome (outcome : ReceiveOutcome) : String :=
+  match outcome with
+  | .error error => "error: " ++ WebSocketLeanin.Error.toString error
+  | .ok none => "end of stream"
+  | .ok (some (.text value)) => s!"text {reprStr value}"
+  | .ok (some (.binary value)) => s!"binary {describeBytes value}"
+  | .ok (some (.close code reason)) => s!"close {reprStr code} {reprStr reason}"
+
+/-- Build a WebSocket client over the injected carrier: the exchange's `101` head is answered by
+`link`, and `clientFromTakeover` performs the same initialization `connect` does. -/
+private def buildInjectedClient (executor : LeanIn.Runtime.Executor 256)
+    (controls : TransportLeanin.Controls) (link : TransportLeanin.Link) :
+    IO (Except String WebSocketLeanin.Client) := do
+  match injectedUpgradeRequest with
+  | .error message => pure (.error s!"the injected upgrade request is invalid: {message}")
+  | .ok request =>
+      match ← LeanIn.Runtime.run executor
+          (TransportLeanin.InternalTesting.connectionWithLink
+            ({} : TransportLeanin.Config) request link) with
+      | .error error =>
+          pure (.error s!"the injected connection was not built: {error}")
+      | .ok connection =>
+          match ← LeanIn.Runtime.run executor
+              (TransportLeanin.Connection.start connection request controls .keepAlive) with
+          | .error error =>
+              pure (.error s!"the injected exchange did not start: {error}")
+          | .ok (.error error) =>
+              pure (.error s!"the injected exchange did not start: {reprStr error}")
+          | .ok (.ok stream) =>
+              match ← LeanIn.Runtime.run executor
+                  (TransportLeanin.Stream.takeover? stream) with
+              | .error error =>
+                  pure (.error s!"the injected takeover failed: {error}")
+              | .ok none =>
+                  pure (.error "the 101 response did not hand over its carrier")
+              | .ok (some takeover) =>
+                  match ← LeanIn.Runtime.run executor
+                      (WebSocketLeanin.InternalTesting.clientFromTakeover takeover
+                        ({} : WebSocketLeanin.Config)) with
+                  | .error error =>
+                      pure (.error
+                        s!"the injected client was not built: {WebSocketLeanin.Error.toString error}")
+                  | .ok client => pure (.ok client)
+
+/-- Advance the injected clock to `instant` nanoseconds by scheduling a no-op timer there and
+running the harness's one advance; the receive reads this class's instant through its own
+`readOrigin?` and through the read controls it passes to the carrier. -/
+private def advanceInjectedClock (clock : LeanIn.Runtime.HarnessClock) (instant : Nat) :
+    IO Unit := do
+  LeanIn.Runtime.HarnessClock.schedule clock instant (pure ())
+  let _ ← LeanIn.Runtime.HarnessClock.advance clock
+  pure ()
+
+/-- `C1-LEANIN-STOP-RETRY`: a caller-stopped parked receive is the typed transport cancellation,
+delivers no message, and leaves the same client able to consume the queued message on a later
+receive.
+
+The injected carrier answers the upgrade and parks its first payload read until the case sets the
+first receive's caller stop token. It reports `.stopped` only when that supplied token is set, and
+it serves the queued text on the next read without having consumed it, so the later receive
+observes the message the stopped one did not. The captured connection stop stays unset, so only
+the caller's control can produce the cancellation. -/
+def leaninStopRetryCase (executor : LeanIn.Runtime.Executor 256) : IO Bool :=
+  runCase "C1-LEANIN-STOP-RETRY" fun failures => do
+    let clock ← LeanIn.Runtime.HarnessClock.new
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let capturedStop ← unsetStop
+    let callerStop ← unsetStop
+    let retryStop ← unsetStop
+    let controls : TransportLeanin.Controls :=
+      { hooks := hooks
+        clock := LeanIn.Runtime.HarnessClock.clockWithWake clock
+          (LeanIn.Runtime.sharedPush executor)
+        stop := capturedStop }
+    let gate ← TestGate.new
+    let reads ← IO.mkRef (0 : Nat)
+    let closes ← IO.mkRef (0 : Nat)
+    let delivered ← IO.mkRef false
+    let head := injectedUpgradeHead.toUTF8
+    let text := serverTextFrame "later"
+    let link : TransportLeanin.Link :=
+      { read := fun readControls () => do
+          let index ← liftInjectedIO (reads.modifyGet fun count => (count, count + 1))
+          if index == 0 then
+            pure (.data head)
+          else do
+            if index == 1 then
+              liftInjectedIO do
+                gate.signal
+                let _ ← IO.wait gate.release.result?
+            let stopped ← liftInjectedIO
+              (BaseIO.toIO (LeanIn.Task.Cancel.isSet readControls.stop.token))
+            if index == 1 && stopped then
+              pure (.stopped : TransportLeanin.RawRead)
+            else do
+              let already ← liftInjectedIO (delivered.modifyGet fun done => (done, true))
+              if already then
+                pure (.eof : TransportLeanin.RawRead)
+              else
+                pure (.data text)
+        write := fun _ _ => pure ()
+        close := fun () => do
+          let _ ← liftInjectedIO (closes.modify fun count => count + 1)
+          pure none }
+    let outcome ← IO.mkRef (none : Option TwoReceiveResult)
+    let worker ← IO.asTask (do
+      let result ←
+        match ← buildInjectedClient executor controls link with
+        | .error message => pure (.error message)
+        | .ok client => do
+            let first ← LeanIn.Runtime.run executor
+              (WebSocketLeanin.receiveWith? client { stop := callerStop })
+            let second ← LeanIn.Runtime.run executor
+              (WebSocketLeanin.receiveWith? client { stop := retryStop })
+            pure (.ok (first, second))
+      outcome.set (some result)
+      gate.signal
+      gate.releaseGate) _root_.Task.Priority.dedicated
+    let guard ← stdDelayTask 1500 do
+      gate.signal
+      gate.releaseGate
+    let _ ← IO.wait gate.entered.result?
+    let parkedOk ← failures.that
+      "C1-LEANIN-STOP-RETRY the first receive is parked on its carrier read"
+      "the injected read was not entered before the cleanup bound"
+      (← gate.enteredOnce.get)
+    BaseIO.toIO callerStop.token.set
+    gate.releaseGate
+    let _ ← IO.wait worker
+    let guardOk ←
+      match ← IO.wait guard with
+      | .ok () => pure true
+      | .error error => do
+          failures.that "C1-LEANIN-STOP-RETRY the cleanup bound is joined"
+            (toString error) false
+    let result? ← outcome.get
+    let outcomeOk ←
+      match result? with
+      | none => do
+          failures.that "C1-LEANIN-STOP-RETRY the case completes"
+            "no receive outcome was recorded" false
+      | some (.error message) => do
+          failures.that "C1-LEANIN-STOP-RETRY the injected client is built" message false
+      | some (.ok (first, second)) => do
+          let firstOk ←
+            match first with
+            | .error error =>
+                failures.that
+                  "C1-LEANIN-STOP-RETRY the stopped receive is the typed transport cancellation"
+                  s!"got {describeReceiveOutcome first}"
+                  (error.isCancelled && error.isTransport)
+            | .ok _ =>
+                failures.that
+                  "C1-LEANIN-STOP-RETRY the stopped receive is the typed transport cancellation"
+                  s!"got {describeReceiveOutcome first}" false
+          let secondOk ←
+            match second with
+            | .ok (some (.text value)) =>
+                failures.that
+                  "C1-LEANIN-STOP-RETRY the later receive consumes what the stopped one left"
+                  s!"got {describeReceiveOutcome second}"
+                  (value == "later")
+            | _ =>
+                failures.that
+                  "C1-LEANIN-STOP-RETRY the later receive consumes what the stopped one left"
+                  s!"got {describeReceiveOutcome second}" false
+          pure (firstOk && secondOk)
+    let openOk ← failures.eq
+      "C1-LEANIN-STOP-RETRY the carrier is not closed before cleanup" 0 (← closes.get)
+    pure (parkedOk && outcomeOk && openOk && guardOk)
+
+/-- `C1-LEANIN-DEADLINE-RELEASE`: a receive whose caller-supplied relative budget expires while
+its payload read is parked is the typed transport deadline, delivers no message, and leaves read
+admission available so the same client's later receive consumes the queued message.
+
+The injected carrier records the supplied read bound and the clock instant at read entry, parks
+the read until the case advances the injected clock past the bound, and reports `.deadline` only
+when a bound was supplied and is spent. The captured connection controls carry no read bound, so
+only the caller's per-receive budget can produce the deadline. -/
+def leaninDeadlineReleaseCase (executor : LeanIn.Runtime.Executor 256) : IO Bool :=
+  runCase "C1-LEANIN-DEADLINE-RELEASE" fun failures => do
+    let clock ← LeanIn.Runtime.HarnessClock.new
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let capturedStop ← unsetStop
+    let callerStop ← unsetStop
+    let retryStop ← unsetStop
+    let controls : TransportLeanin.Controls :=
+      { hooks := hooks
+        clock := LeanIn.Runtime.HarnessClock.clockWithWake clock
+          (LeanIn.Runtime.sharedPush executor)
+        stop := capturedStop }
+    let gate ← TestGate.new
+    let reads ← IO.mkRef (0 : Nat)
+    let closes ← IO.mkRef (0 : Nat)
+    let delivered ← IO.mkRef false
+    let head := injectedUpgradeHead.toUTF8
+    let text := serverTextFrame "after-deadline"
+    let link : TransportLeanin.Link :=
+      { read := fun readControls () => do
+          let index ← liftInjectedIO (reads.modifyGet fun count => (count, count + 1))
+          if index == 0 then
+            pure (.data head)
+          else do
+            let entry ← liftInjectedIO readControls.clock.now
+            let bound := readControls.readDeadline
+            if index == 1 then
+              liftInjectedIO do
+                gate.signal
+                let _ ← IO.wait gate.release.result?
+            let now ← liftInjectedIO readControls.clock.now
+            let spent :=
+              match bound with
+              | some limit => entry + limit.toInt.toNat * 1000000 ≤ now
+              | none => false
+            if index == 1 && spent then
+              pure (.deadline : TransportLeanin.RawRead)
+            else do
+              let already ← liftInjectedIO (delivered.modifyGet fun done => (done, true))
+              if already then
+                pure (.eof : TransportLeanin.RawRead)
+              else
+                pure (.data text)
+        write := fun _ _ => pure ()
+        close := fun () => do
+          let _ ← liftInjectedIO (closes.modify fun count => count + 1)
+          pure none }
+    let outcome ← IO.mkRef (none : Option TwoReceiveResult)
+    let worker ← IO.asTask (do
+      let result ←
+        match ← buildInjectedClient executor controls link with
+        | .error message => pure (.error message)
+        | .ok client => do
+            let first ← LeanIn.Runtime.run executor
+              (WebSocketLeanin.receiveWith? client
+                { stop := callerStop, readDeadline := some (Std.Time.Millisecond.Offset.ofNat 100) })
+            let second ← LeanIn.Runtime.run executor
+              (WebSocketLeanin.receiveWith? client { stop := retryStop })
+            pure (.ok (first, second))
+      outcome.set (some result)
+      gate.signal
+      gate.releaseGate) _root_.Task.Priority.dedicated
+    let guard ← stdDelayTask 1500 do
+      gate.signal
+      gate.releaseGate
+    let _ ← IO.wait gate.entered.result?
+    let parkedOk ← failures.that
+      "C1-LEANIN-DEADLINE-RELEASE the bounded receive is parked on its carrier read"
+      "the injected read was not entered before the cleanup bound"
+      (← gate.enteredOnce.get)
+    advanceInjectedClock clock 250000000
+    gate.releaseGate
+    let _ ← IO.wait worker
+    let guardOk ←
+      match ← IO.wait guard with
+      | .ok () => pure true
+      | .error error => do
+          failures.that "C1-LEANIN-DEADLINE-RELEASE the cleanup bound is joined"
+            (toString error) false
+    let result? ← outcome.get
+    let outcomeOk ←
+      match result? with
+      | none => do
+          failures.that "C1-LEANIN-DEADLINE-RELEASE the case completes"
+            "no receive outcome was recorded" false
+      | some (.error message) => do
+          failures.that "C1-LEANIN-DEADLINE-RELEASE the injected client is built" message false
+      | some (.ok (first, second)) => do
+          let firstOk ←
+            match first with
+            | .error error =>
+                failures.that
+                  "C1-LEANIN-DEADLINE-RELEASE the expired receive is the typed transport deadline"
+                  s!"got {describeReceiveOutcome first}"
+                  (error.isDeadlineExpired && error.isTransport)
+            | .ok _ =>
+                failures.that
+                  "C1-LEANIN-DEADLINE-RELEASE the expired receive is the typed transport deadline"
+                  s!"got {describeReceiveOutcome first}" false
+          let secondOk ←
+            match second with
+            | .ok (some (.text value)) =>
+                failures.that
+                  "C1-LEANIN-DEADLINE-RELEASE the later receive is admitted and consumes the queued text"
+                  s!"got {describeReceiveOutcome second}"
+                  (value == "after-deadline")
+            | _ =>
+                failures.that
+                  "C1-LEANIN-DEADLINE-RELEASE the later receive is admitted and consumes the queued text"
+                  s!"got {describeReceiveOutcome second}" false
+          pure (firstOk && secondOk)
+    let openOk ← failures.eq
+      "C1-LEANIN-DEADLINE-RELEASE the carrier is not closed before cleanup" 0 (← closes.get)
+    pure (parkedOk && outcomeOk && openOk && guardOk)
+
+/-- `C1-LEANIN-PING-BUDGET`: a server ping answered during a bounded receive consumes that same
+receive's budget, so the receive ends as the typed transport deadline rather than delivering the
+next text frame.
+
+The injected carrier answers the upgrade with its head only, serves an unmasked ping on the next
+read, and holds the client's pong write at a gate. The case advances the injected clock past the
+receive's 100 ms budget while the pong is held, then releases it; a fresh budget for the next read
+would deliver the scripted text instead. -/
+def leaninPingBudgetCase (executor : LeanIn.Runtime.Executor 256) : IO Bool :=
+  runCase "C1-LEANIN-PING-BUDGET" fun failures => do
+    let clock ← LeanIn.Runtime.HarnessClock.new
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let capturedStop ← unsetStop
+    let callerStop ← unsetStop
+    let controls : TransportLeanin.Controls :=
+      { hooks := hooks
+        clock := LeanIn.Runtime.HarnessClock.clockWithWake clock
+          (LeanIn.Runtime.sharedPush executor)
+        stop := capturedStop }
+    let gate ← TestGate.new
+    let reads ← IO.mkRef (0 : Nat)
+    let closes ← IO.mkRef (0 : Nat)
+    let pong ← IO.mkRef (none : Option ByteArray)
+    let head := injectedUpgradeHead.toUTF8
+    let text := serverTextFrame "after-ping"
+    let link : TransportLeanin.Link :=
+      { read := fun _ () => do
+          let index ← liftInjectedIO (reads.modifyGet fun count => (count, count + 1))
+          match index with
+          | 0 => pure (.data head)
+          | 1 => pure (.data serverPingFrame)
+          | _ => pure (.data text)
+        write := fun _ bytes => do
+            let isPong := bytes.size > 0 && bytes.get! 0 == (0x8A : UInt8)
+            if isPong then
+              liftInjectedIO do
+                pong.set (some bytes)
+                gate.signal
+                let _ ← IO.wait gate.release.result?
+            else
+              pure ()
+        close := fun () => do
+          let _ ← liftInjectedIO (closes.modify fun count => count + 1)
+          pure none }
+    let outcome ← IO.mkRef (none : Option SingleReceiveResult)
+    let worker ← IO.asTask (do
+      let result ←
+        match ← buildInjectedClient executor controls link with
+        | .error message => pure (.error message)
+        | .ok client =>
+            pure (.ok (← LeanIn.Runtime.run executor
+              (WebSocketLeanin.receiveWith? client
+                { stop := callerStop, readDeadline := some (Std.Time.Millisecond.Offset.ofNat 100) })))
+      outcome.set (some result)
+      gate.signal
+      gate.releaseGate) _root_.Task.Priority.dedicated
+    let guard ← stdDelayTask 1500 do
+      gate.signal
+      gate.releaseGate
+    let _ ← IO.wait gate.entered.result?
+    let pongOk ←
+      match ← pong.get with
+      | some bytes =>
+          failures.that
+            "C1-LEANIN-PING-BUDGET the answered ping is a pong frame"
+            s!"the client wrote {describeBytes bytes}"
+            (bytes.size > 0 && bytes.get! 0 == (0x8A : UInt8))
+      | none =>
+          failures.that
+            "C1-LEANIN-PING-BUDGET the answered ping is a pong frame"
+            "the client wrote no pong before the cleanup bound" false
+    advanceInjectedClock clock 250000000
+    gate.releaseGate
+    let _ ← IO.wait worker
+    let guardOk ←
+      match ← IO.wait guard with
+      | .ok () => pure true
+      | .error error => do
+          failures.that "C1-LEANIN-PING-BUDGET the cleanup bound is joined"
+            (toString error) false
+    let result? ← outcome.get
+    let outcomeOk ←
+      match result? with
+      | none => do
+          failures.that "C1-LEANIN-PING-BUDGET the case completes"
+            "no receive outcome was recorded" false
+      | some (.error message) => do
+          failures.that "C1-LEANIN-PING-BUDGET the injected client is built" message false
+      | some (.ok result) =>
+          match result with
+          | .error error =>
+              failures.that
+                "C1-LEANIN-PING-BUDGET the ping-answered receive is the typed deadline, not the next text"
+                s!"got {describeReceiveOutcome result}"
+                (error.isDeadlineExpired && error.isTransport)
+          | .ok _ =>
+              failures.that
+                "C1-LEANIN-PING-BUDGET the ping-answered receive is the typed deadline, not the next text"
+                s!"got {describeReceiveOutcome result}" false
+    let openOk ← failures.eq
+      "C1-LEANIN-PING-BUDGET the carrier is not closed before cleanup" 0 (← closes.get)
+    pure (pongOk && outcomeOk && openOk && guardOk)
+
+/-- `C1-LEANIN-PREFETCHED-PING-BUDGET`: a ping already prefetched by the upgrade response is
+answered from the receive's budget measured at call entry, so the receive ends as the typed
+transport deadline rather than delivering the text that follows the ping.
+
+The upgrade response carries the ping in its prefetched suffix, so no payload read precedes it.
+The client's pong write is held at the gate while the case advances the injected clock past the
+100 ms budget; a budget started only at the first payload read could not have expired yet. -/
+def leaninPrefetchedPingBudgetCase (executor : LeanIn.Runtime.Executor 256) : IO Bool :=
+  runCase "C1-LEANIN-PREFETCHED-PING-BUDGET" fun failures => do
+    let clock ← LeanIn.Runtime.HarnessClock.new
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let capturedStop ← unsetStop
+    let callerStop ← unsetStop
+    let controls : TransportLeanin.Controls :=
+      { hooks := hooks
+        clock := LeanIn.Runtime.HarnessClock.clockWithWake clock
+          (LeanIn.Runtime.sharedPush executor)
+        stop := capturedStop }
+    let gate ← TestGate.new
+    let reads ← IO.mkRef (0 : Nat)
+    let closes ← IO.mkRef (0 : Nat)
+    let pong ← IO.mkRef (none : Option ByteArray)
+    let head := injectedUpgradeHead.toUTF8
+    let response := head ++ serverPingFrame
+    let text := serverTextFrame "after-prefetched-ping"
+    let link : TransportLeanin.Link :=
+      { read := fun _ () => do
+          let index ← liftInjectedIO (reads.modifyGet fun count => (count, count + 1))
+          if index == 0 then
+            pure (.data response)
+          else
+            pure (.data text)
+        write := fun _ bytes => do
+            let isPong := bytes.size > 0 && bytes.get! 0 == (0x8A : UInt8)
+            if isPong then
+              liftInjectedIO do
+                pong.set (some bytes)
+                gate.signal
+                let _ ← IO.wait gate.release.result?
+            else
+              pure ()
+        close := fun () => do
+          let _ ← liftInjectedIO (closes.modify fun count => count + 1)
+          pure none }
+    let outcome ← IO.mkRef (none : Option SingleReceiveResult)
+    let worker ← IO.asTask (do
+      let result ←
+        match ← buildInjectedClient executor controls link with
+        | .error message => pure (.error message)
+        | .ok client =>
+            pure (.ok (← LeanIn.Runtime.run executor
+              (WebSocketLeanin.receiveWith? client
+                { stop := callerStop, readDeadline := some (Std.Time.Millisecond.Offset.ofNat 100) })))
+      outcome.set (some result)
+      gate.signal
+      gate.releaseGate) _root_.Task.Priority.dedicated
+    let guard ← stdDelayTask 1500 do
+      gate.signal
+      gate.releaseGate
+    let _ ← IO.wait gate.entered.result?
+    let pongOk ←
+      match ← pong.get with
+      | some bytes =>
+          failures.that
+            "C1-LEANIN-PREFETCHED-PING-BUDGET the answered prefetched ping is a pong frame"
+            s!"the client wrote {describeBytes bytes}"
+            (bytes.size > 0 && bytes.get! 0 == (0x8A : UInt8))
+      | none =>
+          failures.that
+            "C1-LEANIN-PREFETCHED-PING-BUDGET the answered prefetched ping is a pong frame"
+            "the client wrote no pong before the cleanup bound" false
+    advanceInjectedClock clock 250000000
+    gate.releaseGate
+    let _ ← IO.wait worker
+    let guardOk ←
+      match ← IO.wait guard with
+      | .ok () => pure true
+      | .error error => do
+          failures.that "C1-LEANIN-PREFETCHED-PING-BUDGET the cleanup bound is joined"
+            (toString error) false
+    let result? ← outcome.get
+    let outcomeOk ←
+      match result? with
+      | none => do
+          failures.that "C1-LEANIN-PREFETCHED-PING-BUDGET the case completes"
+            "no receive outcome was recorded" false
+      | some (.error message) => do
+          failures.that "C1-LEANIN-PREFETCHED-PING-BUDGET the injected client is built"
+            message false
+      | some (.ok result) =>
+          match result with
+          | .error error =>
+              failures.that
+                "C1-LEANIN-PREFETCHED-PING-BUDGET the prefetched-ping receive is the typed deadline, not the next text"
+                s!"got {describeReceiveOutcome result}"
+                (error.isDeadlineExpired && error.isTransport)
+          | .ok _ =>
+              failures.that
+                "C1-LEANIN-PREFETCHED-PING-BUDGET the prefetched-ping receive is the typed deadline, not the next text"
+                s!"got {describeReceiveOutcome result}" false
+    let openOk ← failures.eq
+      "C1-LEANIN-PREFETCHED-PING-BUDGET the carrier is not closed before cleanup"
+      0 (← closes.get)
+    pure (pongOk && outcomeOk && openOk && guardOk)
+
 /-! ## The client-initiated close case -/
 
 /-- The public client's close on a live upgraded carrier. The peer records the masked close, keeps
@@ -193,7 +1004,7 @@ probe is answered while the carrier stays open. Once released, the peer answers 
 carrier end, and only then does `close` return. -/
 def closeCase (executor : LeanIn.Runtime.Executor 256) : IO Bool :=
   runCase "websocket-close" fun failures => do
-    withPeer "close-barrier" fun peer => do
+    let handshakeOk ← withPeer "close-barrier" fun peer => do
       let completed ← IO.mkRef (none : Option (Except WebSocketLeanin.Error Unit))
       let worker ← IO.asTask (do
         let outcome ←
@@ -251,6 +1062,14 @@ def closeCase (executor : LeanIn.Runtime.Executor 256) : IO Bool :=
       let closedOk ← failures.eq
         "W4-11: the peer observes the carrier close after its own close" "CLOSED" closedLine
       pure (headOk && upgradedOk && closeOk && withholdingOk && heldOk && outcomeOk && closedOk)
+    let busyOk ← stdBusyNoConversionCase
+    let closedSendOk ← stdClosedNoConversionCase
+    let stopRetryOk ← leaninStopRetryCase executor
+    let deadlineReleaseOk ← leaninDeadlineReleaseCase executor
+    let pingBudgetOk ← leaninPingBudgetCase executor
+    let prefetchedPingBudgetOk ← leaninPrefetchedPingBudgetCase executor
+    pure (handshakeOk && busyOk && closedSendOk && stopRetryOk && deadlineReleaseOk
+      && pingBudgetOk && prefetchedPingBudgetOk)
 
 /-! ## The `std` upgrade-head case -/
 

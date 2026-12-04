@@ -951,6 +951,47 @@ def Takeover.read? (takeover : Takeover) : EA (Option ByteArray) := do
   | .stopped => throw (.protocolFailed .cancelled)
   | .deadline => throw (.protocolFailed .deadlineExpired)
 
+/-- The current instant on this takeover's captured clock, in monotone nanoseconds.
+
+This reads only the clock the carrier was taken over with: it performs no carrier I/O and changes
+no carrier or exchange state, so a caller can measure a receive's start and what remains of its
+budget without consuming input. -/
+def Takeover.readOrigin? (takeover : Takeover) : EA Nat := do
+  liftIO takeover.controls.clock.now
+
+/-- Read raw bytes from a taken-over carrier under a caller's stop token and one read's bound.
+
+`readDeadline` is the relative bound for this read alone, measured on this takeover's captured
+clock from the read's own start: a caller holding a budget for a larger operation passes what is
+left of it, so time spent handling frames or answering a ping between reads is not granted to a
+later read. The bound is floored to whole milliseconds, and a bound that is spent or below one
+millisecond expires without a carrier read, so the read cannot wait past the caller's instant.
+`readDeadline = none` leaves the read with no relative bound. The read uses `stop` in place of the
+takeover's captured stop, and the HTTP exchange's absolute deadline is not carried into the
+takeover.
+
+`none` is the peer's clean end of input; a stopped read is `Error.protocolFailed .cancelled` and
+an expired bound is `Error.protocolFailed .deadlineExpired`. -/
+def Takeover.readWith? (takeover : Takeover) (stop : LeanIn.Task.Task Unit)
+    (readDeadline : Option Std.Time.Millisecond.Offset) : EA (Option ByteArray) := do
+  let controls ←
+    match readDeadline with
+    | none => pure { takeover.controls with stop := stop, readDeadline := none }
+    | some readDeadline =>
+        if 1 ≤ readDeadline.toInt.toNat then
+          pure { takeover.controls with stop := stop, readDeadline := some readDeadline }
+        else do
+          let stopped ← liftIO (BaseIO.toIO (LeanIn.Task.Cancel.isSet stop.token))
+          if stopped then
+            throw (.protocolFailed .cancelled)
+          else
+            throw (.protocolFailed .deadlineExpired)
+  match ← takeover.link.read controls () with
+  | .data bytes => pure (some bytes)
+  | .eof => pure none
+  | .stopped => throw (.protocolFailed .cancelled)
+  | .deadline => throw (.protocolFailed .deadlineExpired)
+
 /-- Write raw bytes over a taken-over carrier. -/
 def Takeover.write (takeover : Takeover) (bytes : ByteArray) : EA Unit :=
   takeover.link.write takeover.controls bytes

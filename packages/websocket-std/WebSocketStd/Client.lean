@@ -119,6 +119,11 @@ structure Client where
   `InternalTesting.withControlWriteQueuedObserver` attaches one. It reports the control frame's
   opcode after the registration and before the control write waits. -/
   private controlQueuedObserver : Option (Http.WebSocket.Opcode → IO Unit) := none
+  /-- An internal observation hook run with the UTF-8 bytes of every text payload this client
+  converts for an admitted send; `none` unless `InternalTesting.withTextConversionObserver`
+  attaches one. A send refused by the write admission never reaches conversion, so it runs no
+  hook. -/
+  private textConversionObserver : Option (ByteArray → IO Unit) := none
 
 /-! ## State transitions -/
 
@@ -472,24 +477,51 @@ private def sendFrame (client : Client) (frame : Http.WebSocket.Frame) :
     IO (Except Error Unit) :=
   sendFrameWith client none frame
 
-/-- Send one application frame under the write admission. The admission is checked before the
-frame is encoded or the carrier is touched: a committed close or another application send in
-progress is refused with `.busy`, and a client whose frame layer already ended without either
-active admission is refused with the typed closed transport failure; either leaves every piece of
-client and carrier state unchanged. The admission is released when the write returns or throws, so
-the client is usable again afterwards. -/
-private def sendAppFrame (client : Client) (frame : Http.WebSocket.Frame) :
+/-- Run one application send under the write admission. The admission is taken before `body`
+runs and released however `body` returns or throws, so a caller can build its frame inside `body`,
+a refused send builds nothing, and the client is usable again afterwards. -/
+private def sendAdmitted (client : Client) (body : IO (Except Error Unit)) :
     IO (Except Error Unit) := do
   match ← admitWrite client with
   | .error error => pure (.error error)
   | .ok () =>
       try
-        let result ← sendFrame client frame
+        let result ← body
         releaseWrite client
         pure result
       catch error => do
         releaseWrite client
         throw error
+
+/-- Send one application frame under the write admission, building the frame only after the
+admission succeeds. The admission is checked before the frame is built, encoded, or the carrier is
+touched: a committed close or another application send in progress is refused with `.busy`, and a
+client whose frame layer already ended without either active admission is refused with the typed
+closed transport failure; either leaves every piece of client and carrier state unchanged. -/
+private def sendAppFrameLazy (client : Client) (frame : IO Http.WebSocket.Frame) :
+    IO (Except Error Unit) :=
+  sendAdmitted client do
+    let frame ← frame
+    sendFrame client frame
+
+/-- Send one already-built application frame under the write admission. The admission is checked
+before the frame is encoded or the carrier is touched: a committed close or another application
+send in progress is refused with `.busy`, and a client whose frame layer already ended without
+either active admission is refused with the typed closed transport failure; either leaves every
+piece of client and carrier state unchanged. -/
+private def sendAppFrame (client : Client) (frame : Http.WebSocket.Frame) :
+    IO (Except Error Unit) :=
+  sendAdmitted client (sendFrame client frame)
+
+/-- Convert one text payload to UTF-8, reporting the conversion to the client's internal observer
+when one is attached. Only `sendText` calls this, and only once its write admission has succeeded,
+so a refused send converts nothing. -/
+private def textPayload (client : Client) (value : String) : IO ByteArray := do
+  let payload := value.toUTF8
+  match client.textConversionObserver with
+  | some observe => observe payload
+  | none => pure ()
+  pure payload
 
 /-- Send one internal control frame (a pong, or the peer-close echo) under the same write
 admission an application send uses. When an application send already holds that admission, this
@@ -851,7 +883,7 @@ private def fromTakeover (takeover : TransportStd.Takeover) (config : Config) :
     { maxMessageBytes := config.maxMessageBytes,
       maxMessageFragments := config.maxMessageFragments }
   pure ⟨takeover, state, bounds, config.readDeadline, config.closeTimeout,
-    config.transport.cancel, none, none⟩
+    config.transport.cancel, none, none, none⟩
 
 /-- Connect to `url`, complete a validated upgrade, and take over its carrier.
 
@@ -912,16 +944,20 @@ def connect (config : Config) (url : String) : IO (Except Error Client) := do
 
 /-! ## The public client -/
 
-/-- Send one text message as a single masked text frame.
+/-- Send one text message as a single masked text frame, converting the value to UTF-8 only after
+the send has been admitted.
 
 The send is admitted only while the client has not committed a close and no other application
-send is in flight; otherwise it returns `Error.busy` before the frame is encoded or the carrier is
-touched, and the client's state and carrier are left unchanged. A client whose frame layer has
-ended without either of those active admissions instead returns the typed closed transport failure
-`.transport (.receiveFailed "the websocket client is closed")`. The admission is released when the
-write returns, so an ordinary send remains usable beside a concurrent receive. -/
+send is in flight; otherwise it returns `Error.busy` before the value is converted, the frame is
+encoded, or the carrier is touched, and the client's state and carrier are left unchanged. A client
+whose frame layer has ended without either of those active admissions instead returns the typed
+closed transport failure `.transport (.receiveFailed "the websocket client is closed")`, also before
+any conversion. The admission is released when the write returns, so an ordinary send remains
+usable beside a concurrent receive. -/
 def sendText (client : Client) (value : String) : IO (Except Error Unit) :=
-  sendAppFrame client { fin := true, opcode := .text, payload := value.toUTF8 }
+  sendAppFrameLazy client do
+    let payload ← textPayload client value
+    pure { fin := true, opcode := .text, payload }
 
 /-- Send one binary message as a single masked binary frame, byte for byte.
 
@@ -1075,6 +1111,19 @@ admission.
 def withControlWriteQueuedObserver (client : Client)
     (observe : Http.WebSocket.Opcode → IO Unit) : Client :=
   { client with controlQueuedObserver := some observe }
+
+/-- Attach an observation hook run with the UTF-8 bytes of every text payload the client converts
+for a `sendText` that has already passed its write admission.
+
+  This is a test seam, not a supported API: its shape and meaning may change without notice, and
+  no production route reads it. The returned client is the same client over the same carrier, with
+  the hook run immediately after each conversion, with the bytes that conversion produced. A send
+  refused by the write admission — a busy client, a committed close, or an already ended client —
+  converts nothing and runs no hook. The hook only observes: it does not replace, delay, or alter
+  the payload, and the client remains absent a hook unless this function attaches one. -/
+def withTextConversionObserver (client : Client)
+    (observe : ByteArray → IO Unit) : Client :=
+  { client with textConversionObserver := some observe }
 
 /-- Attach a deterministic gate to the client's taken-over carrier. Every write that reserves the
 carrier runs the gate after the reservation and before the real native write, so a test can hold
