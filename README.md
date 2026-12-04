@@ -29,6 +29,38 @@ performs a bounded close, and lets a stop or deadline cancel only a parked read.
 and frame codecs are pure under `Http/WebSocket`, and the request renderer gained the upgrade
 mode that writes `Connection: Upgrade`.
 
+## Consuming the library
+
+The library's source files are ordinary, non-module Lean files: none carries a `module` header.
+A consumer imports them from an ordinary file as well.
+
+A Lean file with a `module` header cannot import them. A `module` file that imports
+`Http.WebSocket.Handshake` is refused with the compiler's exact message:
+
+```text
+cannot import non-`module` Http.WebSocket.Handshake from `module`
+```
+
+The root module `Http` is refused the same way. Keep the file that imports this library ordinary:
+do not add a `module` header to it.
+
+A wrapper does not bridge the boundary. A facade written as an ordinary file is a non-module
+import too, so a `module` file is refused when it imports the facade, with the same message
+naming it. The existing `TransportStd` adapter facade is refused with:
+
+```text
+cannot import non-`module` TransportStd from `module`
+```
+
+Writing the facade as a `module` file does not help, because that file then cannot import the
+library it wraps. The supported consumer layout is an ordinary file that imports the modules it
+needs:
+
+```lean
+import Http.Value
+import Http.WebSocket.Handshake
+```
+
 ## Design target
 
 - The wire codecs and exchange engine are pure; an adapter owns the socket, the clock,
