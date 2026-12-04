@@ -3,8 +3,10 @@
 
   The pool sits behind the `Http.Session.Transport` seam, so the session driver keeps deciding
   retry, redirect and trace behaviour while the pool decides which carrier carries one exchange.
-  It imports no runtime adapter: an adapter supplies the four operations below, and the pool
-  owns the origin key, the idle cache, and the reuse gate.
+  It imports no runtime adapter: an adapter supplies the operations below, four required and one
+  optional. The optional `Carrier.exchangeStream` operation carries a response incrementally; a
+  carrier without it is still supported, and `Pool.sendStream` then exposes that carrier's buffered
+  `exchange` result as one data piece.
 
   Reuse is decided from the exchange itself and only then vetoed by the adapter. A request whose
   `Connection` field lists `close` refuses reuse before the response is examined, because the
@@ -147,6 +149,22 @@ structure Config (Error : Type) where
   semantics. -/
   onCloseFailure : Origin → Error → IO Unit := fun _ _ => pure ()
 
+/-- A live response stream an adapter supplies for one exchange. The head is available before any
+body byte, `read?` pulls pieces in arrival order and reports `none` once the exchange completed,
+and `close` abandons an incomplete exchange: it ends the exchange's claim on the carrier so the
+pool can close it, and it is idempotent. A stream whose `read?` reported a typed failure or threw
+has ended its exchange claim itself; a stream that reached `none` has released its claim without
+closing a carrier it left reusable. The pool decides reuse only after `read?` reports `none`. -/
+structure CarrierStream (Error : Type) where
+  /-- The final response head, available before the body. -/
+  head : Http.StreamResponse
+  /-- Pull the next body piece: body bytes as they arrived, or the trailer section once the body
+  has ended. `none` means the exchange completed. -/
+  read? : IO (Except Error (Option Http.StreamPiece))
+  /-- Abandon an incomplete exchange, ending its claim on the carrier. Idempotent; a completed
+  stream is left alone. -/
+  close : IO Unit
+
 /-- The adapter operations a pool drives. Each operation belongs to the adapter because only it
 knows how to open, exchange over, drain, inspect and close its own carrier type. -/
 structure Carrier (Connection Error : Type) where
@@ -163,6 +181,12 @@ structure Carrier (Connection Error : Type) where
   /-- Close a carrier the pool no longer retains. `none` is a clean close; `some error` is a typed
   close failure or the adapter's close note. -/
   close : Connection → IO (Option Error)
+  /-- Carry one exchange over an idle carrier incrementally, returning the response head before
+  the body and a piece source the caller pulls. The default is `none`, which keeps every existing
+  carrier literal source-compatible: the pool then exposes the buffered `exchange` result as one
+  data piece, so that path buffers and has no trailer pieces. An adapter that can deliver pieces
+  as they arrive overrides this operation. -/
+  exchangeStream : Option (Connection → Request → IO (Except Error (CarrierStream Error))) := none
 
 /-! ## Idle state -/
 
@@ -424,29 +448,34 @@ private def acquire (pool : Pool Connection Error) (request : Request)
       | some connection => pure (.ok connection)
       | none => pool.carrier.acquire request
 
-/-- The body state a completed response leaves. A no-body framing is complete only when the
-response delivered no bytes: bytes under a no-body framing contradict the framing, so they fail
-closed. A fixed-length body must have delivered no more than its declared length, and it still
-has work to do while the delivered bytes are short; a chunked body is complete because the
-carrier returned only after the terminal chunk; a close-delimited body is reported as such for
-the policy to refuse. `none` is a body that contradicts its framing, which fails closed before
-the policy runs. -/
-private def bodyState? : Http.Wire.BodyFraming → ByteArray →
+/-- The body state a completed response leaves, measured from the number of body bytes delivered.
+A no-body framing is complete only when no byte was delivered: bytes under a no-body framing
+contradict the framing, so they fail closed. A fixed-length body must have delivered no more than
+its declared length, and it still has work to do while the delivered bytes are short; a chunked
+body is complete because the carrier returned only after the terminal chunk; a close-delimited
+body is reported as such for the policy to refuse. `none` is a body that contradicts its framing,
+which fails closed before the policy runs. -/
+private def bodyStateCount? : Http.Wire.BodyFraming → Nat →
     Option Http.Policy.Reuse.BodyState
-  | .noBody, body =>
-      if body.isEmpty then
+  | .noBody, count =>
+      if count == 0 then
         some .noBody
       else
         none
-  | .fixed declared, body =>
-      if body.size == declared then
+  | .fixed declared, count =>
+      if count == declared then
         some (.fixed 0)
-      else if body.size < declared then
-        some (.fixed (declared - body.size))
+      else if count < declared then
+        some (.fixed (declared - count))
       else
         none
   | .chunked, _ => some (.chunked true)
   | .untilClose, _ => some .untilClose
+
+/-- The body state a completed buffered response leaves, from its assembled body. -/
+private def bodyState? (framing : Http.Wire.BodyFraming) (body : ByteArray) :
+    Option Http.Policy.Reuse.BodyState :=
+  bodyStateCount? framing body.size
 
 /-- Whether any of the request's `Connection` fields lists the `close` token. Field names are
 matched without case, a value is split on commas, and each token is trimmed of surrounding ASCII
@@ -484,6 +513,218 @@ def reusableResponse (request : Request) (response : Response) : Bool :=
             match Http.Policy.Reuse.decide response.version response.headers body with
             | .reusable => true
             | .notReusable _ => false
+
+/-- Whether a fully pulled stream leaves its carrier eligible for another exchange. The request
+and response-head rules are the same ones `reusableResponse` applies; the body is judged from the
+number of bytes delivered rather than from an assembled buffer. A fixed-length body that delivered
+fewer bytes than it declared still has work to do, and more bytes than it declared contradict the
+framing; a chunked body is complete because `read?` reported `none` only after the terminal chunk;
+a close-delimited body is refused. A `101` response and a request whose `Connection` lists `close`
+refuse reuse before the framing is consulted. -/
+private def reusableStream (request : Request) (head : Http.StreamResponse)
+    (bytes : Nat) : Bool :=
+  if requestsConnectionClose request then
+    false
+  else if head.status.code == 101 then
+    false
+  else
+    match Http.Wire.framingFor request.method head.status head.headers with
+    | .error _ => false
+    | .ok framing =>
+        match bodyStateCount? framing bytes with
+        | none => false
+        | some body =>
+            match Http.Policy.Reuse.decide head.version head.headers body with
+            | .reusable => true
+            | .notReusable _ => false
+
+/-- The pull-side state of one pooled stream: the body bytes delivered so far, counted without
+being collected, and whether the stream has reached a terminal state. -/
+private structure StreamState where
+  bytes : Nat := 0
+  finished : Bool := false
+
+/-- A live pooled response stream. `head` is the final response head, available before any body
+byte; `read?` pulls body pieces in arrival order and reports `none` once the exchange completed;
+`close` is idempotent. Reading through completion applies the same reuse decision and adapter veto
+as a buffered exchange; closing before completion abandons the carrier, which is closed instead of
+returning to the idle bucket. Dropping a stream without reading through `none` or calling `close`
+is not detected.
+
+These three fields are the whole of a stream's operations: reading with `read?` and finishing with
+`close` are all it offers, and it holds no pool, connection, carrier source, or stream-state field.
+`Pool.sendStream` produces such a record, and no `Pool` operation takes a `Stream` argument. A
+record a caller builds itself therefore carries only that caller's own callbacks; it has no way to
+name a pooled connection, so it cannot alter the pool's carrier ownership or reuse. -/
+structure Stream (Error : Type) where
+  /-- The response head, delivered before the body. -/
+  head : Http.StreamResponse
+  /-- Pull the next piece: body bytes as they arrived, or the trailer section once the body has
+  ended. `none` means the exchange completed and the carrier's reuse disposition is already
+  applied. After completion, a close, or a failure, every later call reports `none`. -/
+  read? : IO (Except Error (Option Http.StreamPiece))
+  /-- Abandon or finish the stream. Before completion this closes the carrier and never returns it
+  to the idle bucket; after completion, or a failure, it does nothing. Idempotent. -/
+  close : IO Unit
+
+/-- Apply the pool's reuse decision after a stream's reader reached `none`: the generic decision
+from the request and response head, then the adapter's post-drain veto. Only a positive generic
+decision reaches the veto, and only a positive veto releases the carrier into its origin bucket.
+The close-failure behaviour is the buffered path's: a veto error closes the carrier and reports
+that exact diagnostic through the sink. -/
+private def finishStream (pool : Pool Connection Error) (origin : Option Origin)
+    (connection : Connection) (request : Request) (head : Http.StreamResponse)
+    (bytes : Nat) : IO Unit := do
+  if reusableStream request head bytes then
+    let probed : Except Error Bool ←
+      try do
+        pool.carrier.reusable? connection
+      catch error =>
+        pool.closeOnThrow origin connection error
+    match probed with
+    | .ok true =>
+        match origin with
+        | some origin => pool.releaseIdle origin connection
+        | none => pool.closeCarrier none connection
+    | .ok false =>
+        pool.closeCarrier origin connection
+    | .error probeError => do
+        pool.closeCarrier origin connection
+        match origin with
+        | some origin => pool.config.onCloseFailure origin probeError
+        | none => pure ()
+  else
+    pool.closeCarrier origin connection
+
+/-- End a stream whose read failed: abandon the adapter's exchange best effort and close the
+carrier, keeping the caller-visible failure as the primary one. A close or abandon that throws here
+is set aside, the way the buffered exception paths keep their original error. -/
+private def abandonStream (pool : Pool Connection Error) (origin : Option Origin)
+    (connection : Connection) (source : CarrierStream Error) : IO Unit := do
+  try
+    source.close
+  catch _ => pure ()
+  try
+    pool.closeCarrier origin connection
+  catch _ => pure ()
+
+/-- Pull one piece from a pooled stream and maintain its completion state. A typed adapter failure
+or a thrown exception abandons the exchange and closes the carrier before the failure reaches the
+caller. The count of delivered body bytes is kept for the completion decision instead of the bytes
+themselves. -/
+private def pullStream (pool : Pool Connection Error) (origin : Option Origin)
+    (connection : Connection) (request : Request) (source : CarrierStream Error)
+    (state : IO.Ref StreamState) : IO (Except Error (Option Http.StreamPiece)) := do
+  let current ← state.get
+  if current.finished then
+    pure (.ok none)
+  else do
+    let pulled : Except IO.Error (Except Error (Option Http.StreamPiece)) ←
+      try do
+        pure (.ok (← source.read?))
+      catch error => pure (.error error)
+    match pulled with
+    | .error thrown => do
+        state.set { current with finished := true }
+        abandonStream pool origin connection source
+        throw thrown
+    | .ok (.error error) => do
+        state.set { current with finished := true }
+        abandonStream pool origin connection source
+        pure (.error error)
+    | .ok (.ok none) => do
+        state.set { current with finished := true }
+        finishStream pool origin connection request source.head current.bytes
+        pure (.ok none)
+    | .ok (.ok (some (.data bytes))) => do
+        state.set { current with bytes := current.bytes + bytes.size }
+        pure (.ok (some (.data bytes)))
+    | .ok (.ok (some (.trailers fields))) =>
+        pure (.ok (some (.trailers fields)))
+
+/-- Close a stream that has not completed. The adapter abandons its exchange first, so its claim on
+the carrier is ended before the pool closes it; the carrier never returns to an idle bucket. A
+stream that already completed, failed, or was closed is left alone. -/
+private def stopStream (pool : Pool Connection Error) (origin : Option Origin)
+    (connection : Connection) (source : CarrierStream Error)
+    (state : IO.Ref StreamState) : IO Unit := do
+  let current ← state.get
+  if current.finished then
+    pure ()
+  else do
+    state.set { current with finished := true }
+    try
+      source.close
+    catch error =>
+      pool.closeOnThrow origin connection error
+    pool.closeCarrier origin connection
+
+/-- The source-compatible stream of a carrier with no `exchangeStream` override: the buffered
+exchange's whole body as one data piece and no trailer pieces. This path buffers the entire body
+before the head is returned; only an adapter override delivers pieces incrementally. -/
+private def bufferedCarrierStream {Error : Type} (response : Response) :
+    IO (CarrierStream Error) := do
+  let pending ← IO.mkRef (some response.body)
+  let pull : IO (Except Error (Option Http.StreamPiece)) := do
+    match ← pending.get with
+    | some body => do
+        pending.set none
+        if body.isEmpty then
+          pure (.ok none)
+        else
+          pure (.ok (some (.data body)))
+    | none => pure (.ok none)
+  pure {
+    head := {
+      version := response.version
+      status := response.status
+      headers := response.headers }
+    read? := pull
+    close := pure () }
+
+/-- Carry one exchange through the pool incrementally: acquire a carrier for the request's
+canonical origin, start the adapter's streamed exchange when it has one, and return the response
+head with a handle that pulls the body pieces. A carrier without an `exchangeStream` override uses
+its buffered `exchange`, exposing the whole body as one data piece; that path buffers and has no
+trailer pieces.
+
+Reuse is applied only when the reader reaches `none`: the generic decision from the request and
+response head, the adapter's post-drain veto, and then the origin bucket or a close, exactly as in
+`send`. Closing the handle before completion abandons the exchange and closes the carrier without
+releasing it. A start failure, a typed read failure, or a thrown exception closes the carrier once
+and leaves the caller with the original failure.
+
+The returned value is the operation-only `Stream` record: its `head`, its `read?`, and its
+`close`, and nothing about the pool, the connection, the carrier source, or the stream state. The
+pool hands the record out and never takes one back, so a caller cannot use a `Stream`, whether
+returned here or built itself, to change the ownership or reuse disposition of a carrier. -/
+def sendStream (pool : Pool Connection Error) (request : Request) :
+    IO (Except Error (Stream Error)) := do
+  let origin := Origin.ofUrl? request.url
+  match ← pool.acquire request origin with
+  | .error error => pure (.error error)
+  | .ok connection =>
+      let opened : Except Error (CarrierStream Error) ←
+        try do
+          match pool.carrier.exchangeStream with
+          | some exchangeStream => exchangeStream connection request
+          | none => do
+              match ← pool.carrier.exchange connection request with
+              | .error error => pure (.error error)
+              | .ok response =>
+                  pure (.ok (← bufferedCarrierStream (Error := Error) response))
+        catch error =>
+          pool.closeOnThrow origin connection error
+      match opened with
+      | .error error => do
+          pool.closeCarrier origin connection
+          pure (.error error)
+      | .ok source => do
+          let state ← IO.mkRef ({} : StreamState)
+          pure (.ok {
+            head := source.head
+            read? := pullStream pool origin connection request source state
+            close := stopStream pool origin connection source state })
 
 /-- Carry one exchange through the pool: acquire a carrier for the request's canonical origin,
 drain one response, decide reuse from the request and response, apply the adapter's post-drain

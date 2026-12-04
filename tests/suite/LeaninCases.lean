@@ -2,10 +2,11 @@
   The `TransportLeanin` public-route cases.
 
   Each case runs on the package's own event executor with the caller's injected
-  `LeanIn.Runtime.Clock`. The deadline case composes the harness clock with that executor's wake
-  and advances the clock only after the carrier's relative read bound is armed; it never waits on
-  wall time. The peer is the same tracked loopback fixture peer, and every response byte comes
-  from `fixtures/suite/responses/`.
+  `LeanIn.Runtime.Clock`. The deadline case composes the harness clock with that executor's wake,
+  reports the harness instant scaled to nanoseconds, and advances the clock to the bound the
+  absolute exchange deadline reduced the retained relative bound to; it never waits on wall time.
+  The peer is the same tracked loopback fixture peer, and every response byte comes from
+  `fixtures/suite/responses/`.
 
   The head is `Stream.response`; `Stream.read?` yields body pieces, the trailer section, and then
   `none` at completion. The chunked case binds the trailer field, because this public surface
@@ -125,16 +126,27 @@ def unscriptedControls (e : CheckExecutor) : IO Controls := do
   let hc ← LeanIn.Runtime.HarnessClock.new
   harnessControlsOf e hc (← neverSetStop) none
 
+/-- A clock whose reading is the harness's virtual millisecond instant scaled to nanoseconds. The
+scheduling operations stay the harness's own, so a whole-millisecond bound adds that many virtual
+milliseconds and an absolute instant stated in nanoseconds lands on the stated virtual
+millisecond. The case reads no wall time and replaces no scheduler. -/
+def scaledNowClock (base : LeanIn.Runtime.Clock) : LeanIn.Runtime.Clock :=
+  { base with now := do pure ((← base.now) * 1000000) }
+
+/-- Controls for the scripted stalled-head case: the caller's hooks, a never-set stop, the
+retained relative read bound, the absolute exchange deadline in nanoseconds, and a clock that
+signals every bound it arms. -/
 def harnessControls (e : CheckExecutor) (hc : LeanIn.Runtime.HarnessClock) (armed : Armed)
-    (stop : LeanIn.Task.Task Unit) (readDeadline : Std.Time.Millisecond.Offset) :
-    IO Controls := do
+    (stop : LeanIn.Task.Task Unit) (readDeadline : Std.Time.Millisecond.Offset)
+    (deadlineAt : Nat) : IO Controls := do
   let hooks ← LeanIn.Runtime.Hooks.new
   let base := LeanIn.Runtime.HarnessClock.clockWithWake hc (LeanIn.Runtime.sharedPush e)
   pure {
     hooks
-    clock := armedClock base armed
+    clock := scaledNowClock (armedClock base armed)
     stop
-    readDeadline := some readDeadline }
+    readDeadline := some readDeadline
+    deadlineAt := some deadlineAt }
 
 /-! ## Draining the public stream -/
 
@@ -276,7 +288,7 @@ def deadlineCase (e : CheckExecutor) (port : Nat) : IO Bool :=
     let hc ← LeanIn.Runtime.HarnessClock.new
     let armed ← Armed.new
     let controls ← harnessControls e hc armed (← neverSetStop)
-      (Std.Time.Millisecond.Offset.ofNat 1000)
+      (Std.Time.Millisecond.Offset.ofNat 2000) 1000000000
     let orchestrator ← IO.asTask (do
         if ← armed.wait then
           let _ ← LeanIn.Runtime.HarnessClock.advance hc
@@ -297,10 +309,15 @@ def deadlineCase (e : CheckExecutor) (port : Nat) : IO Bool :=
       failures.add "leanin-deadline: the harness clock was advanced" (toString error)
       pure false
     | .ok () =>
+      let instant ← controls.clock.now
       match result with
-      | .error error =>
-        failures.eq "leanin-deadline: exact typed deadline"
+      | .error error => do
+        let typed ← failures.eq "leanin-deadline: exact typed deadline"
           (.protocolFailed .deadlineExpired) error
+        let atInstant ← failures.eq
+          "leanin-deadline: the failure is observed at the absolute instant"
+          1000000000 instant
+        pure (typed && atInstant)
       | .ok _ => do
         failures.add "leanin-deadline: exact typed deadline" "a response head arrived"
         pure false

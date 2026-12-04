@@ -6,12 +6,18 @@
   `Http.Session.Pool`: open a carrier with `connect`, drain one exchange with
   `Connection.start`/`Stream.read?`, expose `Connection.reusable?` as the post-drain veto, and
   close with `Connection.close`. The pool, not this adapter, decides origin keying, the response
-  framing and the reuse policy; this module only assembles the whole `Http.Response` the pool
-  evaluates.
+  framing and the reuse policy; for the buffered route this module only assembles the whole
+  `Http.Response` the pool evaluates.
+
+  The optional `exchangeStream` operation is the pooled incremental route: the response head is
+  available before the body, each pull is one `Stream.read?`, and an abandoned stream calls
+  `Stream.close` promptly so its carrier is released before the pool's own close. A switching
+  response has no HTTP body: its carrier is released through `Stream.takeover?` and
+  `Takeover.close` before the head is returned.
 
   Every carrier operation runs as `EAsync` on the caller's executor, and every exchange gets its
-  own `Controls`, so a later exchange is not bound to the stop token or read bound of an earlier
-  one.
+  own `Controls`, so a later exchange is not bound to the stop token, read bound, or absolute
+  deadline of an earlier one.
 
   The module is imported directly by a caller that wants pooling; it is not re-exported from the
   package root, so the one-shot `openStream` route and its documented behaviour stay the
@@ -71,6 +77,50 @@ private def exchangeOn {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
   let exchangeControls ← controls
   LeanIn.Runtime.run executor (exchangeProgram exchangeControls connection request)
 
+/-- Start one exchange and return its head with a pull-based piece source. The request uses the
+keep-alive rendering, so a completed response leaves the carrier for the pool's reuse decision. A
+switching response has no HTTP body: its carrier is released through `Stream.takeover?` and
+`Takeover.close` before the head is returned, and the source then reports completion. A release
+failure is the stream-start failure: the carrier is left to the pool, which closes it and reports a
+close failure of its own through the pool's `onCloseFailure` hook. -/
+private def exchangeStreamOn {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+    (controls : IO Controls) (connection : Connection) (request : Request) :
+    IO (Except Error (Http.Session.Pool.CarrierStream Error)) := do
+  let exchangeControls ← controls
+  match ← LeanIn.Runtime.run executor
+      (Connection.start connection request exchangeControls .keepAlive) with
+  | .error error => pure (.error error)
+  | .ok (.error connectionError) => pure (.error (connectionErrorToError connectionError))
+  | .ok (.ok stream) => do
+      let head := stream.response
+      if head.status.code == 101 then do
+        match ← LeanIn.Runtime.run executor (Stream.takeover? stream) with
+        | .error error => do
+            let _ ← LeanIn.Runtime.run executor (Stream.close stream)
+            pure (.error error)
+        | .ok none => do
+            let _ ← LeanIn.Runtime.run executor (Stream.close stream)
+            pure (.error (.receiveFailed
+              "the switching response head had no takeover handle"))
+        | .ok (some takeover) =>
+            match ← LeanIn.Runtime.run executor (Takeover.close takeover) with
+            | .error error => pure (.error error)
+            | .ok (some error) => pure (.error error)
+            | .ok none => pure (.ok {
+                head := head
+                read? := pure (.ok none)
+                close := pure () })
+      else do
+        let pull := LeanIn.Runtime.run executor (Stream.read? stream)
+        let stop := do
+          match ← LeanIn.Runtime.run executor (Stream.close stream) with
+          | .ok () => pure ()
+          | .error error => throw (IO.userError error.toString)
+        pure (.ok {
+          head := head
+          read? := pull
+          close := stop })
+
 /-- The adapter operations the generic pool drives. `reusable?` lifts the carrier's query and
 returns a `Runtime.run` failure as `.error error`, never as a false answer, so the pool vetoes,
 closes and reports the diagnostic rather than merely closing. A close failure is a carrier-teardown
@@ -85,6 +135,7 @@ def pooledCarrier {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Execu
     let exchangeControls ← controls
     LeanIn.Runtime.run executor (connect config request exchangeControls)
   exchange := fun connection request => exchangeOn executor controls connection request
+  exchangeStream := some (exchangeStreamOn executor controls)
   reusable? := fun connection => do
     match ← LeanIn.Runtime.run executor (Connection.reusable? connection) with
     | .ok eligible => pure (.ok eligible)

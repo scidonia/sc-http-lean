@@ -335,6 +335,11 @@ closes report their failures. -/
 def runPool4 : IO Bool :=
   SuitePool.pool4 makeClockLane makeBatchLane
 
+/-- A fresh `Std.Async` pooled streaming lane over one pool, so its streamed and buffered
+operations share the idle bucket. -/
+private def stdStreamLane : IO (SuitePool.StreamLane TransportStd.Error) :=
+  SuitePool.makeStdStreamLane
+
 /-- The `Std.Async` pooled route: a fresh pool per case, with a finite idle bound of one. -/
 private def stdPoolRoutes : SuitePool.Routes TransportStd.Error where
   label := "std"
@@ -345,6 +350,7 @@ private def stdPoolRoutes : SuitePool.Routes TransportStd.Error where
     match error with
     | .protocolFailed (.wire wire) => some wire
     | _ => none
+  stream? := some stdStreamLane
 
 /-- The `Std.Async` pooled route for the missing-fixture peer case: the same finite idle bound,
 on a fixed clock, so that case's acquisition and cleanup do not depend on wall time. -/
@@ -364,6 +370,31 @@ private def stdVetoRoutes : SuitePool.VetoRoutes TransportStd.Error where
   makeNative := do
     let pool ← TransportStd.pooledPool { maxIdlePerOrigin := 1 } {}
     pure (Http.Session.Pool.toTransport pool)
+
+/-- Run only the `Std.Async` pooled-streaming cases and the route-independent fake-carrier cases,
+so the streamed route is measured without starting a LeanIn runtime. -/
+def runPoolStreamStdCase : IO UInt32 := do
+  let result ←
+    try do
+      let laneOk ← SuitePool.runStream stdPoolRoutes
+      let fakeOk ← SuitePool.runFakeStreamCases
+      pure (if laneOk && fakeOk then 0 else 1)
+    catch error => do
+      IO.println s!"FAIL pool-stream-bootstrap: {error}"
+      pure 1
+  pure result
+
+/-- Report the named `GAP` a route without a streamed lane produces, rather than counting it as a
+pass. -/
+def runPoolStreamGapCase : IO UInt32 := do
+  let result ←
+    try do
+      let ok ← SuitePool.runStream stdPeerFailureRoutes
+      pure (if ok then 0 else 1)
+    catch error => do
+      IO.println s!"FAIL pool-stream-gap: {error}"
+      pure 1
+  pure result
 
 /-- One fresh LeanIn pooled transport. The caller's hooks and clock are created with the pool,
 and the `Controls` factory supplies each exchange its own stop token. -/
@@ -391,6 +422,13 @@ private def leaninConcurrencyGap : String :=
     "a supported off-carrier per-call submit-and-await API for independent IO callers on one " ++
     "executor (upstream: scidonia/leanin#58)"
 
+/-- A fresh LeanIn pooled streaming lane over one pool, with the hooks, clock, and per-exchange
+stop tokens the buffered route uses, so its streamed and buffered operations share the idle
+bucket. -/
+private def leaninStreamLane (executor : LeanIn.Runtime.Executor 256) :
+    IO (SuitePool.StreamLane TransportLeanin.Error) :=
+  SuitePool.makeLeanInStreamLane executor
+
 private def leaninPoolRoutes (executor : LeanIn.Runtime.Executor 256) :
     SuitePool.Routes TransportLeanin.Error where
   label := "leanin"
@@ -399,6 +437,7 @@ private def leaninPoolRoutes (executor : LeanIn.Runtime.Executor 256) :
     match error with
     | .protocolFailed (.wire wire) => some wire
     | _ => none
+  stream? := some (leaninStreamLane executor)
   concurrentGap := some leaninConcurrencyGap
 
 private def leaninVetoRoutes (executor : LeanIn.Runtime.Executor 256) :
@@ -481,6 +520,9 @@ def runAll : IO Bool := do
     ok := (← SuiteMain.runPool4) && ok
     ok := (← SuitePool.run stdPoolRoutes stdVetoRoutes) && ok
     ok := (← SuitePool.run (leaninPoolRoutes executor) (leaninVetoRoutes executor)) && ok
+    ok := (← SuitePool.runStream stdPoolRoutes) && ok
+    ok := (← SuitePool.runStream (leaninPoolRoutes executor)) && ok
+    ok := (← SuitePool.runFakeStreamCases) && ok
     ok := (← SuitePool.w3NoReuseCase) && ok
     ok := (← SuiteWebSocket.run executor) && ok
     ok := (← SuiteCurl.run peer.port) && ok
@@ -525,6 +567,10 @@ def runWebsocketChild (label : String) (case : LeanIn.Runtime.Executor 256 → I
 /-- Run only the WebSocket clean-close case. -/
 def runWebsocketCloseCase : IO UInt32 :=
   runWebsocketChild "websocket-close" SuiteWebSocket.closeCase
+/-- Run only the existing engine takeover raw-read compatibility case. -/
+def runEngineTakeoverCase : IO UInt32 :=
+  runWebsocketChild "engine-switch-takeover" SuiteEngine.switchTakeoverCase
+
 
 end SuiteMain
 
@@ -532,6 +578,21 @@ def main (args : List String) : IO UInt32 :=
   match args with
   | ["--deadline-case", kind, portText] => SuiteMain.runDeadlineChild kind portText
   | ["--websocket-close-case"] => SuiteMain.runWebsocketCloseCase
+  | ["--engine-takeover-case"] => SuiteMain.runEngineTakeoverCase
+  | ["--websocket-std-case", name] => do
+    try
+      let ok ← SuiteWebSocket.runStdCase name
+      pure (if ok then 0 else 1)
+    catch error => do
+      IO.println s!"FAIL {name}: {error}"
+      pure 1
+  | ["--websocket-std-raw", name] => do
+    try
+      let ok ← SuiteWebSocket.runStdCase name
+      pure (if ok then 0 else 1)
+    catch error => do
+      IO.println s!"FAIL {name}: {error}"
+      pure 1
   | ["--pool4-case"] => do
     try
       let ok ← SuiteMain.runPool4
@@ -539,6 +600,8 @@ def main (args : List String) : IO UInt32 :=
     catch error => do
       IO.println s!"FAIL POOL4: {error}"
       pure 1
+  | ["--pool-stream-std-case"] => SuiteMain.runPoolStreamStdCase
+  | ["--pool-stream-gap-case"] => SuiteMain.runPoolStreamGapCase
   | _ => do
     try
       let ok ← SuiteMain.runAll

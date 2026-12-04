@@ -13,8 +13,17 @@
   failure rather than an HTTP end of input.
 
   Every carrier read runs on the caller's `Controls.hooks` and `Controls.clock`, and its bound is
-  the caller's relative `Controls.readDeadline` passed to `LeanIn.Net.Tcp.recv?`. The adapter reads
-  no clock of its own and measures no total exchange budget: the bound applies to one read.
+  the caller's relative `Controls.readDeadline`, reduced by the absolute deadline's remainder and
+  passed to `LeanIn.Net.Tcp.recv?`, which reads at most 65536 bytes per call. The adapter reads no
+  clock of its own: `Controls.deadlineAt`, when set, is an absolute instant on the caller's clock
+  that caps each read by the time left before it, so a peer that stays inside every per-read bound
+  still fails when the exchange passes that instant. The carrier's own relative wait is measured
+  again on that clock when the carrier starts it, because the read may be dispatched some time
+  after the adapter computed its bound: the wait is floored to whole milliseconds and capped by
+  what is left of the absolute budget, and an instant already reached makes it immediate. A
+  successful carrier read is measured against the same instant again before its bytes are
+  returned: data whose read began before the instant but returned at or after it is reported as
+  the typed deadline instead of being delivered.
 
   The exchange is pulled: `openStream` returns after the response head, and `Stream.read?` delivers
   body chunks and the trailer section in engine order. Completion yields `none`; a typed failure
@@ -114,7 +123,8 @@ private def RawRead.toEngineInput : RawRead → Http.Engine.Input
 /-- The carrier seam the engine pump drives. Each field is a function so every pull asks the
 carrier for one more observation; the closure's state is the live socket and, for TLS, the
 session. Reads and writes take the controls of the exchange that issues them, so a later exchange
-on the same carrier is not bound to the stop token or read bound of the first. -/
+on the same carrier is not bound to the stop token, read bound, or absolute deadline of the
+first. -/
 structure Link where
   read : Controls → Unit → EA RawRead
   write : Controls → ByteArray → EA Unit
@@ -125,28 +135,144 @@ structure Link where
   still reports the note to the close that finally succeeds. -/
   close : Unit → EA (Option Error)
 
+/-! ## The absolute exchange deadline -/
+
+/-- What the caller's absolute exchange deadline leaves for a wait that has not started. -/
+private inductive DeadlineState where
+  /-- No absolute deadline is configured; the caller's relative bounds alone apply. -/
+  | absent
+  /-- The absolute instant has been reached or passed, so a wait must not start. -/
+  | reached
+  /-- The whole milliseconds left before the absolute instant, rounded down. A remainder smaller
+  than one millisecond leaves zero, so the requested wait is never longer than the time left at the
+  check. -/
+  | pending (milliseconds : Nat)
+
+/-- Measure `Controls.deadlineAt` against the caller's clock. The field is an instant on
+`Controls.clock.now` rather than a duration, so each wait receives what is left from the current
+reading and the instant is never restarted. The remainder is floored to whole milliseconds because
+the carrier's wait takes that granularity: a ceiling could delay the failure past the instant, and
+a zero remainder is left as zero rather than raised to a millisecond. With no absolute deadline
+this reads no clock. -/
+private def deadlineState (controls : Controls) : EA DeadlineState := do
+  match controls.deadlineAt with
+  | none => pure .absent
+  | some instant =>
+      let now ← liftIO controls.clock.now
+      if now < instant then
+        pure (.pending ((instant - now) / 1000000))
+      else
+        pure .reached
+
+/-- Whether the caller's stop token is already set. A boundary that has already reached the
+absolute instant reports a stop the caller has already requested as the cancellation, so the two
+outcomes stay distinct. -/
+private def stopSet (controls : Controls) : EA Bool :=
+  liftIO (BaseIO.toIO (LeanIn.Task.Cancel.isSet controls.stop.token))
+
+/-- A configured relative timeout reduced to the absolute deadline's remainder when that ends
+sooner. -/
+private def boundedTimeout (configured : Std.Time.Millisecond.Offset) (milliseconds : Nat) :
+    Std.Time.Millisecond.Offset :=
+  if configured.toInt ≤ (milliseconds : Int) then configured
+  else Std.Time.Millisecond.Offset.ofNat milliseconds
+
+/-- The relative bound one carrier read receives, from the caller's per-read bound and the
+absolute deadline's remainder. Only called while a remainder exists. -/
+private def boundedReadDeadline (controls : Controls) (milliseconds : Nat) :
+    Std.Time.Millisecond.Offset :=
+  match controls.readDeadline with
+  | none => Std.Time.Millisecond.Offset.ofNat milliseconds
+  | some relative => boundedTimeout relative milliseconds
+
+/-- Wait on the caller's clock for at most `requested`, measured against the absolute `instant`
+each time the wait is armed. The remainder is floored to the carrier's whole-millisecond
+granularity, the requested wait is capped by it, and an instant already reached — or a remainder
+below one millisecond — becomes an immediate wait; there is no one-millisecond minimum. A wait
+shortened by the absolute budget is measured again when it wakes, so a clock that resumes it early
+cannot turn the expiry into a later one, while a wake that leaves less than a whole millisecond is
+not re-armed. -/
+private partial def sleepBeforeDeadline (clock : LeanIn.Runtime.Clock) (instant : Nat)
+    (requested : Std.Time.Millisecond.Offset) : LeanIn.Task.Async Unit := do
+  let now ← clock.now
+  let remaining := if now < instant then (instant - now) / 1000000 else 0
+  let wait :=
+    if remaining = 0 then Std.Time.Millisecond.Offset.ofNat 0
+    else if requested.toInt ≤ (remaining : Int) then requested
+    else Std.Time.Millisecond.Offset.ofNat remaining
+  clock.sleep wait
+  if wait.toInt < requested.toInt then
+    let after ← clock.now
+    let left := if after < instant then (instant - after) / 1000000 else 0
+    if left > 0 then
+      sleepBeforeDeadline clock instant requested
+    else
+      pure ()
+  else
+    pure ()
+
+/-- The caller's clock with only its wait re-measured against the exchange's absolute deadline.
+`now` and the scheduling operations remain the caller's own, and the wait helper reads and
+delegates through the caller's clock rather than this wrapper, so no measurement or delegation
+recurses. The read's own post-wake check classifies what the carrier returned against the same
+clock. With no absolute deadline the caller's relative bound passes through unchanged. -/
+private def deadlineClock (controls : Controls) : LeanIn.Runtime.Clock :=
+  { controls.clock with
+    sleep := fun requested =>
+      match controls.deadlineAt with
+      | none => controls.clock.sleep requested
+      | some instant => sleepBeforeDeadline controls.clock instant requested }
+
+/-- Refuse a boundary that has already reached the caller's absolute exchange deadline. A stop the
+caller has already requested is reported as the cancellation it is. -/
+private def requireBeforeDeadline (controls : Controls) : EA Unit := do
+  match ← deadlineState controls with
+  | .reached =>
+      if ← stopSet controls then
+        throw (.protocolFailed .cancelled)
+      else
+        throw (.protocolFailed .deadlineExpired)
+  | _ => pure ()
+
 /-! ## TCP operations -/
 
-/-- Connect the URL's authority with the configured connect deadline. The connect is not raced
-against the caller's stop token or read bound. -/
-private def connectClient (config : Config) (url : Url) (port : UInt16) :
-    EA LeanIn.Net.Tcp.Client := do
-  match ← captureNet (LeanIn.Net.Tcp.connectHost url.host port config.connectTimeout) with
-  | .ok client => pure client
-  | .error error => throw (netFailure "connect" error)
-
-/-- One cancelable TCP read on the caller's hooks and clock. A stop reports `.stopped`; an expired
-read bound reports `.deadline`; a raw end reports `.eof`. The bound is relative and applies to this
-read alone, and the carrier consumes nothing when the stop or the bound wins. -/
-private def readTcp (client : LeanIn.Net.Tcp.Client) (controls : Controls) : EA RawRead := do
+/-- One cancelable TCP read under an explicit relative bound. A stop reports `.stopped`; an expired
+bound reports `.deadline`; a raw end reports `.eof`. The carrier consumes nothing when the stop or
+the bound wins. The pinned `recv?` takes only a relative bound and reads at most 65536 bytes, and
+already-buffered data can win its race even when the bound has expired, so a successful read that
+returns bytes re-reads the caller's clock: once the absolute instant is reached the caller receives
+the typed deadline, not the late bytes. The carrier's own wait is measured against that instant
+again when it arms, through `deadlineClock`, so a bound computed before a delayed dispatch cannot
+extend the expiry past the instant. -/
+private def readTcpBound (client : LeanIn.Net.Tcp.Client) (controls : Controls)
+    (deadline : Option Std.Time.Millisecond.Offset) : EA RawRead := do
   match ← captureNet
-      (LeanIn.Net.Tcp.recv? client controls.hooks controls.clock controls.stop
-        controls.readDeadline) with
-  | .ok (some (some bytes)) => pure (.data bytes)
+      (LeanIn.Net.Tcp.recv? client controls.hooks (deadlineClock controls) controls.stop
+        deadline) with
+  | .ok (some (some bytes)) =>
+      match ← deadlineState controls with
+      | .reached =>
+          if ← stopSet controls then pure .stopped else pure .deadline
+      | _ => pure (.data bytes)
   | .ok (some none) => pure .eof
   | .ok none => pure .stopped
   | .error .deadline => pure .deadline
   | .error error => throw (.receiveFailed (netMessage error))
+
+/-- One cancelable TCP read on the caller's hooks and clock. A stop reports `.stopped`; an expired
+read bound or a reached absolute exchange deadline reports `.deadline`; a raw end reports `.eof`.
+The bound is relative and applies to this read alone: it is the caller's `readDeadline` and the
+floored whole-millisecond remainder of the time left before `deadlineAt`, whichever ends sooner. A
+deadline already reached is refused without a carrier read, and a successful read is measured again
+after it returns, so a byte already buffered when the instant passes is reported as the deadline
+rather than delivered. -/
+private def readTcp (client : LeanIn.Net.Tcp.Client) (controls : Controls) : EA RawRead := do
+  match ← deadlineState controls with
+  | .reached =>
+      if ← stopSet controls then pure .stopped else pure .deadline
+  | .absent => readTcpBound client controls controls.readDeadline
+  | .pending milliseconds =>
+      readTcpBound client controls (some (boundedReadDeadline controls milliseconds))
 
 /-- Send one buffer over the TCP client. -/
 private def writeTcp (client : LeanIn.Net.Tcp.Client) (bytes : ByteArray) :
@@ -182,6 +308,33 @@ private def tryCloseTcp (client : LeanIn.Net.Tcp.Client) : EA (Option Error) := 
 reported: the original failure and the release failure are both named. -/
 private def releaseFailure (primary cleanup : Error) : Error :=
   .cleanupFailed s!"{toString primary}; releasing the carrier failed: {cleanupDetail cleanup}"
+
+/-- Connect the URL's authority under the configured connect timeout, further bounded by the time
+left before the caller's absolute exchange deadline. The connect is not raced against the caller's
+stop token or read bound, and the pinned connect API measures its own deadline on the live clock,
+so the remaining-time cap is exact for a production clock and an approximation for an injected one.
+A deadline already reached refuses the connect before it starts, and is checked once more after the
+carrier is open because the connect itself cannot be preempted. -/
+private def connectClient (config : Config) (url : Url) (port : UInt16)
+    (controls : Controls) : EA LeanIn.Net.Tcp.Client := do
+  match ← deadlineState controls with
+  | .reached => throw (.connectFailed "connect: the deadline expired")
+  | state =>
+      let timeout :=
+        match state with
+        | .absent => config.connectTimeout
+        | .pending milliseconds => boundedTimeout config.connectTimeout milliseconds
+        | .reached => config.connectTimeout -- refused by the branch above
+      match ← captureNet (LeanIn.Net.Tcp.connectHost url.host port timeout) with
+      | .error error => throw (netFailure "connect" error)
+      | .ok client =>
+          match ← deadlineState controls with
+          | .reached =>
+              match ← tryCloseTcp client with
+              | none => throw (.connectFailed "connect: the deadline expired")
+              | some cleanup =>
+                  throw (releaseFailure (.connectFailed "connect: the deadline expired") cleanup)
+          | _ => pure client
 
 /-! ## The plain carrier -/
 
@@ -233,6 +386,7 @@ private partial def handshakeLoop (session : Tls.Session) (client : LeanIn.Net.T
   if fuel = 0 then
     throw (.tlsFailed .handshake)
   else
+    requireBeforeDeadline controls
     match ← liftIO (Tls.Session.handshake session) with
     | .error error => throw (.tlsFailed error)
     | .ok step =>
@@ -254,13 +408,16 @@ private partial def handshakeLoop (session : Tls.Session) (client : LeanIn.Net.T
 
 /-- Read plaintext through the session. `eof` is the peer's `close_notify`; a transport end is fed
 to `inputEof` and the session's answer is what this reports, so `.truncated` never becomes an HTTP
-end of input. -/
+end of input. The session may answer from plaintext it already decrypted, so the absolute exchange
+deadline is checked before each session read as well as inside the carrier read: data that the
+session buffered before the instant is not delivered past it. -/
 private partial def tlsRead (session : Tls.Session) (client : LeanIn.Net.Tcp.Client)
     (config : Config) (controls : Controls) (ended : IO.Ref Bool)
     (fuel : Nat) : EA RawRead := do
   if fuel = 0 then
     throw (.receiveFailed "the TLS session kept asking for input without producing plaintext")
   else
+    requireBeforeDeadline controls
     drainOutput session client fuel
     match ← liftIO (Tls.Session.read session (tlsReadBound config)) with
     | .error error => throw (.tlsFailed error)
@@ -687,12 +844,15 @@ def Stream.close (stream : Stream) : EA Unit := do
       pure ()
 
 /-- One pull, after the head. A response head here is an engine invariant violation, reported
-loudly rather than ignored. -/
+loudly rather than ignored. Each pull first refuses a boundary that has already reached the
+exchange's absolute deadline, so a piece the engine or the TLS session buffered earlier is not
+delivered past the instant. -/
 private partial def Stream.pull (stream : Stream) :
     EA (Option Http.StreamPiece) := do
   if ← liftIO stream.terminal.get then
     pure none
   else
+    requireBeforeDeadline stream.controls
     let pending ← liftIO stream.pending.get
     match pending[0]? with
     | some action =>
@@ -725,10 +885,12 @@ private partial def Stream.pull (stream : Stream) :
 /-- Deliver the next response piece: one body chunk, the trailer section, or `none` after
 completion. The head is already on `response`. A switching response has no HTTP body: after its
 head, take the carrier with `Stream.takeover?` instead of pulling here, which refuses the switch
-and ends the exchange. A typed failure replaces every later pull; an exchange failure that still
-holds its claim is reported first, with a failed carrier release named beside it. A failure raised
-by the completion close is reported alone: that close ended the claim, so it is not retried here,
-and the carrier stays retryable through `Connection.close`. -/
+and ends the exchange. A typed failure replaces every later pull; a pull that starts at or past the
+exchange's absolute deadline fails that way too, even when a piece is already buffered, so a late
+exchange does not deliver it. An exchange failure that still holds its claim is reported first,
+with a failed carrier release named beside it. A failure raised by the completion close is reported
+alone: that close ended the claim, so it is not retried here, and the carrier stays retryable
+through `Connection.close`. -/
 def Stream.read? (stream : Stream) : EA (Option Http.StreamPiece) := do
   try
     Stream.pull stream
@@ -743,7 +905,9 @@ def Stream.read? (stream : Stream) : EA (Option Http.StreamPiece) := do
 /-- A carrier taken over after a switching response. The carrier is still open, and `prefetched` is
 every byte already read after the response head terminator, so it is the caller's first payload
 input. The carrier is transferred once: no further HTTP exchange may start on it, and the caller
-drives it with `read?`, `write`, and `close`. -/
+drives it with `read?`, `write`, and `close`. The transferred controls keep the caller's stop token,
+clock, and relative read bound but clear the HTTP exchange deadline, because raw switched-protocol
+traffic is not an HTTP response read. -/
 structure Takeover where
   private mk ::
   /-- The exact bytes read after the response head, the caller's first payload input. -/
@@ -755,7 +919,8 @@ structure Takeover where
 
 /-- Read raw bytes from a taken-over carrier. `none` is the peer's clean end of input; a stopped
 read is `Error.protocolFailed .cancelled` and an expired read bound is
-`Error.protocolFailed .deadlineExpired`. -/
+`Error.protocolFailed .deadlineExpired`. The HTTP exchange's absolute deadline is not carried into
+the takeover, so only the relative read bound applies here. -/
 def Takeover.read? (takeover : Takeover) : EA (Option ByteArray) := do
   match ← takeover.link.read takeover.controls () with
   | .data bytes => pure (some bytes)
@@ -781,8 +946,10 @@ def Takeover.close (takeover : Takeover) : EA (Option Error) := do
 /-- Take over the carrier of a stream whose response switched protocols. Call it after
 `Connection.start` has returned the stream for the `101` and before any `Stream.read?`: the pending
 `Http.Engine.Action.switchProtocols` transfers the still-open carrier with the exact prefetched
-suffix. After this call, `Stream.read?` reports `none` and `Stream.close` leaves the carrier to the
-handle. Only the first call returns a handle; later calls return `none`. -/
+suffix. The handle's controls clear the exchange's absolute deadline: a `101` ends this HTTP
+exchange, and the raw traffic after it is not a response read. After this call, `Stream.read?`
+reports `none` and `Stream.close` leaves the carrier to the handle. Only the first call returns a
+handle; later calls return `none`. -/
 def Stream.takeover? (stream : Stream) : EA (Option Takeover) := do
   if ← liftIO stream.terminal.get then
     pure none
@@ -799,7 +966,7 @@ def Stream.takeover? (stream : Stream) : EA (Option Takeover) := do
           prefetched
           connection := stream.connection
           link := stream.connection.link
-          controls := stream.controls
+          controls := { stream.controls with deadlineAt := none }
           generation := stream.generation })
     | _ => pure none
 
@@ -904,8 +1071,11 @@ private def writeBodySource (link : Link) (controls : Controls)
       | none => writeChunkedBodySource link controls reader
 
 /-- Pump the engine until the final response head arrives. A head is delivered before any body
-bytes, so the returned stream is positioned at the first piece after it. -/
+bytes, so the returned stream is positioned at the first piece after it. Each step first refuses a
+boundary that has already reached the exchange's absolute deadline, so a deadline reached while
+the request was being written is reported before any further response read starts. -/
 private partial def takeResponseHead (stream : Stream) : EA Stream := do
+  requireBeforeDeadline stream.controls
   let pending ← liftIO stream.pending.get
   match pending[0]? with
   | some action =>
@@ -937,11 +1107,14 @@ head.
 
 The request must name the carrier's origin, because the socket and the verified TLS session are for
 that origin alone. Each exchange carries its own `Controls`, so a later start is not bound to the
-stop token or read bound of the first. The carrier is reserved atomically before the first
-asynchronous carrier operation, so a concurrent start sees it in flight and a close cannot enter
-while the exchange or its stream owns it. A keep-alive exchange whose response leaves the carrier
-reusable leaves it open for the next exchange; a closing exchange ends the carrier at completion.
-`Connection.reusable?` reports the carrier's eligibility between exchanges. -/
+stop token, read bound, or absolute deadline of the first. A start whose controls already reach
+their absolute deadline is refused before the carrier is claimed or any request byte is written; a
+deadline reached while the request is being written is reported at the first response-read
+boundary. The carrier is reserved atomically before the first asynchronous carrier operation, so a
+concurrent start sees it in flight and a close cannot enter while the exchange or its stream owns
+it. A keep-alive exchange whose response leaves the carrier reusable leaves it open for the next
+exchange; a closing exchange ends the carrier at completion. `Connection.reusable?` reports the
+carrier's eligibility between exchanges. -/
 def Connection.start (connection : Connection) (request : Request) (controls : Controls)
     (connectionMode : Http.Wire.ConnectionMode := .keepAlive) :
     EA (Except ConnectionError Stream) := do
@@ -967,6 +1140,13 @@ def Connection.start (connection : Connection) (request : Request) (controls : C
   match requestBytes start with
   | .error error => return .error (.exchange error)
   | .ok bytes =>
+      match ← deadlineState controls with
+      | .reached =>
+          if ← stopSet controls then
+            return .error (.exchange (.protocolFailed .cancelled))
+          else
+            return .error (.exchange (.protocolFailed .deadlineExpired))
+      | _ => pure ()
       match ← liftIO connection.claim with
       | .error error => return .error error
       | .ok generation =>
@@ -1066,7 +1246,7 @@ def connect (config : Config) (request : Request) (controls : Controls) : EA Con
       (requestHeadMode request .keepAlive)) with
   | .error error => throw error
   | .ok _ => pure ()
-  let client ← connectClient config request.url port
+  let client ← connectClient config request.url port controls
   let link ←
     if secure then
       tlsLink client config request.url controls
@@ -1121,9 +1301,14 @@ end InternalTesting
 
 `http` runs over `LeanIn.Net.Tcp.Client`; `https` runs the same carrier through a
 `Tls.Session`, whose chain and peer-name verification cannot be disabled. The caller's hooks,
-clock, stop token, and relative read bound reach every carrier read through `Controls`. In the
-response pump, stop and deadline map through `ReadSignal.toEngineInput`; a stop or deadline
-observed while reading for the TLS handshake or a TLS write is reported directly as
+clock, stop token, relative read bound, and absolute exchange deadline reach every carrier read
+through `Controls`. `Controls.deadlineAt`, when set, caps the connect timeout by the time left
+before it and bounds every response read and TLS plaintext boundary; the pinned connect API measures
+that timeout on the live clock, so an injected clock cannot interrupt an in-flight TCP/DNS connect
+at the injected instant. A request write already in flight is not preempted, so a deadline reached
+during one is reported at the next response boundary. In the response pump, stop and deadline map
+through `ReadSignal.toEngineInput`; a stop or deadline observed while reading for the TLS handshake
+or a TLS write is reported directly as
 `.protocolFailed .cancelled` or `.protocolFailed .deadlineExpired`. The TCP connect is not raced
 against either signal, and neither is a plain request write or the transport write of TLS
 ciphertext. A TLS request write can still need more protocol input, and that carrier read runs on

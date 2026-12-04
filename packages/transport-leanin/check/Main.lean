@@ -30,6 +30,24 @@
     carrier's close — while the peer's observed-close note is telemetry only;
   * an expired read bound is the engine's typed deadline failure, while a bounded exchange that
     answers in time completes (the deadline control);
+  * an absolute exchange deadline fails a response body that arrives inside every per-read bound:
+    the caller's clock releases four body bytes at scripted instants and the fifth pending pull is
+    the typed deadline at exactly the absolute instant, with only the four bytes delivered and each
+    of them inside the retained relative bound;
+  * an absolute exchange deadline that falls between whole milliseconds still fails a body that
+    arrives inside every per-read bound: the caller's clock releases four body bytes at scripted
+    instants and then leaves the peer blocked, so the fifth pending pull's own bound is the only
+    timer, and it is the typed deadline no later than the absolute instant, with only the four
+    bytes delivered;
+  * an exchange whose absolute deadline is already reached refuses the TCP connection before it is
+    accepted, so the caller sees a connection failure and the peer's accept log stays empty; the
+    same case first serves an ordinary logged exchange and asserts the same log reader observes its
+    `ACCEPT`, so an empty refusal log is a refusal rather than a broken marker;
+  * a start whose absolute deadline is already reached on an open carrier is exactly the engine's
+    typed deadline before any request byte, so the peer records one accepted carrier with no request
+    head and a received byte count of zero;
+  * a stalled verified HTTPS response head fails at the absolute instant rather than at the longer
+    per-read bound;
   * a set stop token is the engine's typed cancellation, distinct from a deadline, while a stop token
     that is never set leaves an exchange to complete (the cancellation control);
   * a TLS response under a trusted anchor delivers its fixed body and completes;
@@ -352,6 +370,9 @@ structure Peer where
   verdict — `REQUEST` or `NO_REQUEST` — as one line here; the other modes print nothing the check
   reads after their `READY` line. -/
   nextLine : IO String
+  /-- Write one line to the peer's standard input. `trickle` releases one body byte per line; the
+  other modes never read their input, so a line they do not expect is buffered and ignored. -/
+  sendLine : String → IO Unit
   /-- Release the peer: kill it and reap the process; idempotent. -/
   stop : IO Unit
 
@@ -375,7 +396,9 @@ def readLineFrom (handle : IO.FS.Handle) (limit : Nat) : IO String := do
 byte; both are consumed by `Peer.ready`. `hold` reports the observed client close as telemetry when
 its blocking read sees the FIN; the check does not read or wait for it, and `Peer.stop` reaps the
 process. A requested accept log is passed as `--accept-log` after any stale file at that path is
-removed, so the lines the peer appends are this process's own accepted connections. -/
+removed, so the lines the peer appends are this process's own accepted connections. The peer's
+standard input is a pipe the check owns: `trickle` releases one body byte per line, and every other
+mode ignores input, so the pipe is inert outside that mode. -/
 def startPeer (executable mode : String) (tlsMaterial : Option (String × String))
     (acceptLog : Option String) : IO Peer := do
   match acceptLog with
@@ -391,7 +414,7 @@ def startPeer (executable mode : String) (tlsMaterial : Option (String × String
   let child ← IO.Process.spawn {
     cmd := executable
     args := #[mode] ++ extra
-    stdin := .null
+    stdin := .piped
     stdout := .piped
     stderr := .inherit }
   let line ← readLineFrom child.stdout 128
@@ -411,6 +434,9 @@ def startPeer (executable mode : String) (tlsMaterial : Option (String × String
       let line ← nextLine
       unless line == "READY" do
         throw (IO.userError s!"the peer printed {reprStr line} instead of READY")
+    let sendLine : String → IO Unit := fun text => do
+      child.stdin.putStr (text ++ "\n")
+      child.stdin.flush
     let stop : IO Unit := do
       let first ← stopped.atomically do
         let already ← get
@@ -425,7 +451,8 @@ def startPeer (executable mode : String) (tlsMaterial : Option (String × String
           let _ ← child.wait
           pure ()
         catch _ => pure ()
-    pure { port := port, ready := ready, nextLine := nextLine, stop := stop }
+    pure { port := port, ready := ready, nextLine := nextLine, sendLine := sendLine,
+           stop := stop }
   | none => do
     try child.kill catch _ => pure ()
     throw (IO.userError s!"the peer printed {reprStr text} instead of a port line")
@@ -1564,50 +1591,82 @@ def checkAlpnOrderH1First (e : CheckExecutor) (executable certsDir : String) : I
 /-- The scripted-signal gate for a TLS exchange: every read bound the exchange arms bumps a
 counter, and the exchange's end sets `done`, both under one mutex and condition variable. A TLS
 exchange arms read bounds during its handshake too, so the orchestrator waits for the peer's
-`READY` and then advances only a bound that is actually pending; an implementation that returns
-before it connects ends the exchange without `READY`, and `done` releases the orchestrator
-instead of leaving it on a line that will never arrive. -/
+`READY` and then advances only a bound whose waiting computation is still live; an implementation
+that returns before it connects ends the exchange without `READY`, and `done` releases the
+orchestrator instead of leaving it on a line that will never arrive. -/
+structure BoundGateState where
+  /-- Every armed bound, live or not. -/
+  arms : Nat := 0
+  done : Bool := false
+  /-- The cancellation token of each computation that armed a sleep bound. A handshake read that
+  won readiness leaves its timer behind but its token set, so the token tells a stale timer from
+  the response read's live one. -/
+  sleepTokens : List LeanIn.Task.Cancel := []
+
 structure BoundGate where
-  state : Std.Mutex (Nat × Bool)
+  state : Std.Mutex BoundGateState
   cv : Std.Condvar
 
 def BoundGate.new : IO BoundGate := do
-  let state ← Std.Mutex.new (0, false)
+  let state ← Std.Mutex.new ({} : BoundGateState)
   let cv ← Std.Condvar.new
   pure { state := state, cv := cv }
 
-/-- Record one armed read bound. -/
+/-- Record one armed bound that is not a sleep. -/
 def BoundGate.arm (gate : BoundGate) : IO Unit :=
   gate.state.atomically do
-    let (arms, done) ← get
-    set (arms + 1, done)
+    let state ← get
+    set { state with arms := state.arms + 1 }
+    gate.cv.notifyAll
+
+/-- Record one armed sleep together with the token of the computation that armed it, in one
+critical section, so a snapshot never sees a count bumped without its token. -/
+def BoundGate.armSleep (gate : BoundGate) (token : LeanIn.Task.Cancel) : IO Unit :=
+  gate.state.atomically do
+    let state ← get
+    set { state with arms := state.arms + 1, sleepTokens := token :: state.sleepTokens }
     gate.cv.notifyAll
 
 /-- Record that the exchange ended, so an orchestrator waiting on a signal returns. -/
 def BoundGate.finish (gate : BoundGate) : IO Unit :=
   gate.state.atomically do
-    let (arms, _) ← get
-    set (arms, true)
+    let state ← get
+    set { state with done := true }
     gate.cv.notifyAll
 
 def BoundGate.isDone (gate : BoundGate) : IO Bool :=
-  gate.state.atomically do return (← get).2
+  gate.state.atomically do return (← get).done
 
 /-- Block until the arm counter moves past `seen` or the exchange finishes. -/
 def BoundGate.waitChange (gate : BoundGate) (seen : Nat) : IO (Nat × Bool) :=
   gate.state.atomicallyOnce gate.cv
     (pred := do
       let state ← get
-      return state.1 != seen || state.2)
-    (k := do return (← get))
+      return state.arms != seen || state.done)
+    (k := do
+      let state ← get
+      return (state.arms, state.done))
+
+/-- Whether a recorded sleep arm belongs to a computation that is still waiting. A cancelled
+token means that read's readiness already won, so its harness timer is inert and must not move
+the clock. -/
+def BoundGate.hasLiveSleepArm (gate : BoundGate) : IO Bool := do
+  let tokens ← gate.state.atomically do return (← get).sleepTokens
+  let rec scan : List LeanIn.Task.Cancel → IO Bool
+    | [] => pure false
+    | token :: rest => do
+        let cancelled ← BaseIO.toIO (LeanIn.Task.Cancel.isSet token)
+        if cancelled then scan rest else pure true
+  scan tokens
 
 /-- A clock whose bound-arming step bumps `gate`: every read bound the carrier arms is one event
-the orchestrator can wait for. -/
+the orchestrator can wait for. A sleep records its computation's token, so the driver can tell
+the response read's live wait from a handshake timer its read already won. -/
 def boundGateClock (base : LeanIn.Runtime.Clock) (gate : BoundGate) : LeanIn.Runtime.Clock :=
   { base with
     sleep := fun d => ⟨fun k ctx => do
       (base.sleep d).step k ctx
-      gate.arm⟩
+      gate.armSleep ctx.cancel⟩
     schedule := fun d cancel fire => do
       base.schedule d cancel fire
       gate.arm
@@ -1638,14 +1697,16 @@ def gatedHarnessControls (e : CheckExecutor) (hc : LeanIn.Runtime.HarnessClock)
     readDeadline := some readDeadline }
 
 /-- Advance the harness clock until the exchange ends, waking only on an armed bound. The pump
-never spins: it advances while a timer is pending, and otherwise blocks on the gate for the next
-arm or the exchange's end. -/
+never spins and never advances on a stale timer: it advances while a timer is pending and a
+recorded sleep's computation is still live, and otherwise blocks on the gate for the next arm or
+the exchange's end. A cancelled handshake sleep's timer therefore cannot move the clock before the
+response-head read has registered its own wait. -/
 private partial def pumpBound (gate : BoundGate) (hc : LeanIn.Runtime.HarnessClock)
     (seen : Nat) : IO Unit := do
   if ← gate.isDone then
     return
   let pending ← LeanIn.Runtime.HarnessClock.pending hc
-  if pending > 0 then do
+  if pending > 0 && (← gate.hasLiveSleepArm) then do
     let _ ← LeanIn.Runtime.HarnessClock.advance hc
     pumpBound gate hc seen
   else do
@@ -1670,15 +1731,17 @@ private def orchestrateTlsBound (peer : Peer) (gate : BoundGate)
       throw error
   pumpBound gate hc 0
 
-/-- Run one zero-chunk TLS exchange: the exchange runs on the executor while the orchestrator
-drives the harness clock. The peer is released only after `runEA` returns. -/
-private def runTlsBoundExchange (e : CheckExecutor) (peer : Peer) (config : Config)
-    (gate : BoundGate) (hc : LeanIn.Runtime.HarnessClock)
-    (controls : Controls) : IO (Option (Except Error Stream)) := do
+/-- Run one gated TLS exchange: the exchange runs on the executor while the orchestrator waits
+for the peer's `READY` and drives the harness clock. The peer is released only after `runEA`
+returns. `label` names the promise in an orchestrator-failure report and `url` is the exchange's
+target. -/
+private def runTlsBoundExchange (e : CheckExecutor) (label : String) (peer : Peer)
+    (config : Config) (gate : BoundGate) (hc : LeanIn.Runtime.HarnessClock)
+    (controls : Controls) (url : Url) : IO (Option (Except Error Stream)) := do
   let orchestrator ← IO.asTask (orchestrateTlsBound peer gate hc)
     _root_.Task.Priority.dedicated
   let exchange := finishOnEnd gate
-    (openStream config (getRequest (tlsUrl peer.port)) controls)
+    (openStream config (getRequest url) controls)
   let result ← runEA e exchange
   match result with
   | .ok stream => do
@@ -1689,7 +1752,7 @@ private def runTlsBoundExchange (e : CheckExecutor) (peer : Peer) (config : Conf
   let orchestratorResult ← IO.wait orchestrator
   match orchestratorResult with
   | .error error => do
-      reportFailure "zero-chunk TLS exchange: the clock orchestrator failed" (toString error)
+      reportFailure s!"{label}: the clock orchestrator failed" (toString error)
       pure none
   | .ok () => pure (some result)
 
@@ -1712,7 +1775,8 @@ def checkTlsZeroChunk (e : CheckExecutor) (executable certsDir : String) : IO Bo
     let config : Config :=
       { exchangeConfig (some (certsDir ++ "/ca.crt")) with recvChunkSize := 0 }
     let outcome ←
-      match ← runTlsBoundExchange e peer config gate hc controls with
+      match ← runTlsBoundExchange e "zero-chunk TLS exchange" peer config gate hc controls
+          (tlsUrl peer.port) with
       | none => pure false
       | some (.ok stream) => do
           let _ ← runEA e (Stream.close stream)
@@ -1735,6 +1799,393 @@ def checkTlsZeroChunk (e : CheckExecutor) (executable certsDir : String) : IO Bo
       "zero-chunk TLS exchange: the refusal accepts no TCP connection"
       (#[] : Array String) accepted
     pure (outcome && noConnection)
+
+/-! ## The absolute exchange deadline -/
+
+/-- A clock whose reading is the harness's virtual millisecond instant scaled to nanoseconds. The
+scheduling operations stay the harness's own, so a whole-millisecond bound adds that many virtual
+milliseconds: an absolute instant stated in nanoseconds therefore lands on the stated virtual
+millisecond without replacing the carrier's scheduler. No case reads wall time. -/
+def scaledNowClock (base : LeanIn.Runtime.Clock) : LeanIn.Runtime.Clock :=
+  { base with now := do pure ((← base.now) * 1000000) }
+
+/-- Controls over an unadvanced harness clock with the caller's relative bound, no stop token
+anyone sets, and an absolute exchange deadline in nanoseconds. -/
+def absoluteControls (e : CheckExecutor) (hc : LeanIn.Runtime.HarnessClock)
+    (readDeadline : Option Std.Time.Millisecond.Offset) (deadlineAt : Nat) : IO Controls := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let stop ← neverSetStop
+  pure {
+    hooks
+    clock := LeanIn.Runtime.HarnessClock.clockWithWake hc (LeanIn.Runtime.sharedPush e)
+    stop
+    readDeadline
+    deadlineAt := some deadlineAt }
+
+/-- Controls for a scripted exchange whose clock reports the harness instant scaled to
+nanoseconds and signals every bound it arms, so the orchestrator can wait for a read before
+releasing the byte that read is waiting for. The stop token is the caller's and is never set. -/
+def gatedAbsoluteControls (e : CheckExecutor) (hc : LeanIn.Runtime.HarnessClock)
+    (gate : BoundGate) (stop : LeanIn.Task.Task Unit)
+    (readDeadline : Std.Time.Millisecond.Offset) (deadlineAt : Nat) : IO Controls := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let base := LeanIn.Runtime.HarnessClock.clockWithWake hc (LeanIn.Runtime.sharedPush e)
+  pure {
+    hooks
+    clock := scaledNowClock (boundGateClock base gate)
+    stop
+    readDeadline := some readDeadline
+    deadlineAt := some deadlineAt }
+
+/-- Whether every recorded arrival is within `bound` virtual milliseconds of the previous one,
+with the first measured from the exchange's start at zero. -/
+def arrivalsWithin (bound : Nat) (instants : Array Nat) : Bool :=
+  let rec go (previous : Nat) (remaining : List Nat) : Bool :=
+    match remaining with
+    | [] => true
+    | instant :: rest =>
+        instant >= previous && instant - previous <= bound && go instant rest
+  go 0 instants.toList
+
+/-- Release one `trickle` body byte per scripted virtual instant. Each release is scheduled as a
+harness timer at its instant and the clock is advanced until that release's fire has run, so the
+inert timers a completed read left behind are passed over without changing when the next byte
+arrives. The next scripted instant is scheduled only after the carrier has armed a further read,
+so a release cannot overtake the read it is meant to satisfy. With `awaitReadBound`, the last
+release is followed by no further peer input: the driver waits for the next read's bound and then
+advances only the timers already armed, so the clock stops at the instant that bound fires and
+cannot move past the failure it reports. -/
+private partial def driveTrickle (peer : Peer) (gate : BoundGate)
+    (hc : LeanIn.Runtime.HarnessClock) (seen : Nat)
+    (releases : List (Nat × String)) (awaitReadBound : Bool := false) : IO Unit := do
+  match releases with
+  | [] =>
+      if awaitReadBound then do
+        let (_, done) ← gate.waitChange seen
+        if done then
+          pure ()
+        else do
+          let mut advancing := true
+          while advancing do
+            advancing ← LeanIn.Runtime.HarnessClock.advance hc
+      else
+        pure ()
+  | (instant, command) :: rest => do
+      let (arms, done) ← gate.waitChange seen
+      if done then
+        pure ()
+      else do
+        let fired ← IO.mkRef false
+        LeanIn.Runtime.HarnessClock.schedule hc instant (do
+          peer.sendLine command
+          fired.set true)
+        let mut advanced := true
+        while advanced do
+          let more ← LeanIn.Runtime.HarnessClock.advance hc
+          advanced := more && !(← fired.get)
+        driveTrickle peer gate hc arms rest awaitReadBound
+
+/-- The caller's absolute exchange deadline bounds a response body whose bytes each arrive inside
+the retained per-read bound. The peer releases `a`, `b`, `c`, and `d` at 250, 500, 750, and 950
+virtual milliseconds, the caller advances to the absolute instant of one second, and the pending
+fifth pull fails there. Only `abcd` is delivered: the outcome does not depend on which race branch
+wakes first, because the post-read and pre-delivery deadline checks prevent `e` from reaching the
+caller. -/
+def checkAbsoluteDeadlineBody (e : CheckExecutor) (executable : String) : IO Bool :=
+  withPeer executable "trickle" none fun peer => do
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let gate ← BoundGate.new
+    let stop ← neverSetStop
+    let controls ← gatedAbsoluteControls e hc gate stop
+      (Std.Time.Millisecond.Offset.ofNat 500) 1000000000
+    let releases : List (Nat × String) :=
+      [(250, "a"), (500, "b"), (750, "c"), (950, "d"), (1000, "e")]
+    match ← runEA e
+        (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
+    | .error error => do
+        reportFailure
+          "absolute deadline: the exchange delivers a response head before the instant"
+          (toString error)
+        peer.stop
+        pure false
+    | .ok stream => do
+        -- The head is already delivered, so a released body byte cannot be consumed by the head
+        -- read. The clock driver starts only now, and each release is scheduled after a further
+        -- response read has armed.
+        let orchestrator ← IO.asTask (do
+            try peer.ready
+            catch error => do
+              if ← gate.isDone then pure () else throw error
+            driveTrickle peer gate hc 0 releases) _root_.Task.Priority.dedicated
+        let mut pieces : Array Http.StreamPiece := #[]
+        let mut instants : Array Nat := #[]
+        let mut outcome : Except Error Unit := .ok ()
+        let mut pulling := true
+        while pulling do
+          match ← runEA e (Stream.read? stream) with
+          | .ok none => pulling := false
+          | .ok (some piece) => do
+              pieces := pieces.push piece
+              -- Only a body byte is a scheduled arrival; the trailer section that follows a
+              -- fixed-length body is not one of them.
+              match piece with
+              | .data _ =>
+                  instants := instants.push (← LeanIn.Runtime.HarnessClock.now hc)
+              | .trailers _ => pure ()
+          | .error error => do
+              outcome := .error error
+              pulling := false
+        gate.finish
+        let orchestratorResult ← IO.wait orchestrator
+        peer.stop
+        let mut ok := true
+        match orchestratorResult with
+        | .error error => do
+            reportFailure "absolute deadline: the harness clock driver completes"
+              (toString error)
+            ok := false
+        | .ok () => pure ()
+        let typed ←
+          match outcome with
+          | .error error =>
+              checkEq
+                "absolute deadline: the pending pull fails as the engine's typed deadline"
+                (.protocolFailed .deadlineExpired) error
+          | .ok () => do
+              reportFailure
+                "absolute deadline: the pending pull fails as the engine's typed deadline"
+                "the exchange completed normally"
+              pure false
+        ok := typed && ok
+        let instant ← controls.clock.now
+        ok := (← checkEq
+          "absolute deadline: the failure is observed at exactly the caller's instant"
+          1000000000 instant) && ok
+        ok := (← checkEqBytes
+          "absolute deadline: only the four released body bytes are delivered"
+          (utf8 "abcd") (dataBytes pieces)) && ok
+        ok := (← checkEq
+          "absolute deadline: the first four bytes arrive at their scripted instants"
+          #[250, 500, 750, 950] instants) && ok
+        ok := (← checkTrue
+          "absolute deadline: every released byte arrives within the retained 500 ms read bound"
+          (arrivalsWithin 500 instants)) && ok
+        pure ok
+
+/-- The caller's absolute exchange deadline is one nanosecond past a whole virtual millisecond. A
+response body whose bytes each arrive inside the retained per-read bound must still stop before the
+instant: the read's remaining time is taken at whole-millisecond resolution, so the fifth pull fails
+at the floor instant one thousand virtual milliseconds after the exchange starts, before the
+deadline at 1,000,000,001 nanoseconds. The peer releases `a`, `b`, `c`, and `d` at 250, 500, 750,
+and 950 virtual milliseconds and is then left blocked, so no peer input competes with the fifth
+read's bound: the pending pull fails there and the clock stops at that same instant. An
+implementation that rounds the remaining time up fires the bound at 1,001 virtual milliseconds,
+past the deadline; one that keeps the caller's 500 ms per-read bound fires it at 1,450. -/
+def checkSubMillisecondDeadlineBody (e : CheckExecutor) (executable : String) : IO Bool :=
+  withPeer executable "trickle" none fun peer => do
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let gate ← BoundGate.new
+    let stop ← neverSetStop
+    let deadlineAt := 1000000001
+    let controls ← gatedAbsoluteControls e hc gate stop
+      (Std.Time.Millisecond.Offset.ofNat 500) deadlineAt
+    let releases : List (Nat × String) :=
+      [(250, "a"), (500, "b"), (750, "c"), (950, "d")]
+    match ← runEA e
+        (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
+    | .error error => do
+        reportFailure
+          "sub-millisecond deadline: the exchange delivers a response head before the instant"
+          (toString error)
+        peer.stop
+        pure false
+    | .ok stream => do
+        -- The head is already delivered, so a released body byte cannot be consumed by the head
+        -- read. The clock driver starts only now, and each release is scheduled after a further
+        -- response read has armed. Nothing follows `d`, so the driver's last advance is the fifth
+        -- read's own bound and the clock stops there.
+        let orchestrator ← IO.asTask (do
+            try peer.ready
+            catch error => do
+              if ← gate.isDone then pure () else throw error
+            driveTrickle peer gate hc 0 releases true) _root_.Task.Priority.dedicated
+        let mut pieces : Array Http.StreamPiece := #[]
+        let mut outcome : Except Error Unit := .ok ()
+        let mut failureNow : Option Nat := none
+        let mut pulling := true
+        while pulling do
+          match ← runEA e (Stream.read? stream) with
+          | .ok none => pulling := false
+          | .ok (some piece) => pieces := pieces.push piece
+          | .error error => do
+              -- Read the clock before anything else can advance it past the failure instant.
+              failureNow := some (← controls.clock.now)
+              outcome := .error error
+              pulling := false
+        gate.finish
+        let orchestratorResult ← IO.wait orchestrator
+        peer.stop
+        let mut ok := true
+        match orchestratorResult with
+        | .error error => do
+            reportFailure "sub-millisecond deadline: the harness clock driver completes"
+              (toString error)
+            ok := false
+        | .ok () => pure ()
+        let typed ←
+          match outcome with
+          | .error error =>
+              checkEq
+                "sub-millisecond deadline: the pending pull fails as the engine's typed deadline"
+                (.protocolFailed .deadlineExpired) error
+          | .ok () => do
+              reportFailure
+                "sub-millisecond deadline: the pending pull fails as the engine's typed deadline"
+                "the exchange completed normally"
+              pure false
+        ok := typed && ok
+        let noLate ←
+          match failureNow with
+          | some instant =>
+              checkThat
+                "sub-millisecond deadline: the failure is observed no later than the caller's instant"
+                s!"observed at {instant} ns, deadline {deadlineAt} ns"
+                (instant <= deadlineAt)
+          | none => do
+              reportFailure
+                "sub-millisecond deadline: the failure is observed no later than the caller's instant"
+                "the exchange did not fail at a read"
+              pure false
+        ok := noLate && ok
+        ok := (← checkEqBytes
+          "sub-millisecond deadline: only the four released body bytes are delivered"
+          (utf8 "abcd") (dataBytes pieces)) && ok
+        pure ok
+
+/-- An exchange whose absolute deadline is already reached refuses the TCP connection before it
+is accepted: the caller sees a connection failure and the peer's accept log stays empty. The same
+case first serves an ordinary logged exchange through the same peer binary and log reader and
+asserts that reader observes its `ACCEPT`, so the refusal's empty log is a refusal rather than a
+broken marker. -/
+def checkExpiredDeadlineRefusesConnect (e : CheckExecutor) (executable : String) : IO Bool := do
+  let controlLogPath := acceptLogPath executable "absolute-deadline-connect-control"
+  let control ← withLoggedPeer executable "normal" none controlLogPath fun peer => do
+    let controls ← unscriptedControls e
+    match ← runEA e
+        (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
+    | .error error => do
+        reportFailure "expired exchange control: an ordinary logged exchange is served"
+          (toString error)
+        pure false
+    | .ok stream => do
+        let drained ← drain e stream #[]
+        let body ← checkEqBytes
+          "expired exchange control: the ordinary exchange delivers its body"
+          fixedBody (dataBytes drained.pieces)
+        let complete ← checkCompleted
+          "expired exchange control: the ordinary exchange completes" drained.outcome
+        pure (body && complete)
+  let controlAccepted ← readAcceptLog controlLogPath
+  let controlPositive ← checkEq
+    "expired exchange control: the log reader observes the accepted connection"
+    #["ACCEPT"] controlAccepted
+  let logPath := acceptLogPath executable "absolute-deadline-connect"
+  let outcome ← withLoggedPeer executable "normal" none logPath fun peer => do
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let controls ← absoluteControls e hc none 0
+    match ← runEA e
+        (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
+    | .error (.connectFailed _) =>
+        checkTrue "expired exchange: the caller sees a refused connection" true
+    | .error error => do
+        reportFailure "expired exchange: the caller sees a refused connection"
+          s!"the exchange ended as {reprStr error}"
+        pure false
+    | .ok stream => do
+        let _ ← runEA e (Stream.close stream)
+        reportFailure "expired exchange: the caller sees a refused connection"
+          "the exchange opened a stream"
+        pure false
+  let accepted ← readAcceptLog logPath
+  let noConnection ← checkEq
+    "expired exchange: the refusal accepts no TCP connection" (#[] : Array String) accepted
+  pure (control && controlPositive && outcome && noConnection)
+
+/-- An exchange started on an already-open carrier under an absolute deadline that is already
+reached is exactly the engine's typed deadline, before any request byte is written: the peer
+records the one accepted carrier with no request head and a received byte count of zero. -/
+def checkExpiredDeadlineRefusesExchange (e : CheckExecutor) (executable : String) : IO Bool :=
+  withReportPeer executable "guard" fun peer => do
+    let controls ← unscriptedControls e
+    let request := getRequest (plainUrl peer.port)
+    match ← runEA e (connect (exchangeConfig none) request controls) with
+    | .error error => do
+        reportFailure "expired carrier: the carrier opens for the request's origin"
+          (toString error)
+        abandonCarrierCase
+    | .ok connection => do
+        let mut ok := true
+        let start : Controls := { controls with deadlineAt := some 0 }
+        match ← runEA e (Connection.start connection request start) with
+        | .ok (.error (.exchange (.protocolFailed .deadlineExpired))) =>
+            ok := (← checkTrue
+              "expired carrier: the start is exactly the engine's typed deadline" true) && ok
+        | .ok (.error error) => do
+            reportFailure "expired carrier: the start is exactly the engine's typed deadline"
+              s!"the start ended as {reprStr error}"
+            ok := false
+        | .ok (.ok stream) => do
+            let _ ← runEA e (Stream.close stream)
+            reportFailure "expired carrier: the start is exactly the engine's typed deadline"
+              "the exchange started"
+            ok := false
+        | .error error => do
+            reportFailure "expired carrier: the start is exactly the engine's typed deadline"
+              (toString error)
+            ok := false
+        match ← runEA e (Connection.close connection) with
+        | .ok (.ok ()) => pure ()
+        | other => do
+            reportFailure "expired carrier: the carrier closes after the refusal"
+              (reprStr other)
+            ok := false
+        let (report, malformed, exitCode) ← finishReportPeer peer
+        ok := (← checkPeerReport "expired carrier" report malformed exitCode #[1] #[]) && ok
+        ok := (← checkEq "expired carrier: no request head reached the peer"
+          (#[] : Array String) (report.requests.map reportedRequestLine)) && ok
+        ok := (← checkEq "expired carrier: the carrier received no request byte"
+          #[(1, 0)] report.bytes) && ok
+        pure ok
+
+/-- A stalled verified HTTPS response head is bounded by the absolute exchange instant rather
+than by the longer per-read fallback: the reported failure is the engine's typed deadline, and the
+harness instant observed after it is exactly the caller's stated instant. -/
+def checkTlsAbsoluteDeadline (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+  withPeer executable "tls-stall" (tlsMaterial certsDir) fun peer => do
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let gate ← BoundGate.new
+    let stop ← neverSetStop
+    let controls ← gatedAbsoluteControls e hc gate stop
+      (Std.Time.Millisecond.Offset.ofNat 2000) 1000000000
+    let config : Config := exchangeConfig (some (certsDir ++ "/ca.crt"))
+    let outcome ← runTlsBoundExchange e "stalled TLS head" peer config gate hc controls
+      (tlsUrl peer.port)
+    let instant ← controls.clock.now
+    match outcome with
+    | none => pure false
+    | some (.ok stream) => do
+        let _ ← runEA e (Stream.close stream)
+        reportFailure "stalled TLS head: the response head was expected to expire"
+          "a response head arrived"
+        pure false
+    | some (.error error) => do
+        let typed ← checkEq
+          "stalled TLS head: the head read fails as the engine's typed deadline"
+          (.protocolFailed .deadlineExpired) error
+        let atInstant ← checkEq
+          "stalled TLS head: the failure is observed at exactly the caller's instant"
+          1000000000 instant
+        pure (typed && atInstant)
 
 /-! ## One-shot closing default -/
 
@@ -2442,8 +2893,13 @@ def runCases (executable certsDir : String) : IO UInt32 := do
     ok := (← checkDeadlineControl e executable) && ok
     ok := (← checkCancellation e executable) && ok
     ok := (← checkCancellationControl e executable) && ok
+    ok := (← checkAbsoluteDeadlineBody e executable) && ok
+    ok := (← checkSubMillisecondDeadlineBody e executable) && ok
+    ok := (← checkExpiredDeadlineRefusesConnect e executable) && ok
+    ok := (← checkExpiredDeadlineRefusesExchange e executable) && ok
     if ← credentialsPresent certsDir then do
       ok := (← checkTlsVerified e executable certsDir) && ok
+      ok := (← checkTlsAbsoluteDeadline e executable certsDir) && ok
       ok := (← checkTlsClose e executable certsDir) && ok
       ok := (← checkTlsTruncation e executable certsDir) && ok
       ok := (← checkTlsTrustRefusal e executable certsDir) && ok

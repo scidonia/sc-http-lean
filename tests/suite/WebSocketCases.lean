@@ -30,6 +30,7 @@ import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Io
 import SuiteReport
+import WebSocketStdCases
 
 open Http
 open SuiteReport
@@ -489,13 +490,62 @@ def leaninUpgradeCase (executor : LeanIn.Runtime.Executor 256) : IO Bool :=
                 "CLOSED" closedLine
               pure (headOk && drainedOk && reusableOk && closeOk && closedOk)
 
+/-! ## The `WebSocketStd` client lane -/
+
+/-- The first nonempty line of a guarded child's output, so a child contributes one case row. -/
+private def firstLine (text : String) : Option String :=
+  (text.splitOn "\n").find? fun line => !(line.trimAscii.toString.isEmpty)
+
+/-- Run one named `WebSocketStd` case in this process. -/
+def runStdCase (name : String) : IO Bool :=
+  WebSocketStdCases.runOnly name
+
+/-- Run one named `std` case under the suite's ten-second process bound, so a regression that
+parks a read fails that case rather than hanging the suite. The child is this same executable,
+resolved inside the shell before `timeout` replaces it. -/
+def guardStdCase (name : String) : IO Bool := do
+  let script :=
+    "exec timeout --kill-after=1s 10s \"/proc/$PPID/exe\" --websocket-std-raw \"$1\""
+  let output? ←
+    try
+      let output ← IO.Process.output {
+        cmd := "bash"
+        args := #["-c", script, "http-suite-websocket-std", name] }
+      pure (some output)
+    catch error => do
+      IO.println s!"FAIL {name}: the ten-second process guard could not start: {error}"
+      pure none
+  match output? with
+  | none => pure false
+  | some output =>
+      if output.exitCode == 124 then do
+        IO.println s!"FAIL {name}: the ten-second process guard expired"
+        pure false
+      else
+        match firstLine output.stdout with
+        | none => do
+            IO.println
+              s!"FAIL {name}: the guarded case exited {output.exitCode} without a result"
+            pure false
+        | some line => do
+            IO.println line
+            pure (output.exitCode == 0 && line.startsWith "PASS ")
+
+/-- Every `WebSocketStd` public-route case, each under its own process bound. -/
+def runWebSocketStd : IO Bool := do
+  let mut ok := true
+  for name in WebSocketStdCases.names do
+    ok := (← guardStdCase name) && ok
+  pure ok
+
 /-- The suite's WebSocket aggregation: the `std` upgrade-head case, the `leanin` upgrade lifecycle
-case, and the client-initiated close case. -/
+case, the client-initiated close case, and the `WebSocketStd` public-route lane. -/
 def run (executor : LeanIn.Runtime.Executor 256) : IO Bool := do
   let mut ok := true
   ok := (← stdUpgradeCase executor) && ok
   ok := (← leaninUpgradeCase executor) && ok
   ok := (← closeCase executor) && ok
+  ok := (← runWebSocketStd) && ok
   pure ok
 
 end SuiteWebSocket

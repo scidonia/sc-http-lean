@@ -2,10 +2,13 @@
   Why one exchange did not carry a response.
 
   The classes are the boundary's own: a URL this adapter cannot resolve or connect to, a failed
-  carrier write or read, a TLS refusal, and the engine's typed protocol failure. The engine's
-  failure value is carried unchanged, so a caller distinguishes a cancellation from a deadline and
-  from a wire refusal rather than reading prose. A TLS truncation is a TLS failure, not an HTTP end
-  of input: only a clean plaintext end reaches the engine as `.endOfInput`.
+  carrier write or read, a TLS refusal, and the engine's typed protocol failure. A connect refused
+  because the absolute exchange deadline had already passed is `.connectFailed`; a TLS handshake or
+  response read that expires is `.protocolFailed .deadlineExpired`; a caller's stop stays
+  `.protocolFailed .cancelled`. The engine's failure value is carried unchanged, so a
+  caller distinguishes a cancellation from a deadline and from a wire refusal rather than reading
+  prose. A TLS truncation is a TLS failure, not an HTTP end of input: only a clean plaintext end
+  reaches the engine as `.endOfInput`.
 -/
 import Http.Engine
 import Tls
@@ -20,7 +23,8 @@ inductive Error where
   | invalidUrl (detail : String)
   /-- Name resolution produced no address, or failed. -/
   | resolveFailed (detail : String)
-  /-- No resolved address could be connected to, including an expired connect deadline. -/
+  /-- No resolved address could be connected to, including a connect timeout or a connect refused
+  because the absolute exchange deadline had already passed. -/
   | connectFailed (detail : String)
   /-- Writing request bytes or TLS output to the carrier failed. -/
   | sendFailed (detail : String)
@@ -36,7 +40,8 @@ inductive Error where
   configuration is refused before a connection is made. -/
   | invalidRecvChunkSize
   /-- The exchange engine refused the response or stopped on its own signal. `.cancelled` and
-  `.deadlineExpired` are distinct engine failures, not an end of input. -/
+  `.deadlineExpired` are distinct engine failures, not an end of input; `.deadlineExpired` is also
+  the TLS handshake or protocol-input expiry. -/
   | protocolFailed (failure : Http.Engine.Failure)
   /-- Releasing the carrier or the TLS session failed after the exchange. -/
   | cleanupFailed (detail : String)
@@ -65,7 +70,9 @@ def Error.isCancelled : Error → Bool
   | .protocolFailed .cancelled => true
   | _ => false
 
-/-- Whether the exchange stopped because a carrier read's relative bound expired. -/
+/-- Whether the exchange stopped because a response read or TLS protocol wait reached an expired
+relative bound or the absolute exchange deadline. A connect refused because the absolute deadline
+had already passed is `.connectFailed` and does not match. -/
 def Error.isDeadlineExpired : Error → Bool
   | .protocolFailed .deadlineExpired => true
   | _ => false

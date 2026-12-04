@@ -29,28 +29,48 @@ structure Config where
   tlsAlpn : Array String := #["http/1.1"]
 deriving Repr, BEq
 
-/-- The runtime seams, cancellation token, and read bound one exchange runs under.
+/-- The runtime seams, cancellation token, and bounds one exchange runs under.
 
 The caller supplies the hooks and the clock: the adapter reads no clock of its own for a response.
 `readDeadline` is a relative bound on each carrier read rather than a total exchange budget, so time
-an exchange spends between reads does not count against a read that has not started. A bound that
-expires and a stop that is set are separate values, and the adapter feeds them to the engine as the
-engine's own `.deadline` and `.cancel` inputs rather than folding either into an end of input. -/
+an exchange spends between reads does not count against a read that has not started. `deadlineAt` is
+the separate absolute instant, a reading of that clock rather than a duration, so it is never
+restarted and a peer that stays inside every per-read bound still fails once the exchange passes it.
+A bound that expires and a stop that is set are separate values, and the adapter feeds them to the
+engine as the engine's own `.deadline` and `.cancel` inputs rather than folding either into an end
+of input. -/
 structure Controls where
   /-- The caller's runtime hooks. Every carrier read is attributed to them. -/
   hooks : LeanIn.Runtime.Hooks
-  /-- The caller's clock. Every carrier read's relative bound is measured on it. -/
+  /-- The caller's clock. Every carrier read's bound, every absolute-deadline check, and every
+  post-read check of a successful carrier read is measured on it. -/
   clock : LeanIn.Runtime.Clock
   /-- The caller's cancellation token. Setting it stops a parked carrier read as a cancellation,
   not as a peer close. -/
   stop : LeanIn.Task.Task Unit
-  /-- The relative bound on each carrier read. `none` means a read waits with no bound. -/
+  /-- The relative bound on each carrier read. `none` means the read has no relative bound; an
+  absolute `deadlineAt` still bounds it. -/
   readDeadline : Option Std.Time.Millisecond.Offset := none
+  /-- An absolute instant, in monotone nanoseconds on `clock.now`, by which every response read must
+  have completed. `none` means the exchange has no absolute bound. Unlike `readDeadline` this is not
+  a duration restarted per read: each carrier read is bounded by the whole-millisecond remainder of
+  the time left before the instant, floored so a sub-millisecond remainder never makes the requested
+  wait longer than the time left, and a read boundary already at or past it fails without starting.
+  A successful carrier read re-reads the clock and returns the typed deadline instead of its bytes
+  when the instant has been reached, because buffered readiness can win the carrier's race; the same
+  check precedes delivery of buffered pieces. It also reduces the connect timeout and bounds TLS
+  protocol-input waits; a connect refused because the instant had already passed is
+  `.connectFailed`, while an expired TLS handshake or response read is `.protocolFailed
+  .deadlineExpired`, and a request write already in flight is not preempted. The pinned connect API
+  measures its reduced timeout on the live clock: under `Clock.live` the timeout bounds the connect
+  (at whole-millisecond resolution), while an injected clock cannot interrupt an in-flight TCP/DNS
+  connect at the injected instant. -/
+  deadlineAt : Option Nat := none
 
 namespace Controls
 
-/-- Controls over the caller's own hooks and clock, with a stop token nobody sets and no read
-bound. The hooks and clock are the caller's; this constructs neither. -/
+/-- Controls over the caller's own hooks and clock, with a stop token nobody sets, no read bound,
+and no absolute deadline. The hooks and clock are the caller's; this constructs neither. -/
 def withoutStop (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock) : IO Controls := do
   let cell ← LeanIn.Task.Join.new
   let token ← LeanIn.Task.Cancel.new
