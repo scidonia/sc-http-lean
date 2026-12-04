@@ -33,6 +33,9 @@ require «transport-curl» from "../../packages/transport-curl"
 /-- The RFC 6455 client over the LeanIn carrier. -/
 require «websocket-leanin» from "../../packages/websocket-leanin"
 
+/-- The RFC 6455 client over the `std` carrier, and its shared check cases. -/
+require «websocket-std» from "../../packages/websocket-std"
+
 /-- The suite's own source modules. A `lean_exe` compiles only its root module, so the modules
 the root imports are registered here as a library; without this the executable cannot resolve
 `SuiteReport` or the case modules. `Main` stays the executable's root and is not a library root. -/
