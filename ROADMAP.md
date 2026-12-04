@@ -45,6 +45,9 @@ the user asks. The final pull request to `main` is not authorized by this roadma
 | T1 | Transport abandonment and interruptibility | M | Standard | plan-first |
 | S1 | Observe a final response while the request body is written | L | Standard | plan-first |
 | O1 | Opaque client and carrier handles | M | Standard | plan-first |
+| W1 | Expose the failing connect phase | S | Standard | build-first |
+| T2 | Type an already-closed socket's release | S | Standard | build-first |
+| M1 | Document the non-module import constraint | S | Focused | build-first |
 
 ## Sequencing
 
@@ -189,7 +192,7 @@ the full suite is re-gated at every wave boundary.
       ],
       "overlap": "serialize",
       "overlapNote": "WebSocketStd/Client.lean is shared with O1",
-      "order": 1,
+      "order": 2,
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -213,7 +216,7 @@ the full suite is re-gated at every wave boundary.
       ],
       "overlap": "serialize",
       "overlapNote": "the exchange and config files are shared with O1",
-      "order": 2,
+      "order": 4,
       "profile": "Standard",
       "workflow": "plan-first",
       "evidence": [
@@ -236,7 +239,7 @@ the full suite is re-gated at every wave boundary.
       ],
       "overlap": "serialize",
       "overlapNote": "Http/Session.lean is shared between B1 and S1",
-      "order": 2,
+      "order": 3,
       "profile": "Standard",
       "workflow": "plan-first",
       "evidence": [
@@ -257,7 +260,7 @@ the full suite is re-gated at every wave boundary.
       ],
       "overlap": "serialize",
       "overlapNote": "WebSocketStd/Client.lean is shared with C1; the exchange file is shared with T1",
-      "order": 3,
+      "order": 6,
       "profile": "Standard",
       "workflow": "plan-first",
       "evidence": [
@@ -266,6 +269,67 @@ the full suite is re-gated at every wave boundary.
         "the websocket and transport package cases and focused suite rows are unchanged"
       ],
       "commit": "websocket-std: make the client and carrier handles opaque"
+    },
+    {
+      "id": "W1",
+      "title": "Expose the failing connect phase",
+      "outcome": "A WebSocketStd.connect failure distinguishes pre-TLS setup, the TLS handshake, and the HTTP upgrade, while every existing error variant and message keeps its current meaning.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/websocket-std/",
+        "tests/suite/WebSocketCases.lean"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "the package is shared with C1 and O1; the WebSocket suite file is shared with C1",
+      "order": 5,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a setup deadline, a TLS handshake failure and an upgrade failure each report their own phase against loopback peers",
+        "the existing error variants and their messages keep their meaning",
+        "the README documents the phase boundaries"
+      ],
+      "commit": "websocket-std: expose the failing connect phase"
+    },
+    {
+      "id": "T2",
+      "title": "Type an already-closed socket's release",
+      "outcome": "A release whose write-half shutdown finds the socket already disconnected completes as a typed benign outcome, while every other release failure stays an error and no library message text is matched.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/transport-std/TransportStd/Exchange.lean",
+        "packages/transport-std/TransportStd/Error.lean",
+        "packages/transport-std/check/Main.lean"
+      ],
+      "overlap": "serialize",
+      "overlapNote": "Exchange.lean is shared with T1",
+      "order": 7,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a loopback peer that closes immediately before release yields the typed benign outcome",
+        "an unrelated shutdown or release failure still reports an error",
+        "the WebSocket close path consumes the typed outcome without matching a message string",
+        "the existing transport checks are unchanged"
+      ],
+      "commit": "transport-std: type an already-closed release"
+    },
+    {
+      "id": "M1",
+      "title": "Document the non-module import constraint",
+      "outcome": "The repository states that its libraries are non-module Lean files, that a module file cannot import them, and the supported consumer layout, so a consumer learns the boundary from the docs rather than from a compile error.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "README.md",
+        "AGENTS.md"
+      ],
+      "profile": "Focused",
+      "workflow": "build-first",
+      "evidence": [
+        "README and AGENTS state the constraint, the exact compiler error, and the recommended consumer layout (ordinary consumer files or module wrappers)",
+        "no code change"
+      ],
+      "commit": "docs: state the non-module import boundary"
     }
   ]
 }
