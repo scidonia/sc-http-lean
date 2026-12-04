@@ -40,6 +40,15 @@ always enabled; a caller can add a CA file to the platform trust store through `
 | `Error` | Typed URL, resolve, connect, send, receive, TLS, ALPN, deadline, cancellation, and engine protocol failures. |
 | `Cancel.new` / `Cancel.signal` | Create a one-shot cancellation handle and signal it from another task or thread. |
 
+`TransportStd.Connection` and `TransportStd.Takeover` are capabilities over private carrier state:
+`TransportStd.connect` issues the connection and `Exchange.takeover?` issues the takeover, and
+every library-issued handle dispatches its operations through the library's private handler. A
+caller-authored value of one of these types is not a library-issued object. A caller-authored
+value owns no raw socket/connection/takeover of its own, so it cannot bypass admission or close;
+if it delegates, it acts only through the library-issued handle's gated operations, not around
+them, and its own results are its own. The write-admission and close guarantees therefore cover
+every operation that reaches a carrier through a library-issued handle.
+
 `Config.deadline` is an optional absolute `Std.Time.Millisecond.Offset` measured from the start of
 `exchange`, `openExchange`, or, on a reused carrier, from the start of `Connection.start`. A parked
 read waits only for the remaining time; the deadline is not restarted for each read.

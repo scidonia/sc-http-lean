@@ -19,6 +19,17 @@ subprotocol echoed exactly. `TransportStd.Exchange.takeover?` then transfers the
 bytes already read after the response head become the client's first input, so no frame byte read
 during the upgrade is lost.
 
+`WebSocketStd.Client`, `TransportStd.Connection`, and `TransportStd.Takeover` are capabilities
+over private carrier state: `WebSocketStd.connect` issues the client, `Connection.start` uses the
+carrier's handle, and `Exchange.takeover?` issues the takeover, and every library-issued handle
+dispatches its operations through the library's private handler. A caller-authored value of one of
+these types is not a library-issued object. A caller-authored value owns no raw
+socket/connection/takeover of its own, so it cannot bypass admission or close; if it delegates, it
+acts only through the library-issued handle's gated operations, not around them, and its own
+results are its own. The write-admission and close guarantees therefore cover every operation that
+reaches a carrier through a library-issued handle. The public operations keep their existing
+signatures, and `Takeover.prefetched` remains the same pure observation.
+
 A failed connect reports exactly one of three phases:
 
 - `.setup` — URL and upgrade-request validation before any carrier work, and the carrier's name

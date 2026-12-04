@@ -97,51 +97,114 @@ private structure State where
   /-- The fragmented message being collected, if one is. -/
   reassembly : Http.WebSocket.Message.Reassembly := {}
 
-/-- A WebSocket client over one taken-over HTTP carrier. -/
-structure Client where
-  private mk ::
-  private takeover : TransportStd.Takeover
-  private state : Std.Mutex State
+namespace Client
+
+/-- The private implementation one `Client` capability dispatches over. -/
+private structure Impl where
+  /-- The taken-over carrier this client drives. -/
+  takeover : TransportStd.Takeover
+  /-- The client's message and admission state, guarded by this mutex. -/
+  state : Std.Mutex State
   /-- The message byte and fragment-count bounds. -/
-  private bounds : Http.WebSocket.Message.Bounds
+  bounds : Http.WebSocket.Message.Bounds
   /-- The relative bound on each post-upgrade read. -/
-  private readDeadline : Option Std.Time.Millisecond.Offset
+  readDeadline : Option Std.Time.Millisecond.Offset
   /-- The total bound on the close handshake, measured once as an absolute instant when it
   starts. -/
-  private closeTimeout : Option Std.Time.Millisecond.Offset
+  closeTimeout : Option Std.Time.Millisecond.Offset
   /-- The carrier's cancellation handle, passed to each post-upgrade read. -/
-  private cancel : Option TransportStd.Cancel
+  cancel : Option TransportStd.Cancel
+
+/-- The observation and carrier controls a caller has attached to this client. All fields are
+`none` in production; the documented test seams set them. -/
+private structure Hooks where
   /-- An internal observation hook run with each encoded frame immediately before it is written to
   the carrier; `none` unless `InternalTesting.withWriteObserver` attaches one. It observes only and
   never replaces, delays, or alters a write. -/
-  private writeObserver : Option (ByteArray → IO Unit) := none
+  writeObserver : Option (ByteArray → IO Unit) := none
   /-- An internal observation hook run when a control write is registered behind an application
   writer that holds the write admission; `none` unless
   `InternalTesting.withControlWriteQueuedObserver` attaches one. It reports the control frame's
   opcode after the registration and before the control write waits. -/
-  private controlQueuedObserver : Option (Http.WebSocket.Opcode → IO Unit) := none
+  controlQueuedObserver : Option (Http.WebSocket.Opcode → IO Unit) := none
   /-- An internal observation hook run with the UTF-8 bytes of every text payload this client
   converts for an admitted send; `none` unless `InternalTesting.withTextConversionObserver`
   attaches one. A send refused by the write admission never reaches conversion, so it runs no
   hook. -/
-  private textConversionObserver : Option (ByteArray → IO Unit) := none
+  textConversionObserver : Option (ByteArray → IO Unit) := none
+  /-- A deterministic pre-release hook attached to the client's carrier close; `none` unless
+  `InternalTesting.clientWithCloseHooks` attaches one. -/
+  takeoverCloseHooks : Option TransportStd.InternalTesting.CloseHooks := none
+  /-- A deterministic gate attached to the client's carrier writes; `none` unless
+  `InternalTesting.withWriteGate` attaches one. -/
+  takeoverWriteGate : Option TransportStd.InternalTesting.WriteGate := none
+
+private inductive Slot where
+  | hooks
+  | sendText
+  | sendBinary
+  | receive
+  | close
+
+private inductive Command : Slot → Type where
+  | hooks : Command .hooks
+  | sendText : Hooks → String → Command .sendText
+  | sendBinary : Hooks → ByteArray → Command .sendBinary
+  | receive : Hooks → Command .receive
+  | close : Hooks → Option Nat → String → Command .close
+
+/-- What each client operation delivers: the attached controls and the effectful send, receive
+and close results. No branch carries the implementation or the taken-over carrier. -/
+private def Result : Slot → Type
+  | .hooks => Hooks
+  | .sendText => IO (Except Error Unit)
+  | .sendBinary => IO (Except Error Unit)
+  | .receive => IO (Except Error (Option Message))
+  | .close => IO (Except Error Unit)
+
+end Client
+
+/-- A WebSocket client over one taken-over HTTP carrier.
+
+The value is a capability over the private client implementation: this library issues it from
+`connect`, and its operations are admitted by the one private dispatcher closure that is its only
+state. The constructor and that field are private, so an ordinary consumer cannot extract the
+taken-over carrier the client drives; every read and write that reaches it goes through the
+dispatcher, which keeps the write admission and the close handshake. -/
+structure Client where
+  private mk ::
+  /-- The client's one private dispatcher. Every operation, and the taken-over carrier behind it,
+  is reached through this closure. -/
+  private run : ∀ {s : Client.Slot}, Client.Command s → Client.Result s
+
+/-- The carrier handle a client operation uses: the base takeover with this client's attached
+close hook and write gate, each only when one is attached. -/
+private def attachTakeover (hooks : Client.Hooks) (takeover : TransportStd.Takeover) :
+    TransportStd.Takeover :=
+  let takeover : TransportStd.Takeover :=
+    match hooks.takeoverWriteGate with
+    | some gate => TransportStd.InternalTesting.takeoverWithWriteGate takeover gate
+    | none => takeover
+  match hooks.takeoverCloseHooks with
+  | some closeHooks => TransportStd.InternalTesting.takeoverWithCloseHooks takeover closeHooks
+  | none => takeover
 
 /-! ## State transitions -/
 
-private def readState (client : Client) : IO State := client.state.atomically do
+private def readState (client : Client.Impl) : IO State := client.state.atomically do
   return (← get)
 
-private def consumePending (client : Client) (count : Nat) : IO Unit :=
+private def consumePending (client : Client.Impl) (count : Nat) : IO Unit :=
   client.state.atomically do
     let state ← get
     set { state with pending := state.pending.consume count }
 
-private def appendPending (client : Client) (bytes : ByteArray) : IO Unit :=
+private def appendPending (client : Client.Impl) (bytes : ByteArray) : IO Unit :=
   client.state.atomically do
     let state ← get
     set { state with pending := state.pending.append bytes }
 
-private def setReassembly (client : Client)
+private def setReassembly (client : Client.Impl)
     (reassembly : Http.WebSocket.Message.Reassembly) : IO Unit :=
   client.state.atomically do
     let state ← get
@@ -154,7 +217,7 @@ private def refuseControlWaiters (waiters : List (IO.Promise Bool)) : IO Unit :=
   for waiter in waiters do
     let _ ← IO.Promise.resolve false waiter
 
-private def markEnded (client : Client) (peer : Bool) : IO Unit := do
+private def markEnded (client : Client.Impl) (peer : Bool) : IO Unit := do
   let waiters ← client.state.atomically do
     let state ← get
     set { state with
@@ -164,7 +227,7 @@ private def markEnded (client : Client) (peer : Bool) : IO Unit := do
     return state.controlWaiters
   refuseControlWaiters waiters
 
-private def markClosed (client : Client) : IO Unit := do
+private def markClosed (client : Client.Impl) : IO Unit := do
   let waiters ← client.state.atomically do
     let state ← get
     set { state with
@@ -174,7 +237,7 @@ private def markClosed (client : Client) : IO Unit := do
     return state.controlWaiters
   refuseControlWaiters waiters
 
-private def markFailed (client : Client) : IO Unit := do
+private def markFailed (client : Client.Impl) : IO Unit := do
   let waiters ← client.state.atomically do
     let state ← get
     set { state with
@@ -184,7 +247,7 @@ private def markFailed (client : Client) : IO Unit := do
     return state.controlWaiters
   refuseControlWaiters waiters
 
-private def admitRead (client : Client) : IO (Except Error Bool) :=
+private def admitRead (client : Client.Impl) : IO (Except Error Bool) :=
   client.state.atomically do
     let state ← get
     if state.ended then
@@ -194,7 +257,7 @@ private def admitRead (client : Client) : IO (Except Error Bool) :=
     set { state with reading := true }
     return .ok true
 
-private def releaseRead (client : Client) : IO Unit :=
+private def releaseRead (client : Client.Impl) : IO Unit :=
   client.state.atomically do
     let state ← get
     set { state with reading := false }
@@ -206,7 +269,7 @@ transport refusal the carrier layer reports, so an ended client is distinguishab
 transient conflict. The refusal is local: nothing is encoded, no carrier call is made, and no
 state changes, so a send refused by another send in progress can be retried, while a send refused
 because a close has committed cannot proceed on this client. -/
-private def admitWrite (client : Client) : IO (Except Error Unit) :=
+private def admitWrite (client : Client.Impl) : IO (Except Error Unit) :=
   client.state.atomically do
     let state ← get
     if state.closing || state.writing then
@@ -220,7 +283,7 @@ private def admitWrite (client : Client) : IO (Except Error Unit) :=
 frame is serialized immediately after the write that held it and no application send can slip in
 between; with no waiter the admission is cleared. The handover keeps `writing` set and resolves the
 waiter after the state step, so the waiter sees a settled admission. -/
-private def releaseWrite (client : Client) : IO Unit := do
+private def releaseWrite (client : Client.Impl) : IO Unit := do
   let next ← client.state.atomically do
     let state ← get
     match state.controlWaiters with
@@ -250,7 +313,7 @@ private inductive CloseAdmission where
   /-- This call now owns the close handshake. -/
   | admitted
 
-private def admitClose (client : Client) : IO CloseAdmission :=
+private def admitClose (client : Client.Impl) : IO CloseAdmission :=
   client.state.atomically do
     let state ← get
     if state.closed then
@@ -271,10 +334,13 @@ failure is sticky: a later release waits for that reserved teardown to finish an
 carrier's stored close note rather than running the teardown again. A release refused because a
 native writer still holds the carrier returns the transport's typed note without releasing
 anything. -/
-private def releaseCarrier (client : Client) : IO (Option TransportStd.Error) := do
+private def releaseCarrier (client : Client.Impl) (hooks : Client.Hooks) :
+    IO (Option TransportStd.Error) := do
+  let takeover : TransportStd.Takeover := client.takeover
+  let carrier : TransportStd.Takeover := attachTakeover hooks takeover
   let note ←
     try
-      client.takeover.close
+      carrier.close
     catch error =>
       pure (some (.receiveFailed s!"releasing the carrier: {error}"))
   match note with
@@ -339,9 +405,10 @@ unbounded release. When the instant passes before the release finishes, the rele
 the background and the client frame layer is ended; the carrier is retained until that release
 returns, and a later `close` awaits this same release under its own budget rather than racing or
 restarting it. -/
-private def releaseCarrierWithin (client : Client) (budget : Option Nat) :
+private def releaseCarrierWithin (client : Client.Impl) (hooks : Client.Hooks)
+    (budget : Option Nat) :
     IO (Except Unit (Option TransportStd.Error)) := do
-  match ← withinCloseBudget budget (releaseCarrier client) with
+  match ← withinCloseBudget budget (releaseCarrier client hooks) with
   | .ok note => pure (.ok note)
   | .error () => do
       markFailed client
@@ -355,54 +422,55 @@ private def withCleanup (error : Error) (cleanup : Option TransportStd.Error) : 
 
 /-- Mark the client failed, release its carrier, and report the failure together with a failed
 release rather than replacing either cause. -/
-private def failWith {α : Type} (client : Client) (error : Error) :
+private def failWith {α : Type} (client : Client.Impl) (hooks : Client.Hooks) (error : Error) :
     IO (Except Error α) := do
   markFailed client
-  let cleanup ← releaseCarrier client
+  let cleanup ← releaseCarrier client hooks
   pure (.error (withCleanup error cleanup))
 
-private def failProtocol {α : Type} (client : Client) (message : String) :
-    IO (Except Error α) :=
-  failWith client (.protocol message)
+private def failProtocol {α : Type} (client : Client.Impl) (hooks : Client.Hooks)
+    (message : String) : IO (Except Error α) :=
+  failWith client hooks (.protocol message)
 
 /-- Map the shared message layer's refusal onto this client's error channel. A protocol refusal
 ends the carrier like any other protocol failure; a bound refusal stays a terminal bound failure
 rather than becoming a protocol one. -/
-private def failRefusal {α : Type} (client : Client)
+private def failRefusal {α : Type} (client : Client.Impl) (hooks : Client.Hooks)
     (refusal : Http.WebSocket.Message.Refusal) : IO (Except Error α) :=
   match refusal with
-  | .protocol message => failProtocol client message
-  | .messageLimit bound => failWith client (.messageLimit bound)
-  | .fragmentLimit bound => failWith client (.fragmentLimit bound)
+  | .protocol message => failProtocol client hooks message
+  | .messageLimit bound => failWith client hooks (.messageLimit bound)
+  | .fragmentLimit bound => failWith client hooks (.fragmentLimit bound)
 
 /-- The close-path form of `failWith`: report the failure with any failed release, unless the
 close budget expires while the release runs, in which case the typed deadline replaces both and
 the release continues in the background. -/
-private def failWithWithin {α : Type} (client : Client) (budget : Option Nat)
-    (error : Error) : IO (Except Error α) := do
+private def failWithWithin {α : Type} (client : Client.Impl) (hooks : Client.Hooks)
+    (budget : Option Nat) (error : Error) : IO (Except Error α) := do
   markFailed client
-  match ← releaseCarrierWithin client budget with
+  match ← releaseCarrierWithin client hooks budget with
   | .error () => pure (.error (.transport .deadlineExpired))
   | .ok cleanup => pure (.error (withCleanup error cleanup))
 
-private def failProtocolWithin {α : Type} (client : Client) (budget : Option Nat)
-    (message : String) : IO (Except Error α) :=
-  failWithWithin client budget (.protocol message)
+private def failProtocolWithin {α : Type} (client : Client.Impl) (hooks : Client.Hooks)
+    (budget : Option Nat) (message : String) : IO (Except Error α) :=
+  failWithWithin client hooks budget (.protocol message)
 
-private def failRefusalWithin {α : Type} (client : Client) (budget : Option Nat)
-    (refusal : Http.WebSocket.Message.Refusal) : IO (Except Error α) :=
+private def failRefusalWithin {α : Type} (client : Client.Impl) (hooks : Client.Hooks)
+    (budget : Option Nat) (refusal : Http.WebSocket.Message.Refusal) : IO (Except Error α) :=
   match refusal with
-  | .protocol message => failProtocolWithin client budget message
-  | .messageLimit bound => failWithWithin client budget (.messageLimit bound)
-  | .fragmentLimit bound => failWithWithin client budget (.fragmentLimit bound)
+  | .protocol message => failProtocolWithin client hooks budget message
+  | .messageLimit bound => failWithWithin client hooks budget (.messageLimit bound)
+  | .fragmentLimit bound => failWithWithin client hooks budget (.fragmentLimit bound)
 
 private def describeFrameError : Http.WebSocket.FrameError → String
   | error => reprStr error
 
 /-- One post-upgrade carrier read, under the client's relative bound and cancellation handle. -/
-private def readControlled (client : Client) :
+private def readControlled (client : Client.Impl) :
     IO (Except TransportStd.Error (Option ByteArray)) :=
-  client.takeover.readWith? {
+  let takeover : TransportStd.Takeover := client.takeover
+  takeover.readWith? {
     deadline := client.readDeadline
     cancel := client.cancel }
 
@@ -410,9 +478,10 @@ private def readControlled (client : Client) :
 handshake's absolute budget both apply, and the carrier enforces the earlier. Passing the measured
 instant rather than a recomputed duration is what makes the state, encoding and scheduling time
 before this read draw on the one budget. -/
-private def readControlledClose (client : Client) (deadlineAt : Option Nat) :
+private def readControlledClose (client : Client.Impl) (deadlineAt : Option Nat) :
     IO (Except TransportStd.Error (Option ByteArray)) :=
-  client.takeover.readWith? {
+  let takeover : TransportStd.Takeover := client.takeover
+  takeover.readWith? {
     deadline := client.readDeadline
     deadlineAt
     cancel := client.cancel }
@@ -423,7 +492,7 @@ access draws on the one budget, the instant is independent of the per-read `read
 restarted by any read, write or release the close makes, and the same instant is passed to each
 one. Each separate `close` call measures its own budget; awaiting a teardown an earlier close or a
 receive already committed is not a restart of that teardown's work. -/
-private def closeBudget (client : Client) : IO (Option Nat) := do
+private def closeBudget (client : Client.Impl) : IO (Option Nat) := do
   match client.closeTimeout with
   | none => pure none
   | some budget => pure (some ((← IO.monoMsNow) + budget.toInt.toNat))
@@ -445,7 +514,7 @@ refused before the bound, the release that follows is waited for under that same
 unbounded when `deadlineAt` is `none`), so a failed close write cannot outlast the close budget
 either; a release still running at the instant continues on its own and the typed deadline is
 reported instead. -/
-private def sendFrameWith (client : Client)
+private def sendFrameWith (client : Client.Impl) (hooks : Client.Hooks)
     (deadlineAt : Option Nat)
     (frame : Http.WebSocket.Frame) : IO (Except Error Unit) := do
   let state ← readState client
@@ -453,36 +522,39 @@ private def sendFrameWith (client : Client)
     return .error (.transport (.receiveFailed "the websocket client is closed"))
   let mask ← IO.getRandomBytes 4
   match Http.WebSocket.encode mask frame with
-  | .error error => failWithWithin client deadlineAt (.protocol (describeFrameError error))
+  | .error error =>
+      failWithWithin client hooks deadlineAt (.protocol (describeFrameError error))
   | .ok bytes =>
-      match client.writeObserver with
+      match hooks.writeObserver with
       | some observe => observe bytes
       | none => pure ()
+      let takeover : TransportStd.Takeover := client.takeover
+      let carrier : TransportStd.Takeover := attachTakeover hooks takeover
       let written ←
         match deadlineAt with
-        | none => client.takeover.write bytes
-        | some instant => client.takeover.writeWith? bytes { deadlineAt := instant }
+        | none => carrier.write bytes
+        | some instant => carrier.writeWith? bytes { deadlineAt := instant }
       match written with
       | .error .deadlineExpired =>
           match deadlineAt with
           | some _ => do
               markFailed client
               pure (.error (.transport .deadlineExpired))
-          | none => failWith client (.transport .deadlineExpired)
-      | .error error => failWithWithin client deadlineAt (.transport error)
+          | none => failWith client hooks (.transport .deadlineExpired)
+      | .error error => failWithWithin client hooks deadlineAt (.transport error)
       | .ok () => pure (.ok ())
 
 /-- Send one client frame with no write bound. The close and pong writes use this directly; this
 function does not take the application write admission. -/
-private def sendFrame (client : Client) (frame : Http.WebSocket.Frame) :
-    IO (Except Error Unit) :=
-  sendFrameWith client none frame
+private def sendFrame (client : Client.Impl) (hooks : Client.Hooks)
+    (frame : Http.WebSocket.Frame) : IO (Except Error Unit) :=
+  sendFrameWith client hooks none frame
 
 /-- Run one application send under the write admission. The admission is taken before `body`
 runs and released however `body` returns or throws, so a caller can build its frame inside `body`,
 a refused send builds nothing, and the client is usable again afterwards. -/
-private def sendAdmitted (client : Client) (body : IO (Except Error Unit)) :
-    IO (Except Error Unit) := do
+private def sendAdmitted (client : Client.Impl)
+    (body : IO (Except Error Unit)) : IO (Except Error Unit) := do
   match ← admitWrite client with
   | .error error => pure (.error error)
   | .ok () =>
@@ -499,27 +571,28 @@ admission succeeds. The admission is checked before the frame is built, encoded,
 touched: a committed close or another application send in progress is refused with `.busy`, and a
 client whose frame layer already ended without either active admission is refused with the typed
 closed transport failure; either leaves every piece of client and carrier state unchanged. -/
-private def sendAppFrameLazy (client : Client) (frame : IO Http.WebSocket.Frame) :
-    IO (Except Error Unit) :=
+private def sendAppFrameLazy (client : Client.Impl) (hooks : Client.Hooks)
+    (frame : IO Http.WebSocket.Frame) : IO (Except Error Unit) :=
   sendAdmitted client do
     let frame ← frame
-    sendFrame client frame
+    sendFrame client hooks frame
 
 /-- Send one already-built application frame under the write admission. The admission is checked
 before the frame is encoded or the carrier is touched: a committed close or another application
 send in progress is refused with `.busy`, and a client whose frame layer already ended without
 either active admission is refused with the typed closed transport failure; either leaves every
 piece of client and carrier state unchanged. -/
-private def sendAppFrame (client : Client) (frame : Http.WebSocket.Frame) :
-    IO (Except Error Unit) :=
-  sendAdmitted client (sendFrame client frame)
+private def sendAppFrame (client : Client.Impl) (hooks : Client.Hooks)
+    (frame : Http.WebSocket.Frame) : IO (Except Error Unit) :=
+  sendAdmitted client (sendFrame client hooks frame)
 
 /-- Convert one text payload to UTF-8, reporting the conversion to the client's internal observer
 when one is attached. Only `sendText` calls this, and only once its write admission has succeeded,
 so a refused send converts nothing. -/
-private def textPayload (client : Client) (value : String) : IO ByteArray := do
+private def textPayload (hooks : Client.Hooks) (value : String) :
+    IO ByteArray := do
   let payload := value.toUTF8
-  match client.textConversionObserver with
+  match hooks.textConversionObserver with
   | some observe => observe payload
   | none => pure ()
   pure payload
@@ -532,8 +605,8 @@ application write, so `receive?` never sees the carrier's `sendFailed` for a con
 client that ends while the control write is queued reports the typed closed transport failure
 instead of waiting. The admission is released when the write returns or throws, handing it to the
 next queued control write or clearing it. -/
-private def sendControlFrame (client : Client) (frame : Http.WebSocket.Frame) :
-    IO (Except Error Unit) := do
+private def sendControlFrame (client : Client.Impl) (hooks : Client.Hooks)
+    (frame : Http.WebSocket.Frame) : IO (Except Error Unit) := do
   let waiter ← (IO.Promise.new : IO (IO.Promise Bool))
   let decision : Except Error Bool ← client.state.atomically do
     let state ← get
@@ -548,14 +621,14 @@ private def sendControlFrame (client : Client) (frame : Http.WebSocket.Frame) :
   | .error error => pure (.error error)
   | .ok admitted =>
       if !admitted then do
-        match client.controlQueuedObserver with
+        match hooks.controlQueuedObserver with
         | some observe => observe frame.opcode
         | none => pure ()
         match ← IO.wait waiter.result? with
         | some true => pure ()
         | _ => return .error (.transport (.receiveFailed "the websocket client is closed"))
       try
-        let result ← sendFrame client frame
+        let result ← sendFrame client hooks frame
         releaseWrite client
         pure result
       catch error => do
@@ -572,86 +645,86 @@ what the message still allows — the configured bounds for a new message, less 
 message already holds — so an oversized or over-counted frame is refused from its header, before
 the payload is decoded or even awaited. A frame that breaks the message sequence stays a protocol
 failure rather than becoming a bound failure. -/
-private partial def pump (client : Client) : IO (Except Error (Option Message)) := do
+private partial def pump (client : Client.Impl) (hooks : Client.Hooks) : IO (Except Error (Option Message)) := do
   let state ← readState client
   if state.ended then
     return .ok none
   match state.pending.announcement? with
-  | .error error => failProtocol client (describeFrameError error)
+  | .error error => failProtocol client hooks (describeFrameError error)
   | .ok (some header) =>
       match Http.WebSocket.Message.sequenceRefusal? state.reassembly header.opcode with
-      | some message => failProtocol client message
+      | some message => failProtocol client hooks message
       | none =>
           match Http.WebSocket.Message.boundRefusal? client.bounds state.reassembly header with
-          | some refusal => failRefusal client refusal
-          | none => pumpFrame client state
-  | .ok none => pumpFrame client state
+          | some refusal => failRefusal client hooks refusal
+          | none => pumpFrame client hooks state
+  | .ok none => pumpFrame client hooks state
 
 /-- Apply the input the queue already holds: deliver the leading complete frame, or read more. -/
-private partial def pumpFrame (client : Client) (state : State) :
+private partial def pumpFrame (client : Client.Impl) (hooks : Client.Hooks) (state : State) :
     IO (Except Error (Option Message)) := do
   match state.pending.readyFrame? with
-  | none => readMore client
+  | none => readMore client hooks
   | some bytes =>
       match Http.WebSocket.decode bytes with
-      | .error error => failProtocol client (describeFrameError error)
+      | .error error => failProtocol client hooks (describeFrameError error)
       | .ok (.complete frame _) => do
           consumePending client bytes.size
-          handleFrame client state frame
-      | .ok .incomplete => readMore client
+          handleFrame client hooks state frame
+      | .ok .incomplete => readMore client hooks
 
 /-- One carrier read. A clean end with no partial frame and no fragmented message closes the
 carrier and reports end of stream; an end inside either is a typed transport failure. -/
-private partial def readMore (client : Client) : IO (Except Error (Option Message)) := do
+private partial def readMore (client : Client.Impl) (hooks : Client.Hooks) : IO (Except Error (Option Message)) := do
   match ← readControlled client with
   | .error error =>
       markFailed client
-      let cleanup ← releaseCarrier client
+      let cleanup ← releaseCarrier client hooks
       pure (.error (withCleanup (.transport error) cleanup))
   | .ok (some bytes) => do
       appendPending client bytes
-      pump client
+      pump client hooks
   | .ok none => do
       let state ← readState client
       if state.reassembly.fragmented.isSome || state.pending.bytes > 0 then
-        failWith client (.transport (.receiveFailed "the carrier ended inside a message"))
+        failWith client hooks (.transport (.receiveFailed "the carrier ended inside a message"))
       else do
         markEnded client false
-        match ← releaseCarrier client with
+        match ← releaseCarrier client hooks with
         | some cause => pure (.error (.transport cause))
         | none => pure (.ok none)
 
-private partial def handleFrame (client : Client) (state : State)
+private partial def handleFrame (client : Client.Impl) (hooks : Client.Hooks) (state : State)
     (frame : Http.WebSocket.Frame) : IO (Except Error (Option Message)) := do
   match frame.opcode with
   | .ping =>
-      match ← sendControlFrame client
+      match ← sendControlFrame client hooks
           { fin := true, opcode := .pong, payload := frame.payload } with
       | .error error => pure (.error error)
-      | .ok () => pump client
-  | .pong => pump client
+      | .ok () => pump client hooks
+  | .pong => pump client hooks
   | .close =>
       match Http.WebSocket.closeInfo frame with
-      | .error error => failProtocol client (describeFrameError error)
+      | .error error => failProtocol client hooks (describeFrameError error)
       | .ok info => do
           -- Echo the close with no status: a received code such as 1010 is not a client-sendable
           -- wire code, and RFC 6455 accepts a close frame without a payload.
-          match ← sendControlFrame client
+          match ← sendControlFrame client hooks
               { fin := true, opcode := .close, payload := ByteArray.empty } with
           | .error error => pure (.error error)
           | .ok () => do
               markEnded client true
-              match ← releaseCarrier client with
+              match ← releaseCarrier client hooks with
               | some cause => pure (.error (.transport cause))
               | none => pure (.ok (some (.close info.code info.reason)))
   | .text | .binary | .continuation =>
       match Http.WebSocket.Message.step client.bounds state.reassembly frame with
-      | .error refusal => failRefusal client refusal
+      | .error refusal => failRefusal client hooks refusal
       | .ok (reassembly, message?) => do
           setReassembly client reassembly
           match message? with
           | some message => pure (.ok (some message))
-          | none => pump client
+          | none => pump client hooks
 
 end
 
@@ -667,88 +740,88 @@ the same sequencing, bound and UTF-8 rules; a ping is still answered. Any malfor
 protocol failure, and a carrier end before the close is typed after the carrier is released within
 the same budget. A release the budget cannot wait for keeps running on its own and the typed
 deadline replaces that failure, as it does for a release that completes after the instant. -/
-private partial def awaitClose (client : Client) (budget : Option Nat) :
+private partial def awaitClose (client : Client.Impl) (hooks : Client.Hooks) (budget : Option Nat) :
     IO (Except Error Unit) := do
   let state ← readState client
   if state.ended then
     pure (.ok ())
   else do
     match state.pending.announcement? with
-    | .error error => failProtocolWithin client budget (describeFrameError error)
+    | .error error => failProtocolWithin client hooks budget (describeFrameError error)
     | .ok (some header) => do
         if !header.opcode.isControl then
           match Http.WebSocket.Message.sequenceRefusal? state.reassembly header.opcode with
-          | some message => failProtocolWithin client budget message
+          | some message => failProtocolWithin client hooks budget message
           | none =>
               match Http.WebSocket.Message.boundRefusal? client.bounds state.reassembly header with
-              | some refusal => failRefusalWithin client budget refusal
-              | none => awaitCloseFrame client state budget
-        else awaitCloseFrame client state budget
-    | .ok none => awaitCloseFrame client state budget
+              | some refusal => failRefusalWithin client hooks budget refusal
+              | none => awaitCloseFrame client hooks state budget
+        else awaitCloseFrame client hooks state budget
+    | .ok none => awaitCloseFrame client hooks state budget
 
 /-- Apply the input the close handshake already holds: its close frame ends the handshake, and a
 data frame advances the reassembly without being delivered. -/
-private partial def awaitCloseFrame (client : Client) (state : State)
+private partial def awaitCloseFrame (client : Client.Impl) (hooks : Client.Hooks) (state : State)
     (budget : Option Nat) : IO (Except Error Unit) := do
   match state.pending.readyFrame? with
-  | none => readMoreClose client budget
+  | none => readMoreClose client hooks budget
   | some bytes =>
       match Http.WebSocket.decode bytes with
-      | .error error => failProtocolWithin client budget (describeFrameError error)
+      | .error error => failProtocolWithin client hooks budget (describeFrameError error)
       | .ok (.complete frame _) => do
           consumePending client bytes.size
           match frame.opcode with
           | .close =>
               match Http.WebSocket.closeInfo frame with
-              | .error error => failProtocolWithin client budget (describeFrameError error)
+              | .error error => failProtocolWithin client hooks budget (describeFrameError error)
               | .ok _ => do
                   markEnded client true
-                  match ← releaseCarrierWithin client budget with
+                  match ← releaseCarrierWithin client hooks budget with
                   | .error () => pure (.error (.transport .deadlineExpired))
                   | .ok (some cause) => pure (.error (.transport cause))
                   | .ok none => pure (.ok ())
           | .ping =>
-              match ← sendFrameWith client budget
+              match ← sendFrameWith client hooks budget
                   { fin := true, opcode := .pong, payload := frame.payload } with
               | .error error => pure (.error error)
-              | .ok () => awaitClose client budget
-          | .pong => awaitClose client budget
+              | .ok () => awaitClose client hooks budget
+          | .pong => awaitClose client hooks budget
           | .text | .binary | .continuation =>
               match Http.WebSocket.Message.advance client.bounds state.reassembly frame with
-              | .error refusal => failRefusalWithin client budget refusal
+              | .error refusal => failRefusalWithin client hooks budget refusal
               | .ok reassembly => do
                   setReassembly client reassembly
-                  awaitClose client budget
-      | .ok .incomplete => readMoreClose client budget
+                  awaitClose client hooks budget
+      | .ok .incomplete => readMoreClose client hooks budget
 
 /-- One carrier read while waiting for the peer's close, under the close budget's absolute instant
 and the per-read `readDeadline`, whichever expires first. End of carrier before the close frame is a
 typed protocol failure, because the handshake the caller asked for did not complete. -/
-private partial def readMoreClose (client : Client) (budget : Option Nat) :
+private partial def readMoreClose (client : Client.Impl) (hooks : Client.Hooks) (budget : Option Nat) :
     IO (Except Error Unit) := do
   match ← readControlledClose client budget with
   | .error error =>
       markFailed client
-      match ← releaseCarrierWithin client budget with
+      match ← releaseCarrierWithin client hooks budget with
       | .error () => pure (.error (.transport .deadlineExpired))
       | .ok cleanup => pure (.error (withCleanup (.transport error) cleanup))
   | .ok (some bytes) => do
       appendPending client bytes
-      awaitClose client budget
+      awaitClose client hooks budget
   | .ok none =>
-      failProtocolWithin client budget
+      failProtocolWithin client hooks budget
         "the carrier ended without the peer's close frame"
 
 end
 
-private def closeHandshake (client : Client) (code : Option Nat) (reason : String)
+private def closeHandshake (client : Client.Impl) (hooks : Client.Hooks) (code : Option Nat) (reason : String)
     (budget : Option Nat) : IO (Except Error Unit) := do
   match Http.WebSocket.closeFrame code reason with
-  | .error error => failWithWithin client budget (.protocol (describeFrameError error))
+  | .error error => failWithWithin client hooks budget (.protocol (describeFrameError error))
   | .ok frame =>
-      match ← sendFrameWith client budget frame with
+      match ← sendFrameWith client hooks budget frame with
       | .error error => pure (.error error)
-      | .ok () => awaitClose client budget
+      | .ok () => awaitClose client hooks budget
 
 /-! ## The upgrade -/
 
@@ -873,7 +946,7 @@ private def releaseExchange (exchange : TransportStd.Exchange)
 and the configured message and read bounds apply. This is the one construction path `connect`
 uses. -/
 private def fromTakeover (takeover : TransportStd.Takeover) (config : Config) :
-    IO Client := do
+    IO Client.Impl := do
   let pending : Http.WebSocket.Message.Pending :=
     if takeover.prefetched.isEmpty then {}
     else
@@ -883,8 +956,9 @@ private def fromTakeover (takeover : TransportStd.Takeover) (config : Config) :
   let bounds : Http.WebSocket.Message.Bounds :=
     { maxMessageBytes := config.maxMessageBytes,
       maxMessageFragments := config.maxMessageFragments }
-  pure ⟨takeover, state, bounds, config.readDeadline, config.closeTimeout,
-    config.transport.cancel, none, none, none⟩
+  pure {
+    takeover, state, bounds, readDeadline := config.readDeadline,
+    closeTimeout := config.closeTimeout, cancel := config.transport.cancel }
 
 /-- The phase of a WebSocket connection establishment. -/
 inductive ConnectPhase where
@@ -927,6 +1001,168 @@ instance : ToString ConnectFailure := ⟨ConnectFailure.toString⟩
 private def transportPhase : TransportStd.Internal.ConnectPhase → ConnectPhase
   | .setup => .setup
   | .tlsHandshake => .tlsHandshake
+
+/-! ## The public client -/
+
+/-- The implementation behind `sendText`: run one text send under the private client state and the
+controls attached to the handle. -/
+private def sendTextImpl (client : Client.Impl) (hooks : Client.Hooks) (value : String) :
+    IO (Except Error Unit) :=
+  sendAppFrameLazy client hooks do
+    let payload ← textPayload hooks value
+    pure { fin := true, opcode := .text, payload }
+
+/-- The implementation behind `sendBinary`: run one binary send under the private client state and
+the controls attached to the handle. -/
+private def sendBinaryImpl (client : Client.Impl) (hooks : Client.Hooks) (value : ByteArray) :
+    IO (Except Error Unit) :=
+  sendAppFrame client hooks { fin := true, opcode := .binary, payload := value }
+
+/-- The implementation behind `receive?`: run one admitted receive under the private client state
+and the controls attached to the handle. -/
+private def receiveImpl (client : Client.Impl) (hooks : Client.Hooks) :
+    IO (Except Error (Option Message)) := do
+  match ← admitRead client with
+  | .error error => pure (.error error)
+  | .ok false => pure (.ok none)
+  | .ok true =>
+      try
+        let message ← pump client hooks
+        releaseRead client
+        pure message
+      catch error =>
+        releaseRead client
+        throw error
+
+/-- The implementation behind `close`: run one close handshake under the private client state and
+the controls attached to the handle. -/
+private def closeImpl (client : Client.Impl) (hooks : Client.Hooks)
+    (code : Option Nat) (reason : String) : IO (Except Error Unit) := do
+  -- Measure the one total budget before reading the state, so the state access is drawn on it.
+  let budget ← closeBudget client
+  match ← admitClose client with
+  | .released =>
+      -- A released carrier has nothing left to tear down or wait for.
+      pure (.ok ())
+  | .ended =>
+      -- The frame layer already ended; skip the handshake and let the transport distinguish a
+      -- live writer from a committed teardown. A live writer is refused without release; a
+      -- committed teardown is awaited under this caller's budget, returning a deadline if it
+      -- remains pending and its stored note when it finishes.
+      match ← releaseCarrierWithin client hooks budget with
+      | .error () => pure (.error (.transport .deadlineExpired))
+      | .ok (some cause) => pure (.error (.transport cause))
+      | .ok none => pure (.ok ())
+  | .busy =>
+      -- An application read or write, or another close, holds the admission. Nothing was
+      -- written, reserved, or ended, so the caller can retry.
+      pure (.error .busy)
+  | .admitted =>
+      try
+        let outcome ← closeHandshake client hooks code reason budget
+        releaseRead client
+        pure outcome
+      catch error => do
+        releaseRead client
+        throw error
+
+/-- The private dispatcher every library-issued client dispatches over. It is the only route by
+which a client operation reaches the taken-over carrier, so sends keep their write admission, the
+close handshake keeps its one budget, and every result stays a caller-visible value. -/
+private def dispatch (impl : Client.Impl) : Client :=
+  Client.mk fun {_s} cmd =>
+    match cmd with
+    | .hooks => ({} : Client.Hooks)
+    | .sendText hooks value => sendTextImpl impl hooks value
+    | .sendBinary hooks value => sendBinaryImpl impl hooks value
+    | .receive hooks => receiveImpl impl hooks
+    | .close hooks code reason => closeImpl impl hooks code reason
+
+/-- Send one text message as a single masked text frame, converting the value to UTF-8 only after
+the send has been admitted.
+
+The send is admitted only while the client has not committed a close and no other application
+send is in flight; otherwise it returns `Error.busy` before the value is converted, the frame is
+encoded, or the carrier is touched, and the client's state and carrier are left unchanged. A client
+whose frame layer has ended without either of those active admissions instead returns the typed
+closed transport failure `.transport (.receiveFailed "the websocket client is closed")`, also before
+any conversion. The admission is released when the write returns, so an ordinary send remains
+usable beside a concurrent receive. -/
+def sendText (client : Client) (value : String) : IO (Except Error Unit) :=
+  client.run (.sendText (client.run .hooks) value)
+
+/-- Send one binary message as a single masked binary frame, byte for byte.
+
+The send is admitted only while the client has not committed a close and no other application
+send is in flight; otherwise it returns `Error.busy` before the frame is encoded or the carrier is
+touched, and the client's state and carrier are left unchanged. A client whose frame layer has
+ended without either of those active admissions instead returns the typed closed transport failure
+`.transport (.receiveFailed "the websocket client is closed")`. -/
+def sendBinary (client : Client) (value : ByteArray) : IO (Except Error Unit) :=
+  client.run (.sendBinary (client.run .hooks) value)
+
+/-- Receive one message, answering a ping with a pong and sequencing fragments under the bounds.
+
+`none` means the carrier has ended cleanly or the client has already closed; a closed client does
+not re-enter the admission. A second concurrent receive, or a receive beside a committed close, is
+`.busy` and leaves the carrier to the operation that holds it. A protocol, bound, or transport
+failure ends the client and releases the carrier, and is reported once. When a native write still
+holds the carrier, that release is refused and deferred rather than freeing the carrier under the
+writer, so the client is ended while its socket and TLS session stay retained until the writer
+returns; a later `close` retries that pre-teardown refusal once the writer completes. A release
+that had already reserved the teardown is sticky instead: it is not retried, and a later `close`
+reports its stored typed note. -/
+def receive? (client : Client) : IO (Except Error (Option Message)) :=
+  client.run (.receive (client.run .hooks))
+
+/-- Close the client: commit the close handshake, send a close frame, and await the peer's
+answering close frame under one total `Config.closeTimeout` budget, then release the carrier.
+
+The commit is one atomic admission decision with the application sends: it succeeds only when no
+application read or write is active and no other close has committed, and it takes the close
+intent before the first close-frame write. A call that cannot commit returns `.busy` without
+writing, reserving, releasing, or ending anything, so the caller can retry once the active
+operation finishes. After the commit, `sendText` and `sendBinary` return `.busy` before encoding or
+touching the carrier, while the close frame and any pong the handshake writes remain allowed.
+
+The budget is measured once as an absolute monotonic instant when `close` is entered, before it
+reads the client's state, and the close frame write, every pong written while waiting, and every
+read while waiting are all bounded by that same instant, so a ping answered, a pong consumed, or
+time spent validating and encoding never restarts or rebases it. A read is also bounded by the
+shorter per-read `readDeadline`; a write is bounded only by the budget instant. The wait is the
+ordinary controlled carrier read, so an expired bound and a signalled cancellation are typed and
+release the carrier. A native write cannot be interrupted: if the budget expires while a close or
+pong write is outstanding, the typed deadline failure is reported and the frame layer ends without
+releasing the carrier, because that write may still be running and freeing the carrier would free
+its TLS session under the writer. Nothing cancels the writer and the carrier is retained for
+runtime finalization; a later `close` is refused with the carrier's typed deferred note until that
+writer returns and never starts a second write.
+The final carrier release — the TLS `close_notify` and the socket release — is waited for under the
+same instant, including after the peer's close frame. A committed release still running when the
+instant passes is left to finish on its own and the typed deadline is reported instead, so the
+carrier may be retained briefly past the deadline result. The frame layer ends then too: a later
+`close` skips the handshake and awaits that same committed release under its own fresh budget,
+reporting the typed deadline when that budget expires first and the release's stored note once it
+has finished, without racing or restarting it. During a live close handshake, a peer that ends the
+carrier without a close frame is a typed protocol failure. A handshake begun on a live client
+succeeds only after the peer's answering close frame is observed and the carrier release completes;
+it is idempotent once the carrier is released, and a no-op after the peer's close frame has
+already released it. Once the frame layer has already ended, `close` skips the handshake and needs
+no peer close frame: it returns `.ok` if the carrier is already released (a clean end-of-stream),
+or when this call's own release attempt completes cleanly under its fresh budget. A receive
+failure may leave the release for a later `close` once a live writer returns; otherwise the typed
+deferred, deadline, or stored transport result is reported as described above. An ended client
+never re-enters the handshake, and a peer-initiated close is echoed exactly once by `receive?`,
+never again here. A carrier release that fails is reported as a typed transport failure and is
+sticky rather than retryable: the carrier reserved its close before the release, so the client
+stays non-resumable and a later `close` reports the carrier's stored typed note instead of running
+the teardown again. A release refused before teardown because a native writer still holds the
+carrier is different: nothing was closed or released, and a later `close` after that writer returns
+performs the release. A reason without a code, a code outside the client-sendable wire set, and a
+reason over the control-frame size are protocol refusals. -/
+def close (client : Client) (code : Option Nat := some 1000) (reason : String := "") :
+    IO (Except Error Unit) :=
+  client.run (.close (client.run .hooks) code reason)
 
 /-- Connect to `url`, complete a validated upgrade, and take over its carrier.
 
@@ -986,141 +1222,31 @@ def connect (config : Config) (url : String) : IO (Except ConnectFailure Client)
                           | .ok () =>
                               match ← TransportStd.Exchange.takeover? exchange with
                               | some takeover => do
-                                  let client ← fromTakeover takeover config
-                                  pure (.ok client)
+                                  let impl ← fromTakeover takeover config
+                                  pure (.ok (dispatch impl))
                               | none => do
                                   let cleanup ← releaseExchange exchange connection
                                   pure (.error ⟨.httpUpgrade, withCleanup (.protocol
                                     "the upgrade response did not hand over its carrier")
                                     cleanup⟩)
 
-/-! ## The public client -/
-
-/-- Send one text message as a single masked text frame, converting the value to UTF-8 only after
-the send has been admitted.
-
-The send is admitted only while the client has not committed a close and no other application
-send is in flight; otherwise it returns `Error.busy` before the value is converted, the frame is
-encoded, or the carrier is touched, and the client's state and carrier are left unchanged. A client
-whose frame layer has ended without either of those active admissions instead returns the typed
-closed transport failure `.transport (.receiveFailed "the websocket client is closed")`, also before
-any conversion. The admission is released when the write returns, so an ordinary send remains
-usable beside a concurrent receive. -/
-def sendText (client : Client) (value : String) : IO (Except Error Unit) :=
-  sendAppFrameLazy client do
-    let payload ← textPayload client value
-    pure { fin := true, opcode := .text, payload }
-
-/-- Send one binary message as a single masked binary frame, byte for byte.
-
-The send is admitted only while the client has not committed a close and no other application
-send is in flight; otherwise it returns `Error.busy` before the frame is encoded or the carrier is
-touched, and the client's state and carrier are left unchanged. A client whose frame layer has
-ended without either of those active admissions instead returns the typed closed transport failure
-`.transport (.receiveFailed "the websocket client is closed")`. -/
-def sendBinary (client : Client) (value : ByteArray) : IO (Except Error Unit) :=
-  sendAppFrame client { fin := true, opcode := .binary, payload := value }
-
-/-- Receive one message, answering a ping with a pong and sequencing fragments under the bounds.
-
-`none` means the carrier has ended cleanly or the client has already closed; a closed client does
-not re-enter the admission. A second concurrent receive, or a receive beside a committed close, is
-`.busy` and leaves the carrier to the operation that holds it. A protocol, bound, or transport
-failure ends the client and releases the carrier, and is reported once. When a native write still
-holds the carrier, that release is refused and deferred rather than freeing the carrier under the
-writer, so the client is ended while its socket and TLS session stay retained until the writer
-returns; a later `close` retries that pre-teardown refusal once the writer completes. A release
-that had already reserved the teardown is sticky instead: it is not retried, and a later `close`
-reports its stored typed note. -/
-def receive? (client : Client) : IO (Except Error (Option Message)) := do
-  match ← admitRead client with
-  | .error error => pure (.error error)
-  | .ok false => pure (.ok none)
-  | .ok true =>
-      try
-        let message ← pump client
-        releaseRead client
-        pure message
-      catch error =>
-        releaseRead client
-        throw error
-
-/-- Close the client: commit the close handshake, send a close frame, and await the peer's
-answering close frame under one total `Config.closeTimeout` budget, then release the carrier.
-
-The commit is one atomic admission decision with the application sends: it succeeds only when no
-application read or write is active and no other close has committed, and it takes the close
-intent before the first close-frame write. A call that cannot commit returns `.busy` without
-writing, reserving, releasing, or ending anything, so the caller can retry once the active
-operation finishes. After the commit, `sendText` and `sendBinary` return `.busy` before encoding or
-touching the carrier, while the close frame and any pong the handshake writes remain allowed.
-
-The budget is measured once as an absolute monotonic instant when `close` is entered, before it
-reads the client's state, and the close frame write, every pong written while waiting, and every
-read while waiting are all bounded by that same instant, so a ping answered, a pong consumed, or
-time spent validating and encoding never restarts or rebases it. A read is also bounded by the
-shorter per-read `readDeadline`; a write is bounded only by the budget instant. The wait is the
-ordinary controlled carrier read, so an expired bound and a signalled cancellation are typed and
-release the carrier. A native write cannot be interrupted: if the budget expires while a close or
-pong write is outstanding, the typed deadline failure is reported and the frame layer ends without
-releasing the carrier, because that write may still be running and freeing the carrier would free
-its TLS session under the writer. Nothing cancels the writer and the carrier is retained for
-runtime finalization; a later `close` is refused with the carrier's typed deferred note until that
-writer returns and never starts a second write.
-The final carrier release — the TLS `close_notify` and the socket release — is waited for under the
-same instant, including after the peer's close frame. A committed release still running when the
-instant passes is left to finish on its own and the typed deadline is reported instead, so the
-carrier may be retained briefly past the deadline result. The frame layer ends then too: a later
-`close` skips the handshake and awaits that same committed release under its own fresh budget,
-reporting the typed deadline when that budget expires first and the release's stored note once it
-has finished, without racing or restarting it. During a live close handshake, a peer that ends the
-carrier without a close frame is a typed protocol failure. A handshake begun on a live client
-succeeds only after the peer's answering close frame is observed and the carrier release completes;
-it is idempotent once the carrier is released, and a no-op after the peer's close frame has
-already released it. Once the frame layer has already ended, `close` skips the handshake and needs
-no peer close frame: it returns `.ok` if the carrier is already released (a clean end-of-stream),
-or when this call's own release attempt completes cleanly under its fresh budget. A receive
-failure may leave the release for a later `close` once a live writer returns; otherwise the typed
-deferred, deadline, or stored transport result is reported as described above. An ended client
-never re-enters the handshake, and a peer-initiated close is echoed exactly once by `receive?`,
-never again here. A carrier release that fails is reported as a typed transport failure and is
-sticky rather than retryable: the carrier reserved its close before the release, so the client
-stays non-resumable and a later `close` reports the carrier's stored typed note instead of running
-the teardown again. A release refused before teardown because a native writer still holds the
-carrier is different: nothing was closed or released, and a later `close` after that writer returns
-performs the release. A reason without a code, a code outside the client-sendable wire set, and a
-reason over the control-frame size are protocol refusals. -/
-def close (client : Client) (code : Option Nat := some 1000) (reason : String := "") :
-    IO (Except Error Unit) := do
-  -- Measure the one total budget before reading the state, so the state access is drawn on it.
-  let budget ← closeBudget client
-  match ← admitClose client with
-  | .released =>
-      -- A released carrier has nothing left to tear down or wait for.
-      pure (.ok ())
-  | .ended =>
-      -- The frame layer already ended; skip the handshake and let the transport distinguish a
-      -- live writer from a committed teardown. A live writer is refused without release; a
-      -- committed teardown is awaited under this caller's budget, returning a deadline if it
-      -- remains pending and its stored note when it finishes.
-      match ← releaseCarrierWithin client budget with
-      | .error () => pure (.error (.transport .deadlineExpired))
-      | .ok (some cause) => pure (.error (.transport cause))
-      | .ok none => pure (.ok ())
-  | .busy =>
-      -- An application read or write, or another close, holds the admission. Nothing was
-      -- written, reserved, or ended, so the caller can retry.
-      pure (.error .busy)
-  | .admitted =>
-      try
-        let outcome ← closeHandshake client code reason budget
-        releaseRead client
-        pure outcome
-      catch error => do
-        releaseRead client
-        throw error
-
 /-! ## Test seam -/
+
+namespace Client
+
+/-- Re-issue a client handle with modified attached controls. The returned handle delegates every
+command to the given handle's private dispatcher, so it still dispatches through the library's
+private handler; only the controls it reports are changed. -/
+private def withHooks (client : Client) (modify : Hooks → Hooks) : Client :=
+  Client.mk fun {_s} cmd =>
+    match cmd with
+    | .hooks => modify (client.run .hooks)
+    | .sendText hooks value => client.run (.sendText hooks value)
+    | .sendBinary hooks value => client.run (.sendBinary hooks value)
+    | .receive hooks => client.run (.receive hooks)
+    | .close hooks code reason => client.run (.close hooks code reason)
+
+end Client
 
 namespace InternalTesting
 
@@ -1134,9 +1260,7 @@ namespace InternalTesting
   reports the carrier's own close note once it returns. -/
 def clientWithCloseHooks (client : Client)
     (hooks : TransportStd.InternalTesting.CloseHooks) : Client :=
-  { client with
-      takeover :=
-        TransportStd.InternalTesting.takeoverWithCloseHooks client.takeover hooks }
+  Client.withHooks client fun attached => { attached with takeoverCloseHooks := some hooks }
 
 /-- Attach an observation hook run with every encoded client frame immediately before the carrier
 write it belongs to.
@@ -1147,7 +1271,7 @@ write it belongs to.
   bytes the carrier is about to write. The hook only observes: it does not replace, delay, or alter
   the write, and the client remains absent a hook unless this function attaches one. -/
 def withWriteObserver (client : Client) (observe : ByteArray → IO Unit) : Client :=
-  { client with writeObserver := some observe }
+  Client.withHooks client fun attached => { attached with writeObserver := some observe }
 
 /-- Attach an observation hook run when an internal control write — a pong answering the peer's
 ping, or the peer-close echo — is registered behind an application writer that holds the write
@@ -1162,7 +1286,7 @@ admission.
   alter the control write. -/
 def withControlWriteQueuedObserver (client : Client)
     (observe : Http.WebSocket.Opcode → IO Unit) : Client :=
-  { client with controlQueuedObserver := some observe }
+  Client.withHooks client fun attached => { attached with controlQueuedObserver := some observe }
 
 /-- Attach an observation hook run with the UTF-8 bytes of every text payload the client converts
 for a `sendText` that has already passed its write admission.
@@ -1175,7 +1299,7 @@ for a `sendText` that has already passed its write admission.
   the payload, and the client remains absent a hook unless this function attaches one. -/
 def withTextConversionObserver (client : Client)
     (observe : ByteArray → IO Unit) : Client :=
-  { client with textConversionObserver := some observe }
+  Client.withHooks client fun attached => { attached with textConversionObserver := some observe }
 
 /-- Attach a deterministic gate to the client's taken-over carrier. Every write that reserves the
 carrier runs the gate after the reservation and before the real native write, so a test can hold
@@ -1186,8 +1310,7 @@ still reaches the carrier.
   no production route reads it. The returned client is the same client over the same carrier. -/
 def withWriteGate (client : Client)
     (gate : TransportStd.InternalTesting.WriteGate) : Client :=
-  { client with
-      takeover := TransportStd.InternalTesting.takeoverWithWriteGate client.takeover gate }
+  Client.withHooks client fun attached => { attached with takeoverWriteGate := some gate }
 
 end InternalTesting
 
