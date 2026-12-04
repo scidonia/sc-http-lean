@@ -10,6 +10,19 @@ TLS session for `https`, and writes the request head and body. It returns a live
 order the engine emits them. The body is never assembled into one buffer here: each `Event.body` is
 one chunk as it arrived.
 
+`TransportStd.openExchange` is the additive early-head route. It returns the same `Exchange` after
+writing the request head, before a source-backed request body is first pulled. The first
+`nextEvent` reads the response, so the final head is delivered while the source is still unpulled;
+the next pull writes the body and reports a write failure as the typed error, without changing the
+delivered head. It is for a peer that answers before the request body is complete: a peer that
+waits for the body blocks the head pull until the exchange deadline or cancellation fires.
+`exchange` remains the whole-request route.
+
+`TransportStd.Exchange.close` ends an exchange without another pull: it discards an unwritten
+deferred request body without pulling it, releases the carrier through the same best-effort
+teardown completion uses, and makes every later `nextEvent` return `none`. It is idempotent and
+reports the carrier's close note.
+
 An `https` exchange drives the shared `Tls.Session` over the same socket, so the response keeps
 streaming through the same engine and the peer's certificate is verified before a request byte is
 written. A deadline and a cancellation handle are carried per exchange: a parked read races
