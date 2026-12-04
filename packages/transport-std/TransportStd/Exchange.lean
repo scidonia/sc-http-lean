@@ -54,9 +54,15 @@
   late connect refusal cannot be reported as a connect failure. `Config.connectTimeout` ends at
   the TCP connection: the TLS handshake, request writes, and response reads are governed by
   `Config.deadline` alone. A write already in flight cannot be preempted and can outlast a deadline
-  or cancellation signal; the signal is observed at the next phase boundary. Closing is the
-  write-half `close_notify` of a TLS session; the socket handle is finalized rather than eagerly
-  closed.
+  or cancellation signal; the signal is observed at the next phase boundary. A taken-over carrier's
+  bounded write bounds only the caller's wait: a native write that outlasts the bound is left
+  running and keeps the carrier's socket and TLS session, so its typed `deadlineExpired` does not
+  mean the write was cancelled. Every write on a taken-over carrier takes one reservation under the
+  carrier's mutex, so a second concurrent write is refused with the typed `sendFailed` before any
+  native I/O rather than interleaving. A `Takeover.close` while a write is still running is
+  refused with a close note instead of freeing that session, and a later close after the write
+  returns performs the teardown. Closing is the write-half `close_notify` of a TLS session; the
+  socket handle is finalized rather than eagerly closed.
 
   A response is never assembled into one whole body here: body actions are delivered exactly as
   the engine emits them.
@@ -108,6 +114,68 @@ structure SetupHooks where
   selection runs it whenever it ends with the wait still registered, including when the setup
   operation wins. -/
   waitUntil : Nat → IO (Selector Unit)
+
+/-- A deterministic gate inside a taken-over write's carrier reservation.
+
+  This is a test seam, not a supported API: its shape and meaning may change without notice, and
+  no production route reads it. When attached with `takeoverWithWriteGate`, every write that
+  reserves the carrier — `Takeover.write` and `Takeover.writeWith?` alike — runs `beforeWrite`
+  after that reservation is decided and before the real native write starts. The gate only blocks
+  or delays: when it returns, the same write resumes, so a test can hold a native write inside its
+  reservation and later release it without replacing the write. -/
+structure WriteGate where
+  /-- Run once after the write reservation is taken and before the real native write. It may
+  block or delay; it does not choose or alter the write outcome. -/
+  beforeWrite : IO Unit
+
+/-- Deterministic substitute for the native write that a bounded takeover write waits for.
+
+  This is a test seam, not a supported API: its shape and meaning may change without notice, and
+  no production route reads it. `Takeover.writeWith?` runs these hooks instead of the carrier's
+  socket or TLS write when they are attached with `takeoverWithWriteHooks`. The replacement is
+  still raced against the caller's bound and is never cancelled, so a write that blocks past the
+  bound is left running exactly as a native write is. Admission is the carrier's one write
+  reservation, taken before the hook runs, so a concurrent write is refused before this hook is
+  invoked. `Takeover.write` never reads these hooks. -/
+structure WriteHooks where
+  /-- One native write. It receives the caller's bytes and reports what a carrier write reports;
+  the caller's bound does not shorten it, because the native write itself is not cancellable. -/
+  write : ByteArray → IO (Except Error Unit)
+
+/-- Deterministic hook into the taken-over carrier's close, run at the one point where the close
+has reserved the teardown but no carrier resource has been released yet.
+
+  This is a test seam, not a supported API: its shape and meaning may change without notice, and
+  no production route reads it. When attached with `takeoverWithCloseHooks`, `Takeover.close` runs
+  `beforeRelease` only for the call that reserves the close, after that reservation is decided and
+  immediately before the real teardown. A close already reserved or refused runs no hook. The hook
+  only blocks or delays; when it returns, the same close runs the real teardown and reports the
+  carrier's own close note. -/
+structure CloseHooks where
+  /-- Run once before the reserved close tears the carrier down. It may block or delay; it does
+  not choose or alter the close outcome. -/
+  beforeRelease : IO Unit
+
+/-- Deterministic hooks into a carrier's public close, at the two points such a close reaches: the
+reservation that starts the teardown, and the wait for a teardown another caller reserved.
+
+  This is a test seam, not a supported API: its shape and meaning may change without notice, and
+  no production route reads it. When attached with `connectionWithCloseHooks`, the
+  `Connection.close` call that reserves the close runs `beforeRelease` after that reservation is
+  decided and immediately before the real teardown. A close that finds the carrier already closing
+  runs `onWait` immediately before it waits for that teardown's terminal result; a close after the
+  teardown finished reports the stored note and runs no hook. A close refused because an exchange
+  or a write still holds the carrier runs no hook. Each hook only blocks or delays; when it
+  returns, that same close proceeds with the same outcome, and the reserved close reports the
+  carrier's own close note. -/
+structure ConnectionCloseHooks where
+  /-- Run once before the reserved close tears the carrier down. It may block or delay; it does
+  not choose or alter the close outcome. -/
+  beforeRelease : IO Unit
+  /-- Run once by a non-owning close that finds the carrier closing, immediately before it waits
+  for the reserved teardown's terminal result. It may block or delay; it does not choose or alter
+  the close outcome. -/
+  onWait : IO Unit := pure ()
 
 end InternalTesting
 
@@ -482,12 +550,25 @@ private def isSameOrigin (origin : Origin) (scheme : String) (request : Request)
 
 end Origin
 
-/-- The mutable disposition of one carrier, guarded by its connection's mutex. Start and close
-decide from this one value, so a second start cannot pass the eligibility check while the first is
-still writing, and a close cannot mark a carrier a start has already reserved. -/
+/-- What holds one carrier's native transport: one write, a reserved close, or neither. -/
+private inductive CarrierActivity where
+  /-- No write and no close holds the carrier. -/
+  | idle
+  /-- One native write holds the carrier until it actually completes, even after the caller's
+  bounded wait has already returned its deadline failure. -/
+  | writing
+  /-- A close has reserved the carrier; its teardown may still be running. -/
+  | closing
+  /-- The reserved close's teardown finished. -/
+  | closed
+
+/-- The mutable disposition of one carrier, guarded by its connection's mutex. Start, write, and
+close decide from this one value, so a second start cannot pass the eligibility check while the
+first is still writing, a second write cannot start beside the first, and a close cannot mark a
+carrier a write or start has already reserved. -/
 private structure CarrierState where
-  /-- The carrier's close reserved or ran: no exchange may start and the session may be freed. -/
-  closed : Bool := false
+  /-- Whether the carrier is idle, carrying one write, or closed (reserved or finished). -/
+  activity : CarrierActivity := .idle
   /-- Whether the last completed exchange left the carrier eligible for another exchange. -/
   reusable : Bool := true
   /-- Whether an exchange holds the carrier; the carrier carries at most one at a time. -/
@@ -509,9 +590,17 @@ structure Connection where
   private inputEnded : IO.Ref Bool
   /-- Why the carrier's close could not finish, when it could not. -/
   private closeNote : IO.Ref (Option Error)
-  /-- The carrier's closed, reuse, and in-flight disposition, guarded by this mutex. Every start,
-  close, and exchange transition decides from this one value rather than reading separate fields
-  across an asynchronous carrier step. -/
+  /-- Whether the reserved close has published its terminal result. A close that another caller
+  owns awaits this before reporting the carrier's close note, so it never reads the note of a
+  teardown still running. -/
+  private closeDone : IO.Promise Unit
+  /-- Deterministic close hooks a test attaches to this carrier, `none` in production. Only
+  `Connection.close` reads them: the reserving call immediately before the real release, and a
+  non-owning call immediately before it waits for that release. -/
+  private closeHooks : Option InternalTesting.ConnectionCloseHooks := none
+  /-- The carrier's write activity, reuse, and in-flight disposition, guarded by this mutex. Every
+  start, write, close, and exchange transition decides from this one value rather than reading
+  separate fields across an asynchronous carrier step. -/
   private state : Std.Mutex CarrierState
 
 /-- Why a carrier could not start an exchange. -/
@@ -553,23 +642,42 @@ response that completed is complete, and the close runs after its outcome is dec
 def Exchange.closeError? (exchange : Exchange) : IO (Option Error) :=
   exchange.connection.closeNote.get
 
-/-- Mark the carrier closed under its mutex. `true` means this caller owns the teardown; `false`
-means another path already reserved the close, so the session must not be freed twice. -/
-private def Connection.claimClose (connection : Connection) : IO Bool :=
+/-- What a close reservation attempt decided. -/
+private inductive CloseReservation where
+  /-- This caller reserved the close and owns the teardown. -/
+  | owned
+  /-- The close was already reserved or has run; this caller must not free anything. A carrier
+  still closing waits for that close's terminal result and only then reports the stored note; a
+  carrier whose teardown has finished reports the stored note at once. -/
+  | already
+  /-- A write still holds the carrier; nothing was closed or released. -/
+  | refused (error : Error)
+
+/-- Reserve the carrier's close under its mutex. A write that still holds the carrier refuses the
+reservation with the typed deferred note and is left untouched, so a later close after that write
+completes can reserve the close. The reservation is sticky: the owner marks the carrier closing
+before teardown, so no later close runs the teardown again. A later close that finds the carrier
+still closing is a non-owner waiter: it awaits that teardown's terminal result and only then
+reports the stored close note. A later close that finds the carrier closed reports the stored note
+immediately. -/
+private def Connection.claimClose (connection : Connection) : IO CloseReservation :=
   connection.state.atomically do
     let state ← get
-    if state.closed then
-      return false
-    else do
-      set { state with closed := true, reusable := false }
-      return true
+    match state.activity with
+    | .writing =>
+        return .refused (.sendFailed
+          "a carrier write is still running, so the carrier was not closed")
+    | .closing | .closed => return .already
+    | .idle =>
+        set { state with activity := .closing, reusable := false }
+        return .owned
 
 /-- Tear down a carrier whose close this caller reserved: queue this side's `close_notify`, send
 what the close queued, and free the session, then shut down the socket's write side. Closing is
 best effort because the exchange outcome is already decided when it runs; a failure is preserved
 in the carrier's close note rather than replacing that outcome. `Std.Async` has no full
 client-socket close, so its remaining resources may be finalized later. -/
-private def releaseCarrier (connection : Connection) : IO Unit := do
+private def releaseCarrierResources (connection : Connection) : IO Unit := do
   match connection.tls with
   | none => pure ()
   | some session => do
@@ -612,11 +720,41 @@ private def releaseCarrier (connection : Connection) : IO Unit := do
         connection.closeNote.set (some error)
   | .ok () => pure ()
 
-/-- Close the carrier once: the caller that reserves the close tears it down, and every later call
-leaves it alone. -/
+/-- Tear down a carrier whose close this caller reserved and publish the terminal result. The
+close note and the closed activity are final before that result is published, so a close another
+caller owns reports the same stored note rather than reading the note of a teardown still
+running. A teardown failure that escapes the resource release is preserved in the close note
+before the result is published and is still raised to this caller. -/
+private def releaseCarrier (connection : Connection) : IO Unit := do
+  try
+    releaseCarrierResources connection
+  catch error => do
+    if (← connection.closeNote.get).isNone then
+      connection.closeNote.set (some (.sendFailed s!"releasing the carrier: {error}"))
+    throw error
+  finally
+    connection.state.atomically do
+      let state ← get
+      match state.activity with
+      | .closing => set { state with activity := .closed }
+      | _ => pure ()
+    connection.closeDone.resolve ()
+
+/-- Wait until the reserved close has published its terminal result. A close that another caller
+owns uses this before reading the carrier's close note, so it reports that note only once the
+teardown is over and the carrier's activity and note are final. A close that already completed
+resolves the wait at once. -/
+private def Connection.awaitClose (connection : Connection) : IO Unit := do
+  let _ ← IO.wait connection.closeDone.result?
+  pure ()
+
+/-- Close the carrier once: the caller that reserves the close tears it down, every later call
+leaves it alone, and a close refused because a write still holds the carrier releases nothing. -/
 private def closeConnection (connection : Connection) : IO Unit := do
-  if ← connection.claimClose then
-    releaseCarrier connection
+  match ← connection.claimClose with
+  | .owned => releaseCarrier connection
+  | .already => pure ()
+  | .refused _ => pure ()
 
 /-- Reserve the carrier for one exchange, atomically and before the request's first write. The
 refusals are the eligibility checks this one decision replaces, so a second start cannot pass them
@@ -625,15 +763,19 @@ private def Connection.claimExchange (connection : Connection) :
     IO (Except ConnectionError Unit) :=
   connection.state.atomically do
     let state ← get
-    if state.closed then
-      return .error (.notReusable "the connection is closed")
-    else if state.inFlight then
-      return .error .busy
-    else if !state.reusable then
-      return .error (.notReusable "the previous response ended the connection")
-    else do
-      set { state with inFlight := true }
-      return .ok ()
+    match state.activity with
+    | .closing | .closed =>
+        return .error (.notReusable "the connection is closed")
+    | .writing =>
+        return .error .busy
+    | .idle =>
+        if state.inFlight then
+          return .error .busy
+        else if !state.reusable then
+          return .error (.notReusable "the previous response ended the connection")
+        else do
+          set { state with inFlight := true }
+          return .ok ()
 
 /-- Record the exchange reservation on a carrier that has not been returned to a caller yet, so
 nothing can compete for it. The same mutex and the same reservation are used as for a reused
@@ -655,30 +797,71 @@ completed response left it reusable. A fresh carrier is eligible. -/
 def Connection.reusable? (connection : Connection) : IO Bool :=
   connection.state.atomically do
     let state ← get
-    return !state.closed && !state.inFlight && state.reusable
+    match state.activity with
+    | .idle => return !state.inFlight && state.reusable
+    | _ => return false
+
+/-- What one `Connection.close` reservation decision produced. -/
+private inductive CloseClaim where
+  /-- This caller reserved the close and owns the teardown. -/
+  | owned
+  /-- Another caller has reserved the close; its teardown may still be running. -/
+  | closing
+  /-- The reserved close has already published its terminal result. -/
+  | closed
 
 /-- Close the carrier: queue this side's TLS `close_notify` when a session exists, then shut down
 the socket's write side. This lets the peer observe EOF after queued writes without promising that
 the full client socket's resources have been reclaimed. A carrier an exchange holds is refused as
 `.error .busy` without touching it, because that exchange's next read would use a freed session and
-because the caller driving the exchange may be the one calling here. A close that ran returns its
-close note. -/
+because the caller driving the exchange may be the one calling here. A carrier a taken-over write
+holds is likewise refused as `.busy`: nothing is closed or released, and a later close after the
+write completes is admitted. Once the close is reserved it is sticky: no later call runs the
+teardown again. A call that finds the carrier still closing waits for the reserved teardown's
+terminal result and only then reports the stored close note; a call that finds the carrier closed
+reports the stored note immediately. -/
 def Connection.close (connection : Connection) : IO (Except ConnectionError (Option Error)) := do
-  let claimed ← connection.state.atomically do
+  let claimed : Except ConnectionError CloseClaim ← connection.state.atomically do
     let state ← get
     if state.inFlight then
-      return (.error .busy : Except ConnectionError Bool)
-    else if state.closed then
-      return .ok false
-    else do
-      set { state with closed := true, reusable := false }
-      return .ok true
+      return .error .busy
+    else
+      match state.activity with
+      | .writing => return .error .busy
+      | .closing => return .ok .closing
+      | .closed => return .ok .closed
+      | .idle => do
+          set { state with activity := .closing, reusable := false }
+          return .ok .owned
   match claimed with
   | .error error => pure (.error error)
-  | .ok owned => do
-      if owned then
-        releaseCarrier connection
+  | .ok .owned => do
+      if let some hooks := connection.closeHooks then
+        hooks.beforeRelease
+      releaseCarrier connection
       pure (.ok (← connection.closeNote.get))
+  | .ok .closing => do
+      if let some hooks := connection.closeHooks then
+        hooks.onWait
+      connection.awaitClose
+      pure (.ok (← connection.closeNote.get))
+  | .ok .closed => do
+      connection.awaitClose
+      pure (.ok (← connection.closeNote.get))
+
+namespace InternalTesting
+
+/-- Attach deterministic close hooks to a connection. `beforeRelease` runs when a public close
+reserves the carrier's teardown, immediately before the real release; `onWait` runs when a public
+close finds the teardown already reserved, immediately before it awaits that teardown. The
+connection's other operations, including `Connection.start` and every exchange read, still act on
+its real carrier, so this is a seam for observing or holding a close already in progress rather
+than a substitute for a carrier. -/
+def connectionWithCloseHooks (connection : Connection)
+    (hooks : ConnectionCloseHooks) : Connection :=
+  { connection with closeHooks := some hooks }
+
+end InternalTesting
 
 /-- The port the URL names, defaulting to 80 for `http` and 443 for `https`, or why it cannot be
 used. -/
@@ -734,6 +917,14 @@ private def instantFromNow (now : Nat) (duration : Option Std.Time.Millisecond.O
   match duration with
   | none => none
   | some duration => some (now + duration.toInt.toNat)
+
+/-- The earlier of two optional absolute instants, where `none` means that control is unbounded.
+A caller that supplies both a relative and an absolute bound is held to the earlier of the two. -/
+private def earliestDeadline (left right : Option Nat) : Option Nat :=
+  match left, right with
+  | none, other => other
+  | other, none => other
+  | some left, some right => some (min left right)
 
 /-- The absolute instant carrier setup must finish by: the earlier of the connect timeout's budget
 and the exchange deadline. With neither, `none`. -/
@@ -977,7 +1168,7 @@ private def writeBodySource (config : Config) (deadlineAt : Option Nat)
 /-- A carrier taken over after a switching response. The carrier is still open, and `prefetched` is
 every byte already read after the response head terminator, so it is the caller's first payload
 input. The carrier is transferred once: no further HTTP exchange may start on it, and the caller
-drives it with `read?`, `write`, and `close`. -/
+drives it with `read?`, `readWith?`, `write`, `writeWith?`, and `close`. -/
 structure Takeover where
   private mk ::
   /-- The exact bytes read after the response head, the caller's first payload input. -/
@@ -986,10 +1177,60 @@ structure Takeover where
   /-- The engine state the exchange ended in; a switched state makes a stop signal emit nothing
   while still yielding the adapter's cancellation or deadline error. -/
   private state : IO.Ref Http.Engine.State
+  /-- A deterministic native write a test attaches to this takeover, `none` in production. Only
+  `writeWith?` reads it; `write` always uses the carrier's own socket or TLS session. -/
+  private writeHooks : Option InternalTesting.WriteHooks := none
+  /-- A deterministic pre-release hook a test attaches to this takeover, `none` in production.
+  Only the `close` call that reserves the teardown reads it, immediately before the real release. -/
+  private closeHooks : Option InternalTesting.CloseHooks := none
+  /-- A deterministic gate a test attaches to this takeover, `none` in production. Every write
+  that reserves the carrier runs it after the reservation and before the real native write. -/
+  private writeGate : Option InternalTesting.WriteGate := none
 
-/-- Read one raw increment from a taken-over carrier through the exchange's own carrier read. The
-exchange deadline does not survive the handoff; the caller's cancellation handle still applies. -/
-private partial def readTakeover (takeover : Takeover) (fuel : Nat) :
+/-- The controls one taken-over read is bounded by.
+
+`deadline` is a relative bound on this read, measured from the moment it starts; `deadlineAt` is an
+absolute monotonic instant in the same domain as `IO.monoMsNow`, so several reads can share one
+budget measured once by the caller. When both are supplied the earlier is enforced, and an expired
+bound is refused before the read starts rather than after a timer is armed. `cancel` is the
+one-shot handle the read parks against. The controls replace the carrier's configured cancellation
+for the read: `cancel := none` makes the read un-cancellable, so a caller that wants the carrier's
+own handle passed at construction must pass it here explicitly. -/
+structure Takeover.ReadControls where
+  /-- The relative bound on this read. `none` waits with no bound. -/
+  deadline : Option Std.Time.Millisecond.Offset := none
+  /-- The absolute monotonic instant this read must finish by, `none` for no absolute bound. -/
+  deadlineAt : Option Nat := none
+  /-- The cancellation handle this read parks against, `none` for no cancellation. -/
+  cancel : Option Cancel := none
+
+/-- The controls one taken-over write is bounded by.
+
+`deadline` is a relative bound on the caller's wait for the write, measured from the moment the call
+starts; `deadlineAt` is an absolute monotonic instant in the same domain as `IO.monoMsNow`, so
+several writes can share one budget measured once by the caller. When both are supplied the earlier
+is enforced, and the bound is checked inside the write task immediately before the native write
+starts, so a task scheduled after the bound has passed starts no write. The native write itself
+cannot be interrupted: when the bound passes first, `Error.deadlineExpired` is reported while the
+write continues in the background and retains the carrier's socket and TLS session until it
+finishes, so a caller must not treat the carrier as released or free it; `Takeover.close` refuses
+while that write is still running. A TLS write also observes the bound at each phase boundary and
+stops queuing new plaintext once it has passed. Every write takes the carrier's one write
+reservation before any native I/O: a write while another write or a close reservation holds the
+carrier is refused with `Error.sendFailed` rather than interleaving. -/
+structure Takeover.WriteControls where
+  /-- The relative bound on this write's wait. `none` waits with no bound. -/
+  deadline : Option Std.Time.Millisecond.Offset := none
+  /-- The absolute monotonic instant this write's wait must end by, `none` for no absolute
+  bound. -/
+  deadlineAt : Option Nat := none
+
+/-- Read one raw increment from a taken-over carrier through the exchange's own carrier read.
+`config` is the carrier configuration the read uses, with the caller's cancellation handle in
+place of the configured one; `deadlineAt` is the absolute monotonic instant the read must finish
+by, `none` without a bound. -/
+private partial def readTakeover (takeover : Takeover) (config : Config)
+    (deadlineAt : Option Nat) (fuel : Nat) :
     IO (Except Error (Option ByteArray)) := do
   if fuel = 0 then
     pure (.error (.receiveFailed "the carrier made no read progress"))
@@ -997,40 +1238,227 @@ private partial def readTakeover (takeover : Takeover) (fuel : Nat) :
     let observed ←
       match takeover.connection.tls with
       | none =>
-          receiveRaw takeover.connection.socket takeover.connection.config none
+          receiveRaw takeover.connection.socket config deadlineAt
       | some session =>
-          readTlsPlaintext takeover.connection.socket session takeover.connection.config none
+          readTlsPlaintext takeover.connection.socket session config deadlineAt
             takeover.connection.inputEnded 4096
     match observed with
     | .error error => pure (.error error)
     | .ok (.data bytes) =>
         if bytes.isEmpty then
-          readTakeover takeover (fuel - 1)
+          readTakeover takeover config deadlineAt (fuel - 1)
         else
           pure (.ok (some bytes))
     | .ok .endOfInput => pure (.ok none)
     | .ok (.signal .cancel) => pure (.error .cancelled)
     | .ok (.signal .deadline) => pure (.error .deadlineExpired)
 
-/-- Read raw bytes from a taken-over carrier. `none` is the peer's clean end of input. -/
+/-- Read raw bytes from a taken-over carrier. `none` is the peer's clean end of input. The read
+uses the carrier's configured cancellation handle and has no bound of its own. -/
 def Takeover.read? (takeover : Takeover) : IO (Except Error (Option ByteArray)) :=
-  readTakeover takeover 4096
+  readTakeover takeover takeover.connection.config none 4096
+
+/-- Read raw bytes from a taken-over carrier under the caller's controls. `none` is the peer's
+clean end of input; an expired bound is `Error.deadlineExpired` and a signalled handle is
+`Error.cancelled`, both observed at the parked socket read rather than folding into an end of
+input. A relative `deadline` is measured once for this call, and an absolute `deadlineAt` names the
+same kind of instant the exchange's own deadline uses; when both are supplied the earlier applies,
+and an already-expired bound is refused before any read starts. Every internal retry uses the one
+absolute instant, so a short or empty read does not restart the bound. -/
+def Takeover.readWith? (takeover : Takeover) (controls : Takeover.ReadControls := {}) :
+    IO (Except Error (Option ByteArray)) := do
+  let deadlineAt := earliestDeadline
+    (instantFromNow (← IO.monoMsNow) controls.deadline) controls.deadlineAt
+  if ← deadlineReached deadlineAt then
+    return .error .deadlineExpired
+  readTakeover takeover { takeover.connection.config with cancel := controls.cancel }
+    deadlineAt 4096
 
 /-- Write raw bytes over a taken-over carrier, through the same plain-socket or TLS write the
-exchange used. -/
-def Takeover.write (takeover : Takeover) (bytes : ByteArray) : IO (Except Error Unit) :=
+exchange used. `deadlineAt` is the absolute monotonic instant an in-flight TLS write observes at
+its phase boundaries, so it stops queuing new plaintext once the bound has passed; a plain socket
+write has no such boundary. -/
+private def writeTakeover (takeover : Takeover) (deadlineAt : Option Nat)
+    (bytes : ByteArray) : IO (Except Error Unit) :=
   match takeover.connection.tls with
   | none => sendBytes takeover.connection.socket #[bytes]
   | some session =>
-      writeTls takeover.connection.socket session takeover.connection.config none
+      writeTls takeover.connection.socket session takeover.connection.config deadlineAt
         takeover.state takeover.connection.inputEnded bytes 0 4096
 
+/-- Reserve the carrier for one native write under its mutex. A write is admitted only while no
+other write holds the carrier and no close has reserved it; the refusal is typed `sendFailed` and
+happens before any hook or native I/O. -/
+private def Connection.claimWrite (connection : Connection) : IO (Except Error Unit) :=
+  connection.state.atomically do
+    let state ← get
+    match state.activity with
+    | .idle =>
+        set { state with activity := .writing }
+        return .ok ()
+    | .writing =>
+        return .error (.sendFailed "another carrier write is still running")
+    | .closing | .closed =>
+        return .error (.sendFailed "the carrier is closing, so no write may start")
+
+/-- Release one write reservation. Called only when the write that holds it has actually
+completed, so a caller whose bounded wait expired earlier does not free the carrier under the
+still-running native write. -/
+private def Connection.releaseWrite (connection : Connection) : IO Unit :=
+  connection.state.atomically do
+    let state ← get
+    match state.activity with
+    | .writing => set { state with activity := .idle }
+    | _ => pure ()
+
+/-- Run one admitted write, releasing its reservation when the operation itself exits, whether it
+returns, fails, or throws. The reservation is not released by the caller's wait, so a bounded
+write that outlives its deadline keeps the carrier to itself until it actually returns. -/
+private def reservedWrite (connection : Connection) (operation : IO (Except Error Unit)) :
+    IO (Except Error Unit) := do
+  try
+    let result ← operation
+    connection.releaseWrite
+    pure result
+  catch error => do
+    connection.releaseWrite
+    throw error
+
+/-- Admit and run one native carrier write under an optional absolute wait bound. Admission is one
+decision under the carrier's mutex, so a concurrent write or a write after a close reservation is
+refused with `Error.sendFailed` before any hook or native I/O. With a bound, the write runs in its
+own task against the bound's selector; the task owns the reservation and releases it only when it
+exits, so the typed deadline result leaves the carrier reserved until the native write finishes. A
+task that cannot be started releases the reservation in the caller, because no write is running to
+own it; an exception after the task started leaves the reservation to that task rather than
+releasing it under a write that is still using the carrier. -/
+private def writeReserved (connection : Connection)
+    (gate : Option InternalTesting.WriteGate) (deadlineAt : Option Nat)
+    (operation : IO (Except Error Unit)) : IO (Except Error Unit) := do
+  -- The gate runs while the reservation is held and before the write begins, so a test can hold
+  -- the native operation without replacing it.
+  let gated : IO (Except Error Unit) := do
+    match gate with
+    | some gate => gate.beforeWrite
+    | none => pure ()
+    operation
+  match ← connection.claimWrite with
+  | .error error => pure (.error error)
+  | .ok () =>
+      match deadlineAt with
+      | none => reservedWrite connection gated
+      | some instant => do
+          let task? ←
+            try
+              if instant ≤ (← IO.monoMsNow) then do
+                connection.releaseWrite
+                pure (none : Option (Task (Except IO.Error (Except Error Unit))))
+              else
+                pure (some (← IO.asTask (reservedWrite connection gated)))
+            catch error => do
+              -- No task was created, so this caller still owns the reservation.
+              connection.releaseWrite
+              throw error
+          match task? with
+          | none => pure (.error .deadlineExpired)
+          | some task => do
+              let attempt : Selectable (Except IO.Error (Except Error Unit)) :=
+                { selector := taskSelector task, cont := fun result => pure result }
+              let timeoutSelector ← setupTimeoutSelector instant
+              let timeout : Selectable (Except IO.Error (Except Error Unit)) :=
+                { selector := timeoutSelector
+                  cont := fun () => pure (.ok (.error .deadlineExpired)) }
+              match ← Async.block (Selectable.one #[attempt, timeout]) with
+              | .error error => throw error
+              | .ok result =>
+                  if instant ≤ (← IO.monoMsNow) then
+                    pure (.error .deadlineExpired)
+                  else
+                    pure result
+
+/-- Write raw bytes over a taken-over carrier, through the same plain-socket or TLS write the
+exchange used. The write takes the carrier's one write reservation and waits with no bound, so a
+write while another write or a close reservation holds the carrier is refused with
+`Error.sendFailed` instead of interleaving. This legacy path reads no write hooks. -/
+def Takeover.write (takeover : Takeover) (bytes : ByteArray) : IO (Except Error Unit) :=
+  writeReserved takeover.connection takeover.writeGate none
+    (writeTakeover takeover none bytes)
+
+/-- Write raw bytes over a taken-over carrier under the caller's controls, through the same
+plain-socket or TLS write the exchange used. `deadline` is a relative bound measured once from the
+moment this call starts; `deadlineAt` is an absolute monotonic instant, and when both are supplied
+the earlier applies. When the bound passes first the typed `Error.deadlineExpired` is reported. The
+check is repeated inside the write task immediately before the native write starts, so a task the
+scheduler only runs after the bound has passed starts no write. The native write cannot be
+interrupted: a write that outlasts the bound continues in the background and retains the carrier's
+socket and TLS session until it finishes, exactly as a carrier-setup connect that outlasts its
+bound does, so a deadline result does not mean the carrier is released or safe to close; the
+write's reservation stays held until it actually returns, and `Takeover.close` reports a deferred
+close rather than freeing the carrier under it. A write while another write or a close reservation
+holds the carrier is refused with `Error.sendFailed` before any hook or native I/O. A TLS write
+also stops queuing new plaintext once the bound has passed. -/
+def Takeover.writeWith? (takeover : Takeover) (bytes : ByteArray)
+    (controls : Takeover.WriteControls := {}) : IO (Except Error Unit) := do
+  let deadlineAt := earliestDeadline
+    (instantFromNow (← IO.monoMsNow) controls.deadline) controls.deadlineAt
+  let operation : IO (Except Error Unit) := do
+    if ← deadlineReached deadlineAt then
+      return .error .deadlineExpired
+    match takeover.writeHooks with
+    | some hooks => hooks.write bytes
+    | none => writeTakeover takeover deadlineAt bytes
+  writeReserved takeover.connection takeover.writeGate deadlineAt operation
+
+namespace InternalTesting
+
+/-- Attach deterministic write hooks to a takeover so `Takeover.writeWith?` races the supplied
+write instead of touching the carrier. The takeover's other operations, including `Takeover.write`
+and `Takeover.close`, still act on its real carrier, so this is a seam for a bounded-write check
+rather than a substitute for a carrier. -/
+def takeoverWithWriteHooks (takeover : Takeover) (hooks : WriteHooks) : Takeover :=
+  { takeover with writeHooks := some hooks }
+
+/-- Attach a deterministic write gate to a takeover. Every write that reserves the carrier runs
+`beforeWrite` after the reservation and before the real native write, so a test can hold a write
+inside its reservation and release it on its own signal; the write itself still reaches the real
+carrier. The takeover's other operations, including the reads and `Takeover.close`, are
+unchanged. -/
+def takeoverWithWriteGate (takeover : Takeover) (gate : WriteGate) : Takeover :=
+  { takeover with writeGate := some gate }
+
+/-- Attach a deterministic pre-release hook to a takeover so its first reserving `Takeover.close`
+runs the hook after the reservation and immediately before the real teardown. The takeover's other
+operations, including `Takeover.write` and the reads, still act on its real carrier, so this is a
+seam for observing a close already in progress rather than a substitute for a carrier. -/
+def takeoverWithCloseHooks (takeover : Takeover) (hooks : CloseHooks) : Takeover :=
+  { takeover with closeHooks := some hooks }
+
+end InternalTesting
+
 /-- Close the taken-over carrier once, releasing the exchange's claim and returning the carrier's
-close note. Repeated calls leave an already-closed carrier alone. -/
+close note. The close reserves the carrier in the same atomic decision as write admission: while a
+write still holds it, nothing is freed, closed, or released, and the call reports that refusal as
+a typed `.sendFailed` close note. That refusal is retryable, because nothing was reserved: once
+the write returns, a later close is admitted and tears the carrier down. Once a close is reserved
+it is sticky: a teardown failure is retained in the carrier's close note, and every later close
+reports that stored note instead of running the teardown again. A later close that another caller's
+reserved teardown is still running waits for that teardown's terminal result and then reports the
+stored note, so it never reports a note that is not final; a caller that bounds this wait sees its
+own bound expire rather than an early success. Repeated calls after a completed close return the
+stored note at once. -/
 def Takeover.close (takeover : Takeover) : IO (Option Error) := do
-  closeConnection takeover.connection
-  takeover.connection.releaseClaim
-  takeover.connection.closeNote.get
+  match ← takeover.connection.claimClose with
+  | .refused error => pure (some error)
+  | .owned => do
+      if let some hooks := takeover.closeHooks then
+        hooks.beforeRelease
+      releaseCarrier takeover.connection
+      takeover.connection.releaseClaim
+      takeover.connection.closeNote.get
+  | .already => do
+      takeover.connection.releaseClaim
+      takeover.connection.awaitClose
+      takeover.connection.closeNote.get
 
 /-- Take over the carrier of an exchange whose response switched protocols. Call it after the
 `Event.head` for the `101` and before any other `nextEvent`: the pending
@@ -1191,11 +1619,12 @@ private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
               | .error error => return .error error
               | .ok tls => do
                   let closeNote ← IO.mkRef (none : Option Error)
+                  let closeDone ← (IO.Promise.new : IO (IO.Promise Unit))
                   let state ← Std.Mutex.new ({} : CarrierState)
                   pure (.ok {
                     socket, tls, config
                     origin := Origin.ofRequest scheme request port
-                    inputEnded, closeNote, state })
+                    inputEnded, closeNote, closeDone, state })
 
 /-- Write an already-started exchange's request actions over the carrier and return the live
 exchange. The caller holds the carrier's exchange reservation and has heard no signal yet.

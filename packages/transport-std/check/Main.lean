@@ -32,13 +32,25 @@
   case above runs first and shows the same request-row parser and byte counter reporting a
   positive total.
 
+  The pooled close-wait case closes one acquired carrier twice through the public
+  `pooledCarrier`, with no request written. A test-only gate holds the first close after it
+  reserves the carrier; the second close's result is raced without a clock against the signal the
+  non-owner close emits before waiting, and must still be pending when that signal wins. Both
+  closes then report the same clean result, and the guard peer reports one accept, no request and
+  no bytes.
+
   Build the peer, then run from this package's directory:
     cc -O2 -std=c11 -Wall -Wextra -o peer/transport-std-peer peer/peer.c
     lake build
     lake exe transport-std-check
-  The peer path may be overridden by the first argument or by `TRANSPORT_STD_PEER`.
+  The peer path may be overridden by the first argument or by `TRANSPORT_STD_PEER`. The pooled
+  close-wait case runs alone with
+    lake exe transport-std-check --pool-close-wait peer/transport-std-peer
+  The close-regression cases run alone with
+    lake exe transport-std-check --close-regressions peer/transport-std-peer
 -/
 import TransportStd
+import TransportStd.Pool
 
 open Http
 open Http.Wire
@@ -372,30 +384,91 @@ def parseReport (rows : Array String) : PeerReport × Array String :=
     | _ => false
   ({ accepts, requests, chunks, bytes, ready, settled }, malformed)
 
+/-- The report peer's child type, shared by the peer and its stop/reap cleanup. -/
+abbrev ReportChild :=
+  IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .inherit }
+
 structure ReportPeer where
   port : Nat
-  child : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .inherit }
+  child : ReportChild
+
+/-- Stop and reap one report peer child, returning every cleanup failure. A kill error is benign
+only when `tryWait` shows the child already exited; a still-running child or a failed status check
+is returned, and `wait` is not called on the still-running child. When the status check itself
+fails, both the kill failure and the status-check failure are returned. A reap failure after a
+successful kill is returned as well. -/
+def stopReportChild (child : ReportChild) : IO (Array (String × String)) := do
+  let mut problems : Array (String × String) := #[]
+  let killError? ←
+    try
+      child.kill
+      pure (none : Option IO.Error)
+    catch error => pure (some error)
+  match killError? with
+  | none => do
+      try
+        let _ ← child.wait
+        pure ()
+      catch error => do
+        problems := problems.push
+          ("the report peer is reaped after a failed case", toString error)
+  | some error => do
+      let status : Except IO.Error (Option UInt32) ←
+        try
+          pure (.ok (← child.tryWait))
+        catch statusError => pure (.error statusError)
+      match status with
+      | .ok (some _) => pure ()
+      | .ok none => do
+          problems := problems.push
+            ("the report peer is stopped after a failed case", toString error)
+      | .error statusError => do
+          problems := problems.push
+            ("the report peer is stopped after a failed case", toString error)
+          problems := problems.push
+            ("the report peer's exit is checked after a failed case", toString statusError)
+  pure problems
+
+/-- Add a startup failure's report-peer cleanup diagnostics to its message. -/
+def reportStartupDetail (cleanup : Array (String × String)) (detail : String) : String :=
+  if cleanup.isEmpty then detail
+  else
+    s!"{detail}; cleanup: "
+      ++ String.intercalate "; " (cleanup.toList.map fun (check, reason) =>
+        s!"{check}: {reason}")
 
 def startReportPeer (executable mode : String) : IO ReportPeer := do
-  let child : IO.Process.Child { stdin := .piped, stdout := .piped, stderr := .inherit } ←
+  let child : ReportChild ←
     IO.Process.spawn {
       cmd := executable
       args := #[mode]
       stdin := .piped
       stdout := .piped
       stderr := .inherit }
-  let line ← readLineFrom child.stdout 128
-  let text := line.trimAscii.toString
-  let port? : Option Nat :=
-    if text.startsWith "PORT " then
-      (text.drop 5).toString.toNat?
-    else
-      none
-  match port? with
-  | some port => pure { port, child }
-  | none => do
-      try child.kill catch _ => pure ()
-      throw (IO.userError s!"the peer printed {reprStr text} instead of a port line")
+  let lineResult : Except IO.Error String ←
+    try
+      pure (.ok (← readLineFrom child.stdout 128))
+    catch error => pure (.error error)
+  match lineResult with
+  | .error readError => do
+      let cleanup ← stopReportChild child
+      throw (IO.userError
+        (reportStartupDetail cleanup
+          s!"the peer's port line could not be read: {readError}"))
+  | .ok line => do
+      let text := line.trimAscii.toString
+      let port? : Option Nat :=
+        if text.startsWith "PORT " then
+          (text.drop 5).toString.toNat?
+        else
+          none
+      match port? with
+      | some port => pure { port, child }
+      | none => do
+          let cleanup ← stopReportChild child
+          throw (IO.userError
+            (reportStartupDetail cleanup
+              s!"the peer printed {reprStr text} instead of a port line"))
 
 /-- Read the rest of the peer's report after the rows already consumed, and its exit status. A
 guard peer waits for a request that must never arrive, so it is released only once the driver's
@@ -440,7 +513,9 @@ def withReportPeer (failures : Failures) (executable mode : String)
       try body peer
       catch e => do
         fail failures "the carrier case completes" (toString e)
-        try peer.child.kill catch _ => pure ()
+        let cleanup ← stopReportChild peer.child
+        for (check, detail) in cleanup do
+          fail failures check detail
         pure false
     pure result
   catch e => do
@@ -1515,6 +1590,210 @@ def checkStartRacingClose (executable : String) : IO Bool :=
           ok := (← checkWinningRequestBytes failures overlapBody.size report) && ok
           pure ok
 
+/-! ## Pooled close wait
+
+Two public `Carrier.close` calls act on one acquired carrier, and no exchange ever starts on it,
+so the peer sees the acquisition's accept and no request bytes. The first close reaches the seam's
+gate after it has reserved the carrier. The second close is started while the first is held there:
+its result is raced without a clock against the signal the non-owner close emits immediately
+before it waits, so that signal must arrive while the second close is still pending, not after it
+has reported the carrier's still-unfinished close note. -/
+
+section PoolCloseWait
+
+open Std.Async
+
+/-- A `Unit` signal that settles at most once. The hook that reports a wait and the check's
+cleanup can both try to settle it, so a losing selector observer always finishes and the same
+promise is never resolved twice. -/
+structure OneShot where
+  /-- The underlying one-shot promise. -/
+  promise : IO.Promise Unit
+  /-- Whether the promise was already resolved, guarded by the mutex. -/
+  resolved : Std.Mutex Bool
+
+/-- A fresh unresolved signal. -/
+def OneShot.new : IO OneShot := do
+  let promise ← IO.Promise.new
+  let resolved ← Std.Mutex.new false
+  pure { promise, resolved }
+
+/-- Settle the signal, at most once. A later call is a no-op; only the call that flips the
+guarded flag resolves the promise. -/
+def OneShot.resolve (signal : OneShot) : IO Unit := do
+  let winner ← signal.resolved.atomically do
+    let already ← get
+    if already then
+      return false
+    else do
+      set true
+      return true
+  if winner then signal.promise.resolve ()
+
+/-- The signal's result task, so a check can await it or select on it. -/
+def OneShot.result! (signal : OneShot) : Task Unit :=
+  signal.promise.result!
+
+/-- A selector that resolves with `task`'s result once it finishes. Its `unregisterFn` does
+nothing: this selector owns only the observation, so a race that ends some other way leaves the
+task running. -/
+private def taskSelector {α : Type} (task : Task α) : Selector α where
+  tryFn := do
+    if ← IO.hasFinished task then
+      return some task.get
+    else
+      return none
+  registerFn waiter := do
+    discard <| BaseIO.mapTask (fun result =>
+      let lose := pure ()
+      let win promise := promise.resolve (.ok result)
+      waiter.race lose win) task
+  unregisterFn := pure ()
+
+/-- One acquired carrier, closed twice through the public pooled carrier. The first close is held
+inside the seam's pre-release gate with the second close task launched while the gate is held, and
+the second close's result is raced against the signal its wait emits: the signal must win while
+the close is still pending. Releasing the gate requires both closes to return the same clean
+result, and the guard peer must report one accept with no request and no bytes. -/
+def checkPoolCloseWait (executable : String) : IO Bool :=
+  runCase "pool close: a second close waits for the first to finish" fun failures =>
+    withReportPeer failures executable "guard" fun peer => do
+      let request : Request := {
+        method := .get
+        url := {
+          scheme := "http", host := "127.0.0.1", port := some peer.port,
+          path := "/pool-close-wait" } }
+      let carrier : Http.Session.Pool.Carrier Connection Error := pooledCarrier {}
+      match ← carrier.acquire request with
+      | .error error => do
+          fail failures "the pooled carrier opens without starting an exchange"
+            (toString error)
+          abandonCarrierCase
+      | .ok connection => do
+          let mut ok := true
+          let hookEntered ← OneShot.new
+          let hookRelease ← OneShot.new
+          let waitSignal ← OneShot.new
+          let hooks : InternalTesting.ConnectionCloseHooks := {
+            beforeRelease := do
+              hookEntered.resolve
+              let _ ← IO.wait hookRelease.result!
+              pure ()
+            onWait := waitSignal.resolve }
+          let gated := InternalTesting.connectionWithCloseHooks connection hooks
+          let first ← IO.asTask (do carrier.close gated)
+          let mut second : Option (Task (Except IO.Error (Option Error))) := none
+          let mut gateEntered := false
+          try
+            let ownerAttempt : Selectable (Option (Except IO.Error (Option Error))) :=
+              { selector := taskSelector first
+                cont := fun result => pure (some result) }
+            let ownerGate : Selectable (Option (Except IO.Error (Option Error))) :=
+              { selector := taskSelector hookEntered.result!
+                cont := fun () => pure none }
+            match ← Async.block (Selectable.one #[ownerAttempt, ownerGate]) with
+            | none => do
+                gateEntered := true
+                let secondTask ← IO.asTask (do carrier.close gated)
+                second := some secondTask
+                let attempt : Selectable (Option (Except IO.Error (Option Error))) :=
+                  { selector := taskSelector secondTask
+                    cont := fun result => pure (some result) }
+                let signal : Selectable (Option (Except IO.Error (Option Error))) :=
+                  { selector := taskSelector waitSignal.result!
+                    cont := fun () => pure none }
+                match ← Async.block (Selectable.one #[attempt, signal]) with
+                | none => do
+                    let secondFinished ← IO.hasFinished secondTask
+                    ok := (← checkTrue failures
+                      "the second public close is still pending while the first close holds the carrier"
+                      (!secondFinished)) && ok
+                | some (.ok result) => do
+                    waitSignal.resolve
+                    fail failures
+                      "the second public close is still pending while the first close holds the carrier"
+                      s!"it returned {repr result} without waiting"
+                    ok := false
+                | some (.error error) => do
+                    waitSignal.resolve
+                    fail failures
+                      "the second public close is still pending while the first close holds the carrier"
+                      s!"it raised {toString error} without waiting"
+                    ok := false
+            | some (.ok result) => do
+                hookEntered.resolve
+                fail failures "the first public close reaches the seam's pre-release gate"
+                  s!"it returned {repr result} without reaching the gate"
+                ok := false
+            | some (.error error) => do
+                hookEntered.resolve
+                fail failures "the first public close reaches the seam's pre-release gate"
+                  s!"it raised {toString error} before reaching the gate"
+                ok := false
+          catch error => do
+            hookEntered.resolve
+            waitSignal.resolve
+            fail failures "the pooled close wait completes" s!"it raised {error}"
+            ok := false
+          finally
+            hookRelease.resolve
+          let firstOutcome ← IO.wait first
+          let secondOutcome? ←
+            match second with
+            | none => pure none
+            | some secondTask => do
+                let outcome ← IO.wait secondTask
+                pure (some outcome)
+          if !gateEntered then do
+            -- The reserving close never reached the gate, so the carrier may still hold an open
+            -- socket whose EOF the guard peer needs. Release the original unhooked carrier, then
+            -- stop or reap the peer; cleanup errors are recorded but are not close assertions.
+            try
+              match ← carrier.close connection with
+              | none => pure ()
+              | some error => do
+                  fail failures "the setup-failure cleanup closes the carrier"
+                    (toString error)
+            catch error => do
+              fail failures "the setup-failure cleanup closes the carrier" (toString error)
+            let cleanup ← stopReportChild peer.child
+            for (check, detail) in cleanup do
+              fail failures check detail
+            pure false
+          else do
+            let (report, malformed, exitCode) ← finishReportPeer peer true
+            match firstOutcome with
+            | .error taskError => do
+                fail failures "the first public close completes" (toString taskError)
+                ok := false
+            | .ok result => do
+                ok := (← checkEq failures "the first public close reports a clean result"
+                  (none : Option Error) result) && ok
+            match secondOutcome? with
+            | none => do
+                fail failures "the second public close completes" "its task was never started"
+                ok := false
+            | some (.error taskError) => do
+                fail failures "the second public close completes" (toString taskError)
+                ok := false
+            | some (.ok result) => do
+                ok := (← checkEq failures "the second public close reports a clean result"
+                  (none : Option Error) result) && ok
+            let identical ←
+              match firstOutcome, secondOutcome? with
+              | .ok firstNote, some (.ok secondNote) =>
+                  checkEq failures "both public closes report the same result"
+                    firstNote secondNote
+              | _, _ => pure false
+            ok := identical && ok
+            ok := (← checkPeerReport failures report malformed exitCode #[1] #[]) && ok
+            ok := (← checkTrue failures "the peer saw no request" report.requests.isEmpty) && ok
+            ok := (← checkEq failures "the accepted carrier received no bytes"
+              #[(1, 0)] report.bytes) && ok
+            pure ok
+
+end PoolCloseWait
+
 /-! ## Terminal typed failure
 
 A receive failure ends the exchange: the same exchange reports the typed failure once, and the
@@ -1609,7 +1888,35 @@ def checkUnrenderableRequestRefused : IO Bool :=
 
 /-! ## Entry point -/
 
-def run (args : List String) : IO UInt32 := do
+/-- Run only the pooled close-wait case against the guard peer, so the focused route does not run
+the rest of the check suite. -/
+def runPoolCloseWait (peerExecutable : String) : IO UInt32 := do
+  if !(← System.FilePath.pathExists peerExecutable) then do
+    IO.println s!"FAIL peer: the loopback peer executable is missing at {peerExecutable}"
+    IO.println
+      s!"     build it with: cc -O2 -std=c11 -Wall -Wextra -o {peerExecutable} peer/peer.c"
+    pure 1
+  else do
+    let ok ← checkPoolCloseWait peerExecutable
+    pure (if ok then 0 else 1)
+
+/-- Run exactly the three close-regression cases against the guard peers, so the focused route
+does not run the rest of the check suite. -/
+def runCloseRegressions (peerExecutable : String) : IO UInt32 := do
+  if !(← System.FilePath.pathExists peerExecutable) then do
+    IO.println s!"FAIL peer: the loopback peer executable is missing at {peerExecutable}"
+    IO.println
+      s!"     build it with: cc -O2 -std=c11 -Wall -Wextra -o {peerExecutable} peer/peer.c"
+    pure 1
+  else do
+    let mut ok := true
+    ok := (← checkStartRacingClose peerExecutable) && ok
+    ok := (← checkCloseHeaderRefusesReuse peerExecutable) && ok
+    ok := (← checkCloseDelimitedRefusesReuse peerExecutable) && ok
+    pure (if ok then 0 else 1)
+
+/-- Run every case, taking the peer path from the first argument or `TRANSPORT_STD_PEER`. -/
+def runAll (args : List String) : IO UInt32 := do
   let peerExecutable ←
     match args with
     | executable :: _ => pure executable
@@ -1644,6 +1951,23 @@ def run (args : List String) : IO UInt32 := do
     ok := (← checkStartRacingClose peerExecutable) && ok
     ok := (← checkTerminalReceiveFailure peerExecutable) && ok
     pure (if ok then 0 else 1)
+
+/-- The focused `--pool-close-wait` or `--close-regressions` route, or the full suite. -/
+def run (args : List String) : IO UInt32 := do
+  match args with
+  | "--pool-close-wait" :: rest =>
+      match rest with
+      | [peerExecutable] => runPoolCloseWait peerExecutable
+      | _ => do
+          IO.println "usage: transport-std-check --pool-close-wait <peer-executable>"
+          pure 1
+  | "--close-regressions" :: rest =>
+      match rest with
+      | [peerExecutable] => runCloseRegressions peerExecutable
+      | _ => do
+          IO.println "usage: transport-std-check --close-regressions <peer-executable>"
+          pure 1
+  | _ => runAll args
 
 end StdCheck
 

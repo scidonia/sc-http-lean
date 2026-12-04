@@ -567,6 +567,10 @@ def runWebsocketChild (label : String) (case : LeanIn.Runtime.Executor 256 → I
 /-- Run only the WebSocket clean-close case. -/
 def runWebsocketCloseCase : IO UInt32 :=
   runWebsocketChild "websocket-close" SuiteWebSocket.closeCase
+/-- Run only the existing engine takeover raw-read compatibility case. -/
+def runEngineTakeoverCase : IO UInt32 :=
+  runWebsocketChild "engine-switch-takeover" SuiteEngine.switchTakeoverCase
+
 
 end SuiteMain
 
@@ -574,6 +578,21 @@ def main (args : List String) : IO UInt32 :=
   match args with
   | ["--deadline-case", kind, portText] => SuiteMain.runDeadlineChild kind portText
   | ["--websocket-close-case"] => SuiteMain.runWebsocketCloseCase
+  | ["--engine-takeover-case"] => SuiteMain.runEngineTakeoverCase
+  | ["--websocket-std-case", name] => do
+    try
+      let ok ← SuiteWebSocket.runStdCase name
+      pure (if ok then 0 else 1)
+    catch error => do
+      IO.println s!"FAIL {name}: {error}"
+      pure 1
+  | ["--websocket-std-raw", name] => do
+    try
+      let ok ← SuiteWebSocket.runStdCase name
+      pure (if ok then 0 else 1)
+    catch error => do
+      IO.println s!"FAIL {name}: {error}"
+      pure 1
   | ["--pool4-case"] => do
     try
       let ok ← SuiteMain.runPool4

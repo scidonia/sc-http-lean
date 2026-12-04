@@ -1,0 +1,150 @@
+# websocket-std
+
+An RFC 6455 client over the `TransportStd` HTTP carrier. The package owns the connection: it
+resolves, connects, performs the HTTP upgrade, and hands the still-open carrier to the frame layer.
+It opens no socket and drives no TLS session of its own. An upgraded carrier remains owned by this
+client; it is never pooled.
+
+## Connecting
+
+`WebSocketStd.connect config url` accepts a `ws://` or `wss://` URL and returns a
+`WebSocketStd.Client`. `ws` maps to the transport's `http` and `wss` to its verified `https`, so the
+caller supplies only a URL and a configuration — never a stream or socket.
+
+The upgrade request is written by `TransportStd.Connection.start`. The client accepts only a
+validated `101`: HTTP/1.1, one `Upgrade: websocket` field, one `Connection` field carrying the
+`Upgrade` token, and one `Sec-WebSocket-Accept` matching the request's key, with any selected
+subprotocol echoed exactly. `TransportStd.Exchange.takeover?` then transfers the carrier, and the
+bytes already read after the response head become the client's first input, so no frame byte read
+during the upgrade is lost.
+
+TLS is the carrier's. For `wss`, the shared `sc_tls` session verifies the peer against the platform
+trust store plus an optional caller CA file (`Config.transport.tlsCaFile`), always with hostname
+verification; verification cannot be disabled here. A TLS failure stays a
+`WebSocketStd.Error.transport` carrying the transport's own TLS cause (an untrusted chain, a
+hostname mismatch, a truncated stream). It is distinct from `Error.protocol`, which reports an
+HTTP/WebSocket upgrade refusal: a failed status, a malformed field, a bad accept value, or a
+response that does not switch protocols. The carrier's `transport.deadline` bounds the connect and
+the upgrade exchange; it does not survive the takeover.
+
+## Using a client
+
+```lean
+import WebSocketStd
+
+open WebSocketStd
+
+def example : IO Unit := do
+  let config : Config := {
+    transport := { tlsCaFile := some "/etc/ssl/certs/example-ca.pem" }
+    subprotocol := some "chat"
+    readDeadline := some (Std.Time.Millisecond.Offset.ofNat 30000)
+    closeTimeout := some (Std.Time.Millisecond.Offset.ofNat 5000) }
+  match ← connect config "wss://example.com/chat" with
+  | .error error => IO.eprintln s!"connect failed: {error}"
+  | .ok client => do
+      match ← sendText client "hello" with
+      | .error error => IO.eprintln s!"send failed: {error}"
+      | .ok () => pure ()
+      match ← receive? client with
+      | .ok (some (.text value)) => IO.println s!"text: {value}"
+      | .ok (some (.binary value)) => IO.println s!"binary: {value.size} bytes"
+      | .ok (some (.close code reason)) =>
+          IO.println s!"peer closed: {code} {reason}"
+      | .ok none => IO.println "carrier ended cleanly"
+      | .error error => IO.eprintln s!"receive failed: {error}"
+      match ← close client with
+      | .error error => IO.eprintln s!"close failed: {error}"
+      | .ok () => pure ()
+```
+
+`sendText` writes one masked text frame and `sendBinary` one masked binary frame. An application
+send is admitted only while the client has not committed a close and no other application send is
+in flight; otherwise it returns `Error.busy` before encoding the frame or touching the carrier, and
+the client's state and carrier are left unchanged. A client whose frame layer has ended without
+either of those active admissions instead returns the typed closed transport failure
+`.transport (.receiveFailed "the websocket client is closed")`. A send is allowed while an ordinary
+receive is in flight. `receive?` returns one application message or close observation:
+
+- `.text value` — a complete text message, validated as UTF-8 over the whole joined payload.
+- `.binary value` — a complete binary message, reassembled byte for byte.
+- `.close code reason` — the peer's Close frame. `receive?` answers it, echoes a Close, and
+  releases the carrier; subsequent calls report `.ok none`.
+- `.ok none` — the carrier ended cleanly before any Close frame.
+- `.error` — a typed failure. The client is ended and the carrier is released once, and the
+  failure is reported once. If a native write still holds the carrier, the release is refused and
+  deferred rather than freeing the carrier under the writer, so the carrier's socket and TLS
+  session stay retained until that writer returns. A later `close` retries that pre-teardown
+  writer-busy refusal once the writer completes; a teardown that had already been reserved is
+  instead sticky and is reported, not retried.
+
+Fragmented messages are sequenced and reassembled in order, with a continuation only after an
+initial text or binary frame. A ping is answered with a pong and a pong is consumed, in both the
+receive and close paths. `Config.maxMessageBytes` (default 1 MiB) bounds the reassembled message and
+`Config.maxMessageFragments` (default 65536) bounds its fragment count; both are judged from each
+frame's header before its payload is awaited, and an exceeded bound is `Error.messageLimit` or
+`Error.fragmentLimit`. A frame that breaks the message sequence is `Error.protocol`. One receive
+may be in flight at a time; a second is `Error.busy` and leaves the carrier to the first. An
+application send is admitted only while no other application send is in flight and the close
+handshake has not committed, and `close` commits only when no application read or write is active.
+Each refusal is `Error.busy` with nothing encoded, written, or reserved. A receive or send refused
+because another such operation is in progress can be retried once it finishes; a send refused
+because `close` has committed cannot proceed on that client.
+
+## Deadlines and closing
+
+`Config.readDeadline` bounds each carrier read after the takeover, measured from the moment that
+read starts. It is not an exchange-wide budget, so time between reads does not count. An expired
+read is surfaced as `Error.transport TransportStd.Error.deadlineExpired`.
+
+`Config.closeTimeout` defaults to 5 seconds and is a single total budget for the close operation,
+measured once when `close` starts. The Close frame write, every pong, every read waiting for the
+peer's answering Close, and the final TLS `close_notify`/socket write-half shutdown all draw on
+that same absolute budget without restarting it. A read is bounded by the shorter of the remaining
+budget and `readDeadline`; a write and the final teardown wait are bounded by the remaining budget.
+`none` waits with no total bound.
+
+`close` commits the handshake in the same atomic admission decision as the application sends before
+it writes its first Close frame. It commits only when no application read or write is active and no
+other close has committed; otherwise it returns `Error.busy` without writing, reserving, releasing,
+or ending anything, so the caller can retry once the active operation finishes. Once committed, an
+application send returns `Error.busy` before encoding or touching the carrier, while the Close frame
+and any pong the handshake writes remain allowed. A close handshake begun on a live client reports
+success only after the peer's answering Close has been observed and the carrier release completed.
+Once the frame layer has already ended, `close` skips the live handshake and requires no peer
+Close: it returns success if the carrier is already released (a clean end-of-stream), or when this
+call's own release attempt completes cleanly under its fresh budget. A receive failure may leave
+the release for a later `close` once a live writer returns; otherwise the typed deferred,
+deadline, or stored result is reported. It does not re-enter the handshake. A release refused
+because a native writer still holds the carrier is retryable once that writer returns;
+a teardown that was reserved and then failed is sticky, and a later `close` reports its
+stored typed note rather than running the teardown again.
+
+The bounded close and pong writes go through `TransportStd.Takeover.writeWith?`, whose deadline
+bounds the caller's wait and returns `TransportStd.Error.deadlineExpired` as a value. A native write
+cannot be interrupted: a write that outlasts its bound may continue in the background and retains
+the carrier's socket and TLS session until it finishes. `Takeover.close` refuses to tear down the
+carrier while that writer is still running; the client does not release the carrier under it. A
+deadline result therefore does not mean the carrier is released or safe to write over again.
+If the total deadline expires during final teardown, `close` returns a typed
+`Error.transport TransportStd.Error.deadlineExpired` while the teardown task continues uncancelled.
+The carrier and TLS session may therefore remain retained briefly after the deadline result; they
+are not freed under the live teardown.
+
+`Std.Async` exposes no close operation for a client socket (issue #14), so the client cannot eagerly
+close its underlying socket when a deadline expires or an operation fails. Releasing the carrier is
+a TLS `close_notify` and a socket write-half shutdown where those apply; the handle itself is left
+to runtime finalization, not reclaimed by a call. The same limitation is why a refused upgrade
+response whose exchange cannot be drained retires its reservation only through transport
+finalization, and why a caller that abandons a client without closing it does not eagerly release
+the socket.
+
+## Failures
+
+`WebSocketStd.Error` keeps the transport's class visible: `.transport` wraps `TransportStd.Error`
+(TLS, resolve, connect, send, receive, deadline, cancellation), `.protocol` is an RFC 6455 or
+upgrade violation, `.messageLimit` and `.fragmentLimit` are the configured bounds, `.busy` is the
+local admission refusal for a conflicting receive, application send, or committed close, and
+`.cleanupFailed` carries the failure that ended the operation together with the transport failure
+from releasing the carrier, keeping both causes. Predicates such as `isProtocol`, `isTransport`,
+`isDeadlineExpired`, and `isCancelled` read through that compound.

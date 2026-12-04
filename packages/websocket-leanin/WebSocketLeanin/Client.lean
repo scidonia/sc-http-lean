@@ -8,11 +8,12 @@
 
   Every read and write after the handoff is the `Takeover`'s, so the caller's `Controls` still
   own the read's stop token and relative bound. Frames are decoded by the shared
-  `Http.WebSocket` codec; this module owns the message layer: fragmentation sequencing, a message
-  bound and a fragment count — the latter also bounding empty fragments — judged from each frame's
-  header before its payload is decoded or even awaited, reads accumulated as chunks and copied
-  once, exactly one frame's length, when that frame is ready, UTF-8 validation over the joined
-  text, ping-to-pong, and the close handshake.
+  `Http.WebSocket` codec, and the pure message layer is `Http.WebSocket.Message`: input
+  accumulation, fragmentation sequencing, the message and fragment bounds — the latter also
+  bounding empty fragments — judged from each frame's header before its payload is decoded or
+  even awaited, UTF-8 validation over the joined text, and the reassembly that completes a
+  message. This module owns the carrier-facing part: ping-to-pong, the one-read admission, the
+  close handshake, and the transport and protocol error channel.
 
   The module also exposes test-only seams, which are not supported public API and which no
   production path may call: `WebSocketLeanin.InternalTesting.clientFromTakeover` builds a client
@@ -24,6 +25,7 @@
 import Http.Value
 import Http.WebSocket.Frame
 import Http.WebSocket.Handshake
+import Http.WebSocket.Message
 import LeanIn.Net.WebSocket.Crypto
 import Std.Sync.Mutex
 import TransportLeanin
@@ -37,31 +39,13 @@ open Http
 /-- This package's carved error channel. -/
 abbrev EA := LeanIn.Task.EAsync Error
 
-/-- One application message or close observation. A close's `code` is the peer's wire code when
-it sent one. -/
-inductive Message where
-  /-- A complete text message, already validated as UTF-8. -/
-  | text (value : String)
-  /-- A complete binary message. -/
-  | binary (value : ByteArray)
-  /-- The peer's close frame, with its status code and reason when present. -/
-  | close (code : Option Nat) (reason : String)
-deriving BEq
+/-- One application message or close observation, from the shared pure message layer. A close's
+`code` is the peer's wire code when it sent one. -/
+abbrev Message := Http.WebSocket.Message
 
 private structure State where
-  /-- Bytes already read from the carrier that do not yet form one complete frame, in arrival
-  order. A read appends its own chunk, and a complete frame is copied out of the front of the
-  queue, so many small reads and coalesced frames cost one copy per frame instead of one growth
-  copy per read. -/
-  pending : Array ByteArray := #[]
-  /-- The first chunk that still holds an unconsumed octet. Chunks before it have been consumed,
-  and their slots are dropped when the queue is compacted. -/
-  head : Nat := 0
-  /-- How many octets of `pending[head]` have been consumed; later chunks are untouched. -/
-  offset : Nat := 0
-  /-- The total unconsumed octets in the queue, so a frame's completeness is judged without
-  summing. -/
-  pendingBytes : Nat := 0
+  /-- Bytes already read from the carrier that do not yet form one complete frame. -/
+  pending : Http.WebSocket.Message.Pending := {}
   /-- A receive owns the admission bit. -/
   reading : Bool := false
   /-- The frame layer ended: this side has closed, the carrier has ended, or a failure ended the
@@ -73,24 +57,16 @@ private structure State where
   closed : Bool := false
   /-- The peer's close frame was observed. -/
   peerClosed : Bool := false
-  /-- The opcode of the fragmented message being collected, when one is. -/
-  fragmented : Option Http.WebSocket.Opcode := none
-  /-- The fragments collected so far, in arrival order. An empty fragment payload is not stored:
-  it contributes no octet to the joined message. -/
-  fragments : Array ByteArray := #[]
-  /-- The total payload octets already collected for the fragmented message. -/
-  fragmentBytes : Nat := 0
-  /-- The data frames collected for the fragmented message, counting the initial non-final frame
-  and every continuation including an empty one. -/
-  fragmentCount : Nat := 0
+  /-- The fragmented message being collected, if one is. -/
+  reassembly : Http.WebSocket.Message.Reassembly := {}
 
 /-- A WebSocket client over one taken-over HTTP carrier. -/
 structure Client where
   private mk ::
   private takeover : TransportLeanin.Takeover
   private state : Std.Mutex State
-  private maxMessage : Nat
-  private maxFragments : Nat
+  /-- The message byte and fragment-count bounds. -/
+  private bounds : Http.WebSocket.Message.Bounds
 
 /-! ## Small lifts and state transitions -/
 
@@ -106,53 +82,25 @@ private def liftTransport {α : Type} (action : TransportLeanin.EA α) : EA α :
 private def readState (client : Client) : IO State := client.state.atomically do
   return (← get)
 
-/-- Consume exactly `count` unconsumed octets, advancing `head` and `offset` past them. The
-remaining chunks stay where they are, so consuming a frame never copies the queue's unconsumed
-tail. A drained queue drops its descriptors, and a long queue is compacted only once at least half
-its slots are dead, so dropping descriptors stays amortized linear in the chunks read. -/
+/-- Consume exactly `count` octets of the leading frame from the pending queue. The queue's own
+`consume` advances past them and compacts amortized, so consuming a frame never copies the
+unconsumed tail. -/
 private def consumePending (client : Client) (count : Nat) : IO Unit :=
   client.state.atomically do
     let state ← get
-    let mut index := state.head
-    let mut skip := state.offset
-    let mut remaining := count
-    while remaining > 0 && index < state.pending.size do
-      let chunk := state.pending[index]!
-      let available := chunk.size - skip
-      if remaining < available then
-        skip := skip + remaining
-        remaining := 0
-      else
-        remaining := remaining - available
-        index := index + 1
-        skip := 0
-    let pendingBytes := state.pendingBytes - count
-    if index >= state.pending.size then
-      set { state with pending := #[], head := 0, offset := 0, pendingBytes }
-    else if index >= 32 && index * 2 >= state.pending.size then
-      set { state with
-        pending := state.pending.extract index state.pending.size
-        head := 0
-        offset := skip
-        pendingBytes }
-    else
-      set { state with head := index, offset := skip, pendingBytes }
+    set { state with pending := state.pending.consume count }
 
 private def appendPending (client : Client) (bytes : ByteArray) : IO Unit :=
   client.state.atomically do
     let state ← get
-    if bytes.isEmpty then
-      pure ()
-    else
-      set { state with
-        pending := state.pending.push bytes
-        pendingBytes := state.pendingBytes + bytes.size }
+    set { state with pending := state.pending.append bytes }
 
-private def setFragments (client : Client) (fragmented : Option Http.WebSocket.Opcode)
-    (fragments : Array ByteArray) (total : Nat) (count : Nat) : IO Unit :=
+/-- Replace the fragmented-message state the shared message layer returned. -/
+private def setReassembly (client : Client)
+    (reassembly : Http.WebSocket.Message.Reassembly) : IO Unit :=
   client.state.atomically do
     let state ← get
-    set { state with fragmented, fragments, fragmentBytes := total, fragmentCount := count }
+    set { state with reassembly }
 
 /-- Record that the frame layer ended: this side closed, the carrier ended, or a failure ended
 the client. -/
@@ -170,12 +118,7 @@ private def markClosed (client : Client) : IO Unit :=
 private def markFailed (client : Client) : IO Unit :=
   client.state.atomically do
     let state ← get
-    set { state with
-      ended := true
-      fragmented := none
-      fragments := #[]
-      fragmentBytes := 0
-      fragmentCount := 0 }
+    set { state with ended := true, reassembly := {} }
 
 private def admitRead (client : Client) : IO (Except Error Bool) :=
   client.state.atomically do
@@ -226,143 +169,6 @@ private def failWith {α : Type} (client : Client) (error : Error) : EA α := do
 private def failProtocol {α : Type} (client : Client) (message : String) : EA α :=
   failWith client (.protocol message)
 
-/-- The accumulated input chunks joined in one linear pass. Empty input is empty, and a single
-chunk is returned as it is, so the common one-read exchange copies nothing here; input split
-across many reads is copied once, when a whole frame is ready, rather than once per chunk. -/
-private def joinChunks (chunks : Array ByteArray) : ByteArray :=
-  if chunks.isEmpty then ByteArray.empty
-  else if chunks.size == 1 then chunks[0]!
-  else Id.run do
-    let total := chunks.foldl (fun acc chunk => acc + chunk.size) 0
-    let mut joined : Array UInt8 := Array.mkEmpty total
-    for chunk in chunks do
-      for i in [0:chunk.size] do
-        joined := joined.push chunk[i]!
-    return ByteArray.mk joined
-
-/-- Copy the first `needed` unconsumed octets of the pending queue, or `none` while fewer have
-arrived. The copy starts at the queue's active position and never exceeds the requested extent,
-so a header is judged without copying a frame's payload or the queue's tail. -/
-private def queuePrefix (state : State) (needed : Nat) : Option ByteArray := Id.run do
-  let mut out : Array UInt8 := Array.mkEmpty needed
-  let mut index := state.head
-  let mut skip := state.offset
-  while out.size < needed && index < state.pending.size do
-    let chunk := state.pending[index]!
-    index := index + 1
-    let start := skip
-    skip := 0
-    let count := min (chunk.size - start) (needed - out.size)
-    for i in [0:count] do
-      out := out.push chunk[start + i]!
-  return if out.size == needed then some (ByteArray.mk out) else none
-
-/-- The header octets of the leading frame, once its length field is complete.
-
-The header is the two fixed octets followed by the 2- or 8-octet extended length; the payload
-starts after it. Decoding exactly this prefix with the shared codec applies every header rule —
-the reserved bits, the opcode, the mask bit, control-frame fragmentation and length forms, and the
-canonical length form — without slicing a payload, so a header can be judged while a complete
-frame's payload has not arrived. -/
-private def headerPrefix? (state : State) : Option ByteArray :=
-  match queuePrefix state 2 with
-  | none => none
-  | some fixed =>
-      let length7 := fixed.get! 1 &&& 0x7F
-      if length7.toNat < 126 then
-        some fixed
-      else if length7.toNat == 126 then
-        queuePrefix state 4
-      else
-        queuePrefix state 10
-
-/-- A frame header the shared decoder accepted: its FIN bit, opcode, and announced payload
-length. -/
-private structure Announcement where
-  fin : Bool
-  opcode : Http.WebSocket.Opcode
-  payloadLength : Nat
-
-/-- The FIN bit, opcode, and announced payload length of a frame header. The header is validated
-by `validatedAnnouncement?` before this is read, so these are the values the shared decoder
-accepted. -/
-private def announced? (header : ByteArray) : Option Announcement := Id.run do
-  if header.size < 2 then
-    return none
-  let opcode ←
-    match Http.WebSocket.Opcode.ofCode? (header.get! 0 &&& 0x0F) with
-    | some opcode => pure opcode
-    | none => return none
-  let fin := (header.get! 0 &&& 0x80) != 0
-  let length7 := header.get! 1 &&& 0x7F
-  if length7.toNat < 126 then
-    return some (Announcement.mk fin opcode length7.toNat)
-  if length7.toNat == 126 then
-    if header.size < 4 then
-      return none
-    return some (Announcement.mk fin opcode
-      ((header.get! 2).toNat <<< 8 ||| (header.get! 3).toNat))
-  if header.size < 10 then
-    return none
-  let mut length : Nat := 0
-  for i in [0:8] do
-    length := (length <<< 8) ||| (header.get! (2 + i)).toNat
-  return some (Announcement.mk fin opcode length)
-
-/-- The wire length of the leading frame once its header is complete. A server's frame is
-unmasked, and a masked frame is refused by the header preflight before this is used, so the
-header plus the announced payload is the frame's whole length. -/
-private def frameWireLength? (header : ByteArray) : Option Nat :=
-  match announced? header with
-  | some announcement => some (header.size + announcement.payloadLength)
-  | none => none
-
-/-- The leading frame's exact octets, copied from the queue's active position once the queue holds
-all of them. A frame contained in the active chunk is one slice of it; a frame spread over chunks
-is copied once into a buffer of exactly its own length, never the whole queue. -/
-private def frameBytes (state : State) (wireLength : Nat) : ByteArray :=
-  if state.head < state.pending.size
-      && state.pending[state.head]!.size - state.offset >= wireLength then
-    (state.pending[state.head]!).extract state.offset (state.offset + wireLength)
-  else Id.run do
-    let mut out : Array UInt8 := Array.mkEmpty wireLength
-    let mut index := state.head
-    let mut skip := state.offset
-    while out.size < wireLength && index < state.pending.size do
-      let chunk := state.pending[index]!
-      index := index + 1
-      let start := skip
-      skip := 0
-      let count := min (chunk.size - start) (wireLength - out.size)
-      for i in [0:count] do
-        out := out.push chunk[start + i]!
-    return ByteArray.mk out
-
-/-- The leading frame's exact bytes once the accumulated input holds all of it. -/
-private def readyFrame? (state : State) : Option ByteArray :=
-  match headerPrefix? state with
-  | none => none
-  | some header =>
-      match frameWireLength? header with
-      | none => none
-      | some wireLength =>
-          if state.pendingBytes < wireLength then none
-          else some (frameBytes state wireLength)
-
-/-- Add one fragment payload to the collected array unless it is empty. An empty fragment still
-counts against the fragment bound, but contributes no octet and needs no slot of its own. -/
-private def retainFragment (fragments : Array ByteArray) (piece : ByteArray) :
-    Array ByteArray :=
-  if piece.size == 0 then fragments else fragments.push piece
-
-/-- Refuse `payload` as a protocol failure unless it is valid UTF-8. A text message is validated
-over its whole joined payload, so this runs once a text message is complete rather than on each
-fragment. -/
-private def validateText (client : Client) (payload : ByteArray) : EA Unit :=
-  match String.fromUTF8? payload with
-  | some _ => pure ()
-  | none => failProtocol client "a text message is not valid UTF-8"
-
 /-! ## Sending one client frame -/
 
 private def describeFrameError : Http.WebSocket.FrameError → String
@@ -384,95 +190,17 @@ private def sendFrame (client : Client) (frame : Http.WebSocket.Frame) : EA Unit
     let cleanup ← releaseCarrier client
     throw (withCleanup error cleanup)
 
+/-- Map the shared message layer's refusal onto this client's error channel. A protocol refusal
+ends the carrier like any other protocol failure; a bound refusal stays a terminal bound failure
+rather than becoming a protocol one. -/
+private def failRefusal {α : Type} (client : Client)
+    (refusal : Http.WebSocket.Message.Refusal) : EA α :=
+  match refusal with
+  | .protocol message => failProtocol client message
+  | .messageLimit bound => failWith client (.messageLimit bound)
+  | .fragmentLimit bound => failWith client (.fragmentLimit bound)
+
 /-! ## Receiving and reassembly -/
-
-/-- Validate header octets with the shared codec. The extent is the part of the header already
-assembled; every rule those octets settle is refused here, and the uncertainty the codec still
-has — the frame's payload — is left to the full decode. -/
-private def validateHeaderOctets (client : Client) (state : State) (extent : Nat) : EA Unit := do
-  match queuePrefix state extent with
-  | some probe =>
-      match Http.WebSocket.decode probe with
-      | .error error => failProtocol client (describeFrameError error)
-      | .ok _ => pure ()
-  | none => pure ()
-
-/-- Validate the leading frame's header with the shared codec and report what it announces. A
-malformed header is refused before any bound is measured, so a protocol failure keeps precedence
-over a bound failure. Only header octets are assembled and probed — the first octet alone, then
-the two fixed octets with their length field — so no mask key or payload octet reaches the codec
-and the announced length is judged before any of the frame's payload has arrived. A 7-bit length
-of zero is the one header whose exact two octets are already a complete frame, so it is judged
-from its first octet and its second octet's mask bit instead, keeping the whole-frame decode
-behind the bound checks. -/
-private def validatedAnnouncement? (client : Client) (state : State) :
-    EA (Option Announcement) := do
-  -- Judge whatever prefix of the header is already held, so a rule the leading octets settle is
-  -- refused before a read waits for the rest of the header. The probe stops at the header's end:
-  -- a complete short frame's payload must not be decoded here, or its payload octets would decide
-  -- a protocol failure before the announced length is measured.
-  match queuePrefix state 2 with
-  | none =>
-      if state.pendingBytes > 0 then
-        validateHeaderOctets client state 1
-  | some fixed =>
-      let length7 := fixed.get! 1 &&& 0x7F
-      if length7.toNat == 0 then do
-        validateHeaderOctets client state 1
-        if (fixed.get! 1 &&& 0x80) != 0 then
-          failProtocol client (describeFrameError .maskedFrame)
-      else
-        let probeLength :=
-          if length7.toNat < 126 then 2
-          else if length7.toNat == 126 then min state.pendingBytes 4
-          else min state.pendingBytes 10
-        validateHeaderOctets client state probeLength
-  match headerPrefix? state with
-  | none => pure none
-  | some header => pure (announced? header)
-
-/-- Why the message layer refuses this data frame before it is decoded, or `none` when the frame
-may be applied. A continuation needs a fragmented message, and a new data frame cannot interrupt
-one; control frames interleave and are not part of a message's sequence. -/
-private def sequenceRefusal? (state : State) (opcode : Http.WebSocket.Opcode) :
-    Option String :=
-  match opcode with
-  | .text | .binary =>
-      match state.fragmented with
-      | some _ => some "a new data frame arrived during fragmentation"
-      | none => none
-  | .continuation =>
-      match state.fragmented with
-      | none => some "a continuation frame has no message"
-      | some _ => none
-  | .close | .ping | .pong => none
-
-/-- Why a data frame's announced header cannot join the message being collected, judged from the
-header alone: the byte bound first, then the fragment count, matching the order a full frame is
-checked in. A frame starting a message is measured from zero; a continuation adds to the octets
-and frames already collected, so empty continuations count too. A data frame that arrives inside
-another fragmented message is a sequencing failure, not a bound one, and is not measured here. -/
-private def boundRefusal? (client : Client) (state : State) (header : Announcement) :
-    Option Error :=
-  match header.opcode with
-  | .continuation =>
-      match state.fragmented with
-      | none => none
-      | some _ =>
-          if state.fragmentBytes + header.payloadLength > client.maxMessage then
-            some (.messageLimit client.maxMessage)
-          else if state.fragmentCount + 1 > client.maxFragments then
-            some (.fragmentLimit client.maxFragments)
-          else none
-  | .text | .binary =>
-      if state.fragmented.isSome then
-        none
-      else if header.payloadLength > client.maxMessage then
-        some (.messageLimit client.maxMessage)
-      else if !header.fin && 1 > client.maxFragments then
-        some (.fragmentLimit client.maxFragments)
-      else none
-  | .close | .ping | .pong => none
 
 mutual
 
@@ -487,16 +215,17 @@ private partial def pump (client : Client) : EA (Option Message) := do
   let state ← liftIO (readState client)
   if state.ended then
     return none
-  match ← validatedAnnouncement? client state with
-  | some header => do
-      match sequenceRefusal? state header.opcode with
+  match state.pending.announcement? with
+  | .error error => failProtocol client (describeFrameError error)
+  | .ok (some header) => do
+      match Http.WebSocket.Message.sequenceRefusal? state.reassembly header.opcode with
       | some message => failProtocol client message
       | none =>
-          match boundRefusal? client state header with
-          | some error => failWith client error
+          match Http.WebSocket.Message.boundRefusal? client.bounds state.reassembly header with
+          | some refusal => failRefusal client refusal
           | none => pure ()
-  | none => pure ()
-  match readyFrame? state with
+  | .ok none => pure ()
+  match state.pending.readyFrame? with
   | none => readMore client
   | some bytes =>
       match Http.WebSocket.decode bytes with
@@ -522,7 +251,7 @@ private partial def readMore (client : Client) : EA (Option Message) := do
       pump client
   | none => do
       let state ← liftIO (readState client)
-      if state.fragmented.isSome || state.pendingBytes > 0 then
+      if state.reassembly.fragmented.isSome || state.pending.bytes > 0 then
         failWith client (.transport (.receiveFailed "the carrier ended inside a message"))
       else do
         liftIO (markEnded client false)
@@ -548,68 +277,14 @@ private partial def handleFrame (client : Client) (state : State)
           match ← releaseCarrier client with
           | some cause => throw (.transport cause)
           | none => pure (some (.close info.code info.reason))
-  | .text =>
-      match state.fragmented with
-      | some _ => failProtocol client "a new data frame arrived during fragmentation"
-      | none =>
-          if frame.fin then
-            if frame.payload.size > client.maxMessage then
-              failWith client (.messageLimit client.maxMessage)
-            else
-              match String.fromUTF8? frame.payload with
-              | some text => pure (some (.text text))
-              | none => failProtocol client "a text message is not valid UTF-8"
-          else
-            if frame.payload.size > client.maxMessage then
-              failWith client (.messageLimit client.maxMessage)
-            else if 1 > client.maxFragments then
-              failWith client (.fragmentLimit client.maxFragments)
-            else do
-              liftIO (setFragments client (some .text) (retainFragment #[] frame.payload)
-                frame.payload.size 1)
-              pump client
-  | .binary =>
-      match state.fragmented with
-      | some _ => failProtocol client "a new data frame arrived during fragmentation"
-      | none =>
-          if frame.fin then
-            if frame.payload.size > client.maxMessage then
-              failWith client (.messageLimit client.maxMessage)
-            else
-              pure (some (.binary frame.payload))
-          else
-            if frame.payload.size > client.maxMessage then
-              failWith client (.messageLimit client.maxMessage)
-            else if 1 > client.maxFragments then
-              failWith client (.fragmentLimit client.maxFragments)
-            else do
-              liftIO (setFragments client (some .binary) (retainFragment #[] frame.payload)
-                frame.payload.size 1)
-              pump client
-  | .continuation =>
-      match state.fragmented with
-      | none => failProtocol client "a continuation frame has no message"
-      | some opcode =>
-          let total := state.fragmentBytes + frame.payload.size
-          let count := state.fragmentCount + 1
-          if total > client.maxMessage then
-            failWith client (.messageLimit client.maxMessage)
-          else if count > client.maxFragments then
-            failWith client (.fragmentLimit client.maxFragments)
-          else if frame.fin then
-            let fragments := retainFragment state.fragments frame.payload
-            let joined := joinChunks fragments
-            liftIO (setFragments client none #[] 0 0)
-            if opcode == .text then
-              match String.fromUTF8? joined with
-              | some text => pure (some (.text text))
-              | none => failProtocol client "a text message is not valid UTF-8"
-            else
-              pure (some (.binary joined))
-          else do
-            liftIO (setFragments client (some opcode)
-              (retainFragment state.fragments frame.payload) total count)
-            pump client
+  | .text | .binary | .continuation =>
+      match Http.WebSocket.Message.step client.bounds state.reassembly frame with
+      | .error refusal => failRefusal client refusal
+      | .ok (reassembly, message?) => do
+          liftIO (setReassembly client reassembly)
+          match message? with
+          | some message => pure (some message)
+          | none => pump client
 
 end
 
@@ -631,18 +306,19 @@ private partial def awaitClose (client : Client) : EA Unit := do
   if state.ended then
     pure ()
   else do
-    match ← validatedAnnouncement? client state with
-    | some header => do
+    match state.pending.announcement? with
+    | .error error => failProtocol client (describeFrameError error)
+    | .ok (some header) => do
         if !header.opcode.isControl then
-          match sequenceRefusal? state header.opcode with
+          match Http.WebSocket.Message.sequenceRefusal? state.reassembly header.opcode with
           | some message => failProtocol client message
           | none =>
-              match boundRefusal? client state header with
-              | some error => failWith client error
+              match Http.WebSocket.Message.boundRefusal? client.bounds state.reassembly header with
+              | some refusal => failRefusal client refusal
               | none => pure ()
         else pure ()
-    | none => pure ()
-    match readyFrame? state with
+    | .ok none => pure ()
+    match state.pending.readyFrame? with
     | none => readMoreClose client
     | some bytes =>
         match Http.WebSocket.decode bytes with
@@ -662,41 +338,12 @@ private partial def awaitClose (client : Client) : EA Unit := do
                 sendFrame client { fin := true, opcode := .pong, payload := frame.payload }
                 awaitClose client
             | .pong => awaitClose client
-            | .text | .binary =>
-                if frame.fin then do
-                  if frame.opcode == .text then
-                    validateText client frame.payload
-                  liftIO (setFragments client none #[] 0 0)
-                  awaitClose client
-                else do
-                  let fragments :=
-                    if frame.opcode == .text then retainFragment #[] frame.payload
-                    else #[]
-                  liftIO (setFragments client (some frame.opcode) fragments
-                    frame.payload.size 1)
-                  awaitClose client
-            | .continuation =>
-                let total := state.fragmentBytes + frame.payload.size
-                let count := state.fragmentCount + 1
-                match state.fragmented with
-                | some .text =>
-                    if frame.fin then do
-                      validateText client (joinChunks
-                        (retainFragment state.fragments frame.payload))
-                      liftIO (setFragments client none #[] 0 0)
-                      awaitClose client
-                    else do
-                      liftIO (setFragments client (some .text)
-                        (retainFragment state.fragments frame.payload) total count)
-                      awaitClose client
-                | some opcode =>
-                    if frame.fin then do
-                      liftIO (setFragments client none #[] 0 0)
-                      awaitClose client
-                    else do
-                      liftIO (setFragments client (some opcode) state.fragments total count)
-                      awaitClose client
-                | none => failProtocol client "a continuation frame has no message"
+            | .text | .binary | .continuation =>
+                match Http.WebSocket.Message.advance client.bounds state.reassembly frame with
+                | .error refusal => failRefusal client refusal
+                | .ok reassembly => do
+                    liftIO (setReassembly client reassembly)
+                    awaitClose client
         | .ok .incomplete => readMoreClose client
 
 /-- One carrier read while waiting for the peer's close. End of carrier before the close frame is
@@ -777,12 +424,16 @@ private def failUpgrade {α : Type} (stream : TransportLeanin.Stream) (error : E
 and the configured message and fragment limits apply. This is the one construction path `connect`
 and the test seam share. -/
 private def fromTakeover (takeover : TransportLeanin.Takeover) (config : Config) : EA Client := do
-  let state ← liftIO (Std.Mutex.new ({
-    pending := if takeover.prefetched.isEmpty then #[] else #[takeover.prefetched]
-    head := 0
-    offset := 0
-    pendingBytes := takeover.prefetched.size } : State))
-  pure ⟨takeover, state, config.maxMessageBytes, config.maxMessageFragments⟩
+  let pending : Http.WebSocket.Message.Pending :=
+    if takeover.prefetched.isEmpty then {}
+    else
+      { chunks := #[takeover.prefetched],
+        bytes := takeover.prefetched.size }
+  let state ← liftIO (Std.Mutex.new ({ pending } : State))
+  let bounds : Http.WebSocket.Message.Bounds :=
+    { maxMessageBytes := config.maxMessageBytes,
+      maxMessageFragments := config.maxMessageFragments }
+  pure ⟨takeover, state, bounds⟩
 
 /-- Connect to `url`, complete a validated upgrade, and take over its carrier.
 
