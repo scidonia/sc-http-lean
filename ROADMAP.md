@@ -82,6 +82,39 @@ the full suite is re-gated at every wave boundary.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "The per-request bound must reach the generic session transport adapter and be observed through the adapter checks; add Http/Session/Pool.lean and both adapter check files to B1's ownership.",
+      "changes": [
+        {
+          "item": "B1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Http/Session.lean",
+            "Http/Session/Transport.lean",
+            "Http/Wire",
+            "packages/transport-std/TransportStd/Pool.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "tests/session/Check.lean",
+            "tests/wire/Check.lean"
+          ],
+          "to": [
+            "Http/Session.lean",
+            "Http/Session/Transport.lean",
+            "Http/Session/Pool.lean",
+            "Http/Wire",
+            "packages/transport-std/TransportStd/Pool.lean",
+            "packages/transport-std/check/Main.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/transport-leanin/check/Main.lean",
+            "tests/session/Check.lean",
+            "tests/wire/Check.lean"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/client-completion",
@@ -124,9 +157,12 @@ the full suite is re-gated at every wave boundary.
       "ownedPaths": [
         "Http/Session.lean",
         "Http/Session/Transport.lean",
+        "Http/Session/Pool.lean",
         "Http/Wire",
         "packages/transport-std/TransportStd/Pool.lean",
+        "packages/transport-std/check/Main.lean",
         "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/transport-leanin/check/Main.lean",
         "tests/session/Check.lean",
         "tests/wire/Check.lean"
       ],
