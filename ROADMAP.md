@@ -49,6 +49,17 @@ the user asks. The final pull request to `main` is not authorized by this roadma
 | T2 | Type an already-closed socket's release | S | Standard | build-first |
 | M1 | Document the non-module import constraint | S | Focused | build-first |
 
+## Deferred
+
+- **LeanIn v0.7.0 migration** — postponed by the user: v0.7.0 has done some
+  things not entirely right, so revisit at 0.8.0 rather than pin it now. The
+  spike against the settled `v0.7.0` tag (`a4a58bf`) passed all three targets
+  (227/0 transport, 10/10 bounded, 233/0 WebSocket, suite 144/0/3 GAP) with a
+  one-line build fix, a default-context loop driver in the check harness, the
+  nanosecond harness clock, and a real fix in the pooled carrier. The snapshot
+  of those changes and the recipe live outside the repository at
+  `~/.omp/agent/requests/leanin-070-spike/`; issue #50 stays open.
+
 ## Sequencing
 
 B1 and S1 land serially on `Http.Session.lean`; C1 and O1 share
