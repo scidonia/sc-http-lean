@@ -92,14 +92,32 @@ private def sourceBodyFraming (request : Request) (source : BodySource) :
       | none => pure ()
       pure #[String.toUTF8 "Transfer-Encoding: chunked"]
 
+/-- The `Host` authority a request head writes for `url`: `Url.authorityHost url.host` with the
+decimal port appended only when the URL carries one. `renderRequestHead` computes its `Host` value
+with this function, so a caller that reads it sees the value the head writes. It composes the
+written value rather than validating it: a control-bearing host text is still refused at
+`renderRequestHead`. -/
+def requestAuthority (url : Url) : String :=
+  Url.authorityHost url.host ++
+    (match url.port with
+     | some port => ":" ++ toString port
+     | none => "")
+
+/-- The origin-form target a request head writes for `url`: the path, `/` when the path is empty,
+followed by the query's own rendered text. `renderRequestHead` computes its request-line target
+with this function, so a caller that reads it sees the value the request line writes. It composes
+the written value rather than validating it: a target the renderer cannot write is still returned
+unchanged here and refused there. -/
+def requestTarget (url : Url) : String :=
+  (if url.path.isEmpty then "/" else url.path) ++ url.query.render
+
 /-- Render the request line, `Host`, the caller's pass-through fields, and the framing lines the
 body form supplies, then close the head with its connection field. -/
 private def renderHeadWithFraming (request : Request) (connection : ConnectionMode)
     (framing : Except WireError (Array ByteArray)) : Except WireError ByteArray := do
   if request.url.host.isEmpty then
     throw .emptyHost
-  let path := if request.url.path.isEmpty then "/" else request.url.path
-  let target := path ++ request.url.query.render
+  let target := requestTarget request.url
   if !target.startsWith "/" then
     throw (.invalidRequestTarget target)
   if target.toList.any (fun c => c == '#') then
@@ -108,10 +126,7 @@ private def renderHeadWithFraming (request : Request) (connection : ConnectionMo
     let n := c.toNat
     if n < 0x21 || n > 0x7E then
       throw (.invalidRequestTarget target)
-  let authority := Url.authorityHost request.url.host ++
-    (match request.url.port with
-     | some port => ":" ++ toString port
-     | none => "")
+  let authority := requestAuthority request.url
   match Header.of? "Host" authority with
   | .error error => throw (.invalidHeader error)
   | .ok _ => pure ()
@@ -188,11 +203,12 @@ that carries both a nonempty `body` and a `bodySource` with a typed failure befo
 no supported route reaches this renderer with both. A caller that invokes this renderer directly
 must supply at most one form; the renderer emits the source framing when a source is present.
 
-The `Host` authority derived from the URL uses `Url.authorityHost` to bracket colon-bearing host
-text, then appends the decimal port. It is validated through `Header.of? "Host"` before it is
-compared with a caller field or written, so a directly constructed `Url` whose host carries a
-field control character is refused with `.invalidHeader` rather than emitting a second field or
-message.
+The `Host` authority and the origin-form target are computed with `requestAuthority` and
+`requestTarget`, so a caller reading either accessor sees the value this renderer writes. The
+authority brackets colon-bearing host text with `Url.authorityHost`, then appends the decimal
+port; it is validated through `Header.of? "Host"` before it is compared with a caller field or
+written, so a directly constructed `Url` whose host carries a field control character is refused
+with `.invalidHeader` rather than emitting a second field or message.
 
 A field value is written from its octet carrier: each `Header.value` character leaves as the
 octet of its own code point, never as its UTF-8 encoding, so a value that arrived as a raw
@@ -211,21 +227,6 @@ def renderRequestHead (request : Request) (connection : ConnectionMode := .closi
   match request.bodySource with
   | some source => renderHeadWithFraming request connection (sourceBodyFraming request source)
   | none => renderHeadWithFraming request connection (wholeBodyFraming request)
-
-/-- The `Host` authority a request head writes for `url`: `Url.authorityHost url.host` with the
-decimal port appended only when the URL carries one. This composes the written value; it is not a
-validator, so a control-bearing host text is still refused at `renderRequestHead`. -/
-def requestAuthority (url : Url) : String :=
-  Url.authorityHost url.host ++
-    (match url.port with
-     | some port => ":" ++ toString port
-     | none => "")
-
-/-- The origin-form target a request head writes for `url`: the path, `/` when the path is empty,
-followed by the query's own rendered text. This composes the written value; it is not a validator,
-so a target that `renderRequestHead` would refuse is still returned unchanged here. -/
-def requestTarget (url : Url) : String :=
-  (if url.path.isEmpty then "/" else url.path) ++ url.query.render
 
 /-- Parse one response head and return it with the bytes after it. An input that ends inside the
 head is `.headIncomplete`; bytes that follow the head are returned as the remainder for the body

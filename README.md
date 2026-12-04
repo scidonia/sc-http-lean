@@ -39,6 +39,45 @@ mode that writes `Connection: Upgrade`.
 - The client does not yet negotiate compression: it does not send `Accept-Encoding` or decode
   compressed bodies.
 
+## Canonical request construction
+
+A caller that signs a request builds its canonical description from the public API. This package
+supplies the primitives and implements no signing scheme; S3 request signing is a non-goal.
+
+- `Http.Wire.requestAuthority url` is the exact `Host` value the request renderer writes: the
+  bracketed host text plus the decimal port when the URL carries one.
+  `Http.Wire.requestTarget url` is the exact origin-form target: the empty path as `/` followed
+  by the query's received or constructed spelling. `renderRequestHead` computes both through
+  these accessors, so a value read here is the value the head writes; the renderer still refuses
+  a target it cannot write as a request line.
+- `Request.headerValues request name` (and the `Response` counterpart) matches the field name
+  case-insensitively and returns every value in the order the message carried it, which is wire
+  order. RFC 9110 §§5.2–5.3 combines a list-valued field by appending those values in received
+  order, separated by a comma and a space. The definition of the field decides whether it is a
+  list: `Set-Cookie` and a singleton field are not combined. This package exposes the ordered
+  values rather than a combiner because it cannot tell a list-valued field from a singleton.
+- `Query.encodedPairs query` returns each pair with the spelling it has on the wire, in order.
+  A constructed pair is `(encodedName, some encodedValue)` because `Query.params` renders the
+  `=`. A received item is split at its first `=`: `flag` is `("flag", none)` while `flag=` is
+  `("flag", some "")`, so a signature input can distinguish an absent value from an explicit
+  empty one, and `a=b=c` is `("a", some "b=c")`. Percent escapes and `+` are kept exactly as
+  received.
+- `Header.of?` validates a name and a raw octet carrier. `Header.ofText?` encodes a UTF-8 text
+  value into that carrier and validates the bytes, and `Header.textValue?` decodes a carrier back
+  to text when it is valid UTF-8. A name or value that could inject a second field is refused
+  with a typed `HeaderError`.
+
+A builder whose literal pairs are already known valid can use the checked-construction pattern:
+`Header.ofValid` takes a proof that the name and value pass the same check, and `by decide`
+closes that proof in the kernel. Dynamic input still goes through `Header.of?` or
+`Header.ofText?`. The following definition is compiled by `tests/wire/Check.lean`:
+
+```lean
+def traceHeaders : Array Header :=
+  #[Header.ofValid "X-Trace" "kept" (by decide),
+    Header.ofValid "X-Mode" "raw" (by decide)]
+```
+
 ## Non-goals
 
 - S3 request signing.
