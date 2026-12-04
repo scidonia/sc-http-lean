@@ -14,7 +14,7 @@ module stays out of this target.
 -/
 
 package http where
-  version := v!"0.3.0"
+  version := v!"0.4.0"
   description := "A runtime-free HTTP/1.1 client for Lean 4."
   keywords := #["http", "http/1.1", "client"]
   license := "Apache-2.0"
