@@ -24,7 +24,9 @@ the user asks. The final pull request to `main` is not authorized by this roadma
   a usable checked-construction pattern) are exposed in one item with exact-relation checks.
 - **A whole buffered response needs a bound.** The identity body of a whole-body response is
   unbounded today; a default with a per-request override is the first safety slice, before
-  any streaming shape lands on the session.
+  any streaming shape lands on the session. The bound is enforced where the adapters accumulate
+  body pieces, so an oversized body is refused before it is joined; checking after the session
+  receives a complete `Response` would be too late.
 - **The body bound and the request-body-write observation are ordered, not parallel.**
   `Http.Session.lean` is the shared surface: the body bound lands first, then the exchange shape
   that observes a final response while the request body is still being written. The pooled
@@ -53,6 +55,35 @@ the full suite is re-gated at every wave boundary.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "B1 must enforce the whole-body bound where the body is accumulated (the adapter pools), not after the session receives the complete response; the listed Http/Wire/Limits.lean does not exist (Limits lives in Types.lean).",
+      "changes": [
+        {
+          "item": "B1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Http/Session.lean",
+            "Http/Wire/Limits.lean",
+            "tests/session/Check.lean"
+          ],
+          "to": [
+            "Http/Session.lean",
+            "Http/Session/Transport.lean",
+            "Http/Wire",
+            "packages/transport-std/TransportStd/Pool.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "tests/session/Check.lean",
+            "tests/wire/Check.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    }
+  ],
   "collector": "dag/client-completion",
   "base": "origin/main",
   "merge": "merge",
@@ -92,8 +123,12 @@ the full suite is re-gated at every wave boundary.
       "order": 1,
       "ownedPaths": [
         "Http/Session.lean",
-        "Http/Wire/Limits.lean",
-        "tests/session/Check.lean"
+        "Http/Session/Transport.lean",
+        "Http/Wire",
+        "packages/transport-std/TransportStd/Pool.lean",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "tests/session/Check.lean",
+        "tests/wire/Check.lean"
       ],
       "overlap": "serialize",
       "overlapNote": "Http/Session.lean is shared between B1 and S1",
