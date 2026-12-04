@@ -424,22 +424,29 @@ def render : Query → String
       (pairs.toList.map fun (k, v) => percentEncode k ++ "=" ++ percentEncode v)
   | .raw text => "?" ++ text
 
-/-- The query's pairs, encoded as they reach the wire and in the order the query carries them.
+/-- The query's pairs, spelled as they reach the wire and in the order the query carries them.
 `Query.empty` has no pairs, and neither has a received query whose text is empty, so `Query.raw ""`
 yields `#[]` although it still renders its `?`. `Query.params` yields each name and value
-percent-encoded exactly as `render` writes them. `Query.raw` is not decoded: its text is split on
-`&` and each item at its first `=`, keeping the spelling the message carried — percent escapes,
-`+`, and a missing `=` — and an item with no `=` has an empty value. -/
-def encodedPairs : Query → Array (String × String)
+percent-encoded exactly as `render` writes them, and every constructed pair is `some value`
+because `render` writes the `=`.
+
+`Query.raw` is not decoded: its text is split on `&` and each item at its first `=`, keeping the
+spelling the message carried — percent escapes, `+`, and additional `=`. The option records
+whether the item carried an `=`, which `flag` and `flag=` distinguish: an item with no `=` has no
+value and is reported as `none`, while an item with an explicit `=` is `some` of everything after
+it, including the empty text, so `flag=` is `("flag", some "")` and `a=b=c` is
+`("a", some "b=c")`. -/
+def encodedPairs : Query → Array (String × Option String)
   | .empty => #[]
-  | .params pairs => pairs.map fun (k, v) => (percentEncode k, percentEncode v)
+  | .params pairs => pairs.map fun (k, v) => (percentEncode k, some (percentEncode v))
   | .raw text =>
     if text.isEmpty then #[]
     else
       (text.splitOn "&").toArray.map fun item =>
         match item.splitOn "=" with
-        | [] => (item, "")
-        | name :: rest => (name, String.intercalate "=" rest)
+        | [] => (item, none)
+        | [name] => (name, none)
+        | name :: rest => (name, some (String.intercalate "=" rest))
 
 /-- Add one pair. An already-encoded query keeps its bytes and gains an encoded pair, which is
 what a page token on a signed link needs. -/
@@ -618,8 +625,9 @@ def header? (r : Request) (name : String) : Option String :=
   r.headers.findSome? fun h => if h.nameEq name then some h.value else none
 
 /-- Every value a header carries for `name`, matched case-insensitively and kept in the order the
-message carried them. Nothing is trimmed, decoded, or combined, so a repeated field stays as many
-values as it has field lines; `header?` returns only the first.
+message carried them. That is the wire order, which is also the order a canonical description
+consumes. Nothing is trimmed, decoded, or combined, so a repeated field stays as many values as it
+has field lines; `header?` returns only the first.
 
 Multiple values are combined for interpretation the way RFC 9110 §§5.2–5.3 describes: append them
 in received order separated by a comma and read the result as one field value. The canonical
