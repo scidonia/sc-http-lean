@@ -1,14 +1,14 @@
 # sc-http-lean
 
-This package is being built as a runtime-free HTTP/1.1 client foundation for Lean 4. Its design
-target is a library of HTTP values and wire codecs, a pure exchange engine, policy decisions, and
-adapters that carry exchanges over sockets owned by each runtime; this scaffold does not yet
-implement those capabilities.
+A runtime-free HTTP/1.1 client library for Lean 4: HTTP values and wire codecs, a pure
+exchange engine, retry and redirect policy, a session that applies those decisions, a pool
+that reuses connections, and adapters that carry exchanges over sockets owned by each
+runtime.
 
-The package is intended to be the home of `Http.Method`, `Http.Status`, `Http.Header`, `Http.Url`,
-`Http.Request`, `Http.Response`, and the stream type. `scidonia-cloud-lean` will depend on this
-package for its client rather than defining a second model. The planned HTTPS adapter will use
-TLS from `sc-tls-lean`, driving a `Tls.Session` over the socket it already owns.
+The package is the home of `Http.Method`, `Http.Status`, `Http.Header`, `Http.Url`,
+`Http.Request`, `Http.Response`, and the exchange stream types. `scidonia-cloud-lean`
+depends on it for its client rather than defining a second model. The HTTPS transports use
+TLS from `sc-tls-lean`, driving a `Tls.Session` over the socket they already own.
 
 ## Status
 
