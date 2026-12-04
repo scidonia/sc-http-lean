@@ -192,9 +192,12 @@ Run every command through the flake from the repository root.
 The adapter packages pin their native dependencies, and the suite requires those packages by
 path, so it inherits the same pins:
 
-- `sc_tls` is pinned to the `v0.1.0` release tag, so the delivered tree builds without a sibling
+- `sc_tls` is pinned to the `v0.3.0` release tag, so the delivered tree builds without a sibling
   checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep the
-  socket and feed the session.
+  socket and feed the session. `Session.shutdown` reports a typed `ShutdownOutcome`
+  (`queued`, `wantRead`, `wantWrite`, `refused`); the adapters treat `queued`/`want*` as the
+  close path and record `refused` as a record failure, because a session in the middle of a
+  write produces no `close_notify`.
 - `transport-leanin` and `websocket-leanin` pin LeanIn to the `v0.6.1` release tag
   (`c1f95f0`), which carries the C read-buffer growth fix across `alloc_cb` chunks.
   `LeanIn` `main` carries size-aware cancelable reads (`recvSized?`) but that fix is not
