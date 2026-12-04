@@ -9,6 +9,15 @@
   decides origin keying, the response framing and the reuse policy; for the buffered route this
   module only assembles the whole `Http.Response` the pool evaluates.
 
+  The legacy buffered `exchange` route is unbounded and keeps that behaviour. `exchangeBounded?`
+  is the bounded whole-response route: it assembles body pieces through
+  `Http.Wire.BodyAccumulator`, counts them as delivered (including content-encoded bytes, without
+  decoding), and refuses an over-limit body with `WireError.bodyTooLarge limit` before the piece
+  is retained or joined. `Http.Session.Pool.sendBounded` defaults the limit to
+  `Http.Wire.defaultMaxBodyBytes` (1 MiB, 1,048,576 octets) and refuses rather than falling back
+  to the unbounded route when this capability is absent. The incremental `exchangeStream` route
+  is unchanged.
+
   The optional `exchangeStream` operation is the pooled incremental route: the response head is
   available before the body, each pull is one `nextEvent`, and an abandoned stream drains and
   discards the remainder through a terminal event before the pool closes the carrier. A switched
@@ -23,6 +32,7 @@
   advertised surface.
 -/
 import Http.Session.Pool
+import Http.Wire.BodyAccumulator
 import TransportStd.Config
 import TransportStd.Error
 import TransportStd.Event
@@ -39,21 +49,25 @@ private def connectionErrorToError : ConnectionError → Error
   | .busy => .connectFailed "the connection was already carrying an exchange"
   | .notReusable detail => .connectFailed detail
 
-/-- Join body chunks in arrival order into the whole body the pool's reuse decision reads. -/
-private def joinBody (chunks : Array ByteArray) : ByteArray :=
-  chunks.foldl (fun body chunk => body ++ chunk) .empty
+/-- Carry one exchange over an open carrier and drain it to completion, assembling the body
+through a `BodyAccumulator`. The request uses the keep-alive rendering, so the adapter leaves a
+reusable carrier open; a response that ends the carrier is closed by the adapter at completion
+and reported by `Connection.reusable?` as the pool's veto.
 
-/-- Carry one exchange over an open carrier and drain it to completion. The request uses the
-keep-alive rendering, so the adapter leaves a reusable carrier open; a response that ends the
-carrier is closed by the adapter at completion and reported by `Connection.reusable?` as the
-pool's veto. -/
-private def exchangeOn (connection : Connection) (request : Request) :
-    IO (Except Error Response) := do
+A bounded accumulator refuses an over-limit piece before retaining it, and the drain then stops
+with the adapter's typed `WireError.bodyTooLarge limit` instead of joining the body; the pool
+closes the unfinished carrier. The legacy unbounded route uses `BodyAccumulator.unbounded` and is
+unchanged in behaviour. -/
+private def exchangeOnWithin (limit? : Option Nat) (connection : Connection)
+    (request : Request) : IO (Except Error Response) := do
   match ← Connection.start connection request .keepAlive with
   | .error error => pure (.error (connectionErrorToError error))
   | .ok exchange => do
       let mut head : Option Http.Wire.ResponseHead := none
-      let mut chunks : Array ByteArray := #[]
+      let mut body :=
+        match limit? with
+        | some limit => Http.Wire.BodyAccumulator.bounded limit
+        | none => Http.Wire.BodyAccumulator.unbounded
       let mut failed : Option Error := none
       let mut done := false
       while !done do
@@ -63,7 +77,12 @@ private def exchangeOn (connection : Connection) (request : Request) :
             done := true
         | .ok none => done := true
         | .ok (some (.head value)) => head := some value
-        | .ok (some (.body bytes)) => chunks := chunks.push bytes
+        | .ok (some (.body bytes)) =>
+            match body.add bytes with
+            | .error error => do
+                failed := some (.protocolFailed (.wire error))
+                done := true
+            | .ok next => body := next
         | .ok (some (.trailers _)) => pure ()
         | .ok (some .complete) => done := true
       match failed with
@@ -75,9 +94,14 @@ private def exchangeOn (connection : Connection) (request : Request) :
                 version := value.version
                 status := value.status
                 headers := value.headers
-                body := joinBody chunks })
+                body := body.body })
           | none =>
               pure (.error (.receiveFailed "the exchange completed without a response head"))
+
+/-- The legacy whole-response route: assemble without a body bound. -/
+private def exchangeOn (connection : Connection) (request : Request) :
+    IO (Except Error Response) :=
+  exchangeOnWithin none connection request
 
 /-- Read the response head of one exchange, leaving the exchange positioned at the first body
 piece. -/
@@ -184,6 +208,10 @@ it. -/
 def pooledCarrier (config : Config) : Http.Session.Pool.Carrier Connection Error where
   acquire := fun request => connect config request
   exchange := exchangeOn
+  exchangeBounded? := some fun limit connection request => do
+    match ← exchangeOnWithin (some limit) connection request with
+    | .error error => pure (.error (.error error))
+    | .ok response => pure (.ok response)
   exchangeStream := some exchangeStreamOn
   reusable? := fun connection => do
     pure (.ok (← Connection.reusable? connection))

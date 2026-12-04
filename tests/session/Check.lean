@@ -159,6 +159,301 @@ def checkDirectRun : IO Bool := do
   let outcome ← Http.Session.Session.run session request
   checkOutcome "run still returns the exact peer response in IO" expected outcome
 
+/-! ## Bounded whole-response route
+
+The bounded driver's fixtures are in-memory send functions: each records the limit the session
+handed it and the path it was asked to send, then answers from a fixed script. No socket, clock,
+randomness, or external service takes part, and the selected limit is observable exactly where the
+session passes it down. -/
+
+/-- One bounded attempt as the session made it: the selected limit and the path it sent. -/
+abbrev BoundedAttempt := Nat × String
+
+/-- A fixed response with `Content-Length` matching `body`. -/
+def bodyResponse (body : ByteArray) : IO Response := do
+  let contentLength ←
+    match Header.of? "Content-Length" (toString body.size) with
+    | .ok header => pure header
+    | .error error =>
+        throw (IO.userError s!"the body fixture's Content-Length is invalid: {reprStr error}")
+  pure { status := { code := 200 }, headers := #[contentLength], body }
+
+/-- A 302 whose `Location` the session resolves against the request URL. -/
+def redirectResponse (location : String) : IO Response := do
+  let locationHeader ←
+    match Header.of? "Location" location with
+    | .ok header => pure header
+    | .error error =>
+        throw (IO.userError s!"the redirect fixture's Location is invalid: {reprStr error}")
+  pure { status := { code := 302 }, headers := #[locationHeader] }
+
+/-- A GET against the fixture origin at `path`. -/
+def pathRequest (path : String) : IO Request := do
+  match Url.parse? s!"http://127.0.0.1:8080{path}" with
+  | some url => pure { method := .get, url }
+  | none => throw (IO.userError s!"the fixture URL for {path} is not representable")
+
+/-- The exact `Then` assertions for a bounded session failure: the typed body-too-large failure
+for `expectedLimit`, reached through the transport failure the adapter reported. -/
+def checkBoundedSessionFailure (label : String) (expectedLimit : Nat)
+    (outcome : Except (Http.Session.BoundedFailure (Http.Session.Failure Http.Wire.WireError))
+      Response) : IO Bool :=
+  match outcome with
+  | .error (.error (.transport (.bodyTooLarge actual))) => do
+      if actual == expectedLimit then do
+        IO.println s!"PASS {label}"
+        pure true
+      else do
+        reportFailure label
+          s!"expected bodyTooLarge {expectedLimit}, got bodyTooLarge {actual}"
+        pure false
+  | .error (.error (.transport error)) => do
+      reportFailure label
+        s!"expected bodyTooLarge {expectedLimit}, got the transport failure {reprStr error}"
+      pure false
+  | .error (.error (.unsupportedLocation value)) => do
+      reportFailure label s!"expected bodyTooLarge {expectedLimit}, got unsupportedLocation {value}"
+      pure false
+  | .error (.error .invalidRetryBudget) => do
+      reportFailure label s!"expected bodyTooLarge {expectedLimit}, got invalidRetryBudget"
+      pure false
+  | .error .cannotEnforceBodyBound => do
+      reportFailure label
+        s!"expected bodyTooLarge {expectedLimit}, got cannotEnforceBodyBound"
+      pure false
+  | .ok response => do
+      reportFailure label
+        s!"expected bodyTooLarge {expectedLimit}, got a {response.body.size}-octet response"
+      pure false
+
+/-- The `send` operation the bounded session must never call: reaching it is a failure of the
+route, so it reports through an exception instead of inventing a response. -/
+def forbiddenLegacySend : Request → IO (Except Http.Wire.WireError Response) :=
+  fun _ => throw (IO.userError "the bounded route called the legacy send")
+
+/-- S9's direct fixture: `/start` answers the redirect, the first `/next` attempt is a retryable
+`headIncomplete`, and the replay answers `bodyTooLarge` exactly when the session's limit is below
+the fixture's 33 octets. -/
+def scriptedRedirectSend (attempts : IO.Ref (Array BoundedAttempt))
+    (redirect finalResponse : Response) :
+    Nat → Request → IO (Except (Http.Session.BoundedFailure Http.Wire.WireError) Response) :=
+  fun limit request => do
+    let path := request.url.path
+    let prior ← attempts.get
+    attempts.set (prior.push (limit, path))
+    if path == "/start" then
+      pure (.ok redirect)
+    else if (prior.filter fun attempt => attempt.2 == "/next").isEmpty then
+      pure (.error (.error .headIncomplete))
+    else if limit < 33 then
+      pure (.error (.error (.bodyTooLarge limit)))
+    else
+      pure (.ok finalResponse)
+
+/-- The session's retry policy for S9: two attempts, a retryable `headIncomplete`, and a permanent
+`bodyTooLarge`. -/
+def boundedSessionConfig : Http.Session.Config Http.Wire.WireError where
+  classify := fun error =>
+    match error with
+    | .headIncomplete => .retryable
+    | _ => .permanent
+  policy := { maxAttempts := 2 }
+
+/-- The identity lift a caller whose own effect is `IO` supplies to the bounded session bridge. -/
+def identityLift : {α : Type} → IO α → IO α := fun {_} action => action
+
+/-- S9: the explicit limit reaches the direct entry's redirect and retry attempts, and the public
+result carries that limit. The `runIOWithBodyLimit` bridge is exercised over a fresh callback with
+the same 33-octet fixture. -/
+def checkBoundedSessionLimit : IO Bool := do
+  let attempts ← IO.mkRef #[]
+  let redirect ← redirectResponse "/next"
+  let finalResponse ← bodyResponse (ByteArray.mk (Array.replicate 33 (0x41 : UInt8)))
+  let session : Http.Session.Session Http.Wire.WireError := {
+    config := boundedSessionConfig
+    transport := {
+      send := forbiddenLegacySend
+      sendBounded? := some (scriptedRedirectSend attempts redirect finalResponse) } }
+  let request ← pathRequest "/start"
+  let outcome ← Http.Session.Session.runWithBodyLimit session request 32
+  let recorded ← attempts.get
+  let expected : Array BoundedAttempt := #[(32, "/start"), (32, "/next"), (32, "/next")]
+  let orderOk ← checkEq
+    "S9: the selected limit reaches the redirect and both retry attempts" expected recorded
+  let resultOk ← checkBoundedSessionFailure
+    "S9: the direct bounded entry returns the typed bodyTooLarge 32" 32 outcome
+  let ioAttempts ← IO.mkRef #[]
+  let ioSession : Http.Session.Session Http.Wire.WireError := {
+    config := boundedSessionConfig
+    transport := {
+      send := forbiddenLegacySend
+      sendBounded? := some fun limit request => do
+        ioAttempts.modify fun prior => prior.push (limit, request.url.path)
+        if limit < 33 then
+          pure (.error (.error (.bodyTooLarge limit)))
+        else
+          pure (.ok finalResponse) } }
+  let ioRequest ← pathRequest "/bridged"
+  let ioOutcome ← Http.Session.Session.runIOWithBodyLimit identityLift ioSession ioRequest 32
+  let ioRecorded ← ioAttempts.get
+  let bridgeOk ← checkEq
+    "S9: runIOWithBodyLimit passes the selected limit to its one bounded attempt"
+    #[(32, "/bridged")] ioRecorded
+  let ioResultOk ← checkBoundedSessionFailure
+    "S9: runIOWithBodyLimit returns the typed bodyTooLarge 32" 32 ioOutcome
+  pure (orderOk && resultOk && bridgeOk && ioResultOk)
+
+/-- S10: a carrier without `exchangeBounded?` refuses the bounded call with
+`cannotEnforceBodyBound`, and the legacy exchange counter proves the refusal did not fall back. -/
+def checkMissingBoundedCapability : IO Bool := do
+  let exchanges ← IO.mkRef 0
+  let response ← bodyResponse "legacy-control".toUTF8
+  let carrier : Http.Session.Pool.Carrier Unit Nat := {
+    acquire := fun _ => pure (.ok ())
+    exchange := fun _ _ => do
+      exchanges.modify fun count => count + 1
+      pure (.ok response)
+    reusable? := fun _ => pure (.ok true)
+    close := fun _ => pure none }
+  let config : Http.Session.Pool.Config Nat :=
+    { maxIdlePerOrigin := 0, now := pure 0 }
+  let pool ← Http.Session.Pool.new config carrier
+  let request ← pathRequest "/legacy"
+  let mut ok := true
+  match ← Http.Session.Pool.send pool request with
+  | .error error => do
+      reportFailure "S10: the legacy send returns the fixed response" (toString error)
+      ok := false
+  | .ok legacyResponse => do
+      ok := (← checkEqBytes
+        "S10: the legacy send returns the fixed body" response.body legacyResponse.body) && ok
+  ok := (← checkEq
+    "S10: the legacy send performs exactly one exchange" 1 (← exchanges.get)) && ok
+  match ← Http.Session.Pool.sendBounded pool request with
+  | .error .cannotEnforceBodyBound => do
+      IO.println "PASS S10: a carrier without bounded capability refuses the bounded call"
+  | .error (.error error) => do
+      reportFailure "S10: a carrier without bounded capability refuses the bounded call"
+        s!"got the typed error {repr error}"
+      ok := false
+  | .ok boundedResponse => do
+      reportFailure "S10: a carrier without bounded capability refuses the bounded call"
+        s!"got a {boundedResponse.body.size}-octet response"
+      ok := false
+  ok := (← checkEq
+    "S10: the refused bounded call performs no legacy exchange" 1 (← exchanges.get)) && ok
+  pure ok
+
+/-- S12: through `Pool.toTransport`, an omitted session limit reaches the carrier unchanged as
+exactly `Http.Wire.defaultMaxBodyBytes`, and the bounded session returns the fixed response. -/
+def checkOmittedSessionLimitThroughPool : IO Bool := do
+  let limits ← IO.mkRef #[]
+  let response ← fixedResponse
+  let carrier : Http.Session.Pool.Carrier Unit Http.Wire.WireError := {
+    acquire := fun _ => pure (.ok ())
+    exchange := fun _ _ =>
+      throw (IO.userError "S12: the bounded route called the legacy exchange")
+    reusable? := fun _ => pure (.ok true)
+    close := fun _ => pure none
+    exchangeBounded? := some fun limit _ _ => do
+      limits.modify fun prior => prior.push limit
+      pure (.ok response) }
+  let config : Http.Session.Pool.Config Http.Wire.WireError :=
+    { maxIdlePerOrigin := 1, now := pure 0 }
+  let pool ← Http.Session.Pool.new config carrier
+  let session : Http.Session.Session Http.Wire.WireError := {
+    config := { classify := fun _ => .permanent }
+    transport := Http.Session.Pool.toTransport pool }
+  let request ← pathRequest "/s12"
+  let outcome ← Http.Session.Session.runWithBodyLimit session request
+  let recordedOk ← checkEq
+    "S12: the omitted session limit reaches the carrier as defaultMaxBodyBytes"
+    #[Http.Wire.defaultMaxBodyBytes] (← limits.get)
+  let responseOk ←
+    match outcome with
+    | .error failure => do
+        reportFailure "S12: the bounded session returns the exact fixed response"
+          s!"the session reported {repr failure}"
+        pure false
+    | .ok actual =>
+        checkResponse "S12: the bounded session returns the exact fixed response" response actual
+  pure (recordedOk && responseOk)
+
+/-- S13: through `Pool.toTransport`, an explicit `4` reaches the carrier unchanged, and the
+five-octet fixture yields exactly `bodyTooLarge 4` through the public session result. -/
+def checkExplicitSessionLimitThroughPool : IO Bool := do
+  let limits ← IO.mkRef #[]
+  let response ← fixedResponse
+  let selectedLimit := 4
+  let carrier : Http.Session.Pool.Carrier Unit Http.Wire.WireError := {
+    acquire := fun _ => pure (.ok ())
+    exchange := fun _ _ =>
+      throw (IO.userError "S13: the bounded route called the legacy exchange")
+    reusable? := fun _ => pure (.ok true)
+    close := fun _ => pure none
+    exchangeBounded? := some fun limit _ _ => do
+      limits.modify fun prior => prior.push limit
+      if response.body.size > limit then
+        pure (.error (.error (.bodyTooLarge limit)))
+      else
+        pure (.ok response) }
+  let config : Http.Session.Pool.Config Http.Wire.WireError :=
+    { maxIdlePerOrigin := 1, now := pure 0 }
+  let pool ← Http.Session.Pool.new config carrier
+  let session : Http.Session.Session Http.Wire.WireError := {
+    config := { classify := fun _ => .permanent }
+    transport := Http.Session.Pool.toTransport pool }
+  let request ← pathRequest "/s13"
+  let outcome ← Http.Session.Session.runWithBodyLimit session request selectedLimit
+  let recordedOk ← checkEq
+    "S13: the explicit session limit reaches the carrier unchanged"
+    #[selectedLimit] (← limits.get)
+  let resultOk ← checkBoundedSessionFailure
+    "S13: the five-octet fixture yields the typed bodyTooLarge 4" selectedLimit outcome
+  pure (recordedOk && resultOk)
+
+/-- S14: a legacy-only carrier behind `Pool.toTransport` serves `Session.run` through one legacy
+exchange, then refuses the bounded session entry with `cannotEnforceBodyBound` without a second
+exchange. -/
+def checkLegacyOnlySessionRefusal : IO Bool := do
+  let exchanges ← IO.mkRef 0
+  let response ← fixedResponse
+  let carrier : Http.Session.Pool.Carrier Unit Nat := {
+    acquire := fun _ => pure (.ok ())
+    exchange := fun _ _ => do
+      exchanges.modify fun count => count + 1
+      pure (.ok response)
+    reusable? := fun _ => pure (.ok true)
+    close := fun _ => pure none }
+  let config : Http.Session.Pool.Config Nat :=
+    { maxIdlePerOrigin := 0, now := pure 0 }
+  let pool ← Http.Session.Pool.new config carrier
+  let session : Http.Session.Session Nat := {
+    config := { classify := fun _ => .permanent }
+    transport := Http.Session.Pool.toTransport pool }
+  let request ← pathRequest "/s14"
+  let control ← Http.Session.Session.run session request
+  let controlOk ← checkOutcome
+    "S14: the positive control returns the exact fixed response" response control
+  let controlCountOk ← checkEq
+    "S14: the positive control performs exactly one legacy exchange" 1 (← exchanges.get)
+  let refusalOk ←
+    match ← Http.Session.Session.runWithBodyLimit session request with
+    | .error .cannotEnforceBodyBound => do
+        IO.println "PASS S14: the bounded session refuses a legacy-only carrier"
+        pure true
+    | .error (.error failure) => do
+        reportFailure "S14: the bounded session refuses a legacy-only carrier"
+          s!"got the typed failure {repr failure}"
+        pure false
+    | .ok boundedResponse => do
+        reportFailure "S14: the bounded session refuses a legacy-only carrier"
+          s!"got a {boundedResponse.body.size}-octet response"
+        pure false
+  let countOk ← checkEq
+    "S14: the refused bounded call performs no legacy exchange" 1 (← exchanges.get)
+  pure (controlOk && controlCountOk && refusalOk && countOk)
+
 end SessionIOCheck
 
 open SessionIOCheck
@@ -167,6 +462,11 @@ def main : IO Unit := do
   let mut allOk := true
   allOk := (← checkBridgedRun) && allOk
   allOk := (← checkDirectRun) && allOk
+  allOk := (← checkBoundedSessionLimit) && allOk
+  allOk := (← checkMissingBoundedCapability) && allOk
+  allOk := (← checkOmittedSessionLimitThroughPool) && allOk
+  allOk := (← checkExplicitSessionLimitThroughPool) && allOk
+  allOk := (← checkLegacyOnlySessionRefusal) && allOk
   if allOk then
     IO.println "session effect check: all assertions passed"
   else

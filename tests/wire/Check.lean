@@ -56,6 +56,7 @@ import Http.Wire.Types
 import Http.Wire.Body
 import Http.Wire.Head
 import Http.Wire
+import Http.Wire.BodyAccumulator
 import Http.Session
 
 open Http
@@ -2389,6 +2390,49 @@ open WireCheck
 #print axioms Http.Wire.step_preserves_head_bound
 #print axioms Http.Wire.step_from_terminal_rejects_later_bytes
 
+/-! ## Bounded response-body accumulator -/
+
+/-- S11: the accumulator accepts pieces while the assembled count stays at or below the selected
+limit, joins exactly those pieces, then refuses the first piece past the limit with the typed
+failure and leaves the earlier accumulator unchanged. -/
+def checkBoundedAccumulator : IO Bool := do
+  let first := ByteArray.mk #[0x61, 0x62]
+  let second := ByteArray.mk #[0x63, 0x64]
+  let extra := ByteArray.mk #[0x65]
+  match (Http.Wire.BodyAccumulator.bounded 4).add first with
+  | .error error => do
+      reportFailure "S11: a piece inside the selected limit is accepted" (reprStr error)
+      pure false
+  | .ok afterFirst =>
+      match afterFirst.add second with
+      | .error error => do
+          reportFailure "S11: the exact-limit piece is accepted" (reprStr error)
+          pure false
+      | .ok full => do
+          let mut ok := true
+          ok := (← checkEq
+            "S11: the accepted accumulator reports size 4" 4 full.size) && ok
+          ok := (← checkEqBytes
+            "S11: the accepted accumulator joins the four fixture octets"
+            (first ++ second) full.body) && ok
+          match full.add extra with
+          | .error (.bodyTooLarge 4) => do
+              IO.println "PASS S11: the first piece past the limit is refused as bodyTooLarge 4"
+          | .error error => do
+              reportFailure "S11: the first piece past the limit is refused as bodyTooLarge 4"
+                s!"got the refusal {reprStr error}"
+              ok := false
+          | .ok accepted => do
+              reportFailure "S11: the first piece past the limit is refused as bodyTooLarge 4"
+                s!"the accumulator retained {accepted.size} octets"
+              ok := false
+          ok := (← checkEq
+            "S11: the refused piece leaves the prior accumulator at size 4" 4 full.size) && ok
+          ok := (← checkEqBytes
+            "S11: the refused piece leaves the prior accumulator's four octets unchanged"
+            (first ++ second) full.body) && ok
+          pure ok
+
 def main : IO Unit := do
   let mut allOk := true
   allOk := (← checkValueTypes) && allOk
@@ -2438,6 +2482,7 @@ def main : IO Unit := do
   allOk := (← checkDynamicDistanceAlphabet) && allOk
   allOk := (← checkAcceptEncodingPolicy) && allOk
   allOk := (← checkAcceptEncodingRequest) && allOk
+  allOk := (← checkBoundedAccumulator) && allOk
   if allOk then
     IO.println "wire check: all assertions passed"
   else

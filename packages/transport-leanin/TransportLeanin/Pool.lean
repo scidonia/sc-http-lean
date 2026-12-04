@@ -9,6 +9,15 @@
   framing and the reuse policy; for the buffered route this module only assembles the whole
   `Http.Response` the pool evaluates.
 
+  The legacy buffered `exchange` route is unbounded and keeps that behaviour. `exchangeBounded?`
+  is the bounded whole-response route: it assembles body pieces through
+  `Http.Wire.BodyAccumulator`, counts them as delivered (including content-encoded bytes, without
+  decoding), and refuses an over-limit body with `WireError.bodyTooLarge limit` before the piece
+  is retained or joined. `Http.Session.Pool.sendBounded` defaults the limit to
+  `Http.Wire.defaultMaxBodyBytes` (1 MiB, 1,048,576 octets) and refuses rather than falling back
+  to the unbounded route when this capability is absent. The incremental `exchangeStream` route
+  is unchanged.
+
   The optional `exchangeStream` operation is the pooled incremental route: the response head is
   available before the body, each pull is one `Stream.read?`, and an abandoned stream calls
   `Stream.close` promptly so its carrier is released before the pool's own close. A switching
@@ -24,6 +33,7 @@
   package's advertised surface.
 -/
 import Http.Session.Pool
+import Http.Wire.BodyAccumulator
 import LeanIn.Runtime.Basic
 import LeanIn.Sched.Executor
 import TransportLeanin.Config
@@ -42,40 +52,53 @@ private def connectionErrorToError : ConnectionError → Error
       .connectFailed "the connection was already carrying an exchange or releasing its carrier"
   | .notReusable detail => .connectFailed detail
 
-/-- Join body chunks in arrival order into the whole body the pool's reuse decision reads. -/
-private def joinBody (chunks : Array ByteArray) : ByteArray :=
-  chunks.foldl (fun body chunk => body ++ chunk) .empty
-
 /-- Pull the rest of one exchange after its head and assemble the whole response the pool
-evaluates. `Stream.read?` ends the exchange's claim on the carrier; a failure is thrown so the
-carrier is not returned to the pool. -/
-private partial def drainStream (stream : Stream) (chunks : Array ByteArray) : EA Response := do
+evaluates, retaining pieces through a `BodyAccumulator`. `Stream.read?` ends the exchange's claim
+on the carrier; a read failure or a refused over-limit piece is thrown so the carrier is not
+returned to the pool. A bounded accumulator refuses the piece before retaining it and reports the
+adapter's typed `WireError.bodyTooLarge limit`; the legacy unbounded route uses
+`BodyAccumulator.unbounded` and is unchanged in behaviour. -/
+private partial def drainStream (stream : Stream)
+    (body : Http.Wire.BodyAccumulator) : EA Response := do
   match ← Stream.read? stream with
   | none =>
       pure {
         version := stream.response.version
         status := stream.response.status
         headers := stream.response.headers
-        body := joinBody chunks }
-  | some (.data bytes) => drainStream stream (chunks.push bytes)
-  | some (.trailers _) => drainStream stream chunks
+        body := body.body }
+  | some (.data bytes) =>
+      match body.add bytes with
+      | .error error => throw (.protocolFailed (.wire error))
+      | .ok next => drainStream stream next
+  | some (.trailers _) => drainStream stream body
 
-/-- Start and drain one exchange on an open carrier. -/
-private def exchangeProgram (controls : Controls) (connection : Connection)
-    (request : Request) : EA Response := do
+/-- Start and drain one exchange on an open carrier, assembling under `limit?`. -/
+private def exchangeProgram (limit? : Option Nat) (controls : Controls)
+    (connection : Connection) (request : Request) : EA Response := do
+  let body :=
+    match limit? with
+    | some limit => Http.Wire.BodyAccumulator.bounded limit
+    | none => Http.Wire.BodyAccumulator.unbounded
   match ← Connection.start connection request controls .keepAlive with
   | .error error => throw (connectionErrorToError error)
-  | .ok stream => drainStream stream #[]
+  | .ok stream => drainStream stream body
 
-/-- Carry one exchange over an open carrier and drain it to completion. The request uses the
-keep-alive rendering, so the adapter leaves a reusable carrier open; a response that ends the
-carrier is closed by the adapter at completion and reported by `Connection.reusable?` as the
-pool's veto. -/
+/-- Carry one exchange over an open carrier and drain it to completion, assembling under
+`limit?`. The request uses the keep-alive rendering, so the adapter leaves a reusable carrier
+open; a response that ends the carrier is closed by the adapter at completion and reported by
+`Connection.reusable?` as the pool's veto. -/
+private def exchangeOnWithin {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+    (controls : IO Controls) (limit? : Option Nat) (connection : Connection)
+    (request : Request) : IO (Except Error Response) := do
+  let exchangeControls ← controls
+  LeanIn.Runtime.run executor (exchangeProgram limit? exchangeControls connection request)
+
+/-- The legacy whole-response route: assemble without a body bound. -/
 private def exchangeOn {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
     (controls : IO Controls) (connection : Connection) (request : Request) :
-    IO (Except Error Response) := do
-  let exchangeControls ← controls
-  LeanIn.Runtime.run executor (exchangeProgram exchangeControls connection request)
+    IO (Except Error Response) :=
+  exchangeOnWithin executor controls none connection request
 
 /-- Start one exchange and return its head with a pull-based piece source. The request uses the
 keep-alive rendering, so a completed response leaves the carrier for the pool's reuse decision. A
@@ -135,6 +158,10 @@ def pooledCarrier {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Execu
     let exchangeControls ← controls
     LeanIn.Runtime.run executor (connect config request exchangeControls)
   exchange := fun connection request => exchangeOn executor controls connection request
+  exchangeBounded? := some fun limit connection request => do
+    match ← exchangeOnWithin executor controls (some limit) connection request with
+    | .error error => pure (.error (.error error))
+    | .ok response => pure (.ok response)
   exchangeStream := some (exchangeStreamOn executor controls)
   reusable? := fun connection => do
     match ← LeanIn.Runtime.run executor (Connection.reusable? connection) with
