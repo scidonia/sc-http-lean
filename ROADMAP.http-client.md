@@ -370,3 +370,11 @@ Its limitation is documented at the branch and the issue carries the evidence.
   ]
 }
 ```
+
+## Deprecated and later
+
+- `transport-curl` is deprecated and frozen. Its streaming/trailer item (B4) is dropped with it:
+  the adapter's whole-response lifecycle is not worth extending when the package is scheduled for
+  removal. It remains only because HTTP/2 is reachable through curl today.
+- Later: a native HTTP/2 client — framing, HPACK and multiplexing over the shared values and engine
+  shape — replaces the curl fallback and is the base for gRPC.

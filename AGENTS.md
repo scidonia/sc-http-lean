@@ -118,7 +118,8 @@ Run every command through the flake from the repository root.
     lake exe transport-std-check &&
     lake exe transport-std-runtime-check'
   ```
-- `transport-curl` check:
+- `transport-curl` check (**deprecated**: the package is frozen and scheduled for removal; this
+  check is not a gate, and the package is removed rather than repaired if it breaks):
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/transport-curl &&

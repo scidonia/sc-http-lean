@@ -1,6 +1,10 @@
 /-
 # `TransportCurl`
 
+**Deprecated.** This package is frozen and scheduled for removal. Its only remaining capability is
+HTTP/2 through curl; native HTTP/2 is tracked in scidonia/sc-http-lean#19 and is needed for gRPC.
+New code uses `transport-std` or `transport-leanin`.
+
 The curl process engine: one exchange is one `curl` process whose response head and body arrive
 through files. It is the fallback for HTTP/2 and for peers a native adapter cannot serve.
 

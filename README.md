@@ -18,7 +18,8 @@ a pure exchange engine; the retry, redirect and reuse policy; a session that app
 decisions with RFC 3986 `Location` resolution and an ordered trace; a pool that reuses
 connections by origin; and three transports over the shared engine — `Std.Async` TCP,
 LeanIn's carrier, and the `curl` process — each with its own package and check. A conformance
-suite drives the same cases across them.
+suite drives the same cases across them. The `curl` transport is deprecated and frozen: it is
+scheduled for removal once a native HTTP/2 client exists.
 
 A WebSocket client over the LeanIn carrier lives in `packages/websocket-leanin`: it upgrades
 `ws://` or `wss://` through the native transport, takes the open carrier and its prefetched
@@ -40,11 +41,16 @@ mode that writes `Connection: Upgrade`.
 
 ## Non-goals
 
-- HTTP/2 framing and HPACK.
-- gRPC.
 - S3 request signing.
 - Compression.
 - Proxy `CONNECT` and cookie jars.
+
+## Later
+
+- A native HTTP/2 client — framing, HPACK and multiplexing over the shared values and engine
+  shape, with conformance rows of its own. It replaces the deprecated `curl` transport, and it
+  is the base for gRPC.
+- gRPC over that client.
 
 ## Build
 
