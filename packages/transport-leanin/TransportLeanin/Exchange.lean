@@ -501,10 +501,19 @@ reaching the peer. Releasing the session is separate from closing the socket: on
 freed session cannot accept another of either. -/
 private def releaseTls (session : Tls.Session) (client : LeanIn.Net.Tcp.Client)
     (fuel : Nat) : EA (Option Error) := do
+  let started : Except Error (Option Tls.ShutdownOutcome) ←
+    try
+      pure (.ok (some (← liftIO (Tls.Session.shutdown session))))
+    catch e =>
+      pure (.error (.sendFailed s!"starting the TLS close: {e}"))
   let note ←
-    match ← liftIO (Tls.Session.shutdown session) with
-    | .error error => pure (some (.tlsFailed error))
-    | .ok () =>
+    match started with
+    | .error error => pure (some error)
+    | .ok none => pure none
+    | .ok (some .refused) =>
+        -- The session produced no close_notify; the record layer refused the alert.
+        pure (some (.tlsFailed .record))
+    | .ok (some .queued) | .ok (some .wantRead) | .ok (some .wantWrite) =>
         try
           drainOutput session client fuel
           pure none

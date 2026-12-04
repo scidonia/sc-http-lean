@@ -945,9 +945,17 @@ private def releaseCarrierResources (impl : Connection.Impl) : IO Unit := do
   | none => pure ()
   | some session => do
       let note ← IO.mkRef (none : Option Error)
-      match ← Tls.Session.shutdown session with
-      | .error error => note.set (some (.tls error))
-      | .ok () => pure ()
+      let started : Option Tls.ShutdownOutcome ←
+        try
+          pure (some (← Tls.Session.shutdown session))
+        catch e => do
+          note.set (some (.sendFailed s!"starting the TLS close: {e}"))
+          pure none
+      match started with
+      | some .refused =>
+          -- The session produced no close_notify; the record layer refused the alert.
+          if (← note.get).isNone then note.set (some (.tls .record))
+      | _ => pure ()
       let rec drain (fuel : Nat) : IO Unit := do
         if fuel = 0 then
           pure ()
