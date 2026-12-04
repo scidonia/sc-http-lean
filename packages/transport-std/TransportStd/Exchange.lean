@@ -622,7 +622,8 @@ def ConnectionError.toString : ConnectionError → String
 instance : ToString ConnectionError := ⟨ConnectionError.toString⟩
 
 /-- One live exchange. The carrier, the engine state and the unconsumed actions are private: a
-caller advances the exchange through `nextEvent` and inspects the close through `closeError?`. -/
+caller advances the exchange through `nextEvent`, ends it early with `close`, and inspects the
+close through `closeError?`. -/
 structure Exchange where
   private mk ::
   /-- The carrier this exchange reads from and writes to. -/
@@ -636,6 +637,13 @@ structure Exchange where
   /-- The exact bytes read after a switching response head, when the exchange ended at one. -/
   private upgraded : IO.Ref (Option ByteArray)
   private finished : IO.Ref Bool
+  /-- The request body source this exchange still has to write, `none` once the whole request has
+  been written. `openExchange` leaves an unpulled source here so the response head can be
+  delivered before the source is first pulled; the caller's next pull writes it. -/
+  private deferredBody : IO.Ref (Option Http.BodySource)
+  /-- Whether the final response head has been delivered to the caller. A deferred request body is
+  written only after this, so the head always precedes the first source pull. -/
+  private headSeen : IO.Ref Bool
 
 /-- Why the adapter could not finish closing the carrier. This is not a response failure: a
 response that completed is complete, and the close runs after its outcome is decided. -/
@@ -1626,6 +1634,22 @@ private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
                     origin := Origin.ofRequest scheme request port
                     inputEnded, closeNote, closeDone, state })
 
+/-- Build an exchange over a request whose actions have already been written. `deferredBody` is
+the request body source the exchange still has to write, `none` when the whole request is already
+on the wire. -/
+private def assembleExchange (connection : Connection)
+    (connectionMode : Http.Wire.ConnectionMode) (deadlineAt : Option Nat)
+    (state : IO.Ref Http.Engine.State) (deferredBody : Option Http.BodySource) :
+    IO Exchange := do
+  let pending ← IO.mkRef (#[] : Array Http.Engine.Action)
+  let upgraded ← IO.mkRef (none : Option ByteArray)
+  let finished ← IO.mkRef false
+  let deferredBody ← IO.mkRef deferredBody
+  let headSeen ← IO.mkRef false
+  pure {
+    connection, connectionMode, deadlineAt, state, pending, upgraded, finished,
+    deferredBody, headSeen }
+
 /-- Write an already-started exchange's request actions over the carrier and return the live
 exchange. The caller holds the carrier's exchange reservation and has heard no signal yet.
 
@@ -1669,12 +1693,8 @@ private def startFrom (connection : Connection) (request : Request)
       closeConnection connection
       connection.releaseClaim
       return .error error
-  | .ok () => do
-      let pending ← IO.mkRef (#[] : Array Http.Engine.Action)
-      let upgraded ← IO.mkRef (none : Option ByteArray)
-      let finished ← IO.mkRef false
-      pure (.ok {
-        connection, connectionMode, deadlineAt, state, pending, upgraded, finished })
+  | .ok () =>
+      pure (.ok (← assembleExchange connection connectionMode deadlineAt state none))
 
 /-- Open a carrier over the given setup hooks. This is the shared route behind `connect` and the
 test seam, so both run the same bound machinery. -/
@@ -1777,6 +1797,68 @@ request byte is sent. -/
 def exchange (config : Config) (request : Request) : IO (Except Error Exchange) :=
   exchangeSetup productionSetupHooks config request
 
+/-- Open an early exchange over the given setup hooks. This is the shared route behind
+`openExchange` and the test seam, so both run the same bound machinery. -/
+private def openExchangeSetup (hooks : InternalTesting.SetupHooks) (config : Config)
+    (request : Request) : IO (Except Error Exchange) := do
+  let now ← hooks.now
+  let deadlineAt := instantFromNow now config.deadline
+  let setupAt := setupBound now config.connectTimeout deadlineAt
+  let scheme := request.url.scheme.toLower
+  if scheme != "http" && scheme != "https" then
+    return .error (.unsupportedScheme request.url.scheme)
+  match portFor scheme request.url with
+  | .error error => return .error error
+  | .ok _ => do
+      let start := Http.Engine.start config.limits request (requestHeadMode request .closing)
+      match startFailure? start with
+      | some failure => return .error (errorOfFailure failure)
+      | none => do
+          let state ← IO.mkRef start.state
+          match ← openCarrier hooks config request deadlineAt setupAt state with
+          | .error error => return .error error
+          | .ok connection => do
+              reserveFresh connection
+              match ← boundaryStop state deadlineAt config.cancel with
+              | some error => do
+                  -- No other caller can hold this fresh carrier's claim, so close the socket
+                  -- before releasing the reservation instead of leaking it.
+                  closeConnection connection
+                  connection.releaseClaim
+                  return .error error
+              | none => pure ()
+              -- Write the head and, for a request without a source, its whole body. A
+              -- source-backed request leaves the source action unwritten.
+              let requestBytes := start.actions.filterMap fun action =>
+                match action with
+                | .writeRequestHead bytes => some bytes
+                | .writeRequestBody bytes => if bytes.isEmpty then none else some bytes
+                | _ => none
+              match ← writeTransport connection.config deadlineAt connection.socket
+                  connection.tls state connection.inputEnded requestBytes with
+              | .error error => do
+                  closeConnection connection
+                  connection.releaseClaim
+                  return .error error
+              | .ok () =>
+                  pure (.ok (← assembleExchange connection .closing deadlineAt state
+                    request.bodySource))
+
+/-- Open one exchange and return its pull handle before the first request body source pull. The
+rendered request head is written before this returns; a source-backed request leaves its body
+unwritten. The caller's first `nextEvent` reads the response, so the final head is delivered while
+the source is still unpulled, and the next pull writes the request body, reporting any write
+failure as the typed error. This route is for a peer that can answer before the request body is
+complete; a peer that waits for the whole body before responding blocks the head pull until the
+exchange deadline or cancellation fires.
+
+The request is rendered in the closing mode, so the carrier is closed when the exchange ends. A
+caller can end the handle early with `Exchange.close`; that discards the unwritten source without
+pulling it. This route is additive: `exchange` still writes the whole request before it returns. -/
+def openExchange (config : Config) (request : Request) :
+    IO (Except Error Exchange) :=
+  openExchangeSetup productionSetupHooks config request
+
 /-- Deliver the next response increment, or `none` once the exchange has completed, failed, or been
 stopped by a deadline or cancellation signal.
 
@@ -1795,10 +1877,45 @@ still-open carrier with the bytes already read; a `nextEvent` that reaches the s
 the exchange with `none` and keeps the carrier available to `takeover?` alone.
 
 `exchange` writes the request actions emitted by `Http.Engine.start` before returning an exchange.
-`Http.Engine.step` does not emit request-write actions. -/
+`Http.Engine.step` does not emit request-write actions.
+
+An exchange returned by `openExchange` has not written a source-backed request body yet. Its first
+pull reads the response, so the head arrives before the source is touched; the next pull writes
+that source and reports a write failure once, as the terminal error. A request body written that
+late is what the peer sees after the head, which is why the route is for a peer that answers before
+the request body completes.
+
+That deferred pull first refuses a deadline or cancellation signal that is already set, so a stop
+signalled after the head and before the pull starts no source effect. The source callbacks take no
+cancellation parameter, so a callback already running is not preempted.
+
+`Exchange.close` ends the handle without another pull: it discards an unwritten deferred source and
+closes the carrier through `Connection.close`. -/
 def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
   if ← exchange.finished.get then
     return .ok none
+  -- An early exchange writes its deferred body only after the response head has been delivered.
+  -- A stop or deadline already signalled at that boundary is observed before the source is
+  -- opened or pulled: those callbacks take no cancellation parameter, so only a signal that is
+  -- already set can be honoured here, never one that arrives while a callback runs.
+  match ← exchange.deferredBody.get with
+  | some source =>
+      if ← exchange.headSeen.get then
+        match ← boundaryStop exchange.state exchange.deadlineAt
+            exchange.connection.config.cancel with
+        | some error => do
+            terminate exchange
+            return .error error
+        | none => pure ()
+        exchange.deferredBody.set none
+        match ← writeBodySource exchange.connection.config exchange.deadlineAt
+            exchange.connection.socket exchange.connection.tls exchange.state
+            exchange.connection.inputEnded source with
+        | .error error => do
+            terminate exchange
+            return .error error
+        | .ok () => pure ()
+  | none => pure ()
   let mut outcome : Except Error (Option Event) := .ok none
   let mut done := false
   while !done do
@@ -1809,6 +1926,7 @@ def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
         match action with
         | .responseHead head =>
             noteResponseHead exchange head
+            exchange.headSeen.set true
             outcome := .ok (some (.head head))
             done := true
         | .bodyChunk bytes =>
@@ -1860,6 +1978,20 @@ def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
                 adoptInput exchange (.received bytes)
                 noteFraming exchange
   return outcome
+
+/-- Close the exchange without another pull. The handle becomes terminal, queued events and an
+unwritten deferred request body are discarded — the source is never opened or pulled — and the
+carrier's exchange claim is released before the carrier is closed through `Connection.close`.
+Idempotent: the first call runs the teardown and every later call reports the carrier's stored
+close note. A close failure is reported as the carrier's own `ConnectionError`; the handle stays
+terminal either way. -/
+def Exchange.close (exchange : Exchange) :
+    IO (Except ConnectionError (Option Error)) := do
+  exchange.deferredBody.set none
+  exchange.pending.set #[]
+  exchange.finished.set true
+  exchange.connection.releaseClaim
+  Connection.close exchange.connection
 
 /-! ## Test-only entry points -/
 

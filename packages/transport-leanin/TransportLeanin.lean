@@ -10,6 +10,18 @@ head and body, and returns a live `Stream` once the final response head has arri
 `Stream.response`; `Stream.read?` delivers body chunks and the trailer section in engine order and
 `none` after completion. The body is never assembled here.
 
+`TransportLeanin.openExchange` is the additive early-head route. It resolves and connects the same
+way and writes the request head, then returns an `Exchange` handle before a source-backed request
+body is first pulled. `Exchange.nextEvent` yields `ExchangeEvent.head` for the final head while the
+source is still unpulled, then `.piece` values in engine order; the pull after the head writes the
+deferred request body and reports a write failure as the typed error. It is for a peer that answers
+before the request body is complete: a peer that waits for the body blocks the head pull until the
+exchange's absolute deadline or stop token fires. `openStream` remains the whole-request route.
+
+`TransportLeanin.Exchange.close` ends an exchange without another pull: it discards an unwritten
+deferred request body without pulling it, releases the carrier through the exchange's single-close
+reservation, and makes every later `Exchange.nextEvent` return `none`. It is idempotent.
+
 The caller's `Controls.hooks` and `Controls.clock` carry every carrier read. `Controls.readDeadline`
 is that read's relative bound; `Controls.deadlineAt` is a separate absolute instant on the same
 clock, so a peer that trickles inside every per-read bound still fails once the exchange reaches
