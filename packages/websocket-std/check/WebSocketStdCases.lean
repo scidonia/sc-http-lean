@@ -7,7 +7,7 @@
   shared `Tls.Session` with the tracked trusted test certificate. The peer is started in an
   ephemeral temporary directory; the peer source and the TLS fixtures are read, never modified.
 
-  The cases are one per public outcome, named `WS01`..`WS29`. A case selects its own peer mode
+  The cases are one per public outcome, named `WS01`..`WS30`. A case selects its own peer mode
   and configuration, starts its own peer, and prints exactly one `PASS` or `FAIL` row.
 
   `WS25` substitutes only the native write through the transport's internal write hook; `WS26`
@@ -339,17 +339,32 @@ def checkReceiveError (failures : Failures) (label : String)
   | .ok message => do
       failures.that label s!"a message arrived: {describeMessage message}" false
 
-/-- Assert a connect failed with an error matching `test`, naming the observed error. -/
-def checkConnectError (failures : Failures) (label : String)
-    (test : WebSocketStd.Error → Bool)
-    (actual : Except WebSocketStd.Error WebSocketStd.Client) : IO Bool :=
+/-- Assert a connect failed and that its whole `ToString` rendering is exactly `expected`,
+naming the observed rendering. The rendering is the assertion: it carries the phase prefix and
+the unchanged cause text together, so the check reads the public `ToString` instead of a
+connect-failure type. -/
+def checkConnectRendered (failures : Failures) (label expected : String)
+    {ε : Type} [ToString ε] (actual : Except ε WebSocketStd.Client) : IO Bool :=
   match actual with
   | .error error =>
-      if test error then pure true
+      let rendered := toString error
+      if rendered == expected then pure true
       else do
-        failures.that label s!"got {error}" false
+        failures.that label
+          s!"expected {reprStr expected}, got {reprStr rendered}" false
   | .ok _ => do
       failures.that label "a client was returned" false
+
+/-- Assert a connect failed and that its `ToString` rendering begins with `required`, naming the
+observed rendering. The prefix binds the phase to the cause class without naming a
+connect-failure type. -/
+def checkConnectPrefix (failures : Failures) (label required : String)
+    {ε : Type} [ToString ε] (actual : Except ε WebSocketStd.Client) : IO Bool :=
+  match actual with
+  | .error error =>
+      let rendered := toString error
+      failures.that label s!"got {reprStr rendered}" (rendered.startsWith required)
+  | .ok _ => failures.that label "a client was returned" false
 
 def wsConfig (config : WebSocketStd.Config := {}) : WebSocketStd.Config := config
 
@@ -422,7 +437,7 @@ def case02 : IO Bool :=
 /-! ## C3: TLS failure and handshake failure stay distinct -/
 
 def case03 : IO Bool :=
-  runCase "WS03 a TLS refusal is a transport cause, distinct from a protocol refusal" fun failures => do
+  runCase "WS03 a TLS refusal reports the TLS-handshake phase over its unchanged typed cause" fun failures => do
     match ← locateCertificates with
     | none => do
         failures.that "WS03 the tracked TLS fixtures are found"
@@ -432,46 +447,38 @@ def case03 : IO Bool :=
         let cert := directory.toString ++ "/server.crt"
         let key := directory.toString ++ "/server.key"
         -- An untrusted local authority: the platform trust store does not contain it.
+        let untrustedExpected :=
+          "tlsHandshake: " ++ WebSocketStd.Error.toString (.transport (.tls .untrustedCa))
         let untrustedOk ←
           withPeer "wss-echo" (some (cert, key)) fun peer => do
             let config : WebSocketStd.Config := { transport := baseTransport }
-            let connect ← WebSocketStd.connect config
-              (wssUrl "localhost" peer.port "/secure")
-            checkConnectError failures
-              "WS03 an untrusted chain is the transport's typed TLS refusal"
-              (fun error =>
-                match error with
-                | .transport (.tls .untrustedCa) => true
-                | _ => false)
-              connect
+            checkConnectRendered failures
+              "WS03 an untrusted chain is the TLS-handshake phase over the transport's typed TLS refusal"
+              untrustedExpected
+              (← WebSocketStd.connect config (wssUrl "localhost" peer.port "/secure"))
         -- A trusted CA with the wrong hostname: the IP literal is not the certificate name.
+        let mismatchExpected :=
+          "tlsHandshake: " ++ WebSocketStd.Error.toString (.transport (.tls .hostnameMismatch))
         let mismatchOk ←
           withPeer "wss-echo" (some (cert, key)) fun peer => do
             let config : WebSocketStd.Config :=
               { transport := { baseTransport with tlsCaFile := some ca } }
-            let connect ← WebSocketStd.connect config
-              (wssUrl "127.0.0.1" peer.port "/secure")
-            checkConnectError failures
-              "WS03 a trusted chain with the wrong hostname is the transport's TLS refusal"
-              (fun error =>
-                match error with
-                | .transport (.tls .hostnameMismatch) => true
-                | _ => false)
-              connect
+            checkConnectRendered failures
+              "WS03 a trusted chain with the wrong hostname is the TLS-handshake phase over the transport's typed TLS refusal"
+              mismatchExpected
+              (← WebSocketStd.connect config (wssUrl "127.0.0.1" peer.port "/secure"))
         pure (untrustedOk && mismatchOk)
 
 /-! ## C3: bad upgrade protocol -/
 
 def case04 : IO Bool :=
-  runCase "WS04 a bad accept and an HTTP/1.0 101 are protocol refusals" fun failures => do
+  runCase "WS04 an upgrade refusal reports the HTTP-upgrade phase over its protocol cause" fun failures => do
     let badAccept ←
       withPeer "bad-accept" none fun peer => do
-        let connect ← WebSocketStd.connect { transport := baseTransport }
-          (wsUrl peer.port "/bad-accept")
-        let typed ← checkConnectError failures
-          "WS04 a wrong Sec-WebSocket-Accept is a protocol refusal"
-          (fun error => error.isProtocol && !error.isTransport)
-          connect
+        let typed ← checkConnectPrefix failures
+          "WS04 a wrong Sec-WebSocket-Accept is an HTTP-upgrade protocol refusal"
+          "httpUpgrade: protocol: "
+          (← WebSocketStd.connect { transport := baseTransport } (wsUrl peer.port "/bad-accept"))
         let _ ← peer.nextLine
         let line ← peer.nextLine
         let lineOk ← failures.eq
@@ -479,12 +486,10 @@ def case04 : IO Bool :=
         pure (typed && lineOk)
     let http10 ←
       withPeer "http-version-10" none fun peer => do
-        let connect ← WebSocketStd.connect { transport := baseTransport }
-          (wsUrl peer.port "/http-version-10")
-        let typed ← checkConnectError failures
-          "WS04 an HTTP/1.0 101 with valid fields is a protocol refusal"
-          (fun error => error.isProtocol && !error.isTransport)
-          connect
+        let typed ← checkConnectPrefix failures
+          "WS04 an HTTP/1.0 101 with valid fields is an HTTP-upgrade protocol refusal"
+          "httpUpgrade: protocol: "
+          (← WebSocketStd.connect { transport := baseTransport } (wsUrl peer.port "/http-version-10"))
         let _ ← peer.nextLine
         let line ← peer.nextLine
         let lineOk ← failures.eq
@@ -1719,6 +1724,40 @@ def case29 : IO Bool :=
           pure (headOk && queuedOk && sentOk && receivedOk && framesOk && echoOk && closedOk
             && closeOk && fallbackOk)
 
+/-! ## WS30: a close after the peer resets the carrier -/
+
+def case30 : IO Bool :=
+  runCase "WS30 a close after the peer's reset reports success" fun failures => do
+    withPeer "close-reply-reset" none fun peer => do
+      let config : WebSocketStd.Config := { transport := baseTransport }
+      match ← WebSocketStd.connect config (wsUrl peer.port "/close-reply") with
+      | .error error => do
+          failures.that "WS30 the handshake completes" (toString error) false
+      | .ok client => do
+          let headOk ← checkUpgradeHead failures peer
+          let upgradeLine ← peer.nextLine
+          let upgradeOk ← failures.eq
+            "WS30 the peer upgrades before the caller's close" "UPGRADED" upgradeLine
+          let gate ← (IO.Promise.new : IO (IO.Promise Unit))
+          let entered ← (OneShot.new : IO (OneShot Unit))
+          let hooked := WebSocketStd.InternalTesting.clientWithCloseHooks client {
+            beforeRelease := do
+              OneShot.resolve entered ()
+              let _ ← IO.wait gate.result? }
+          let closeTask ← IO.asTask (WebSocketStd.close hooked)
+          let _ ← IO.wait entered.result?
+          -- The peer prints `RESET` after its abortive close, so this row proves the reset was
+          -- sent before the caller's release runs.
+          peer.release
+          let resetLine ← peer.nextLine
+          let resetOk ← failures.eq
+            "WS30 the peer resets the carrier before the caller's release" "RESET" resetLine
+          let _ ← IO.Promise.resolve () gate
+          let closeResult ← awaitTask closeTask
+          let closeOk ← checkCompleted failures
+            "WS30 the public close after the reset reports success" closeResult
+          pure (headOk && upgradeOk && resetOk && closeOk)
+
 /-! ## Case table -/
 
 /-- Every case, in run order. The name is the accepted selection vocabulary. -/
@@ -1751,7 +1790,8 @@ def cases : List (String × IO Bool) := [
   ("WS26", case26),
   ("WS27", case27),
   ("WS28", case28),
-  ("WS29", case29)]
+  ("WS29", case29),
+  ("WS30", case30)]
 
 def names : List String := cases.map (fun entry => entry.1)
 

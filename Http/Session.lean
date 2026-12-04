@@ -65,6 +65,18 @@ constructed directly, so
   request, and a response with no `Location` reports no redirect event. An exception a hook raises
   propagates from `Session.run` unchanged, so a hook is expected not to fail.
 
+  ## Whole-response body bound
+
+  `Session.run` and `runIO` are the legacy whole-response entry points and remain unbounded: a
+  transport's `send` assembles and returns the body however many bytes the peer delivers.
+  `Session.runWithBodyLimit` and `runIOWithBodyLimit` are the bounded route. They take an explicit
+  finite per-call limit, defaulting to `Http.Wire.defaultMaxBodyBytes` (1 MiB, 1,048,576 octets),
+  and carry that same limit through every bounded retry and every followed redirect hop, so the
+  final typed `WireError.bodyTooLarge limit` names the selected bound. The bounded route uses the
+  transport's optional `sendBounded?`; a transport without it returns
+  `BoundedFailure.cannotEnforceBodyBound` and is never driven through `send`. Body bytes are
+  counted as the carrier assembles them, including content-encoded bytes, without decoding.
+
   The driver is `IO`-typed. A caller whose own runtime is another monad drives the same
   `Session.run` through `Session.runIO`, which applies the caller's call-scoped lift from `IO` to
   that one action; `Session` and `Pool` store no runner, and `Config`, `Transport`, and every pool
@@ -77,6 +89,7 @@ constructed directly, so
 import Http.Session.Transport
 import Http.Policy.Redirect
 import Http.Policy.Retry
+import Http.Wire.Types
 
 namespace Http.Session
 
@@ -399,6 +412,119 @@ private def follow (session : Session Error) (sent : Request) (hops remaining : 
               | .ok nextResponse =>
                   follow session next.request next.followed remaining nextResponse
 
+/-- Attach the typed session failure a bounded transport failure reports to a bounded outcome. -/
+private def boundedAsFailure (outcome : Except (BoundedFailure Error) Response) :
+    Except (BoundedFailure (Failure Error)) Response :=
+  match outcome with
+  | .error (.error error) => .error (.error (.transport error))
+  | .error .cannotEnforceBodyBound => .error .cannotEnforceBodyBound
+  | .ok response => .ok response
+
+/-- Send a bounded request and replay it while the retry policy allows, using `send` with the same
+`limit` for every attempt. This mirrors `sendWithRetry`, including the trace order and the
+zero-budget refusal, and adds one stopping rule: a `cannotEnforceBodyBound` refusal is returned
+immediately and is never replayed or converted to an adapter failure, because no bounded attempt
+can succeed when the carrier cannot enforce the bound. Only the last outcome is returned, so an
+adapter's typed body-too-large failure reaches the caller as itself. -/
+private def sendBoundedWithRetry (session : Session Error)
+    (send : Nat → Request → IO (Except (BoundedFailure Error) Response))
+    (limit : Nat) (request : Request) :
+    IO (Except (BoundedFailure (Failure Error)) Response) := do
+  if session.config.policy.maxAttempts == 0 then
+    pure (.error (.error (.invalidRetryBudget)))
+  else do
+    let policy := session.config.policy
+    let idempotent := Http.Policy.Retry.isIdempotent request.method
+    let traceAttempt (attempt : Nat) (outcome : Except (BoundedFailure Error) Response) :
+        IO Unit :=
+      match outcome with
+      | .error (.error error) =>
+          session.config.trace (.attempt request attempt (.error error))
+      | .error .cannotEnforceBodyBound => pure ()
+      | .ok response => session.config.trace (.attempt request attempt (.ok response))
+    -- The delay a replay should wait, or `none` when the policy stops. Like the legacy driver,
+    -- the zero-jitter decision runs first so the sampler is consulted only for an allowed replay.
+    let replayDelay? (failed : Http.Policy.Retry.Attempt Nat) : IO (Option Nat) := do
+      match Http.Policy.Retry.Policy.decide policy idempotent failed 0 with
+      | .stop => pure none
+      | .retry _ => do
+          let jitter ←
+            if policy.jitterCapMs == 0 then pure 0 else session.config.jitter
+          match Http.Policy.Retry.Policy.decide policy idempotent failed jitter with
+          | .stop => pure none
+          | .retry delayMs => pure (some delayMs)
+    let rec go (attempt fuel : Nat) (outcome : Except (BoundedFailure Error) Response) :
+        IO (Except (BoundedFailure (Failure Error)) Response) := do
+      match outcome with
+      | .error .cannotEnforceBodyBound => pure (.error .cannotEnforceBodyBound)
+      | .error (.error error) =>
+          match fuel with
+          | 0 => pure (.error (.error (.transport error)))
+          | fuel + 1 => do
+              let failed : Http.Policy.Retry.Attempt Nat :=
+                { attempt := attempt, code := none
+                  transportFailure := (session.config.classify error).isRetryable }
+              match ← replayDelay? failed with
+              | none => pure (boundedAsFailure outcome)
+              | some delayMs => do
+                  session.config.sleep delayMs
+                  let next ← send limit request
+                  traceAttempt (attempt + 1) next
+                  go (attempt + 1) fuel next
+      | .ok response =>
+          match fuel with
+          | 0 => pure (.ok response)
+          | fuel + 1 => do
+              let failed : Http.Policy.Retry.Attempt Nat :=
+                { attempt := attempt, code := some response.status.code
+                  transportFailure := false }
+              match ← replayDelay? failed with
+              | none => pure (boundedAsFailure outcome)
+              | some delayMs => do
+                  session.config.sleep delayMs
+                  let next ← send limit request
+                  traceAttempt (attempt + 1) next
+                  go (attempt + 1) fuel next
+    let first ← send limit request
+    traceAttempt 1 first
+    go 1 policy.maxAttempts first
+
+/-- Drive a bounded exchange after the first response, forwarding the same `limit` to every
+followed hop's bounded retry. Redirect resolution, tracing, the hop cap, and the typed
+`unsupportedLocation` failure are exactly `follow`'s; only the bounded failure shape and the
+carried limit differ. -/
+private def followBounded (session : Session Error)
+    (send : Nat → Request → IO (Except (BoundedFailure Error) Response))
+    (limit : Nat) (sent : Request) (hops remaining : Nat) (response : Response) :
+    IO (Except (BoundedFailure (Failure Error)) Response) :=
+  if !Http.Policy.Redirect.isFollowable response.status then
+    pure (.ok response)
+  else
+    match response.header? "Location" with
+    | none => pure (.ok response)
+    | some reference =>
+      match resolveLocation sent.url reference with
+      | none => do
+        session.config.trace (.redirect sent response reference .unsupported)
+        pure (.error (.error (.unsupportedLocation reference)))
+      | some destination => do
+        let decision :=
+          Http.Policy.Redirect.decide session.redirectLimits hops sent response.status
+            destination
+        session.config.trace
+          (.redirect sent response reference (.resolved destination decision))
+        match decision with
+        | .notFollowed _ => pure (.ok response)
+        | .follow next =>
+          match remaining with
+          | 0 => pure (.ok response)
+          | remaining + 1 => do
+              match ← sendBoundedWithRetry session send limit next.request with
+              | .error failure => pure (.error failure)
+              | .ok nextResponse =>
+                  followBounded session send limit next.request next.followed remaining
+                    nextResponse
+
 namespace Session
 
 /-- Send `request` through the session's transport, replaying it while the retry policy allows,
@@ -419,6 +545,34 @@ def run (session : Session Error) (request : Request) :
   | .error failure => pure (.error failure)
   | .ok response =>
       follow session request 0 session.redirectLimits.maxRedirects response
+
+/-- Send `request` through the session's bounded whole-response route under `limit`, replaying and
+following redirects exactly as `run` does, and return the final response or a bounded failure.
+
+`limit` is the most assembled response-body octets the returned response may hold, and it
+defaults to `Http.Wire.defaultMaxBodyBytes` (1 MiB, 1,048,576 octets). The same limit is carried
+through every bounded retry and every followed redirect hop, so a typed
+`WireError.bodyTooLarge limit` names the bound the caller selected. Body bytes count as the
+carrier assembled them, including content-encoded bytes; no content coding is decoded.
+
+The bounded route uses the transport's optional `sendBounded?`. A transport without it returns
+`BoundedFailure.cannotEnforceBodyBound` before any send, and the legacy unbounded `send` is never
+used instead. Otherwise the transport's typed failure is reported as
+`BoundedFailure.error (Failure.transport error)`, and a redirect whose `Location` is not
+representable reports `BoundedFailure.error (Failure.unsupportedLocation value)` exactly as `run`
+does. A retry budget of zero reports `BoundedFailure.error Failure.invalidRetryBudget` before the
+first bounded send. -/
+def runWithBodyLimit (session : Session Error) (request : Request)
+    (limit : Nat := Http.Wire.defaultMaxBodyBytes) :
+    IO (Except (BoundedFailure (Failure Error)) Response) := do
+  match session.transport.sendBounded? with
+  | none => pure (.error .cannotEnforceBodyBound)
+  | some send => do
+      match ← sendBoundedWithRetry session send limit request with
+      | .error failure => pure (.error failure)
+      | .ok response =>
+          followBounded session send limit request 0 session.redirectLimits.maxRedirects
+            response
 
 /-- Run `session` on `request` in the caller's effect `m`, applying the caller's `lift` to the one
 `IO` action `run session request`.
@@ -456,6 +610,20 @@ def runIO {m : Type → Type} (lift : {α : Type} → IO α → m α)
     (session : Session Error) (request : Request) :
     m (Except (Failure Error) Response) :=
   lift (run session request)
+
+/-- Run the bounded whole-response route on `request` in the caller's effect `m`, applying the
+caller's `lift` to the one `IO` action `runWithBodyLimit session request limit`.
+
+This is the bounded counterpart of `runIO` and adds no second driver: the result, the trace
+order, the retry and redirect decisions, and the per-call limit carried through them are exactly
+what `runWithBodyLimit` produces for that call. `limit` defaults to
+`Http.Wire.defaultMaxBodyBytes` (1 MiB, 1,048,576 octets). The runner is call-scoped and is not
+stored in the session or the pool, exactly as `runIO` documents. -/
+def runIOWithBodyLimit {m : Type → Type} (lift : {α : Type} → IO α → m α)
+    (session : Session Error) (request : Request)
+    (limit : Nat := Http.Wire.defaultMaxBodyBytes) :
+    m (Except (BoundedFailure (Failure Error)) Response) :=
+  lift (runWithBodyLimit session request limit)
 
 end Session
 

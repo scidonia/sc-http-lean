@@ -3,10 +3,25 @@
 
   The pool sits behind the `Http.Session.Transport` seam, so the session driver keeps deciding
   retry, redirect and trace behaviour while the pool decides which carrier carries one exchange.
-  It imports no runtime adapter: an adapter supplies the operations below, four required and one
+  It imports no runtime adapter: an adapter supplies the operations below, four required and two
   optional. The optional `Carrier.exchangeStream` operation carries a response incrementally; a
   carrier without it is still supported, and `Pool.sendStream` then exposes that carrier's buffered
-  `exchange` result as one data piece.
+  `exchange` result as one data piece. The optional `Carrier.exchangeBounded?` operation enforces
+  the whole-response body bound; a carrier without it is still supported by the legacy unbounded
+  route, while a bounded call refuses rather than falling back.
+
+  ## Whole-response body bound
+
+  `Pool.send` and `Carrier.exchange` are the legacy whole-response route and remain unbounded: a
+  peer may deliver any number of body bytes and they are assembled and returned. A caller that
+  needs a guarantee uses `Pool.sendBounded`, which takes a finite per-call limit defaulting to
+  `Http.Wire.defaultMaxBodyBytes` (1 MiB, 1,048,576 octets), counts the assembled body pieces as
+  the adapter delivers them (including content-encoded bytes, without decoding), and refuses with
+  `Http.Wire.WireError.bodyTooLarge limit` before retaining or joining an over-limit body. The
+  bound is carried by `Carrier.exchangeBounded?`; a carrier without that capability, or a bounded
+  call whose carrier cannot enforce the bound, returns `BoundedFailure.cannotEnforceBodyBound`
+  and never falls back to the unbounded `exchange`. The optional `Carrier.exchangeStream` route
+  is unchanged and carries no whole-response bound.
 
   Reuse is decided from the exchange itself and only then vetoed by the adapter. A request whose
   `Connection` field lists `close` refuses reuse before the response is examined, because the
@@ -65,7 +80,7 @@
   batch neither resurrects the carriers it attempted nor consumes an entry it was not given.
 
   The pool's operations on its state and carriers are `IO`-typed: the idle state is guarded by
-  `Std.Mutex`, the expiry clock and the close-failure sink are `IO` seams, and an adapter's four
+  `Std.Mutex`, the expiry clock and the close-failure sink are `IO` seams, and an adapter's
   carrier operations are `IO`. A caller whose own runtime is another monad keeps that boundary. It
   lifts `new`, `sweep`, and the pool's carrier work with its own call-scoped runner, and a session
   whose transport is `Pool.toTransport pool` is driven through `Http.Session.Session.runIO`; the
@@ -171,7 +186,8 @@ structure Carrier (Connection Error : Type) where
   /-- Open a fresh carrier for `request`'s origin. -/
   acquire : Request → IO (Except Error Connection)
   /-- Carry one exchange over an idle carrier and return the whole response after the response
-  body has been fully drained. -/
+  body has been fully drained. This legacy route is unbounded; a caller that needs a bound uses
+  `exchangeBounded?` through `Pool.sendBounded`. -/
   exchange : Connection → Request → IO (Except Error Response)
   /-- The adapter's post-drain eligibility check. It may veto reuse but never authorize it. `.ok
   true` permits the carrier's retention, `.ok false` vetoes it, and `.error error` vetoes it too:
@@ -187,6 +203,14 @@ structure Carrier (Connection Error : Type) where
   data piece, so that path buffers and has no trailer pieces. An adapter that can deliver pieces
   as they arrive overrides this operation. -/
   exchangeStream : Option (Connection → Request → IO (Except Error (CarrierStream Error))) := none
+  /-- The bounded form of `exchange`: assemble at most `limit` body octets, counted as the
+  adapter delivers them (content-encoded bytes count as delivered and are not decoded), and
+  refuse an over-limit body with the adapter's typed failure before retaining or joining it. The
+  default is `none`, which keeps every existing carrier literal source-compatible; the pool then
+  refuses a bounded call with `BoundedFailure.cannotEnforceBodyBound` rather than using the
+  unbounded `exchange`. An adapter that can enforce the bound overrides this operation. -/
+  exchangeBounded? : Option (Nat → Connection → Request →
+    IO (Except (BoundedFailure Error) Response)) := none
 
 /-! ## Idle state -/
 
@@ -726,6 +750,45 @@ def sendStream (pool : Pool Connection Error) (request : Request) :
             read? := pullStream pool origin connection request source state
             close := stopStream pool origin connection source state })
 
+/-- Decide reuse for a completed buffered response and return it: the generic decision, the
+adapter's post-drain veto, and then either the carrier's origin bucket or a close. The carrier is
+locally owned on entry and every path transfers it before returning. A veto preserves the
+completed response unless a hook raises an exception.
+
+The generic reuse decision runs before the adapter's `reusable?` is read, and only a positive
+generic decision reaches that check. An `.ok false` answer closes the carrier, an `.error` answer
+closes it and reports that exact diagnostic through the close-failure sink, and an `.ok true`
+answer releases the carrier only when the request has a canonical origin. A request with no
+canonical origin releases nothing, and an `.error` answer for it has no origin to name in the
+sink, so that diagnostic is discarded; the supported adapters refuse such a request before a
+carrier is opened. -/
+private def settleBuffered (pool : Pool Connection Error) (origin : Option Origin)
+    (connection : Connection) (request : Request) (response : Response) : IO Response := do
+  if reusableResponse request response then
+    let probed : Except Error Bool ←
+      try do
+        pool.carrier.reusable? connection
+      catch error =>
+        pool.closeOnThrow origin connection error
+    match probed with
+    | .ok true =>
+        match origin with
+        | some origin => pool.releaseIdle origin connection
+        | none => pool.closeCarrier none connection
+        pure response
+    | .ok false =>
+        pool.closeCarrier origin connection
+        pure response
+    | .error probeError => do
+        pool.closeCarrier origin connection
+        match origin with
+        | some origin => pool.config.onCloseFailure origin probeError
+        | none => pure ()
+        pure response
+  else do
+    pool.closeCarrier origin connection
+    pure response
+
 /-- Carry one exchange through the pool: acquire a carrier for the request's canonical origin,
 drain one response, decide reuse from the request and response, apply the adapter's post-drain
 veto, and either return the carrier to its origin bucket or close it. A transport failure
@@ -734,13 +797,8 @@ carrier is still locally owned — the exchange, the adapter's `reusable?`, or t
 clock — closes the carrier once and then rethrows that exact error, even when the close or its
 hook raises, so cleanup cannot replace what the caller observed.
 
-The generic reuse decision runs before the adapter's `reusable?` is read, and only a positive
-generic decision reaches that check. An `.ok false` answer closes the carrier, an `.error` answer
-closes it and reports that exact diagnostic through the close-failure sink, and an `.ok true`
-answer releases the carrier only when the request has a canonical origin. A request with no
-canonical origin releases nothing, and an `.error` answer for it has no origin to name in the
-sink, so that diagnostic is discarded; the supported adapters refuse such a request before a
-carrier is opened. A veto preserves the completed response unless a hook raises an exception. -/
+This is the legacy whole-response route and it is unbounded: the adapter assembles and returns the
+whole body however many bytes it holds. A caller that needs a bound uses `sendBounded`. -/
 def send (pool : Pool Connection Error) (request : Request) :
     IO (Except Error Response) := do
   let origin := Origin.ofUrl? request.url
@@ -760,38 +818,62 @@ def send (pool : Pool Connection Error) (request : Request) :
           pool.closeCarrier origin connection
           pure (.error error)
       | .ok response => do
-          if reusableResponse request response then
-            let probed : Except Error Bool ←
-              try do
-                pool.carrier.reusable? connection
-              catch error =>
-                pool.closeOnThrow origin connection error
-            match probed with
-            | .ok true =>
-                match origin with
-                | some origin => pool.releaseIdle origin connection
-                | none => pool.closeCarrier none connection
-                pure (.ok response)
-            | .ok false =>
-                pool.closeCarrier origin connection
-                pure (.ok response)
-            | .error probeError => do
-                pool.closeCarrier origin connection
-                match origin with
-                | some origin => pool.config.onCloseFailure origin probeError
-                | none => pure ()
-                pure (.ok response)
-          else do
-            pool.closeCarrier origin connection
-            pure (.ok response)
+          let settled ← pool.settleBuffered origin connection request response
+          pure (.ok settled)
+
+/-- Carry one exchange through the pool under a finite response-body bound. This is the bounded
+whole-response route: `limit` is the most assembled body octets the returned response may hold,
+and it defaults to `Http.Wire.defaultMaxBodyBytes` (1 MiB, 1,048,576 octets). The carrier's
+`exchangeBounded?` counts body pieces as they arrive, including content-encoded bytes without
+decoding, and refuses an over-limit body with the adapter's typed
+`Http.Wire.WireError.bodyTooLarge limit` before retaining or joining it.
+
+A carrier without `exchangeBounded?` returns `BoundedFailure.cannotEnforceBodyBound` before a
+carrier is acquired; the legacy unbounded `exchange`, `send`, and `Carrier` path is never used as
+a fallback. A carrier failure closes the carrier and is returned unchanged, and reuse is decided
+exactly as in `send`. -/
+def sendBounded (pool : Pool Connection Error) (request : Request)
+    (limit : Nat := Http.Wire.defaultMaxBodyBytes) :
+    IO (Except (BoundedFailure Error) Response) := do
+  match pool.carrier.exchangeBounded? with
+  | none => pure (.error .cannotEnforceBodyBound)
+  | some exchangeBounded => do
+      let origin := Origin.ofUrl? request.url
+      match ← pool.acquire request origin with
+      | .error error => pure (.error (.error error))
+      | .ok connection =>
+          let exchanged : Except (BoundedFailure Error) Response ←
+            try do
+              exchangeBounded limit connection request
+            catch error =>
+              pool.closeOnThrow origin connection error
+          match exchanged with
+          | .error (.error error) => do
+              pool.closeCarrier origin connection
+              pure (.error (.error error))
+          | .error .cannotEnforceBodyBound => do
+              pool.closeCarrier origin connection
+              pure (.error .cannotEnforceBodyBound)
+          | .ok response => do
+              let settled ← pool.settleBuffered origin connection request response
+              pure (.ok settled)
 
 /-- The pool as a session transport. The session driver sees one send per exchange and keeps
 owning retry, redirect and trace decisions. This transport is `IO`-typed like the pool behind it:
 a caller whose own runtime is another monad does not obtain a transport in that effect, it lifts
 the whole run through `Http.Session.Session.runIO`. The pool neither observes nor stores the
-caller's runner, and a carrier adapter that holds its own executor keeps holding it. -/
+caller's runner, and a carrier adapter that holds its own executor keeps holding it.
+
+`send` remains the unbounded legacy route. `sendBounded?` is present exactly when the carrier
+supplies `exchangeBounded?`, and it forwards to `Pool.sendBounded`, so a bounded session run
+over a carrier without that capability refuses with `BoundedFailure.cannotEnforceBodyBound`
+instead of using the legacy route. -/
 def toTransport (pool : Pool Connection Error) : Http.Session.Transport Error :=
-  { send := pool.send }
+  { send := pool.send
+    sendBounded? :=
+      match pool.carrier.exchangeBounded? with
+      | none => none
+      | some _ => some fun limit request => pool.sendBounded request limit }
 
 end Pool
 

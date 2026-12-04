@@ -32,15 +32,27 @@ always enabled; a caller can add a CA file to the platform trust store through `
 | Entry point | Purpose |
 | --- | --- |
 | `exchange : Config → Request → IO (Except Error Exchange)` | Resolve, connect, perform the verified TLS handshake for `https`, and write the request before returning the live exchange. |
+| `openExchange : Config → Request → IO (Except Error Exchange)` | Resolve, connect, perform the verified TLS handshake for `https`, and write the request head, returning the live exchange before a source-backed request body is first pulled. The first `nextEvent` reads the response head; the next pull writes the body and reports a write failure. For peers that answer before the request body completes. |
+| `Exchange.close : Exchange → IO (Except ConnectionError (Option Error))` | End the handle early: discard an unwritten deferred request body without pulling it, release the carrier through the adapter's best-effort teardown, and report its close note. Idempotent; a later `nextEvent` returns `none`. |
 | `nextEvent : Exchange → IO (Except Error (Option Event))` | Pull the next response increment; `none` after completion or terminal failure. |
 | `Event` | `.head ResponseHead`, `.body ByteArray`, `.trailers (Array Header)`, or `.complete`. |
 | `Config` | `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, `tlsCaFile`, and `tlsAlpn`. |
 | `Error` | Typed URL, resolve, connect, send, receive, TLS, ALPN, deadline, cancellation, and engine protocol failures. |
 | `Cancel.new` / `Cancel.signal` | Create a one-shot cancellation handle and signal it from another task or thread. |
 
+`TransportStd.Connection` and `TransportStd.Takeover` are capabilities over private carrier state:
+`TransportStd.connect` issues the connection and `Exchange.takeover?` issues the takeover, and
+every library-issued handle dispatches its operations through the library's private handler. A
+caller-authored value of one of these types is not a library-issued object. A caller-authored
+value owns no raw socket/connection/takeover of its own, so it cannot bypass admission or close;
+if it delegates, it acts only through the library-issued handle's gated operations, not around
+them, and its own results are its own. The write-admission and close guarantees therefore cover
+every operation that reaches a carrier through a library-issued handle.
+
 `Config.deadline` is an optional absolute `Std.Time.Millisecond.Offset` measured from the start of
-`exchange` or, on a reused carrier, from the start of `Connection.start`. A parked read waits only
-for the remaining time; the deadline is not restarted for each read. `Config.connectTimeout` is an optional absolute budget, measured from the start of `exchange`
+`exchange`, `openExchange`, or, on a reused carrier, from the start of `Connection.start`. A parked
+read waits only for the remaining time; the deadline is not restarted for each read.
+`Config.connectTimeout` is an optional absolute budget, measured from the start of `exchange`
 or `connect`, for establishing the carrier: name resolution and every resolved-address TCP connect
 attempt share this one budget rather than restarting it per attempt. It stops applying once a TCP
 connection exists, so the TLS handshake, request writes, and response reads are governed by
@@ -74,6 +86,22 @@ The engine emits the final response head first, then body chunks, the trailer se
 `.complete`. It does not retain the response body; it retains only the unfinished head or trailer
 line it is reading, within `Config.limits`. A caller that needs a whole body accumulates it itself.
 
+`openExchange` is the additive early-head route. It renders and writes the request head in the
+closing mode and returns before a source-backed request body is first pulled; a request without a
+source writes its whole body before returning. The first `nextEvent` reads the response, so the
+final head arrives while the source is still unpulled, and the next pull writes that source.
+Opening the source, a source-reported failure, or a source callback failing is reported once as
+`Error.sendFailed`; a carrier-write, deadline, or cancellation failure keeps its typed class
+(`Error.sendFailed`, `Error.deadlineExpired`, or `Error.cancelled`). A terminal failure leaves an
+already-delivered head unchanged. A stop or deadline already signalled before that deferred pull is
+observed before the source is opened or pulled; a source callback already running is not
+preempted, because `BodySource.openReader` and `BodyReader.next` take no cancellation parameter.
+`Exchange.close` ends the handle early: it discards an unwritten deferred source, closes the
+carrier through the adapter's best-effort teardown, and makes every later `nextEvent` return
+`none`. This route expects a peer that answers before it has consumed the whole request body. A
+peer that waits for the body blocks the head pull until the exchange deadline or cancellation
+fires, so a request whose body must precede the response uses `exchange`.
+
 One `Exchange` has one consumer: pull events sequentially. The engine state and socket are
 single-owner values, so two concurrent `nextEvent` calls on one exchange would race them.
 
@@ -102,15 +130,50 @@ progress can outlast a deadline or cancellation signal; the signal is observed a
 boundary after control returns. Parked socket reads are cancellable and are not subject to this
 limitation.
 
-`Std.Async` also exposes no close operation for a client socket. Plain HTTP asks the peer to close
-the one-request connection; the adapter cannot eagerly close its socket handle. For HTTPS, the
-adapter calls `Tls.Session.shutdown`, sends the resulting `close_notify`, and frees the TLS session
-when the exchange reaches a terminal event. A close failure is available through
+`Std.Async` also exposes no full close operation for a client socket. Closing a carrier is best
+effort: for HTTPS, the adapter calls `Tls.Session.shutdown`, sends the resulting `close_notify`,
+and frees the TLS session; for both schemes it shuts down the socket's write side, so the peer can
+observe EOF. The adapter does not claim that the remaining client-socket resources have been
+reclaimed; `Std.Async` may finalize them later. A close failure is available through
 `Exchange.closeError?` and does not replace the response outcome.
 
-Pull through completion or a terminal failure to release the TLS session. If a caller abandons a
-live exchange without pulling it to a terminal event, the adapter has no explicit socket-close or
-exchange-abort operation; the TLS session and socket are not eagerly released.
+Pull through completion or a terminal failure to release the carrier. `Exchange.close` does the
+same for an early exchange without pulling an unwritten source. If a caller abandons a live
+exchange without either, the adapter releases neither eagerly.
+
+The package's runtime check exercises those limits with real loopback sockets and the real
+monotonic clock. Its waits are bounded per phase, and a missed bound is a failure rather than a
+pass:
+
+- A returned, unpulled `Exchange` that is kept reachable leaves the loopback peer's read side
+  `OPEN`; the peer reports that with `recv(MSG_PEEK | MSG_DONTWAIT)`. An explicit `Exchange.close`
+  makes the same detector report `EOF`. These are peer-side observations only: they do not show
+  that the local socket or file descriptor was reclaimed. The pinned `Std.Async` exposes no
+  `TCP.Socket.Client.close` and no deterministic drop callback, so an abandoned live exchange
+  keeps its socket and TLS session until the runtime finalizer runs.
+- A loopback listener with a full accept queue and `connectTimeout` of 400 ms made `connect`
+  return the typed `Error.deadlineExpired`. The native connect was not cancelled: after the queued
+  accepts were drained, a late accept observed that connection within 3 s. Tracked connections and
+  any pending accept are cleaned up within a 3 s bound. The pinned API also has no listener close,
+  so the listener reference is dropped and its descriptor is left to the runtime finalizer.
+- A TLS peer that completes the handshake and then does not read kept a streamed 64 MiB request
+  write in flight past a 1 s exchange deadline: the exchange task was still pending after the
+  deadline. After the peer was released, the exchange returned the typed
+  `Error.deadlineExpired` within 15 s, but the peer observed an unclean end rather than a TLS
+  close: its drain read ended with `read=-1`, `SSL_ERROR_SYSCALL` (5), and
+  `SSL_RECEIVED_SHUTDOWN` unset (`received_shutdown=0`), and the peer exited 6. No `close_notify`
+  reached it on this abort path. `Std.Async` exposes no selector that cancels an in-flight socket
+  write and no full close for a client socket, so the adapter has no safe way to guarantee a TLS
+  close on this path. The check records that peer-observed outcome and makes no clean-close or
+  full local-release claim. The same strict peer detector also runs a separate explicit
+  `Exchange.close` control in the same run; it observes the client's clean `close_notify`
+  (`read=0`, `ssl_error=6`, `received_shutdown=1`), which is distinct from this deadline-aborted
+  target's unclean result and requires no server reply.
+
+The runtime executable is run under `timeout --kill-after=1s 75s`, and the focused `std-connect`
+suite child under `timeout --kill-after=1s 15s`. Because these cases wait on real operations, their
+bounds are per-phase fail-fast watchdogs around the behaviour deadline under test; they are not a
+claim that the whole suite is deterministic under load.
 
 ## Build and check
 
@@ -139,7 +202,7 @@ nix develop "path:$PWD" -c bash -c '
 
 nix develop "path:$PWD" -c bash -c '
   cd packages/transport-std &&
-  lake exe transport-std-runtime-check
+  timeout --kill-after=1s 75s lake exe transport-std-runtime-check
 '
 ```
 
@@ -149,11 +212,14 @@ lists all failed checks in that case's `FAIL` line. The executable exits nonzero
 The base and runtime HTTP peers are package-local and bind only to `127.0.0.1`. The base check
 covers response framing, request echo, HEAD, the peer-observed single `Connection: close` field,
 and terminal receive failure. The runtime check covers deadlines, cancellation, a phase-boundary
-signal, TLS request/response streaming, clean `close_notify`, truncated TLS input, and an untrusted
-certificate. It compiles the pinned dependency's shared TLS peer on loopback and generates temporary localhost
+signal, the peer-observed retained-`OPEN`/explicit-close-`EOF` limit, a real loopback connect
+continuation, a real TLS request-write stall, TLS request/response streaming, clean
+`close_notify`, truncated TLS input, and an untrusted certificate. It compiles the pinned
+dependency's shared TLS peer and the tracked `check/abandonment-peer.c` and
+`check/TlsStallPeer.c` fixtures into temporary directories, and generates temporary localhost
 certificates; `cc` and `openssl` must be on `PATH`. No public network is used.
 
 Override the base HTTP peer with the first argument or `TRANSPORT_STD_PEER`. The runtime peer can
 be overridden with its first argument or `TRANSPORT_STD_RUNTIME_PEER`; its second argument or
 `SC_TLS_BRIDGE_PEER_C` selects the shared TLS peer source. The runtime check removes its temporary
-TLS bridge peer binary and certificate material when it finishes.
+fixture binaries and certificate material when it finishes.

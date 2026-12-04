@@ -6,9 +6,11 @@
   and connection fields validate is accepted. `Stream.takeover?` then transfers the open carrier
   with the exact bytes already read after the head, which are this client's first frame input.
 
-  Every read and write after the handoff is the `Takeover`'s, so the caller's `Controls` still
-  own the read's stop token and relative bound. Frames are decoded by the shared
-  `Http.WebSocket` codec, and the pure message layer is `Http.WebSocket.Message`: input
+  Every read and write after the handoff is the `Takeover`'s, so `receive?` reads under the
+  caller's captured `Controls`; the additive `receiveWith?` applies a `ReceiveControls` — a stop
+  token and a relative budget measured at the receive's invocation — to one receive instead.
+  Frames are decoded by the shared `Http.WebSocket` codec, and the pure message layer is
+  `Http.WebSocket.Message`: input
   accumulation, fragmentation sequencing, the message and fragment bounds — the latter also
   bounding empty fragments — judged from each frame's header before its payload is decoded or
   even awaited, UTF-8 validation over the joined text, and the reassembly that completes a
@@ -42,6 +44,22 @@ abbrev EA := LeanIn.Task.EAsync Error
 /-- One application message or close observation, from the shared pure message layer. A close's
 `code` is the peer's wire code when it sent one. -/
 abbrev Message := Http.WebSocket.Message
+
+/-- The controls one `receiveWith?` call applies to its receive.
+
+`stop` is the caller's token for this receive: setting it ends a parked carrier read as a
+cancellation, not as a peer close. `readDeadline` is the relative budget for the whole receive,
+measured on the carrier's captured clock at the receive's invocation, before its admission and
+before any prefetched or buffered frame is handled, and shared by every later read and frame
+handoff, so an answered ping consumes the same budget rather than restarting it; a spent or
+sub-millisecond remainder — even with the message already buffered — is the typed transport
+deadline. `none` means the receive has no relative bound. Both outcomes release this receive's
+admission and leave the client and carrier usable. -/
+structure ReceiveControls where
+  /-- The caller's stop token for this receive. -/
+  stop : LeanIn.Task.Task Unit
+  /-- The relative budget for this receive, or `none` for no relative bound. -/
+  readDeadline : Option Std.Time.Millisecond.Offset := none
 
 private structure State where
   /-- Bytes already read from the carrier that do not yet form one complete frame. -/
@@ -202,19 +220,85 @@ private def failRefusal {α : Type} (client : Client)
 
 /-! ## Receiving and reassembly -/
 
+/-- A receive's relative budget, fixed at the receive's invocation on the carrier's captured
+clock. -/
+private structure Budget where
+  /-- The instant the receive began, in monotone nanoseconds on the carrier's captured clock. -/
+  origin : Nat
+  /-- The whole receive's relative bound. -/
+  span : Std.Time.Millisecond.Offset
+
+/-- What remains of `budget`, in whole milliseconds, or `none` when its instant is spent or less
+than a millisecond remains. The remainder is floored, so neither a carrier read nor a frame
+handoff is allowed past the receive's instant. -/
+private def remaining? (client : Client) (budget : Budget) :
+    EA (Option Std.Time.Millisecond.Offset) := do
+  let now ← liftTransport (TransportLeanin.Takeover.readOrigin? client.takeover)
+  let deadline := budget.origin + budget.span.toInt.toNat * 1000000
+  if now < deadline then
+    let left := (deadline - now) / 1000000
+    if left = 0 then
+      pure none
+    else
+      pure (some (Std.Time.Millisecond.Offset.ofNat left))
+  else
+    pure none
+
+/-- Refuse a receive whose budget is spent or below a whole millisecond. The typed transport
+deadline is thrown directly, so a controlled receive releases only its admission and leaves the
+client and carrier usable. -/
+private def ensureWithinBudget (client : Client) (budget : Option Budget) : EA Unit := do
+  match budget with
+  | none => pure ()
+  | some budget => do
+      match ← remaining? client budget with
+      | some _ => pure ()
+      | none => throw (.transport (.protocolFailed .deadlineExpired))
+
+/-- One carrier read for a receive: the takeover's captured controls for `receive?`, or a
+receive's caller controls under the remaining bound of its budget for `receiveWith?`. -/
+private def readCarrier (client : Client) (controls : Option ReceiveControls)
+    (readDeadline : Option Std.Time.Millisecond.Offset) : EA (Option ByteArray) :=
+  match controls with
+  | none => liftTransport (TransportLeanin.Takeover.read? client.takeover)
+  | some controls =>
+      liftTransport (TransportLeanin.Takeover.readWith? client.takeover controls.stop
+        readDeadline)
+
+/-- Whether `error` is one of the receive-scoped outcomes of the caller-controlled route. A stop
+and an expired receive budget release the admission and leave the client usable; the
+captured-controls route keeps its terminal treatment, and every other failure still ends the
+client. -/
+private def receiveScoped (controls : Option ReceiveControls) (error : Error) : Bool :=
+  controls.isSome && (error.isCancelled || error.isDeadlineExpired)
+
 mutual
 
 /-- Read one complete frame's worth of input, or return the message it completes.
+
+`controls` is `none` for `receive?`'s captured controls, or the caller's controls for
+`receiveWith?`; `budget` is that receive's budget, fixed at its invocation, unused on the captured
+path.
+
+The budget is measured before any buffered input is handled, so a prefetched frame — a ping to
+answer, a fragment in progress, or a message already complete — cannot be delivered after the
+receive's budget has passed. A buffered ping is measured again before its pong is written and
+again immediately after it, before the next read. When input must come from the carrier, the read
+measures what is left of the budget immediately before it starts, so no processing between reads
+is granted to the next read. A frame that is handled has the budget measured again before a
+completed message is returned.
 
 The leading header is validated first and the announced data length and fragment count are
 measured against what the message still allows — the configured message bound and frame count for
 a new message, less what a fragmented message already holds — so an oversized or over-counted
 frame is refused from its header, before the payload is decoded or even awaited. A frame that
 breaks the message sequence stays a protocol failure rather than becoming a bound failure. -/
-private partial def pump (client : Client) : EA (Option Message) := do
+private partial def pump (client : Client) (controls : Option ReceiveControls)
+    (budget : Option Budget) : EA (Option Message) := do
   let state ← liftIO (readState client)
   if state.ended then
     return none
+  ensureWithinBudget client budget
   match state.pending.announcement? with
   | .error error => failProtocol client (describeFrameError error)
   | .ok (some header) => do
@@ -226,29 +310,49 @@ private partial def pump (client : Client) : EA (Option Message) := do
           | none => pure ()
   | .ok none => pure ()
   match state.pending.readyFrame? with
-  | none => readMore client
+  | none => readMore client controls budget
   | some bytes =>
       match Http.WebSocket.decode bytes with
       | .error error => failProtocol client (describeFrameError error)
       | .ok (.complete frame _) => do
           liftIO (consumePending client bytes.size)
-          handleFrame client state frame
-      | .ok .incomplete => readMore client
+          let delivered ← handleFrame client state controls budget frame
+          match delivered with
+          | some message => do
+              ensureWithinBudget client budget
+              pure (some message)
+          | none => pure none
+      | .ok .incomplete => readMore client controls budget
 
-/-- One carrier read. A clean end with no partial frame and no fragmented message closes the
-carrier and reports end of stream; an end inside either is a typed transport failure. -/
-private partial def readMore (client : Client) : EA (Option Message) := do
+/-- One carrier read under the remaining bound measured immediately before it, so time spent
+handling prefetched or buffered input is charged to the receive's budget rather than granted to
+the read. A clean end with no partial frame and no fragmented message closes the carrier and
+reports end of stream; an end inside either is a typed transport failure. On the caller-controlled
+route, a stop and an expired receive budget are rethrown without ending the client, so the receive
+can be retried. -/
+private partial def readMore (client : Client) (controls : Option ReceiveControls)
+    (budget : Option Budget) : EA (Option Message) := do
+  let readDeadline ←
+    match budget with
+    | none => pure none
+    | some budget => do
+        match ← remaining? client budget with
+        | some left => pure (some left)
+        | none => throw (.transport (.protocolFailed .deadlineExpired))
   let observed ←
     try
-      liftTransport (TransportLeanin.Takeover.read? client.takeover)
+      readCarrier client controls readDeadline
     catch error =>
-      liftIO (markFailed client)
-      let cleanup ← releaseCarrier client
-      throw (withCleanup error cleanup)
+      if receiveScoped controls error then
+        throw error
+      else do
+        liftIO (markFailed client)
+        let cleanup ← releaseCarrier client
+        throw (withCleanup error cleanup)
   match observed with
   | some bytes => do
       liftIO (appendPending client bytes)
-      pump client
+      pump client controls budget
   | none => do
       let state ← liftIO (readState client)
       if state.reassembly.fragmented.isSome || state.pending.bytes > 0 then
@@ -260,19 +364,24 @@ private partial def readMore (client : Client) : EA (Option Message) := do
         | none => pure none
 
 private partial def handleFrame (client : Client) (state : State)
+    (controls : Option ReceiveControls) (budget : Option Budget)
     (frame : Http.WebSocket.Frame) : EA (Option Message) := do
   match frame.opcode with
-  | .ping =>
+  | .ping => do
+      ensureWithinBudget client budget
       sendFrame client { fin := true, opcode := .pong, payload := frame.payload }
-      pump client
-  | .pong => pump client
+      ensureWithinBudget client budget
+      pump client controls budget
+  | .pong => pump client controls budget
   | .close =>
       match Http.WebSocket.closeInfo frame with
       | .error error => failProtocol client (describeFrameError error)
       | .ok info => do
           -- Echo the close with no status: a received code such as 1010 is not a client-sendable
           -- wire code, and RFC 6455 accepts a close frame without a payload.
+          ensureWithinBudget client budget
           sendFrame client { fin := true, opcode := .close, payload := ByteArray.empty }
+          ensureWithinBudget client budget
           liftIO (markEnded client true)
           match ← releaseCarrier client with
           | some cause => throw (.transport cause)
@@ -284,7 +393,7 @@ private partial def handleFrame (client : Client) (state : State)
           liftIO (setReassembly client reassembly)
           match message? with
           | some message => pure (some message)
-          | none => pump client
+          | none => pump client controls budget
 
 end
 
@@ -493,7 +602,44 @@ def receive? (client : Client) : EA (Option Message) := do
   | .ok false => pure none
   | .ok true =>
       try
-        let message ← pump client
+        let message ← pump client none none
+        liftIO (releaseRead client)
+        pure message
+      catch error =>
+        liftIO (releaseRead client)
+        throw error
+
+/-- Receive one message under a caller's per-receive controls, answering a ping with a pong and
+sequencing fragments under the bound.
+
+`controls.stop` governs this receive alone: setting it ends a parked carrier read as the typed
+transport cancellation and no message is delivered. `controls.readDeadline` is the relative
+budget for the whole receive, measured on the carrier's captured clock at this call's entry,
+before its admission — before any prefetched or buffered frame is handled — and shared by every
+later carrier read and frame handoff, so answering a ping does not restart it and a frame already
+buffered cannot outlive it. Each read receives what is left of the budget, floored to a whole
+millisecond; a spent or sub-millisecond remainder is the typed transport deadline even when the
+frame that would complete the receive is already buffered. Both outcomes release this receive's
+admission and leave the client and carrier usable, so a later receive can consume the message the
+stopped or expired one did not.
+
+`none` means the carrier has ended or the client has already closed; a second concurrent receive
+is `.busy` and leaves the carrier to the first; any other failure closes the carrier and is
+reported once, as in `receive?`. -/
+def receiveWith? (client : Client) (controls : ReceiveControls) : EA (Option Message) := do
+  let budget ←
+    match controls.readDeadline with
+    | none => pure none
+    | some span => do
+        let origin ← liftTransport (TransportLeanin.Takeover.readOrigin? client.takeover)
+        pure (some ({ origin := origin, span := span } : Budget))
+  match ← liftIO (admitRead client) with
+  | .error .busy => throw .busy
+  | .error error => throw error
+  | .ok false => pure none
+  | .ok true =>
+      try
+        let message ← pump client (some controls) budget
         liftIO (releaseRead client)
         pure message
       catch error =>

@@ -9,15 +9,32 @@
  * under <fixtures-directory>/responses/; nothing is generated, and no public network is used.
  *
  * Request targets:
- *   /fixed      responses/fixed.http
- *   /chunked    responses/chunked.http
- *   /close      responses/close.http
- *   /nobody204  responses/nobody204.http
- *   /nobody304  responses/nobody304.http
- *   /head       responses/head.http
- *   /malformed  responses/malformed.http
- *   /redirect   responses/redirect.http
- *   /stall      read the request head, then read until the client closes and send nothing
+ *   /fixed             responses/fixed.http
+ *   /chunked           responses/chunked.http
+ *   /close             responses/close.http
+ *   /nobody204         responses/nobody204.http
+ *   /nobody304         responses/nobody304.http
+ *   /head              responses/head.http
+ *   /malformed         responses/malformed.http
+ *   /redirect          responses/redirect.http
+ *   /stall             read the request head, then read until the client closes and send nothing
+ *   /early-head        send a complete final 200 head, then wait for an `/early-head-reset`
+ *                      control before abortively closing the request connection
+ *   /early-head-reset  abortively close every armed `/early-head` connection and acknowledge only
+ *                      after the close, so a client still writing its body sees a write failure
+ *   /early-head-close  send a complete final 200 head, then read until the client ends the
+ *                      carrier and count the observed close
+ *   /early-head-close-wait
+ *                      acknowledge only after the watched `/early-head-close` connection ended
+ *   /source-control    send a complete final 200 head, then count the request-body bytes it
+ *                      receives until the client ends the carrier or asks for a report
+ *   /source-control-report
+ *                      settle the watched `/source-control` connection and report its own body
+ *                      byte count, its path, and whether the carrier ended with a close
+ *   /stop-before-body  the same watched-body route, reported under its own path
+ *   /stop-before-body-report
+ *                      settle the watched `/stop-before-body` connection and report its own body
+ *                      byte count, its path, and whether the carrier ended with a close
  *
  * An unknown target gets an empty 404 response. The peer is a test fixture: it is always stopped
  * by the suite, which reaps the process and removes the temporary binary directory.
@@ -27,7 +44,9 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -48,6 +67,17 @@ struct connection {
   int fd;
   const char *fixtures_dir;
 };
+
+/* The early-head handshake. `released` counts reset controls, `taken` counts the armed
+ * connections a control released, and `closed` counts the abortive closes that completed. A
+ * control waits until `closed` reaches `released`, which is what orders its acknowledgement after
+ * the reset the client's later body write must observe. Protected by one mutex and one condition
+ * variable; no connection field is touched outside it. */
+static pthread_mutex_t early_head_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t early_head_cond = PTHREAD_COND_INITIALIZER;
+static unsigned early_head_released = 0;
+static unsigned early_head_taken = 0;
+static unsigned early_head_closed = 0;
 
 static int send_all(int fd, const void *data, size_t length) {
   const unsigned char *bytes = (const unsigned char *)data;
@@ -144,6 +174,209 @@ static int send_fixture(int fd, const char *fixtures_dir, const char *name) {
   return failed;
 }
 
+/* The early-head route. This route sends a complete final response after receiving request
+ * headers and waits for explicit reset control; the case observes the head before the first
+ * body-source pull, then sends reset before releasing the source so a later write sees the
+ * reset. A zero-length response has no body to read, so the abortive close cannot compete as a
+ * response-read failure. The reset control acknowledges only after the abortive close below,
+ * and code 2 tells serve_thread to set SO_LINGER and count the close. */
+static int serve_early_head(int fd) {
+  static const char response[] =
+      "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  if (send_all(fd, response, sizeof response - 1) != 0)
+    return -1;
+  pthread_mutex_lock(&early_head_mutex);
+  while (early_head_released == early_head_taken)
+    pthread_cond_wait(&early_head_cond, &early_head_mutex);
+  early_head_taken++;
+  pthread_mutex_unlock(&early_head_mutex);
+  return 2;
+}
+
+/* The reset control. It releases every armed early-head connection and waits until each of them
+ * has completed its abortive close before it acknowledges, so the client's acknowledgement does
+ * not race the reset. */
+static int release_early_head(int fd) {
+  static const char acknowledged[] =
+      "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  pthread_mutex_lock(&early_head_mutex);
+  early_head_released++;
+  pthread_cond_broadcast(&early_head_cond);
+  while (early_head_closed < early_head_released)
+    pthread_cond_wait(&early_head_cond, &early_head_mutex);
+  pthread_mutex_unlock(&early_head_mutex);
+  return send_all(fd, acknowledged, sizeof acknowledged - 1);
+}
+
+/* The observed-close route. After the complete final head it reads until the client releases the
+ * carrier, then counts the observation. A wait control acknowledges only once the count reaches
+ * the control's own sequence, so the caller's witness is ordered after the close rather than
+ * guessed with a clock. Protected by one mutex and one condition variable. */
+static pthread_mutex_t observe_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t observe_cond = PTHREAD_COND_INITIALIZER;
+static unsigned close_wait_sequence = 0;
+static unsigned close_observed = 0;
+
+static int serve_early_head_close(int fd) {
+  static const char response[] =
+      "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  if (send_all(fd, response, sizeof response - 1) != 0)
+    return -1;
+  unsigned char sink[4096];
+  for (;;) {
+    ssize_t received = recv(fd, sink, sizeof sink, 0);
+    if (received > 0)
+      continue;
+    if (received < 0 && errno == EINTR)
+      continue;
+    break;
+  }
+  pthread_mutex_lock(&observe_mutex);
+  close_observed++;
+  pthread_cond_broadcast(&observe_cond);
+  pthread_mutex_unlock(&observe_mutex);
+  return 0;
+}
+
+static int serve_early_head_close_wait(int fd) {
+  static const char acknowledged[] =
+      "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  pthread_mutex_lock(&observe_mutex);
+  unsigned expected = ++close_wait_sequence;
+  while (close_observed < expected)
+    pthread_cond_wait(&observe_cond, &observe_mutex);
+  pthread_mutex_unlock(&observe_mutex);
+  return send_all(fd, acknowledged, sizeof acknowledged - 1);
+}
+
+/* The counted-body routes. Each watched request names its own path, and a report for that path
+ * returns the count observed for its own watched connection, so a byte count is never aggregated
+ * across paths. A settle byte wakes a target that is waiting for a body byte that will never
+ * arrive; the target then drains whatever it received before it records the count. */
+#define BODY_PATHS 2u
+#define BODY_TARGETS 16u
+static int settle_pipe[2] = {-1, -1};
+static unsigned body_armed[BODY_PATHS];
+static unsigned body_finished[BODY_PATHS];
+static unsigned body_bytes[BODY_PATHS][BODY_TARGETS];
+static unsigned body_saw_close[BODY_PATHS][BODY_TARGETS];
+static unsigned body_reports[BODY_PATHS];
+
+static const char *body_path_name(unsigned path) {
+  return path == 0 ? "/source-control" : "/stop-before-body";
+}
+
+static int serve_body_target(int fd, unsigned path) {
+  static const char response[] =
+      "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  unsigned char sink[4096];
+  if (send_all(fd, response, sizeof response - 1) != 0)
+    return -1;
+
+  pthread_mutex_lock(&observe_mutex);
+  unsigned index = body_armed[path]++;
+  pthread_cond_broadcast(&observe_cond);
+  pthread_mutex_unlock(&observe_mutex);
+  if (index >= BODY_TARGETS)
+    return -1;
+
+  /* A control whose target already finished wrote no settle byte; drop any byte a previous
+   * report left behind so this target cannot mistake it for its own wake. */
+  char stale[64];
+  while (read(settle_pipe[0], stale, sizeof stale) > 0) {
+  }
+
+  size_t total = 0;
+  unsigned saw_close = 0;
+  for (;;) {
+    struct pollfd waiting[2];
+    waiting[0].fd = fd;
+    waiting[0].events = POLLIN;
+    waiting[0].revents = 0;
+    waiting[1].fd = settle_pipe[0];
+    waiting[1].events = POLLIN;
+    waiting[1].revents = 0;
+    int ready = poll(waiting, 2, -1);
+    if (ready < 0) {
+      if (errno == EINTR)
+        continue;
+      break;
+    }
+    if (waiting[1].revents & (POLLIN | POLLHUP)) {
+      char drained[64];
+      while (read(settle_pipe[0], drained, sizeof drained) > 0) {
+      }
+      /* Every byte the client wrote before it asked for the report is already queued, so one
+       * nonblocking drain sees all of it and no further byte can arrive. */
+      for (;;) {
+        ssize_t received = recv(fd, sink, sizeof sink, MSG_DONTWAIT);
+        if (received > 0) {
+          total += (size_t)received;
+          continue;
+        }
+        if (received == 0)
+          saw_close = 1;
+        break;
+      }
+      break;
+    }
+    if (waiting[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+      ssize_t received = recv(fd, sink, sizeof sink, 0);
+      if (received > 0) {
+        total += (size_t)received;
+        continue;
+      }
+      if (received < 0 && errno == EINTR)
+        continue;
+      if (received == 0)
+        saw_close = 1;
+      break;
+    }
+  }
+
+  pthread_mutex_lock(&observe_mutex);
+  body_bytes[path][index] = (unsigned)total;
+  body_saw_close[path][index] = saw_close;
+  body_finished[path] = index + 1;
+  pthread_cond_broadcast(&observe_cond);
+  pthread_mutex_unlock(&observe_mutex);
+  return 0;
+}
+
+static int serve_body_report(int fd, unsigned path) {
+  pthread_mutex_lock(&observe_mutex);
+  unsigned expected = ++body_reports[path];
+  while (body_armed[path] < expected)
+    pthread_cond_wait(&observe_cond, &observe_mutex);
+  unsigned index = expected - 1;
+  int finished = body_finished[path] > index;
+  pthread_mutex_unlock(&observe_mutex);
+
+  if (!finished) {
+    char settle = 1;
+    ssize_t settled = write(settle_pipe[1], &settle, 1);
+    (void)settled;
+  }
+
+  pthread_mutex_lock(&observe_mutex);
+  while (body_finished[path] <= index)
+    pthread_cond_wait(&observe_cond, &observe_mutex);
+  unsigned count = body_bytes[path][index];
+  unsigned saw = body_saw_close[path][index];
+  pthread_mutex_unlock(&observe_mutex);
+
+  char body[32];
+  int body_length = snprintf(body, sizeof body, "%u", count);
+  char response[256];
+  int length = snprintf(response, sizeof response,
+      "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n"
+      "X-Peer-Target: %s\r\nX-Peer-Saw-Close: %s\r\n\r\n%s",
+      body_length, body_path_name(path), saw ? "yes" : "no", body);
+  if (length < 0 || (size_t)length >= sizeof response)
+    return -1;
+  return send_all(fd, response, (size_t)length);
+}
+
 static int serve_connection(int fd, const char *fixtures_dir) {
   unsigned char head[HEAD_CAP];
   size_t used = 0;
@@ -164,6 +397,22 @@ static int serve_connection(int fd, const char *fixtures_dir) {
     }
     return 0;
   }
+  if (strcmp(target, "/early-head") == 0)
+    return serve_early_head(fd);
+  if (strcmp(target, "/early-head-reset") == 0)
+    return release_early_head(fd);
+  if (strcmp(target, "/early-head-close") == 0)
+    return serve_early_head_close(fd);
+  if (strcmp(target, "/early-head-close-wait") == 0)
+    return serve_early_head_close_wait(fd);
+  if (strcmp(target, "/source-control") == 0)
+    return serve_body_target(fd, 0);
+  if (strcmp(target, "/stop-before-body") == 0)
+    return serve_body_target(fd, 1);
+  if (strcmp(target, "/source-control-report") == 0)
+    return serve_body_report(fd, 0);
+  if (strcmp(target, "/stop-before-body-report") == 0)
+    return serve_body_report(fd, 1);
   const char *name = fixture_name(target);
   if (name == NULL) {
     static const char notFound[] =
@@ -175,8 +424,20 @@ static int serve_connection(int fd, const char *fixtures_dir) {
 
 static void *serve_thread(void *argument) {
   struct connection *connection = argument;
-  (void)serve_connection(connection->fd, connection->fixtures_dir);
+  int phase = serve_connection(connection->fd, connection->fixtures_dir);
+  if (phase == 2) {
+    struct linger abortive;
+    abortive.l_onoff = 1;
+    abortive.l_linger = 0;
+    (void)setsockopt(connection->fd, SOL_SOCKET, SO_LINGER, &abortive, sizeof abortive);
+  }
   close(connection->fd);
+  if (phase == 2) {
+    pthread_mutex_lock(&early_head_mutex);
+    early_head_closed++;
+    pthread_cond_broadcast(&early_head_cond);
+    pthread_mutex_unlock(&early_head_mutex);
+  }
   free(connection);
   return NULL;
 }
@@ -187,6 +448,14 @@ int main(int argc, char **argv) {
     return 2;
   }
   signal(SIGPIPE, SIG_IGN);
+
+  if (pipe(settle_pipe) != 0) {
+    perror("peer: pipe");
+    return 1;
+  }
+  int settle_flags = fcntl(settle_pipe[0], F_GETFL, 0);
+  if (settle_flags >= 0)
+    (void)fcntl(settle_pipe[0], F_SETFL, settle_flags | O_NONBLOCK);
 
   int listener = socket(AF_INET, SOCK_STREAM, 0);
   if (listener < 0) {

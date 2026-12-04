@@ -39,6 +39,11 @@
   closes then report the same clean result, and the guard peer reports one accept, no request and
   no bytes.
 
+  The reset-before-release case starts one carrier, reads the peer's `RESET` row before it pulls
+  the exchange or releases the carrier, and asserts the pull's typed receive failure and a clean
+  close result. The errno-22 case classifies one `invalidArgument` value directly and is a focused
+  classifier check rather than a peer outcome.
+
   Build the peer, then run from this package's directory:
     cc -O2 -std=c11 -Wall -Wextra -o peer/transport-std-peer peer/peer.c
     lake build
@@ -51,6 +56,7 @@
 -/
 import TransportStd
 import TransportStd.Pool
+import Http.Wire.Coding
 
 open Http
 open Http.Wire
@@ -1590,6 +1596,106 @@ def checkStartRacingClose (executable : String) : IO Bool :=
           ok := (← checkWinningRequestBytes failures overlapBody.size report) && ok
           pure ok
 
+/-- A readable rendering of one exchange event, for a failure that names what arrived instead of
+the expected typed receive failure. -/
+def describeEvent (event : Event) : String :=
+  match event with
+  | .head head => s!"a head event with status {head.status.code}"
+  | .body bytes => s!"a body event of {bytes.size} bytes"
+  | .trailers fields => s!"a trailer event with {fields.size} fields"
+  | .complete => "the complete event"
+
+/-! ## Release after the observed reset
+
+One carrier carries one request; the peer reports the request it received, abortively closes, and
+only then prints `RESET`. The caller reads that row before it pulls the exchange or releases the
+carrier, so the write-side shutdown it reaches runs after the peer's abortive close. A shutdown
+that finds the connection already gone is a completed shutdown, not a close error: the public
+close reports no note. -/
+
+/-- The public close of a carrier whose owner has observed the peer's reset: the peer's `RESET`
+row is read before the exchange pull and the release, the pull is the typed receive failure, and
+the close result carries no note. -/
+def checkReleaseAfterObservedReset (executable : String) : IO Bool :=
+  runCase "reset before release: the carrier closes without a close error" fun failures =>
+    withReportPeer failures executable "close-before-release" fun peer => do
+      let target : Url := {
+        scheme := "http", host := "127.0.0.1", port := some peer.port, path := "/release" }
+      match ← connect {} { method := .get, url := target } with
+      | .error error => do
+          fail failures "the carrier opens for the request's origin" (toString error)
+          abandonCarrierCase
+      | .ok connection => do
+          let mut ok := true
+          match ← Connection.start connection { method := .get, url := target } with
+          | .error error => do
+              fail failures "the exchange starts on the carrier" (toString error)
+              abandonCarrierCase
+          | .ok live => do
+              -- The peer prints `RESET` after its abortive close, so reading that row proves the
+              -- reset was sent before this caller pulls or releases the carrier. The rows before
+              -- it are the peer's own report of the carrier and the request it received.
+              let prelude ← waitForPeerRow peer "RESET"
+              let reportPrelude := prelude.pop
+              let (observed, observedMalformed) := parseReport reportPrelude
+              ok := (← checkEq failures "the peer's accepted carriers" #[1]
+                observed.accepts) && ok
+              ok := (← checkEq failures
+                "the request is bound to the carrier it arrived on"
+                #[(1, 1)]
+                (observed.requests.map fun request =>
+                  (request.accept, request.ordinal))) && ok
+              ok := (← checkEq failures "the peer received the named request"
+                #["GET /release HTTP/1.1"]
+                (observed.requests.map reportedRequestLine)) && ok
+              ok := (← checkTrue failures "every peer report row is well formed"
+                observedMalformed.isEmpty) && ok
+              ok := (← checkEq failures
+                "the peer reports its reset before the caller releases the carrier"
+                (some "RESET") prelude.back?) && ok
+              let first ← nextEvent live
+              match first with
+              | .error (.receiveFailed _) => pure ()
+              | .error error => do
+                  fail failures "the pull after the reset is a typed receive failure"
+                    s!"expected a receive failure, got {toString error}"
+                  ok := false
+              | .ok none => do
+                  fail failures "the pull after the reset is a typed receive failure"
+                    "expected a receive failure, got .ok none"
+                  ok := false
+              | .ok (some event) => do
+                  fail failures "the pull after the reset is a typed receive failure"
+                    s!"expected a receive failure, got .ok (some {describeEvent event})"
+                  ok := false
+              let closeNote ← closeOutcome connection
+              ok := (← checkClosedCleanly failures
+                "the carrier closes after the observed reset without an error" closeNote) && ok
+              let (report, malformed, exitCode) ←
+                finishReportPeerFrom peer reportPrelude false
+              ok := (← checkEq failures "the peer exits successfully" 0 exitCode) && ok
+              ok := (← checkTrue failures "every trailing peer report row is well formed"
+                malformed.isEmpty) && ok
+              ok := (← checkTrue failures "the peer completed its report" report.settled) && ok
+              pure ok
+
+/-- The focused classifier check: every shutdown exception other than the Linux disconnect stays
+a typed send failure, and an `invalidArgument` carrying errno 22 is one of them. -/
+def checkShutdownErrnoControl : IO Bool :=
+  runCase "classifier: invalidArgument errno 22 stays a send failure" fun failures => do
+    let classified := TransportStd.InternalTesting.classifySocketShutdown
+      (.invalidArgument none 22 "a controlled shutdown failure")
+    match classified with
+    | .error (.sendFailed _) => pure true
+    | .error error => do
+        fail failures "errno 22 is a typed send failure"
+          s!"expected .error (.sendFailed _), got .error {toString error}"
+        pure false
+    | .ok () => do
+        fail failures "errno 22 is a typed send failure"
+          "expected .error (.sendFailed _), got .ok ()"
+        pure false
+
 /-! ## Pooled close wait
 
 Two public `Carrier.close` calls act on one acquired carrier, and no exchange ever starts on it,
@@ -1799,13 +1905,6 @@ end PoolCloseWait
 A receive failure ends the exchange: the same exchange reports the typed failure once, and the
 next pull reports that no further increment will arrive. -/
 
-def describeEvent (event : Event) : String :=
-  match event with
-  | .head head => s!"a head event with status {head.status.code}"
-  | .body bytes => s!"a body event of {bytes.size} bytes"
-  | .trailers fields => s!"a trailer event with {fields.size} fields"
-  | .complete => "the complete event"
-
 def checkTerminalReceiveFailure (executable : String) : IO Bool :=
   runCase "reset" fun failures =>
     withPeer failures executable "reset" fun port => do
@@ -1886,6 +1985,237 @@ def checkUnrenderableRequestRefused : IO Bool :=
           fail failures "the failure is a wire protocol failure" "a stream was returned"
           pure false
 
+/-! ## Bounded whole-response checks
+
+The response source is an in-file listener on an ephemeral `127.0.0.1` port: the package peer has
+no large or compressed response mode, so these fixture bytes live in the check. Each case drives
+the public `Http.Session.Pool.sendBounded` over `TransportStd.pooledPool` and asserts the exact
+typed outcome. -/
+
+/-- One deterministic local response source. The listener is bound before the case starts, so its
+ephemeral port is known before the pool connects. -/
+structure BoundedSource where
+  port : Nat
+  task : Task (Except IO.Error Unit)
+
+/-- Bind, listen and serve `response` once to the first accepted connection, then shut the write
+side down. A client that abandons the exchange after a bound refusal makes the send fail; the
+fixture then ends quietly, because the case's assertion is the pool outcome, not the fixture. -/
+def startBoundedSource (response : ByteArray) : IO BoundedSource := do
+  let server ← Std.Async.TCP.Socket.Server.mk
+  server.bind (Std.Net.SocketAddress.v4
+    { addr := Std.Net.IPv4Addr.mk
+        #v[(127 : UInt8), (0 : UInt8), (0 : UInt8), (1 : UInt8)]
+      port := 0 })
+  server.listen 8
+  let bound ← server.getSockName
+  let port ←
+    match bound with
+    | .v4 address => pure address.port.toNat
+    | .v6 _ => throw (IO.userError "the bounded fixture listener bound a non-IPv4 address")
+  let task ← IO.asTask (do
+      try
+        let client ← Std.Async.Async.block server.accept
+        let _ ← Std.Async.Async.block (client.recv? 65536)
+        Std.Async.Async.block (client.sendAll #[response])
+        Std.Async.Async.block client.shutdown
+      catch _ => pure ())
+    _root_.Task.Priority.dedicated
+  pure { port, task }
+
+/-- Join the fixture only when it has finished: an exchange that failed before connecting leaves
+the listener parked in `accept`, and the process must not wait on it. -/
+def finishBoundedSource (source : BoundedSource) : IO Unit := do
+  if ← IO.hasFinished source.task then
+    match source.task.get with
+    | .ok () => pure ()
+    | .error _ => pure ()
+  else
+    pure ()
+
+/-- One raw HTTP/1.1 response with a matching `Content-Length` and the fixture's extra fields. -/
+def boundedResponseBytes (headers : Array (String × String))
+    (body : ByteArray) : IO ByteArray := do
+  let mut head := "HTTP/1.1 200 OK\r\nContent-Length: " ++ toString body.size ++ "\r\n"
+  for (name, value) in headers do
+    match Header.of? name value with
+    | .error error =>
+        throw (IO.userError s!"the bounded fixture header {name} is invalid: {reprStr error}")
+    | .ok _ => head := head ++ name ++ ": " ++ value ++ "\r\n"
+  pure ((head ++ "\r\n").toUTF8 ++ body)
+
+/-- A pool over the public std adapter operation, with no idle retention, so every case closes its
+own carrier and no case depends on another's reuse. -/
+def boundedPool : IO (Http.Session.Pool Connection Error) := do
+  let config : Http.Session.Pool.Config Error :=
+    { maxIdlePerOrigin := 0, now := pure 0 }
+  pooledPool config {}
+
+def boundedRequest (port : Nat) : Request :=
+  { method := .get
+    url := { scheme := "http", host := "127.0.0.1", port := some port, path := "/bounded" } }
+
+/-- `count` copies of `byte`. -/
+def boundedOctets (count : Nat) (byte : UInt8) : ByteArray :=
+  ByteArray.mk (Array.replicate count byte)
+
+/-- The exact typed body-too-large failure at `expected`. -/
+def checkBoundedTypedError (failures : Failures) (label : String)
+    (expected : WireError)
+    (outcome : Except (Http.Session.BoundedFailure Error) Response) : IO Bool :=
+  match outcome with
+  | .error (.error (.protocolFailed (.wire error))) =>
+      checkEq failures label expected error
+  | .error (.error error) => do
+      fail failures label
+        s!"expected the wire failure {repr expected}, got the adapter failure {reprStr error}"
+      pure false
+  | .error .cannotEnforceBodyBound => do
+      fail failures label
+        s!"expected the wire failure {repr expected}, got cannotEnforceBodyBound"
+      pure false
+  | .ok response => do
+      fail failures label
+        s!"expected the wire failure {repr expected}, got a response with {response.body.size} body octets"
+      pure false
+
+/-- The exact accepted response with `expectedBody`. -/
+def checkBoundedAccepted (failures : Failures) (label : String)
+    (expectedBody : ByteArray)
+    (outcome : Except (Http.Session.BoundedFailure Error) Response) : IO Bool :=
+  match outcome with
+  | .ok response => do
+      let sizeOk ← checkEq failures (label ++ ": body size")
+        expectedBody.size response.body.size
+      let bytesOk ← checkEqBytes failures (label ++ ": body bytes")
+        expectedBody response.body
+      pure (sizeOk && bytesOk)
+  | .error (.error error) => do
+      fail failures label
+        s!"expected the response, got the adapter failure {reprStr error}"
+      pure false
+  | .error .cannotEnforceBodyBound => do
+      fail failures label "expected the response, got cannotEnforceBodyBound"
+      pure false
+
+/-- A valid gzip member whose optional comment field is over 1 MiB and whose single fixed-Huffman
+block still expands to 64 `A` octets. The ten-byte header sets only `FCOMMENT`, so a decoder that
+bounds the plain output accepts the member while a bound on the encoded bytes refuses it. -/
+def boundedGzipCommentBody : ByteArray :=
+  let header := ByteArray.mk
+    #[0x1F, 0x8B, 0x08, 0x10, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03]
+  let comment := ByteArray.mk
+    ((Array.replicate 1048600 (0x41 : UInt8)).push (0x00 : UInt8))
+  let deflateAndTrailer := ByteArray.mk
+    #[0x73, 0x74, 0xA4, 0x0C, 0x00, 0x00,
+      0x3C, 0x62, 0x4C, 0x41, 0x40, 0x00, 0x00, 0x00]
+  header ++ comment ++ deflateAndTrailer
+
+/-- The compressed fixture's own controls: its encoded size is over the shared default and its
+opt-in decode is exactly the 64-octet plain body, so the case distinguishes a bound on assembled
+bytes from a bound on decoded output. -/
+def checkBoundedGzipFixture (failures : Failures) (label : String)
+    (encoded : ByteArray) : IO Bool := do
+  let sizeOk ← checkTrue failures
+    (label ++ ": the gzip fixture's encoded size exceeds the shared default")
+    (encoded.size > Http.Wire.defaultMaxBodyBytes)
+  match Header.of? "Content-Encoding" "gzip" with
+  | .error error => do
+      fail failures (label ++ ": the gzip fixture decodes to exactly 64 A octets")
+        s!"the Content-Encoding fixture was refused: {reprStr error}"
+      pure false
+  | .ok header =>
+      match decodeContentEncoding { maxDecodedBodyBytes := 64 } #[header] encoded with
+      | .ok plain => do
+          let decodeOk ← checkEqBytes failures
+            (label ++ ": the gzip fixture decodes to exactly 64 A octets")
+            (boundedOctets 64 0x41) plain
+          pure (sizeOk && decodeOk)
+      | .error error => do
+          fail failures (label ++ ": the gzip fixture decodes to exactly 64 A octets")
+            s!"the decode reported {reprStr error}"
+          pure false
+
+/-- S1: an omitted limit selects the shared default, and the compressed fixture's assembled body
+is over it, so the exact typed failure carries that default. -/
+def checkBoundedCompressedDefault : IO Bool :=
+  runCase "S1 std pooled: gzip over the shared default is the typed bound failure" fun failures => do
+    let encoded := boundedGzipCommentBody
+    let fixtureOk ← checkBoundedGzipFixture failures "S1" encoded
+    let response ← boundedResponseBytes #[("Content-Encoding", "gzip")] encoded
+    let source ← startBoundedSource response
+    let pool ← boundedPool
+    let outcome ← Http.Session.Pool.sendBounded pool (boundedRequest source.port)
+    let resultOk ← checkBoundedTypedError failures
+      "S1: the bounded call reports bodyTooLarge at the shared default"
+      (.bodyTooLarge Http.Wire.defaultMaxBodyBytes) outcome
+    finishBoundedSource source
+    pure (fixtureOk && resultOk)
+
+/-- S3: an omitted limit applies the shared default to an identity body of exactly one octet more
+than that default, with a matching `Content-Length`. -/
+def checkBoundedIdentityDefault : IO Bool :=
+  runCase "S3 std pooled: identity over the shared default is the typed bound failure" fun failures => do
+    let body := boundedOctets (Http.Wire.defaultMaxBodyBytes + 1) 0x42
+    let fixtureOk ← checkTrue failures
+      "S3: the identity fixture is exactly one octet over the shared default"
+      (body.size == Http.Wire.defaultMaxBodyBytes + 1)
+    let response ← boundedResponseBytes #[] body
+    let source ← startBoundedSource response
+    let pool ← boundedPool
+    let outcome ← Http.Session.Pool.sendBounded pool (boundedRequest source.port)
+    let resultOk ← checkBoundedTypedError failures
+      "S3: the bounded call reports bodyTooLarge at the shared default"
+      (.bodyTooLarge Http.Wire.defaultMaxBodyBytes) outcome
+    finishBoundedSource source
+    pure (fixtureOk && resultOk)
+
+/-- S5: an explicit limit above the shared default admits a body that is above the default and at
+or below that selected limit, returned byte for byte. -/
+def checkBoundedRaisedLimit : IO Bool :=
+  runCase "S5 std pooled: an explicit raised limit admits a body above the default" fun failures => do
+    let selectedLimit := Http.Wire.defaultMaxBodyBytes + 1024
+    let body := boundedOctets (Http.Wire.defaultMaxBodyBytes + 512) 0x43
+    let fixtureOk ← checkTrue failures
+      "S5: the fixture body is above the shared default and within the selected limit"
+      (Http.Wire.defaultMaxBodyBytes < body.size && body.size <= selectedLimit)
+    let response ← boundedResponseBytes #[] body
+    let source ← startBoundedSource response
+    let pool ← boundedPool
+    let outcome ← Http.Session.Pool.sendBounded pool (boundedRequest source.port) selectedLimit
+    let resultOk ← checkBoundedAccepted failures
+      "S5: the bounded call returns the exact fixture body" body outcome
+    finishBoundedSource source
+    pure (fixtureOk && resultOk)
+
+/-- S7: an explicit limit below the shared default refuses a body that exceeds the selected limit
+while staying below the default, and the carried bound is the selected one. -/
+def checkBoundedLoweredLimit : IO Bool :=
+  runCase "S7 std pooled: an explicit lowered limit refuses a body below the default" fun failures => do
+    let selectedLimit := 512
+    let body := boundedOctets (selectedLimit + 1) 0x44
+    let fixtureOk ← checkTrue failures
+      "S7: the fixture body exceeds the selected limit and stays below the shared default"
+      (body.size > selectedLimit && body.size < Http.Wire.defaultMaxBodyBytes)
+    let response ← boundedResponseBytes #[] body
+    let source ← startBoundedSource response
+    let pool ← boundedPool
+    let outcome ← Http.Session.Pool.sendBounded pool (boundedRequest source.port) selectedLimit
+    let resultOk ← checkBoundedTypedError failures
+      "S7: the bounded call reports bodyTooLarge at the selected limit"
+      (.bodyTooLarge selectedLimit) outcome
+    finishBoundedSource source
+    pure (fixtureOk && resultOk)
+
+/-- Run only the bounded whole-response cases, so the focused route needs no peer executable. -/
+def runBoundedBody : IO UInt32 := do
+  let mut ok := true
+  ok := (← checkBoundedCompressedDefault) && ok
+  ok := (← checkBoundedIdentityDefault) && ok
+  ok := (← checkBoundedRaisedLimit) && ok
+  ok := (← checkBoundedLoweredLimit) && ok
+  pure (if ok then 0 else 1)
+
 /-! ## Entry point -/
 
 /-- Run only the pooled close-wait case against the guard peer, so the focused route does not run
@@ -1900,8 +2230,8 @@ def runPoolCloseWait (peerExecutable : String) : IO UInt32 := do
     let ok ← checkPoolCloseWait peerExecutable
     pure (if ok then 0 else 1)
 
-/-- Run exactly the three close-regression cases against the guard peers, so the focused route
-does not run the rest of the check suite. -/
+/-- Run the close-regression cases and the classifier control against the guard peers, so the
+focused route does not run the rest of the check suite. -/
 def runCloseRegressions (peerExecutable : String) : IO UInt32 := do
   if !(← System.FilePath.pathExists peerExecutable) then do
     IO.println s!"FAIL peer: the loopback peer executable is missing at {peerExecutable}"
@@ -1913,6 +2243,8 @@ def runCloseRegressions (peerExecutable : String) : IO UInt32 := do
     ok := (← checkStartRacingClose peerExecutable) && ok
     ok := (← checkCloseHeaderRefusesReuse peerExecutable) && ok
     ok := (← checkCloseDelimitedRefusesReuse peerExecutable) && ok
+    ok := (← checkReleaseAfterObservedReset peerExecutable) && ok
+    ok := (← checkShutdownErrnoControl) && ok
     pure (if ok then 0 else 1)
 
 /-- Run every case, taking the peer path from the first argument or `TRANSPORT_STD_PEER`. -/
@@ -1955,6 +2287,7 @@ def runAll (args : List String) : IO UInt32 := do
 /-- The focused `--pool-close-wait` or `--close-regressions` route, or the full suite. -/
 def run (args : List String) : IO UInt32 := do
   match args with
+  | ["--bounded-body"] => runBoundedBody
   | "--pool-close-wait" :: rest =>
       match rest with
       | [peerExecutable] => runPoolCloseWait peerExecutable

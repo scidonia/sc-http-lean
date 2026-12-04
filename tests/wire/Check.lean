@@ -8,10 +8,15 @@
   `Content-Length` line to the request body's byte count, and require exactly one
   `Connection: close`. A repeated field's values are read in received order, matched
   case-insensitively, and kept distinct rather than trimmed, decoded, or joined, so a caller
-  combines only the fields whose definitions allow it and `Set-Cookie` stays two values. A
-  query's encoded pairs are exactly the pairs it renders: a constructed query encodes each name
-  and value, a received query keeps its spelling, and a present-but-empty received query has no
-  pairs while still rendering its `?`. Response bytes are fed at every split position and must
+  combines only the fields whose definitions allow it and `Set-Cookie` stays two values. The
+  authority and origin-form target a signer reads with `requestAuthority` and `requestTarget`
+  are exactly the values the rendered request line and sole `Host` field carry, for an IPv6
+  literal, an explicit default port, an empty path, an absent query, a present-but-empty query,
+  and a raw query containing `?`. A query's encoded pairs are exactly the pairs it renders: a
+  constructed query encodes each name and value and always reports a value, a received query
+  keeps its spelling and distinguishes an item with no `=` (no value) from an explicit `flag=`
+  (an empty value), and a present-but-empty received query has no pairs while still rendering
+  its `?`. Response bytes are fed at every split position and must
   yield the same newly delivered head, its selected body framing, concatenated body bytes,
   trailers and terminal result as the unsplit input. A status line carries exactly three status
   digits, the mandatory separator after the code, and a reason phrase of HTAB, SP, VCHAR or raw
@@ -51,6 +56,7 @@ import Http.Wire.Types
 import Http.Wire.Body
 import Http.Wire.Head
 import Http.Wire
+import Http.Wire.BodyAccumulator
 import Http.Session
 
 open Http
@@ -216,27 +222,39 @@ def checkResponseHeaderValues : IO Bool := do
     pure (a && b && c)
 
 /-- The query's encoded pairs are the pairs `render` writes: constructing forms encode each name
-and value, while a received form keeps its escape spelling, its `+`, its first `=` separator, and
-its empty value for an item with no `=`. `Query.raw ""` is present-but-empty: no pairs, but its
-delimiter remains. -/
+and value and always report a value because `render` writes the `=`, while a received form keeps
+its escape spelling, its `+`, its first `=` separator, and its additional `=`. The option records
+whether the item carried an `=`, so a bare `flag` is reported with no value and `flag=` with an
+explicit empty one. `Query.raw ""` is present-but-empty: no pairs, but its delimiter remains. -/
 def checkQueryEncodedPairs : IO Bool := do
   let a ← checkEq "C1: an empty query has no encoded pairs"
-    (#[] : Array (String × String)) (Query.encodedPairs .empty)
+    (#[] : Array (String × Option String)) (Query.encodedPairs .empty)
   let constructed := Query.params #[("a b", "c/d"), ("x", "")]
   let b ← checkEq "C1: constructed pairs are percent-encoded exactly as render writes them"
-    #[("a%20b", "c%2Fd"), ("x", "")] (Query.encodedPairs constructed)
+    (#[("a%20b", some "c%2Fd"), ("x", some "")] : Array (String × Option String))
+    (Query.encodedPairs constructed)
   let c ← checkEq "C1: the constructed pairs render the exact query"
     "?a%20b=c%2Fd&x=" (Query.render constructed)
   let received := Query.raw "sig=a%2fb&plus=a+b&extra=x=y&flag"
   let d ← checkEq
-    "C1: a received query keeps its escape case, plus signs, first =, and absent ="
-    #[("sig", "a%2fb"), ("plus", "a+b"), ("extra", "x=y"), ("flag", "")]
+    "C1: a received query keeps its escape case, plus signs, later =, and absent = in order"
+    (#[("sig", some "a%2fb"), ("plus", some "a+b"), ("extra", some "x=y"),
+       ("flag", none)] : Array (String × Option String))
     (Query.encodedPairs received)
+  let absentValue ← checkEq "C1: a received item with no = reports no value"
+    (#[("flag", (none : Option String))] : Array (String × Option String))
+    (Query.encodedPairs (Query.raw "flag"))
+  let explicitEmpty ← checkEq "C1: a received item with an explicit = reports an empty value"
+    (#[("flag", (some "" : Option String))] : Array (String × Option String))
+    (Query.encodedPairs (Query.raw "flag="))
+  let distinct ← checkTrue
+    "C1: a bare flag and an explicit flag= are distinct encoded pairs"
+    (Query.encodedPairs (Query.raw "flag") != Query.encodedPairs (Query.raw "flag="))
   let e ← checkEq "C1: an empty received query has no encoded pairs"
-    (#[] : Array (String × String)) (Query.encodedPairs (Query.raw ""))
+    (#[] : Array (String × Option String)) (Query.encodedPairs (Query.raw ""))
   let f ← checkEq "C1: an empty received query still renders its bare delimiter"
     "?" (Query.render (Query.raw ""))
-  pure (a && b && c && d && e && f)
+  pure (a && b && c && d && absentValue && explicitEmpty && distinct && e && f)
 
 /-- A signed link's raw query reaches an origin-form request head unchanged, after the accessors
 have read the request's repeated `Accept` field. The exact head binds the target to the request
@@ -762,6 +780,118 @@ def checkRequestHeads : IO Bool := do
     && getWithBody && putEmpty && callerConnection && mismatch && duplicateLength
     && duplicateHost && conflictingHost && missingPort && requestTransferEncoding
     && invalidLength && emptyHost && hostCrLf && hostBareCr && hostBareLf && hostNul)
+
+/-! ## C1: the canonical authority and target -/
+
+/-- The origin-form target from a rendered request head's request line. The line is
+`<method> <target> HTTP/1.1`; the renderer refuses a target carrying SP, so exactly three pieces
+arise. -/
+def renderedRequestTarget? (bytes : ByteArray) : Option String :=
+  match (renderedLines bytes)[0]? with
+  | some line =>
+    match line.splitOn " " with
+    | [_, target, _] => some target
+    | _ => none
+  | none => none
+
+/-- One URL whose authority and target a signer reads, with the exact values the request head must
+carry. -/
+structure CanonicalTargetCase where
+  label : String
+  url : Url
+  authority : String
+  target : String
+
+/-- The two public accessors a signer reads name exactly what the rendered head writes: for each
+URL the request line's target is `requestTarget url` and the sole `Host` value is
+`requestAuthority url`. The cases are an IPv6 literal with a port, an explicit default port, an
+empty path, an absent query, a present-but-empty query, and a raw query containing `?`. -/
+def checkCanonicalAuthorityAndTarget : IO Bool := do
+  let cases : List CanonicalTargetCase := [
+    { label := "an IPv6 literal with a port"
+      url := { scheme := "http", host := "2001:db8::1", port := some 8080
+               path := "/v1/things", query := Query.raw "page=2" }
+      authority := "[2001:db8::1]:8080"
+      target := "/v1/things?page=2" },
+    { label := "an explicit default port"
+      url := { scheme := "http", host := "api.example", port := some 80
+               path := "/v1/things", query := Query.empty }
+      authority := "api.example:80"
+      target := "/v1/things" },
+    { label := "an empty path"
+      url := { scheme := "http", host := "api.example", path := "", query := Query.empty }
+      authority := "api.example"
+      target := "/" },
+    { label := "an absent query"
+      url := { scheme := "http", host := "api.example", path := "/p", query := Query.empty }
+      authority := "api.example"
+      target := "/p" },
+    { label := "a present-but-empty query"
+      url := { scheme := "http", host := "api.example", path := "/p", query := Query.raw "" }
+      authority := "api.example"
+      target := "/p?" },
+    { label := "a raw query containing ?"
+      url := { scheme := "http", host := "api.example", path := "/p"
+               query := Query.raw "a?b=c" }
+      authority := "api.example"
+      target := "/p?a?b=c" } ]
+  let results ← cases.mapM fun item => do
+    let authority ← checkEq
+      s!"C1: requestAuthority names the Host value for {item.label}"
+      item.authority (requestAuthority item.url)
+    let target ← checkEq
+      s!"C1: requestTarget names the origin-form target for {item.label}"
+      item.target (requestTarget item.url)
+    let rendered ←
+      match renderRequestHead { method := .get, url := item.url } with
+      | .error error => do
+        reportFailure s!"C1: the request head renders for {item.label}"
+          s!"expected a rendered head, got {repr error}"
+        pure false
+      | .ok bytes => do
+        let hosts := renderedFieldValues bytes "host"
+        let host ← checkEq
+          s!"C1: the sole Host value is exactly requestAuthority for {item.label}"
+          #[item.authority] hosts
+        let line ← checkEq
+          s!"C1: the request line's target is exactly requestTarget for {item.label}"
+          (some item.target) (renderedRequestTarget? bytes)
+        pure (host && line)
+    pure (authority && target && rendered)
+  pure (results.all id)
+
+/-- A canonical description assembled only from a request's public accessors: the authority, the
+origin-form target, the repeated field values in wire order combined under RFC 9110's comma-space
+rule, and the received query pairs with their `=` presence preserved. The query carries a bare
+`flag`, an explicit `empty=`, and a later `=`; the two `Accept` field lines arrive in a known
+order with an unrelated field between them. -/
+def checkCanonicalSigningDescription : IO Bool := do
+  let url : Url :=
+    { scheme := "https", host := "api.example", port := some 443
+      path := "/v1/things", query := Query.raw "sig=a%2fb&flag&empty=&extra=x=y" }
+  match requestOf? .get url
+      #[("Accept", "text/plain"), ("X-Trace", "kept"), ("accept", "application/json")]
+      ByteArray.empty with
+  | .error error => do
+    reportFailure "C1: a canonical description is built from a request's public accessors"
+      s!"fixture header refused: {repr error}"
+    pure false
+  | .ok request => do
+    let authority ← checkEq "C1: the canonical authority is the request URL's Host authority"
+      "api.example:443" (requestAuthority request.url)
+    let target ← checkEq "C1: the canonical target is the request URL's origin-form target"
+      "/v1/things?sig=a%2fb&flag&empty=&extra=x=y" (requestTarget request.url)
+    let combined ← checkEq
+      "C1: the canonical field value combines the header lines in wire order with comma-space"
+      "text/plain, application/json"
+      (String.intercalate ", " (Request.headerValues request "ACCEPT").toList)
+    let unrelated ← checkEq "C1: a field between the repeated lines is not combined into them"
+      (#["kept"] : Array String) (Request.headerValues request "x-trace")
+    let pairs ← checkEq "C1: the canonical query pairs preserve = presence and received order"
+      (#[("sig", some "a%2fb"), ("flag", none), ("empty", some ""), ("extra", some "x=y")]
+        : Array (String × Option String))
+      (Query.encodedPairs request.url.query)
+    pure (authority && target && combined && unrelated && pairs)
 
 /-! ## C4: `#` in an origin-form request target -/
 
@@ -2231,6 +2361,12 @@ open WireCheck
 #check @Http.Request.header?
 #check @Http.Response.headerValues
 #check @Http.Response.header?
+#check @Http.Header.of?
+#check @Http.Header.ofText?
+#check @Http.Header.textValue?
+#check @Http.Header.ofValid
+#check Http.Wire.requestAuthority
+#check Http.Wire.requestTarget
 #check @Http.Query.encodedPairs
 #check @Http.Wire.Decoder.step
 #check @Http.Wire.Decoder.endOfInput
@@ -2254,6 +2390,49 @@ open WireCheck
 #print axioms Http.Wire.step_preserves_head_bound
 #print axioms Http.Wire.step_from_terminal_rejects_later_bytes
 
+/-! ## Bounded response-body accumulator -/
+
+/-- S11: the accumulator accepts pieces while the assembled count stays at or below the selected
+limit, joins exactly those pieces, then refuses the first piece past the limit with the typed
+failure and leaves the earlier accumulator unchanged. -/
+def checkBoundedAccumulator : IO Bool := do
+  let first := ByteArray.mk #[0x61, 0x62]
+  let second := ByteArray.mk #[0x63, 0x64]
+  let extra := ByteArray.mk #[0x65]
+  match (Http.Wire.BodyAccumulator.bounded 4).add first with
+  | .error error => do
+      reportFailure "S11: a piece inside the selected limit is accepted" (reprStr error)
+      pure false
+  | .ok afterFirst =>
+      match afterFirst.add second with
+      | .error error => do
+          reportFailure "S11: the exact-limit piece is accepted" (reprStr error)
+          pure false
+      | .ok full => do
+          let mut ok := true
+          ok := (← checkEq
+            "S11: the accepted accumulator reports size 4" 4 full.size) && ok
+          ok := (← checkEqBytes
+            "S11: the accepted accumulator joins the four fixture octets"
+            (first ++ second) full.body) && ok
+          match full.add extra with
+          | .error (.bodyTooLarge 4) => do
+              IO.println "PASS S11: the first piece past the limit is refused as bodyTooLarge 4"
+          | .error error => do
+              reportFailure "S11: the first piece past the limit is refused as bodyTooLarge 4"
+                s!"got the refusal {reprStr error}"
+              ok := false
+          | .ok accepted => do
+              reportFailure "S11: the first piece past the limit is refused as bodyTooLarge 4"
+                s!"the accumulator retained {accepted.size} octets"
+              ok := false
+          ok := (← checkEq
+            "S11: the refused piece leaves the prior accumulator at size 4" 4 full.size) && ok
+          ok := (← checkEqBytes
+            "S11: the refused piece leaves the prior accumulator's four octets unchanged"
+            (first ++ second) full.body) && ok
+          pure ok
+
 def main : IO Unit := do
   let mut allOk := true
   allOk := (← checkValueTypes) && allOk
@@ -2270,6 +2449,8 @@ def main : IO Unit := do
   allOk := (← checkUrlEncoding) && allOk
   allOk := (← checkUrlParsing) && allOk
   allOk := (← checkRequestHeads) && allOk
+  allOk := (← checkCanonicalAuthorityAndTarget) && allOk
+  allOk := (← checkCanonicalSigningDescription) && allOk
   allOk := (← checkOriginFormFragment) && allOk
   allOk := (← checkIpv6LocationResolution) && allOk
   allOk := (← checkHeadParsing) && allOk
@@ -2301,6 +2482,7 @@ def main : IO Unit := do
   allOk := (← checkDynamicDistanceAlphabet) && allOk
   allOk := (← checkAcceptEncodingPolicy) && allOk
   allOk := (← checkAcceptEncodingRequest) && allOk
+  allOk := (← checkBoundedAccumulator) && allOk
   if allOk then
     IO.println "wire check: all assertions passed"
   else

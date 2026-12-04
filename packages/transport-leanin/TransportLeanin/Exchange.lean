@@ -234,6 +234,18 @@ private def requireBeforeDeadline (controls : Controls) : EA Unit := do
         throw (.protocolFailed .deadlineExpired)
   | _ => pure ()
 
+/-- Refuse a boundary at which the caller has already signalled a stop, or an absolute deadline is
+already reached. The deferred request-body source's `openReader` and `next` take no stop parameter,
+so this check runs before either effect; a signalled stop is reported as the cancellation it is
+even when no absolute deadline is configured. A stop that arrives while a callback runs cannot be
+observed there, because those effects have no cancellation input. -/
+private def requireBeforeSource (controls : Controls) : EA Unit := do
+  if ← stopSet controls then
+    throw (.protocolFailed .cancelled)
+  match ← deadlineState controls with
+  | .reached => throw (.protocolFailed .deadlineExpired)
+  | _ => pure ()
+
 /-! ## TCP operations -/
 
 /-- One cancelable TCP read under an explicit relative bound. A stop reports `.stopped`; an expired
@@ -788,21 +800,32 @@ structure Stream where
   later exchange's carrier. -/
   private generation : Nat
 
-/-- Remember one engine transition: its successor state and the actions the carrier must perform
-in order. Close-delimited framing is recorded here, while the decoder still carries it, because
-completion normalizes the decoder to its terminal phase. -/
-private def Stream.adopt (stream : Stream) (transition : Http.Engine.Transition) : IO Unit := do
-  stream.engine.set transition.state
-  stream.pending.set transition.actions
+/-- Remember one engine transition for one exchange: its successor state and the actions the
+carrier must perform in order. Close-delimited framing is recorded here, while the decoder still
+carries it, because completion normalizes the decoder to its terminal phase. -/
+private def adoptTransition (connection : Connection) (engine : IO.Ref Http.Engine.State)
+    (pending : IO.Ref (Array Http.Engine.Action)) (transition : Http.Engine.Transition) :
+    IO Unit := do
+  engine.set transition.state
+  pending.set transition.actions
   if transition.state.decoder.phase == .untilClose then
-    stream.connection.refuseReuse
+    connection.refuseReuse
 
-/-- Apply the pure reuse policy to the response head the engine just delivered. The header and
+/-- Apply the pure reuse policy to a response head the engine just delivered. The header and
 version reasons are final once the head is known. -/
-private def Stream.noteResponseHead (stream : Stream) (head : Http.Wire.ResponseHead) : IO Unit := do
+private def noteHeadReuse (connection : Connection) (head : Http.Wire.ResponseHead) :
+    IO Unit := do
   match Http.Policy.Reuse.decide head.version head.headers .noBody with
   | .reusable => pure ()
-  | .notReusable _ => stream.connection.refuseReuse
+  | .notReusable _ => connection.refuseReuse
+
+/-- Adopt one engine transition for the stream through the shared carrier rule. -/
+private def Stream.adopt (stream : Stream) (transition : Http.Engine.Transition) : IO Unit :=
+  adoptTransition stream.connection stream.engine stream.pending transition
+
+/-- Record the stream response head's reuse disposition through the shared carrier rule. -/
+private def Stream.noteResponseHead (stream : Stream) (head : Http.Wire.ResponseHead) : IO Unit :=
+  noteHeadReuse stream.connection head
 
 /-- End the exchange's claim and release its carrier, returning a release failure as a value so the
 handler that reports the primary failure can name both. `none` means this caller released the
@@ -923,6 +946,47 @@ read is `Error.protocolFailed .cancelled` and an expired read bound is
 the takeover, so only the relative read bound applies here. -/
 def Takeover.read? (takeover : Takeover) : EA (Option ByteArray) := do
   match ← takeover.link.read takeover.controls () with
+  | .data bytes => pure (some bytes)
+  | .eof => pure none
+  | .stopped => throw (.protocolFailed .cancelled)
+  | .deadline => throw (.protocolFailed .deadlineExpired)
+
+/-- The current instant on this takeover's captured clock, in monotone nanoseconds.
+
+This reads only the clock the carrier was taken over with: it performs no carrier I/O and changes
+no carrier or exchange state, so a caller can measure a receive's start and what remains of its
+budget without consuming input. -/
+def Takeover.readOrigin? (takeover : Takeover) : EA Nat := do
+  liftIO takeover.controls.clock.now
+
+/-- Read raw bytes from a taken-over carrier under a caller's stop token and one read's bound.
+
+`readDeadline` is the relative bound for this read alone, measured on this takeover's captured
+clock from the read's own start: a caller holding a budget for a larger operation passes what is
+left of it, so time spent handling frames or answering a ping between reads is not granted to a
+later read. The bound is floored to whole milliseconds, and a bound that is spent or below one
+millisecond expires without a carrier read, so the read cannot wait past the caller's instant.
+`readDeadline = none` leaves the read with no relative bound. The read uses `stop` in place of the
+takeover's captured stop, and the HTTP exchange's absolute deadline is not carried into the
+takeover.
+
+`none` is the peer's clean end of input; a stopped read is `Error.protocolFailed .cancelled` and
+an expired bound is `Error.protocolFailed .deadlineExpired`. -/
+def Takeover.readWith? (takeover : Takeover) (stop : LeanIn.Task.Task Unit)
+    (readDeadline : Option Std.Time.Millisecond.Offset) : EA (Option ByteArray) := do
+  let controls ←
+    match readDeadline with
+    | none => pure { takeover.controls with stop := stop, readDeadline := none }
+    | some readDeadline =>
+        if 1 ≤ readDeadline.toInt.toNat then
+          pure { takeover.controls with stop := stop, readDeadline := some readDeadline }
+        else do
+          let stopped ← liftIO (BaseIO.toIO (LeanIn.Task.Cancel.isSet stop.token))
+          if stopped then
+            throw (.protocolFailed .cancelled)
+          else
+            throw (.protocolFailed .deadlineExpired)
+  match ← takeover.link.read controls () with
   | .data bytes => pure (some bytes)
   | .eof => pure none
   | .stopped => throw (.protocolFailed .cancelled)
@@ -1102,22 +1166,11 @@ private partial def takeResponseHead (stream : Stream) : EA Stream := do
       liftIO (stream.adopt (Http.Engine.step state observation.toEngineInput))
       takeResponseHead stream
 
-/-- Start one exchange over an open carrier and return its stream positioned after the response
-head.
-
-The request must name the carrier's origin, because the socket and the verified TLS session are for
-that origin alone. Each exchange carries its own `Controls`, so a later start is not bound to the
-stop token, read bound, or absolute deadline of the first. A start whose controls already reach
-their absolute deadline is refused before the carrier is claimed or any request byte is written; a
-deadline reached while the request is being written is reported at the first response-read
-boundary. The carrier is reserved atomically before the first asynchronous carrier operation, so a
-concurrent start sees it in flight and a close cannot enter while the exchange or its stream owns
-it. A keep-alive exchange whose response leaves the carrier reusable leaves it open for the next
-exchange; a closing exchange ends the carrier at completion. `Connection.reusable?` reports the
-carrier's eligibility between exchanges. -/
-def Connection.start (connection : Connection) (request : Request) (controls : Controls)
-    (connectionMode : Http.Wire.ConnectionMode := .keepAlive) :
-    EA (Except ConnectionError Stream) := do
+/-- Refuse a request the carrier cannot carry: a scheme other than `http` or `https`, a port the
+URL cannot name, or an authority different from the carrier's origin. Nothing is written when this
+refuses. -/
+private def Connection.checkRequest (connection : Connection) (request : Request) :
+    EA (Except ConnectionError Unit) := do
   let scheme := request.url.scheme.toLower
   let (port, _) ←
     match scheme with
@@ -1135,6 +1188,27 @@ def Connection.start (connection : Connection) (request : Request) (controls : C
     let carried := Origin.describe connection.origin
     return .error (.exchange (.invalidUrl
       s!"the request names {requested}, but the connection carries {carried}"))
+  return .ok ()
+
+/-- Start one exchange over an open carrier and return its stream positioned after the response
+head.
+
+The request must name the carrier's origin, because the socket and the verified TLS session are for
+that origin alone. Each exchange carries its own `Controls`, so a later start is not bound to the
+stop token, read bound, or absolute deadline of the first. A start whose controls already reach
+their absolute deadline is refused before the carrier is claimed or any request byte is written; a
+deadline reached while the request is being written is reported at the first response-read
+boundary. The carrier is reserved atomically before the first asynchronous carrier operation, so a
+concurrent start sees it in flight and a close cannot enter while the exchange or its stream owns
+it. A keep-alive exchange whose response leaves the carrier reusable leaves it open for the next
+exchange; a closing exchange ends the carrier at completion. `Connection.reusable?` reports the
+carrier's eligibility between exchanges. -/
+def Connection.start (connection : Connection) (request : Request) (controls : Controls)
+    (connectionMode : Http.Wire.ConnectionMode := .keepAlive) :
+    EA (Except ConnectionError Stream) := do
+  match ← connection.checkRequest request with
+  | .error error => return .error error
+  | .ok () => pure ()
   let start := Http.Engine.start connection.config.limits request
     (requestHeadMode request connectionMode)
   match requestBytes start with
@@ -1320,6 +1394,216 @@ def openStream (config : Config) (request : Request) (controls : Controls) :
   let connection ← connect config request controls
   match ← connection.start request controls .closing with
   | .ok stream => pure stream
+  | .error error =>
+      let mapped := connectionErrorToError error
+      match ← connection.close with
+      | .ok () => throw mapped
+      | .error (.exchange cleanup) => throw (releaseFailure mapped cleanup)
+      | .error _ => throw mapped
+
+/-! ## The early exchange handle -/
+
+/-- One increment from an early exchange handle. -/
+inductive ExchangeEvent where
+  /-- The final response head. -/
+  | head (response : Http.StreamResponse)
+  /-- One body piece, the trailer section included. -/
+  | piece (piece : Http.StreamPiece)
+
+/-- A pull handle for one exchange started by `openExchange`. The rendered request head has been
+written and the handle is returned before the response head is read and before a source-backed
+request body is pulled. `Exchange.nextEvent` delivers the final head first, then body pieces and
+trailers in engine order, then `none`. The pull after the head writes the deferred request body, so
+the head is observable while the source is still unpulled and a write failure ends the exchange
+with the typed error. `Exchange.close` ends the handle early without pulling that source. The
+handle runs one closing-mode exchange: completion, a terminal failure, or `close` releases the
+carrier. -/
+structure Exchange where
+  private mk ::
+  private connection : Connection
+  /-- The controls this exchange's carrier reads and writes run under. -/
+  private controls : Controls
+  /-- The carrier claim this exchange holds. -/
+  private generation : Nat
+  private engine : IO.Ref Http.Engine.State
+  private pending : IO.Ref (Array Http.Engine.Action)
+  private terminal : IO.Ref Bool
+  /-- The request body source this exchange still has to write, `none` once the whole request is on
+  the wire. -/
+  private deferredBody : IO.Ref (Option Http.BodySource)
+  /-- Whether the final response head has been delivered. The deferred body is written only after
+  this, so the head always precedes the first source pull. -/
+  private headSeen : IO.Ref Bool
+
+/-- Adopt one engine transition for the exchange through the shared carrier rule. -/
+private def Exchange.adopt (exchange : Exchange) (transition : Http.Engine.Transition) :
+    IO Unit :=
+  adoptTransition exchange.connection exchange.engine exchange.pending transition
+
+/-- Complete the exchange. The route is one-shot and closing, so completion reserves the carrier's
+close; a close that fails ends the claim anyway and is raised without another release attempt. -/
+private def Exchange.finish (exchange : Exchange) : EA Unit := do
+  liftIO (exchange.terminal.set true)
+  if ← liftIO (exchange.connection.finishClaim exchange.generation false) then
+    exchange.connection.runClose
+  else
+    pure ()
+
+/-- Release the carrier of a failed exchange, returning a release failure as a value so the
+handler that reports the primary failure can name both. -/
+private def Exchange.releaseQuietly (exchange : Exchange) : EA (Option Error) := do
+  liftIO (exchange.terminal.set true)
+  if ← liftIO (exchange.connection.endClaimIfHeld exchange.generation) then
+    try
+      exchange.connection.runClose
+      pure none
+    catch error => pure (some error)
+  else
+    pure none
+
+/-- One pull of the exchange. A response head here is the final head; a switching response ends
+the HTTP exchange and this handle has no takeover, so a later pull refuses it. Each pull first
+refuses a boundary that has already reached the exchange's absolute deadline. -/
+private partial def Exchange.pull (exchange : Exchange) :
+    EA (Option ExchangeEvent) := do
+  if ← liftIO exchange.terminal.get then
+    pure none
+  else do
+    requireBeforeDeadline exchange.controls
+    let pending ← liftIO exchange.pending.get
+    match pending[0]? with
+    | some action =>
+        liftIO (exchange.pending.set (pending.extract 1 pending.size))
+        match action with
+        | .responseHead head =>
+            liftIO (noteHeadReuse exchange.connection head)
+            liftIO (exchange.headSeen.set true)
+            pure (some (.head {
+              version := head.version, status := head.status, headers := head.headers }))
+        | .bodyChunk bytes =>
+            if bytes.isEmpty then Exchange.pull exchange else pure (some (.piece (.data bytes)))
+        | .trailers fields => pure (some (.piece (.trailers fields)))
+        | .complete =>
+            exchange.finish
+            pure none
+        | .switchProtocols _ =>
+            throw (.receiveFailed
+              "the response switched protocols; the exchange handle has no takeover")
+        | .fail failure => throw (.protocolFailed failure)
+        | .writeRequestHead _ | .writeRequestBody _ | .writeRequestBodySource _ =>
+            throw (.sendFailed "the engine emitted a request-write action after the request start")
+    | none =>
+        let state ← liftIO exchange.engine.get
+        let observation ← exchange.connection.link.read exchange.controls ()
+        liftIO (exchange.adopt (Http.Engine.step state observation.toEngineInput))
+        Exchange.pull exchange
+
+/-- Deliver the next increment of an early exchange: the final response head first, then body
+pieces and trailers, then `none` after completion.
+
+The first pull reads the response, so the head arrives before a deferred request body source is
+touched. The first pull after the head writes that source and reports its failure, or the wire
+write's failure, once as the typed error. A typed failure replaces every later pull.
+
+That deferred pull first refuses a deadline or stop that is already set, so a stop signalled after
+the head and before the pull starts no source effect. The source callbacks take no stop parameter,
+so a callback already running is not preempted.
+
+`Exchange.close` ends the handle without another pull: it discards an unwritten deferred source and
+releases the carrier through the exchange's single-close reservation. -/
+def Exchange.nextEvent (exchange : Exchange) : EA (Option ExchangeEvent) := do
+  try
+    if ← liftIO exchange.headSeen.get then
+      match ← liftIO exchange.deferredBody.get with
+      | some source =>
+          requireBeforeSource exchange.controls
+          liftIO (exchange.deferredBody.set none)
+          writeBodySource exchange.connection.link exchange.controls source
+      | none => pure ()
+    Exchange.pull exchange
+  catch error =>
+    liftIO (exchange.terminal.set true)
+    match ← exchange.releaseQuietly with
+    | some cleanup => throw (releaseFailure error cleanup)
+    | none => throw error
+
+/-- Close the exchange without another pull. The handle becomes terminal, queued events and an
+unwritten deferred request body are discarded — the source is never opened or pulled — and the
+exchange's carrier claim is ended under the carrier's single-close reservation. Idempotent: every
+close after the first finds the carrier closing or closed and reports success, and a failed release
+stays retryable. A release failure is reported as the carrier's own `ConnectionError`. -/
+def Exchange.close (exchange : Exchange) : EA (Except ConnectionError Unit) := do
+  liftIO (exchange.terminal.set true)
+  liftIO (exchange.deferredBody.set none)
+  liftIO (exchange.pending.set #[])
+  if ← liftIO (exchange.connection.endClaim exchange.generation) then
+    try
+      exchange.connection.runClose
+      pure (.ok ())
+    catch error => pure (.error (.exchange error))
+  else
+    pure (.ok ())
+
+/-- Start one exchange and return a pull handle before the response head is read and before a
+source-backed request body is pulled. The rendered request head, and a request without a source's
+whole body, is written before this returns. The carrier is rendered in the closing mode, matching
+`openStream`. -/
+private def Connection.startDeferred (connection : Connection) (request : Request)
+    (controls : Controls) : EA (Except ConnectionError Exchange) := do
+  match ← connection.checkRequest request with
+  | .error error => return .error error
+  | .ok () => pure ()
+  let start := Http.Engine.start connection.config.limits request
+    (requestHeadMode request .closing)
+  match requestBytes start with
+  | .error error => return .error (.exchange error)
+  | .ok bytes =>
+      match ← deadlineState controls with
+      | .reached =>
+          if ← stopSet controls then
+            return .error (.exchange (.protocolFailed .cancelled))
+          else
+            return .error (.exchange (.protocolFailed .deadlineExpired))
+      | _ => pure ()
+      match ← liftIO connection.claim with
+      | .error error => return .error error
+      | .ok generation =>
+          let writeResult : Except Error Unit ← try
+              bytes.forM fun chunk => connection.link.write controls chunk
+              pure (.ok ())
+            catch error => pure (.error error)
+          match writeResult with
+          | .error error =>
+              match ← connection.abandon generation with
+              | none => return .error (.exchange error)
+              | some cleanup => return .error (.exchange (releaseFailure error cleanup))
+          | .ok () =>
+              let engine ← liftIO (IO.mkRef start.state)
+              let pending ← liftIO (IO.mkRef (#[] : Array Http.Engine.Action))
+              let terminal ← liftIO (IO.mkRef false)
+              let deferredBody ← liftIO (IO.mkRef request.bodySource)
+              let headSeen ← liftIO (IO.mkRef false)
+              pure (.ok {
+                connection, controls, generation, engine, pending, terminal,
+                deferredBody, headSeen })
+
+/-- Open one exchange and return its pull handle before the response head is read and before the
+request body source is first pulled. The rendered request head is written before this returns; a
+source-backed request leaves its body unwritten. `Exchange.nextEvent` reads the response, so the
+final head is delivered while the source is still unpulled, and the next pull writes the request
+body, reporting any write failure as the typed error. This route is for a peer that can answer
+before the request body is complete; a peer that waits for the whole body before responding blocks
+the head pull until the exchange's absolute deadline or stop token fires.
+
+The request is rendered in the closing mode, so the carrier is released when the exchange ends. A
+caller can end the handle early with `Exchange.close`; that discards the unwritten source without
+pulling it. This route is additive: `openStream` still writes the whole request and returns after
+the response head. -/
+def openExchange (config : Config) (request : Request) (controls : Controls) :
+    EA Exchange := do
+  let connection ← connect config request controls
+  match ← connection.startDeferred request controls with
+  | .ok exchange => pure exchange
   | .error error =>
       let mapped := connectionErrorToError error
       match ← connection.close with

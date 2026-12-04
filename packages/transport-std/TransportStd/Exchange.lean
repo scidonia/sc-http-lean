@@ -84,6 +84,30 @@ open Std
 open Std.Async
 open Std.Net
 
+namespace Internal
+
+/-- Where a carrier setup failed: before the TLS session starts, or while establishing that TLS
+session over the connected socket. This is internal to the packages: the public routes still
+report the unchanged `Error` to their callers. -/
+inductive ConnectPhase where
+  /-- Carrier setup before the TLS session starts: a scheme or port refusal, name resolution,
+  every connect attempt, and a signal observed at the boundary a connect leaves. -/
+  | setup
+  /-- The TLS session creation and handshake over an already-connected socket. -/
+  | tlsHandshake
+deriving Repr, BEq
+
+/-- A carrier-setup failure with the phase that produced it. `cause` is the unchanged public
+`Error` the same setup failure reports through `connect`, `exchange` and `openExchange`. -/
+structure ConnectFailure where
+  /-- The phase the failure came from. -/
+  phase : ConnectPhase
+  /-- The unchanged public failure. -/
+  cause : Error
+deriving Repr, BEq
+
+end Internal
+
 /-! ## Test seam -/
 
 namespace InternalTesting
@@ -574,34 +598,160 @@ private structure CarrierState where
   /-- Whether an exchange holds the carrier; the carrier carries at most one at a time. -/
   inFlight : Bool := false
 
-/-- One open carrier: a connected client socket and, for `https`, one verified TLS session. It
-carries one exchange at a time, and only while the previous response leaves it reusable. The
-reuse disposition is recorded here as the response is read, so a caller never reconstructs it
-from framing the engine has already cleared. -/
-structure Connection where
-  private mk ::
-  private socket : TCP.Socket.Client
+namespace Connection
+
+/-- The native resources and mutable disposition one open carrier owns: the connected socket, the
+verified TLS session when the scheme is `https`, and the close and exchange state. This is
+private carrier state: no public operation returns it, and the capability handle's dispatcher
+closure captures it. -/
+private structure Raw where
+  /-- The connected client socket. -/
+  socket : TCP.Socket.Client
   /-- The TLS session of an `https` carrier, `none` for `http`. -/
-  private tls : Option Tls.Session
-  private config : Config
+  tls : Option Tls.Session
+  config : Config
   /-- The origin the carrier was opened for. -/
-  private origin : Origin
+  origin : Origin
   /-- Whether the transport's end was reported to the session with `inputEof`. -/
-  private inputEnded : IO.Ref Bool
+  inputEnded : IO.Ref Bool
   /-- Why the carrier's close could not finish, when it could not. -/
-  private closeNote : IO.Ref (Option Error)
+  closeNote : IO.Ref (Option Error)
   /-- Whether the reserved close has published its terminal result. A close that another caller
   owns awaits this before reporting the carrier's close note, so it never reads the note of a
   teardown still running. -/
-  private closeDone : IO.Promise Unit
-  /-- Deterministic close hooks a test attaches to this carrier, `none` in production. Only
-  `Connection.close` reads them: the reserving call immediately before the real release, and a
-  non-owning call immediately before it waits for that release. -/
-  private closeHooks : Option InternalTesting.ConnectionCloseHooks := none
+  closeDone : IO.Promise Unit
   /-- The carrier's write activity, reuse, and in-flight disposition, guarded by this mutex. Every
   start, write, close, and exchange transition decides from this one value rather than reading
   separate fields across an asynchronous carrier step. -/
-  private state : Std.Mutex CarrierState
+  state : Std.Mutex CarrierState
+
+/-- The private implementation a `Connection` capability dispatches over. -/
+private structure Impl where
+  raw : Raw
+
+/-- The controls a caller has attached to a connection handle. `closeHooks` is `none` in
+production and is set only by the documented test seam. -/
+private structure Hooks where
+  /-- Deterministic close hooks a test attaches to this carrier, `none` in production. Only
+  `Connection.close` reads them: the reserving call immediately before the real release, and a
+  non-owning call immediately before it waits for that release. -/
+  closeHooks : Option InternalTesting.ConnectionCloseHooks := none
+
+end Connection
+
+namespace Takeover
+
+/-- The controls one taken-over read is bounded by.
+
+`deadline` is a relative bound on this read, measured from the moment it starts; `deadlineAt` is an
+absolute monotonic instant in the same domain as `IO.monoMsNow`, so several reads can share one
+budget measured once by the caller. When both are supplied the earlier is enforced, and an expired
+bound is refused before the read starts rather than after a timer is armed. `cancel` is the
+one-shot handle the read parks against. The controls replace the carrier's configured cancellation
+for the read: `cancel := none` makes the read un-cancellable, so a caller that wants the carrier's
+own handle passed at construction must pass it here explicitly. -/
+structure ReadControls where
+  /-- The relative bound on this read. `none` waits with no bound. -/
+  deadline : Option Std.Time.Millisecond.Offset := none
+  /-- The absolute monotonic instant this read must finish by, `none` for no absolute bound. -/
+  deadlineAt : Option Nat := none
+  /-- The cancellation handle this read parks against, `none` for no cancellation. -/
+  cancel : Option Cancel := none
+
+/-- The controls one taken-over write is bounded by.
+
+`deadline` is a relative bound on the caller's wait for the write, measured from the moment the call
+starts; `deadlineAt` is an absolute monotonic instant in the same domain as `IO.monoMsNow`, so
+several writes can share one budget measured once by the caller. When both are supplied the earlier
+is enforced, and the bound is checked inside the write task immediately before the native write
+starts, so a task scheduled after the bound has passed starts no write. The native write itself
+cannot be interrupted: when the bound passes first, `Error.deadlineExpired` is reported while the
+write continues in the background and retains the carrier's socket and TLS session until it
+finishes, so a caller must not treat the carrier as released or free it; `Takeover.close` refuses
+while that write is still running. A TLS write also observes the bound at each phase boundary and
+stops queuing new plaintext once it has passed. Every write takes the carrier's one write
+reservation before any native I/O: a write while another write or a close reservation holds the
+carrier is refused with `Error.sendFailed` rather than interleaving. -/
+structure WriteControls where
+  /-- The relative bound on this write's wait. `none` waits with no bound. -/
+  deadline : Option Std.Time.Millisecond.Offset := none
+  /-- The absolute monotonic instant this write's wait must end by, `none` for no absolute
+  bound. -/
+  deadlineAt : Option Nat := none
+
+/-- The private implementation a `Takeover` capability dispatches over. -/
+private structure Impl where
+  connection : Connection.Impl
+  /-- The engine state the exchange ended in; a switched state makes a stop signal emit nothing
+  while still yielding the adapter's cancellation or deadline error. -/
+  state : IO.Ref Http.Engine.State
+  /-- The exact bytes read after the response head, the caller's first payload input. -/
+  prefetched : ByteArray
+
+/-- The controls a caller has attached to a takeover handle. All fields are `none` in production
+and are set only by the documented test seams. -/
+private structure Hooks where
+  /-- A deterministic native write a test attaches to this takeover, `none` in production. Only
+  `writeWith?` reads it; `write` always uses the carrier's own socket or TLS session. -/
+  writeHooks : Option InternalTesting.WriteHooks := none
+  /-- A deterministic pre-release hook a test attaches to this takeover, `none` in production.
+  Only the `close` call that reserves the teardown reads it, immediately before the real
+  release. -/
+  closeHooks : Option InternalTesting.CloseHooks := none
+  /-- A deterministic gate a test attaches to this takeover, `none` in production. Every write
+  that reserves the carrier runs it after the reservation and before the real native write. -/
+  writeGate : Option InternalTesting.WriteGate := none
+
+private inductive Slot where
+  | prefetched
+  | hooks
+  | read
+  | readWith
+  | write
+  | writeWith
+  | close
+
+private inductive Command : Slot → Type where
+  | prefetched : Command .prefetched
+  | hooks : Command .hooks
+  | read : Command .read
+  | readWith : ReadControls → Command .readWith
+  | write : Hooks → ByteArray → Command .write
+  | writeWith : Hooks → ByteArray → WriteControls → Command .writeWith
+  | close : Hooks → Command .close
+
+/-- What each taken-over operation delivers: the pure prefetched observation, the attached
+controls, and the effectful read, write and close results. No branch carries the implementation,
+the raw carrier state, the backing connection capability, or its socket. -/
+private def Result : Slot → Type
+  | .prefetched => ByteArray
+  | .hooks => Hooks
+  | .read => IO (Except Error (Option ByteArray))
+  | .readWith => IO (Except Error (Option ByteArray))
+  | .write => IO (Except Error Unit)
+  | .writeWith => IO (Except Error Unit)
+  | .close => IO (Option Error)
+
+end Takeover
+
+/-- A carrier taken over after a switching response. The carrier is still open, and `prefetched` is
+every byte already read after the response head terminator, so it is the caller's first payload
+input. The carrier is transferred once: no further HTTP exchange may start on it, and the caller
+drives it with `read?`, `readWith?`, `write`, `writeWith?`, and `close`.
+
+The value is a capability over the private carrier implementation: this library issues it from
+`Exchange.takeover?`, and its operations are admitted by the one private dispatcher closure that is
+its only private state. The constructor and that dispatcher field are private, so an ordinary
+consumer cannot extract the connection or socket the takeover drives; every read, write, and close
+that reaches the carrier goes through the dispatcher, which keeps the write reservation and the
+close admission. -/
+structure Takeover where
+  private mk ::
+  /-- The exact bytes read after the response head terminator, the caller's first payload input. -/
+  prefetched : ByteArray
+  /-- The takeover's one private dispatcher. Every operation, and the carrier behind it, is
+  reached through this closure. -/
+  private run : ∀ {s : Takeover.Slot}, Takeover.Command s → Takeover.Result s
 
 /-- Why a carrier could not start an exchange. -/
 inductive ConnectionError where
@@ -621,8 +771,93 @@ def ConnectionError.toString : ConnectionError → String
 
 instance : ToString ConnectionError := ⟨ConnectionError.toString⟩
 
+/-- The per-exchange bookkeeping one started exchange takes from the carrier dispatcher; the
+public route pairs it with the safe, library-issued `Connection` capability and the request's
+connection mode to build the `Exchange` value the caller drives. It holds the measured exchange
+deadline and the references the exchange owns: the engine state, the queued engine actions, the
+bytes prefetched after a switching response head, the terminal flag, the request body source not
+yet pulled, and whether the final response head has been delivered. It holds no carrier
+implementation and no raw socket: those stay inside the connection's private dispatcher, and every
+carrier read, write, or claim the exchange performs goes back through that capability. -/
+private structure ExchangeSeed where
+  deadlineAt : Option Nat
+  state : IO.Ref Http.Engine.State
+  pending : IO.Ref (Array Http.Engine.Action)
+  upgraded : IO.Ref (Option ByteArray)
+  finished : IO.Ref Bool
+  deferredBody : IO.Ref (Option Http.BodySource)
+  headSeen : IO.Ref Bool
+
+namespace Connection
+
+private inductive Slot where
+  | hooks
+  | reusable
+  | close
+  | start
+  | closeNote
+  | takeover
+  | readExchange
+  | writeDeferred
+  | refuseReuse
+  | finishExchange
+  | terminateExchange
+  | releaseClaim
+
+private inductive Command : Slot → Type where
+  | hooks : Command .hooks
+  | reusable : Command .reusable
+  | close : Hooks → Command .close
+  | start : Request → Http.Wire.ConnectionMode → Command .start
+  | closeNote : Command .closeNote
+  | takeover : IO.Ref Http.Engine.State → ByteArray → Command .takeover
+  | readExchange : Option Nat → Command .readExchange
+  | writeDeferred : IO.Ref Http.Engine.State → Option Nat → Http.BodySource →
+      Command .writeDeferred
+  | refuseReuse : Command .refuseReuse
+  | finishExchange : Http.Wire.ConnectionMode → Command .finishExchange
+  | terminateExchange : Command .terminateExchange
+  | releaseClaim : Command .releaseClaim
+
+/-- What each carrier operation delivers: the attached controls, the public query and close
+results, the exchange or takeover this library issues, and the internal carrier steps the
+`Exchange` operations dispatch. No branch carries the implementation, the raw carrier state, the
+backing takeover capability, or the socket. -/
+private def Result : Slot → Type
+  | .hooks => Hooks
+  | .reusable => IO Bool
+  | .close => IO (Except ConnectionError (Option Error))
+  | .start => IO (Except ConnectionError ExchangeSeed)
+  | .closeNote => IO (Option Error)
+  | .takeover => IO (Option Takeover)
+  | .readExchange => IO (Except Error ReadResult)
+  | .writeDeferred => IO (Except Error Unit)
+  | .refuseReuse => IO Unit
+  | .finishExchange => IO Unit
+  | .terminateExchange => IO Unit
+  | .releaseClaim => IO Unit
+
+end Connection
+
+/-- One open carrier: a connected client socket and, for `https`, one verified TLS session. It
+carries one exchange at a time, and only while the previous response leaves it reusable. The
+reuse disposition is recorded here as the response is read, so a caller never reconstructs it
+from framing the engine has already cleared.
+
+The value is a capability over the private carrier implementation: this library issues it from
+`TransportStd.connect`, and its operations are admitted by the one private dispatcher closure that
+is its only state. The constructor and that field are private, so an ordinary consumer cannot
+extract the socket or TLS session the connection owns; every exchange and close that reaches the
+carrier goes through the dispatcher, which keeps the carrier's reservation and close accounting. -/
+structure Connection where
+  private mk ::
+  /-- The connection's one private dispatcher. Every operation, and the socket and TLS session
+  behind it, is reached through this closure. -/
+  private run : ∀ {s : Connection.Slot}, Connection.Command s → Connection.Result s
+
 /-- One live exchange. The carrier, the engine state and the unconsumed actions are private: a
-caller advances the exchange through `nextEvent` and inspects the close through `closeError?`. -/
+caller advances the exchange through `nextEvent`, ends it early with `close`, and inspects the
+close through `closeError?`. -/
 structure Exchange where
   private mk ::
   /-- The carrier this exchange reads from and writes to. -/
@@ -636,11 +871,18 @@ structure Exchange where
   /-- The exact bytes read after a switching response head, when the exchange ended at one. -/
   private upgraded : IO.Ref (Option ByteArray)
   private finished : IO.Ref Bool
+  /-- The request body source this exchange still has to write, `none` once the whole request has
+  been written. `openExchange` leaves an unpulled source here so the response head can be
+  delivered before the source is first pulled; the caller's next pull writes it. -/
+  private deferredBody : IO.Ref (Option Http.BodySource)
+  /-- Whether the final response head has been delivered to the caller. A deferred request body is
+  written only after this, so the head always precedes the first source pull. -/
+  private headSeen : IO.Ref Bool
 
 /-- Why the adapter could not finish closing the carrier. This is not a response failure: a
 response that completed is complete, and the close runs after its outcome is decided. -/
 def Exchange.closeError? (exchange : Exchange) : IO (Option Error) :=
-  exchange.connection.closeNote.get
+  exchange.connection.run .closeNote
 
 /-- What a close reservation attempt decided. -/
 private inductive CloseReservation where
@@ -660,8 +902,8 @@ before teardown, so no later close runs the teardown again. A later close that f
 still closing is a non-owner waiter: it awaits that teardown's terminal result and only then
 reports the stored close note. A later close that finds the carrier closed reports the stored note
 immediately. -/
-private def Connection.claimClose (connection : Connection) : IO CloseReservation :=
-  connection.state.atomically do
+private def claimClose (impl : Connection.Impl) : IO CloseReservation :=
+  impl.raw.state.atomically do
     let state ← get
     match state.activity with
     | .writing =>
@@ -672,13 +914,34 @@ private def Connection.claimClose (connection : Connection) : IO CloseReservatio
         set { state with activity := .closing, reusable := false }
         return .owned
 
+/-- The Linux `ENOTCONN` errno: the socket is not connected, which is what a write-side shutdown
+reports when the peer's abortive close has already ended the connection. -/
+private def linuxENOTCONN : UInt32 := 107
+
+/-- Classify one exception from a carrier's socket write-side shutdown. Linux reports
+`ENOTCONN` (107) as `invalidArgument` when the peer has already disconnected; the shutdown then
+has nothing left to do, so it is a completed shutdown rather than a close failure. Only the exact
+`invalidArgument none linuxENOTCONN _` shape is benign; `invalidArgument` carrying any other errno,
+and every other exception, is the typed `sendFailed` note. The exception's message is rendered
+into that note and is never inspected. -/
+private def socketShutdownResult (error : IO.Error) : Except Error Unit :=
+  match error with
+  | .invalidArgument none errno _ =>
+      if errno == linuxENOTCONN then
+        .ok ()
+      else
+        .error (.sendFailed s!"shutting down the socket write side: {error}")
+  | _ => .error (.sendFailed s!"shutting down the socket write side: {error}")
+
 /-- Tear down a carrier whose close this caller reserved: queue this side's `close_notify`, send
 what the close queued, and free the session, then shut down the socket's write side. Closing is
 best effort because the exchange outcome is already decided when it runs; a failure is preserved
-in the carrier's close note rather than replacing that outcome. `Std.Async` has no full
+in the carrier's close note rather than replacing that outcome. A write-side shutdown that reports
+Linux `ENOTCONN` because the peer already closed is not a failure: it recorded no close note, so a
+caller that observed the reset first still sees the clean `.ok none` result. `Std.Async` has no full
 client-socket close, so its remaining resources may be finalized later. -/
-private def releaseCarrierResources (connection : Connection) : IO Unit := do
-  match connection.tls with
+private def releaseCarrierResources (impl : Connection.Impl) : IO Unit := do
+  match impl.raw.tls with
   | none => pure ()
   | some session => do
       let note ← IO.mkRef (none : Option Error)
@@ -695,7 +958,7 @@ private def releaseCarrierResources (connection : Connection) : IO Unit := do
           else do
             let sent : Except Error Unit ←
               try
-                Async.block (TCP.Socket.Client.sendAll connection.socket #[bytes])
+                Async.block (TCP.Socket.Client.sendAll impl.raw.socket #[bytes])
                 pure (.ok ())
               catch e =>
                 pure (.error (.sendFailed s!"sending the TLS close_notify: {e}"))
@@ -707,17 +970,17 @@ private def releaseCarrierResources (connection : Connection) : IO Unit := do
             drain (fuel - 1)
       drain 64
       Tls.Session.free session
-      connection.closeNote.set (← note.get)
+      impl.raw.closeNote.set (← note.get)
   let socketShutdown : Except Error Unit ←
     try
-      Async.block (TCP.Socket.Client.shutdown connection.socket)
+      Async.block (TCP.Socket.Client.shutdown impl.raw.socket)
       pure (.ok ())
     catch e =>
-      pure (.error (.sendFailed s!"shutting down the socket write side: {e}"))
+      pure (socketShutdownResult e)
   match socketShutdown with
   | .error error => do
-      if (← connection.closeNote.get).isNone then
-        connection.closeNote.set (some error)
+      if (← impl.raw.closeNote.get).isNone then
+        impl.raw.closeNote.set (some error)
   | .ok () => pure ()
 
 /-- Tear down a carrier whose close this caller reserved and publish the terminal result. The
@@ -725,43 +988,43 @@ close note and the closed activity are final before that result is published, so
 caller owns reports the same stored note rather than reading the note of a teardown still
 running. A teardown failure that escapes the resource release is preserved in the close note
 before the result is published and is still raised to this caller. -/
-private def releaseCarrier (connection : Connection) : IO Unit := do
+private def releaseCarrier (impl : Connection.Impl) : IO Unit := do
   try
-    releaseCarrierResources connection
+    releaseCarrierResources impl
   catch error => do
-    if (← connection.closeNote.get).isNone then
-      connection.closeNote.set (some (.sendFailed s!"releasing the carrier: {error}"))
+    if (← impl.raw.closeNote.get).isNone then
+      impl.raw.closeNote.set (some (.sendFailed s!"releasing the carrier: {error}"))
     throw error
   finally
-    connection.state.atomically do
+    impl.raw.state.atomically do
       let state ← get
       match state.activity with
       | .closing => set { state with activity := .closed }
       | _ => pure ()
-    connection.closeDone.resolve ()
+    impl.raw.closeDone.resolve ()
 
 /-- Wait until the reserved close has published its terminal result. A close that another caller
 owns uses this before reading the carrier's close note, so it reports that note only once the
 teardown is over and the carrier's activity and note are final. A close that already completed
 resolves the wait at once. -/
-private def Connection.awaitClose (connection : Connection) : IO Unit := do
-  let _ ← IO.wait connection.closeDone.result?
+private def awaitClose (impl : Connection.Impl) : IO Unit := do
+  let _ ← IO.wait impl.raw.closeDone.result?
   pure ()
 
 /-- Close the carrier once: the caller that reserves the close tears it down, every later call
 leaves it alone, and a close refused because a write still holds the carrier releases nothing. -/
-private def closeConnection (connection : Connection) : IO Unit := do
-  match ← connection.claimClose with
-  | .owned => releaseCarrier connection
+private def closeConnection (impl : Connection.Impl) : IO Unit := do
+  match ← claimClose impl with
+  | .owned => releaseCarrier impl
   | .already => pure ()
   | .refused _ => pure ()
 
 /-- Reserve the carrier for one exchange, atomically and before the request's first write. The
 refusals are the eligibility checks this one decision replaces, so a second start cannot pass them
 while the first still writes. -/
-private def Connection.claimExchange (connection : Connection) :
+private def claimExchange (impl : Connection.Impl) :
     IO (Except ConnectionError Unit) :=
-  connection.state.atomically do
+  impl.raw.state.atomically do
     let state ← get
     match state.activity with
     | .closing | .closed =>
@@ -780,26 +1043,31 @@ private def Connection.claimExchange (connection : Connection) :
 /-- Record the exchange reservation on a carrier that has not been returned to a caller yet, so
 nothing can compete for it. The same mutex and the same reservation are used as for a reused
 carrier, which keeps the one-shot route on one release path. -/
-private def reserveFresh (connection : Connection) : IO Unit :=
-  connection.state.atomically do
+private def reserveFresh (impl : Connection.Impl) : IO Unit :=
+  impl.raw.state.atomically do
     let state ← get
     set { state with inFlight := true }
 
 /-- Release the exchange's reservation, on every terminal path: a start whose request write failed,
 a completed response, and a terminal exchange failure. -/
-private def Connection.releaseClaim (connection : Connection) : IO Unit :=
-  connection.state.atomically do
+private def releaseClaim (impl : Connection.Impl) : IO Unit :=
+  impl.raw.state.atomically do
     let state ← get
     set { state with inFlight := false }
 
 /-- Whether the carrier can start an exchange now: it is open, no exchange holds it, and the last
 completed response left it reusable. A fresh carrier is eligible. -/
-def Connection.reusable? (connection : Connection) : IO Bool :=
-  connection.state.atomically do
+private def reusableImpl (impl : Connection.Impl) : IO Bool :=
+  impl.raw.state.atomically do
     let state ← get
     match state.activity with
     | .idle => return !state.inFlight && state.reusable
     | _ => return false
+
+/-- Whether the carrier can start an exchange now: it is open, no exchange holds it, and the last
+completed response left it reusable. A fresh carrier is eligible. -/
+def Connection.reusable? (connection : Connection) : IO Bool :=
+  connection.run .reusable
 
 /-- What one `Connection.close` reservation decision produced. -/
 private inductive CloseClaim where
@@ -820,8 +1088,9 @@ write completes is admitted. Once the close is reserved it is sticky: no later c
 teardown again. A call that finds the carrier still closing waits for the reserved teardown's
 terminal result and only then reports the stored close note; a call that finds the carrier closed
 reports the stored note immediately. -/
-def Connection.close (connection : Connection) : IO (Except ConnectionError (Option Error)) := do
-  let claimed : Except ConnectionError CloseClaim ← connection.state.atomically do
+private def closeImpl (impl : Connection.Impl) (hooks : Connection.Hooks) :
+    IO (Except ConnectionError (Option Error)) := do
+  let claimed : Except ConnectionError CloseClaim ← impl.raw.state.atomically do
     let state ← get
     if state.inFlight then
       return .error .busy
@@ -836,18 +1105,48 @@ def Connection.close (connection : Connection) : IO (Except ConnectionError (Opt
   match claimed with
   | .error error => pure (.error error)
   | .ok .owned => do
-      if let some hooks := connection.closeHooks then
+      if let some hooks := hooks.closeHooks then
         hooks.beforeRelease
-      releaseCarrier connection
-      pure (.ok (← connection.closeNote.get))
+      releaseCarrier impl
+      pure (.ok (← impl.raw.closeNote.get))
   | .ok .closing => do
-      if let some hooks := connection.closeHooks then
+      if let some hooks := hooks.closeHooks then
         hooks.onWait
-      connection.awaitClose
-      pure (.ok (← connection.closeNote.get))
+      awaitClose impl
+      pure (.ok (← impl.raw.closeNote.get))
   | .ok .closed => do
-      connection.awaitClose
-      pure (.ok (← connection.closeNote.get))
+      awaitClose impl
+      pure (.ok (← impl.raw.closeNote.get))
+
+/-- Close the carrier once with the controls attached to this handle. The public operation
+dispatches through the library's private handler, so the caller cannot bypass the close
+admission. -/
+def Connection.close (connection : Connection) :
+    IO (Except ConnectionError (Option Error)) :=
+  connection.run (.close (connection.run .hooks))
+
+namespace Connection
+
+/-- Re-issue a connection handle with modified attached controls. The returned handle delegates
+every command to the given handle's private dispatcher, so it still dispatches through the
+library's private handler; only the controls it reports are changed. -/
+private def withHooks (connection : Connection) (modify : Hooks → Hooks) : Connection :=
+  Connection.mk fun {_s} cmd =>
+    match cmd with
+    | .hooks => modify (connection.run .hooks)
+    | .reusable => connection.run .reusable
+    | .close hooks => connection.run (.close hooks)
+    | .start request connectionMode => connection.run (.start request connectionMode)
+    | .closeNote => connection.run .closeNote
+    | .takeover state prefetched => connection.run (.takeover state prefetched)
+    | .readExchange deadlineAt => connection.run (.readExchange deadlineAt)
+    | .writeDeferred state deadlineAt source => connection.run (.writeDeferred state deadlineAt source)
+    | .refuseReuse => connection.run .refuseReuse
+    | .finishExchange connectionMode => connection.run (.finishExchange connectionMode)
+    | .terminateExchange => connection.run .terminateExchange
+    | .releaseClaim => connection.run .releaseClaim
+
+end Connection
 
 namespace InternalTesting
 
@@ -859,7 +1158,7 @@ its real carrier, so this is a seam for observing or holding a close already in 
 than a substitute for a carrier. -/
 def connectionWithCloseHooks (connection : Connection)
     (hooks : ConnectionCloseHooks) : Connection :=
-  { connection with closeHooks := some hooks }
+  Connection.withHooks connection fun attached => { attached with closeHooks := some hooks }
 
 end InternalTesting
 
@@ -1165,88 +1464,28 @@ private def writeBodySource (config : Config) (deadlineAt : Option Nat)
 
 /-! ## Taking over an upgraded carrier -/
 
-/-- A carrier taken over after a switching response. The carrier is still open, and `prefetched` is
-every byte already read after the response head terminator, so it is the caller's first payload
-input. The carrier is transferred once: no further HTTP exchange may start on it, and the caller
-drives it with `read?`, `readWith?`, `write`, `writeWith?`, and `close`. -/
-structure Takeover where
-  private mk ::
-  /-- The exact bytes read after the response head, the caller's first payload input. -/
-  prefetched : ByteArray
-  private connection : Connection
-  /-- The engine state the exchange ended in; a switched state makes a stop signal emit nothing
-  while still yielding the adapter's cancellation or deadline error. -/
-  private state : IO.Ref Http.Engine.State
-  /-- A deterministic native write a test attaches to this takeover, `none` in production. Only
-  `writeWith?` reads it; `write` always uses the carrier's own socket or TLS session. -/
-  private writeHooks : Option InternalTesting.WriteHooks := none
-  /-- A deterministic pre-release hook a test attaches to this takeover, `none` in production.
-  Only the `close` call that reserves the teardown reads it, immediately before the real release. -/
-  private closeHooks : Option InternalTesting.CloseHooks := none
-  /-- A deterministic gate a test attaches to this takeover, `none` in production. Every write
-  that reserves the carrier runs it after the reservation and before the real native write. -/
-  private writeGate : Option InternalTesting.WriteGate := none
-
-/-- The controls one taken-over read is bounded by.
-
-`deadline` is a relative bound on this read, measured from the moment it starts; `deadlineAt` is an
-absolute monotonic instant in the same domain as `IO.monoMsNow`, so several reads can share one
-budget measured once by the caller. When both are supplied the earlier is enforced, and an expired
-bound is refused before the read starts rather than after a timer is armed. `cancel` is the
-one-shot handle the read parks against. The controls replace the carrier's configured cancellation
-for the read: `cancel := none` makes the read un-cancellable, so a caller that wants the carrier's
-own handle passed at construction must pass it here explicitly. -/
-structure Takeover.ReadControls where
-  /-- The relative bound on this read. `none` waits with no bound. -/
-  deadline : Option Std.Time.Millisecond.Offset := none
-  /-- The absolute monotonic instant this read must finish by, `none` for no absolute bound. -/
-  deadlineAt : Option Nat := none
-  /-- The cancellation handle this read parks against, `none` for no cancellation. -/
-  cancel : Option Cancel := none
-
-/-- The controls one taken-over write is bounded by.
-
-`deadline` is a relative bound on the caller's wait for the write, measured from the moment the call
-starts; `deadlineAt` is an absolute monotonic instant in the same domain as `IO.monoMsNow`, so
-several writes can share one budget measured once by the caller. When both are supplied the earlier
-is enforced, and the bound is checked inside the write task immediately before the native write
-starts, so a task scheduled after the bound has passed starts no write. The native write itself
-cannot be interrupted: when the bound passes first, `Error.deadlineExpired` is reported while the
-write continues in the background and retains the carrier's socket and TLS session until it
-finishes, so a caller must not treat the carrier as released or free it; `Takeover.close` refuses
-while that write is still running. A TLS write also observes the bound at each phase boundary and
-stops queuing new plaintext once it has passed. Every write takes the carrier's one write
-reservation before any native I/O: a write while another write or a close reservation holds the
-carrier is refused with `Error.sendFailed` rather than interleaving. -/
-structure Takeover.WriteControls where
-  /-- The relative bound on this write's wait. `none` waits with no bound. -/
-  deadline : Option Std.Time.Millisecond.Offset := none
-  /-- The absolute monotonic instant this write's wait must end by, `none` for no absolute
-  bound. -/
-  deadlineAt : Option Nat := none
-
 /-- Read one raw increment from a taken-over carrier through the exchange's own carrier read.
 `config` is the carrier configuration the read uses, with the caller's cancellation handle in
 place of the configured one; `deadlineAt` is the absolute monotonic instant the read must finish
 by, `none` without a bound. -/
-private partial def readTakeover (takeover : Takeover) (config : Config)
+private partial def readTakeover (impl : Takeover.Impl) (config : Config)
     (deadlineAt : Option Nat) (fuel : Nat) :
     IO (Except Error (Option ByteArray)) := do
   if fuel = 0 then
     pure (.error (.receiveFailed "the carrier made no read progress"))
   else
     let observed ←
-      match takeover.connection.tls with
+      match impl.connection.raw.tls with
       | none =>
-          receiveRaw takeover.connection.socket config deadlineAt
+          receiveRaw impl.connection.raw.socket config deadlineAt
       | some session =>
-          readTlsPlaintext takeover.connection.socket session config deadlineAt
-            takeover.connection.inputEnded 4096
+          readTlsPlaintext impl.connection.raw.socket session config deadlineAt
+            impl.connection.raw.inputEnded 4096
     match observed with
     | .error error => pure (.error error)
     | .ok (.data bytes) =>
         if bytes.isEmpty then
-          readTakeover takeover config deadlineAt (fuel - 1)
+          readTakeover impl config deadlineAt (fuel - 1)
         else
           pure (.ok (some bytes))
     | .ok .endOfInput => pure (.ok none)
@@ -1255,8 +1494,9 @@ private partial def readTakeover (takeover : Takeover) (config : Config)
 
 /-- Read raw bytes from a taken-over carrier. `none` is the peer's clean end of input. The read
 uses the carrier's configured cancellation handle and has no bound of its own. -/
-def Takeover.read? (takeover : Takeover) : IO (Except Error (Option ByteArray)) :=
-  readTakeover takeover takeover.connection.config none 4096
+private def readTakeoverUnbounded (impl : Takeover.Impl) :
+    IO (Except Error (Option ByteArray)) :=
+  readTakeover impl impl.connection.raw.config none 4096
 
 /-- Read raw bytes from a taken-over carrier under the caller's controls. `none` is the peer's
 clean end of input; an expired bound is `Error.deadlineExpired` and a signalled handle is
@@ -1265,32 +1505,31 @@ input. A relative `deadline` is measured once for this call, and an absolute `de
 same kind of instant the exchange's own deadline uses; when both are supplied the earlier applies,
 and an already-expired bound is refused before any read starts. Every internal retry uses the one
 absolute instant, so a short or empty read does not restart the bound. -/
-def Takeover.readWith? (takeover : Takeover) (controls : Takeover.ReadControls := {}) :
+private def readTakeoverWith (impl : Takeover.Impl) (controls : Takeover.ReadControls) :
     IO (Except Error (Option ByteArray)) := do
   let deadlineAt := earliestDeadline
     (instantFromNow (← IO.monoMsNow) controls.deadline) controls.deadlineAt
   if ← deadlineReached deadlineAt then
     return .error .deadlineExpired
-  readTakeover takeover { takeover.connection.config with cancel := controls.cancel }
-    deadlineAt 4096
+  readTakeover impl { impl.connection.raw.config with cancel := controls.cancel } deadlineAt 4096
 
 /-- Write raw bytes over a taken-over carrier, through the same plain-socket or TLS write the
 exchange used. `deadlineAt` is the absolute monotonic instant an in-flight TLS write observes at
 its phase boundaries, so it stops queuing new plaintext once the bound has passed; a plain socket
 write has no such boundary. -/
-private def writeTakeover (takeover : Takeover) (deadlineAt : Option Nat)
+private def writeTakeover (impl : Takeover.Impl) (deadlineAt : Option Nat)
     (bytes : ByteArray) : IO (Except Error Unit) :=
-  match takeover.connection.tls with
-  | none => sendBytes takeover.connection.socket #[bytes]
+  match impl.connection.raw.tls with
+  | none => sendBytes impl.connection.raw.socket #[bytes]
   | some session =>
-      writeTls takeover.connection.socket session takeover.connection.config deadlineAt
-        takeover.state takeover.connection.inputEnded bytes 0 4096
+      writeTls impl.connection.raw.socket session impl.connection.raw.config deadlineAt
+        impl.state impl.connection.raw.inputEnded bytes 0 4096
 
 /-- Reserve the carrier for one native write under its mutex. A write is admitted only while no
 other write holds the carrier and no close has reserved it; the refusal is typed `sendFailed` and
 happens before any hook or native I/O. -/
-private def Connection.claimWrite (connection : Connection) : IO (Except Error Unit) :=
-  connection.state.atomically do
+private def claimWrite (impl : Connection.Impl) : IO (Except Error Unit) :=
+  impl.raw.state.atomically do
     let state ← get
     match state.activity with
     | .idle =>
@@ -1304,8 +1543,8 @@ private def Connection.claimWrite (connection : Connection) : IO (Except Error U
 /-- Release one write reservation. Called only when the write that holds it has actually
 completed, so a caller whose bounded wait expired earlier does not free the carrier under the
 still-running native write. -/
-private def Connection.releaseWrite (connection : Connection) : IO Unit :=
-  connection.state.atomically do
+private def releaseWrite (impl : Connection.Impl) : IO Unit :=
+  impl.raw.state.atomically do
     let state ← get
     match state.activity with
     | .writing => set { state with activity := .idle }
@@ -1314,14 +1553,14 @@ private def Connection.releaseWrite (connection : Connection) : IO Unit :=
 /-- Run one admitted write, releasing its reservation when the operation itself exits, whether it
 returns, fails, or throws. The reservation is not released by the caller's wait, so a bounded
 write that outlives its deadline keeps the carrier to itself until it actually returns. -/
-private def reservedWrite (connection : Connection) (operation : IO (Except Error Unit)) :
+private def reservedWrite (impl : Connection.Impl) (operation : IO (Except Error Unit)) :
     IO (Except Error Unit) := do
   try
     let result ← operation
-    connection.releaseWrite
+    releaseWrite impl
     pure result
   catch error => do
-    connection.releaseWrite
+    releaseWrite impl
     throw error
 
 /-- Admit and run one native carrier write under an optional absolute wait bound. Admission is one
@@ -1332,7 +1571,7 @@ exits, so the typed deadline result leaves the carrier reserved until the native
 task that cannot be started releases the reservation in the caller, because no write is running to
 own it; an exception after the task started leaves the reservation to that task rather than
 releasing it under a write that is still using the carrier. -/
-private def writeReserved (connection : Connection)
+private def writeReserved (impl : Connection.Impl)
     (gate : Option InternalTesting.WriteGate) (deadlineAt : Option Nat)
     (operation : IO (Except Error Unit)) : IO (Except Error Unit) := do
   -- The gate runs while the reservation is held and before the write begins, so a test can hold
@@ -1342,22 +1581,22 @@ private def writeReserved (connection : Connection)
     | some gate => gate.beforeWrite
     | none => pure ()
     operation
-  match ← connection.claimWrite with
+  match ← claimWrite impl with
   | .error error => pure (.error error)
   | .ok () =>
       match deadlineAt with
-      | none => reservedWrite connection gated
+      | none => reservedWrite impl gated
       | some instant => do
           let task? ←
             try
               if instant ≤ (← IO.monoMsNow) then do
-                connection.releaseWrite
+                releaseWrite impl
                 pure (none : Option (Task (Except IO.Error (Except Error Unit))))
               else
-                pure (some (← IO.asTask (reservedWrite connection gated)))
+                pure (some (← IO.asTask (reservedWrite impl gated)))
             catch error => do
               -- No task was created, so this caller still owns the reservation.
-              connection.releaseWrite
+              releaseWrite impl
               throw error
           match task? with
           | none => pure (.error .deadlineExpired)
@@ -1380,9 +1619,97 @@ private def writeReserved (connection : Connection)
 exchange used. The write takes the carrier's one write reservation and waits with no bound, so a
 write while another write or a close reservation holds the carrier is refused with
 `Error.sendFailed` instead of interleaving. This legacy path reads no write hooks. -/
+private def writeTakeoverUnbounded (impl : Takeover.Impl) (hooks : Takeover.Hooks)
+    (bytes : ByteArray) : IO (Except Error Unit) :=
+  writeReserved impl.connection hooks.writeGate none (writeTakeover impl none bytes)
+
+/-- Write raw bytes over a taken-over carrier under the caller's controls, through the same
+plain-socket or TLS write the exchange used. `deadline` is a relative bound measured once from the
+moment this call starts; `deadlineAt` is an absolute monotonic instant, and when both are supplied
+the earlier applies. When the bound passes first the typed `Error.deadlineExpired` is reported. The
+check is repeated inside the write task immediately before the native write starts, so a task the
+scheduler only runs after the bound has passed starts no write. The native write cannot be
+interrupted: a write that outlasts the bound continues in the background and retains the carrier's
+socket and TLS session until it finishes, exactly as a carrier-setup connect that outlasts its
+bound does, so a deadline result does not mean the carrier is released or safe to close; the
+write's reservation stays held until it actually returns, and `Takeover.close` reports a deferred
+close rather than freeing the carrier under it. A write while another write or a close reservation
+holds the carrier is refused with `Error.sendFailed` before any hook or native I/O. A TLS write
+also stops queuing new plaintext once the bound has passed. -/
+private def writeTakeoverWith (impl : Takeover.Impl) (hooks : Takeover.Hooks)
+    (bytes : ByteArray) (controls : Takeover.WriteControls) : IO (Except Error Unit) := do
+  let deadlineAt := earliestDeadline
+    (instantFromNow (← IO.monoMsNow) controls.deadline) controls.deadlineAt
+  let operation : IO (Except Error Unit) := do
+    if ← deadlineReached deadlineAt then
+      return .error .deadlineExpired
+    match hooks.writeHooks with
+    | some hooks => hooks.write bytes
+    | none => writeTakeover impl deadlineAt bytes
+  writeReserved impl.connection hooks.writeGate deadlineAt operation
+
+/-- Close the taken-over carrier once, releasing the exchange's claim and returning the carrier's
+close note. The close reserves the carrier in the same atomic decision as write admission: while a
+write still holds it, nothing is freed, closed, or released, and the call reports that refusal as
+a typed `.sendFailed` close note. That refusal is retryable, because nothing was reserved: once
+the write returns, a later close is admitted and tears the carrier down. Once a close is reserved
+it is sticky: a teardown failure is retained in the carrier's close note, and every later close
+reports that stored note instead of running the teardown again. A later close that another caller's
+reserved teardown is still running waits for that teardown's terminal result and then reports the
+stored note, so it never reports a note that is not final; a caller that bounds this wait sees its
+own bound expire rather than an early success. Repeated calls after a completed close return the
+stored note at once. -/
+private def closeTakeover (impl : Takeover.Impl) (hooks : Takeover.Hooks) :
+    IO (Option Error) := do
+  match ← claimClose impl.connection with
+  | .refused error => pure (some error)
+  | .owned => do
+      if let some hooks := hooks.closeHooks then
+        hooks.beforeRelease
+      releaseCarrier impl.connection
+      releaseClaim impl.connection
+      impl.connection.raw.closeNote.get
+  | .already => do
+      releaseClaim impl.connection
+      awaitClose impl.connection
+      impl.connection.raw.closeNote.get
+
+/-- The private dispatcher every library-issued takeover dispatches over. It is the only route by
+which a takeover's reads, writes and close reach the carrier, so a write and the close handshake
+keep their admission and every result stays a caller-visible value. -/
+private def dispatchTakeover (impl : Takeover.Impl) : Takeover :=
+  Takeover.mk impl.prefetched fun {_s} cmd =>
+    match cmd with
+    | .prefetched => impl.prefetched
+    | .hooks => ({} : Takeover.Hooks)
+    | .read => readTakeoverUnbounded impl
+    | .readWith controls => readTakeoverWith impl controls
+    | .write hooks bytes => writeTakeoverUnbounded impl hooks bytes
+    | .writeWith hooks bytes controls => writeTakeoverWith impl hooks bytes controls
+    | .close hooks => closeTakeover impl hooks
+
+/-- Read raw bytes from a taken-over carrier. `none` is the peer's clean end of input. The read
+uses the carrier's configured cancellation handle and has no bound of its own. -/
+def Takeover.read? (takeover : Takeover) : IO (Except Error (Option ByteArray)) :=
+  takeover.run .read
+
+/-- Read raw bytes from a taken-over carrier under the caller's controls. `none` is the peer's
+clean end of input; an expired bound is `Error.deadlineExpired` and a signalled handle is
+`Error.cancelled`, both observed at the parked socket read rather than folding into an end of
+input. A relative `deadline` is measured once for this call, and an absolute `deadlineAt` names the
+same kind of instant the exchange's own deadline uses; when both are supplied the earlier applies,
+and an already-expired bound is refused before any read starts. Every internal retry uses the one
+absolute instant, so a short or empty read does not restart the bound. -/
+def Takeover.readWith? (takeover : Takeover) (controls : Takeover.ReadControls := {}) :
+    IO (Except Error (Option ByteArray)) :=
+  takeover.run (.readWith controls)
+
+/-- Write raw bytes over a taken-over carrier, through the same plain-socket or TLS write the
+exchange used. The write takes the carrier's one write reservation and waits with no bound, so a
+write while another write or a close reservation holds the carrier is refused with
+`Error.sendFailed` instead of interleaving. This legacy path reads no write hooks. -/
 def Takeover.write (takeover : Takeover) (bytes : ByteArray) : IO (Except Error Unit) :=
-  writeReserved takeover.connection takeover.writeGate none
-    (writeTakeover takeover none bytes)
+  takeover.run (.write (takeover.run .hooks) bytes)
 
 /-- Write raw bytes over a taken-over carrier under the caller's controls, through the same
 plain-socket or TLS write the exchange used. `deadline` is a relative bound measured once from the
@@ -1398,42 +1725,8 @@ close rather than freeing the carrier under it. A write while another write or a
 holds the carrier is refused with `Error.sendFailed` before any hook or native I/O. A TLS write
 also stops queuing new plaintext once the bound has passed. -/
 def Takeover.writeWith? (takeover : Takeover) (bytes : ByteArray)
-    (controls : Takeover.WriteControls := {}) : IO (Except Error Unit) := do
-  let deadlineAt := earliestDeadline
-    (instantFromNow (← IO.monoMsNow) controls.deadline) controls.deadlineAt
-  let operation : IO (Except Error Unit) := do
-    if ← deadlineReached deadlineAt then
-      return .error .deadlineExpired
-    match takeover.writeHooks with
-    | some hooks => hooks.write bytes
-    | none => writeTakeover takeover deadlineAt bytes
-  writeReserved takeover.connection takeover.writeGate deadlineAt operation
-
-namespace InternalTesting
-
-/-- Attach deterministic write hooks to a takeover so `Takeover.writeWith?` races the supplied
-write instead of touching the carrier. The takeover's other operations, including `Takeover.write`
-and `Takeover.close`, still act on its real carrier, so this is a seam for a bounded-write check
-rather than a substitute for a carrier. -/
-def takeoverWithWriteHooks (takeover : Takeover) (hooks : WriteHooks) : Takeover :=
-  { takeover with writeHooks := some hooks }
-
-/-- Attach a deterministic write gate to a takeover. Every write that reserves the carrier runs
-`beforeWrite` after the reservation and before the real native write, so a test can hold a write
-inside its reservation and release it on its own signal; the write itself still reaches the real
-carrier. The takeover's other operations, including the reads and `Takeover.close`, are
-unchanged. -/
-def takeoverWithWriteGate (takeover : Takeover) (gate : WriteGate) : Takeover :=
-  { takeover with writeGate := some gate }
-
-/-- Attach a deterministic pre-release hook to a takeover so its first reserving `Takeover.close`
-runs the hook after the reservation and immediately before the real teardown. The takeover's other
-operations, including `Takeover.write` and the reads, still act on its real carrier, so this is a
-seam for observing a close already in progress rather than a substitute for a carrier. -/
-def takeoverWithCloseHooks (takeover : Takeover) (hooks : CloseHooks) : Takeover :=
-  { takeover with closeHooks := some hooks }
-
-end InternalTesting
+    (controls : Takeover.WriteControls := {}) : IO (Except Error Unit) :=
+  takeover.run (.writeWith (takeover.run .hooks) bytes controls)
 
 /-- Close the taken-over carrier once, releasing the exchange's claim and returning the carrier's
 close note. The close reserves the carrier in the same atomic decision as write admission: while a
@@ -1446,19 +1739,52 @@ reserved teardown is still running waits for that teardown's terminal result and
 stored note, so it never reports a note that is not final; a caller that bounds this wait sees its
 own bound expire rather than an early success. Repeated calls after a completed close return the
 stored note at once. -/
-def Takeover.close (takeover : Takeover) : IO (Option Error) := do
-  match ← takeover.connection.claimClose with
-  | .refused error => pure (some error)
-  | .owned => do
-      if let some hooks := takeover.closeHooks then
-        hooks.beforeRelease
-      releaseCarrier takeover.connection
-      takeover.connection.releaseClaim
-      takeover.connection.closeNote.get
-  | .already => do
-      takeover.connection.releaseClaim
-      takeover.connection.awaitClose
-      takeover.connection.closeNote.get
+def Takeover.close (takeover : Takeover) : IO (Option Error) :=
+  takeover.run (.close (takeover.run .hooks))
+
+namespace Takeover
+
+/-- Re-issue a takeover handle with modified attached controls. The returned handle delegates
+every command to the given handle's private dispatcher, so it still dispatches through the
+library's private handler; only the controls it reports are changed. -/
+private def withHooks (takeover : Takeover) (modify : Hooks → Hooks) : Takeover :=
+  Takeover.mk takeover.prefetched fun {_s} cmd =>
+    match cmd with
+    | .hooks => modify (takeover.run .hooks)
+    | .prefetched => takeover.run .prefetched
+    | .read => takeover.run .read
+    | .readWith controls => takeover.run (.readWith controls)
+    | .write hooks bytes => takeover.run (.write hooks bytes)
+    | .writeWith hooks bytes controls => takeover.run (.writeWith hooks bytes controls)
+    | .close hooks => takeover.run (.close hooks)
+
+end Takeover
+
+namespace InternalTesting
+
+/-- Attach deterministic write hooks to a takeover so `Takeover.writeWith?` races the supplied
+write instead of touching the carrier. The takeover's other operations, including `Takeover.write`
+and `Takeover.close`, still act on its real carrier, so this is a seam for a bounded-write check
+rather than a substitute for a carrier. -/
+def takeoverWithWriteHooks (takeover : Takeover) (hooks : WriteHooks) : Takeover :=
+  Takeover.withHooks takeover fun attached => { attached with writeHooks := some hooks }
+
+/-- Attach a deterministic write gate to a takeover. Every write that reserves the carrier runs
+`beforeWrite` after the reservation and before the real native write, so a test can hold a write
+inside its reservation and release it on its own signal; the write itself still reaches the real
+carrier. The takeover's other operations, including the reads and `Takeover.close`, are
+unchanged. -/
+def takeoverWithWriteGate (takeover : Takeover) (gate : WriteGate) : Takeover :=
+  Takeover.withHooks takeover fun attached => { attached with writeGate := some gate }
+
+/-- Attach a deterministic pre-release hook to a takeover so its first reserving `Takeover.close`
+runs the hook after the reservation and immediately before the real teardown. The takeover's other
+operations, including `Takeover.write` and the reads, still act on its real carrier, so this is a
+seam for observing a close already in progress rather than a substitute for a carrier. -/
+def takeoverWithCloseHooks (takeover : Takeover) (hooks : CloseHooks) : Takeover :=
+  Takeover.withHooks takeover fun attached => { attached with closeHooks := some hooks }
+
+end InternalTesting
 
 /-- Take over the carrier of an exchange whose response switched protocols. Call it after the
 `Event.head` for the `101` and before any other `nextEvent`: the pending
@@ -1470,14 +1796,14 @@ def Exchange.takeover? (exchange : Exchange) : IO (Option Takeover) := do
   | some prefetched => do
       exchange.upgraded.set none
       exchange.finished.set true
-      pure (some { prefetched, connection := exchange.connection, state := exchange.state })
+      exchange.connection.run (.takeover exchange.state prefetched)
   | none => do
       let pending ← exchange.pending.get
       match (pending[0]? : Option Http.Engine.Action) with
       | some (.switchProtocols prefetched) => do
           exchange.pending.set #[]
           exchange.finished.set true
-          pure (some { prefetched, connection := exchange.connection, state := exchange.state })
+          exchange.connection.run (.takeover exchange.state prefetched)
       | _ => pure none
 
 /-- Adopt one engine transition: remember its state and queue its actions in order. -/
@@ -1491,10 +1817,8 @@ private def adoptInput (exchange : Exchange) (input : Http.Engine.Input) : IO Un
   adopt exchange (Http.Engine.step state input)
 
 /-- Record that the carrier must not carry another exchange. -/
-private def refuseReuse (exchange : Exchange) : IO Unit := do
-  exchange.connection.state.atomically do
-    let state ← get
-    set { state with reusable := false }
+private def refuseReuse (exchange : Exchange) : IO Unit :=
+  exchange.connection.run .refuseReuse
 
 /-- Apply the pure reuse policy to the response head the engine just delivered. The header and
 version reasons are final once the head is known; the body is judged from its framing instead,
@@ -1513,32 +1837,20 @@ private def noteFraming (exchange : Exchange) : IO Unit := do
 
 /-- End an exchange's claim on its carrier. A completed keep-alive exchange whose response left
 the carrier reusable stays open for the next exchange; every other outcome closes it. -/
-private def finishCarrier (exchange : Exchange) : IO Unit := do
-  let carrier ← exchange.connection.state.atomically do
-    let state ← get
-    return state
-  if exchange.connectionMode == .keepAlive && carrier.reusable then
-    pure ()
-  else
-    closeConnection exchange.connection
-  exchange.connection.releaseClaim
+private def finishCarrier (exchange : Exchange) : IO Unit :=
+  exchange.connection.run (.finishExchange exchange.connectionMode)
 
 /-- End the exchange after a typed transport failure: queued actions are dropped and every later
 pull reports that no further increment will arrive, so the failure is reported exactly once. The
 carrier is closed, freed, and released here. -/
 private def terminate (exchange : Exchange) : IO Unit := do
-  closeConnection exchange.connection
-  exchange.connection.releaseClaim
+  exchange.connection.run .terminateExchange
   exchange.pending.set #[]
   exchange.finished.set true
 
 /-- Read the next increment from the exchange's carrier. -/
 private def readExchange (exchange : Exchange) : IO (Except Error ReadResult) :=
-  match exchange.connection.tls with
-  | none => receiveRaw exchange.connection.socket exchange.connection.config exchange.deadlineAt
-  | some session =>
-      readTlsPlaintext exchange.connection.socket session exchange.connection.config
-        exchange.deadlineAt exchange.connection.inputEnded 4096
+  exchange.connection.run (.readExchange exchange.deadlineAt)
 
 /-- The absolute monotonic instant a deadline starting now names, `none` without a deadline. -/
 private def deadlineFromNow (deadline : Option Std.Time.Millisecond.Offset) : IO (Option Nat) := do
@@ -1557,18 +1869,19 @@ private def startFailure? (start : Http.Engine.Transition) : Option Http.Engine.
 verified TLS handshake. Name resolution and every connect attempt share the one setup bound.
 The engine state is the sink for a deadline or cancellation signal observed before or during
 resolution, connection, or the handshake. Nothing of a request or a response is written or read
-here. -/
+here. Every failure before the TLS session starts is `.setup`, and every TLS session or handshake
+failure is `.tlsHandshake`. -/
 private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
     (request : Request) (deadlineAt setupAt : Option Nat)
-    (state : IO.Ref Http.Engine.State) : IO (Except Error Connection) := do
+    (state : IO.Ref Http.Engine.State) : IO (Except Internal.ConnectFailure Connection.Impl) := do
   let scheme := request.url.scheme.toLower
   if scheme != "http" && scheme != "https" then
-    return .error (.unsupportedScheme request.url.scheme)
+    return .error ⟨.setup, .unsupportedScheme request.url.scheme⟩
   match portFor scheme request.url with
-  | .error error => return .error error
+  | .error error => return .error ⟨.setup, error⟩
   | .ok port => do
       match ← setupBoundaryStop hooks state deadlineAt config.cancel with
-      | some error => return .error error
+      | some error => return .error ⟨.setup, error⟩
       | none => pure ()
       match ← awaitSetup hooks setupAt
           (hooks.resolve request.url.host (toString port.toNat) port) with
@@ -1576,19 +1889,19 @@ private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
           -- The lookup cannot be preempted; a signal or the setup bound it outlasted is the
           -- decision, and is observed before the transport error chosen after it.
           match ← setupBoundaryStop hooks state deadlineAt config.cancel with
-          | some stop => return .error stop
-          | none => return .error error
+          | some stop => return .error ⟨.setup, stop⟩
+          | none => return .error ⟨.setup, error⟩
       | .ok addresses => do
           match ← setupBoundaryStop hooks state deadlineAt config.cancel with
-          | some error => return .error error
+          | some error => return .error ⟨.setup, error⟩
           | none => pure ()
           match ← connectAddresses hooks config deadlineAt setupAt state addresses with
-          | .error error => return .error error
+          | .error error => return .error ⟨.setup, error⟩
           | .ok socket => do
               -- A connect cannot be preempted by a selector; observe the signal at the boundary
               -- the connect leaves.
               match ← setupBoundaryStop hooks state deadlineAt config.cancel with
-              | some error => return .error error
+              | some error => return .error ⟨.setup, error⟩
               | none => pure ()
               let inputEnded ← IO.mkRef false
               let tls? : Except Error (Option Tls.Session) ←
@@ -1616,30 +1929,43 @@ private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
                                 pure (.error (.alpnMismatch protocol))
                           | none => pure (.ok (some session))
               match tls? with
-              | .error error => return .error error
+              | .error error => return .error ⟨.tlsHandshake, error⟩
               | .ok tls => do
                   let closeNote ← IO.mkRef (none : Option Error)
                   let closeDone ← (IO.Promise.new : IO (IO.Promise Unit))
                   let state ← Std.Mutex.new ({} : CarrierState)
-                  pure (.ok {
+                  pure (.ok { raw := {
                     socket, tls, config
                     origin := Origin.ofRequest scheme request port
-                    inputEnded, closeNote, closeDone, state })
+                    inputEnded, closeNote, closeDone, state } })
 
-/-- Write an already-started exchange's request actions over the carrier and return the live
-exchange. The caller holds the carrier's exchange reservation and has heard no signal yet.
+/-- Build the private seed of an exchange over a request whose actions have already been written.
+`deferredBody` is the request body source the exchange still has to write, `none` when the whole
+request is already on the wire. -/
+private def assembleSeed (deadlineAt : Option Nat)
+    (state : IO.Ref Http.Engine.State) (deferredBody : Option Http.BodySource) :
+    IO ExchangeSeed := do
+  let pending ← IO.mkRef (#[] : Array Http.Engine.Action)
+  let upgraded ← IO.mkRef (none : Option ByteArray)
+  let finished ← IO.mkRef false
+  let deferredBody ← IO.mkRef deferredBody
+  let headSeen ← IO.mkRef false
+  pure { deadlineAt, state, pending, upgraded, finished, deferredBody, headSeen }
+
+/-- Write an already-started exchange's request actions over the carrier and return its private
+seed. The caller holds the carrier's exchange reservation and has heard no signal yet.
 
 A whole-body request keeps its established single write set. A source-backed request writes the
 rendered head first, then pulls the request's own source and writes each piece as it arrives; an
 unknown-length source is framed as one wire chunk per nonempty piece, and a known-length source is
 written raw under its declared count. -/
-private def startFrom (connection : Connection) (request : Request)
-    (connectionMode : Http.Wire.ConnectionMode) (deadlineAt : Option Nat)
+private def startFrom (impl : Connection.Impl) (request : Request)
+    (deadlineAt : Option Nat)
     (start : Http.Engine.Transition) (state : IO.Ref Http.Engine.State) :
-    IO (Except Error Exchange) := do
-  match ← boundaryStop state deadlineAt connection.config.cancel with
+    IO (Except Error ExchangeSeed) := do
+  match ← boundaryStop state deadlineAt impl.raw.config.cancel with
   | some error => do
-      connection.releaseClaim
+      releaseClaim impl
       return .error error
   | none => pure ()
   let writeRequest : IO (Except Error Unit) := do
@@ -1651,47 +1977,147 @@ private def startFrom (connection : Connection) (request : Request)
           | .writeRequestBody bytes =>
               if bytes.isEmpty then none else some bytes
           | _ => none
-        writeTransport connection.config deadlineAt connection.socket connection.tls state
-          connection.inputEnded requestBytes
+        writeTransport impl.raw.config deadlineAt impl.raw.socket impl.raw.tls state
+          impl.raw.inputEnded requestBytes
     | some source =>
         let headBytes := start.actions.filterMap fun action =>
           match action with
           | .writeRequestHead bytes => some bytes
           | _ => none
-        match ← writeTransport connection.config deadlineAt connection.socket connection.tls state
-            connection.inputEnded headBytes with
+        match ← writeTransport impl.raw.config deadlineAt impl.raw.socket impl.raw.tls state
+            impl.raw.inputEnded headBytes with
         | .error error => pure (.error error)
         | .ok () =>
-            writeBodySource connection.config deadlineAt connection.socket connection.tls state
-              connection.inputEnded source
+            writeBodySource impl.raw.config deadlineAt impl.raw.socket impl.raw.tls state
+              impl.raw.inputEnded source
   match ← writeRequest with
   | .error error => do
-      closeConnection connection
-      connection.releaseClaim
+      closeConnection impl
+      releaseClaim impl
       return .error error
-  | .ok () => do
-      let pending ← IO.mkRef (#[] : Array Http.Engine.Action)
-      let upgraded ← IO.mkRef (none : Option ByteArray)
-      let finished ← IO.mkRef false
-      pure (.ok {
-        connection, connectionMode, deadlineAt, state, pending, upgraded, finished })
+  | .ok () =>
+      pure (.ok (← assembleSeed deadlineAt state none))
 
-/-- Open a carrier over the given setup hooks. This is the shared route behind `connect` and the
-test seam, so both run the same bound machinery. -/
+/-- Start one exchange over an open carrier: reject a request that names another origin, claim the
+carrier's exchange reservation, render the request, and write it. The public route wraps the
+private seed this returns into the `Exchange` handle. -/
+private def startExchange (impl : Connection.Impl) (request : Request)
+    (connectionMode : Http.Wire.ConnectionMode) :
+    IO (Except ConnectionError ExchangeSeed) := do
+  let scheme := request.url.scheme.toLower
+  if scheme != "http" && scheme != "https" then
+    return .error (.exchange (.unsupportedScheme request.url.scheme))
+  match portFor scheme request.url with
+  | .error error => return .error (.exchange error)
+  | .ok port => do
+      if !impl.raw.origin.isSameOrigin scheme request port then
+        let requested := Origin.describe (Origin.ofRequest scheme request port)
+        let carried := Origin.describe impl.raw.origin
+        return .error (.exchange (.invalidUrl
+          s!"the request names {requested}, but the connection carries {carried}"))
+      match ← claimExchange impl with
+      | .error error => return .error error
+      | .ok () => pure ()
+      let deadlineAt ← deadlineFromNow impl.raw.config.deadline
+      let start := Http.Engine.start impl.raw.config.limits request
+        (requestHeadMode request connectionMode)
+      match startFailure? start with
+      | some failure => do
+          releaseClaim impl
+          return .error (.exchange (errorOfFailure failure))
+      | none => do
+          let state ← IO.mkRef start.state
+          match ← startFrom impl request deadlineAt start state with
+          | .error error => pure (.error (.exchange error))
+          | .ok seed => pure (.ok seed)
+
+/-- Read the next increment from the exchange's carrier. -/
+private def readExchangeImpl (impl : Connection.Impl) (deadlineAt : Option Nat) :
+    IO (Except Error ReadResult) :=
+  match impl.raw.tls with
+  | none => receiveRaw impl.raw.socket impl.raw.config deadlineAt
+  | some session =>
+      readTlsPlaintext impl.raw.socket session impl.raw.config deadlineAt impl.raw.inputEnded 4096
+
+/-- Write an early exchange's deferred request body: refuse a signal already set at the boundary,
+then write the source under the same carrier and deadline the exchange uses. -/
+private def writeDeferredImpl (impl : Connection.Impl) (state : IO.Ref Http.Engine.State)
+    (deadlineAt : Option Nat) (source : Http.BodySource) : IO (Except Error Unit) := do
+  match ← boundaryStop state deadlineAt impl.raw.config.cancel with
+  | some error => pure (.error error)
+  | none =>
+      writeBodySource impl.raw.config deadlineAt impl.raw.socket impl.raw.tls state
+        impl.raw.inputEnded source
+
+/-- Record that the carrier must not carry another exchange. -/
+private def refuseReuseImpl (impl : Connection.Impl) : IO Unit :=
+  impl.raw.state.atomically do
+    let state ← get
+    set { state with reusable := false }
+
+/-- Release the carrier after a completed exchange and end its claim: a keep-alive exchange whose
+response left the carrier reusable keeps it open, every other outcome closes it. -/
+private def finishExchangeImpl (impl : Connection.Impl)
+    (connectionMode : Http.Wire.ConnectionMode) : IO Unit := do
+  let carrier ← impl.raw.state.atomically do
+    let state ← get
+    return state
+  if connectionMode == .keepAlive && carrier.reusable then
+    pure ()
+  else
+    closeConnection impl
+  releaseClaim impl
+
+/-- End the carrier after a typed exchange failure: close it and release the exchange's claim. -/
+private def terminateExchangeImpl (impl : Connection.Impl) : IO Unit := do
+  closeConnection impl
+  releaseClaim impl
+
+/-- Hand over a switched carrier as a takeover capability over the same private carrier state. -/
+private def takeoverImpl (impl : Connection.Impl) (state : IO.Ref Http.Engine.State)
+    (prefetched : ByteArray) : IO (Option Takeover) :=
+  pure (some (dispatchTakeover { connection := impl, state, prefetched }))
+
+/-- The private dispatcher every library-issued connection dispatches over. All carrier work a
+caller can reach goes through it, so `Connection.start`, the carrier reads and writes an exchange
+performs, and `Connection.close` keep their admission and no result carries the raw carrier. -/
+private def dispatchConnection (impl : Connection.Impl) : Connection :=
+  Connection.mk fun {_s} cmd =>
+    match cmd with
+    | .hooks => ({} : Connection.Hooks)
+    | .reusable => reusableImpl impl
+    | .close hooks => closeImpl impl hooks
+    | .start request connectionMode => startExchange impl request connectionMode
+    | .closeNote => (impl.raw.closeNote.get : IO (Option Error))
+    | .takeover state prefetched => takeoverImpl impl state prefetched
+    | .readExchange deadlineAt => readExchangeImpl impl deadlineAt
+    | .writeDeferred state deadlineAt source => writeDeferredImpl impl state deadlineAt source
+    | .refuseReuse => refuseReuseImpl impl
+    | .finishExchange connectionMode => finishExchangeImpl impl connectionMode
+    | .terminateExchange => terminateExchangeImpl impl
+    | .releaseClaim => releaseClaim impl
+
+/-- The library's connection handle over one private carrier implementation. -/
+private def Connection.ofImpl (impl : Connection.Impl) : Connection :=
+  dispatchConnection impl
+
+/-- Open a carrier over the given setup hooks, reporting the phase that failed. This is the shared
+route behind `connect`, `Internal.connectWithPhase` and the test seam, so all of them run the same
+bound machinery. -/
 private def connectSetup (hooks : InternalTesting.SetupHooks) (config : Config)
-    (request : Request) : IO (Except Error Connection) := do
+    (request : Request) : IO (Except Internal.ConnectFailure Connection.Impl) := do
   let now ← hooks.now
   let deadlineAt := instantFromNow now config.deadline
   let setupAt := setupBound now config.connectTimeout deadlineAt
   let scheme := request.url.scheme.toLower
   if scheme != "http" && scheme != "https" then
-    return .error (.unsupportedScheme request.url.scheme)
+    return .error ⟨.setup, .unsupportedScheme request.url.scheme⟩
   match portFor scheme request.url with
-  | .error error => return .error error
+  | .error error => return .error ⟨.setup, error⟩
   | .ok _ => do
       let start := Http.Engine.start config.limits request (requestHeadMode request .keepAlive)
       match startFailure? start with
-      | some failure => return .error (errorOfFailure failure)
+      | some failure => return .error ⟨.setup, errorOfFailure failure⟩
       | none => do
           let state ← IO.mkRef start.state
           openCarrier hooks config request deadlineAt setupAt state
@@ -1701,8 +2127,23 @@ first, so an unrenderable request fails before a socket is made; the `https` han
 the peer before any request byte is sent. Name resolution and every connect attempt are bounded by
 the earlier of `Config.connectTimeout` and the exchange deadline. The carrier then carries
 exchanges through `Connection.start` until its reuse disposition ends it. -/
-def connect (config : Config) (request : Request) : IO (Except Error Connection) :=
-  connectSetup productionSetupHooks config request
+def connect (config : Config) (request : Request) : IO (Except Error Connection) := do
+  match ← connectSetup productionSetupHooks config request with
+  | .ok impl => pure (.ok (Connection.ofImpl impl))
+  | .error failure => pure (.error failure.cause)
+
+namespace Internal
+
+/-- Open a carrier for `request`'s origin and report the phase a setup failure came from. This is
+how the WebSocket client labels a connect failure; `connect` projects the same result back to its
+unchanged `Error`, so this typed shape is not part of the public carrier API. -/
+def connectWithPhase (config : Config) (request : Request) :
+    IO (Except ConnectFailure Connection) := do
+  match ← connectSetup productionSetupHooks config request with
+  | .ok impl => pure (.ok (Connection.ofImpl impl))
+  | .error failure => pure (.error failure)
+
+end Internal
 
 /-- Start one exchange over an open carrier. The request must name the carrier's origin, because
 the socket and the verified TLS session are for that origin alone. Each exchange carries its own
@@ -1712,32 +2153,13 @@ reusable leaves it open for the next exchange; a closing exchange ends the carri
 def Connection.start (connection : Connection) (request : Request)
     (connectionMode : Http.Wire.ConnectionMode := .keepAlive) :
     IO (Except ConnectionError Exchange) := do
-  let scheme := request.url.scheme.toLower
-  if scheme != "http" && scheme != "https" then
-    return .error (.exchange (.unsupportedScheme request.url.scheme))
-  match portFor scheme request.url with
-  | .error error => return .error (.exchange error)
-  | .ok port => do
-      if !connection.origin.isSameOrigin scheme request port then
-        let requested := Origin.describe (Origin.ofRequest scheme request port)
-        let carried := Origin.describe connection.origin
-        return .error (.exchange (.invalidUrl
-          s!"the request names {requested}, but the connection carries {carried}"))
-      match ← connection.claimExchange with
-      | .error error => return .error error
-      | .ok () => pure ()
-      let deadlineAt ← deadlineFromNow connection.config.deadline
-      let start := Http.Engine.start connection.config.limits request
-        (requestHeadMode request connectionMode)
-      match startFailure? start with
-      | some failure => do
-          connection.releaseClaim
-          return .error (.exchange (errorOfFailure failure))
-      | none => do
-          let state ← IO.mkRef start.state
-          match ← startFrom connection request connectionMode deadlineAt start state with
-          | .error error => pure (.error (.exchange error))
-          | .ok exchange => pure (.ok exchange)
+  match ← connection.run (.start request connectionMode) with
+  | .error error => pure (.error error)
+  | .ok seed =>
+      pure (.ok {
+        connection, connectionMode, deadlineAt := seed.deadlineAt, state := seed.state,
+        pending := seed.pending, upgraded := seed.upgraded, finished := seed.finished,
+        deferredBody := seed.deferredBody, headSeen := seed.headSeen })
 
 /-- Start one exchange over the given setup hooks. This is the shared route behind `exchange` and
 the test seam, so both run the same bound machinery. -/
@@ -1758,10 +2180,17 @@ private def exchangeSetup (hooks : InternalTesting.SetupHooks) (config : Config)
       | none => do
           let state ← IO.mkRef start.state
           match ← openCarrier hooks config request deadlineAt setupAt state with
-          | .error error => return .error error
-          | .ok connection => do
-              reserveFresh connection
-              startFrom connection request .closing deadlineAt start state
+          | .error failure => return .error failure.cause
+          | .ok impl => do
+              reserveFresh impl
+              match ← startFrom impl request deadlineAt start state with
+              | .error error => pure (.error error)
+              | .ok seed =>
+                  pure (.ok {
+                    connection := Connection.ofImpl impl, connectionMode := .closing,
+                    deadlineAt := seed.deadlineAt, state := seed.state, pending := seed.pending,
+                    upgraded := seed.upgraded, finished := seed.finished,
+                    deferredBody := seed.deferredBody, headSeen := seed.headSeen })
 
 /-- Start one exchange and return it positioned to deliver the response. The request actions from
 `Engine.start` are written before this returns; nothing of the response is read yet. This is the
@@ -1776,6 +2205,72 @@ untrusted chain, a hostname mismatch or a protocol refusal is reported as `Error
 request byte is sent. -/
 def exchange (config : Config) (request : Request) : IO (Except Error Exchange) :=
   exchangeSetup productionSetupHooks config request
+
+/-- Open an early exchange over the given setup hooks. This is the shared route behind
+`openExchange` and the test seam, so both run the same bound machinery. -/
+private def openExchangeSetup (hooks : InternalTesting.SetupHooks) (config : Config)
+    (request : Request) : IO (Except Error Exchange) := do
+  let now ← hooks.now
+  let deadlineAt := instantFromNow now config.deadline
+  let setupAt := setupBound now config.connectTimeout deadlineAt
+  let scheme := request.url.scheme.toLower
+  if scheme != "http" && scheme != "https" then
+    return .error (.unsupportedScheme request.url.scheme)
+  match portFor scheme request.url with
+  | .error error => return .error error
+  | .ok _ => do
+      let start := Http.Engine.start config.limits request (requestHeadMode request .closing)
+      match startFailure? start with
+      | some failure => return .error (errorOfFailure failure)
+      | none => do
+          let state ← IO.mkRef start.state
+          match ← openCarrier hooks config request deadlineAt setupAt state with
+          | .error failure => return .error failure.cause
+          | .ok impl => do
+              reserveFresh impl
+              match ← boundaryStop state deadlineAt config.cancel with
+              | some error => do
+                  -- No other caller can hold this fresh carrier's claim, so close the socket
+                  -- before releasing the reservation instead of leaking it.
+                  closeConnection impl
+                  releaseClaim impl
+                  return .error error
+              | none => pure ()
+              -- Write the head and, for a request without a source, its whole body. A
+              -- source-backed request leaves the source action unwritten.
+              let requestBytes := start.actions.filterMap fun action =>
+                match action with
+                | .writeRequestHead bytes => some bytes
+                | .writeRequestBody bytes => if bytes.isEmpty then none else some bytes
+                | _ => none
+              match ← writeTransport impl.raw.config deadlineAt impl.raw.socket
+                  impl.raw.tls state impl.raw.inputEnded requestBytes with
+              | .error error => do
+                  closeConnection impl
+                  releaseClaim impl
+                  return .error error
+              | .ok () => do
+                  let seed ← assembleSeed deadlineAt state request.bodySource
+                  pure (.ok {
+                    connection := Connection.ofImpl impl, connectionMode := .closing,
+                    deadlineAt := seed.deadlineAt, state := seed.state, pending := seed.pending,
+                    upgraded := seed.upgraded, finished := seed.finished,
+                    deferredBody := seed.deferredBody, headSeen := seed.headSeen })
+
+/-- Open one exchange and return its pull handle before the first request body source pull. The
+rendered request head is written before this returns; a source-backed request leaves its body
+unwritten. The caller's first `nextEvent` reads the response, so the final head is delivered while
+the source is still unpulled, and the next pull writes the request body, reporting any write
+failure as the typed error. This route is for a peer that can answer before the request body is
+complete; a peer that waits for the whole body before responding blocks the head pull until the
+exchange deadline or cancellation fires.
+
+The request is rendered in the closing mode, so the carrier is closed when the exchange ends. A
+caller can end the handle early with `Exchange.close`; that discards the unwritten source without
+pulling it. This route is additive: `exchange` still writes the whole request before it returns. -/
+def openExchange (config : Config) (request : Request) :
+    IO (Except Error Exchange) :=
+  openExchangeSetup productionSetupHooks config request
 
 /-- Deliver the next response increment, or `none` once the exchange has completed, failed, or been
 stopped by a deadline or cancellation signal.
@@ -1795,10 +2290,38 @@ still-open carrier with the bytes already read; a `nextEvent` that reaches the s
 the exchange with `none` and keeps the carrier available to `takeover?` alone.
 
 `exchange` writes the request actions emitted by `Http.Engine.start` before returning an exchange.
-`Http.Engine.step` does not emit request-write actions. -/
+`Http.Engine.step` does not emit request-write actions.
+
+An exchange returned by `openExchange` has not written a source-backed request body yet. Its first
+pull reads the response, so the head arrives before the source is touched; the next pull writes
+that source and reports a write failure once, as the terminal error. A request body written that
+late is what the peer sees after the head, which is why the route is for a peer that answers before
+the request body completes.
+
+That deferred pull first refuses a deadline or cancellation signal that is already set, so a stop
+signalled after the head and before the pull starts no source effect. The source callbacks take no
+cancellation parameter, so a callback already running is not preempted.
+
+`Exchange.close` ends the handle without another pull: it discards an unwritten deferred source and
+closes the carrier through `Connection.close`. -/
 def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
   if ← exchange.finished.get then
     return .ok none
+  -- An early exchange writes its deferred body only after the response head has been delivered.
+  -- A stop or deadline already signalled at that boundary is observed before the source is
+  -- opened or pulled: those callbacks take no cancellation parameter, so only a signal that is
+  -- already set can be honoured here, never one that arrives while a callback runs.
+  match ← exchange.deferredBody.get with
+  | some source =>
+      if ← exchange.headSeen.get then
+        exchange.deferredBody.set none
+        match ← exchange.connection.run
+            (.writeDeferred exchange.state exchange.deadlineAt source) with
+        | .error error => do
+            terminate exchange
+            return .error error
+        | .ok () => pure ()
+  | none => pure ()
   let mut outcome : Except Error (Option Event) := .ok none
   let mut done := false
   while !done do
@@ -1809,6 +2332,7 @@ def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
         match action with
         | .responseHead head =>
             noteResponseHead exchange head
+            exchange.headSeen.set true
             outcome := .ok (some (.head head))
             done := true
         | .bodyChunk bytes =>
@@ -1831,8 +2355,7 @@ def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
             outcome := .ok none
             done := true
         | .fail failure =>
-            closeConnection exchange.connection
-            exchange.connection.releaseClaim
+            exchange.connection.run .terminateExchange
             exchange.finished.set true
             outcome := .error (errorOfFailure failure)
             done := true
@@ -1861,6 +2384,20 @@ def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
                 noteFraming exchange
   return outcome
 
+/-- Close the exchange without another pull. The handle becomes terminal, queued events and an
+unwritten deferred request body are discarded — the source is never opened or pulled — and the
+carrier's exchange claim is released before the carrier is closed through `Connection.close`.
+Idempotent: the first call runs the teardown and every later call reports the carrier's stored
+close note. A close failure is reported as the carrier's own `ConnectionError`; the handle stays
+terminal either way. -/
+def Exchange.close (exchange : Exchange) :
+    IO (Except ConnectionError (Option Error)) := do
+  exchange.deferredBody.set none
+  exchange.pending.set #[]
+  exchange.finished.set true
+  exchange.connection.run .releaseClaim
+  Connection.close exchange.connection
+
 /-! ## Test-only entry points -/
 
 namespace InternalTesting
@@ -1876,8 +2413,18 @@ def exchangeWith (hooks : SetupHooks) (config : Config) (request : Request) :
 /-- Run one `connect` with the supplied carrier-setup hooks. This is a test seam, not a supported
 API, for the same reason as `exchangeWith`. Call `connect` for the production behaviour. -/
 def connectWith (hooks : SetupHooks) (config : Config) (request : Request) :
-    IO (Except Error Connection) :=
-  connectSetup hooks config request
+    IO (Except Error Connection) := do
+  match ← connectSetup hooks config request with
+  | .ok impl => pure (.ok (Connection.ofImpl impl))
+  | .error failure => pure (.error failure.cause)
+
+/-- Classify one exception from a carrier's socket write-side shutdown exactly as
+`Connection.close` does: `.ok ()` for the Linux `ENOTCONN` (107) disconnect race, and `.error note`
+for every other exception. This is a test seam, not a supported API: a check can prove the exact
+mapping and its errno control without a native socket whose peer has already disconnected. Call
+`Connection.close` for the production behaviour. -/
+def classifySocketShutdown (error : IO.Error) : Except Error Unit :=
+  socketShutdownResult error
 
 end InternalTesting
 

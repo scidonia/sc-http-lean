@@ -18,6 +18,27 @@
 - `nix flake check` checks the flake's outputs and the treefmt formatting on a clean tree. It
   builds no library and proves no behavior.
 
+The library's Lean sources are ordinary, non-module files: no file in this repository carries a
+`module` header, and every file that imports the library must be ordinary too. A `module` file
+that imports `Http.WebSocket.Handshake` is refused with the compiler's exact message:
+
+```text
+cannot import non-`module` Http.WebSocket.Handshake from `module`
+```
+
+The root `Http` is refused the same way. An ordinary facade does not bridge the boundary: a
+`module` file also refuses the existing `TransportStd` facade with the same message:
+
+```text
+cannot import non-`module` TransportStd from `module`
+```
+
+A facade written as a `module` file cannot import the library it wraps either. Every check under
+`tests/` stays an ordinary file. The refusal is observable from the repository root with
+`printf 'module\nimport Http.WebSocket.Handshake\n' | nix develop "path:$PWD" -c lake env lean --stdin`,
+which exits nonzero with that message, while the same pipeline without the `module` line exits
+zero.
+
 ## Behavior
 
 - Client-route behavior is proved by executed checks against loopback peers that the check starts. Pure values, codecs, engine states and policy decisions are exercised through their public entry points. A build, an import, or a type check cannot stand in for that evidence, and no check depends on a language model or a public network service.
@@ -157,6 +178,13 @@ Run every command through the flake from the repository root.
     cc -O2 -std=c11 -Wall -Wextra -o /tmp/websocket-leanin-peer peer/peer.c -lssl -lcrypto &&
     lake build websocket-leanin-check &&
     lake exe websocket-leanin-check /tmp/websocket-leanin-peer ../transport-leanin/peer/fixtures'
+  ```
+
+- `websocket-std` setup-phase check. Package-only, real-clock and bounded: a loopback
+  target with a configured setup deadline, guarded by a 10 s outer ceiling; it uses no
+  public network and is not part of the deterministic suite.
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/websocket-std && lake build WebSocketStd && timeout --kill-after=1s 10s lake env lean --run check/Runtime.lean'
   ```
 
 ## Dependencies
