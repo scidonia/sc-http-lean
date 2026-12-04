@@ -25,10 +25,10 @@ the user asks. The final pull request to `main` is not authorized by this roadma
 - **A whole buffered response needs a bound.** The identity body of a whole-body response is
   unbounded today; a default with a per-request override is the first safety slice, before
   any streaming shape lands on the session.
-- **Streaming and the driver are ordered, not parallel.** `Http.Session.lean` is the shared
-  surface: the body bound, the streaming exchange shape, the pooled streaming body and the
-  caller-monad driver land serially in that order, with the last two consuming the streaming
-  shape.
+- **The body bound and the request-body-write observation are ordered, not parallel.**
+  `Http.Session.lean` is the shared surface: the body bound lands first, then the exchange shape
+  that observes a final response while the request body is still being written. The pooled
+  streaming body and the caller-monad driver were already delivered in v0.4.0 and are not items.
 - **Transport abandonment is a recorded decision.** Where `Std.Async` cannot close a live
   socket or interrupt DNS/TLS writes, the item either closes the gap or records it with a
   check that demonstrates it; it does not silently stay a README note.
@@ -42,16 +42,12 @@ the user asks. The final pull request to `main` is not authorized by this roadma
 | C1 | WebSocket client follow-ups | S | Standard | build-first |
 | T1 | Transport abandonment and interruptibility | M | Standard | plan-first |
 | S1 | Observe a final response while the request body is written | L | Standard | plan-first |
-| S2 | Stream a response body over a pooled carrier | L | Standard | plan-first |
-| D1 | Run the session driver in the caller's monad | L | Standard | plan-first |
 | O1 | Opaque client and carrier handles | M | Standard | plan-first |
 
 ## Sequencing
 
-P1, B1, C1 and T1 are independent and start together. On `Http.Session.lean`, B1 →
-S1 → S2 → D1 land serially; S2 and D1 consume the streaming shape S1 settles. C1 and O1
-share `WebSocketStd/Client.lean`; T1 and O1 share the transport package, so O1 lands last in
-both. Suite case files are edited by several items; each edit is merged by the conductor and
+B1 and S1 land serially on `Http.Session.lean`; C1 and O1 share
+`WebSocketStd/Client.lean`; T1 and O1 share the transport files, so O1 lands last in both. Suite case files are edited by several items; each edit is merged by the conductor and
 the full suite is re-gated at every wave boundary.
 
 ```json
@@ -63,14 +59,7 @@ the full suite is re-gated at every wave boundary.
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && cd tests/suite && lake build && lake exe http-suite'",
-  "interfaces": [
-    {
-      "id": "STREAM",
-      "name": "streaming exchange shape",
-      "owner": "S1",
-      "surface": ["Http/Session.lean"]
-    }
-  ],
+  "interfaces": [],
   "items": [
     {
       "id": "P1",
@@ -168,7 +157,6 @@ the full suite is re-gated at every wave boundary.
       "title": "Observe a final response while the request body is written",
       "outcome": "A caller receives the final response head while its request body is still being written, and the body write's failure is reported without discarding an already-received response.",
       "dependsOn": [],
-      "consumes": ["STREAM"],
       "ownedPaths": [
         "Http/Session.lean",
         "Http/Engine.lean",
@@ -186,51 +174,6 @@ the full suite is re-gated at every wave boundary.
         "the existing suite rows for both adapters are unchanged"
       ],
       "commit": "session: observe a final response during a request body write"
-    },
-    {
-      "id": "S2",
-      "title": "Stream a response body over a pooled carrier",
-      "outcome": "A pooled exchange delivers response pieces and the trailer section in the same event shape as a direct exchange, and an abandoned stream drains and releases the connection.",
-      "dependsOn": ["S1"],
-      "consumes": ["STREAM"],
-      "ownedPaths": [
-        "Http/Session.lean",
-        "packages/transport-std/TransportStd/Pool.lean",
-        "tests/suite/PoolCases.lean"
-      ],
-      "overlap": "serialize",
-      "overlapNote": "Http/Session.lean is shared with B1, S1 and D1",
-      "order": 3,
-      "profile": "Standard",
-      "workflow": "plan-first",
-      "evidence": [
-        "a chunked pooled response yields the same piece sequence as the direct transport",
-        "a trailer section arrives after the last piece",
-        "an abandoned pooled stream drains and the connection is reused exactly once"
-      ],
-      "commit": "pool: stream a response body over a pooled carrier"
-    },
-    {
-      "id": "D1",
-      "title": "Run the session driver in the caller's monad",
-      "outcome": "The session driver runs in a caller-selected monad over the existing transport seam, so a runtime's effect can drive a session without a second implementation.",
-      "dependsOn": ["S1"],
-      "consumes": ["STREAM"],
-      "ownedPaths": [
-        "Http/Session.lean",
-        "tests/suite/SessionCheck.lean"
-      ],
-      "overlap": "serialize",
-      "overlapNote": "Http/Session.lean is shared with B1, S1 and S2",
-      "order": 4,
-      "profile": "Standard",
-      "workflow": "plan-first",
-      "evidence": [
-        "an identity monad and an async monad drive the same session trace",
-        "the existing session check keeps its decisions and trace order",
-        "the library import closure stays runtime-free"
-      ],
-      "commit": "session: let the driver run in the caller's monad"
     },
     {
       "id": "O1",
