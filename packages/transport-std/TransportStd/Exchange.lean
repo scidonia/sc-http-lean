@@ -680,10 +680,31 @@ private def Connection.claimClose (connection : Connection) : IO CloseReservatio
         set { state with activity := .closing, reusable := false }
         return .owned
 
+/-- The Linux `ENOTCONN` errno: the socket is not connected, which is what a write-side shutdown
+reports when the peer's abortive close has already ended the connection. -/
+private def linuxENOTCONN : UInt32 := 107
+
+/-- Classify one exception from a carrier's socket write-side shutdown. Linux reports
+`ENOTCONN` (107) as `invalidArgument` when the peer has already disconnected; the shutdown then
+has nothing left to do, so it is a completed shutdown rather than a close failure. Only the exact
+`invalidArgument none linuxENOTCONN _` shape is benign; `invalidArgument` carrying any other errno,
+and every other exception, is the typed `sendFailed` note. The exception's message is rendered
+into that note and is never inspected. -/
+private def socketShutdownResult (error : IO.Error) : Except Error Unit :=
+  match error with
+  | .invalidArgument none errno _ =>
+      if errno == linuxENOTCONN then
+        .ok ()
+      else
+        .error (.sendFailed s!"shutting down the socket write side: {error}")
+  | _ => .error (.sendFailed s!"shutting down the socket write side: {error}")
+
 /-- Tear down a carrier whose close this caller reserved: queue this side's `close_notify`, send
 what the close queued, and free the session, then shut down the socket's write side. Closing is
 best effort because the exchange outcome is already decided when it runs; a failure is preserved
-in the carrier's close note rather than replacing that outcome. `Std.Async` has no full
+in the carrier's close note rather than replacing that outcome. A write-side shutdown that reports
+Linux `ENOTCONN` because the peer already closed is not a failure: it recorded no close note, so a
+caller that observed the reset first still sees the clean `.ok none` result. `Std.Async` has no full
 client-socket close, so its remaining resources may be finalized later. -/
 private def releaseCarrierResources (connection : Connection) : IO Unit := do
   match connection.tls with
@@ -721,7 +742,7 @@ private def releaseCarrierResources (connection : Connection) : IO Unit := do
       Async.block (TCP.Socket.Client.shutdown connection.socket)
       pure (.ok ())
     catch e =>
-      pure (.error (.sendFailed s!"shutting down the socket write side: {e}"))
+      pure (socketShutdownResult e)
   match socketShutdown with
   | .error error => do
       if (← connection.closeNote.get).isNone then
@@ -2010,6 +2031,14 @@ API, for the same reason as `exchangeWith`. Call `connect` for the production be
 def connectWith (hooks : SetupHooks) (config : Config) (request : Request) :
     IO (Except Error Connection) :=
   connectSetup hooks config request
+
+/-- Classify one exception from a carrier's socket write-side shutdown exactly as
+`Connection.close` does: `.ok ()` for the Linux `ENOTCONN` (107) disconnect race, and `.error note`
+for every other exception. This is a test seam, not a supported API: a check can prove the exact
+mapping and its errno control without a native socket whose peer has already disconnected. Call
+`Connection.close` for the production behaviour. -/
+def classifySocketShutdown (error : IO.Error) : Except Error Unit :=
+  socketShutdownResult error
 
 end InternalTesting
 

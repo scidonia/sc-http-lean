@@ -39,6 +39,11 @@
   closes then report the same clean result, and the guard peer reports one accept, no request and
   no bytes.
 
+  The reset-before-release case starts one carrier, reads the peer's `RESET` row before it pulls
+  the exchange or releases the carrier, and asserts the pull's typed receive failure and a clean
+  close result. The errno-22 case classifies one `invalidArgument` value directly and is a focused
+  classifier check rather than a peer outcome.
+
   Build the peer, then run from this package's directory:
     cc -O2 -std=c11 -Wall -Wextra -o peer/transport-std-peer peer/peer.c
     lake build
@@ -1591,6 +1596,106 @@ def checkStartRacingClose (executable : String) : IO Bool :=
           ok := (← checkWinningRequestBytes failures overlapBody.size report) && ok
           pure ok
 
+/-- A readable rendering of one exchange event, for a failure that names what arrived instead of
+the expected typed receive failure. -/
+def describeEvent (event : Event) : String :=
+  match event with
+  | .head head => s!"a head event with status {head.status.code}"
+  | .body bytes => s!"a body event of {bytes.size} bytes"
+  | .trailers fields => s!"a trailer event with {fields.size} fields"
+  | .complete => "the complete event"
+
+/-! ## Release after the observed reset
+
+One carrier carries one request; the peer reports the request it received, abortively closes, and
+only then prints `RESET`. The caller reads that row before it pulls the exchange or releases the
+carrier, so the write-side shutdown it reaches runs after the peer's abortive close. A shutdown
+that finds the connection already gone is a completed shutdown, not a close error: the public
+close reports no note. -/
+
+/-- The public close of a carrier whose owner has observed the peer's reset: the peer's `RESET`
+row is read before the exchange pull and the release, the pull is the typed receive failure, and
+the close result carries no note. -/
+def checkReleaseAfterObservedReset (executable : String) : IO Bool :=
+  runCase "reset before release: the carrier closes without a close error" fun failures =>
+    withReportPeer failures executable "close-before-release" fun peer => do
+      let target : Url := {
+        scheme := "http", host := "127.0.0.1", port := some peer.port, path := "/release" }
+      match ← connect {} { method := .get, url := target } with
+      | .error error => do
+          fail failures "the carrier opens for the request's origin" (toString error)
+          abandonCarrierCase
+      | .ok connection => do
+          let mut ok := true
+          match ← Connection.start connection { method := .get, url := target } with
+          | .error error => do
+              fail failures "the exchange starts on the carrier" (toString error)
+              abandonCarrierCase
+          | .ok live => do
+              -- The peer prints `RESET` after its abortive close, so reading that row proves the
+              -- reset was sent before this caller pulls or releases the carrier. The rows before
+              -- it are the peer's own report of the carrier and the request it received.
+              let prelude ← waitForPeerRow peer "RESET"
+              let reportPrelude := prelude.pop
+              let (observed, observedMalformed) := parseReport reportPrelude
+              ok := (← checkEq failures "the peer's accepted carriers" #[1]
+                observed.accepts) && ok
+              ok := (← checkEq failures
+                "the request is bound to the carrier it arrived on"
+                #[(1, 1)]
+                (observed.requests.map fun request =>
+                  (request.accept, request.ordinal))) && ok
+              ok := (← checkEq failures "the peer received the named request"
+                #["GET /release HTTP/1.1"]
+                (observed.requests.map reportedRequestLine)) && ok
+              ok := (← checkTrue failures "every peer report row is well formed"
+                observedMalformed.isEmpty) && ok
+              ok := (← checkEq failures
+                "the peer reports its reset before the caller releases the carrier"
+                (some "RESET") prelude.back?) && ok
+              let first ← nextEvent live
+              match first with
+              | .error (.receiveFailed _) => pure ()
+              | .error error => do
+                  fail failures "the pull after the reset is a typed receive failure"
+                    s!"expected a receive failure, got {toString error}"
+                  ok := false
+              | .ok none => do
+                  fail failures "the pull after the reset is a typed receive failure"
+                    "expected a receive failure, got .ok none"
+                  ok := false
+              | .ok (some event) => do
+                  fail failures "the pull after the reset is a typed receive failure"
+                    s!"expected a receive failure, got .ok (some {describeEvent event})"
+                  ok := false
+              let closeNote ← closeOutcome connection
+              ok := (← checkClosedCleanly failures
+                "the carrier closes after the observed reset without an error" closeNote) && ok
+              let (report, malformed, exitCode) ←
+                finishReportPeerFrom peer reportPrelude false
+              ok := (← checkEq failures "the peer exits successfully" 0 exitCode) && ok
+              ok := (← checkTrue failures "every trailing peer report row is well formed"
+                malformed.isEmpty) && ok
+              ok := (← checkTrue failures "the peer completed its report" report.settled) && ok
+              pure ok
+
+/-- The focused classifier check: every shutdown exception other than the Linux disconnect stays
+a typed send failure, and an `invalidArgument` carrying errno 22 is one of them. -/
+def checkShutdownErrnoControl : IO Bool :=
+  runCase "classifier: invalidArgument errno 22 stays a send failure" fun failures => do
+    let classified := TransportStd.InternalTesting.classifySocketShutdown
+      (.invalidArgument none 22 "a controlled shutdown failure")
+    match classified with
+    | .error (.sendFailed _) => pure true
+    | .error error => do
+        fail failures "errno 22 is a typed send failure"
+          s!"expected .error (.sendFailed _), got .error {toString error}"
+        pure false
+    | .ok () => do
+        fail failures "errno 22 is a typed send failure"
+          "expected .error (.sendFailed _), got .ok ()"
+        pure false
+
 /-! ## Pooled close wait
 
 Two public `Carrier.close` calls act on one acquired carrier, and no exchange ever starts on it,
@@ -1799,13 +1904,6 @@ end PoolCloseWait
 
 A receive failure ends the exchange: the same exchange reports the typed failure once, and the
 next pull reports that no further increment will arrive. -/
-
-def describeEvent (event : Event) : String :=
-  match event with
-  | .head head => s!"a head event with status {head.status.code}"
-  | .body bytes => s!"a body event of {bytes.size} bytes"
-  | .trailers fields => s!"a trailer event with {fields.size} fields"
-  | .complete => "the complete event"
 
 def checkTerminalReceiveFailure (executable : String) : IO Bool :=
   runCase "reset" fun failures =>
@@ -2132,8 +2230,8 @@ def runPoolCloseWait (peerExecutable : String) : IO UInt32 := do
     let ok ← checkPoolCloseWait peerExecutable
     pure (if ok then 0 else 1)
 
-/-- Run exactly the three close-regression cases against the guard peers, so the focused route
-does not run the rest of the check suite. -/
+/-- Run the close-regression cases and the classifier control against the guard peers, so the
+focused route does not run the rest of the check suite. -/
 def runCloseRegressions (peerExecutable : String) : IO UInt32 := do
   if !(← System.FilePath.pathExists peerExecutable) then do
     IO.println s!"FAIL peer: the loopback peer executable is missing at {peerExecutable}"
@@ -2145,6 +2243,8 @@ def runCloseRegressions (peerExecutable : String) : IO UInt32 := do
     ok := (← checkStartRacingClose peerExecutable) && ok
     ok := (← checkCloseHeaderRefusesReuse peerExecutable) && ok
     ok := (← checkCloseDelimitedRefusesReuse peerExecutable) && ok
+    ok := (← checkReleaseAfterObservedReset peerExecutable) && ok
+    ok := (← checkShutdownErrnoControl) && ok
     pure (if ok then 0 else 1)
 
 /-- Run every case, taking the peer path from the first argument or `TRANSPORT_STD_PEER`. -/

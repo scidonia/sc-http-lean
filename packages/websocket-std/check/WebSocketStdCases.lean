@@ -7,7 +7,7 @@
   shared `Tls.Session` with the tracked trusted test certificate. The peer is started in an
   ephemeral temporary directory; the peer source and the TLS fixtures are read, never modified.
 
-  The cases are one per public outcome, named `WS01`..`WS29`. A case selects its own peer mode
+  The cases are one per public outcome, named `WS01`..`WS30`. A case selects its own peer mode
   and configuration, starts its own peer, and prints exactly one `PASS` or `FAIL` row.
 
   `WS25` substitutes only the native write through the transport's internal write hook; `WS26`
@@ -1719,6 +1719,40 @@ def case29 : IO Bool :=
           pure (headOk && queuedOk && sentOk && receivedOk && framesOk && echoOk && closedOk
             && closeOk && fallbackOk)
 
+/-! ## WS30: a close after the peer resets the carrier -/
+
+def case30 : IO Bool :=
+  runCase "WS30 a close after the peer's reset reports success" fun failures => do
+    withPeer "close-reply-reset" none fun peer => do
+      let config : WebSocketStd.Config := { transport := baseTransport }
+      match ← WebSocketStd.connect config (wsUrl peer.port "/close-reply") with
+      | .error error => do
+          failures.that "WS30 the handshake completes" (toString error) false
+      | .ok client => do
+          let headOk ← checkUpgradeHead failures peer
+          let upgradeLine ← peer.nextLine
+          let upgradeOk ← failures.eq
+            "WS30 the peer upgrades before the caller's close" "UPGRADED" upgradeLine
+          let gate ← (IO.Promise.new : IO (IO.Promise Unit))
+          let entered ← (OneShot.new : IO (OneShot Unit))
+          let hooked := WebSocketStd.InternalTesting.clientWithCloseHooks client {
+            beforeRelease := do
+              OneShot.resolve entered ()
+              let _ ← IO.wait gate.result? }
+          let closeTask ← IO.asTask (WebSocketStd.close hooked)
+          let _ ← IO.wait entered.result?
+          -- The peer prints `RESET` after its abortive close, so this row proves the reset was
+          -- sent before the caller's release runs.
+          peer.release
+          let resetLine ← peer.nextLine
+          let resetOk ← failures.eq
+            "WS30 the peer resets the carrier before the caller's release" "RESET" resetLine
+          let _ ← IO.Promise.resolve () gate
+          let closeResult ← awaitTask closeTask
+          let closeOk ← checkCompleted failures
+            "WS30 the public close after the reset reports success" closeResult
+          pure (headOk && upgradeOk && resetOk && closeOk)
+
 /-! ## Case table -/
 
 /-- Every case, in run order. The name is the accepted selection vocabulary. -/
@@ -1751,7 +1785,8 @@ def cases : List (String × IO Bool) := [
   ("WS26", case26),
   ("WS27", case27),
   ("WS28", case28),
-  ("WS29", case29)]
+  ("WS29", case29),
+  ("WS30", case30)]
 
 def names : List String := cases.map (fun entry => entry.1)
 

@@ -12,6 +12,11 @@
  *   head     response head for a HEAD request, with no body bytes
  *   reset    read the request, then close with SO_LINGER zero so the client sees a TCP reset
  *            instead of an HTTP response
+ *   close-before-release
+ *            read and report the request, then close with SO_LINGER zero so the client sees a TCP
+ *            reset, and only after that close print `RESET` and `DONE`. The marker is written
+ *            after the close, so a check can observe that the reset was sent before the client
+ *            releases its own carrier
  *   request  respond with the request head bytes this peer actually received
  *
  * The reusable-connection modes report structured rows on stdout, one `ACCEPT <id>` per accepted
@@ -43,6 +48,11 @@
  *               writer that completed its body is not left waiting for a response, a writer that
  *               stopped short is reported as partial, and an overrun still appears after the
  *               response.
+ *   close-before-release
+ *               accept one carrier, report its request head, close it with SO_LINGER zero so the
+ *               client sees a TCP reset, then print `RESET` and `DONE`. The `RESET` row is written
+ *               only after the abortive close, so a check that reads it knows the peer already
+ *               reset the carrier before the client's release runs.
  */
 
 #include <arpa/inet.h>
@@ -568,6 +578,33 @@ static int serve_report(int listener, const char *mode) {
   if (strcmp(mode, "length") == 0)
     return serve_length(listener);
 
+  if (strcmp(mode, "close-before-release") == 0) {
+    int client = accept_client(listener);
+    if (client < 0)
+      return -1;
+    report_accept(1);
+    if (read_and_report(client, 1, 1) != 0) {
+      close(client);
+      return -1;
+    }
+    struct linger abortive;
+    abortive.l_onoff = 1;
+    abortive.l_linger = 0;
+    if (setsockopt(client, SOL_SOCKET, SO_LINGER, &abortive,
+                   sizeof(abortive)) != 0) {
+      perror("peer: close-before-release: SO_LINGER");
+      close(client);
+      return -1;
+    }
+    /* The reset is sent by this close; the marker follows it so a driver never confuses "about
+     * to close" with "already closed". */
+    close(client);
+    printf("RESET\n");
+    fflush(stdout);
+    report_settled();
+    return 0;
+  }
+
   if (strcmp(mode, "keepalive") == 0) {
     int client = accept_client(listener);
     if (client < 0)
@@ -732,7 +769,8 @@ static int serve_report(int listener, const char *mode) {
 static int is_report_mode(const char *mode) {
   return strcmp(mode, "keepalive") == 0 || strcmp(mode, "closeheader") == 0 ||
          strcmp(mode, "closedelim") == 0 || strcmp(mode, "guard") == 0 ||
-         strcmp(mode, "overlap") == 0 || strcmp(mode, "length") == 0;
+         strcmp(mode, "overlap") == 0 || strcmp(mode, "length") == 0 ||
+         strcmp(mode, "close-before-release") == 0;
 }
 
 static int serve(int client, const char *mode) {
@@ -913,7 +951,8 @@ int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr,
             "usage: %s normal|chunked|close|echo|head|reset|request|keepalive|"
-            "closeheader|closedelim|guard|length|overlap|control-client <port>\n",
+            "closeheader|closedelim|guard|length|overlap|close-before-release|"
+            "control-client <port>\n",
             argv[0]);
     return 2;
   }
