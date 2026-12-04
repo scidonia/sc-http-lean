@@ -129,6 +129,29 @@ the full suite is re-gated at every wave boundary.
           ]
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "The connect-phase distinction is not reachable through the WebSocket paths alone: the transport sets up TCP and the TLS handshake inside one call and keeps the carrier state private, so W1 needs an additive transport-side phase signal. Add the transport exchange, its config and the package check files to W1's ownership; W1 lands after T2 and before the opaque-handle item.",
+      "changes": [
+        {
+          "item": "W1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "packages/websocket-std/",
+            "tests/suite/WebSocketCases.lean"
+          ],
+          "to": [
+            "packages/websocket-std/",
+            "packages/transport-std/TransportStd/Exchange.lean",
+            "packages/transport-std/TransportStd/Config.lean",
+            "packages/transport-std/check/",
+            "tests/suite/WebSocketCases.lean"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/client-completion",
@@ -288,6 +311,9 @@ the full suite is re-gated at every wave boundary.
       "dependsOn": [],
       "ownedPaths": [
         "packages/websocket-std/",
+        "packages/transport-std/TransportStd/Exchange.lean",
+        "packages/transport-std/TransportStd/Config.lean",
+        "packages/transport-std/check/",
         "tests/suite/WebSocketCases.lean"
       ],
       "overlap": "serialize",
