@@ -127,6 +127,8 @@
   never a generated path in the package tree.
 -/
 import TransportLeanin
+import TransportLeanin.Pool
+import Http.Wire.Coding
 import LeanIn.Sched.Executor
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
@@ -2917,7 +2919,234 @@ def runCases (executable certsDir : String) : IO UInt32 := do
       "FAIL transport-leanin: one or more cases failed")
     pure (if ok then 0 else 1)
 
-def run (args : List String) : IO UInt32 := do
+/-! ## Bounded whole-response checks
+
+The response source is an in-file listener on an ephemeral `127.0.0.1` port, because no package
+peer mode emits a large or compressed body. Each case drives the public
+`Http.Session.Pool.sendBounded` over `TransportLeanin.pooledPool` and asserts the exact typed
+outcome. The core task priority and `Std.Async` names are qualified so the local `LeanIn.Task`
+runtime is not mistaken for the core one. -/
+
+/-- One deterministic local response source. The listener is bound before the case starts, so its
+ephemeral port is known before the pool connects. -/
+structure BoundedSource where
+  port : Nat
+  task : Task (Except IO.Error Unit)
+
+/-- Bind, listen and serve `response` once to the first accepted connection, then shut the write
+side down. A client that abandons the exchange after a bound refusal makes the send fail; the
+fixture then ends quietly, because the case's assertion is the pool outcome. -/
+def startBoundedSource (response : ByteArray) : IO BoundedSource := do
+  let server ← Std.Async.TCP.Socket.Server.mk
+  server.bind (Std.Net.SocketAddress.v4
+    { addr := Std.Net.IPv4Addr.mk
+        #v[(127 : UInt8), (0 : UInt8), (0 : UInt8), (1 : UInt8)]
+      port := 0 })
+  server.listen 8
+  let bound ← server.getSockName
+  let port ←
+    match bound with
+    | .v4 address => pure address.port.toNat
+    | .v6 _ => throw (IO.userError "the bounded fixture listener bound a non-IPv4 address")
+  let task ← IO.asTask (do
+      try
+        let client ← Std.Async.Async.block server.accept
+        let _ ← Std.Async.Async.block (client.recv? 65536)
+        Std.Async.Async.block (client.sendAll #[response])
+        Std.Async.Async.block client.shutdown
+      catch _ => pure ())
+    _root_.Task.Priority.dedicated
+  pure { port, task }
+
+/-- Join the fixture only when it has finished: an exchange that failed before connecting leaves
+the listener parked in `accept`, and the process must not wait on it. -/
+def finishBoundedSource (source : BoundedSource) : IO Unit := do
+  if ← IO.hasFinished source.task then
+    match source.task.get with
+    | .ok () => pure ()
+    | .error _ => pure ()
+  else
+    pure ()
+
+/-- One raw HTTP/1.1 response with a matching `Content-Length` and the fixture's extra fields. -/
+def boundedResponseBytes (headers : Array (String × String))
+    (body : ByteArray) : IO ByteArray := do
+  let mut head := "HTTP/1.1 200 OK\r\nContent-Length: " ++ toString body.size ++ "\r\n"
+  for (name, value) in headers do
+    match Header.of? name value with
+    | .error error =>
+        throw (IO.userError s!"the bounded fixture header {name} is invalid: {reprStr error}")
+    | .ok _ => head := head ++ name ++ ": " ++ value ++ "\r\n"
+  pure ((head ++ "\r\n").toUTF8 ++ body)
+
+/-- `count` copies of `byte`. -/
+def boundedOctets (count : Nat) (byte : UInt8) : ByteArray :=
+  ByteArray.mk (Array.replicate count byte)
+
+def boundedRequest (port : Nat) : Request :=
+  { method := .get
+    url := { scheme := "http", host := "127.0.0.1", port := some port, path := "/bounded" } }
+
+/-- A pool over the public leanin adapter operation with a fresh harness clock, and no idle
+retention, so every case closes its own carrier. -/
+def boundedPool (e : CheckExecutor) : IO (Http.Session.Pool Connection Error) := do
+  let config : Http.Session.Pool.Config Error :=
+    { maxIdlePerOrigin := 0, now := pure 0 }
+  pooledPool config {} e (unscriptedControls e)
+
+/-- The exact typed body-too-large failure at `expected`. -/
+def checkBoundedTypedError (label : String) (expected : Http.Wire.WireError)
+    (outcome : Except (Http.Session.BoundedFailure Error) Response) : IO Bool :=
+  match outcome with
+  | .error (.error (.protocolFailed (.wire error))) =>
+      checkEq label expected error
+  | .error (.error error) => do
+      reportFailure label
+        s!"expected the wire failure {repr expected}, got the adapter failure {reprStr error}"
+      pure false
+  | .error .cannotEnforceBodyBound => do
+      reportFailure label
+        s!"expected the wire failure {repr expected}, got cannotEnforceBodyBound"
+      pure false
+  | .ok response => do
+      reportFailure label
+        s!"expected the wire failure {repr expected}, got a response with {response.body.size} body octets"
+      pure false
+
+/-- The exact accepted response with `expectedBody`. -/
+def checkBoundedAccepted (label : String) (expectedBody : ByteArray)
+    (outcome : Except (Http.Session.BoundedFailure Error) Response) : IO Bool :=
+  match outcome with
+  | .ok response => do
+      let sizeOk ← checkEq (label ++ ": body size") expectedBody.size response.body.size
+      let bytesOk ← checkEqBytes (label ++ ": body bytes") expectedBody response.body
+      pure (sizeOk && bytesOk)
+  | .error (.error error) => do
+      reportFailure label s!"expected the response, got the adapter failure {reprStr error}"
+      pure false
+  | .error .cannotEnforceBodyBound => do
+      reportFailure label "expected the response, got cannotEnforceBodyBound"
+      pure false
+
+/-- A valid gzip member whose optional comment field is over 1 MiB and whose single fixed-Huffman
+block still expands to 64 `A` octets. Only `FCOMMENT` is set, so a decoder that bounds the plain
+output accepts the member while a bound on the encoded bytes refuses it. -/
+def boundedGzipCommentBody : ByteArray :=
+  let header := ByteArray.mk
+    #[0x1F, 0x8B, 0x08, 0x10, 0x00, 0x00, 0x00, 0x00, 0x02, 0x03]
+  let comment := ByteArray.mk
+    ((Array.replicate 1048600 (0x41 : UInt8)).push (0x00 : UInt8))
+  let deflateAndTrailer := ByteArray.mk
+    #[0x73, 0x74, 0xA4, 0x0C, 0x00, 0x00,
+      0x3C, 0x62, 0x4C, 0x41, 0x40, 0x00, 0x00, 0x00]
+  header ++ comment ++ deflateAndTrailer
+
+/-- The compressed fixture's own controls: its encoded size is over the shared default and its
+opt-in decode is exactly the 64-octet plain body. -/
+def checkBoundedGzipFixture (label : String) (encoded : ByteArray) : IO Bool := do
+  let sizeOk ← checkTrue
+    (label ++ ": the gzip fixture's encoded size exceeds the shared default")
+    (encoded.size > Http.Wire.defaultMaxBodyBytes)
+  match Header.of? "Content-Encoding" "gzip" with
+  | .error error => do
+      reportFailure (label ++ ": the gzip fixture decodes to exactly 64 A octets")
+        s!"the Content-Encoding fixture was refused: {reprStr error}"
+      pure false
+  | .ok header =>
+      match Http.Wire.decodeContentEncoding { maxDecodedBodyBytes := 64 } #[header] encoded with
+      | .ok plain => do
+          let decodeOk ← checkEqBytes
+            (label ++ ": the gzip fixture decodes to exactly 64 A octets")
+            (boundedOctets 64 0x41) plain
+          pure (sizeOk && decodeOk)
+      | .error error => do
+          reportFailure (label ++ ": the gzip fixture decodes to exactly 64 A octets")
+            s!"the decode reported {reprStr error}"
+          pure false
+
+/-- S2: an omitted limit selects the shared default, and the compressed fixture's assembled body
+is over it, so the exact typed failure carries that default. -/
+def checkBoundedCompressedDefault (e : CheckExecutor) : IO Bool := do
+  let encoded := boundedGzipCommentBody
+  let fixtureOk ← checkBoundedGzipFixture "S2" encoded
+  let response ← boundedResponseBytes #[("Content-Encoding", "gzip")] encoded
+  let source ← startBoundedSource response
+  let pool ← boundedPool e
+  let outcome ← Http.Session.Pool.sendBounded pool (boundedRequest source.port)
+  let resultOk ← checkBoundedTypedError
+    "S2: the bounded call reports bodyTooLarge at the shared default"
+    (.bodyTooLarge Http.Wire.defaultMaxBodyBytes) outcome
+  finishBoundedSource source
+  pure (fixtureOk && resultOk)
+
+/-- S4: an omitted limit applies the shared default to an identity body of exactly one octet more
+than that default, with a matching `Content-Length`. -/
+def checkBoundedIdentityDefault (e : CheckExecutor) : IO Bool := do
+  let body := boundedOctets (Http.Wire.defaultMaxBodyBytes + 1) 0x42
+  let fixtureOk ← checkTrue
+    "S4: the identity fixture is exactly one octet over the shared default"
+    (body.size == Http.Wire.defaultMaxBodyBytes + 1)
+  let response ← boundedResponseBytes #[] body
+  let source ← startBoundedSource response
+  let pool ← boundedPool e
+  let outcome ← Http.Session.Pool.sendBounded pool (boundedRequest source.port)
+  let resultOk ← checkBoundedTypedError
+    "S4: the bounded call reports bodyTooLarge at the shared default"
+    (.bodyTooLarge Http.Wire.defaultMaxBodyBytes) outcome
+  finishBoundedSource source
+  pure (fixtureOk && resultOk)
+
+/-- S6: an explicit limit above the shared default admits a body that is above the default and at
+or below that selected limit, returned byte for byte. -/
+def checkBoundedRaisedLimit (e : CheckExecutor) : IO Bool := do
+  let selectedLimit := Http.Wire.defaultMaxBodyBytes + 1024
+  let body := boundedOctets (Http.Wire.defaultMaxBodyBytes + 512) 0x43
+  let fixtureOk ← checkTrue
+    "S6: the fixture body is above the shared default and within the selected limit"
+    (Http.Wire.defaultMaxBodyBytes < body.size && body.size <= selectedLimit)
+  let response ← boundedResponseBytes #[] body
+  let source ← startBoundedSource response
+  let pool ← boundedPool e
+  let outcome ← Http.Session.Pool.sendBounded pool (boundedRequest source.port) selectedLimit
+  let resultOk ← checkBoundedAccepted
+    "S6: the bounded call returns the exact fixture body" body outcome
+  finishBoundedSource source
+  pure (fixtureOk && resultOk)
+
+/-- S8: an explicit limit below the shared default refuses a body that exceeds the selected limit
+while staying below the default, and the carried bound is the selected one. -/
+def checkBoundedLoweredLimit (e : CheckExecutor) : IO Bool := do
+  let selectedLimit := 512
+  let body := boundedOctets (selectedLimit + 1) 0x44
+  let fixtureOk ← checkTrue
+    "S8: the fixture body exceeds the selected limit and stays below the shared default"
+    (body.size > selectedLimit && body.size < Http.Wire.defaultMaxBodyBytes)
+  let response ← boundedResponseBytes #[] body
+  let source ← startBoundedSource response
+  let pool ← boundedPool e
+  let outcome ← Http.Session.Pool.sendBounded pool (boundedRequest source.port) selectedLimit
+  let resultOk ← checkBoundedTypedError
+    "S8: the bounded call reports bodyTooLarge at the selected limit"
+    (.bodyTooLarge selectedLimit) outcome
+  finishBoundedSource source
+  pure (fixtureOk && resultOk)
+
+/-- Run only the bounded whole-response cases, so the focused route needs no peer or certificates. -/
+def runBoundedBody : IO UInt32 := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let mut ok := true
+  ok := (← checkBoundedCompressedDefault e) && ok
+  ok := (← checkBoundedIdentityDefault e) && ok
+  ok := (← checkBoundedRaisedLimit e) && ok
+  ok := (← checkBoundedLoweredLimit e) && ok
+  LeanIn.Runtime.Io.stop
+  IO.println (if ok then
+    "PASS transport-leanin: all bounded-body cases passed"
+  else
+    "FAIL transport-leanin: one or more bounded-body cases failed")
+  pure (if ok then 0 else 1)
+
+def runArtifacts (args : List String) : IO UInt32 := do
   let executable? ←
     match args with
     | executable :: _ => pure (some executable)
@@ -2934,6 +3163,11 @@ def run (args : List String) : IO UInt32 := do
     IO.println
       "     copy peer/fixtures/{ca.crt,server.crt,server.key,untrusted.crt} into a temp directory and compile peer/peer.c into it"
     pure 1
+
+def run (args : List String) : IO UInt32 := do
+  match args with
+  | ["--bounded-body"] => runBoundedBody
+  | _ => runArtifacts args
 
 end TransportLeaninCheck
 

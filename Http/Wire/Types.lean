@@ -12,16 +12,27 @@ namespace Http.Wire
 
 open Http
 
-/-- The bounds a caller sets for one response head.
+/-- The bounds a caller sets for one response.
 
 `maxHeadBytes` counts octets from the first byte through the terminating CRLFCRLF, inclusive.
-`maxHeaderFields` counts field lines, excluding the status line and the terminating line. -/
+`maxHeaderFields` counts field lines, excluding the status line and the terminating line.
+`maxBodyBytes` bounds the body bytes a bounded whole-response call may assemble; it does not
+affect head parsing or the incremental decoder. -/
 structure Limits where
   /-- The most head octets that may be retained, through the terminating CRLFCRLF. -/
   maxHeadBytes : Nat := 1048576
   /-- The most field lines a head or a trailer section may carry. -/
   maxHeaderFields : Nat := 128
+  /-- The most assembled whole-response body octets a bounded call may retain. The default is
+  1 MiB (1,048,576 octets); a caller may raise or lower it per call. -/
+  maxBodyBytes : Nat := 1048576
 deriving Repr, BEq, DecidableEq
+
+/-- The shared default maximum assembled whole-response body size: the default of
+`Limits.maxBodyBytes`, 1 MiB (1,048,576 octets). It is the finite bound the bounded
+whole-response operations apply when the caller selects none, and it has no unbounded
+counterpart. -/
+def defaultMaxBodyBytes : Nat := ({} : Limits).maxBodyBytes
 
 /-- Why a wire input is not a message: a header that could inject, a malformed head, or a body
 framing that cannot be decided. -/
@@ -83,6 +94,10 @@ inductive WireError where
   | chunkDataNotCrlf
   /-- The framing needs more body bytes than the input supplied. -/
   | bodyTooShort (remaining : Nat)
+  /-- The assembled response body would exceed the selected body bound `limit`, in octets. The
+  over-limit piece is refused before it is retained or joined, and the carried `limit` is the
+  bound the caller selected for that call. -/
+  | bodyTooLarge (limit : Nat)
   /-- The input ended inside a chunked body. -/
   | chunkIncomplete
   /-- Bytes follow the end of the message, either in the same input or in a later transition.
