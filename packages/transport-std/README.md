@@ -132,6 +132,40 @@ Pull through completion or a terminal failure to release the carrier. `Exchange.
 same for an early exchange without pulling an unwritten source. If a caller abandons a live
 exchange without either, the adapter releases neither eagerly.
 
+The package's runtime check exercises those limits with real loopback sockets and the real
+monotonic clock. Its waits are bounded per phase, and a missed bound is a failure rather than a
+pass:
+
+- A returned, unpulled `Exchange` that is kept reachable leaves the loopback peer's read side
+  `OPEN`; the peer reports that with `recv(MSG_PEEK | MSG_DONTWAIT)`. An explicit `Exchange.close`
+  makes the same detector report `EOF`. These are peer-side observations only: they do not show
+  that the local socket or file descriptor was reclaimed. The pinned `Std.Async` exposes no
+  `TCP.Socket.Client.close` and no deterministic drop callback, so an abandoned live exchange
+  keeps its socket and TLS session until the runtime finalizer runs.
+- A loopback listener with a full accept queue and `connectTimeout` of 400 ms made `connect`
+  return the typed `Error.deadlineExpired`. The native connect was not cancelled: after the queued
+  accepts were drained, a late accept observed that connection within 3 s. Tracked connections and
+  any pending accept are cleaned up within a 3 s bound. The pinned API also has no listener close,
+  so the listener reference is dropped and its descriptor is left to the runtime finalizer.
+- A TLS peer that completes the handshake and then does not read kept a streamed 64 MiB request
+  write in flight past a 1 s exchange deadline: the exchange task was still pending after the
+  deadline. After the peer was released, the exchange returned the typed
+  `Error.deadlineExpired` within 15 s, but the peer observed an unclean end rather than a TLS
+  close: its drain read ended with `read=-1`, `SSL_ERROR_SYSCALL` (5), and
+  `SSL_RECEIVED_SHUTDOWN` unset (`received_shutdown=0`), and the peer exited 6. No `close_notify`
+  reached it on this abort path. `Std.Async` exposes no selector that cancels an in-flight socket
+  write and no full close for a client socket, so the adapter has no safe way to guarantee a TLS
+  close on this path. The check records that peer-observed outcome and makes no clean-close or
+  full local-release claim. The same strict peer detector also runs a separate explicit
+  `Exchange.close` control in the same run; it observes the client's clean `close_notify`
+  (`read=0`, `ssl_error=6`, `received_shutdown=1`), which is distinct from this deadline-aborted
+  target's unclean result and requires no server reply.
+
+The runtime executable is run under `timeout --kill-after=1s 75s`, and the focused `std-connect`
+suite child under `timeout --kill-after=1s 15s`. Because these cases wait on real operations, their
+bounds are per-phase fail-fast watchdogs around the behaviour deadline under test; they are not a
+claim that the whole suite is deterministic under load.
+
 ## Build and check
 
 Run the commands through the repository flake. From the repository root, compile both package-local
@@ -159,7 +193,7 @@ nix develop "path:$PWD" -c bash -c '
 
 nix develop "path:$PWD" -c bash -c '
   cd packages/transport-std &&
-  lake exe transport-std-runtime-check
+  timeout --kill-after=1s 75s lake exe transport-std-runtime-check
 '
 ```
 
@@ -169,11 +203,14 @@ lists all failed checks in that case's `FAIL` line. The executable exits nonzero
 The base and runtime HTTP peers are package-local and bind only to `127.0.0.1`. The base check
 covers response framing, request echo, HEAD, the peer-observed single `Connection: close` field,
 and terminal receive failure. The runtime check covers deadlines, cancellation, a phase-boundary
-signal, TLS request/response streaming, clean `close_notify`, truncated TLS input, and an untrusted
-certificate. It compiles the pinned dependency's shared TLS peer on loopback and generates temporary localhost
+signal, the peer-observed retained-`OPEN`/explicit-close-`EOF` limit, a real loopback connect
+continuation, a real TLS request-write stall, TLS request/response streaming, clean
+`close_notify`, truncated TLS input, and an untrusted certificate. It compiles the pinned
+dependency's shared TLS peer and the tracked `check/abandonment-peer.c` and
+`check/TlsStallPeer.c` fixtures into temporary directories, and generates temporary localhost
 certificates; `cc` and `openssl` must be on `PATH`. No public network is used.
 
 Override the base HTTP peer with the first argument or `TRANSPORT_STD_PEER`. The runtime peer can
 be overridden with its first argument or `TRANSPORT_STD_RUNTIME_PEER`; its second argument or
 `SC_TLS_BRIDGE_PEER_C` selects the shared TLS peer source. The runtime check removes its temporary
-TLS bridge peer binary and certificate material when it finishes.
+fixture binaries and certificate material when it finishes.
