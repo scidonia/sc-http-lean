@@ -96,7 +96,7 @@ the full suite is re-gated at every wave boundary.
         "tests/session/Check.lean"
       ],
       "overlap": "serialize",
-      "overlapNote": "Http/Session.lean is shared with S1, S2 and D1",
+      "overlapNote": "Http/Session.lean is shared between B1 and S1",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -164,7 +164,7 @@ the full suite is re-gated at every wave boundary.
         "tests/suite/LeaninCases.lean"
       ],
       "overlap": "serialize",
-      "overlapNote": "Http/Session.lean is shared with B1, S2 and D1",
+      "overlapNote": "Http/Session.lean is shared between B1 and S1",
       "order": 2,
       "profile": "Standard",
       "workflow": "plan-first",
