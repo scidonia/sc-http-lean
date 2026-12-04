@@ -180,6 +180,13 @@ Run every command through the flake from the repository root.
     lake exe websocket-leanin-check /tmp/websocket-leanin-peer ../transport-leanin/peer/fixtures'
   ```
 
+- `websocket-std` setup-phase check. Package-only, real-clock and bounded: a loopback
+  target with a configured setup deadline, guarded by a 10 s outer ceiling; it uses no
+  public network and is not part of the deterministic suite.
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/websocket-std && lake build WebSocketStd && timeout --kill-after=1s 10s lake env lean --run check/Runtime.lean'
+  ```
+
 ## Dependencies
 
 The adapter packages pin their native dependencies, and the suite requires those packages by

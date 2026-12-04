@@ -4,8 +4,9 @@ open Lake DSL
 /-!
 The `websocket-std` package: the RFC 6455 client over the `transport-std` HTTP carrier.
 
-This client owns the connection: `TransportStd.connect` resolves, connects, and establishes the
-verified TLS session for `wss`; `Connection.start` writes the upgrade request; and
+This client owns the connection while the transport's phase-aware internal carrier path resolves,
+connects, and establishes verified TLS for `wss`; `WebSocketStd.connect` reports the failing
+phase: setup, TLS handshake, or HTTP upgrade. `Connection.start` writes the upgrade request, and
 `Exchange.takeover?` transfers the still-open carrier with its already-read bytes. The package adds
 no socket, no TLS session, and no pool of its own. `ws` maps to the transport's `http` and `wss`
 to its verified `https`.

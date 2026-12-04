@@ -84,6 +84,30 @@ open Std
 open Std.Async
 open Std.Net
 
+namespace Internal
+
+/-- Where a carrier setup failed: before the TLS session starts, or while establishing that TLS
+session over the connected socket. This is internal to the packages: the public routes still
+report the unchanged `Error` to their callers. -/
+inductive ConnectPhase where
+  /-- Carrier setup before the TLS session starts: a scheme or port refusal, name resolution,
+  every connect attempt, and a signal observed at the boundary a connect leaves. -/
+  | setup
+  /-- The TLS session creation and handshake over an already-connected socket. -/
+  | tlsHandshake
+deriving Repr, BEq
+
+/-- A carrier-setup failure with the phase that produced it. `cause` is the unchanged public
+`Error` the same setup failure reports through `connect`, `exchange` and `openExchange`. -/
+structure ConnectFailure where
+  /-- The phase the failure came from. -/
+  phase : ConnectPhase
+  /-- The unchanged public failure. -/
+  cause : Error
+deriving Repr, BEq
+
+end Internal
+
 /-! ## Test seam -/
 
 namespace InternalTesting
@@ -1586,18 +1610,19 @@ private def startFailure? (start : Http.Engine.Transition) : Option Http.Engine.
 verified TLS handshake. Name resolution and every connect attempt share the one setup bound.
 The engine state is the sink for a deadline or cancellation signal observed before or during
 resolution, connection, or the handshake. Nothing of a request or a response is written or read
-here. -/
+here. Every failure before the TLS session starts is `.setup`, and every TLS session or handshake
+failure is `.tlsHandshake`. -/
 private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
     (request : Request) (deadlineAt setupAt : Option Nat)
-    (state : IO.Ref Http.Engine.State) : IO (Except Error Connection) := do
+    (state : IO.Ref Http.Engine.State) : IO (Except Internal.ConnectFailure Connection) := do
   let scheme := request.url.scheme.toLower
   if scheme != "http" && scheme != "https" then
-    return .error (.unsupportedScheme request.url.scheme)
+    return .error ⟨.setup, .unsupportedScheme request.url.scheme⟩
   match portFor scheme request.url with
-  | .error error => return .error error
+  | .error error => return .error ⟨.setup, error⟩
   | .ok port => do
       match ← setupBoundaryStop hooks state deadlineAt config.cancel with
-      | some error => return .error error
+      | some error => return .error ⟨.setup, error⟩
       | none => pure ()
       match ← awaitSetup hooks setupAt
           (hooks.resolve request.url.host (toString port.toNat) port) with
@@ -1605,19 +1630,19 @@ private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
           -- The lookup cannot be preempted; a signal or the setup bound it outlasted is the
           -- decision, and is observed before the transport error chosen after it.
           match ← setupBoundaryStop hooks state deadlineAt config.cancel with
-          | some stop => return .error stop
-          | none => return .error error
+          | some stop => return .error ⟨.setup, stop⟩
+          | none => return .error ⟨.setup, error⟩
       | .ok addresses => do
           match ← setupBoundaryStop hooks state deadlineAt config.cancel with
-          | some error => return .error error
+          | some error => return .error ⟨.setup, error⟩
           | none => pure ()
           match ← connectAddresses hooks config deadlineAt setupAt state addresses with
-          | .error error => return .error error
+          | .error error => return .error ⟨.setup, error⟩
           | .ok socket => do
               -- A connect cannot be preempted by a selector; observe the signal at the boundary
               -- the connect leaves.
               match ← setupBoundaryStop hooks state deadlineAt config.cancel with
-              | some error => return .error error
+              | some error => return .error ⟨.setup, error⟩
               | none => pure ()
               let inputEnded ← IO.mkRef false
               let tls? : Except Error (Option Tls.Session) ←
@@ -1645,7 +1670,7 @@ private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
                                 pure (.error (.alpnMismatch protocol))
                           | none => pure (.ok (some session))
               match tls? with
-              | .error error => return .error error
+              | .error error => return .error ⟨.tlsHandshake, error⟩
               | .ok tls => do
                   let closeNote ← IO.mkRef (none : Option Error)
                   let closeDone ← (IO.Promise.new : IO (IO.Promise Unit))
@@ -1717,22 +1742,23 @@ private def startFrom (connection : Connection) (request : Request)
   | .ok () =>
       pure (.ok (← assembleExchange connection connectionMode deadlineAt state none))
 
-/-- Open a carrier over the given setup hooks. This is the shared route behind `connect` and the
-test seam, so both run the same bound machinery. -/
+/-- Open a carrier over the given setup hooks, reporting the phase that failed. This is the shared
+route behind `connect`, `Internal.connectWithPhase` and the test seam, so all of them run the same
+bound machinery. -/
 private def connectSetup (hooks : InternalTesting.SetupHooks) (config : Config)
-    (request : Request) : IO (Except Error Connection) := do
+    (request : Request) : IO (Except Internal.ConnectFailure Connection) := do
   let now ← hooks.now
   let deadlineAt := instantFromNow now config.deadline
   let setupAt := setupBound now config.connectTimeout deadlineAt
   let scheme := request.url.scheme.toLower
   if scheme != "http" && scheme != "https" then
-    return .error (.unsupportedScheme request.url.scheme)
+    return .error ⟨.setup, .unsupportedScheme request.url.scheme⟩
   match portFor scheme request.url with
-  | .error error => return .error error
+  | .error error => return .error ⟨.setup, error⟩
   | .ok _ => do
       let start := Http.Engine.start config.limits request (requestHeadMode request .keepAlive)
       match startFailure? start with
-      | some failure => return .error (errorOfFailure failure)
+      | some failure => return .error ⟨.setup, errorOfFailure failure⟩
       | none => do
           let state ← IO.mkRef start.state
           openCarrier hooks config request deadlineAt setupAt state
@@ -1742,8 +1768,21 @@ first, so an unrenderable request fails before a socket is made; the `https` han
 the peer before any request byte is sent. Name resolution and every connect attempt are bounded by
 the earlier of `Config.connectTimeout` and the exchange deadline. The carrier then carries
 exchanges through `Connection.start` until its reuse disposition ends it. -/
-def connect (config : Config) (request : Request) : IO (Except Error Connection) :=
+def connect (config : Config) (request : Request) : IO (Except Error Connection) := do
+  match ← connectSetup productionSetupHooks config request with
+  | .ok connection => pure (.ok connection)
+  | .error failure => pure (.error failure.cause)
+
+namespace Internal
+
+/-- Open a carrier for `request`'s origin and report the phase a setup failure came from. This is
+how the WebSocket client labels a connect failure; `connect` projects the same result back to its
+unchanged `Error`, so this typed shape is not part of the public carrier API. -/
+def connectWithPhase (config : Config) (request : Request) :
+    IO (Except ConnectFailure Connection) :=
   connectSetup productionSetupHooks config request
+
+end Internal
 
 /-- Start one exchange over an open carrier. The request must name the carrier's origin, because
 the socket and the verified TLS session are for that origin alone. Each exchange carries its own
@@ -1799,7 +1838,7 @@ private def exchangeSetup (hooks : InternalTesting.SetupHooks) (config : Config)
       | none => do
           let state ← IO.mkRef start.state
           match ← openCarrier hooks config request deadlineAt setupAt state with
-          | .error error => return .error error
+          | .error failure => return .error failure.cause
           | .ok connection => do
               reserveFresh connection
               startFrom connection request .closing deadlineAt start state
@@ -1837,7 +1876,7 @@ private def openExchangeSetup (hooks : InternalTesting.SetupHooks) (config : Con
       | none => do
           let state ← IO.mkRef start.state
           match ← openCarrier hooks config request deadlineAt setupAt state with
-          | .error error => return .error error
+          | .error failure => return .error failure.cause
           | .ok connection => do
               reserveFresh connection
               match ← boundaryStop state deadlineAt config.cancel with
@@ -2029,8 +2068,10 @@ def exchangeWith (hooks : SetupHooks) (config : Config) (request : Request) :
 /-- Run one `connect` with the supplied carrier-setup hooks. This is a test seam, not a supported
 API, for the same reason as `exchangeWith`. Call `connect` for the production behaviour. -/
 def connectWith (hooks : SetupHooks) (config : Config) (request : Request) :
-    IO (Except Error Connection) :=
-  connectSetup hooks config request
+    IO (Except Error Connection) := do
+  match ← connectSetup hooks config request with
+  | .ok connection => pure (.ok connection)
+  | .error failure => pure (.error failure.cause)
 
 /-- Classify one exception from a carrier's socket write-side shutdown exactly as
 `Connection.close` does: `.ok ()` for the Linux `ENOTCONN` (107) disconnect race, and `.error note`

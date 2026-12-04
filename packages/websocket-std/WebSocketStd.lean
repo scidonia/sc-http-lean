@@ -2,7 +2,7 @@
 # `WebSocketStd`
 
 An RFC 6455 client over the `TransportStd` HTTP carrier. This client owns the connection the
-LeanIn client is handed: it resolves and connects through `TransportStd.connect`, establishes a
+LeanIn client is handed: it resolves and connects through the transport, establishes a
 verified `wss` TLS session when the URL names one, writes the upgrade request, and accepts only a
 validated `101` — HTTP/1.1, exactly one `Upgrade: websocket`, exactly one `Connection` field with
 the `Upgrade` token, and exactly one `Sec-WebSocket-Accept` equal to the value derived from the
@@ -11,7 +11,12 @@ the still-open carrier with the bytes already read after the response head.
 
 `ws` maps to the transport's `http` and `wss` to its verified `https`. Certificate verification is
 the transport's and is not configurable here: the platform trust store plus an optional caller CA
-file, always with hostname verification. A `wss` failure remains the transport's typed TLS cause.
+file, always with hostname verification. A failed connect reports the phase that failed: `.setup`
+covers URL and upgrade-request validation plus the carrier's name resolution and TCP connect,
+`.tlsHandshake` covers TLS session creation and handshake failures for `wss`, and `.httpUpgrade`
+covers every failure after the transport connection succeeds, including the upgrade request, the
+response read and validation, and the takeover. The failure's `cause` keeps the original `Error`
+with its own variant and rendering, so the phase prefix is the only new part of the report.
 
 Every frame after the handoff travels through the `Takeover`. A text or binary send is one masked
 frame; a receive decodes server frames, answers a ping with a pong, reassembles a fragmented

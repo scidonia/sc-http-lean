@@ -17,10 +17,11 @@
   close handshake itself, and the error channel that keeps a carrier failure, a protocol failure, a
   clean end of input and a peer close apart.
 
-  The upgrade uses `TransportStd.connect`, `Connection.start` and `Exchange.takeover?`. A clean
-  end of input before any close is `receive?`'s `.ok none`; the peer's close frame is the `.close`
-  message. Each read after the takeover is bounded by `Config.readDeadline` and cancelled by
-  `Config.transport.cancel`, through `Takeover.readWith?`. The close handshake measures one
+  The upgrade opens the carrier through the transport and then uses `Connection.start` and
+  `Exchange.takeover?`. A clean end of input before any close is `receive?`'s `.ok none`; the
+  peer's close frame is the `.close` message. Each read after the takeover is bounded by
+  `Config.readDeadline` and cancelled by `Config.transport.cancel`, through `Takeover.readWith?`.
+  The close handshake measures one
   absolute `Config.closeTimeout` instant at `close`'s entry and passes that same instant to every
   read and every close or pong write, through `Takeover.readWith?` and `Takeover.writeWith?`, so
   time spent validating a frame, encoding a write, or waiting to be scheduled draws on the one
@@ -885,41 +886,92 @@ private def fromTakeover (takeover : TransportStd.Takeover) (config : Config) :
   pure ⟨takeover, state, bounds, config.readDeadline, config.closeTimeout,
     config.transport.cancel, none, none, none⟩
 
+/-- The phase of a WebSocket connection establishment. -/
+inductive ConnectPhase where
+  /-- URL and upgrade-request validation before any carrier work, and the carrier's name
+  resolution and TCP connect. A setup deadline or cancellation observed before the carrier reaches
+  the TLS phase is also this phase. -/
+  | setup
+  /-- TLS session creation and handshake failures for `wss`, including certificate and hostname
+  verification refusals. -/
+  | tlsHandshake
+  /-- Every failure after the transport connection succeeds, including writing the upgrade
+  request, reading and validating the response, and taking over the carrier. -/
+  | httpUpgrade
+deriving Repr, BEq
+
+/-- The phase's name, as used in the failure rendering. -/
+def ConnectPhase.toString : ConnectPhase → String
+  | .setup => "setup"
+  | .tlsHandshake => "tlsHandshake"
+  | .httpUpgrade => "httpUpgrade"
+
+instance : ToString ConnectPhase := ⟨ConnectPhase.toString⟩
+
+/-- A failed `connect`: the phase it failed in and the failure cause. The cause is the unchanged
+`WebSocketStd.Error`; the rendering prefixes its rendering with the phase. -/
+structure ConnectFailure where
+  /-- The phase the failure came from. -/
+  phase : ConnectPhase
+  /-- The failure cause, with its own variant and rendering intact. -/
+  cause : Error
+deriving Repr, BEq
+
+/-- The failure as one line: the phase name, `": "`, and the cause's own rendering. -/
+def ConnectFailure.toString (failure : ConnectFailure) : String :=
+  failure.phase.toString ++ ": " ++ Error.toString failure.cause
+
+instance : ToString ConnectFailure := ⟨ConnectFailure.toString⟩
+
+/-- Carry the transport's connect phase through to the WebSocket boundary. -/
+private def transportPhase : TransportStd.Internal.ConnectPhase → ConnectPhase
+  | .setup => .setup
+  | .tlsHandshake => .tlsHandshake
+
 /-- Connect to `url`, complete a validated upgrade, and take over its carrier.
 
 `url` must name `ws` or `wss`; those map to the transport's `http` and verified `https`. The
 handshake key is 16 random octets encoded with the local RFC 4648 base64; the caller's
 subprotocol, when present, is offered and must be echoed exactly. A failed status or field
 validation, and a response that does not hand over its carrier, release the carrier before the
-typed protocol error is reported. The carrier is opened with `TransportStd.connect`, so its TLS
-trust — the platform roots plus an optional caller CA file, always with hostname verification —
-is exactly the transport's. -/
-def connect (config : Config) (url : String) : IO (Except Error Client) := do
+typed protocol error is reported.
+
+Success is a `Client`. A failure is a `ConnectFailure`: `phase` names the stage that failed and
+`cause` retains the prior `Error` with its own variant and rendering. URL and upgrade-request
+validation, and the carrier's name resolution and TCP connect, are `.setup`; TLS session creation
+and handshake failures for `wss` are `.tlsHandshake`; every failure after the transport connection
+succeeds, including writing the upgrade request, reading and validating the response, and taking
+over the carrier, is `.httpUpgrade`. The failure's rendering is the phase name, `": "`, and the
+cause's unchanged rendering. TLS trust — the platform roots plus an optional caller CA file,
+always with hostname verification — is exactly the transport's. -/
+def connect (config : Config) (url : String) : IO (Except ConnectFailure Client) := do
   match Url.parse? url with
-  | none => pure (.error (.protocol s!"invalid websocket URL: {url}"))
+  | none => pure (.error ⟨.setup, .protocol s!"invalid websocket URL: {url}"⟩)
   | some parsed =>
       match transportUrl? parsed with
-      | .error message => pure (.error (.protocol message))
+      | .error message => pure (.error ⟨.setup, .protocol message⟩)
       | .ok transportUrl => do
           let nonce ← IO.getRandomBytes 16
           let key := base64 nonce
           match upgradeHeaders? key config.subprotocol with
-          | .error message => pure (.error (.protocol message))
+          | .error message => pure (.error ⟨.setup, .protocol message⟩)
           | .ok headers => do
               let request : Request := { method := .get, url := transportUrl, headers }
-              match ← TransportStd.connect config.transport request with
-              | .error error => pure (.error (.transport error))
+              match ← TransportStd.Internal.connectWithPhase config.transport request with
+              | .error failure =>
+                  pure (.error ⟨transportPhase failure.phase, .transport failure.cause⟩)
               | .ok connection =>
                   match ← TransportStd.Connection.start connection request with
-                  | .error (.exchange error) => pure (.error (.transport error))
+                  | .error (.exchange error) =>
+                      pure (.error ⟨.httpUpgrade, .transport error⟩)
                   | .error error =>
-                      pure (.error (.protocol
-                        (TransportStd.ConnectionError.toString error)))
+                      pure (.error ⟨.httpUpgrade, .protocol
+                        (TransportStd.ConnectionError.toString error)⟩)
                   | .ok exchange => do
                       match ← nextHead exchange 4096 with
                       | .error error => do
                           let cleanup ← releaseExchange exchange connection
-                          pure (.error (withCleanup error cleanup))
+                          pure (.error ⟨.httpUpgrade, withCleanup error cleanup⟩)
                       | .ok head => do
                           let response : Response := {
                             version := head.version,
@@ -929,8 +981,8 @@ def connect (config : Config) (url : String) : IO (Except Error Client) := do
                               config.subprotocol response with
                           | .error error => do
                               let cleanup ← releaseExchange exchange connection
-                              pure (.error (withCleanup
-                                (.protocol (describeHandshakeError error)) cleanup))
+                              pure (.error ⟨.httpUpgrade, withCleanup
+                                (.protocol (describeHandshakeError error)) cleanup⟩)
                           | .ok () =>
                               match ← TransportStd.Exchange.takeover? exchange with
                               | some takeover => do
@@ -938,9 +990,9 @@ def connect (config : Config) (url : String) : IO (Except Error Client) := do
                                   pure (.ok client)
                               | none => do
                                   let cleanup ← releaseExchange exchange connection
-                                  pure (.error (withCleanup (.protocol
+                                  pure (.error ⟨.httpUpgrade, withCleanup (.protocol
                                     "the upgrade response did not hand over its carrier")
-                                    cleanup))
+                                    cleanup⟩)
 
 /-! ## The public client -/
 

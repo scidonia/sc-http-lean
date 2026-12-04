@@ -7,9 +7,10 @@ client; it is never pooled.
 
 ## Connecting
 
-`WebSocketStd.connect config url` accepts a `ws://` or `wss://` URL and returns a
-`WebSocketStd.Client`. `ws` maps to the transport's `http` and `wss` to its verified `https`, so the
-caller supplies only a URL and a configuration — never a stream or socket.
+`WebSocketStd.connect config url` accepts a `ws://` or `wss://` URL. Success returns a
+`WebSocketStd.Client`; failure returns a `WebSocketStd.ConnectFailure` carrying the phase that
+failed and the original error as its cause. `ws` maps to the transport's `http` and `wss` to its
+verified `https`, so the caller supplies only a URL and a configuration — never a stream or socket.
 
 The upgrade request is written by `TransportStd.Connection.start`. The client accepts only a
 validated `101`: HTTP/1.1, one `Upgrade: websocket` field, one `Connection` field carrying the
@@ -18,14 +19,32 @@ subprotocol echoed exactly. `TransportStd.Exchange.takeover?` then transfers the
 bytes already read after the response head become the client's first input, so no frame byte read
 during the upgrade is lost.
 
+A failed connect reports exactly one of three phases:
+
+- `.setup` — URL and upgrade-request validation before any carrier work, and the carrier's name
+  resolution and TCP connect. A setup deadline or cancellation observed before the carrier reaches
+  the TLS phase is also `.setup`.
+- `.tlsHandshake` — TLS session creation and handshake failures for `wss`, including certificate
+  and hostname verification refusals, a truncated or otherwise failed handshake, an ALPN refusal,
+  and a deadline or cancellation observed during the handshake.
+- `.httpUpgrade` — every failure after the transport connection succeeds, including writing the
+  upgrade request, reading and validating the response, and taking over the carrier.
+
+`cause` is the unchanged `WebSocketStd.Error` for that failure: the same variant, the same message,
+and the same rendering that other operations use. The failure renders as the phase name, `": "`,
+and that cause rendering — for example `httpUpgrade: protocol: ...`. Inspect `failure.phase` to
+branch on the stage and `failure.cause` for the typed details, including the `.transport` wrapper
+and the `isTransport`, `isProtocol`, `isDeadlineExpired`, and `isCancelled` predicates.
+
 TLS is the carrier's. For `wss`, the shared `sc_tls` session verifies the peer against the platform
 trust store plus an optional caller CA file (`Config.transport.tlsCaFile`), always with hostname
-verification; verification cannot be disabled here. A TLS failure stays a
-`WebSocketStd.Error.transport` carrying the transport's own TLS cause (an untrusted chain, a
-hostname mismatch, a truncated stream). It is distinct from `Error.protocol`, which reports an
-HTTP/WebSocket upgrade refusal: a failed status, a malformed field, a bad accept value, or a
-response that does not switch protocols. The carrier's `transport.deadline` bounds the connect and
-the upgrade exchange; it does not survive the takeover.
+verification; verification cannot be disabled here. Such a failure is phase `.tlsHandshake`, and
+its `cause` is a `WebSocketStd.Error.transport` carrying the transport's own TLS cause (an
+untrusted chain, a hostname mismatch, a truncated stream). An HTTP/WebSocket upgrade refusal — a
+failed status, a malformed field, a bad accept value, or a response that does not switch protocols
+— is phase `.httpUpgrade` with an `Error.protocol` cause; a carrier failure while writing the
+request or reading the response keeps its `Error.transport` cause in that same phase. The carrier's
+`transport.deadline` bounds the connect and the upgrade exchange; it does not survive the takeover.
 
 ## Using a client
 
@@ -34,14 +53,15 @@ import WebSocketStd
 
 open WebSocketStd
 
-def example : IO Unit := do
+def connectExample : IO Unit := do
   let config : Config := {
     transport := { tlsCaFile := some "/etc/ssl/certs/example-ca.pem" }
     subprotocol := some "chat"
     readDeadline := some (Std.Time.Millisecond.Offset.ofNat 30000)
     closeTimeout := some (Std.Time.Millisecond.Offset.ofNat 5000) }
   match ← connect config "wss://example.com/chat" with
-  | .error error => IO.eprintln s!"connect failed: {error}"
+  | .error failure =>
+      IO.eprintln s!"connect failed during {failure.phase}: {failure.cause}"
   | .ok client => do
       match ← sendText client "hello" with
       | .error error => IO.eprintln s!"send failed: {error}"
@@ -140,6 +160,11 @@ finalization, and why a caller that abandons a client without closing it does no
 the socket.
 
 ## Failures
+
+`connect` reports a `ConnectFailure`: its `phase` is the stage that failed (see Connecting) and its
+`cause` is the `WebSocketStd.Error` described here. Every operation after a successful connect — an
+application send, `receive?`, and `close` — reports that `Error` directly, so the variants below
+are what a cause and those results both use.
 
 `WebSocketStd.Error` keeps the transport's class visible: `.transport` wraps `TransportStd.Error`
 (TLS, resolve, connect, send, receive, deadline, cancellation), `.protocol` is an RFC 6455 or
