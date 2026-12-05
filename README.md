@@ -8,8 +8,8 @@ pure state machine, and decides retry, redirect and connection-reuse policy. It 
 adapter, invokes no `IO` action in its pure modules, reads no clock, and opens no socket. The
 effects belong to adapters that ship as their own packages: `packages/transport-std` carries an
 exchange over `Std.Async`, and `packages/transport-leanin` carries one over LeanIn's TCP carrier.
-`packages/transport-curl` is a deprecated curl-process adapter. RFC 6455 WebSocket clients for both
-native backends ship in `packages/websocket-std` and `packages/websocket-leanin`.
+RFC 6455 WebSocket clients for both native backends ship in `packages/websocket-std` and
+`packages/websocket-leanin`.
 
 The core types, codecs and engine are shared, so the same client behaviour is available on either
 runtime. Choosing a backend changes who owns the socket, the clock, cancellation and the TLS
@@ -29,7 +29,6 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | root `http` | none | HTTP values, wire codecs, exchange engine, policy, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
 | `packages/transport-leanin` | LeanIn | HTTP/1.1 adapter over a `LeanIn.Net.Tcp.Client`, with verified HTTPS |
-| `packages/transport-curl` | curl process | deprecated whole-response adapter, the remaining HTTP/2 route |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
 
@@ -112,14 +111,6 @@ The adapter over LeanIn's TCP carrier. One exchange runs over one `LeanIn.Net.Tc
   carrier observations and engine inputs and imports only the pure HTTP package.
 - The module `TransportLeanin.Pool` exposes `pooledCarrier` and `pooledPool` for the shared pool.
 
-### `packages/transport-curl` (deprecated)
-
-The curl-process adapter is frozen and scheduled for removal. One exchange is one `curl` process,
-and `exchange` returns one complete `Http.Response`; it exposes no streaming surface and cannot
-cancel a live process. It is the remaining HTTP/2 route, for peers the native adapters cannot serve.
-New code uses `transport-std` or `transport-leanin`. If a shared change breaks this package, it is
-removed rather than repaired.
-
 ### WebSocket clients
 
 Both native backends have an RFC 6455 client. Each accepts `ws://` and `wss://` (`wss` uses the
@@ -169,8 +160,7 @@ surfaces.
 
 ## Scope and limitations
 
-- The native adapters speak HTTP/1.1. HTTP/2 is available only through the deprecated curl
-  adapter; gRPC is not implemented.
+- The native adapters speak HTTP/1.1; gRPC is not implemented.
 - Proxy `CONNECT`, cookie jars and S3 request signing are out of scope.
 - The library does not negotiate content coding: it does not send `Accept-Encoding` or select a
   coding automatically. A caller that advertises gzip can decode a complete response body through
@@ -192,7 +182,7 @@ nix develop "path:$PWD" -c lake build
 
 `lake build` builds the `Http` library, the default target. Each adapter package builds separately
 from its directory. The conformance suite is its own package and drives the pure engine and policy
-cases plus the `std`, `leanin` and `curl` public routes and the WebSocket cases:
+cases plus the `std` and `leanin` public routes and the WebSocket cases:
 
 ```bash
 nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
@@ -203,7 +193,6 @@ the `cc`/`openssl` requirements:
 
 - [transport-std](packages/transport-std/README.md)
 - [transport-leanin](packages/transport-leanin/README.md)
-- [transport-curl](packages/transport-curl/README.md)
 - [websocket-std](packages/websocket-std/README.md)
 
 The root package has no dependencies. The native adapters pin the shared TLS session `sc_tls` at

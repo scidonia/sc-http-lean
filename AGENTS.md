@@ -5,7 +5,7 @@
 - Run every command that needs the toolchain through the flake, never an activated shell:
   `nix develop "path:$PWD" -c lake build` and
   `nix develop "path:$PWD" -c bash <check command>`. The shell provides the official Lean
-  release that `lean-toolchain` names (4.35.0), a C compiler, curl, and OpenSSL's headers and
+  release that `lean-toolchain` names (4.35.0), a C compiler, and OpenSSL's headers and
   libraries. Where the flake cannot be built, run the same commands with the toolchain
   `lean-toolchain` names and say which of the two ran.
 - `nix develop "path:$PWD" -c lake build` builds the `Http` library, which is the default
