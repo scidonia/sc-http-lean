@@ -328,4 +328,100 @@ def reportBody (port : Nat) (target : String) : IO (String × Nat × Bool) := do
   let sawClose := (text.splitOn "X-Peer-Saw-Close: yes").length > 1
   pure (reported, count, sawClose)
 
+/-- A request body source that supplies exactly `prefix` on its first pull, then announces the
+second pull and blocks on `release` before supplying `remainder`. A third pull reports the end.
+`pulls` counts every `next` call, so a caller can observe that no further pull starts after the
+response arrived; `ended` resolves only when a pull reached the end, which a client that never
+adopts the released remainder never does. -/
+structure BoundedGatedSource where
+  source : Http.BodySource
+  pulls : IO.Ref Nat
+  opened : IO.Promise Unit
+  secondEntered : IO.Promise Unit
+  secondReturned : IO.Promise Unit
+  ended : IO.Promise Unit
+  release : IO.Promise Unit
+  firstSize : Nat
+  restSize : Nat
+
+/-- Build a `BoundedGatedSource` over the two pieces. The declared length is their exact total, so
+the first piece is written as raw request bytes rather than as chunk framing. -/
+def boundedGatedSource (firstPiece restPiece : ByteArray) : IO BoundedGatedSource := do
+  let pulls ← IO.mkRef 0
+  let opened ← (IO.Promise.new : IO (IO.Promise Unit))
+  let secondEntered ← (IO.Promise.new : IO (IO.Promise Unit))
+  let secondReturned ← (IO.Promise.new : IO (IO.Promise Unit))
+  let ended ← (IO.Promise.new : IO (IO.Promise Unit))
+  let release ← (IO.Promise.new : IO (IO.Promise Unit))
+  let source : Http.BodySource :=
+    { length := some (firstPiece.size + restPiece.size)
+      openReader := do
+        opened.resolve ()
+        let cursor ← IO.mkRef 0
+        pure {
+          next := do
+            let index ← cursor.get
+            cursor.set (index + 1)
+            pulls.modify (· + 1)
+            if index == 0 then
+              pure (.piece firstPiece)
+            else if index == 1 then do
+              secondEntered.resolve ()
+              let _ ← IO.wait release.result?
+              secondReturned.resolve ()
+              pure (.piece restPiece)
+            else do
+              ended.resolve ()
+              pure .end } }
+  pure {
+    source
+    pulls
+    opened
+    secondEntered
+    secondReturned
+    ended
+    release
+    firstSize := firstPiece.size
+    restSize := restPiece.size }
+
+/-- Ask the peer for the watched `/prefix-response` target's report. The peer answers only after
+that target read its bounded prefix and after it wrote the whole response the report releases, so
+the returned count covers exactly the body bytes the target read before responding. The reported
+target path binds the count to the route that produced it. -/
+def reportPrefix (port : Nat) (target : String) : IO (String × Nat) := do
+  let client ← connectControl port
+  sendControl client s!"{target}-report"
+  let response ← receiveAll client .empty
+  let text := (String.fromUTF8? response).getD ""
+  let header (name : String) : Option String :=
+    (text.splitOn "\r\n").findSome? fun line =>
+      if line.startsWith (name ++ ": ") then
+        some ((line.drop (name.length + 2)).toString.trimAscii.toString)
+      else
+        none
+  let reported := (header "X-Peer-Target").getD ""
+  let count := ((header "X-Peer-Prefix").getD "0").toNat?.getD 0
+  pure (reported, count)
+
+/-- Ask the peer for the watched `/prefix-response` target's half-close snapshot. The peer answers
+only after that target released its response and then observed the client's write half close, so
+the returned prefix and queued counts cover exactly the body bytes the target read before
+responding and the body bytes still unread beyond them. The reported target path binds the counts
+to the route that produced them, and the target never reads a byte beyond the prefix. -/
+def reportPrefixQueue (port : Nat) (target : String) : IO (String × Nat × Nat) := do
+  let client ← connectControl port
+  sendControl client s!"{target}-queue-report"
+  let response ← receiveAll client .empty
+  let text := (String.fromUTF8? response).getD ""
+  let header (name : String) : Option String :=
+    (text.splitOn "\r\n").findSome? fun line =>
+      if line.startsWith (name ++ ": ") then
+        some ((line.drop (name.length + 2)).toString.trimAscii.toString)
+      else
+        none
+  let reported := (header "X-Peer-Target").getD ""
+  let prefixBytes := ((header "X-Peer-Prefix").getD "0").toNat?.getD 0
+  let queued := ((header "X-Peer-Queued").getD "0").toNat?.getD 0
+  pure (reported, prefixBytes, queued)
+
 end SuitePeer

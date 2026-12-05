@@ -771,6 +771,48 @@ def ConnectionError.toString : ConnectionError → String
 
 instance : ToString ConnectionError := ⟨ConnectionError.toString⟩
 
+/-- One native socket write a deferred request body has started. The promise resolves only when
+the native write has actually returned, so the carrier is not freed or handed over while the write
+can still use its socket or TLS session. -/
+private structure WireJob where
+  promise : IO.Promise (Except Error Unit)
+
+/-- The deferred request body's send in progress: the adopted reader or the source opener still
+running, the framing state, the plaintext framing not yet handed to the transport, TLS ciphertext
+waiting for the socket, the one native socket write that may still be running, and the one body
+pull in flight. A response head delivered while this progress still has source left marks the
+source abandoned: no further pull or request write is started, a late opener result is discarded,
+the queued remainder is discarded, and only an already-issued native write is left to settle. -/
+private structure SendProgress where
+  /-- The reader, once the source has opened. -/
+  reader : Option Http.BodyReader := none
+  declared : Option Nat
+  written : Nat := 0
+  /-- Whether the reader has reported its end. -/
+  sourceEnded : Bool := false
+  /-- Request plaintext framing waiting to be handed to the transport. -/
+  segments : Array ByteArray := #[]
+  /-- The prefix of `segments[0]` a TLS session has already accepted. -/
+  segmentOffset : USize := 0
+  /-- TLS ciphertext the session queued and the socket has not been offered yet. -/
+  ciphertext : Array ByteArray := #[]
+  /-- The one native socket write in flight. -/
+  wire : Option WireJob := none
+  /-- The one body pull in flight. -/
+  pull : Option (IO.Promise (Except Error Http.BodyRead)) := none
+  /-- The one source open in flight, or its resolved result until the pump adopts it. -/
+  opening : Option (IO.Promise (Except Error Http.BodyReader)) := none
+  /-- Whether a final response won before the source was exhausted. -/
+  abandoned : Bool := false
+
+/-- What one transport-pump step produced. -/
+private inductive PumpOutcome where
+  /-- An engine input the caller must feed before it reads the next increment. -/
+  | input (input : Http.Engine.Input)
+  /-- The pump has no work left: the source is written and every write settled, or an abandoned
+  source has no write still running. -/
+  | done
+
 /-- The per-exchange bookkeeping one started exchange takes from the carrier dispatcher; the
 public route pairs it with the safe, library-issued `Connection` capability and the request's
 connection mode to build the `Exchange` value the caller drives. It holds the measured exchange
@@ -787,6 +829,9 @@ private structure ExchangeSeed where
   finished : IO.Ref Bool
   deferredBody : IO.Ref (Option Http.BodySource)
   headSeen : IO.Ref Bool
+  sending : IO.Ref (Option SendProgress)
+  sourceAbandoned : IO.Ref Bool
+  refusalPending : IO.Ref Bool
 
 namespace Connection
 
@@ -803,6 +848,8 @@ private inductive Slot where
   | finishExchange
   | terminateExchange
   | releaseClaim
+  | pumpSend
+  | settleSend
 
 private inductive Command : Slot → Type where
   | hooks : Command .hooks
@@ -818,6 +865,8 @@ private inductive Command : Slot → Type where
   | finishExchange : Http.Wire.ConnectionMode → Command .finishExchange
   | terminateExchange : Command .terminateExchange
   | releaseClaim : Command .releaseClaim
+  | pumpSend : Option Nat → IO.Ref (Option SendProgress) → Bool → Command .pumpSend
+  | settleSend : IO.Ref (Option SendProgress) → Command .settleSend
 
 /-- What each carrier operation delivers: the attached controls, the public query and close
 results, the exchange or takeover this library issues, and the internal carrier steps the
@@ -836,6 +885,8 @@ private def Result : Slot → Type
   | .finishExchange => IO Unit
   | .terminateExchange => IO Unit
   | .releaseClaim => IO Unit
+  | .pumpSend => IO (Except Error PumpOutcome)
+  | .settleSend => IO Bool
 
 end Connection
 
@@ -873,11 +924,21 @@ structure Exchange where
   private finished : IO.Ref Bool
   /-- The request body source this exchange still has to write, `none` once the whole request has
   been written. `openExchange` leaves an unpulled source here so the response head can be
-  delivered before the source is first pulled; the caller's next pull writes it. -/
+  delivered before the source is first pulled; the caller's next ordinary pull writes it, while
+  `nextEventWhileSending` opens and pulls it beside the response read. -/
   private deferredBody : IO.Ref (Option Http.BodySource)
-  /-- Whether the final response head has been delivered to the caller. A deferred request body is
-  written only after this, so the head always precedes the first source pull. -/
+  /-- Whether the final response head has been delivered to the caller. The ordinary deferred
+  write starts only after this, so the head precedes the first source pull there; the sending
+  route opens and pulls the source beside the response read instead. -/
   private headSeen : IO.Ref Bool
+  /-- The deferred request body's send in progress, `none` until a step starts writing it or once
+  it is finished. -/
+  private sending : IO.Ref (Option SendProgress)
+  /-- Whether a final response arrived while the deferred source still had bytes to write. -/
+  private sourceAbandoned : IO.Ref Bool
+  /-- Whether the one typed send refusal for an abandoned source is still to be reported, after
+  the response stream has ended. -/
+  private refusalPending : IO.Ref Bool
 
 /-- Why the adapter could not finish closing the carrier. This is not a response failure: a
 response that completed is complete, and the close runs after its outcome is decided. -/
@@ -1153,6 +1214,8 @@ private def withHooks (connection : Connection) (modify : Hooks → Hooks) : Con
     | .finishExchange connectionMode => connection.run (.finishExchange connectionMode)
     | .terminateExchange => connection.run .terminateExchange
     | .releaseClaim => connection.run .releaseClaim
+    | .pumpSend deadlineAt sending allowSend => connection.run (.pumpSend deadlineAt sending allowSend)
+    | .settleSend sending => connection.run (.settleSend sending)
 
 end Connection
 
@@ -1469,6 +1532,600 @@ private def writeBodySource (config : Config) (deadlineAt : Option Nat)
           writeFixedBodySource config deadlineAt socket tls state inputEnded reader declared 0
       | none =>
           writeChunkedBodySource config deadlineAt socket tls state inputEnded reader
+
+/-! ## Sending a deferred request body beside the response
+
+The transport pump drives one deferred source alongside the response. Its source open, its source
+pull, its plain request bytes, its TLS ciphertext and its response read each become at most one
+outstanding operation, so an opener, a pull or a native write that blocks never stops the response
+from being read. It is the only caller of the carrier's TLS session while it runs: the source open
+and the source pull run in their own tasks and never touch the session or the socket, and a native
+socket write runs in its own task and never touches the session either.
+-/
+
+/-- Start one native request write on its own task. The promise resolves when the native write has
+actually returned, whether it succeeded or failed, so the carrier is never torn down under it. -/
+private def startRequestWrite (socket : TCP.Socket.Client) (segments : Array ByteArray) :
+    IO (Except Error WireJob) := do
+  try
+    let promise ← IO.Promise.new
+    let _ ← IO.asTask do
+      try
+        Async.block (TCP.Socket.Client.sendAll socket segments)
+        promise.resolve (.ok ())
+      catch e =>
+        promise.resolve (.error (.sendFailed s!"writing request bytes: {e}"))
+    pure (.ok { promise })
+  catch e =>
+    pure (.error (.sendFailed s!"starting a request write: {e}"))
+
+/-- Start one native ciphertext write on its own task. -/
+private def startCiphertextWrite (socket : TCP.Socket.Client) (bytes : Array ByteArray) :
+    IO (Except Error WireJob) := do
+  try
+    let promise ← IO.Promise.new
+    let _ ← IO.asTask do
+      try
+        Async.block (TCP.Socket.Client.sendAll socket bytes)
+        promise.resolve (.ok ())
+      catch e =>
+        promise.resolve (.error (.sendFailed s!"writing TLS ciphertext: {e}"))
+    pure (.ok { promise })
+  catch e =>
+    pure (.error (.sendFailed s!"starting a TLS ciphertext write: {e}"))
+
+/-- The pull promise's element type needs an inhabitant for `IO.Promise.new`; a body observation
+is one, so the promise can be created before the pull's task resolves it. -/
+private instance : Nonempty (Except Error Http.BodyRead) :=
+  ⟨.ok .end⟩
+
+/-- The opener promise's element type needs an inhabitant for `IO.Promise.new`; a reader over an
+empty source is one, so the promise can be created before the open task resolves it. -/
+private instance : Nonempty (Except Error Http.BodyReader) :=
+  ⟨.ok { next := pure .end }⟩
+
+/-- Start one request body pull on its own task. The task only advances the reader; it carries no
+socket and never calls the TLS session. -/
+private def startSourcePull (reader : Http.BodyReader) :
+    IO (Except Error (IO.Promise (Except Error Http.BodyRead))) := do
+  try
+    let promise ← (IO.Promise.new : IO (IO.Promise (Except Error Http.BodyRead)))
+    let _ ← IO.asTask do
+      promise.resolve (← nextBodyRead reader)
+    pure (.ok promise)
+  catch e =>
+    pure (.error (.sendFailed s!"starting a request body pull: {e}"))
+
+/-- Start one request body source open on its own task. The task only calls the source's opener; it
+carries no socket and never calls the TLS session. Only a failure to start the task is reported
+here: the opener's own result resolves the promise, so a blocked opener never stops the response
+from being read. -/
+private def startSourceOpen (source : Http.BodySource) :
+    IO (Except Error (IO.Promise (Except Error Http.BodyReader))) := do
+  try
+    let promise ← (IO.Promise.new : IO (IO.Promise (Except Error Http.BodyReader)))
+    let _ ← IO.asTask do
+      promise.resolve (← openBodySource source)
+    pure (.ok promise)
+  catch e =>
+    pure (.error (.sendFailed s!"starting the request body source: {e}"))
+
+/-- Take every ciphertext array the TLS session has queued. An empty result means the session has
+nothing waiting to be sent. -/
+private partial def takeSessionOutput (session : Tls.Session) (fuel : Nat)
+    (acc : Array ByteArray) : IO (Except Error (Array ByteArray)) := do
+  if fuel = 0 then
+    pure (.error (.sendFailed "the TLS session kept queuing ciphertext without draining"))
+  else
+    let bytes ← Tls.Session.takeOutput session
+    if bytes.isEmpty then
+      pure (.ok acc)
+    else
+      takeSessionOutput session (fuel - 1) (acc.push bytes)
+
+/-- A selector over a promise, for racing one outstanding operation against the socket and the
+stop signals. The promise is always resolved by the task that owns it. -/
+private def promiseSelector {α : Type} (promise : IO.Promise α) : Selector α where
+  tryFn := do
+    if ← promise.isResolved then
+      match promise.result?.get with
+      | some value => return some value
+      | none => throw (.userError "an operation's promise was dropped")
+    else
+      return none
+  registerFn := fun waiter => do
+    IO.chainTask promise.result? fun result =>
+      match result with
+      | none => pure ()
+      | some value =>
+          waiter.race (lose := pure ()) (win := fun target => target.resolve (.ok value))
+  unregisterFn := pure ()
+
+/-- What one wait on the transport woke for. -/
+private inductive PumpWake where
+  | received (bytes : Option ByteArray)
+  | wire (result : Except Error Unit)
+  | source (result : Except Error Http.BodyRead)
+  | opening (result : Except Error Http.BodyReader)
+  | deadline
+  | cancel
+
+/-- Wait for whichever of the socket read, the one outstanding native write, the one outstanding
+source pull, the one outstanding source open, the deadline or the cancellation handle moves first.
+The socket read is always registered, so a response that arrives while the body is still being
+written or the source is still being opened is observed; a selector that loses is unregistered, so
+no parked native read is left behind. -/
+private def awaitPumpWake (impl : Connection.Impl) (deadlineAt : Option Nat)
+    (wire : Option WireJob) (pull : Option (IO.Promise (Except Error Http.BodyRead)))
+    (opening : Option (IO.Promise (Except Error Http.BodyReader))) :
+    IO (Except Error PumpWake) := do
+  try
+    let mut selectables : Array (Selectable PumpWake) := #[]
+    let received : Selectable PumpWake :=
+      { selector := TCP.Socket.Client.recvSelector impl.raw.socket impl.raw.config.recvChunkSize
+        cont := fun bytes => pure (.received bytes) }
+    selectables := selectables.push received
+    if let some job := wire then
+      selectables := selectables.push
+        { selector := promiseSelector job.promise, cont := fun result => pure (.wire result) }
+    if let some promise := pull then
+      selectables := selectables.push
+        { selector := promiseSelector promise, cont := fun result => pure (.source result) }
+    if let some promise := opening then
+      selectables := selectables.push
+        { selector := promiseSelector promise, cont := fun result => pure (.opening result) }
+    if let some instant := deadlineAt then
+      let remaining := instant - (← IO.monoMsNow)
+      let sleeper ← Async.block (Selector.sleep (Std.Time.Millisecond.Offset.ofNat remaining))
+      selectables := selectables.push
+        { selector := sleeper, cont := fun () => pure .deadline }
+    if let some token := impl.raw.config.cancel then
+      let cancelSelector ← token.selector
+      selectables := selectables.push
+        { selector := cancelSelector, cont := fun () => pure .cancel }
+    pure (.ok (← Async.block (Selectable.one selectables)))
+  catch e =>
+    pure (.error (.receiveFailed s!"waiting on the exchange transport: {e}"))
+
+/-- Read one body observation into the send progress, checking the framing the reader's declared
+length selects. The next pull is started only after the previous piece is fully written, so the
+adapter holds one piece at a time and never pulls ahead of the wire. -/
+private def applySourceRead (progress : SendProgress)
+    (result : Except Error Http.BodyRead) : Except Error SendProgress :=
+  match result with
+  | .error error => .error error
+  | .ok (.error detail) => .error (.sendFailed s!"the request body source failed: {detail}")
+  | .ok .end =>
+      match progress.declared with
+      | some declared =>
+          if progress.written == declared then
+            .ok { progress with sourceEnded := true }
+          else
+            .error (.sendFailed
+              s!"the request body source ended after {progress.written} of {declared} declared bytes")
+      | none =>
+          .ok { progress with sourceEnded := true, segments := #[Http.Engine.chunkTerminator] }
+  | .ok (.piece bytes) =>
+      if bytes.isEmpty then
+        .ok progress
+      else
+        match progress.declared with
+        | some declared =>
+            if progress.written + bytes.size > declared then
+              .error (.sendFailed
+                s!"the request body source supplied more than its declared {declared} bytes")
+            else
+              .ok { progress with written := progress.written + bytes.size, segments := #[bytes] }
+        | none =>
+            .ok { progress with
+              segments := #[Http.Engine.chunkSizeLine bytes.size, bytes, crlf] }
+
+/-- One non-blocking look at the socket: data available now, end of input, or nothing to read
+yet. It consumes what it reports, so the pump never leaves a read behind, and it is the only
+socket read the pump issues outside its wait. -/
+private inductive PollReceive where
+  | idle
+  | data (bytes : ByteArray)
+  | endOfInput
+
+/-- Poll the socket once without blocking. The pump calls this between write steps, so a final
+response that arrives while the body is still being written is observed promptly instead of after
+the next write blocks. -/
+private def pollReceived (impl : Connection.Impl) : IO (Except Error PollReceive) := do
+  try
+    let selector := TCP.Socket.Client.recvSelector impl.raw.socket impl.raw.config.recvChunkSize
+    match ← Async.block selector.tryFn with
+    | none => pure (.ok .idle)
+    | some (some bytes) => pure (.ok (.data bytes))
+    | some none => pure (.ok .endOfInput)
+  catch e =>
+    pure (.error (.receiveFailed s!"reading the response: {e}"))
+
+/-- Take one non-blocking plaintext read from the TLS session together with the ciphertext the
+session queued, for the check that lets an already-arriving response win before a source-opener
+failure is reported. `none` means the session holds no complete plaintext record to deliver yet. -/
+private def readSessionPolled (impl : Connection.Impl) (session : Tls.Session)
+    (progress : SendProgress) :
+    IO (Except Error (Option (Http.Engine.Input × SendProgress))) := do
+  match ← Tls.Session.read session impl.raw.config.recvChunkSize.toNat with
+  | .error error => pure (.error (.tls error))
+  | .ok outcome => do
+      match ← takeSessionOutput session 65536 #[] with
+      | .error error => pure (.error error)
+      | .ok output => do
+          let progress := { progress with ciphertext := progress.ciphertext ++ output }
+          match outcome with
+          | .data bytes =>
+              if bytes.isEmpty then pure (.ok none)
+              else pure (.ok (some (.received bytes, progress)))
+          | .eof => pure (.ok (some (.endOfInput, progress)))
+          | .wantWrite | .wantRead => pure (.ok none)
+
+/-- Deliver response input a non-blocking poll already observed, so a source-opener failure waits
+behind a response that was already arriving. A plain socket hands its bytes straight to the engine;
+TLS feeds the session and takes one non-blocking read for the plaintext it may now hold. `none`
+means nothing complete is waiting and the opener failure is due. -/
+private def deliverPolledResponse (impl : Connection.Impl) (progress : SendProgress)
+    (polled : PollReceive) : IO (Except Error (Option (Http.Engine.Input × SendProgress))) := do
+  match polled with
+  | .idle =>
+      match impl.raw.tls with
+      | none => pure (.ok none)
+      | some session => readSessionPolled impl session progress
+  | .endOfInput =>
+      match impl.raw.tls with
+      | none => pure (.ok (some (.endOfInput, progress)))
+      | some session => do
+          if ← impl.raw.inputEnded.get then
+            pure (.ok (some (.endOfInput, progress)))
+          else do
+            impl.raw.inputEnded.set true
+            Tls.Session.inputEof session
+            readSessionPolled impl session progress
+  | .data bytes =>
+      if bytes.isEmpty then
+        match impl.raw.tls with
+        | none => pure (.ok none)
+        | some session => readSessionPolled impl session progress
+      else
+        match impl.raw.tls with
+        | none => pure (.ok (some (.received bytes, progress)))
+        | some session => do
+            match ← Tls.Session.feed session bytes with
+            | .error error => pure (.error (.tls error))
+            | .ok () => do
+                match ← takeSessionOutput session 65536 #[] with
+                | .error error => pure (.error error)
+                | .ok output =>
+                    readSessionPolled impl session
+                      { progress with ciphertext := progress.ciphertext ++ output }
+
+/-- The consecutive no-progress attempts the pump tolerates before reporting a stalled transport.
+Progress resets it, so a body of any length is written; only a session that keeps reporting a want
+without moving the transport reaches it. -/
+private def pumpFuel : Nat := 1024
+
+/-- Drive the deferred send one step. A step either makes progress and recurses, or returns the
+engine input the response path must feed, or reports that no send work remains. `writeWait` says
+the TLS session reported a want for received bytes before it accepts more plaintext, and
+`readWait` says its read reported the same want; each call is withheld until the socket is fed. -/
+private partial def pumpStep (impl : Connection.Impl) (deadlineAt : Option Nat)
+    (sendingRef : IO.Ref (Option SendProgress)) (allowSend writeWait readWait : Bool)
+    (fuel : Nat) : IO (Except Error PumpOutcome) := do
+  if fuel = 0 then
+    return .error (.receiveFailed "the exchange transport made no progress")
+  match ← sendingRef.get with
+  | none => pure (.ok .done)
+  | some progress => do
+      -- One completed native write is adopted before any new one is started.
+      let wireState : Bool × Option Error ← do
+        match progress.wire with
+        | none => pure (false, none)
+        | some job =>
+            if ← job.promise.isResolved then do
+              let result := (← IO.wait job.promise.result?).getD (.ok ())
+              match result with
+              | .ok () => pure (true, none)
+              | .error error => pure (true, if progress.abandoned then none else some error)
+            else
+              pure (false, none)
+      let settled := wireState.1
+      let failure := wireState.2
+      let progress := if settled then { progress with wire := none } else progress
+      sendingRef.set (some progress)
+      match failure with
+      | some error => return .error error
+      | none => pure ()
+      match ← firedSignal deadlineAt impl.raw.config.cancel with
+      | some signal => return .ok (.input signal.input)
+      | none => pure ()
+      -- Adopt a resolved source opener before any source pull is started. A late result after the
+      -- final response won is discarded; an opener failure is reported only once no response
+      -- bytes are already waiting.
+      let openingOutcome? : Option (Except Error PumpOutcome) ← do
+        match progress.opening with
+        | none => pure none
+        | some promise =>
+            if ← promise.isResolved then do
+              let resolved := (← IO.wait promise.result?).getD
+                (.error (.sendFailed "the request body source opener result was dropped"))
+              match resolved with
+              | .ok reader => do
+                  sendingRef.set (some { progress with reader := some reader, opening := none })
+                  let next ← pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+                  pure (some next)
+              | .error error =>
+                  if progress.abandoned then do
+                    sendingRef.set (some { progress with opening := none })
+                    let next ← pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+                    pure (some next)
+                  else do
+                    match ← pollReceived impl with
+                    | .error pollError => pure (some (.error pollError))
+                    | .ok polled =>
+                        match ← deliverPolledResponse impl progress polled with
+                        | .error deliveryError => pure (some (.error deliveryError))
+                        | .ok none => do
+                            sendingRef.set (some { progress with opening := none })
+                            pure (some (.error error))
+                        | .ok (some (input, next)) => do
+                            -- End of input is terminal for the response, so no later response can
+                            -- win and the opener result is dropped with it.
+                            let next :=
+                              match input with
+                              | .endOfInput => { next with opening := none }
+                              | _ => next
+                            sendingRef.set (some next)
+                            pure (some (.ok (.input input)))
+            else
+              pure none
+      match openingOutcome? with
+      | some outcome => return outcome
+      | none => pure ()
+      match ← pollReceived impl with
+      | .error error => return .error error
+      | .ok .idle => pure ()
+      | .ok .endOfInput =>
+          match impl.raw.tls with
+          | none => return .ok (.input .endOfInput)
+          | some session => do
+              if ← impl.raw.inputEnded.get then
+                pure ()
+              else do
+                impl.raw.inputEnded.set true
+                Tls.Session.inputEof session
+                match ← takeSessionOutput session 65536 #[] with
+                | .error error => return .error error
+                | .ok output => do
+                    sendingRef.modify fun current =>
+                      current.map fun current =>
+                        { current with ciphertext := current.ciphertext ++ output }
+                    return ← pumpStep impl deadlineAt sendingRef allowSend false false pumpFuel
+      | .ok (.data bytes) =>
+          if bytes.isEmpty then
+            pure ()
+          else
+            match impl.raw.tls with
+            | none => return .ok (.input (.received bytes))
+            | some session => do
+                match ← Tls.Session.feed session bytes with
+                | .error error => return .error (.tls error)
+                | .ok () => do
+                    match ← takeSessionOutput session 65536 #[] with
+                    | .error error => return .error error
+                    | .ok output => do
+                        sendingRef.modify fun current =>
+                          current.map fun current =>
+                            { current with ciphertext := current.ciphertext ++ output }
+                        return ← pumpStep impl deadlineAt sendingRef allowSend false false pumpFuel
+      let active := allowSend && !progress.abandoned
+      match impl.raw.tls with
+      | none => do
+          let awaitWake : IO (Except Error PumpOutcome) := do
+            match ← awaitPumpWake impl deadlineAt progress.wire
+                (if active then progress.pull else none)
+                (if progress.abandoned then none else progress.opening) with
+            | .error error => pure (.error error)
+            | .ok wake => do
+                match wake with
+                | .received bytes => do
+                    match bytes with
+                    | some data => pure (.ok (.input (.received data)))
+                    | none => pure (.ok (.input .endOfInput))
+                | .wire result => do
+                    sendingRef.set (some { progress with wire := none })
+                    match result with
+                    | .error error =>
+                        if progress.abandoned then
+                          pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+                        else pure (.error error)
+                    | .ok () =>
+                        pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+                | .source result => do
+                    match applySourceRead { progress with pull := none } result with
+                    | .error error => pure (.error error)
+                    | .ok next => do
+                        sendingRef.set (some next)
+                        pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+                | .opening _ =>
+                    pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+                | .deadline => pure (.ok (.input .deadline))
+                | .cancel => pure (.ok (.input .cancel))
+          if active && progress.wire.isNone && !progress.segments.isEmpty then do
+            match ← startRequestWrite impl.raw.socket progress.segments with
+            | .error error => pure (.error error)
+            | .ok job => do
+                sendingRef.set (some { progress with
+                  segments := #[], segmentOffset := 0, wire := some job })
+                pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+          else if active && progress.wire.isNone && progress.segments.isEmpty &&
+              !progress.sourceEnded && progress.pull.isNone then
+            match progress.reader with
+            | some reader => do
+                match ← startSourcePull reader with
+                | .error error => pure (.error error)
+                | .ok promise => do
+                    sendingRef.set (some { progress with pull := some promise })
+                    pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+            | none => awaitWake
+          else if progress.abandoned && progress.wire.isNone then
+            pure (.ok .done)
+          else if active && progress.sourceEnded && progress.wire.isNone &&
+              progress.segments.isEmpty && progress.pull.isNone then
+            pure (.ok .done)
+          else
+            awaitWake
+      | some session => do
+          let readOrWait : IO (Except Error PumpOutcome) := do
+            if !readWait then
+              match ← Tls.Session.read session impl.raw.config.recvChunkSize.toNat with
+              | .error error => pure (.error (.tls error))
+              | .ok outcome => do
+                  match ← takeSessionOutput session 65536 #[] with
+                  | .error error => pure (.error error)
+                  | .ok ciphertext => do
+                      sendingRef.set (some { progress with ciphertext })
+                      match outcome with
+                      | .data bytes =>
+                          if bytes.isEmpty then
+                            pumpStep impl deadlineAt sendingRef allowSend false false (fuel - 1)
+                          else
+                            pure (.ok (.input (.received bytes)))
+                      | .eof => pure (.ok (.input .endOfInput))
+                      | .wantWrite =>
+                          if ciphertext.isEmpty then
+                            pumpStep impl deadlineAt sendingRef allowSend false false (fuel - 1)
+                          else
+                            pumpStep impl deadlineAt sendingRef allowSend false false pumpFuel
+                      | .wantRead =>
+                          pumpStep impl deadlineAt sendingRef allowSend true true pumpFuel
+            else
+              match ← awaitPumpWake impl deadlineAt progress.wire
+                  (if active then progress.pull else none)
+                  (if progress.abandoned then none else progress.opening) with
+              | .error error => pure (.error error)
+              | .ok wake => do
+                  match wake with
+                  | .received bytes => do
+                      match bytes with
+                      | some ciphertext => do
+                          match ← Tls.Session.feed session ciphertext with
+                          | .error error => pure (.error (.tls error))
+                          | .ok () => do
+                              match ← takeSessionOutput session 65536 #[] with
+                              | .error error => pure (.error error)
+                              | .ok output => do
+                                  sendingRef.modify fun current =>
+                                    current.map fun current =>
+                                      { current with ciphertext := current.ciphertext ++ output }
+                                  pumpStep impl deadlineAt sendingRef allowSend false false pumpFuel
+                      | none =>
+                          if ← impl.raw.inputEnded.get then
+                            pure (.error (.tls .truncated))
+                          else do
+                            impl.raw.inputEnded.set true
+                            Tls.Session.inputEof session
+                            pumpStep impl deadlineAt sendingRef allowSend false false pumpFuel
+                  | .wire result => do
+                      sendingRef.set (some { progress with wire := none })
+                      match result with
+                      | .error error =>
+                          if progress.abandoned then
+                            pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+                          else pure (.error error)
+                      | .ok () =>
+                          pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+                  | .source result => do
+                      match applySourceRead { progress with pull := none } result with
+                      | .error error => pure (.error error)
+                      | .ok next => do
+                          sendingRef.set (some next)
+                          pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+                  | .opening _ =>
+                      pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+                  | .deadline => pure (.ok (.input .deadline))
+                  | .cancel => pure (.ok (.input .cancel))
+          if progress.wire.isNone && !progress.ciphertext.isEmpty then do
+            match ← startCiphertextWrite impl.raw.socket progress.ciphertext with
+            | .error error => pure (.error error)
+            | .ok job => do
+                sendingRef.set (some { progress with ciphertext := #[], wire := some job })
+                pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+          else if active && progress.wire.isNone && progress.ciphertext.isEmpty &&
+              !progress.segments.isEmpty && !writeWait then do
+            match progress.segments[0]? with
+            | none => pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+            | some segment => do
+                match ← Tls.Session.write session segment progress.segmentOffset with
+                | .error error => pure (.error (.tls error))
+                | .ok outcome => do
+                    match ← takeSessionOutput session 65536 #[] with
+                    | .error error => pure (.error error)
+                    | .ok ciphertext => do
+                        match outcome with
+                        | .written count =>
+                            if count == 0 then do
+                              sendingRef.set (some { progress with ciphertext })
+                              pumpStep impl deadlineAt sendingRef allowSend false false (fuel - 1)
+                            else do
+                              let offset := progress.segmentOffset + count
+                              let next :=
+                                if offset.toNat ≥ segment.size then
+                                  { progress with
+                                    segments := progress.segments.extract 1 progress.segments.size,
+                                    segmentOffset := 0, ciphertext }
+                                else
+                                  { progress with segmentOffset := offset, ciphertext }
+                              sendingRef.set (some next)
+                              pumpStep impl deadlineAt sendingRef allowSend false false pumpFuel
+                        | .wantWrite => do
+                            sendingRef.set (some { progress with ciphertext })
+                            if ciphertext.isEmpty then
+                              pumpStep impl deadlineAt sendingRef allowSend false false (fuel - 1)
+                            else
+                              pumpStep impl deadlineAt sendingRef allowSend false false pumpFuel
+                        | .wantRead => do
+                            sendingRef.set (some { progress with ciphertext })
+                            pumpStep impl deadlineAt sendingRef allowSend true false pumpFuel
+          else if active && progress.wire.isNone && progress.ciphertext.isEmpty &&
+              progress.segments.isEmpty && !progress.sourceEnded && progress.pull.isNone then
+            match progress.reader with
+            | some reader => do
+                match ← startSourcePull reader with
+                | .error error => pure (.error error)
+                | .ok promise => do
+                    sendingRef.set (some { progress with pull := some promise })
+                    pumpStep impl deadlineAt sendingRef allowSend writeWait readWait pumpFuel
+            | none => readOrWait
+          else if progress.abandoned && progress.wire.isNone then
+            pure (.ok .done)
+          else
+            readOrWait
+
+/-- Wait for one in-flight native write and flush TLS ciphertext the session already queued, so a
+carrier is never closed or handed over while a write can still use it and no accepted request
+bytes are silently dropped. It waits only for a native write already issued: a source opener or
+pull still running is not awaited, because it never touches the socket or the session. Returns
+whether a request write failed, which refuses reuse. -/
+private def settleSendImpl (impl : Connection.Impl)
+    (sending : IO.Ref (Option SendProgress)) : IO Bool := do
+  match ← sending.get with
+  | none => pure false
+  | some progress => do
+      let failure ← do
+        match progress.wire with
+        | some job =>
+            let result := (← IO.wait job.promise.result?).getD (.ok ())
+            match result with
+            | .error _ => pure true
+            | .ok () => pure false
+        | none => pure false
+      sending.modify fun current => current.map fun current => { current with wire := none }
+      if !progress.abandoned then
+        for bytes in progress.ciphertext do
+          let _ ← sendCiphertext impl.raw.socket bytes
+      sending.modify fun current => current.map fun current => { current with ciphertext := #[] }
+      pure failure
 
 /-! ## Taking over an upgraded carrier -/
 
@@ -1794,6 +2451,16 @@ def takeoverWithCloseHooks (takeover : Takeover) (hooks : CloseHooks) : Takeover
 
 end InternalTesting
 
+/-- Wait for an in-flight request write to settle and flush ciphertext the session already queued,
+then drop the send state. A write that failed refuses carrier reuse, because the request may not
+have reached the peer whole; a write that is still running keeps the carrier to itself until it
+returns. -/
+private def settleSend (exchange : Exchange) : IO Unit := do
+  let failed ← exchange.connection.run (.settleSend exchange.sending)
+  if failed then
+    exchange.connection.run .refuseReuse
+  exchange.sending.set none
+
 /-- Take over the carrier of an exchange whose response switched protocols. Call it after the
 `Event.head` for the `101` and before any other `nextEvent`: the pending
 `Http.Engine.Action.switchProtocols` transfers the still-open carrier with the exact prefetched
@@ -1802,6 +2469,7 @@ exchange. Only the first call returns a handle; later calls return `none`. -/
 def Exchange.takeover? (exchange : Exchange) : IO (Option Takeover) := do
   match ← exchange.upgraded.get with
   | some prefetched => do
+      settleSend exchange
       exchange.upgraded.set none
       exchange.finished.set true
       exchange.connection.run (.takeover exchange.state prefetched)
@@ -1809,6 +2477,7 @@ def Exchange.takeover? (exchange : Exchange) : IO (Option Takeover) := do
       let pending ← exchange.pending.get
       match (pending[0]? : Option Http.Engine.Action) with
       | some (.switchProtocols prefetched) => do
+          settleSend exchange
           exchange.pending.set #[]
           exchange.finished.set true
           exchange.connection.run (.takeover exchange.state prefetched)
@@ -1827,6 +2496,21 @@ private def adoptInput (exchange : Exchange) (input : Http.Engine.Input) : IO Un
 /-- Record that the carrier must not carry another exchange. -/
 private def refuseReuse (exchange : Exchange) : IO Unit :=
   exchange.connection.run .refuseReuse
+
+/-- Mark the deferred source abandoned once a final response head wins the race: no further pull or
+request write is started, an opener still running is left to resolve into a discarded result, the
+queued remainder is discarded, and the carrier is refused for reuse because the peer did not
+receive the whole request. An already-issued native write is left to settle, and the one typed
+refusal is reported after the response stream ends. -/
+private def abandonSource (exchange : Exchange) : IO Unit := do
+  exchange.sending.modify fun current =>
+    match current with
+    | some progress => some { progress with
+        abandoned := true, segments := #[], segmentOffset := 0, ciphertext := #[], pull := none,
+        opening := none }
+    | none => none
+  exchange.sourceAbandoned.set true
+  refuseReuse exchange
 
 /-- Apply the pure reuse policy to the response head the engine just delivered. The header and
 version reasons are final once the head is known; the body is judged from its framing instead,
@@ -1849,9 +2533,10 @@ private def finishCarrier (exchange : Exchange) : IO Unit :=
   exchange.connection.run (.finishExchange exchange.connectionMode)
 
 /-- End the exchange after a typed transport failure: queued actions are dropped and every later
-pull reports that no further increment will arrive, so the failure is reported exactly once. The
-carrier is closed, freed, and released here. -/
+pull reports that no further increment will arrive, so the failure is reported exactly once. An
+in-flight native write is waited for before the carrier is closed, freed, and released here. -/
 private def terminate (exchange : Exchange) : IO Unit := do
+  settleSend exchange
   exchange.connection.run .terminateExchange
   exchange.pending.set #[]
   exchange.finished.set true
@@ -1958,7 +2643,11 @@ private def assembleSeed (deadlineAt : Option Nat)
   let finished ← IO.mkRef false
   let deferredBody ← IO.mkRef deferredBody
   let headSeen ← IO.mkRef false
-  pure { deadlineAt, state, pending, upgraded, finished, deferredBody, headSeen }
+  let sending ← IO.mkRef (none : Option SendProgress)
+  let sourceAbandoned ← IO.mkRef false
+  let refusalPending ← IO.mkRef false
+  pure { deadlineAt, state, pending, upgraded, finished, deferredBody, headSeen,
+         sending, sourceAbandoned, refusalPending }
 
 /-- Write an already-started exchange's request actions over the carrier and return its private
 seed. The caller holds the carrier's exchange reservation and has heard no signal yet.
@@ -2104,6 +2793,12 @@ private def dispatchConnection (impl : Connection.Impl) : Connection :=
     | .finishExchange connectionMode => finishExchangeImpl impl connectionMode
     | .terminateExchange => terminateExchangeImpl impl
     | .releaseClaim => releaseClaim impl
+    | .pumpSend deadlineAt sending allowSend =>
+        try
+          pumpStep impl deadlineAt sending allowSend false false pumpFuel
+        catch e =>
+          pure (.error (.receiveFailed s!"driving the exchange transport: {e}"))
+    | .settleSend sending => settleSendImpl impl sending
 
 /-- The library's connection handle over one private carrier implementation. -/
 private def Connection.ofImpl (impl : Connection.Impl) : Connection :=
@@ -2167,7 +2862,9 @@ def Connection.start (connection : Connection) (request : Request)
       pure (.ok {
         connection, connectionMode, deadlineAt := seed.deadlineAt, state := seed.state,
         pending := seed.pending, upgraded := seed.upgraded, finished := seed.finished,
-        deferredBody := seed.deferredBody, headSeen := seed.headSeen })
+        deferredBody := seed.deferredBody, headSeen := seed.headSeen,
+        sending := seed.sending, sourceAbandoned := seed.sourceAbandoned,
+        refusalPending := seed.refusalPending })
 
 /-- Start one exchange over the given setup hooks. This is the shared route behind `exchange` and
 the test seam, so both run the same bound machinery. -/
@@ -2198,7 +2895,9 @@ private def exchangeSetup (hooks : InternalTesting.SetupHooks) (config : Config)
                     connection := Connection.ofImpl impl, connectionMode := .closing,
                     deadlineAt := seed.deadlineAt, state := seed.state, pending := seed.pending,
                     upgraded := seed.upgraded, finished := seed.finished,
-                    deferredBody := seed.deferredBody, headSeen := seed.headSeen })
+                    deferredBody := seed.deferredBody, headSeen := seed.headSeen,
+                    sending := seed.sending, sourceAbandoned := seed.sourceAbandoned,
+                    refusalPending := seed.refusalPending })
 
 /-- Start one exchange and return it positioned to deliver the response. The request actions from
 `Engine.start` are written before this returns; nothing of the response is read yet. This is the
@@ -2263,7 +2962,9 @@ private def openExchangeSetup (hooks : InternalTesting.SetupHooks) (config : Con
                     connection := Connection.ofImpl impl, connectionMode := .closing,
                     deadlineAt := seed.deadlineAt, state := seed.state, pending := seed.pending,
                     upgraded := seed.upgraded, finished := seed.finished,
-                    deferredBody := seed.deferredBody, headSeen := seed.headSeen })
+                    deferredBody := seed.deferredBody, headSeen := seed.headSeen,
+                    sending := seed.sending, sourceAbandoned := seed.sourceAbandoned,
+                    refusalPending := seed.refusalPending })
 
 /-- Open one exchange and return its pull handle before the first request body source pull. The
 rendered request head is written before this returns; a source-backed request leaves its body
@@ -2279,6 +2980,151 @@ pulling it. This route is additive: `exchange` still writes the whole request be
 def openExchange (config : Config) (request : Request) :
     IO (Except Error Exchange) :=
   openExchangeSetup productionSetupHooks config request
+
+private inductive ActionStep where
+  /-- No queued action is pending. -/
+  | none
+  /-- One action was consumed without delivering an event. -/
+  | consumed
+  /-- One action was consumed and its event or failure is this pull's result. -/
+  | emit (result : Except Error (Option Event))
+
+/-- Consume one queued engine action. This is the one place an action becomes an `Event`; both
+pull routes share it, so their response stream and its terminal handling cannot diverge. -/
+private def takeAction (exchange : Exchange) : IO ActionStep := do
+  let pending ← exchange.pending.get
+  match pending[0]? with
+  | none => pure .none
+  | some action => do
+      exchange.pending.set (pending.extract 1 pending.size)
+      match action with
+      | .responseHead head => do
+          noteResponseHead exchange head
+          exchange.headSeen.set true
+          match ← exchange.sending.get with
+          | some progress =>
+              if !progress.abandoned && !progress.sourceEnded then
+                abandonSource exchange
+          | none => pure ()
+          pure (.emit (.ok (some (.head head))))
+      | .bodyChunk bytes =>
+          if bytes.isEmpty then
+            pure .consumed
+          else
+            pure (.emit (.ok (some (.body bytes))))
+      | .trailers fields =>
+          pure (.emit (.ok (some (.trailers fields))))
+      | .complete => do
+          if ← exchange.sourceAbandoned.get then
+            exchange.refusalPending.set true
+          settleSend exchange
+          finishCarrier exchange
+          exchange.finished.set true
+          pure (.emit (.ok (some .complete)))
+      | .switchProtocols prefetched => do
+          settleSend exchange
+          exchange.upgraded.set (some prefetched)
+          exchange.finished.set true
+          pure (.emit (.ok none))
+      | .fail failure => do
+          settleSend exchange
+          exchange.connection.run .terminateExchange
+          exchange.finished.set true
+          pure (.emit (.error (errorOfFailure failure)))
+      | .writeRequestHead _ | .writeRequestBody _ | .writeRequestBodySource _ =>
+          throw (IO.userError "Http.Engine.step emitted a request-write action after start")
+
+/-- One pull, shared by `nextEvent` and `nextEventWhileSending`. The two differ only in whether
+this pull advances a deferred request body: the ordinary route writes it synchronously once the
+head has been delivered, while the sending route starts a transport pump that opens the source,
+pulls it, and moves the body and the response together. Once a pump exists, both routes drive the
+response through it without further source effects, and both report the one typed refusal an
+abandoned source is owed after the response stream ends. -/
+private def pullEvent (exchange : Exchange) (sendStep : Bool) :
+    IO (Except Error (Option Event)) := do
+  if ← exchange.refusalPending.get then
+    exchange.refusalPending.set false
+    return .error (.sendFailed
+      "the request body source was abandoned when the response arrived")
+  if ← exchange.finished.get then
+    return .ok none
+  if sendStep then
+    match ← exchange.deferredBody.get with
+    | some source => do
+        exchange.deferredBody.set none
+        if ← exchange.headSeen.get then
+          -- A final head delivered before this step already won the race, so the source is
+          -- abandoned without ever being opened or pulled.
+          abandonSource exchange
+        else
+          match ← startSourceOpen source with
+          | .error error => do
+              terminate exchange
+              return .error error
+          | .ok opening => do
+              exchange.sending.set (some
+                ({ declared := source.length, opening := some opening } : SendProgress))
+    | none => pure ()
+  else
+    match ← exchange.deferredBody.get with
+    | some source =>
+        if ← exchange.headSeen.get then do
+          exchange.deferredBody.set none
+          match ← exchange.connection.run
+              (.writeDeferred exchange.state exchange.deadlineAt source) with
+          | .error error => do
+              terminate exchange
+              return .error error
+          | .ok () => pure ()
+    | none => pure ()
+  let mut outcome : Except Error (Option Event) := .ok none
+  let mut done := false
+  while !done do
+    match ← takeAction exchange with
+    | .emit result => do
+        outcome := result
+        done := true
+    | .consumed => pure ()
+    | .none =>
+        match ← exchange.sending.get with
+        | some progress =>
+            let allowSend := sendStep && !progress.abandoned
+            match ← exchange.connection.run
+                (.pumpSend exchange.deadlineAt exchange.sending allowSend) with
+            | .error error => do
+                terminate exchange
+                outcome := .error error
+                done := true
+            | .ok .done =>
+                exchange.sending.set none
+            | .ok (.input input) => do
+                adoptInput exchange input
+                match input with
+                | .received _ => noteFraming exchange
+                | .endOfInput => refuseReuse exchange
+                | _ => pure ()
+        | none =>
+            if ← exchange.finished.get then
+              outcome := .ok none
+              done := true
+            else
+              match ← readExchange exchange with
+              | .error error => do
+                  terminate exchange
+                  outcome := .error error
+                  done := true
+              | .ok (.signal signal) =>
+                  adoptInput exchange signal.input
+              | .ok .endOfInput => do
+                  adoptInput exchange .endOfInput
+                  refuseReuse exchange
+              | .ok (.data bytes) =>
+                  if bytes.isEmpty then
+                    pure ()
+                  else do
+                    adoptInput exchange (.received bytes)
+                    noteFraming exchange
+  return outcome
 
 /-- Deliver the next response increment, or `none` once the exchange has completed, failed, or been
 stopped by a deadline or cancellation signal.
@@ -2312,97 +3158,43 @@ cancellation parameter, so a callback already running is not preempted.
 
 `Exchange.close` ends the handle without another pull: it discards an unwritten deferred source and
 closes the carrier through `Connection.close`. -/
-def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) := do
-  if ← exchange.finished.get then
-    return .ok none
-  -- An early exchange writes its deferred body only after the response head has been delivered.
-  -- A stop or deadline already signalled at that boundary is observed before the source is
-  -- opened or pulled: those callbacks take no cancellation parameter, so only a signal that is
-  -- already set can be honoured here, never one that arrives while a callback runs.
-  match ← exchange.deferredBody.get with
-  | some source =>
-      if ← exchange.headSeen.get then
-        exchange.deferredBody.set none
-        match ← exchange.connection.run
-            (.writeDeferred exchange.state exchange.deadlineAt source) with
-        | .error error => do
-            terminate exchange
-            return .error error
-        | .ok () => pure ()
-  | none => pure ()
-  let mut outcome : Except Error (Option Event) := .ok none
-  let mut done := false
-  while !done do
-    let pending ← exchange.pending.get
-    match pending[0]? with
-    | some action =>
-        exchange.pending.set (pending.extract 1 pending.size)
-        match action with
-        | .responseHead head =>
-            noteResponseHead exchange head
-            exchange.headSeen.set true
-            outcome := .ok (some (.head head))
-            done := true
-        | .bodyChunk bytes =>
-            if bytes.isEmpty then
-              pure ()
-            else
-              outcome := .ok (some (.body bytes))
-              done := true
-        | .trailers fields =>
-            outcome := .ok (some (.trailers fields))
-            done := true
-        | .complete =>
-            finishCarrier exchange
-            exchange.finished.set true
-            outcome := .ok (some .complete)
-            done := true
-        | .switchProtocols prefetched =>
-            exchange.upgraded.set (some prefetched)
-            exchange.finished.set true
-            outcome := .ok none
-            done := true
-        | .fail failure =>
-            exchange.connection.run .terminateExchange
-            exchange.finished.set true
-            outcome := .error (errorOfFailure failure)
-            done := true
-        | .writeRequestHead _ | .writeRequestBody _ | .writeRequestBodySource _ =>
-            throw (IO.userError "Http.Engine.step emitted a request-write action after start")
-    | none =>
-        if ← exchange.finished.get then
-          outcome := .ok none
-          done := true
-        else
-          match ← readExchange exchange with
-          | .error error =>
-              terminate exchange
-              outcome := .error error
-              done := true
-          | .ok (.signal signal) =>
-              adoptInput exchange signal.input
-          | .ok .endOfInput =>
-              adoptInput exchange .endOfInput
-              refuseReuse exchange
-          | .ok (.data bytes) =>
-              if bytes.isEmpty then
-                pure ()
-              else do
-                adoptInput exchange (.received bytes)
-                noteFraming exchange
-  return outcome
+def nextEvent (exchange : Exchange) : IO (Except Error (Option Event)) :=
+  pullEvent exchange false
+
+/-- Pull the next response event while advancing a deferred request-body source for an exchange
+returned by `openExchange`.
+
+The source is opened on its own task, so a blocked `openReader` never stops the response from being
+read. If a final response arrives before the source is exhausted, the source is abandoned: no later
+source open, pull or transport write is started, and the result of an already-running opener or
+source callback is discarded. A source open or callback already running and a native write already
+issued cannot be preempted. An opener failure is reported as a typed `Error.sendFailed` only when
+no response bytes are already waiting; a response that has already begun to arrive takes
+precedence, and an opener result that resolves after the response wins is discarded. The complete
+response event stream is still delivered before the abandoned source's pending refusal is
+returned.
+
+After `.complete`, the next pull from either `nextEvent` or `nextEventWhileSending` reports one
+typed `Error.sendFailed` for the abandoned source; every later pull returns `.ok none`. With no
+deferred source, this pulls the response as usual. -/
+
+def nextEventWhileSending (exchange : Exchange) : IO (Except Error (Option Event)) :=
+  pullEvent exchange true
 
 /-- Close the exchange without another pull. The handle becomes terminal, queued events and an
-unwritten deferred request body are discarded — the source is never opened or pulled — and the
-carrier's exchange claim is released before the carrier is closed through `Connection.close`.
-Idempotent: the first call runs the teardown and every later call reports the carrier's stored
-close note. A close failure is reported as the carrier's own `ConnectionError`; the handle stays
-terminal either way. -/
+unwritten deferred request body are discarded — a deferred source whose opener has not started is
+never opened or pulled, and an opener already running cannot be cancelled, so its result is
+discarded — and the carrier's exchange claim is released before the carrier is closed through
+`Connection.close`. Idempotent: the first call runs the teardown and every later call reports the
+carrier's stored close note. A close failure is reported as the carrier's own `ConnectionError`;
+the handle stays terminal either way. -/
 def Exchange.close (exchange : Exchange) :
     IO (Except ConnectionError (Option Error)) := do
   exchange.deferredBody.set none
   exchange.pending.set #[]
   exchange.finished.set true
+  exchange.refusalPending.set false
+  settleSend exchange
   exchange.connection.run .releaseClaim
   Connection.close exchange.connection
 

@@ -33,6 +33,7 @@ always enabled; a caller can add a CA file to the platform trust store through `
 | --- | --- |
 | `exchange : Config → Request → IO (Except Error Exchange)` | Resolve, connect, perform the verified TLS handshake for `https`, and write the request before returning the live exchange. |
 | `openExchange : Config → Request → IO (Except Error Exchange)` | Resolve, connect, perform the verified TLS handshake for `https`, and write the request head, returning the live exchange before a source-backed request body is first pulled. The first `nextEvent` reads the response head; the next pull writes the body and reports a write failure. For peers that answer before the request body completes. |
+| `Exchange.nextEventWhileSending : Exchange → IO (Except Error (Option Event))` | On an `openExchange` handle, drive the deferred source write while reading response events. |
 | `Exchange.close : Exchange → IO (Except ConnectionError (Option Error))` | End the handle early: discard an unwritten deferred request body without pulling it, release the carrier through the adapter's best-effort teardown, and report its close note. Idempotent; a later `nextEvent` returns `none`. |
 | `nextEvent : Exchange → IO (Except Error (Option Event))` | Pull the next response increment; `none` after completion or terminal failure. |
 | `Event` | `.head ResponseHead`, `.body ByteArray`, `.trailers (Array Header)`, or `.complete`. |
@@ -101,6 +102,15 @@ carrier through the adapter's best-effort teardown, and makes every later `nextE
 `none`. This route expects a peer that answers before it has consumed the whole request body. A
 peer that waits for the body blocks the head pull until the exchange deadline or cancellation
 fires, so a request whose body must precede the response uses `exchange`.
+
+`Exchange.nextEventWhileSending` is the concurrent early-response pull for an `openExchange`
+handle. If a final response arrives before the body source is exhausted, no later source pull or
+transport write is started, though a source callback already running may finish and its result is
+discarded; a native write already issued cannot be preempted. Response events remain in engine
+order, including body chunks, any trailers, and `.complete` for a normally completed response.
+After `.complete`, one later pull from either
+`nextEvent` or `nextEventWhileSending` reports the pending `Error.sendFailed` for the abandoned
+source; subsequent pulls return `.ok none`.
 
 One `Exchange` has one consumer: pull events sequentially. The engine state and socket are
 single-owner values, so two concurrent `nextEvent` calls on one exchange would race them.
