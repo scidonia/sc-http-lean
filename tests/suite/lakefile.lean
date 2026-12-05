@@ -3,7 +3,7 @@ open Lake DSL
 
 /-!
 The repository conformance suite: one executable that drives the pure HTTP engine and policy,
-and the `std`, `leanin` and `curl` public routes, against the tracked loopback fixture peer.
+and the `std` and `leanin` public routes, against the tracked loopback fixture peer.
 
 The suite is a package of its own because the root `http` package has no dependency on the
 adapter packages, and the adapters' native externs (`sc-tls`'s OpenSSL bridge and LeanIn's
@@ -27,9 +27,6 @@ require «transport-std» from "../../packages/transport-std"
 /-- The LeanIn adapter, exercised over its TCP carrier with an injected harness clock. -/
 require «transport-leanin» from "../../packages/transport-leanin"
 
-/-- The curl process adapter, whose public response is whole rather than streamed. -/
-require «transport-curl» from "../../packages/transport-curl"
-
 /-- The RFC 6455 client over the LeanIn carrier. -/
 require «websocket-leanin» from "../../packages/websocket-leanin"
 
@@ -42,7 +39,7 @@ the root imports are registered here as a library; without this the executable c
 @[default_target]
 lean_lib «http-suite-modules» where
   srcDir := "."
-  roots := #[`SuiteReport, `Peer, `EngineCases, `StdCases, `LeaninCases, `CurlCases,
+  roots := #[`SuiteReport, `Peer, `EngineCases, `StdCases, `LeaninCases,
     `PoolPeer, `PoolCases, `WebSocketCases]
 
 /-- The suite executable. `-luv` is LeanIn's libuv shim; `-lssl -lcrypto` are the OpenSSL

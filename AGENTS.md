@@ -49,7 +49,7 @@ zero.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
   ```
-  One invocation runs the pure engine and policy cases and the `std`, `leanin`, and `curl` public
+  One invocation runs the pure engine and policy cases and the `std` and `leanin` public
   routes. Every case prints exactly one `PASS`, `FAIL`, or `GAP` line; a `GAP` names a behavior the
   public surface cannot observe and is never a pass; the process exits nonzero when any assertion
   fails. The suite invocation itself is not wrapped in a timeout; each stalled-peer deadline case
@@ -65,10 +65,10 @@ zero.
   304, HEAD, a malformed response (duplicate `Content-Length`), and a raw 302 with `Location`.
   These bytes drive the pure engine and each public route. A malformed response and a preflight
   request refusal are each paired with a valid control in the same case.
-- Every case is deterministic except exactly two real-clock cases: `std-deadline` and
-  `curl-deadline` each use one loopback stalling peer, a 1-second deadline, a 10-second outer
-  ceiling, and the exact typed deadline failure. Each of those two runs as a child of the suite
-  under `timeout --kill-after=1s 10s`; the suite process itself is not wrapped. No other case uses
+- Every case is deterministic except exactly one real-clock suite case: `std-deadline` uses one
+  loopback stalling peer, a 1-second deadline, a 10-second outer ceiling, and the exact typed
+  deadline failure. It runs as a child of the suite under `timeout --kill-after=1s 10s`; the
+  suite process itself is not wrapped. No other case uses
   `IO.sleep`, waits on wall time, or asserts elapsed time. The LeanIn deadline is driven by the
   injected `LeanIn.Runtime.HarnessClock` and reads no wall clock.
 - The suite covers the session's retry and redirect through an in-memory transport seam: a
@@ -138,15 +138,6 @@ Run every command through the flake from the repository root.
     lake build &&
     lake exe transport-std-check &&
     lake exe transport-std-runtime-check'
-  ```
-- `transport-curl` check (**deprecated**: the package is frozen and scheduled for removal; this
-  check is not a gate, and the package is removed rather than repaired if it breaks):
-  ```bash
-  nix develop "path:$PWD" -c bash -c '
-    cd packages/transport-curl &&
-    cc -O2 -std=c11 -Wall -Wextra -o peer/transport-curl-peer peer/peer.c &&
-    lake build &&
-    lake exe transport-curl-check'
   ```
 - `transport-leanin` check. The peer binary and copies of the tracked certificate fixtures live
   in a temporary artifact directory; the peer binds only `127.0.0.1` and the run uses no public
