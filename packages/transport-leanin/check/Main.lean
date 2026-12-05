@@ -51,6 +51,9 @@
   * a set stop token is the engine's typed cancellation, distinct from a deadline, while a stop token
     that is never set leaves an exchange to complete (the cancellation control);
   * a TLS response under a trusted anchor delivers its fixed body and completes;
+  * a verified HTTPS exchange that answers after a bounded request-body prefix delivers its final
+    head while the gated second source pull is still being sent, completes the chunked tail, and
+    then reports one typed refusal followed by terminal pulls from both routes;
   * a close-delimited TLS response completed by the peer's `close_notify` delivers its body and
     completes;
   * a TLS stream that ends without `close_notify` is the session's truncation, never completion,
@@ -354,6 +357,47 @@ def countedBodySource (length : Nat) (pieces : Array ByteArray) :
               pure (.piece piece)
           | none => pure .end } }
   pure (source, yielded)
+
+/-- A request-body source that supplies exactly `prefix` on its first pull, then announces the
+second pull and blocks on `release` before supplying `remainder`. A third pull reports the end.
+`pulls` counts every `next` call, and `ended` resolves only when a pull reached the end, which a
+client that never adopts the released remainder never does. -/
+structure GatedBodySource where
+  source : BodySource
+  pulls : IO.Ref Nat
+  secondEntered : IO.Promise Unit
+  secondReturned : IO.Promise Unit
+  ended : IO.Promise Unit
+  release : IO.Promise Unit
+  firstSize : Nat
+
+def gatedBodySource (firstPiece restPiece : ByteArray) : IO GatedBodySource := do
+  let pulls ← IO.mkRef (0 : Nat)
+  let secondEntered ← (IO.Promise.new : IO (IO.Promise Unit))
+  let secondReturned ← (IO.Promise.new : IO (IO.Promise Unit))
+  let ended ← (IO.Promise.new : IO (IO.Promise Unit))
+  let release ← (IO.Promise.new : IO (IO.Promise Unit))
+  let source : BodySource :=
+    { length := some (firstPiece.size + restPiece.size)
+      openReader := do
+        let cursor ← IO.mkRef (0 : Nat)
+        pure { next := do
+          let index ← cursor.get
+          cursor.set (index + 1)
+          pulls.modify (· + 1)
+          if index == 0 then
+            pure (.piece firstPiece)
+          else if index == 1 then do
+            secondEntered.resolve ()
+            let _ ← IO.wait release.result?
+            secondReturned.resolve ()
+            pure (.piece restPiece)
+          else do
+            ended.resolve ()
+            pure .end } }
+  pure {
+    source, pulls, secondEntered, secondReturned, ended, release
+    firstSize := firstPiece.size }
 
 /-- The connection timeout is effectively disabled: a one-hour bound cannot interfere with a read
 bound the case scripts on the harness clock. -/
@@ -1385,6 +1429,238 @@ def checkTlsVerified (e : CheckExecutor) (executable certsDir : String) : IO Boo
         "TLS verified exchange: the peer accepts exactly one TCP connection"
         #["ACCEPT"] accepted
       pure (status && length && body && complete && connections)
+
+/-- Pull the public sending route until its terminal `none`. A typed failure is returned as an
+error; the events before the terminal `none` are returned in order. -/
+private partial def drainSendingExchange (e : CheckExecutor) (exchange : Exchange)
+    (events : Array ExchangeEvent) (fuel : Nat) : IO (Except Error (Array ExchangeEvent)) := do
+  if fuel == 0 then
+    pure (.ok events)
+  else
+    match ← runEA e (Exchange.nextEventWhileSending exchange) with
+    | .error error => pure (.error error)
+    | .ok none => pure (.ok events)
+    | .ok (some event) => drainSendingExchange e exchange (events.push event) (fuel - 1)
+
+/-- Run the peer executable as the raw TLS control client for one bounded-prefix port and return
+its exit status. The client verifies the peer against the artifact directory's trusted root at the
+`localhost` name, so the drain's positive control uses the same program and the same credentials as
+the target exchange, with no shell utility and no public network. -/
+def runTlsPrefixControl (executable : String) (port : Nat) (caFile : String) : IO UInt32 := do
+  let child ← IO.Process.spawn {
+    cmd := executable
+    args := #["tls-prefix-client", toString port, "--ca", caFile, "--host", "localhost"]
+    stdin := .null
+    stdout := .inherit
+    stderr := .inherit }
+  child.wait
+
+/-- The affirmative control for the bounded-prefix drain, run before the gated exchange against the
+same peer mode in the same invocation: the control client sends four request-body bytes with the
+head, waits for the peer's 200 head, and only then sends four known application bytes and its
+close_notify. The peer reports the prefix it read, the response it wrote, and the four-byte suffix
+it drained, so a drain that always reported zero cannot satisfy this case. -/
+def checkTlsPrefixDrainControl (executable certsDir : String) : IO Bool :=
+  withPeer executable "tls-prefix-response" (tlsMaterial certsDir) fun peer => do
+    let clientExit ← runTlsPrefixControl executable peer.port (certsDir ++ "/ca.crt")
+    let clientExited ← checkEq
+      "TLS prefix drain control: the control client exits successfully" 0 clientExit
+    if !clientExited then
+      pure false
+    else do
+      let prefixOk ← checkEq
+        "TLS prefix drain control: the peer reads exactly the request-body prefix"
+        "PREFIX 4" (← peer.nextLine)
+      let wroteOk ← checkEq
+        "TLS prefix drain control: the peer wrote the response before the suffix"
+        "WROTE 4" (← peer.nextLine)
+      let suffixOk ← checkEq
+        "TLS prefix drain control: the same drain reports the post-head suffix"
+        "SUFFIX 4" (← peer.nextLine)
+      pure (prefixOk && wroteOk && suffixOk)
+
+/-- A verified HTTPS exchange over the peer's bounded-prefix mode: the peer reads a defined
+request-body prefix and confirms it wrote the response before the gated second source pull is
+released, so the public final head arrives while the source is unexhausted and the pull count is
+two; the parsed tail then completes, and completion is followed by one typed `sendFailed` refusal
+and terminal pulls from both routes. -/
+def checkTlsPrefixResponseWhileSending (e : CheckExecutor) (executable certsDir : String) :
+    IO Bool :=
+  withPeer executable "tls-prefix-response" (tlsMaterial certsDir) fun peer => do
+    let firstPiece := utf8 "abcd"
+    let restPiece := utf8 "efgh"
+    let source ← gatedBodySource firstPiece restPiece
+    let controls ← unscriptedControls e
+    let config := exchangeConfig (some (certsDir ++ "/ca.crt"))
+    let request : Request :=
+      { method := .post
+        url := { tlsUrl peer.port with path := "/prefix-response" }
+        bodySource := some source.source }
+    match ← runEA e (openExchange config request controls) with
+    | .error error => do
+        reportFailure "tls-prefix-response-while-sending: the route opens" (toString error)
+        pure false
+    | .ok exchange => do
+        let stepTask ← IO.asTask (runEA e (Exchange.nextEventWhileSending exchange))
+        try
+          let _ ← IO.wait source.secondEntered.result?
+          let prefixLine ← peer.nextLine
+          let wroteLine ← peer.nextLine
+          let prefixOk ← checkEq
+            "tls-prefix-response-while-sending: the peer reads exactly the request-body prefix before answering"
+            "PREFIX 4" prefixLine
+          let wroteOk ← checkEq
+            "tls-prefix-response-while-sending: the peer wrote the response before the callback is released"
+            "WROTE 4" wroteLine
+          let outcome ← IO.wait stepTask
+          let result ←
+            match outcome with
+            | .error error => do
+                reportFailure "tls-prefix-response-while-sending: the step completes"
+                  (toString error)
+                pure (.ok none)
+            | .ok result => pure result
+          let head? ←
+            match result with
+            | .ok (some (.head head)) => pure (some head)
+            | .error error => do
+                reportFailure
+                  "tls-prefix-response-while-sending: the step returns a response head"
+                  (toString error)
+                pure none
+            | .ok none => do
+                reportFailure
+                  "tls-prefix-response-while-sending: the step returns a response head"
+                  "the exchange ended without a head"
+                pure none
+            | .ok (some (.piece _)) => do
+                reportFailure
+                  "tls-prefix-response-while-sending: the step returns a response head"
+                  "a non-head event arrived first"
+                pure none
+          let delivered ← checkTrue
+            "tls-prefix-response-while-sending: the step returns the final 200 head"
+            head?.isSome
+          let statusOk ←
+            match head? with
+            | some head =>
+                checkEq "tls-prefix-response-while-sending: the status is 200"
+                  200 head.status.code
+            | none => pure false
+          let gated ← checkTrue
+            "tls-prefix-response-while-sending: the second source pull is still gated when the head arrives"
+            (!(← source.secondReturned.isResolved))
+          let pulls ← source.pulls.get
+          let ended ← source.ended.isResolved
+          let thenOk ← checkThat
+            "tls-prefix-response-while-sending: the public head arrives before the source end resolves with the pull count still two"
+            s!"source ended {ended}, pulls {pulls}"
+            (delivered && !ended && pulls == 2)
+          IO.Promise.resolve () source.release
+          let _ ← IO.wait source.secondReturned.result?
+          let expected? ←
+            match Header.of? "X-Trailer" "yes" with
+            | .error error => do
+                reportFailure "tls-prefix-response-while-sending: expected trailer" (reprStr error)
+                pure none
+            | .ok header => pure (some header)
+          let tailOk ←
+            match expected? with
+            | none => pure false
+            | some expected => do
+                let drained ← drainSendingExchange e exchange #[] 32
+                match drained with
+                | .error error => do
+                    reportFailure
+                      "tls-prefix-response-while-sending: the response stream completes"
+                      (toString error)
+                    pure false
+                | .ok events =>
+                    match events.toList with
+                    | [.piece (.data bytes), .piece (.trailers fields)] => do
+                        let body ← checkEqBytes
+                          "tls-prefix-response-while-sending: the tail body is exactly hello"
+                          (utf8 "hello") bytes
+                        let oneSection ← checkEq
+                          "tls-prefix-response-while-sending: the tail is one trailer section"
+                          1 fields.size
+                        let trailer ← checkEq
+                          "tls-prefix-response-while-sending: the trailer section is exactly X-Trailer: yes"
+                          #[expected] fields
+                        pure (body && oneSection && trailer)
+                    | _ => do
+                        reportFailure
+                          "tls-prefix-response-while-sending: the tail is one data piece then one matching trailer section"
+                          s!"got {events.size} events"
+                        pure false
+          let refused ←
+            match ← runEA e (Exchange.nextEventWhileSending exchange) with
+            | .error (.sendFailed _) => pure true
+            | .error error => do
+                reportFailure
+                  "tls-prefix-response-while-sending: the first pull after completion is the typed send refusal"
+                  s!"expected a send failure, got {repr error}"
+                pure false
+            | .ok _ => do
+                reportFailure
+                  "tls-prefix-response-while-sending: the first pull after completion is the typed send refusal"
+                  "an event or end arrived instead"
+                pure false
+          let terminalNext ←
+            match ← runEA e (Exchange.nextEvent exchange) with
+            | .ok none => pure true
+            | .error error => do
+                reportFailure
+                  "tls-prefix-response-while-sending: the pull after the refusal is terminal"
+                  (toString error)
+                pure false
+            | .ok (some _) => do
+                reportFailure
+                  "tls-prefix-response-while-sending: the pull after the refusal is terminal"
+                  "another event arrived"
+                pure false
+          let terminalAgain ←
+            match ← runEA e (Exchange.nextEventWhileSending exchange) with
+            | .ok none => pure true
+            | .error error => do
+                reportFailure "tls-prefix-response-while-sending: later pulls stay terminal"
+                  (toString error)
+                pure false
+            | .ok (some _) => do
+                reportFailure "tls-prefix-response-while-sending: later pulls stay terminal"
+                  "another event arrived"
+                pure false
+          let pullsAfter ← source.pulls.get
+          let stable ← checkEq
+            "tls-prefix-response-while-sending: no further source pull after the response"
+            pulls pullsAfter
+          let notAdopted ← checkTrue
+            "tls-prefix-response-while-sending: the released remainder is never adopted"
+            (!(← source.ended.isResolved))
+          let closed ←
+            match ← runEA e (Exchange.close exchange) with
+            | .ok (.ok ()) => pure true
+            | .ok (.error error) => do
+                reportFailure
+                  "tls-prefix-response-while-sending: the exchange closes" (reprStr error)
+                pure false
+            | .error error => do
+                reportFailure
+                  "tls-prefix-response-while-sending: the exchange closes" (toString error)
+                pure false
+          let suffix ←
+            if closed then
+              let suffixLine ← peer.nextLine
+              checkEq
+                "tls-prefix-response-while-sending: no post-head request-body byte reaches the peer"
+                "SUFFIX 0" suffixLine
+            else
+              pure false
+          pure (prefixOk && wroteOk && delivered && statusOk && gated && thenOk && tailOk
+            && refused && terminalNext && terminalAgain && stable && notAdopted && closed
+            && suffix)
+        finally
+          IO.Promise.resolve () source.release
 
 /-- A close-delimited TLS response completed by the peer's `close_notify` is a whole message. -/
 def checkTlsClose (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
@@ -2901,6 +3177,8 @@ def runCases (executable certsDir : String) : IO UInt32 := do
     ok := (← checkExpiredDeadlineRefusesExchange e executable) && ok
     if ← credentialsPresent certsDir then do
       ok := (← checkTlsVerified e executable certsDir) && ok
+      ok := (← checkTlsPrefixDrainControl executable certsDir) && ok
+      ok := (← checkTlsPrefixResponseWhileSending e executable certsDir) && ok
       ok := (← checkTlsAbsoluteDeadline e executable certsDir) && ok
       ok := (← checkTlsClose e executable certsDir) && ok
       ok := (← checkTlsTruncation e executable certsDir) && ok

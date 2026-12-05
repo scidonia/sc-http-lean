@@ -63,6 +63,19 @@
  *                   then report REQUEST if an HTTP/1.x request line arrives on the decrypted
  *                   channel or NO_REQUEST if the transport ends before one does; serve the
  *                   Content-Length response when the selection is http/1.1
+ *   tls-prefix-response  read the request head and a defined four-byte request-body prefix, print
+ *                   `PREFIX <n>`, send the chunked 200 response with its `hello` body and
+ *                   `X-Trailer: yes` trailer, then print `WROTE <n>`, keep the session open to
+ *                   drain and count any further application bytes until the client's close or a
+ *                   transport EOF, print `SUFFIX <n>`, and close with a close_notify; any other
+ *                   session error instead prints `SUFFIX ERROR <reason>` and exits nonzero, so a
+ *                   caller can release a gated source only after the response write and can read
+ *                   the post-head request-body suffix once it has closed the carrier
+ *   tls-prefix-client  connect to a tls-prefix-response peer's loopback port, verify the peer
+ *                   against the caller's CA at the caller's host name, send one request head with
+ *                   a four-byte body prefix, read and validate the peer's 200 response head, then
+ *                   send a four-byte application suffix and the client's close_notify; it binds
+ *                   no listener and is the positive control for the drain's suffix count
  *
  * The certificate the client verifies is the DNS name `localhost`, so the TLS client's URL host
  * must be `localhost`; the peer still listens on 127.0.0.1.
@@ -70,7 +83,8 @@
  * Usage:
  *   peer normal|chunked|close|hold|stall|trickle|request-head|reuse|reuse-close-header|reuse-close-delimited|guard|hold-count|declared-body [--accept-log <path>]
  *   peer declared-body-client <port>
- *   peer tls|tls-close|tls-truncated|tls-stall|tls-alpn-h1|tls-alpn-h2|tls-alpn-first
+ *   peer tls-prefix-client <port> --ca <pem> --host <name>
+ *   peer tls|tls-close|tls-truncated|tls-stall|tls-alpn-h1|tls-alpn-h2|tls-alpn-first|tls-prefix-response
  *        --cert <pem> --key <pem> [--accept-log <path>]
  *
  * `--accept-log <path>` appends one `ACCEPT` line to <path> for every TCP connection the listener
@@ -85,6 +99,7 @@
 #include <netinet/in.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509_vfy.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -98,6 +113,7 @@
 #endif
 
 #define HEAD_CAP 65536u
+#define TLS_PREFIX_BYTES 4u
 
 static const unsigned char fixed_body[] = {0x00, 0x01, 0xFF, 'o', 'k'};
 
@@ -156,6 +172,27 @@ static int read_head_tls(SSL *ssl, unsigned char *buffer, size_t capacity) {
       if (buffer[i - 3] == '\r' && buffer[i - 2] == '\n' &&
           buffer[i - 1] == '\r' && buffer[i] == '\n')
         return 0;
+    }
+  }
+  return -1;
+}
+
+/* Read the request head and report how many body bytes the same reads carried past its
+ * terminating CRLFCRLF, so a prefix mode counts the bytes it has already consumed. */
+static int read_head_tls_prefix(SSL *ssl, unsigned char *buffer, size_t capacity,
+                                size_t *body_bytes) {
+  size_t used = 0;
+  while (used < capacity) {
+    int received = SSL_read(ssl, buffer + used, (int)(capacity - used));
+    if (received <= 0)
+      return -1;
+    used += (size_t)received;
+    for (size_t i = 3; i < used; i++) {
+      if (buffer[i - 3] == '\r' && buffer[i - 2] == '\n' &&
+          buffer[i - 1] == '\r' && buffer[i] == '\n') {
+        *body_bytes = used - (i + 1);
+        return 0;
+      }
     }
   }
   return -1;
@@ -791,6 +828,127 @@ static int run_declared_body_client(unsigned port) {
   return 0;
 }
 
+/* Read the peer's response head one byte at a time, so the last byte read is the head's end and
+ * the client's application suffix follows only after it rather than being interleaved with it. */
+static int read_head_client(SSL *ssl, unsigned char *buffer, size_t capacity, size_t *length) {
+  size_t used = 0;
+  while (used < capacity) {
+    int received = SSL_read(ssl, buffer + used, 1);
+    if (received <= 0)
+      return -1;
+    used += 1;
+    if (used >= 4 && buffer[used - 4] == '\r' && buffer[used - 3] == '\n' &&
+        buffer[used - 2] == '\r' && buffer[used - 1] == '\n') {
+      *length = used;
+      return 0;
+    }
+  }
+  return -1;
+}
+
+/* The raw TLS control client for the bounded-prefix drain: connect to the peer's loopback port,
+ * verify the peer against the caller's CA at the caller's host name, send one request head with a
+ * four-byte body prefix, read and validate the peer's 200 response head, and only then send the
+ * known four-byte application suffix and the client's close_notify. It binds no listener and uses
+ * no public network, so the drain's positive control is the same program as the peer. */
+static int run_tls_prefix_client(unsigned port, const char *ca, const char *host) {
+  static const char request[] =
+      "POST /control HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\n\r\n";
+  static const unsigned char prefix[TLS_PREFIX_BYTES] = {'a', 'b', 'c', 'd'};
+  static const unsigned char suffix[] = {'e', 'f', 'g', 'h'};
+  unsigned char head[4096];
+  size_t head_length = 0;
+  SSL_CTX *context = SSL_CTX_new(TLS_client_method());
+  if (context == NULL) {
+    report_openssl("SSL_CTX_new");
+    return -1;
+  }
+  if (SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION) != 1) {
+    report_openssl("SSL_CTX_set_min_proto_version");
+    SSL_CTX_free(context);
+    return -1;
+  }
+  if (SSL_CTX_load_verify_locations(context, ca, NULL) != 1) {
+    report_openssl("SSL_CTX_load_verify_locations");
+    SSL_CTX_free(context);
+    return -1;
+  }
+  SSL_CTX_set_verify(context, SSL_VERIFY_PEER, NULL);
+  int fd = socket(AF_INET, SOCK_STREAM, 0);
+  if (fd < 0) {
+    perror("peer: socket");
+    SSL_CTX_free(context);
+    return -1;
+  }
+  struct sockaddr_in address;
+  memset(&address, 0, sizeof address);
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = htons((unsigned short)port);
+  if (connect(fd, (struct sockaddr *)&address, sizeof address) != 0) {
+    perror("peer: connect");
+    close(fd);
+    SSL_CTX_free(context);
+    return -1;
+  }
+  SSL *ssl = SSL_new(context);
+  if (ssl == NULL) {
+    report_openssl("SSL_new");
+    close(fd);
+    SSL_CTX_free(context);
+    return -1;
+  }
+  X509_VERIFY_PARAM *verify = SSL_get0_param(ssl);
+  if (verify == NULL || X509_VERIFY_PARAM_set1_host(verify, host, 0) != 1) {
+    report_openssl("X509_VERIFY_PARAM_set1_host");
+    SSL_free(ssl);
+    close(fd);
+    SSL_CTX_free(context);
+    return -1;
+  }
+  if (SSL_set_tlsext_host_name(ssl, host) != 1) {
+    report_openssl("SSL_set_tlsext_host_name");
+    SSL_free(ssl);
+    close(fd);
+    SSL_CTX_free(context);
+    return -1;
+  }
+  if (SSL_set_fd(ssl, fd) != 1) {
+    report_openssl("SSL_set_fd");
+    SSL_free(ssl);
+    close(fd);
+    SSL_CTX_free(context);
+    return -1;
+  }
+  int status = 0;
+  if (SSL_connect(ssl) != 1) {
+    report_openssl("SSL_connect");
+    status = -1;
+  } else if (send_all_tls(ssl, request, sizeof request - 1) != 0 ||
+             send_all_tls(ssl, prefix, sizeof prefix) != 0) {
+    fprintf(stderr, "peer: the control request did not reach the peer\n");
+    status = -1;
+  } else if (read_head_client(ssl, head, sizeof head, &head_length) != 0) {
+    fprintf(stderr, "peer: the control response head did not arrive\n");
+    status = -1;
+  } else if (head_length < 13 || memcmp(head, "HTTP/1.1 200 ", 13) != 0) {
+    fprintf(stderr, "peer: the control response head is not a 200 response\n");
+    status = -1;
+  } else if (send_all_tls(ssl, suffix, sizeof suffix) != 0) {
+    fprintf(stderr, "peer: the control suffix did not reach the peer\n");
+    status = -1;
+  } else if (SSL_shutdown(ssl) < 0) {
+    report_openssl("SSL_shutdown");
+    status = -1;
+  }
+  if (status != 0)
+    SSL_set_quiet_shutdown(ssl, 1);
+  SSL_free(ssl);
+  close(fd);
+  SSL_CTX_free(context);
+  return status;
+}
+
 /* The structured report modes: the peer prints one `ACCEPT <id>` row per carrier, one
  * `REQUEST <accept> <ordinal> <bytes> <hex>` row per complete request head, one `BYTES <accept>
  * <count>` row with every byte read through EOF, and a closing `DONE` row. */
@@ -1142,12 +1300,93 @@ static int serve_tls(int client, const char *mode, const char *cert, const char 
     return 0;
   }
   unsigned char head[HEAD_CAP];
-  if (read_head_tls(ssl, head, sizeof head) != 0) {
+  size_t carried_body = 0;
+  int head_status =
+      strcmp(mode, "tls-prefix-response") == 0
+          ? read_head_tls_prefix(ssl, head, sizeof head, &carried_body)
+          : read_head_tls(ssl, head, sizeof head);
+  if (head_status != 0) {
     fprintf(stderr, "peer: the request head did not arrive\n");
     SSL_set_quiet_shutdown(ssl, 1);
     SSL_free(ssl);
     SSL_CTX_free(context);
     return -1;
+  }
+  if (strcmp(mode, "tls-prefix-response") == 0) {
+    /* Read the bounded prefix before answering, then report the prefix and the completed response
+     * write so the caller can release its gated source only after the response exists. */
+    unsigned char sink[TLS_PREFIX_BYTES];
+    size_t total = carried_body < TLS_PREFIX_BYTES ? carried_body : TLS_PREFIX_BYTES;
+    while (total < TLS_PREFIX_BYTES) {
+      int received =
+          SSL_read(ssl, sink + total, (int)(TLS_PREFIX_BYTES - total));
+      if (received <= 0)
+        break;
+      total += (size_t)received;
+    }
+    printf("PREFIX %zu\n", total);
+    fflush(stdout);
+    static const char reply[] =
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        "5\r\nhello\r\n0\r\nX-Trailer: yes\r\n\r\n";
+    if (send_all_tls(ssl, reply, sizeof(reply) - 1) != 0) {
+      SSL_set_quiet_shutdown(ssl, 1);
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      return -1;
+    }
+    printf("WROTE %zu\n", total);
+    fflush(stdout);
+    /* Keep the session open and drain application bytes until the client closes, so the report
+     * exposes any request-body suffix that arrives after the response head. A clean close is the
+     * client's close_notify; a raw transport EOF is accepted as the same bound. The client's close
+     * bounds the drain, and any other session error is reported as a failure rather than as a
+     * successful zero-byte snapshot. */
+    size_t suffix = 0;
+    unsigned char drain[256];
+    char drain_text[256];
+    const char *drain_error = NULL;
+    for (;;) {
+      int received = SSL_read(ssl, drain, sizeof drain);
+      if (received > 0) {
+        suffix += (size_t)received;
+        continue;
+      }
+      int reason = SSL_get_error(ssl, received);
+      if (reason == SSL_ERROR_ZERO_RETURN)
+        break; /* the client's close_notify */
+      if (reason == SSL_ERROR_SYSCALL && received == 0)
+        break; /* a clean transport EOF */
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+      if (reason == SSL_ERROR_SSL &&
+          ERR_GET_LIB(ERR_peek_error()) == ERR_LIB_SSL &&
+          ERR_GET_REASON(ERR_peek_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+        ERR_clear_error();
+        break; /* OpenSSL 3 surfaces a raw EOF as this error */
+      }
+#endif
+      unsigned long queued = ERR_peek_error();
+      if (queued != 0)
+        ERR_error_string_n(queued, drain_text, sizeof drain_text);
+      else
+        snprintf(drain_text, sizeof drain_text, "SSL_get_error %d", reason);
+      drain_error = drain_text;
+      break;
+    }
+    if (drain_error != NULL) {
+      printf("SUFFIX ERROR %s\n", drain_error);
+      fflush(stdout);
+      SSL_set_quiet_shutdown(ssl, 1);
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      return -1;
+    }
+    printf("SUFFIX %zu\n", suffix);
+    fflush(stdout);
+    (void)SSL_shutdown(ssl);
+    SSL_free(ssl);
+    SSL_CTX_free(context);
+    return 0;
   }
   if (strcmp(mode, "tls-stall") == 0) {
     unsigned char discard[256];
@@ -1204,12 +1443,42 @@ int main(int argc, char **argv) {
   if (argc < 2) {
     fprintf(stderr,
             "usage: %s normal|chunked|close|hold|stall|trickle|tls|tls-close|tls-truncated|tls-stall|"
-            "tls-alpn-h1|tls-alpn-h2|tls-alpn-first [--cert pem --key pem] [--accept-log path]\n"
-            "       %s declared-body-client <port>\n",
-            argv[0], argv[0]);
+            "tls-alpn-h1|tls-alpn-h2|tls-alpn-first|tls-prefix-response [--cert pem --key pem] [--accept-log path]\n"
+            "       %s declared-body-client <port>\n"
+            "       %s tls-prefix-client <port> --ca pem --host name\n",
+            argv[0], argv[0], argv[0]);
     return 2;
   }
   const char *mode = argv[1];
+  if (strcmp(mode, "tls-prefix-client") == 0) {
+    if (argc < 3) {
+      fprintf(stderr, "usage: %s tls-prefix-client <port> --ca pem --host name\n", argv[0]);
+      return 2;
+    }
+    char *end = NULL;
+    unsigned long port = strtoul(argv[2], &end, 10);
+    if (end == argv[2] || *end != '\0' || port == 0 || port > 65535) {
+      fprintf(stderr, "peer: invalid tls-prefix-client port %s\n", argv[2]);
+      return 2;
+    }
+    const char *ca = NULL;
+    const char *host = NULL;
+    for (int i = 3; i + 1 < argc; i += 2) {
+      if (strcmp(argv[i], "--ca") == 0)
+        ca = argv[i + 1];
+      else if (strcmp(argv[i], "--host") == 0)
+        host = argv[i + 1];
+      else {
+        fprintf(stderr, "peer: unknown argument %s\n", argv[i]);
+        return 2;
+      }
+    }
+    if (ca == NULL || host == NULL) {
+      fprintf(stderr, "peer: tls-prefix-client requires --ca and --host\n");
+      return 2;
+    }
+    return run_tls_prefix_client((unsigned)port, ca, host) == 0 ? 0 : 1;
+  }
   if (strcmp(mode, "declared-body-client") == 0) {
     if (argc != 3) {
       fprintf(stderr, "usage: %s declared-body-client <port>\n", argv[0]);

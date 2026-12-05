@@ -35,12 +35,25 @@
  *   /stop-before-body-report
  *                      settle the watched `/stop-before-body` connection and report its own body
  *                      byte count, its path, and whether the carrier ended with a close
+ *   /prefix-response   read exactly `PREFIX_BYTES` request-body bytes, wait for its report
+ *                      control, then send the tracked chunked response with its body and trailer;
+ *                      once the client half-closes, snapshot the unread request-body bytes with
+ *                      `FIONREAD` and discard them with `shutdown(SHUT_RD)` (never `recv` after
+ *                      the prefix)
+ *   /prefix-response-report
+ *                      wait for the watched `/prefix-response` connection to read its prefix,
+ *                      release that connection's response, and acknowledge only after the whole
+ *                      response was written, reporting the target path and the prefix byte count
+ *   /prefix-response-queue-report
+ *                      wait for the watched `/prefix-response` connection's half-close snapshot,
+ *                      reporting the target path, the prefix byte count and the number of request
+ *                      bytes still queued beyond the prefix
  *
  * An unknown target gets an empty 404 response. The peer is a test fixture: it is always stopped
  * by the suite, which reaps the process and removes the temporary binary directory.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -53,6 +66,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -95,11 +109,13 @@ static int send_all(int fd, const void *data, size_t length) {
 }
 
 /* Read until the request head's terminating CRLFCRLF. The buffer is NUL-terminated so the
- * request line can be parsed as a string. */
+ * request line can be parsed as a string. Only the head is consumed: the receive length is one
+ * byte, so request-body bytes the client coalesced behind the head stay in the receive queue for
+ * the route that reads them, and a route that snapshots unread bytes still sees them. */
 static int read_head(int fd, unsigned char *buffer, size_t capacity, size_t *used_out) {
   size_t used = 0;
   while (used < capacity) {
-    ssize_t received = recv(fd, buffer + used, capacity - used, 0);
+    ssize_t received = recv(fd, buffer + used, 1, 0);
     if (received <= 0)
       return -1;
     used += (size_t)received;
@@ -377,6 +393,147 @@ static int serve_body_report(int fd, unsigned path) {
   return send_all(fd, response, (size_t)length);
 }
 
+/* The bounded-prefix route. The target reads exactly `PREFIX_BYTES` request-body bytes and then
+ * waits for its own report control, which is what makes the response arrive only after the client
+ * has entered its next source pull rather than racing it. The report control releases that
+ * response and acknowledges only after it was written, so the caller's observation is ordered
+ * after the response. After the client half-closes its writing side, the target waits for
+ * `POLLRDHUP` without reading, snapshots the bytes still queued with `FIONREAD`, and discards them
+ * with `shutdown(SHUT_RD)`: a request-body byte written after the response is therefore observable
+ * as a queued count without the peer ever consuming it. Protected by the shared observation mutex
+ * and condition variable. */
+#define PREFIX_BYTES 4u
+#define PREFIX_TARGETS 16u
+static unsigned prefix_armed;
+static unsigned prefix_read_finished[PREFIX_TARGETS];
+static unsigned prefix_read_bytes[PREFIX_TARGETS];
+static unsigned prefix_queue_finished[PREFIX_TARGETS];
+static unsigned prefix_queue_bytes[PREFIX_TARGETS];
+static unsigned prefix_released;
+static unsigned prefix_sent;
+static unsigned prefix_reports;
+static unsigned prefix_queue_reports;
+
+/* Wait for the client's write half to close without reading a body byte, then count and discard
+ * what is still queued. `POLLRDHUP` reports the half-close; `FIONREAD` reports exactly the bytes a
+ * read would return; `shutdown(SHUT_RD)` drops them so the connection can be closed cleanly. */
+static int prefix_queue_after_half_close(int fd) {
+  struct pollfd socket = {.fd = fd, .events = POLLRDHUP, .revents = 0};
+  for (;;) {
+    int ready = poll(&socket, 1, -1);
+    if (ready < 0) {
+      if (errno == EINTR)
+        continue;
+      return -1;
+    }
+    if (socket.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL))
+      break;
+  }
+  int queued = 0;
+  if (ioctl(fd, FIONREAD, &queued) < 0)
+    return -1;
+  if (queued < 0)
+    queued = 0;
+  (void)shutdown(fd, SHUT_RD);
+  return queued;
+}
+
+static int serve_prefix_response(int fd, const char *fixtures_dir) {
+  pthread_mutex_lock(&observe_mutex);
+  unsigned index = prefix_armed++;
+  pthread_cond_broadcast(&observe_cond);
+  pthread_mutex_unlock(&observe_mutex);
+  if (index >= PREFIX_TARGETS)
+    return -1;
+
+  unsigned char sink[PREFIX_BYTES];
+  size_t total = 0;
+  while (total < PREFIX_BYTES) {
+    ssize_t received = recv(fd, sink + total, PREFIX_BYTES - total, 0);
+    if (received <= 0)
+      break;
+    total += (size_t)received;
+  }
+
+  pthread_mutex_lock(&observe_mutex);
+  prefix_read_bytes[index] = (unsigned)total;
+  prefix_read_finished[index] = 1;
+  pthread_cond_broadcast(&observe_cond);
+  while (prefix_released <= index)
+    pthread_cond_wait(&observe_cond, &observe_mutex);
+  pthread_mutex_unlock(&observe_mutex);
+
+  if (send_fixture(fd, fixtures_dir, "chunked.http") != 0)
+    return -1;
+
+  pthread_mutex_lock(&observe_mutex);
+  prefix_sent = index + 1;
+  pthread_cond_broadcast(&observe_cond);
+  pthread_mutex_unlock(&observe_mutex);
+
+  int queued = prefix_queue_after_half_close(fd);
+  if (queued < 0)
+    return -1;
+
+  pthread_mutex_lock(&observe_mutex);
+  prefix_queue_bytes[index] = (unsigned)queued;
+  prefix_queue_finished[index] = 1;
+  pthread_cond_broadcast(&observe_cond);
+  pthread_mutex_unlock(&observe_mutex);
+  return 0;
+}
+
+static int serve_prefix_report(int fd) {
+  pthread_mutex_lock(&observe_mutex);
+  unsigned expected = ++prefix_reports;
+  while (prefix_armed < expected)
+    pthread_cond_wait(&observe_cond, &observe_mutex);
+  unsigned index = expected - 1;
+  while (!prefix_read_finished[index])
+    pthread_cond_wait(&observe_cond, &observe_mutex);
+  unsigned count = prefix_read_bytes[index];
+  prefix_released = index + 1;
+  pthread_cond_broadcast(&observe_cond);
+  while (prefix_sent <= index)
+    pthread_cond_wait(&observe_cond, &observe_mutex);
+  pthread_mutex_unlock(&observe_mutex);
+
+  char body[32];
+  int body_length = snprintf(body, sizeof body, "%u", count);
+  char response[256];
+  int length = snprintf(response, sizeof response,
+      "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n"
+      "X-Peer-Target: /prefix-response\r\nX-Peer-Prefix: %u\r\n\r\n%s",
+      body_length, count, body);
+  if (length < 0 || (size_t)length >= sizeof response)
+    return -1;
+  return send_all(fd, response, (size_t)length);
+}
+
+static int serve_prefix_queue_report(int fd) {
+  pthread_mutex_lock(&observe_mutex);
+  unsigned expected = ++prefix_queue_reports;
+  while (prefix_armed < expected)
+    pthread_cond_wait(&observe_cond, &observe_mutex);
+  unsigned index = expected - 1;
+  while (!prefix_read_finished[index] || !prefix_queue_finished[index])
+    pthread_cond_wait(&observe_cond, &observe_mutex);
+  unsigned prefix = prefix_read_bytes[index];
+  unsigned queued = prefix_queue_bytes[index];
+  pthread_mutex_unlock(&observe_mutex);
+
+  char body[64];
+  int body_length = snprintf(body, sizeof body, "%u %u", prefix, queued);
+  char response[320];
+  int length = snprintf(response, sizeof response,
+      "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n"
+      "X-Peer-Target: /prefix-response\r\nX-Peer-Prefix: %u\r\nX-Peer-Queued: %u\r\n\r\n%s",
+      body_length, prefix, queued, body);
+  if (length < 0 || (size_t)length >= sizeof response)
+    return -1;
+  return send_all(fd, response, (size_t)length);
+}
+
 static int serve_connection(int fd, const char *fixtures_dir) {
   unsigned char head[HEAD_CAP];
   size_t used = 0;
@@ -413,6 +570,12 @@ static int serve_connection(int fd, const char *fixtures_dir) {
     return serve_body_report(fd, 0);
   if (strcmp(target, "/stop-before-body-report") == 0)
     return serve_body_report(fd, 1);
+  if (strcmp(target, "/prefix-response") == 0)
+    return serve_prefix_response(fd, fixtures_dir);
+  if (strcmp(target, "/prefix-response-report") == 0)
+    return serve_prefix_report(fd);
+  if (strcmp(target, "/prefix-response-queue-report") == 0)
+    return serve_prefix_queue_report(fd);
   const char *name = fixture_name(target);
   if (name == NULL) {
     static const char notFound[] =

@@ -747,6 +747,388 @@ def preSourceStopCase (e : CheckExecutor) (port : Nat) : IO Bool :=
               pure false
     pure (controlOk && targetOk)
 
+/-! ## A final response delivered while the request body is still being sent -/
+
+/-- The tracked peer route that reads exactly a bounded request-body prefix, then sends the
+tracked chunked response with its body and trailer and leaves the connection open and unread. -/
+private def prefixResponsePath : String := "/prefix-response"
+
+/-- Open one exchange over the tracked prefix route with the given gated source. -/
+private def openPrefixExchange (e : CheckExecutor) (port : Nat)
+    (source : SuitePeer.BoundedGatedSource) : IO (Except Error Exchange) := do
+  let controls ← unscriptedControls e
+  runEA e (openExchange leaninConfig
+    { method := .post
+      url := urlFor port prefixResponsePath
+      bodySource := some source.source }
+    controls)
+
+/-- Read the first event of a completed sending pull as the final response head, recording the
+exact reason when it is anything else. -/
+private def sendingHead (failures : Failures) (label : String)
+    (outcome : Except IO.Error (Except Error (Option ExchangeEvent))) :
+    IO (Option Http.StreamResponse) := do
+  let result ←
+    match outcome with
+    | .error error => do
+        failures.add label (toString error)
+        pure (.ok none)
+    | .ok result => pure result
+  match result with
+  | .error error => do
+      failures.add label (toString error)
+      pure none
+  | .ok (some (.head head)) => pure (some head)
+  | .ok none => do
+      failures.add label "the exchange ended without a head"
+      pure none
+  | .ok (some (.piece _)) => do
+      failures.add label "a non-head event arrived first"
+      pure none
+
+/-- Pull the public sending route until it reports its terminal `none`. A typed failure is returned
+as an error; the events before the terminal `none` are returned in order. -/
+private partial def drainSending (e : CheckExecutor) (exchange : Exchange)
+    (events : Array ExchangeEvent) (fuel : Nat) : IO (Except Error (Array ExchangeEvent)) := do
+  if fuel == 0 then
+    pure (.ok events)
+  else
+    match ← runEA e (Exchange.nextEventWhileSending exchange) with
+    | .error error => pure (.error error)
+    | .ok none => pure (.ok events)
+    | .ok (some event) => drainSending e exchange (events.push event) (fuel - 1)
+
+/-- Close an exchange and record a release failure. The carrier's half-close is what the peer's
+queue snapshot waits for. -/
+private def closeExchange (failures : Failures) (label : String) (e : CheckExecutor)
+    (exchange : Exchange) : IO Unit := do
+  match ← runEA e (Exchange.close exchange) with
+  | .ok (.ok ()) => pure ()
+  | .ok (.error error) => failures.add label (reprStr error)
+  | .error error => failures.add label (toString error)
+
+/-- Subcase one: the final head arrives while the gated second pull is still in flight; releasing
+that callback and closing the exchange leaves the pull count at two, the source unexhausted, and no
+request-body byte beyond the peer's bounded prefix. -/
+private def inFlightHeadSubcase (failures : Failures) (e : CheckExecutor)
+    (port : Nat) : IO Bool := do
+  let source ← SuitePeer.boundedGatedSource (utf8 "abcd") (utf8 "efgh")
+  match ← openPrefixExchange e port source with
+  | .error error => do
+      failures.add
+        "leanin-final-response-while-sending: the in-flight route opens" (toString error)
+      pure false
+  | .ok exchange => do
+    let stepTask ← IO.asTask (runEA e (Exchange.nextEventWhileSending exchange))
+    try
+      let _ ← IO.wait source.secondEntered.result?
+      let (reported, prefixBytes) ← SuitePeer.reportPrefix port prefixResponsePath
+      let bound ← failures.eq
+        "leanin-final-response-while-sending: the in-flight peer report names its own path"
+        prefixResponsePath reported
+      let exact ← failures.eq
+        "leanin-final-response-while-sending: the in-flight peer reads exactly the prefix bytes"
+        source.firstSize prefixBytes
+      let head ← sendingHead failures
+        "leanin-final-response-while-sending: the in-flight step returns a response head"
+        (← IO.wait stepTask)
+      let delivered ← failures.true
+        "leanin-final-response-while-sending: the in-flight step returns the final 200 head"
+        head.isSome
+      let status ←
+        match head with
+        | some response =>
+            failures.eq
+              "leanin-final-response-while-sending: the in-flight status" 200 response.status.code
+        | none => pure false
+      let inFlight ← failures.true
+        "leanin-final-response-while-sending: the second source pull is still in flight at the head"
+        (!(← source.secondReturned.isResolved))
+      let pullsAtHead ← source.pulls.get
+      let two ← failures.eq
+        "leanin-final-response-while-sending: the in-flight source was pulled twice at the head"
+        2 pullsAtHead
+      let unexhausted ← failures.true
+        "leanin-final-response-while-sending: the in-flight source is unexhausted at the head"
+        (!(← source.ended.isResolved))
+      IO.Promise.resolve () source.release
+      let _ ← IO.wait source.secondReturned.result?
+      let pullsAfter ← source.pulls.get
+      let stable ← failures.eq
+        "leanin-final-response-while-sending: releasing the callback starts no further source pull"
+        2 pullsAfter
+      let stillUnexhausted ← failures.true
+        "leanin-final-response-while-sending: the released remainder never reaches the source end"
+        (!(← source.ended.isResolved))
+      closeExchange failures
+        "leanin-final-response-while-sending: the in-flight exchange closes" e exchange
+      let (queueReported, queuePrefix, queuedBytes) ←
+        SuitePeer.reportPrefixQueue port prefixResponsePath
+      let queueBound ← failures.eq
+        "leanin-final-response-while-sending: the queue report names its own path"
+        prefixResponsePath queueReported
+      let queuePrefixOk ← failures.eq
+        "leanin-final-response-while-sending: the queue report sees the prefix bytes"
+        source.firstSize queuePrefix
+      let noQueued ← failures.eq
+        "leanin-final-response-while-sending: no request-body byte beyond the prefix reaches the peer"
+        0 queuedBytes
+      pure (bound && exact && delivered && status && inFlight && two && unexhausted && stable
+        && stillUnexhausted && queueBound && queuePrefixOk && noQueued)
+    finally
+      IO.Promise.resolve () source.release
+
+/-- Subcase two, the pinned outcome: after the peer's report confirms its response write, releasing
+the gated callback still leaves the public 200 head arriving before the source end resolves, with
+the pull count at two. A ready source result consumed ahead of the response read would instead
+write the remainder, pull the end, and fail this assertion. -/
+private def readyStepHeadSubcase (failures : Failures) (e : CheckExecutor)
+    (port : Nat) : IO Bool := do
+  let source ← SuitePeer.boundedGatedSource (utf8 "abcd") (utf8 "efgh")
+  match ← openPrefixExchange e port source with
+  | .error error => do
+      failures.add
+        "leanin-final-response-while-sending: the ready-step route opens" (toString error)
+      pure false
+  | .ok exchange => do
+    let stepTask ← IO.asTask (runEA e (Exchange.nextEventWhileSending exchange))
+    try
+      let _ ← IO.wait source.secondEntered.result?
+      let (reported, prefixBytes) ← SuitePeer.reportPrefix port prefixResponsePath
+      let bound ← failures.eq
+        "leanin-final-response-while-sending: the ready-step peer report names its own path"
+        prefixResponsePath reported
+      let exact ← failures.eq
+        "leanin-final-response-while-sending: the ready-step peer reads exactly the prefix bytes"
+        source.firstSize prefixBytes
+      let beforeRelease ← IO.hasFinished stepTask
+      IO.Promise.resolve () source.release
+      let _ ← IO.wait source.secondReturned.result?
+      let pullsSettled ← source.pulls.get
+      let endedSettled ← source.ended.isResolved
+      let settled ← failures.that
+        "leanin-final-response-while-sending: the admitted second source job settles with the pull count still two and the source unexhausted"
+        s!"source ended {endedSettled}, pulls {pullsSettled}"
+        (pullsSettled == 2 && !endedSettled)
+      let callbackAfterHead ← IO.hasFinished stepTask
+      let head ← sendingHead failures
+        "leanin-final-response-while-sending: the ready-step step returns a response head"
+        (← IO.wait stepTask)
+      let delivered := head.isSome
+      let status ←
+        match head with
+        | some response =>
+            failures.eq
+              "leanin-final-response-while-sending: the ready-step status" 200 response.status.code
+        | none => pure false
+      let pullsAtHead ← source.pulls.get
+      let endedAtHead ← source.ended.isResolved
+      let thenOk ← failures.that
+        "leanin-final-response-while-sending: the public head arrives before the source end resolves with the pull count still two"
+        s!"head delivered {delivered}, source ended {endedAtHead}, pulls {pullsAtHead}, step finished before the callback release {beforeRelease}, callback observed after the step {callbackAfterHead}"
+        (delivered && !endedAtHead && pullsAtHead == 2)
+      closeExchange failures
+        "leanin-final-response-while-sending: the ready-step exchange closes" e exchange
+      pure (bound && exact && status && settled && thenOk)
+    finally
+      IO.Promise.resolve () source.release
+
+/-- Subcase three: the parsed response tail after the head is exactly one data piece reading
+`hello`, then one trailer section carrying `X-Trailer: yes`, then the terminal `none`, with no
+further event. -/
+private def responseTailSubcase (failures : Failures) (e : CheckExecutor)
+    (port : Nat) : IO Bool := do
+  match Header.of? "X-Trailer" "yes" with
+  | .error error => do
+      failures.add "leanin-final-response-while-sending: expected trailer" (reprStr error)
+      pure false
+  | .ok expected => do
+    let source ← SuitePeer.boundedGatedSource (utf8 "abcd") (utf8 "efgh")
+    match ← openPrefixExchange e port source with
+    | .error error => do
+        failures.add
+          "leanin-final-response-while-sending: the tail route opens" (toString error)
+        pure false
+    | .ok exchange => do
+      let stepTask ← IO.asTask (runEA e (Exchange.nextEventWhileSending exchange))
+      try
+        let _ ← IO.wait source.secondEntered.result?
+        let (reported, prefixBytes) ← SuitePeer.reportPrefix port prefixResponsePath
+        let bound ← failures.eq
+          "leanin-final-response-while-sending: the tail peer report names its own path"
+          prefixResponsePath reported
+        let exact ← failures.eq
+          "leanin-final-response-while-sending: the tail peer reads exactly the prefix bytes"
+          source.firstSize prefixBytes
+        let head ← sendingHead failures
+          "leanin-final-response-while-sending: the tail step returns a response head"
+          (← IO.wait stepTask)
+        let delivered ← failures.true
+          "leanin-final-response-while-sending: the tail step returns the final 200 head"
+          head.isSome
+        let status ←
+          match head with
+          | some response =>
+              failures.eq
+                "leanin-final-response-while-sending: the tail status" 200 response.status.code
+          | none => pure false
+        let inFlight ← failures.true
+          "leanin-final-response-while-sending: the second source pull is still gated at the tail head"
+          (!(← source.secondReturned.isResolved))
+        IO.Promise.resolve () source.release
+        let _ ← IO.wait source.secondReturned.result?
+        let tailOk ←
+          match ← drainSending e exchange #[] 32 with
+          | .error error => do
+              failures.add
+                "leanin-final-response-while-sending: the response stream completes"
+                (toString error)
+              pure false
+          | .ok events =>
+              match events.toList with
+              | [.piece (.data bytes), .piece (.trailers fields)] => do
+                  let body ← failures.eqBytes
+                    "leanin-final-response-while-sending: the tail body is exactly hello"
+                    (utf8 "hello") bytes
+                  let oneSection ← failures.eq
+                    "leanin-final-response-while-sending: the tail is one trailer section"
+                    1 fields.size
+                  let trailer ← failures.eqHeaders
+                    "leanin-final-response-while-sending: the trailer section is exactly X-Trailer: yes"
+                    #[expected] fields
+                  pure (body && oneSection && trailer)
+              | _ => do
+                  failures.add
+                    "leanin-final-response-while-sending: the tail is one data piece then one matching trailer section"
+                    s!"got {events.size} events"
+                  pure false
+        let noEvent ←
+          match ← runEA e (Exchange.nextEventWhileSending exchange) with
+          | .ok none => pure true
+          | .error (.sendFailed _) => pure true
+          | .error error => do
+              failures.add
+                "leanin-final-response-while-sending: no exchange event follows the terminal none"
+                (toString error)
+              pure false
+          | .ok (some _) => do
+              failures.add
+                "leanin-final-response-while-sending: no exchange event follows the terminal none"
+                "another event arrived"
+              pure false
+        closeExchange failures
+          "leanin-final-response-while-sending: the tail exchange closes" e exchange
+        pure (bound && exact && delivered && status && inFlight && tailOk && noEvent)
+      finally
+        IO.Promise.resolve () source.release
+
+/-- Subcase four: after completion, exactly one typed `sendFailed` refusal follows, then both
+public pull routes report the terminal `none`, with no added source pull. -/
+private def abandonedRefusalSubcase (failures : Failures) (e : CheckExecutor)
+    (port : Nat) : IO Bool := do
+  let source ← SuitePeer.boundedGatedSource (utf8 "abcd") (utf8 "efgh")
+  match ← openPrefixExchange e port source with
+  | .error error => do
+      failures.add
+        "leanin-final-response-while-sending: the refusal route opens" (toString error)
+      pure false
+  | .ok exchange => do
+    let stepTask ← IO.asTask (runEA e (Exchange.nextEventWhileSending exchange))
+    try
+      let _ ← IO.wait source.secondEntered.result?
+      let (reported, prefixBytes) ← SuitePeer.reportPrefix port prefixResponsePath
+      let bound ← failures.eq
+        "leanin-final-response-while-sending: the refusal peer report names its own path"
+        prefixResponsePath reported
+      let exact ← failures.eq
+        "leanin-final-response-while-sending: the refusal peer reads exactly the prefix bytes"
+        source.firstSize prefixBytes
+      let head ← sendingHead failures
+        "leanin-final-response-while-sending: the refusal step returns a response head"
+        (← IO.wait stepTask)
+      let delivered ← failures.true
+        "leanin-final-response-while-sending: the refusal step returns the final 200 head"
+        head.isSome
+      let status ←
+        match head with
+        | some response =>
+            failures.eq
+              "leanin-final-response-while-sending: the refusal status" 200 response.status.code
+        | none => pure false
+      IO.Promise.resolve () source.release
+      let _ ← IO.wait source.secondReturned.result?
+      let completed ←
+        match ← drainSending e exchange #[] 32 with
+        | .error error => do
+            failures.add
+              "leanin-final-response-while-sending: the refusal response stream completes"
+              (toString error)
+            pure false
+        | .ok _ => pure true
+      let refused ←
+        match ← runEA e (Exchange.nextEventWhileSending exchange) with
+        | .error (.sendFailed _) => pure true
+        | .error error => do
+            failures.add
+              "leanin-final-response-while-sending: the first pull after completion is the typed send refusal"
+              s!"expected a send failure, got {repr error}"
+            pure false
+        | .ok _ => do
+            failures.add
+              "leanin-final-response-while-sending: the first pull after completion is the typed send refusal"
+              "an event or end arrived instead"
+            pure false
+      let terminalNext ←
+        match ← runEA e (Exchange.nextEvent exchange) with
+        | .ok none => pure true
+        | .error error => do
+            failures.add
+              "leanin-final-response-while-sending: the pull after the refusal is terminal"
+              (toString error)
+            pure false
+        | .ok (some _) => do
+            failures.add
+              "leanin-final-response-while-sending: the pull after the refusal is terminal"
+              "another event arrived"
+            pure false
+      let terminalAgain ←
+        match ← runEA e (Exchange.nextEventWhileSending exchange) with
+        | .ok none => pure true
+        | .error error => do
+            failures.add
+              "leanin-final-response-while-sending: later pulls stay terminal" (toString error)
+            pure false
+        | .ok (some _) => do
+            failures.add
+              "leanin-final-response-while-sending: later pulls stay terminal"
+              "another event arrived"
+            pure false
+      let pulls ← source.pulls.get
+      let stable ← failures.eq
+        "leanin-final-response-while-sending: no further source pull after completion" 2 pulls
+      let notAdopted ← failures.true
+        "leanin-final-response-while-sending: the released remainder is never adopted"
+        (!(← source.ended.isResolved))
+      closeExchange failures
+        "leanin-final-response-while-sending: the refusal exchange closes" e exchange
+      pure (bound && exact && delivered && status && completed && refused && terminalNext
+        && terminalAgain && stable && notAdopted)
+    finally
+      IO.Promise.resolve () source.release
+
+/-- The public sending route returns a final response head that arrives while the request-body
+source is still being sent: the head is delivered beside an in-flight second pull, the released
+callback starts no later pull or write, the parsed tail is the tracked `hello` body followed by
+exactly one matching trailer section and the terminal `none`, and completion is followed by one
+typed `sendFailed` refusal and then terminal pulls from both routes. -/
+def finalResponseWhileSendingCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+  runCase "leanin-final-response-while-sending" fun failures => do
+    let inFlight ← inFlightHeadSubcase failures e port
+    let readyStep ← readyStepHeadSubcase failures e port
+    let tail ← responseTailSubcase failures e port
+    let refusal ← abandonedRefusalSubcase failures e port
+    pure (inFlight && readyStep && tail && refusal)
+
 def run (e : CheckExecutor) (port : Nat) : IO Bool := do
   let mut ok := true
   ok := (← fixedCase e port) && ok
@@ -761,6 +1143,7 @@ def run (e : CheckExecutor) (port : Nat) : IO Bool := do
   ok := (← earlyHeadWriteFailureCase e port) && ok
   ok := (← closeBeforeBodyPullCase e port) && ok
   ok := (← preSourceStopCase e port) && ok
+  ok := (← finalResponseWhileSendingCase e port) && ok
   pure ok
 
 end SuiteLeanin

@@ -8,7 +8,12 @@
   source-backed request body is still unpulled and the peer's typed write failure on a later pull,
   an `Exchange.close` that ends the handle without pulling the deferred body while the peer
   observes the carrier close, a stop signalled after the head that reaches no source effect and no
-  request-body byte, and one authorised real-clock deadline against `/stall`. The guarded
+  request-body byte, and one authorised real-clock deadline against `/stall`. A final-response
+  case drives `nextEventWhileSending` against a peer that reads a bounded request-body prefix and
+  answers before the gated second pull is released, then checks the one typed refusal the
+  abandoned source is owed and the peer's half-close snapshot of any body byte written beyond the
+  prefix; a positive control leaves a known suffix queued and proves that snapshot reports it. The
+  guarded
   `std-connect` case is the exception: it drives the deterministic carrier-setup seam with fake
   resolution, connect, clock and wait selectors, so it uses no peer and reads no wall time. No case
   asserts elapsed time except the deadline's hard ten-second ceiling.
@@ -977,6 +982,268 @@ def preSourceStopCase (port : Nat) : IO Bool :=
               pure false
     pure (controlOk && targetOk)
 
+/-! ## A final response delivered while the request body source is still being sent -/
+
+/-- The tracked peer route that reads exactly a bounded request-body prefix, then sends the
+tracked chunked response with its body and trailer and leaves the connection open and unread. -/
+private def prefixResponsePath : String := "/prefix-response"
+
+/-- Drain the response stream up to and including its completion. A typed failure is returned as
+an error; a terminal end before completion is returned as the events seen so far. -/
+private partial def drainToComplete (stream : Exchange) (events : Array Event) (fuel : Nat) :
+    IO (Except Error (Array Event)) := do
+  if fuel == 0 then
+    pure (.ok events)
+  else
+    match ← nextEvent stream with
+    | .error error => pure (.error error)
+    | .ok none => pure (.ok events)
+    | .ok (some .complete) => pure (.ok (events.push .complete))
+    | .ok (some event) => drainToComplete stream (events.push event) (fuel - 1)
+
+/-- Advance the phase of a final-response tail check. Phase `0` accepts body events until the one
+matching trailer; phase `1` accepts the one completion; phase `2` accepts nothing further. Any
+other pairing is recorded as phase `3` and stays violated. -/
+private def advanceResponseTail (expected : Array Header) (phase : Nat) (event : Event) : Nat :=
+  match phase, event with
+  | 0, .body _ => 0
+  | 0, .trailers fields => if fields == expected then 1 else 3
+  | 1, .complete => 2
+  | _, _ => 3
+
+/-- Whether the events after the response head are exactly zero or more body events, then one
+trailer event whose fields are `expected`, then one completion event, with no head, no second
+trailer or completion, no body after the trailer, and nothing after completion. -/
+private def responseTailOrdered (events : Array Event) (expected : Array Header) : Bool :=
+  events.foldl (advanceResponseTail expected) 0 == 2
+
+/-- The outcome this case exists for: the final response head is delivered while the request body
+source still has a piece to supply. `delivered` says a head was observed; `exhausted` says the
+source had already reported its end when that head was observed. -/
+private def responseBeforeSourceExhaustion (failures : Failures) (delivered exhausted : Bool) :
+    IO Bool :=
+  failures.true
+    "std-final-response-while-sending: the final response is delivered while the request body source is unexhausted"
+    (delivered && !exhausted)
+
+/-- A body source that supplies the given pieces in order, declaring their exact total so the
+route writes them as raw request-body bytes rather than as chunk framing. -/
+private def pieceBodySource (pieces : Array ByteArray) : Http.BodySource :=
+  { length := some (pieces.foldl (fun total piece => total + piece.size) 0)
+    openReader := do
+      let cursor ← IO.mkRef 0
+      pure { next := do
+        let index ← cursor.get
+        match pieces[index]? with
+        | some piece => do
+            cursor.set (index + 1)
+            pure (.piece piece)
+        | none => pure .end } }
+
+/-- The queued-byte detector's positive control: the client writes the bounded prefix and then a
+known suffix, reads the response, and closes its write side. The peer's half-close snapshot must
+report the known suffix as queued, so a snapshot that always read zero could not satisfy it. -/
+def prefixQueueDetectorCase (port : Nat) : IO Bool :=
+  runCase "std-prefix-queue-detector" fun failures => do
+    let firstPiece := "abcd".toUTF8
+    let knownSuffix := "efgh".toUTF8
+    let request : Request :=
+      { method := .post
+        url := urlFor port prefixResponsePath
+        bodySource := some (pieceBodySource #[firstPiece, knownSuffix]) }
+    match ← exchange {} request with
+    | .error error => do
+        failures.add "std-prefix-queue-detector: the route completes" (toString error)
+        pure false
+    | .ok exchange => do
+        let (reported, prefixBytes) ← SuitePeer.reportPrefix port prefixResponsePath
+        let bound ← failures.eq
+          "std-prefix-queue-detector: the peer report names its own path"
+          prefixResponsePath reported
+        let prefixOk ← failures.eq
+          "std-prefix-queue-detector: the peer reads exactly the prefix bytes"
+          firstPiece.size prefixBytes
+        let drained ←
+          match ← drainToComplete exchange #[] 32 with
+          | .error error => do
+              failures.add "std-prefix-queue-detector: the response stream completes"
+                (toString error)
+              pure false
+          | .ok events =>
+              failures.true "std-prefix-queue-detector: completion" (lastIsComplete events)
+        let _ ← Exchange.close exchange
+        let (queueReported, queuePrefix, queuedBytes) ←
+          SuitePeer.reportPrefixQueue port prefixResponsePath
+        let queueBound ← failures.eq
+          "std-prefix-queue-detector: the queue report names its own path"
+          prefixResponsePath queueReported
+        let queuePrefixOk ← failures.eq
+          "std-prefix-queue-detector: the queue report sees the prefix bytes"
+          firstPiece.size queuePrefix
+        let detector ← failures.eq
+          "std-prefix-queue-detector: the detector reports the known suffix as queued"
+          knownSuffix.size queuedBytes
+        pure (bound && prefixOk && drained && queueBound && queuePrefixOk && detector)
+
+/-- STD4: `nextEventWhileSending` returns the complete final response head while a gated second
+request-body pull is still in flight; the peer read exactly the first piece as its bounded prefix
+and reported that path; releasing the gate returns the rest piece without it ever reaching the
+peer; the remaining response stream arrives, then exactly one typed `sendFailed` for the
+abandoned source, and later pulls are terminal. The peer's half-close snapshot reports no body
+byte queued beyond the prefix, and a positive control leaves a known suffix queued and proves the
+same snapshot reports it. -/
+def finalResponseWhileSendingCase (port : Nat) : IO Bool :=
+  runCase "std-final-response-while-sending" fun failures => do
+    let firstPiece := "abcd".toUTF8
+    let restPiece := "efgh".toUTF8
+    let source ← SuitePeer.boundedGatedSource firstPiece restPiece
+    let request : Request :=
+      { method := .post
+        url := urlFor port prefixResponsePath
+        bodySource := some source.source }
+    match ← openExchange {} request with
+    | .error error => do
+        failures.add "std-final-response-while-sending: the route opens" (toString error)
+        pure false
+    | .ok exchange => do
+        let stepTask ← IO.asTask (nextEventWhileSending exchange)
+        try
+          let _ ← IO.wait source.secondEntered.result?
+          let (reported, prefixBytes) ← SuitePeer.reportPrefix port prefixResponsePath
+          let bound ← failures.eq
+            "std-final-response-while-sending: the peer report names its own path"
+            prefixResponsePath reported
+          let exact ← failures.eq
+            "std-final-response-while-sending: the peer reads exactly the prefix bytes"
+            source.firstSize prefixBytes
+          let stepOutcome ← IO.wait stepTask
+          let first ←
+            match stepOutcome with
+            | .error error => throw error
+            | .ok result => pure result
+          let (delivered, exhausted, status) ←
+            match first with
+            | .ok (some (.head head)) => do
+                let status ← failures.eq
+                  "std-final-response-while-sending: status" 200 head.status.code
+                pure (true, ← source.ended.isResolved, status)
+            | .error error => do
+                failures.add
+                  "std-final-response-while-sending: the step returns a response head"
+                  (toString error)
+                pure (false, ← source.ended.isResolved, false)
+            | .ok none => do
+                failures.add
+                  "std-final-response-while-sending: the step returns a response head"
+                  "the exchange ended without a head"
+                pure (false, ← source.ended.isResolved, false)
+            | .ok (some _) => do
+                failures.add
+                  "std-final-response-while-sending: the step returns a response head"
+                  "a non-head event arrived first"
+                pure (false, ← source.ended.isResolved, false)
+          let gated ← failures.true
+            "std-final-response-while-sending: the second source pull is still gated when the head arrives"
+            (!(← source.secondReturned.isResolved))
+          let pullCount ← source.pulls.get
+          let two ← failures.eq
+            "std-final-response-while-sending: the source was pulled twice when the head arrives"
+            2 pullCount
+          let before ← responseBeforeSourceExhaustion failures delivered exhausted
+          IO.Promise.resolve () source.release
+          let _ ← IO.wait source.secondReturned.result?
+          let drained ←
+            match ← drainToComplete exchange #[] 32 with
+            | .error error => do
+                failures.add "std-final-response-while-sending: the response stream completes"
+                  (toString error)
+                pure false
+            | .ok events => do
+                match Header.of? "X-Trailer" "yes" with
+                | .error error => do
+                    failures.add "std-final-response-while-sending: expected trailer"
+                      (reprStr error)
+                    pure false
+                | .ok expected => do
+                    let body ← failures.eqBytes "std-final-response-while-sending: body"
+                      "hello".toUTF8 (bodyBytes events)
+                    let trailer ←
+                      match trailersOf? events with
+                      | some fields =>
+                          failures.eqHeaders
+                            "std-final-response-while-sending: trailer fields" #[expected] fields
+                      | none => do
+                          failures.add "std-final-response-while-sending: trailer fields"
+                            "no trailer event arrived"
+                          pure false
+                    let complete ← failures.true
+                      "std-final-response-while-sending: completion" (lastIsComplete events)
+                    let ordered ← failures.true
+                      "std-final-response-while-sending: the response tail is body* then exactly one matching trailer then exactly one completion"
+                      (responseTailOrdered events #[expected])
+                    pure (body && trailer && complete && ordered)
+          let refused ←
+            match ← nextEventWhileSending exchange with
+            | .error (.sendFailed _) => pure true
+            | .error error => do
+                failures.add
+                  "std-final-response-while-sending: the first pull after completion is the typed send refusal"
+                  s!"expected a send failure, got {repr error}"
+                pure false
+            | .ok _ => do
+                failures.add
+                  "std-final-response-while-sending: the first pull after completion is the typed send refusal"
+                  "an event or end arrived instead"
+                pure false
+          let terminal ←
+            match ← nextEvent exchange with
+            | .ok none => pure true
+            | .error error => do
+                failures.add
+                  "std-final-response-while-sending: the next pull after the refusal is terminal"
+                  (toString error)
+                pure false
+            | .ok (some _) => do
+                failures.add
+                  "std-final-response-while-sending: the next pull after the refusal is terminal"
+                  "another event arrived"
+                pure false
+          let terminalAgain ←
+            match ← nextEventWhileSending exchange with
+            | .ok none => pure true
+            | .error error => do
+                failures.add "std-final-response-while-sending: later pulls stay terminal"
+                  (toString error)
+                pure false
+            | .ok (some _) => do
+                failures.add "std-final-response-while-sending: later pulls stay terminal"
+                  "another event arrived"
+                pure false
+          let pullsAfter ← source.pulls.get
+          let stable ← failures.eq
+            "std-final-response-while-sending: no further source pull after the response"
+            pullCount pullsAfter
+          let notAdopted ← failures.true
+            "std-final-response-while-sending: the released remainder is never adopted"
+            (!(← source.ended.isResolved))
+          let _ ← Exchange.close exchange
+          let (queueReported, queuePrefix, queuedBytes) ←
+            SuitePeer.reportPrefixQueue port prefixResponsePath
+          let queueBound ← failures.eq
+            "std-final-response-while-sending: the queue report names its own path"
+            prefixResponsePath queueReported
+          let queuePrefixOk ← failures.eq
+            "std-final-response-while-sending: the queue report sees the prefix bytes"
+            source.firstSize queuePrefix
+          let noQueued ← failures.eq
+            "std-final-response-while-sending: no request-body byte beyond the prefix reaches the peer"
+            0 queuedBytes
+          pure (bound && exact && status && gated && two && before && drained && refused
+            && terminal && terminalAgain && stable && notAdopted && queueBound && queuePrefixOk
+            && noQueued)
+        finally
+          IO.Promise.resolve () source.release
+
 def run (port : Nat) : IO Bool := do
   let mut ok := true
   ok := (← fixedCase port) && ok
@@ -990,6 +1257,8 @@ def run (port : Nat) : IO Bool := do
   ok := (← earlyHeadWriteFailureCase port) && ok
   ok := (← closeBeforeBodyPullCase port) && ok
   ok := (← preSourceStopCase port) && ok
+  ok := (← prefixQueueDetectorCase port) && ok
+  ok := (← finalResponseWhileSendingCase port) && ok
   pure ok
 
 end SuiteStd

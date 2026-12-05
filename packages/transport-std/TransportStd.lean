@@ -18,6 +18,15 @@ delivered head. It is for a peer that answers before the request body is complet
 waits for the body blocks the head pull until the exchange deadline or cancellation fires.
 `exchange` remains the whole-request route.
 
+`TransportStd.Exchange.nextEventWhileSending` is an additive pull for an `openExchange` handle. It
+advances deferred source writes while reading response events. If a final response arrives before
+the source is exhausted, no later source pull or transport write is started; an already-running
+source callback may finish, but its result is discarded, and an already-issued native write cannot
+be preempted. The complete
+response stream remains available. After `.complete`, one later pull from either
+`nextEvent` or `nextEventWhileSending` reports the abandoned source's typed `Error.sendFailed`;
+subsequent pulls return `.ok none`.
+
 `TransportStd.Exchange.close` ends an exchange without another pull: it discards an unwritten
 deferred request body without pulling it, releases the carrier through the same best-effort
 teardown completion uses, and makes every later `nextEvent` return `none`. It is idempotent and
