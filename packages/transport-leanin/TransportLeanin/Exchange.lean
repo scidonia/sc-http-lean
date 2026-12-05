@@ -47,6 +47,7 @@
   starts one closing-mode exchange.
 -/
 import LeanIn.Net.Tcp
+import LeanIn.Runtime.Blocking
 import LeanIn.Task.Error
 import Std.Sync.Mutex
 import Tls
@@ -1089,6 +1090,30 @@ private def nextBodyRead (reader : Http.BodyReader) : IO (Except Error Http.Body
   catch e =>
     pure (.error (.sendFailed s!"reading the request body source: {e}"))
 
+/-- Refuse a fixed-length piece that would carry more bytes than the declared count. -/
+private def checkFixedPiece (written declared : Nat) (size : Nat) : EA Unit := do
+  if written + size > declared then
+    throw (.sendFailed
+      s!"the request body source supplied more than its declared {declared} bytes")
+  else
+    pure ()
+
+/-- Refuse a fixed-length source that ended short of its declared byte count. -/
+private def checkFixedEnd (written declared : Nat) : EA Unit := do
+  if written == declared then
+    pure ()
+  else
+    throw (.sendFailed
+      s!"the request body source ended after {written} of {declared} declared bytes")
+
+/-- Write one nonempty piece of an unknown-length source as its own wire chunk, with the CRLF that
+closes it. -/
+private def writeChunkedPiece (link : Link) (controls : Controls) (bytes : ByteArray) :
+    EA Unit := do
+  link.write controls (Http.Engine.chunkSizeLine bytes.size)
+  link.write controls bytes
+  link.write controls crlf
+
 /-- Write a known-length source raw, one pulled piece at a time. The running total is checked
 before each piece, so the carrier never carries more bytes than `Content-Length` promised, and
 the source's end is checked against the declared count, so a short source fails instead of leaving
@@ -1097,21 +1122,14 @@ private partial def writeFixedBodySource (link : Link) (controls : Controls)
     (reader : Http.BodyReader) (declared written : Nat) : EA Unit := do
   match ← liftIO (nextBodyRead reader) with
   | .error error => throw error
-  | .ok .end =>
-      if written == declared then
-        pure ()
-      else
-        throw (.sendFailed
-          s!"the request body source ended after {written} of {declared} declared bytes")
+  | .ok .end => checkFixedEnd written declared
   | .ok (.error detail) =>
       throw (.sendFailed s!"the request body source failed: {detail}")
   | .ok (.piece bytes) =>
       if bytes.isEmpty then
         writeFixedBodySource link controls reader declared written
-      else if written + bytes.size > declared then
-        throw (.sendFailed
-          s!"the request body source supplied more than its declared {declared} bytes")
       else do
+        checkFixedPiece written declared bytes.size
         link.write controls bytes
         writeFixedBodySource link controls reader declared (written + bytes.size)
 
@@ -1128,9 +1146,7 @@ private partial def writeChunkedBodySource (link : Link) (controls : Controls)
       if bytes.isEmpty then
         writeChunkedBodySource link controls reader
       else do
-        link.write controls (Http.Engine.chunkSizeLine bytes.size)
-        link.write controls bytes
-        link.write controls crlf
+        writeChunkedPiece link controls bytes
         writeChunkedBodySource link controls reader
 
 /-- Open the source and write it under the framing its declared length selects. -/
@@ -1419,14 +1435,168 @@ inductive ExchangeEvent where
   /-- One body piece, the trailer section included. -/
   | piece (piece : Http.StreamPiece)
 
+/-- What one request-body source action on the pool produced. The typed failure rides in the
+`Except` channel, so a refused source and a completed step share one handle. -/
+private inductive SendStep where
+  /-- The source opened its reader. -/
+  | opened (reader : Http.BodyReader)
+  /-- The source supplied one piece. -/
+  | piece (bytes : ByteArray)
+  /-- The source reported its end. -/
+  | ended
+
+/-- A source action running on the pool, with the stop handle that interrupts a response read when
+that action is ready. The two are created together and the handle is never reused, so a read can
+only ever arm a handle for the step that is still outstanding. -/
+private structure SendStepState where
+  task : LeanIn.Task.Task (Except Error SendStep)
+  stop : LeanIn.Task.Task Unit
+  /-- The pool job's admission: `some true` once its source step is admitted for execution, `some false`
+  when it observed the caller's stop and skipped the callback. An admitted callback body may begin
+  after the response head is observed; the source step was already in flight. -/
+  admission : IO.Ref (Option Bool)
+  /-- Resolved after `admission` is written, so the carrier waits for the handshake without
+  polling. -/
+  admissionSignal : IO.Promise (Except IO.Error Unit)
+
+/-- The concurrent-send state of one exchange.
+
+The request-body source's `openReader` and `next` are blocking `IO` callbacks, and this adapter
+must keep reading the response while one of them is in flight. They therefore run on the pool's own
+thread, one action at a time, and the exchange reads their results without blocking. The pool is
+private to this exchange and created lazily, so an exchange that never uses
+`Exchange.nextEventWhileSending` starts no worker; its `hooks` are private too, so the caller's own
+`Controls.hooks` registry is written only by the carrier step.
+
+The session owns the whole request-body rendering: the source until it is opened, the opened
+reader, the running total against a declared length, the step on the pool, and the stop handle of
+the response read currently armed. No field is written by a pool thread; the pool only runs the
+callbacks, so every carrier read and write stays on the exchange's own pump. -/
+private structure SendSession where
+  pool : LeanIn.Runtime.BlockingPool
+  hooks : LeanIn.Runtime.Hooks
+  source : Http.BodySource
+  reader : IO.Ref (Option Http.BodyReader)
+  /-- The declared request-body length; `none` selects chunked transfer coding. -/
+  declared : Option Nat
+  written : IO.Ref Nat
+  step : IO.Ref (Option SendStepState)
+  /-- The stop handle the exchange-scoped caller-stop watcher cancels while a read is armed, or
+  `none` when no read is reading beside the source. -/
+  activeStop : IO.Ref (Option (LeanIn.Task.Task Unit))
+  /-- The exchange's one caller-stop watcher, kept so it can be cancelled when the source side
+  ends; `none` once retired. -/
+  stopWatcher : IO.Ref (Option (LeanIn.Task.Task Unit))
+  /-- The source reported its end. -/
+  ended : IO.Ref Bool
+
+/-- A stop handle that is not the caller's: this exchange resolves its cell to interrupt one read
+when the source side has work waiting, which leaves the caller's own stop handle untouched. -/
+private def freshStop : IO (LeanIn.Task.Task Unit) := do
+  let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let token ← LeanIn.Task.Cancel.new
+  pure { cell, token }
+
+/-- Open the source on the pool, keeping its failure typed. -/
+private def openStep (source : Http.BodySource) : IO (Except Error SendStep) := do
+  match ← openBodySource source with
+  | .ok reader => pure (.ok (.opened reader))
+  | .error error => pure (.error error)
+
+/-- Pull one observation from the source on the pool, keeping its failure typed. -/
+private def pullStep (reader : Http.BodyReader) : IO (Except Error SendStep) := do
+  match ← nextBodyRead reader with
+  | .ok (.piece bytes) => pure (.ok (.piece bytes))
+  | .ok .end => pure (.ok .ended)
+  | .ok (.error detail) =>
+      pure (.error (.sendFailed s!"the request body source failed: {detail}"))
+  | .error error => pure (.error error)
+
+/-- Submit one source action to the pool and return its handle. The action runs on a pool thread,
+so a blocked callback never occupies the carrier; its completion is delivered through the runtime's
+shared route. `spawnBlockingE`'s own channel reports only a refused submission, mapped here to the
+adapter's typed send failure.
+
+The job announces its admission from the pool thread before it invokes the source callback, deciding
+from state the carrier has already published: the exchange's terminal flag, then the caller's own
+stop token, then the abandoned flag. A set flag or token skips the callback and reports a typed
+result — the exchange ending, the caller's cancellation, or the abandoned source — so the carrier
+observes that outcome without a source effect. The caller token is the one the caller and the
+exchange-scoped watcher use; the step's own fresh token stays the `Link.read` interruption handle
+and is never consulted here. An admitted job is a callback already in flight and cannot be
+preempted; the pump awaits admission before reading the response, so a later head cannot admit
+another step, and any result from an already-admitted step is discarded if the head wins. The pool
+serves a queued job even after `shutdown`, which is why admission is decided inside the job. -/
+private def spawnSendStep (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
+    (callerToken : LeanIn.Task.Cancel) (terminal : IO.Ref Bool) (abandoned : IO.Ref Bool)
+    (admission : IO.Ref (Option Bool))
+    (admissionSignal : IO.Promise (Except IO.Error Unit))
+    (action : IO (Except Error SendStep)) : EA (LeanIn.Task.Task (Except Error SendStep)) :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn ⟨fun k ctx => do
+    let announce (entered : Bool) : IO Unit := do
+      admission.set (some entered)
+      IO.Promise.resolve (.ok ()) admissionSignal
+    try
+      let job : IO (Except Error SendStep) := do
+        if ← terminal.get then do
+          announce false
+          pure (.error (.sendFailed "the exchange ended before the request body source started"))
+        else if ← BaseIO.toIO (LeanIn.Task.Cancel.isSet callerToken) then do
+          announce false
+          pure (.error (.protocolFailed .cancelled))
+        else if ← abandoned.get then do
+          announce false
+          pure (.error (.sendFailed "the request body source was abandoned before it started"))
+        else do
+          announce true
+          action
+      (LeanIn.Runtime.spawnBlockingE pool hooks job).step
+        (fun result ctx' => k (match result with
+          | .ok value => value
+          | .error error => .error (.sendFailed
+              s!"submitting the request body source: {error}")) ctx') ctx
+    catch error =>
+      announce false
+      k (.error (.sendFailed s!"submitting the request body source: {error}")) ctx⟩)
+
+/-- Resolve `stop` once `watched` completes. The watcher is a computation of its own, so the
+resolution uses its own step's route rather than a captured one. -/
+private def wakeOn {α : Type} (watched : LeanIn.Task.Task α)
+    (stop : LeanIn.Task.Task Unit) : EA Unit := do
+  let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (do
+    let _ ← LeanIn.Task.Async.await watched
+    let push ← LeanIn.Task.Async.push
+    LeanIn.Task.Task.cancel stop push ()))
+  pure ()
+
+/-- Resolve a read's stop handle from the carrier step, through its own route. `recv?` reports the
+stop winner without consuming anything, so a read armed with an already-resolved handle returns
+without waiting for the peer. -/
+private def resolveStop (stop : LeanIn.Task.Task Unit) : EA Unit := do
+  let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
+  liftIO (LeanIn.Task.Task.cancel stop push ())
+
+/-- Cancel the exchange's caller-stop watcher. Its cell is resolved by the task layer and its token
+is set, so a caller stop that arrives later is delivered as an item `Item.fire` skips; the
+registration it leaves in that stop's cell is the stock `Join` waiter the task layer clears when the
+stop resolves. Called once; a second call finds no handle. -/
+private def retireStopWatcher (session : SendSession) : EA Unit := do
+  match ← liftIO session.stopWatcher.get with
+  | none => pure ()
+  | some watcher =>
+      liftIO (session.stopWatcher.set none)
+      resolveStop watcher
+
 /-- A pull handle for one exchange started by `openExchange`. The rendered request head has been
 written and the handle is returned before the response head is read and before a source-backed
 request body is pulled. `Exchange.nextEvent` delivers the final head first, then body pieces and
 trailers in engine order, then `none`. The pull after the head writes the deferred request body, so
 the head is observable while the source is still unpulled and a write failure ends the exchange
-with the typed error. `Exchange.close` ends the handle early without pulling that source. The
-handle runs one closing-mode exchange: completion, a terminal failure, or `close` releases the
-carrier. -/
+with the typed error. `Exchange.nextEventWhileSending` instead advances that body beside the
+response read, so a final head that arrives mid-body is returned without waiting for the source to
+finish; the response still streams in engine order, and one typed refusal follows an abandoned
+source. `Exchange.close` ends the handle early without pulling that source. The handle runs one
+closing-mode exchange: completion, a terminal failure, or `close` releases the carrier. -/
 structure Exchange where
   private mk ::
   private connection : Connection
@@ -1443,6 +1613,17 @@ structure Exchange where
   /-- Whether the final response head has been delivered. The deferred body is written only after
   this, so the head always precedes the first source pull. -/
   private headSeen : IO.Ref Bool
+  /-- The concurrent-send state, once `Exchange.nextEventWhileSending` has adopted the deferred
+  source. While it is present, both pull routes drive the response through it; after a final head is
+  observed, no further source step is admitted. -/
+  private send : IO.Ref (Option SendSession)
+  /-- The deferred source was abandoned before it reported its end, because the final response
+  arrived first. No further source step is admitted and no later request-body write is started; any
+  already-admitted result is discarded. -/
+  private sourceAbandoned : IO.Ref Bool
+  /-- The response completed after an abandoned source; exactly one later pull reports the typed
+  `Error.sendFailed`. -/
+  private refusalPending : IO.Ref Bool
 
 /-- Adopt one engine transition for the exchange through the shared carrier rule. -/
 private def Exchange.adopt (exchange : Exchange) (transition : Http.Engine.Transition) :
@@ -1470,45 +1651,393 @@ private def Exchange.releaseQuietly (exchange : Exchange) : EA (Option Error) :=
   else
     pure none
 
-/-- One pull of the exchange. A response head here is the final head; a switching response ends
-the HTTP exchange and this handle has no takeover, so a later pull refuses it. Each pull first
-refuses a boundary that has already reached the exchange's absolute deadline. -/
+/-- What one queued engine action decided for a pull. -/
+private inductive ActionStep where
+  /-- No queued action is pending; the pull must read the carrier. -/
+  | none
+  /-- One action was consumed without deciding this pull. -/
+  | consumed
+  /-- One action was consumed and this pull reports this outcome: an event, or `none` after
+  completion. -/
+  | emit (result : Option ExchangeEvent)
+
+/-- Consume one queued engine action. This is the one place an action becomes an `ExchangeEvent`,
+so the ordinary and sending pulls cannot diverge in the response stream or in its terminal
+handling. A final response head abandons an unfinished source: it admits no additional source step,
+starts no later request-body write, and discards any result from an already-admitted step. A source
+whose end step was already consumed is not an abandonment. -/
+private def Exchange.takeAction (exchange : Exchange) : EA ActionStep := do
+  let pending ← liftIO exchange.pending.get
+  match pending[0]? with
+  | none => pure .none
+  | some action =>
+      liftIO (exchange.pending.set (pending.extract 1 pending.size))
+      match action with
+      | .responseHead head =>
+          liftIO (noteHeadReuse exchange.connection head)
+          liftIO (exchange.headSeen.set true)
+          match ← liftIO exchange.send.get with
+          | some session =>
+              if !(← liftIO exchange.sourceAbandoned.get) && !(← liftIO session.ended.get) then do
+                liftIO (exchange.sourceAbandoned.set true)
+                liftIO (session.pool.shutdown)
+                retireStopWatcher session
+          | none => pure ()
+          pure (.emit (some (.head {
+            version := head.version, status := head.status, headers := head.headers })))
+      | .bodyChunk bytes =>
+          if bytes.isEmpty then
+            pure .consumed
+          else
+            pure (.emit (some (.piece (.data bytes))))
+      | .trailers fields => pure (.emit (some (.piece (.trailers fields))))
+      | .complete =>
+          exchange.finish
+          if ← liftIO exchange.sourceAbandoned.get then
+            liftIO (exchange.refusalPending.set true)
+          pure (.emit none)
+      | .switchProtocols _ =>
+          throw (.receiveFailed
+            "the response switched protocols; the exchange handle has no takeover")
+      | .fail failure => throw (.protocolFailed failure)
+      | .writeRequestHead _ | .writeRequestBody _ | .writeRequestBodySource _ =>
+          throw (.sendFailed "the engine emitted a request-write action after the request start")
+
+/-- Consume queued actions until one decides the pull. The absolute deadline is refused before
+each action, so a piece the engine or the TLS session buffered earlier is not delivered past the
+instant. -/
+private partial def Exchange.takeQueuedEvent (exchange : Exchange) :
+    EA (Option (Option ExchangeEvent)) := do
+  requireBeforeDeadline exchange.controls
+  match ← exchange.takeAction with
+  | .emit result => pure (some result)
+  | .consumed => exchange.takeQueuedEvent
+  | .none => pure none
+
+/-- One pull of the ordinary route. A response head here is the final head; a switching response
+ends the HTTP exchange and this handle has no takeover, so a later pull refuses it. -/
 private partial def Exchange.pull (exchange : Exchange) :
     EA (Option ExchangeEvent) := do
   if ← liftIO exchange.terminal.get then
     pure none
-  else do
-    requireBeforeDeadline exchange.controls
-    let pending ← liftIO exchange.pending.get
-    match pending[0]? with
-    | some action =>
-        liftIO (exchange.pending.set (pending.extract 1 pending.size))
-        match action with
-        | .responseHead head =>
-            liftIO (noteHeadReuse exchange.connection head)
-            liftIO (exchange.headSeen.set true)
-            pure (some (.head {
-              version := head.version, status := head.status, headers := head.headers }))
-        | .bodyChunk bytes =>
-            if bytes.isEmpty then Exchange.pull exchange else pure (some (.piece (.data bytes)))
-        | .trailers fields => pure (some (.piece (.trailers fields)))
-        | .complete =>
-            exchange.finish
-            pure none
-        | .switchProtocols _ =>
-            throw (.receiveFailed
-              "the response switched protocols; the exchange handle has no takeover")
-        | .fail failure => throw (.protocolFailed failure)
-        | .writeRequestHead _ | .writeRequestBody _ | .writeRequestBodySource _ =>
-            throw (.sendFailed "the engine emitted a request-write action after the request start")
+  else
+    match ← exchange.takeQueuedEvent with
+    | some result => pure result
     | none =>
         let state ← liftIO exchange.engine.get
         let observation ← exchange.connection.link.read exchange.controls ()
         liftIO (exchange.adopt (Http.Engine.step state observation.toEngineInput))
-        Exchange.pull exchange
+        exchange.pull
 
-/-- Deliver the next increment of an early exchange: the final response head first, then body
-pieces and trailers, then `none` after completion.
+/-- Wind down: the pump admits no further source step, discards any already-resolved result, retires
+the caller-stop watcher, and tells the pool to stop without waiting. A job admitted before shutdown
+may still invoke or finish its callback on the pool thread; its result is discarded and cannot lead
+to another write. -/
+private def Exchange.endSending (exchange : Exchange) : EA Unit := do
+  match ← liftIO exchange.send.get with
+  | none => pure ()
+  | some session =>
+      liftIO (exchange.sourceAbandoned.set true)
+      liftIO (session.pool.shutdown)
+      retireStopWatcher session
+
+/-- Adopt a deferred source for concurrent sending: create this exchange's private pool, hooks,
+and step state. Nothing is started here, so the first source effect is ordered after the pull's
+deadline and stop checks. -/
+private def Exchange.adoptSend (exchange : Exchange) (source : Http.BodySource) :
+    EA SendSession := do
+  let pool ← liftIO (LeanIn.Runtime.BlockingPool.new 1)
+  let hooks ← liftIO LeanIn.Runtime.Hooks.new
+  let reader ← liftIO (IO.mkRef (none : Option Http.BodyReader))
+  let written ← liftIO (IO.mkRef 0)
+  let step ← liftIO (IO.mkRef (none : Option SendStepState))
+  let activeStop ← liftIO (IO.mkRef (none : Option (LeanIn.Task.Task Unit)))
+  let stopWatcher ← liftIO (IO.mkRef (none : Option (LeanIn.Task.Task Unit)))
+  let ended ← liftIO (IO.mkRef false)
+  let session : SendSession :=
+    { pool, hooks, source, reader, declared := source.length, written, step, activeStop,
+      stopWatcher, ended }
+  liftIO (exchange.send.set (some session))
+  pure session
+
+/-- Watch the caller's stop once for the whole exchange. While a read is armed beside the source,
+a cancelled caller stop resolves that read's own stop handle, so a stop does not wait for the next
+source step. A stop that arrives while no read is armed is observed by the pump's boundary check;
+the re-check in `Exchange.readBesideSource` closes the gap between storing the handle and this
+watcher reading it. The handle is kept in the session so the watcher can be retired when the
+source side ends, rather than staying parked on a caller stop that may never arrive. -/
+private def Exchange.startStopWatcher (exchange : Exchange) (session : SendSession) : EA Unit := do
+  let callerStop := exchange.controls.stop
+  let watcher ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (do
+    let _ ← LeanIn.Task.Async.await callerStop
+    let push ← LeanIn.Task.Async.push
+    match ← session.activeStop.get with
+    | some stop => LeanIn.Task.Task.cancel stop push ()
+    | none => pure ()))
+  liftIO (session.stopWatcher.set (some watcher))
+
+/-- Start the next source action on the pool: the source is opened first, then the opened reader
+is pulled. The step's stop handle is created with it and resolved by a watcher on that step, so a
+response read is interrupted exactly when this step has work waiting; the handle is never reused,
+so a resolution can only name the step that was actually outstanding. -/
+private def Exchange.startSourceStep (exchange : Exchange) (session : SendSession) : EA Unit := do
+  let stop ← liftIO freshStop
+  let admission ← liftIO (IO.mkRef (none : Option Bool))
+  let admissionSignal ←
+    liftIO (IO.Promise.new (α := Except IO.Error Unit))
+  let action : IO (Except Error SendStep) ←
+    match ← liftIO session.reader.get with
+    | some reader => pure (pullStep reader)
+    | none => pure (openStep session.source)
+  let task ← spawnSendStep session.pool session.hooks exchange.controls.stop.token
+    exchange.terminal exchange.sourceAbandoned admission admissionSignal action
+  liftIO (session.step.set (some { task, stop, admission, admissionSignal }))
+  wakeOn task stop
+
+/-- Write one source step's result on the carrier. The framing and its checks are the deferred
+write's own helpers, so a piece reaches the wire exactly as the sequential route renders it. Every
+write here runs with no read outstanding, so a TLS session is never called from two directions at
+once. -/
+private def Exchange.consumeSend (exchange : Exchange) (session : SendSession)
+    (result : Except Error SendStep) : EA Unit := do
+  match result with
+  | .error error => throw error
+  | .ok (.opened reader) =>
+      liftIO (session.reader.set (some reader))
+  | .ok (.piece bytes) =>
+      if bytes.isEmpty then
+        pure ()
+      else do
+        match session.declared with
+        | some declared =>
+            let written ← liftIO session.written.get
+            checkFixedPiece written declared bytes.size
+            exchange.connection.link.write exchange.controls bytes
+            liftIO (session.written.set (written + bytes.size))
+        | none => writeChunkedPiece exchange.connection.link exchange.controls bytes
+  | .ok .ended =>
+      match session.declared with
+      | some declared =>
+          let written ← liftIO session.written.get
+          checkFixedEnd written declared
+      | none => exchange.connection.link.write exchange.controls Http.Engine.chunkTerminator
+      liftIO (session.ended.set true)
+      liftIO (session.pool.shutdown)
+      retireStopWatcher session
+
+/-- Read the response with no source step in flight: the source has ended or was abandoned, so
+the ordinary carrier read and the caller's own controls apply. -/
+private def Exchange.readResponseOnly (exchange : Exchange) : EA Unit := do
+  let state ← liftIO exchange.engine.get
+  let observation ← exchange.connection.link.read exchange.controls ()
+  liftIO (exchange.adopt (Http.Engine.step state observation.toEngineInput))
+
+/-- Wait for a source step's admission signal through the leaf seam, mapping its channel onto this
+adapter's. The pool job resolves it from its own thread, so the carrier parks without blocking. -/
+private def waitAdmission (hooks : LeanIn.Runtime.Hooks)
+    (signal : IO.Promise (Except IO.Error Unit)) : EA Unit :=
+  ⟨fun k ctx => (LeanIn.Runtime.awaitPromiseE hooks signal).step
+    (fun result ctx' => k (match result with
+      | .ok () => .ok ()
+      | .error error => .error (.sendFailed
+          s!"the request body source admission failed: {error}")) ctx') ctx⟩
+
+/-- Whether the step's pool job admitted the callback. The recorded state is read first, so an
+already-admitted step costs one ref read and does not park; only an unresolved admission waits on
+the job's signal. -/
+private def Exchange.awaitAdmission (exchange : Exchange) (state : SendStepState) :
+    EA Bool := do
+  match ← liftIO state.admission.get with
+  | some admitted => pure admitted
+  | none =>
+      let _ ← waitAdmission exchange.controls.hooks state.admissionSignal
+      match ← liftIO state.admission.get with
+      | some admitted => pure admitted
+      | none => throw (.sendFailed "the request body source did not report its admission")
+
+/-- Read the response beside an unresolved source step.
+
+The job's admission is awaited first, so the read never starts for a source step that was not admitted.
+An already-admitted pull may have its user callback begin after the head is observed; if the response
+wins, its result is discarded and never written. A job that observed the caller's stop skipped the
+callback and reports cancellation here instead of a source effect; an ending exchange leaves the
+carrier untouched and an already-abandoned source is read past, while only a refused submission
+reports the step's typed send failure. The read then uses this step's own
+stop handle: it is resolved by the step's watcher when the source has work waiting, or by the
+exchange-scoped caller-stop watcher; the read itself is never cancelled, so a winning stop leaves
+the carrier's bytes buffered for the next read. A stop winner whose caller token is set is fed to
+the engine as the cancellation it is. A source winner consumed nothing: the next loop consumes the
+step and writes it. -/
+private def Exchange.readBesideSource (exchange : Exchange) (session : SendSession)
+    (state : SendStepState) : EA Unit := do
+  if ← exchange.awaitAdmission state then do
+    liftIO (session.activeStop.set (some state.stop))
+    if ← stopSet exchange.controls then
+      liftIO (session.activeStop.set none)
+      throw (.protocolFailed .cancelled)
+    let engine ← liftIO exchange.engine.get
+    let observation ← exchange.connection.link.read
+      { exchange.controls with stop := state.stop } ()
+    liftIO (session.activeStop.set none)
+    match observation with
+    | .stopped =>
+        if ← stopSet exchange.controls then
+          liftIO (exchange.adopt (Http.Engine.step engine RawRead.stopped.toEngineInput))
+        else
+          pure ()
+    | other => liftIO (exchange.adopt (Http.Engine.step engine other.toEngineInput))
+  else do
+    -- The job skipped the callback: the exchange had ended, the caller had stopped, or the source
+    -- was already abandoned. Classify that same published state in the order the job used; only a
+    -- refused submission reaches the last branch, whose typed failure is the step's own result.
+    liftIO (session.step.set none)
+    resolveStop state.stop
+    if ← liftIO exchange.terminal.get then
+      -- The exchange is over: do not touch the carrier, so a close that freed it is not raced. The
+      -- pump's next terminal check returns `none`.
+      pure ()
+    else if ← stopSet exchange.controls then
+      throw (.protocolFailed .cancelled)
+    else if ← liftIO exchange.sourceAbandoned.get then
+      exchange.readResponseOnly
+    else do
+      let result ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await state.task)
+      exchange.consumeSend session result
+
+/-- Give the response priority over an already-resolved source step.
+
+The step's stop handle is resolved synchronously first — `Task.cancel` resolves through
+`Join.resolveFirst`, so the step watcher's own resolution is the same no-op — which is why the read
+cannot wait for the peer even when that watcher has not run yet. In `ReadSlot.recv?` the readiness
+handle is listed before the stop, so an outcome the reader has already buffered wins and is
+consumed; a stop winner consumes nothing. A stop winner is arbitrated exactly as the ordinary
+beside-source read arbitrates it: a caller stop that has been signalled since the pump's entry check
+is fed to the engine as the cancellation it is and the source result is left unconsumed, while only
+a source-only stop consumes that result once.
+
+Response bytes that keep arriving are processed the same way, and because the handle stays resolved
+an empty arbitration returns at once, so the pump never parks on a source result it has observed.
+
+Queued engine actions still win first: the caller consumes them before this runs, so a final head
+already decoded abandons the source instead of this being reached. -/
+private def Exchange.arbitrateSend (exchange : Exchange) (session : SendSession)
+    (state : SendStepState) (result : Except Error SendStep) : EA Unit := do
+  resolveStop state.stop
+  let engine ← liftIO exchange.engine.get
+  match ← exchange.connection.link.read
+      { exchange.controls with stop := state.stop } () with
+  | .stopped =>
+      if ← stopSet exchange.controls then
+        liftIO (exchange.adopt (Http.Engine.step engine RawRead.stopped.toEngineInput))
+      else do
+        liftIO (session.step.set none)
+        exchange.consumeSend session result
+  | observation =>
+      liftIO (exchange.adopt (Http.Engine.step engine observation.toEngineInput))
+
+/-- Advance the exchange while the source is being sent: consume a resolved source step, or start
+the next one and read beside the unresolved one. A resolved step is given the response read first,
+so buffered head bytes win before a ready piece is written; once the source is abandoned a resolved
+step is discarded without a read or a write. -/
+private def Exchange.sendingStep (exchange : Exchange) (session : SendSession) : EA Unit := do
+  if ← stopSet exchange.controls then
+    throw (.protocolFailed .cancelled)
+  match ← liftIO session.step.get with
+  | some state =>
+      match ← liftIO (LeanIn.Task.Join.value? state.task.cell) with
+      | some result =>
+          if ← liftIO exchange.sourceAbandoned.get then
+            liftIO (session.step.set none)
+            exchange.readResponseOnly
+          else
+            exchange.arbitrateSend session state result
+      | none =>
+          if ← liftIO exchange.sourceAbandoned.get then
+            exchange.readResponseOnly
+          else
+            exchange.readBesideSource session state
+  | none =>
+      if ← liftIO exchange.sourceAbandoned.get then
+        exchange.readResponseOnly
+      else if ← liftIO session.ended.get then
+        exchange.readResponseOnly
+      else
+        Exchange.startSourceStep exchange session
+
+/-- One pull while the source is being sent. Queued response actions are delivered first, so a
+final head already decoded wins before another source piece could be written. -/
+private partial def Exchange.sendingPull (exchange : Exchange) : EA (Option ExchangeEvent) := do
+  match ← liftIO exchange.send.get with
+  | none => exchange.pull
+  | some session =>
+      if ← liftIO exchange.terminal.get then
+        pure none
+      else
+        match ← exchange.takeQueuedEvent with
+        | some result => pure result
+        | none => do
+            exchange.sendingStep session
+            exchange.sendingPull
+
+/-- One pull of an early exchange, shared by both routes.
+
+The first pull reads the response, so the final head arrives before a deferred request body source
+is touched. On the ordinary route, the first pull after the head writes that source and reports its
+failure, or the wire write's failure, once as the typed error. On the sending route, the source is
+opened on the exchange's own pool and its pieces are written beside the response read; once such a
+session exists, both routes drive the response through it without another source effect.
+
+A final head observed while a source is being sent abandons it: no further source step is admitted,
+and no subsequent request-body write is started. An already-admitted pull may begin executing its
+callback after the head; its result is discarded. The response streams on. When that response
+completes, exactly one later pull from either route reports
+`Error.sendFailed`; every later pull is terminal. A typed failure replaces every later pull. -/
+private def Exchange.pullEvent (exchange : Exchange) (whileSending : Bool) :
+    EA (Option ExchangeEvent) := do
+  if ← liftIO exchange.refusalPending.get then
+    liftIO (exchange.refusalPending.set false)
+    throw (.sendFailed "the request body source was abandoned when the response arrived")
+  try
+    if ← liftIO exchange.terminal.get then
+      pure none
+    else if whileSending then
+      match ← liftIO exchange.send.get with
+      | some _ => exchange.sendingPull
+      | none =>
+          match ← liftIO exchange.deferredBody.get with
+          | some source =>
+              liftIO (exchange.deferredBody.set none)
+              if ← liftIO exchange.headSeen.get then
+                -- A final head delivered before this step already won the race, so the source is
+                -- abandoned without ever being opened or pulled.
+                liftIO (exchange.sourceAbandoned.set true)
+                exchange.pull
+              else do
+                let session ← exchange.adoptSend source
+                exchange.startStopWatcher session
+                exchange.sendingPull
+          | none => exchange.pull
+    else
+      match ← liftIO exchange.send.get with
+      | some _ => exchange.sendingPull
+      | none =>
+          if ← liftIO exchange.headSeen.get then
+            match ← liftIO exchange.deferredBody.get with
+            | some source =>
+                requireBeforeSource exchange.controls
+                liftIO (exchange.deferredBody.set none)
+                writeBodySource exchange.connection.link exchange.controls source
+            | none => pure ()
+          exchange.pull
+  catch error =>
+    liftIO (exchange.terminal.set true)
+    exchange.endSending
+    match ← exchange.releaseQuietly with
+    | some cleanup => throw (releaseFailure error cleanup)
+    | none => throw error
+
+/-- Deliver the next increment of an early exchange on the ordinary route: the final response head
+first, then body pieces and trailers, then `none` after completion.
 
 The first pull reads the response, so the head arrives before a deferred request body source is
 touched. The first pull after the head writes that source and reports its failure, or the wire
@@ -1520,31 +2049,45 @@ so a callback already running is not preempted.
 
 `Exchange.close` ends the handle without another pull: it discards an unwritten deferred source and
 releases the carrier through the exchange's single-close reservation. -/
-def Exchange.nextEvent (exchange : Exchange) : EA (Option ExchangeEvent) := do
-  try
-    if ← liftIO exchange.headSeen.get then
-      match ← liftIO exchange.deferredBody.get with
-      | some source =>
-          requireBeforeSource exchange.controls
-          liftIO (exchange.deferredBody.set none)
-          writeBodySource exchange.connection.link exchange.controls source
-      | none => pure ()
-    Exchange.pull exchange
-  catch error =>
-    liftIO (exchange.terminal.set true)
-    match ← exchange.releaseQuietly with
-    | some cleanup => throw (releaseFailure error cleanup)
-    | none => throw error
+def Exchange.nextEvent (exchange : Exchange) : EA (Option ExchangeEvent) :=
+  Exchange.pullEvent exchange false
+
+/-- Deliver the next increment of an early exchange while advancing the deferred request body
+beside the response read. This is the additive early-response route for a peer that can answer
+before the whole request body has been sent.
+
+Each source step is admitted on the private pool before the corresponding response read, so a blocked
+`openReader` or `next` does not occupy the carrier. Every returned piece is written on the carrier.
+Once a final head is observed, no further source step is admitted and no later request-body chunk is
+written. An already-admitted pull may begin executing its user callback after the head; its result is
+discarded and never written. The response head, body pieces, and trailer section
+are then delivered in engine order; after completion, the next pull from either route reports one
+typed `Error.sendFailed` for the abandoned source, and every later pull is `none`.
+
+The pool is private to the exchange and created only when this route first adopts the deferred
+source; `Exchange.close` and a terminal failure wind it down without waiting for a callback that is
+already running. With no deferred source this pulls the response exactly like `Exchange.nextEvent`.
+
+The pump performs every carrier read and write itself and keeps at most one carrier operation in
+flight, so a TLS session is never called concurrently from two directions. A response read beside
+the source is interrupted only through the non-consuming readiness stop: that read consumes
+nothing, and the carrier's bytes stay buffered for the next read. -/
+def Exchange.nextEventWhileSending (exchange : Exchange) : EA (Option ExchangeEvent) :=
+  Exchange.pullEvent exchange true
 
 /-- Close the exchange without another pull. The handle becomes terminal, queued events and an
-unwritten deferred request body are discarded — the source is never opened or pulled — and the
-exchange's carrier claim is ended under the carrier's single-close reservation. Idempotent: every
-close after the first finds the carrier closing or closed and reports success, and a failed release
-stays retryable. A release failure is reported as the carrier's own `ConnectionError`. -/
+unwritten deferred request body are discarded — the source is never opened or pulled — and a
+concurrent-send session is wound down, discarding a callback that is still running rather than
+waiting for it. The exchange's carrier claim is ended under the carrier's single-close
+reservation. Idempotent: every close after the first finds the carrier closing or closed and
+reports success, and a failed release stays retryable. A release failure is reported as the
+carrier's own `ConnectionError`. -/
 def Exchange.close (exchange : Exchange) : EA (Except ConnectionError Unit) := do
   liftIO (exchange.terminal.set true)
   liftIO (exchange.deferredBody.set none)
   liftIO (exchange.pending.set #[])
+  liftIO (exchange.refusalPending.set false)
+  exchange.endSending
   if ← liftIO (exchange.connection.endClaim exchange.generation) then
     try
       exchange.connection.runClose
@@ -1592,9 +2135,12 @@ private def Connection.startDeferred (connection : Connection) (request : Reques
               let terminal ← liftIO (IO.mkRef false)
               let deferredBody ← liftIO (IO.mkRef request.bodySource)
               let headSeen ← liftIO (IO.mkRef false)
+              let send ← liftIO (IO.mkRef (none : Option SendSession))
+              let sourceAbandoned ← liftIO (IO.mkRef false)
+              let refusalPending ← liftIO (IO.mkRef false)
               pure (.ok {
                 connection, controls, generation, engine, pending, terminal,
-                deferredBody, headSeen })
+                deferredBody, headSeen, send, sourceAbandoned, refusalPending })
 
 /-- Open one exchange and return its pull handle before the response head is read and before the
 request body source is first pulled. The rendered request head is written before this returns; a

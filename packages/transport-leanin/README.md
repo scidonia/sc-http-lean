@@ -26,6 +26,7 @@ check executable needs. LeanIn is the `v0.6.1` release, which contains `LeanIn.N
 | `openExchange : Config → Request → Controls → Task.EAsync Error Exchange` | Resolve and connect the request's authority, write the request head, and return a pull handle before a source-backed request body is first pulled. The first `Exchange.nextEvent` reads the response head; the next pull writes the body and reports a write failure. For peers that answer before the request body completes. |
 | `ExchangeEvent` | `.head Http.StreamResponse` or `.piece Http.StreamPiece`. |
 | `Exchange.nextEvent : Exchange → Task.EAsync Error (Option ExchangeEvent)` | Pull the final head first, then body pieces and trailers; `none` after completion. |
+| `Exchange.nextEventWhileSending : Exchange → Task.EAsync Error (Option ExchangeEvent)` | Admit request-body source steps while reading the response. Once the final head is observed, no further source step is admitted and no later request-body chunk is written. An already-admitted pull is in flight even if its callback begins executing after the head; its result is discarded. One typed `.sendFailed` follows response completion for an abandoned source, then later pulls return `none`. |
 | `Exchange.close : Exchange → Task.EAsync Error (Except ConnectionError Unit)` | End the handle early: discard an unwritten deferred request body without pulling it, close the carrier, and make later `nextEvent` calls return `none`. Idempotent. |
 | `Stream.response : Http.StreamResponse` | The final head, available before any body byte. |
 | `Stream.read? : Stream → Task.EAsync Error (Option Http.StreamPiece)` | Pull one body chunk or the trailer section; `none` after completion. |
@@ -55,6 +56,15 @@ parameter. The handle runs one closing-mode exchange, so completion, a terminal 
 unwritten deferred source without pulling it, closes the carrier, and makes later
 `Exchange.nextEvent` calls return `none`; it is idempotent. This route is additive: `openStream`
 still writes the whole request before it returns at the head.
+
+`Exchange.nextEventWhileSending` admits each deferred-body source step before arming its response
+read. Once a final head is observed, no further source step is admitted and no later request-body
+chunk is written. An already-admitted pull is in flight even if its user callback begins executing
+after the head; its result is discarded and never written. Ready-step ordering is not covered by a
+deterministic test; an already-admitted callback may begin after the final head, but its result is
+discarded and not written. The response body and trailers continue
+in engine order; after completion, one later pull reports the typed `.sendFailed`, then later pulls
+return `none`.
 
 Every carrier read runs on the caller's `Controls.hooks` and `Controls.clock` through
 `LeanIn.Net.Tcp.recv?`, which reads at most 65536 bytes per call. Its bound is the caller's relative
