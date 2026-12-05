@@ -83,6 +83,11 @@ zero.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build http-session-check && lake exe http-session-check'
   ```
+- The HTTP/2-only entrypoint is `tests/suite/H2Check.lean` as the `http-h2-check`
+  executable; it runs only the one-stream HTTP/2 cases:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build http-h2-check && lake exe http-h2-check'
+  ```
 - The `http-contract` executable declared in the root `lakefile.lean` (root module `Main`,
   `srcDir := "tests/suite"`) is not the suite entry point: the root package does not depend on
   the adapter packages, so that target cannot link them. The suite is the `http-suite` executable

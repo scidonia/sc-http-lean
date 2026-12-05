@@ -20,12 +20,23 @@
     ordered-dynamic-table    insert `x-ordered` incrementally, then reference dynamic index 62
     goaway                   send GOAWAY with error code 8 and last-stream identifier 1
     interleaved-ping         fragment a 200 head, send PING, then the CONTINUATION
+
+  The TLS modes take the certificate and key after the mode. The peer completes a verified
+  handshake, prints `ALPN <protocol>` (or `ALPN none`), and then behaves as its mode names:
+    tls-h2-response          select h2 and serve a 200 head, `hello` body and `x-tail: done`
+    tls-h2-close             select h2 and wait for the client to close, then report the octet
+                             count it received
+    tls-h3                   select h3 and wait for the client
+    tls-h1                   select http/1.1 and serve the fixed HTTP/1.1 200 response
+    tls-no-alpn              select no protocol and serve the fixed HTTP/1.1 200 response
 -/
 import Http.H2
+import TransportStd
 import SuiteReport
 import Peer
 
 open SuiteReport
+open Http
 
 namespace SuiteH2
 
@@ -107,7 +118,8 @@ structure PeerBuild where
   tempDir : System.FilePath
 
 /-- Compile the tracked peer into a fresh temporary directory. The compiler convention is the
-suite's: `cc -O2 -std=c11 -Wall -Wextra -pthread`. -/
+suite's: `cc -O2 -std=c11 -Wall -Wextra -pthread`, with the OpenSSL libraries the TLS modes
+link. -/
 def buildPeer (fixturesDir : System.FilePath) : IO PeerBuild := do
   let tempDir ← IO.FS.createTempDir
   let executable := tempDir / "h2-peer"
@@ -117,7 +129,7 @@ def buildPeer (fixturesDir : System.FilePath) : IO PeerBuild := do
       IO.Process.output {
         cmd := "cc"
         args := #["-O2", "-std=c11", "-Wall", "-Wextra", "-pthread",
-          "-o", executable.toString, source.toString] }
+          "-o", executable.toString, source.toString, "-lssl", "-lcrypto"] }
     catch error => do
       SuitePeer.throwAfterCleanup
         s!"cc could not be started for the H2 fixture peer: {error}"
@@ -128,27 +140,36 @@ def buildPeer (fixturesDir : System.FilePath) : IO PeerBuild := do
       (SuitePeer.removeTemp tempDir)
   pure { executable, tempDir }
 
-/-- One running peer instance: its loopback port and the action that kills and reaps it. -/
+/-- One running peer instance: its loopback port, its next structured report line, and the
+action that kills and reaps it. Only the TLS modes print a report after `PORT`. -/
 structure PeerInstance where
   port : Nat
+  /-- The peer's next line after `PORT`: `ALPN <protocol>`, `CLOSED <octets>`, or an error. -/
+  reportLine : IO String
   stop : IO Unit
 
 /-- Start one peer instance in `mode` and return its loopback port. The peer prints exactly
-`PORT <n>`; any other line, or a zero port, is a setup failure. -/
-def startPeer (build : PeerBuild) (mode : String) : IO PeerInstance := do
+`PORT <n>`; any other line, or a zero port, is a setup failure. A TLS mode takes the certificate
+and key paths as its two further arguments. -/
+def startPeer (build : PeerBuild) (mode : String)
+    (tls : Option (String × String) := none) : IO PeerInstance := do
+  let extra := match tls with
+    | some (certificate, key) => #[certificate, key]
+    | none => #[]
   let child ←
     try
       IO.Process.spawn {
         cmd := build.executable.toString
-        args := #[mode]
+        args := #[mode] ++ extra
         stdin := .null
         stdout := .piped
         stderr := .null }
     catch error =>
       throw (IO.userError s!"the H2 fixture peer could not be started: {error}")
+  let stdout := child.stdout
   let line ←
     try
-      SuitePeer.readLineFrom child.stdout 128
+      SuitePeer.readLineFrom stdout 128
     catch error => do
       try SuitePeer.stopChild child catch _ => pure ()
       throw (IO.userError s!"reading the H2 peer readiness line failed: {error}")
@@ -163,16 +184,25 @@ def startPeer (build : PeerBuild) (mode : String) : IO PeerInstance := do
     if port == 0 then do
       try SuitePeer.stopChild child catch _ => pure ()
       throw (IO.userError s!"the H2 fixture peer reported port zero: {reprStr text}")
-    pure { port, stop := SuitePeer.stopChild child }
+    else pure ()
+    pure { port := port, reportLine := (do pure ((← SuitePeer.readLineFrom stdout 128).trimAscii.toString)), stop := SuitePeer.stopChild child }
   | none => do
     try SuitePeer.stopChild child catch _ => pure ()
     throw (IO.userError
       s!"the H2 fixture peer printed {reprStr text} instead of a port line")
 
 /-- Serve one exchange against a fresh peer instance and always stop it. -/
-def withPeer (build : PeerBuild) (mode : String) (body : Nat → IO Bool) : IO Bool := do
-  let peer ← startPeer build mode
+def withPeer (build : PeerBuild) (mode : String) (body : Nat → IO Bool)
+    (tls : Option (String × String) := none) : IO Bool := do
+  let peer ← startPeer build mode tls
   SuitePeer.withCleanup (body peer.port) #[("H2 fixture peer", peer.stop)]
+
+/-- Serve one verified TLS exchange against a fresh peer instance, handing the case the peer's
+report line so it can bind the negotiated protocol to its own exchange. -/
+def withTlsPeer (build : PeerBuild) (mode : String) (certificate key : String)
+    (body : Nat → IO String → IO Bool) : IO Bool := do
+  let peer ← startPeer build mode (some (certificate, key))
+  SuitePeer.withCleanup (body peer.port peer.reportLine) #[("H2 TLS fixture peer", peer.stop)]
 
 /-- A carrier over an already-connected loopback socket. `recording`, when present, receives
 the octets the exchange writes before they are forwarded, so a case can decode what the caller
@@ -676,6 +706,249 @@ def oversizedHeaderCase : IO Bool :=
     | none => pure ()
     pure ok
 
+/-- The absolute path of a dedicated test asset under `fixtures/h2`. -/
+def tlsAsset (fixturesDir : System.FilePath) (name : String) : String :=
+  (fixturesDir / name).toString
+
+/-- The verified TLS configuration a case uses: the dedicated test CA, and the ALPN offer. -/
+def tlsConfig (fixturesDir : System.FilePath) (alpn : Array String) :
+    TransportStd.Config :=
+  { tlsCaFile := some (tlsAsset fixturesDir "ca.crt"), tlsAlpn := alpn }
+
+/-- A GET naming the test certificate's `localhost` authority on the peer's loopback port. -/
+def tlsRequestFor (port : Nat) (path : String := "/") : Http.Request :=
+  { method := .get
+    url := { scheme := "https", host := "localhost", port := some port, path } }
+
+/-- Every event the one-shot exchange delivers, up to completion or a typed failure. -/
+partial def collectEvents (exchange : TransportStd.Exchange)
+    (events : Array TransportStd.Event) (fuel : Nat) :
+    IO (Except TransportStd.Error (Array TransportStd.Event)) := do
+  if fuel == 0 then
+    pure (.ok events)
+  else
+    match ← TransportStd.nextEvent exchange with
+    | .error error => pure (.error error)
+    | .ok none => pure (.ok events)
+    | .ok (some event) => collectEvents exchange (events.push event) (fuel - 1)
+
+/-- The response head among the delivered events. -/
+def headOf? (events : Array TransportStd.Event) : Option Http.Wire.ResponseHead :=
+  events.findSome? fun event =>
+    match event with
+    | .head head => some head
+    | _ => none
+
+/-- The body bytes across the delivered chunks. -/
+def bodyBytesOf (events : Array TransportStd.Event) : ByteArray :=
+  events.foldl (fun accumulated event =>
+    match event with
+    | .body bytes => accumulated ++ bytes
+    | _ => accumulated) .empty
+
+/-- The trailer section among the delivered events. -/
+def trailersOf? (events : Array TransportStd.Event) : Option (Array Http.Header) :=
+  events.findSome? fun event =>
+    match event with
+    | .trailers fields => some fields
+    | _ => none
+
+/-- Whether the last delivered event is the completion event. -/
+def lastIsComplete (events : Array TransportStd.Event) : Bool :=
+  match events[events.size - 1]? with
+  | some .complete => true
+  | _ => false
+
+/-- Record the delivered response of an HTTP/1.1 exchange: a `200` head, the fixed `hello`
+body, and completion. -/
+def expectHttp1Hello (failures : Failures) (label : String)
+    (events : Array TransportStd.Event) : IO Bool := do
+  let mut ok := true
+  let head? := headOf? events
+  ok := (← failures.true s!"{label}: the response head arrives" head?.isSome) && ok
+  match head? with
+  | some head => do
+    ok := (← failures.eq s!"{label}: the response version"
+      ({ major := 1, minor := some 1 } : Http.Version) head.version) && ok
+    ok := (← failures.eq s!"{label}: the response status" (some 200)
+      (some head.status.code)) && ok
+  | none => pure ()
+  ok := (← failures.eqBytes s!"{label}: the response body" "hello".toUTF8
+    (bodyBytesOf events)) && ok
+  ok := (← failures.true s!"{label}: the exchange completes"
+    (lastIsComplete events)) && ok
+  pure ok
+
+/-- C1/C2: the one-shot `https` route negotiates `h2` with the verified loopback peer and
+delivers the peer's fixed parsed response, while the peer's own `ALPN h2` report binds the
+selection to that same exchange. -/
+def tlsH2ResponseCase (build : PeerBuild) (fixturesDir : System.FilePath) : IO Bool :=
+  runCase "h2-tls-one-shot-response" fun failures => do
+    withTlsPeer build "tls-h2-response" (tlsAsset fixturesDir "server.crt")
+        (tlsAsset fixturesDir "server.key") fun port reportLine => do
+      let mut ok := true
+      match ← TransportStd.exchange (tlsConfig fixturesDir #["h2"])
+          (tlsRequestFor port "/h2") with
+      | .error error => do
+        failures.add "the negotiated h2 exchange" (toString error)
+        ok := false
+      | .ok stream => do
+        let collected ← collectEvents stream #[] 1000
+        let _ ← stream.close
+        match collected with
+        | .error error => do
+          failures.add "the negotiated h2 exchange" (toString error)
+          ok := false
+        | .ok events => do
+          let head? := headOf? events
+          ok := (← failures.true "the response head arrives" head?.isSome) && ok
+          match head? with
+          | some head => do
+            ok := (← failures.eq "the response protocol version"
+              ({ major := 2, minor := none } : Http.Version) head.version) && ok
+            ok := (← failures.eq "the response status" (some 200)
+              (some head.status.code)) && ok
+          | none => pure ()
+          ok := (← failures.eqBytes "the response body" "hello".toUTF8
+            (bodyBytesOf events)) && ok
+          ok := (← failures.eqHeaders "the response trailers"
+            #[Http.Header.ofValid "x-tail" "done" (by decide)]
+            ((trailersOf? events).getD #[])) && ok
+          ok := (← failures.true "the exchange completes" (lastIsComplete events)) && ok
+      -- The peer reports the protocol it selected for this exchange's one connection.
+      ok := (← failures.eq "the peer's ALPN report" "ALPN h2" (← reportLine)) && ok
+      pure ok
+
+/-- C3/C4: a peer that selects an offered but unsupported protocol still produces the typed
+refusal, in the same focused run as the successful h2 case above. -/
+def tlsUnsupportedAlpnCase (build : PeerBuild) (fixturesDir : System.FilePath) : IO Bool :=
+  runCase "h2-tls-unsupported-alpn" fun failures => do
+    withTlsPeer build "tls-h3" (tlsAsset fixturesDir "server.crt")
+        (tlsAsset fixturesDir "server.key") fun port reportLine => do
+      let mut ok := true
+      match ← TransportStd.exchange (tlsConfig fixturesDir #["h3"])
+          (tlsRequestFor port "/h3") with
+      | .error error =>
+        ok := (← failures.eq "the unsupported ALPN refusal"
+          (.alpnMismatch "h3") error) && ok
+      | .ok stream => do
+        let _ ← stream.close
+        failures.add "the unsupported ALPN refusal"
+          "the exchange started instead of refusing the selection"
+        ok := false
+      ok := (← failures.eq "the peer's ALPN report" "ALPN h3" (← reportLine)) && ok
+      pure ok
+
+/-- C5: with the default ALPN offer empty, a verified TLS peer that selects no protocol keeps
+the existing HTTP/1.1 exchange. -/
+def tlsDefaultAlpnCase (build : PeerBuild) (fixturesDir : System.FilePath) : IO Bool :=
+  runCase "h2-tls-default-alpn-http1" fun failures => do
+    withTlsPeer build "tls-no-alpn" (tlsAsset fixturesDir "server.crt")
+        (tlsAsset fixturesDir "server.key") fun port reportLine => do
+      let mut ok := true
+      ok := (← failures.eq "the default ALPN offer"
+        (#[] : Array String) ({} : TransportStd.Config).tlsAlpn) && ok
+      match ← TransportStd.exchange (tlsConfig fixturesDir #[])
+          (tlsRequestFor port "/default") with
+      | .error error => do
+        failures.add "the default-offer HTTP/1.1 exchange" (toString error)
+        ok := false
+      | .ok stream => do
+        let collected ← collectEvents stream #[] 1000
+        let _ ← stream.close
+        match collected with
+        | .error error => do
+          failures.add "the default-offer HTTP/1.1 exchange" (toString error)
+          ok := false
+        | .ok events =>
+          ok := (← expectHttp1Hello failures "the default-offer exchange" events) && ok
+      ok := (← failures.eq "the peer's ALPN report" "ALPN none" (← reportLine)) && ok
+      pure ok
+
+/-- C5: an explicit `http/1.1` offer keeps the existing HTTP/1.1 exchange. -/
+def tlsExplicitHttp1Case (build : PeerBuild) (fixturesDir : System.FilePath) : IO Bool :=
+  runCase "h2-tls-explicit-http1" fun failures => do
+    withTlsPeer build "tls-h1" (tlsAsset fixturesDir "server.crt")
+        (tlsAsset fixturesDir "server.key") fun port reportLine => do
+      let mut ok := true
+      match ← TransportStd.exchange (tlsConfig fixturesDir #["http/1.1"])
+          (tlsRequestFor port "/h1") with
+      | .error error => do
+        failures.add "the explicit http/1.1 exchange" (toString error)
+        ok := false
+      | .ok stream => do
+        let collected ← collectEvents stream #[] 1000
+        let _ ← stream.close
+        match collected with
+        | .error error => do
+          failures.add "the explicit http/1.1 exchange" (toString error)
+          ok := false
+        | .ok events =>
+          ok := (← expectHttp1Hello failures "the explicit-http1 exchange" events) && ok
+      ok := (← failures.eq "the peer's ALPN report" "ALPN http/1.1" (← reportLine)) && ok
+      pure ok
+
+/-- C5: `openExchange` keeps refusing a negotiated `h2` selection, because the early-head route
+cannot hand the carrier to the one-stream HTTP/2 exchange. -/
+def tlsOpenExchangeRefusalCase (build : PeerBuild) (fixturesDir : System.FilePath) :
+    IO Bool :=
+  runCase "h2-tls-open-exchange-refusal" fun failures => do
+    withTlsPeer build "tls-h2-close" (tlsAsset fixturesDir "server.crt")
+        (tlsAsset fixturesDir "server.key") fun port reportLine => do
+      let mut ok := true
+      match ← TransportStd.openExchange (tlsConfig fixturesDir #["h2"])
+          (tlsRequestFor port "/early") with
+      | .error error =>
+        ok := (← failures.eq "openExchange refuses negotiated h2"
+          (.alpnMismatch "h2") error) && ok
+      | .ok stream => do
+        let _ ← stream.close
+        failures.add "openExchange refuses negotiated h2"
+          "the early exchange started instead of refusing the selection"
+        ok := false
+      ok := (← failures.eq "the peer's ALPN report" "ALPN h2" (← reportLine)) && ok
+      pure ok
+
+/-- C8: a negotiated `h2` exchange with a non-empty request body surfaces the typed
+`Error.h2 (.unsupportedRequest …)` on the first pull and writes no request byte, which the peer
+reports as a close with zero application octets. -/
+def tlsBodyRefusalCase (build : PeerBuild) (fixturesDir : System.FilePath) : IO Bool :=
+  runCase "h2-tls-unsupported-request-body" fun failures => do
+    withTlsPeer build "tls-h2-close" (tlsAsset fixturesDir "server.crt")
+        (tlsAsset fixturesDir "server.key") fun port reportLine => do
+      let expected : TransportStd.Error :=
+        .h2 (.unsupportedRequest "the one-stream exchange sends no request body")
+      let request : Http.Request :=
+        { tlsRequestFor port "/body" with body := "a request body".toUTF8 }
+      let mut ok := true
+      let mut closed := false
+      -- The refusal is asserted at the same external result whichever call reports it: on the
+      -- fixed route the handle starts and its first pull refuses, while a route that cannot
+      -- start the h2 exchange refuses earlier.
+      match ← TransportStd.exchange (tlsConfig fixturesDir #["h2"]) request with
+      | .error error =>
+        ok := (← failures.eq "the mapped h2 request refusal" expected error) && ok
+      | .ok stream => do
+        match ← TransportStd.nextEvent stream with
+        | .error error =>
+          ok := (← failures.eq "the mapped h2 request refusal" expected error) && ok
+        | .ok (some _) => do
+          failures.add "the mapped h2 request refusal"
+            "the first pull delivered a response event instead of the typed refusal"
+          ok := false
+        | .ok none => do
+          failures.add "the mapped h2 request refusal"
+            "the first pull delivered no event instead of the typed refusal"
+          ok := false
+        let _ ← stream.close
+        closed := true
+      ok := (← failures.eq "the peer's ALPN report" "ALPN h2" (← reportLine)) && ok
+      if closed then
+        -- The peer observed the close itself and counted the octets the exchange sent.
+        ok := (← failures.eq "the peer observed a close with no request bytes" "CLOSED 0"
+          (← reportLine)) && ok
+      pure ok
+
 /-- Run every H2 case against one compiled peer binary. The binary's temporary directory is
 removed after the cases, and its absence is checked. -/
 def run : IO Bool := do
@@ -698,6 +971,12 @@ def run : IO Bool := do
     ok := (← continuationInterleavedPingCase build) && ok
     ok := (← bodyRefusalCase) && ok
     ok := (← oversizedHeaderCase) && ok
+    ok := (← tlsH2ResponseCase build fixturesDir) && ok
+    ok := (← tlsUnsupportedAlpnCase build fixturesDir) && ok
+    ok := (← tlsDefaultAlpnCase build fixturesDir) && ok
+    ok := (← tlsExplicitHttp1Case build fixturesDir) && ok
+    ok := (← tlsOpenExchangeRefusalCase build fixturesDir) && ok
+    ok := (← tlsBodyRefusalCase build fixturesDir) && ok
     pure ok) #[("H2 peer build directory", SuitePeer.removeTemp build.tempDir)]
   if ← System.FilePath.pathExists build.tempDir then do
     IO.println

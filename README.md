@@ -86,8 +86,10 @@ TLS session.
 - `openExchange` returns before a source-backed request body is first pulled, for peers that answer
   before the request body completes.
 - `Config` carries the engine limits, read size, exchange deadline, connect timeout, cancellation
-  handle, CA file and ALPN offer. Certificate verification cannot be disabled, and only `http/1.1`
-  (or no ALPN selection) is accepted.
+  handle, CA file and ALPN offer. Certificate verification cannot be disabled. The carrier accepts
+  `http/1.1` and, on the one-shot `exchange` route when `tlsAlpn` offers it, `h2`; a negotiated `h2`
+  is one-shot and single-stream, with no multiplexing. Every other route accepts only `http/1.1` or
+  no ALPN selection.
 - The module `TransportStd.Pool` exposes `pooledCarrier` and `pooledPool` for the shared pool.
 
 `Std.Async` has no eager close for a client socket, so the adapter's close is a best-effort TLS
