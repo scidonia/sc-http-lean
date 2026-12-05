@@ -3,7 +3,8 @@ open Lake DSL
 
 /-!
 The repository conformance suite: one executable that drives the pure HTTP engine and policy,
-and the `std` and `leanin` public routes, against the tracked loopback fixture peer.
+and the `std` and `leanin` public routes and the one-stream HTTP/2 exchange, against the
+tracked loopback fixture peers.
 
 The suite is a package of its own because the root `http` package has no dependency on the
 adapter packages, and the adapters' native externs (`sc-tls`'s OpenSSL bridge and LeanIn's
@@ -14,7 +15,9 @@ are repository files; the peer binary is compiled into a temporary directory at 
 
 package «http-suite» where
   version := v!"0.1.0"
-  description := "The HTTP conformance suite: engine, policy, and the three public routes."
+  description :=
+    "The HTTP conformance suite: engine, policy, the std and LeanIn public " ++
+    "routes, and the one-stream HTTP/2 exchange."
   license := "Apache-2.0"
   fixedToolchain := true
 
@@ -40,7 +43,7 @@ the root imports are registered here as a library; without this the executable c
 lean_lib «http-suite-modules» where
   srcDir := "."
   roots := #[`SuiteReport, `Peer, `EngineCases, `StdCases, `LeaninCases,
-    `PoolPeer, `PoolCases, `WebSocketCases]
+    `H2Cases, `PoolPeer, `PoolCases, `WebSocketCases]
 
 /-- The suite executable. `-luv` is LeanIn's libuv shim; `-lssl -lcrypto` are the OpenSSL
 libraries the shared TLS bridge wraps. The suite compiles and starts its C fixture peer itself,
