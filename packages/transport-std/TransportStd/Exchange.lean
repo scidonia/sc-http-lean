@@ -1,5 +1,8 @@
 /-
-  HTTP/1.1 exchanges over a `Std.Async` TCP client, plain or verified TLS.
+  HTTP/1.1 exchanges over a `Std.Async` TCP client, plain or verified TLS. A carrier whose verified
+  TLS session negotiated `h2` is served only by the one-shot `exchange` route, which drives the
+  existing one-stream `Http.H2.exchange` over that carrier; every other route accepts only
+  `http/1.1` or no ALPN selection, and no multiplexing or general flow control is offered.
 
   A `Connection` is one open carrier: the connected client socket and, for `https`, one verified
   TLS session. It carries one exchange at a time, and `Connection.start` writes another exchange's
@@ -11,11 +14,15 @@
   carrier for the request, runs one closing exchange over it, and closes the carrier at
   completion.
 
-  The pure `Http.Engine` owns the exchange state. This module owns the effects around it: resolve
-  the URL's authority, connect a client socket, establish a TLS session for `https`, write the
-  request actions `Engine.start` emits, then read bytes and feed them to `Engine.step` as
-  `.received`, or feed `.endOfInput` when the peer's input ends. Every action the engine emits is
-  exposed as an `Event`, in order.
+  The pure `Http.Engine` owns the exchange state on every `http/1.1` carrier. This module owns the
+  effects around it: resolve the URL's authority, connect a client socket, establish a TLS session
+  for `https`, write the request actions `Engine.start` emits, then read bytes and feed them to
+  `Engine.step` as `.received`, or feed `.endOfInput` when the peer's input ends. Every action the
+  engine emits is exposed as an `Event`, in order. On the one-shot route's negotiated `h2` carrier
+  the module instead supplies `Http.H2.exchange` with bounded writes and reads over the same
+  verified session: the caller's first pull writes the connection preface and request, reads the
+  completed response, and returns the head. Later pulls return the accumulated response body as one
+  `Event.body` when that body is non-empty, then the trailers, then completion, one event per pull.
 
   ## TLS
 
@@ -70,6 +77,7 @@
 import Std.Async
 import Std.Sync.Mutex
 import Http.Engine
+import Http.H2
 import Http.Policy.Reuse
 import Tls
 import TransportStd.Cancel
@@ -843,6 +851,8 @@ private inductive Slot where
   | closeNote
   | takeover
   | readExchange
+  | readExchangeCount
+  | writeExchange
   | writeDeferred
   | refuseReuse
   | finishExchange
@@ -859,6 +869,8 @@ private inductive Command : Slot → Type where
   | closeNote : Command .closeNote
   | takeover : IO.Ref Http.Engine.State → ByteArray → Command .takeover
   | readExchange : Option Nat → Command .readExchange
+  | readExchangeCount : Option Nat → Nat → Command .readExchangeCount
+  | writeExchange : IO.Ref Http.Engine.State → Option Nat → ByteArray → Command .writeExchange
   | writeDeferred : IO.Ref Http.Engine.State → Option Nat → Http.BodySource →
       Command .writeDeferred
   | refuseReuse : Command .refuseReuse
@@ -880,6 +892,8 @@ private def Result : Slot → Type
   | .closeNote => IO (Option Error)
   | .takeover => IO (Option Takeover)
   | .readExchange => IO (Except Error ReadResult)
+  | .readExchangeCount => IO (Except Error (Option ByteArray))
+  | .writeExchange => IO (Except Error Unit)
   | .writeDeferred => IO (Except Error Unit)
   | .refuseReuse => IO Unit
   | .finishExchange => IO Unit
@@ -939,6 +953,11 @@ structure Exchange where
   /-- Whether the one typed send refusal for an abandoned source is still to be reported, after
   the response stream has ended. -/
   private refusalPending : IO.Ref Bool
+  /-- The request the one-stream HTTP/2 exchange still has to drive, `none` for an HTTP/1.1
+  exchange or once the HTTP/2 exchange has run. A negotiated `h2` selection on the one-shot route
+  is performed on the caller's first pull, so the handle is issued before any h2 frame is
+  written. -/
+  private h2 : Option (IO.Ref (Option Request))
 
 /-- Why the adapter could not finish closing the carrier. This is not a response failure: a
 response that completed is complete, and the close runs after its outcome is decided. -/
@@ -1209,6 +1228,9 @@ private def withHooks (connection : Connection) (modify : Hooks → Hooks) : Con
     | .closeNote => connection.run .closeNote
     | .takeover state prefetched => connection.run (.takeover state prefetched)
     | .readExchange deadlineAt => connection.run (.readExchange deadlineAt)
+    | .readExchangeCount deadlineAt count => connection.run (.readExchangeCount deadlineAt count)
+    | .writeExchange state deadlineAt bytes =>
+        connection.run (.writeExchange state deadlineAt bytes)
     | .writeDeferred state deadlineAt source => connection.run (.writeDeferred state deadlineAt source)
     | .refuseReuse => connection.run .refuseReuse
     | .finishExchange connectionMode => connection.run (.finishExchange connectionMode)
@@ -2558,15 +2580,32 @@ private def startFailure? (start : Http.Engine.Transition) : Option Http.Engine.
     | .fail failure => some failure
     | _ => none
 
+/-- The ALPN selections a carrier setup admits. A carrier that is reused for further exchanges
+admits only `http/1.1`, because every route over it carries the HTTP/1.1 engine; the one-shot
+exchange additionally admits `h2`, which it hands to the one-stream HTTP/2 exchange. -/
+private inductive AlpnAcceptance where
+  /-- Admit `http/1.1` or no selection; refuse every other selection. -/
+  | http11Only
+  /-- Admit `http/1.1`, `h2`, or no selection; refuse every other selection. -/
+  | http11OrH2
+
+/-- Whether a negotiated ALPN selection is carried under the given acceptance. -/
+private def alpnCarried (acceptance : AlpnAcceptance) (protocol : String) : Bool :=
+  match acceptance with
+  | .http11Only => protocol == "http/1.1"
+  | .http11OrH2 => protocol == "http/1.1" || protocol == "h2"
+
 /-- Open a carrier for the request's authority: resolve, connect, and, for `https`, perform the
 verified TLS handshake. Name resolution and every connect attempt share the one setup bound.
 The engine state is the sink for a deadline or cancellation signal observed before or during
 resolution, connection, or the handshake. Nothing of a request or a response is written or read
 here. Every failure before the TLS session starts is `.setup`, and every TLS session or handshake
-failure is `.tlsHandshake`. -/
+failure is `.tlsHandshake`. An ALPN selection the given acceptance refuses is `.alpnMismatch`
+and the session is freed. -/
 private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
     (request : Request) (deadlineAt setupAt : Option Nat)
-    (state : IO.Ref Http.Engine.State) : IO (Except Internal.ConnectFailure Connection.Impl) := do
+    (state : IO.Ref Http.Engine.State) (acceptance : AlpnAcceptance) :
+    IO (Except Internal.ConnectFailure Connection.Impl) := do
   let scheme := request.url.scheme.toLower
   if scheme != "http" && scheme != "https" then
     return .error ⟨.setup, .unsupportedScheme request.url.scheme⟩
@@ -2615,7 +2654,7 @@ private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
                       | .ok () => do
                           match ← Tls.Session.negotiatedAlpn session with
                           | some protocol =>
-                              if protocol == "http/1.1" then
+                              if alpnCarried acceptance protocol then
                                 pure (.ok (some session))
                               else do
                                 Tls.Session.free session
@@ -2736,6 +2775,57 @@ private def readExchangeImpl (impl : Connection.Impl) (deadlineAt : Option Nat) 
   | some session =>
       readTlsPlaintext impl.raw.socket session impl.raw.config deadlineAt impl.raw.inputEnded 4096
 
+namespace InternalTesting
+
+/-- Gate one counted carrier read by the requested count: a zero count reports an empty result
+without running `read`, and a positive count runs it with that count. Production's counted read
+runs through this seam so a check can observe the zero-count branch without a socket. This is a
+test seam, not a supported API. -/
+def readExchangeCount (count : Nat)
+    (read : Nat → IO (Except Error (Option ByteArray))) :
+    IO (Except Error (Option ByteArray)) :=
+  if count == 0 then
+    pure (.ok (some ByteArray.empty))
+  else
+    read count
+
+end InternalTesting
+
+/-- Read at most `count` plaintext octets from the exchange's transport. `none` is the carrier's
+clean end of input, and a deadline or cancellation signal is the adapter's typed failure rather
+than an engine input, because the HTTP/2 exchange does not read through the HTTP/1.1 engine. The
+count bounds the session read, so a caller's `read n` never receives more than `n` octets; a zero
+count reads nothing and reports an empty result that is not end of input. -/
+private def readExchangeCountImpl (impl : Connection.Impl) (deadlineAt : Option Nat)
+    (count : Nat) : IO (Except Error (Option ByteArray)) :=
+  InternalTesting.readExchangeCount count fun requested => do
+    let config := { impl.raw.config with recvChunkSize := UInt64.ofNat (max 1 requested) }
+    match impl.raw.tls with
+    | none =>
+        match ← receiveRaw impl.raw.socket config deadlineAt with
+        | .error error => pure (.error error)
+        | .ok (.data bytes) => pure (.ok (some bytes))
+        | .ok .endOfInput => pure (.ok none)
+        | .ok (.signal .cancel) => pure (.error .cancelled)
+        | .ok (.signal .deadline) => pure (.error .deadlineExpired)
+    | some session =>
+        match ← readTlsPlaintext impl.raw.socket session config deadlineAt impl.raw.inputEnded 4096 with
+        | .error error => pure (.error error)
+        | .ok (.data bytes) => pure (.ok (some bytes))
+        | .ok .endOfInput => pure (.ok none)
+        | .ok (.signal .cancel) => pure (.error .cancelled)
+        | .ok (.signal .deadline) => pure (.error .deadlineExpired)
+
+/-- Whether this carrier negotiated `h2`. The one-shot route reads it only to choose the HTTP/2
+exchange over the HTTP/1.1 engine; every other route refuses `h2` during setup. -/
+private def negotiatedH2 (impl : Connection.Impl) : IO Bool := do
+  match impl.raw.tls with
+  | some session =>
+      match ← Tls.Session.negotiatedAlpn session with
+      | some protocol => pure (protocol == "h2")
+      | none => pure false
+  | none => pure false
+
 /-- Write an early exchange's deferred request body: refuse a signal already set at the boundary,
 then write the source under the same carrier and deadline the exchange uses. -/
 private def writeDeferredImpl (impl : Connection.Impl) (state : IO.Ref Http.Engine.State)
@@ -2788,6 +2878,10 @@ private def dispatchConnection (impl : Connection.Impl) : Connection :=
     | .closeNote => (impl.raw.closeNote.get : IO (Option Error))
     | .takeover state prefetched => takeoverImpl impl state prefetched
     | .readExchange deadlineAt => readExchangeImpl impl deadlineAt
+    | .readExchangeCount deadlineAt count => readExchangeCountImpl impl deadlineAt count
+    | .writeExchange state deadlineAt bytes =>
+        writeTransport impl.raw.config deadlineAt impl.raw.socket impl.raw.tls state
+          impl.raw.inputEnded #[bytes]
     | .writeDeferred state deadlineAt source => writeDeferredImpl impl state deadlineAt source
     | .refuseReuse => refuseReuseImpl impl
     | .finishExchange connectionMode => finishExchangeImpl impl connectionMode
@@ -2823,7 +2917,7 @@ private def connectSetup (hooks : InternalTesting.SetupHooks) (config : Config)
       | some failure => return .error ⟨.setup, errorOfFailure failure⟩
       | none => do
           let state ← IO.mkRef start.state
-          openCarrier hooks config request deadlineAt setupAt state
+          openCarrier hooks config request deadlineAt setupAt state .http11Only
 
 /-- Open a carrier for `request`'s origin without starting an exchange. The request is rendered
 first, so an unrenderable request fails before a socket is made; the `https` handshake verifies
@@ -2864,7 +2958,7 @@ def Connection.start (connection : Connection) (request : Request)
         pending := seed.pending, upgraded := seed.upgraded, finished := seed.finished,
         deferredBody := seed.deferredBody, headSeen := seed.headSeen,
         sending := seed.sending, sourceAbandoned := seed.sourceAbandoned,
-        refusalPending := seed.refusalPending })
+        refusalPending := seed.refusalPending, h2 := none })
 
 /-- Start one exchange over the given setup hooks. This is the shared route behind `exchange` and
 the test seam, so both run the same bound machinery. -/
@@ -2884,25 +2978,38 @@ private def exchangeSetup (hooks : InternalTesting.SetupHooks) (config : Config)
       | some failure => return .error (errorOfFailure failure)
       | none => do
           let state ← IO.mkRef start.state
-          match ← openCarrier hooks config request deadlineAt setupAt state with
+          match ← openCarrier hooks config request deadlineAt setupAt state .http11OrH2 with
           | .error failure => return .error failure.cause
           | .ok impl => do
               reserveFresh impl
-              match ← startFrom impl request deadlineAt start state with
-              | .error error => pure (.error error)
-              | .ok seed =>
-                  pure (.ok {
-                    connection := Connection.ofImpl impl, connectionMode := .closing,
-                    deadlineAt := seed.deadlineAt, state := seed.state, pending := seed.pending,
-                    upgraded := seed.upgraded, finished := seed.finished,
-                    deferredBody := seed.deferredBody, headSeen := seed.headSeen,
-                    sending := seed.sending, sourceAbandoned := seed.sourceAbandoned,
-                    refusalPending := seed.refusalPending })
+              if ← negotiatedH2 impl then
+                pure (.ok {
+                  connection := Connection.ofImpl impl, connectionMode := .closing,
+                  deadlineAt, state, pending := ← IO.mkRef #[], upgraded := ← IO.mkRef none,
+                  finished := ← IO.mkRef false, deferredBody := ← IO.mkRef none,
+                  headSeen := ← IO.mkRef false, sending := ← IO.mkRef none,
+                  sourceAbandoned := ← IO.mkRef false, refusalPending := ← IO.mkRef false,
+                  h2 := some (← IO.mkRef (some request)) })
+              else
+                match ← startFrom impl request deadlineAt start state with
+                | .error error => pure (.error error)
+                | .ok seed =>
+                    pure (.ok {
+                      connection := Connection.ofImpl impl, connectionMode := .closing,
+                      deadlineAt := seed.deadlineAt, state := seed.state, pending := seed.pending,
+                      upgraded := seed.upgraded, finished := seed.finished,
+                      deferredBody := seed.deferredBody, headSeen := seed.headSeen,
+                      sending := seed.sending, sourceAbandoned := seed.sourceAbandoned,
+                      refusalPending := seed.refusalPending, h2 := none })
 
-/-- Start one exchange and return it positioned to deliver the response. The request actions from
-`Engine.start` are written before this returns; nothing of the response is read yet. This is the
-one-shot route: it opens a carrier for the request, renders the request in the closing mode, and
-closes the carrier when the exchange ends.
+/-- Start one exchange and return it positioned to deliver the response. On an `http/1.1` carrier
+(or one that negotiated no ALPN protocol) the request actions from `Engine.start` are written
+before this returns and nothing of the response is read yet. On a carrier whose ALPN selection is
+`h2`, the handle instead carries the one-stream HTTP/2 exchange, which writes the connection
+preface and request and reads the completed response on the caller's first pull; a refusal by
+the exchange is reported as `Error.h2`, while a carrier failure keeps its own `Error` class. This
+is the one-shot route: it opens a carrier for the request and closes the carrier when the exchange
+ends.
 
 Name resolution and every connect attempt are bounded by the earlier of `Config.connectTimeout`
 and the exchange deadline; the exchange deadline continues to bound the handshake, writes, and
@@ -2931,7 +3038,7 @@ private def openExchangeSetup (hooks : InternalTesting.SetupHooks) (config : Con
       | some failure => return .error (errorOfFailure failure)
       | none => do
           let state ← IO.mkRef start.state
-          match ← openCarrier hooks config request deadlineAt setupAt state with
+          match ← openCarrier hooks config request deadlineAt setupAt state .http11Only with
           | .error failure => return .error failure.cause
           | .ok impl => do
               reserveFresh impl
@@ -2964,7 +3071,7 @@ private def openExchangeSetup (hooks : InternalTesting.SetupHooks) (config : Con
                     upgraded := seed.upgraded, finished := seed.finished,
                     deferredBody := seed.deferredBody, headSeen := seed.headSeen,
                     sending := seed.sending, sourceAbandoned := seed.sourceAbandoned,
-                    refusalPending := seed.refusalPending })
+                    refusalPending := seed.refusalPending, h2 := none })
 
 /-- Open one exchange and return its pull handle before the first request body source pull. The
 rendered request head is written before this returns; a source-backed request leaves its body
@@ -2976,7 +3083,8 @@ exchange deadline or cancellation fires.
 
 The request is rendered in the closing mode, so the carrier is closed when the exchange ends. A
 caller can end the handle early with `Exchange.close`; that discards the unwritten source without
-pulling it. This route is additive: `exchange` still writes the whole request before it returns. -/
+pulling it. This route accepts only `http/1.1` or no ALPN selection and refuses a negotiated `h2`;
+on `http/1.1`, `exchange` still writes the whole request before it returns. -/
 def openExchange (config : Config) (request : Request) :
     IO (Except Error Exchange) :=
   openExchangeSetup productionSetupHooks config request
@@ -3034,6 +3142,49 @@ private def takeAction (exchange : Exchange) : IO ActionStep := do
       | .writeRequestHead _ | .writeRequestBody _ | .writeRequestBodySource _ =>
           throw (IO.userError "Http.Engine.step emitted a request-write action after start")
 
+/-- The response events of a completed one-stream HTTP/2 exchange, in the order the adapter
+delivers them. The head records the `HTTP/2` version token, and the body is one chunk because the
+H2 exchange accumulates it to the stream's end. -/
+private def h2ResponseActions (result : Http.H2.Result) : Array Http.Engine.Action :=
+  let head : Http.Wire.ResponseHead :=
+    { version := { major := 2 }, status := result.status, headers := result.headers }
+  let body : Array Http.Engine.Action :=
+    if result.body.isEmpty then #[] else #[.bodyChunk result.body]
+  #[.responseHead head] ++ body ++ #[.trailers result.trailers, .complete]
+
+/-- Drive the one-stream HTTP/2 exchange over the carrier the one-shot route opened. Carrier
+writes and bounded reads go through the connection dispatcher, so the exchange keeps the
+carrier's signal handling and close admission. A transport failure keeps the adapter's own typed
+error; every other refusal keeps `Http.H2.ExchangeError` unchanged. -/
+private def runH2Exchange (exchange : Exchange) (request : Request) :
+    IO (Except Error (Array Http.Engine.Action)) := do
+  let adapterError ← IO.mkRef (none : Option Error)
+  let carrier : Http.H2.Carrier := {
+    write := fun bytes => do
+      match ← exchange.connection.run
+          (.writeExchange exchange.state exchange.deadlineAt bytes) with
+      | .ok () => pure (.ok ())
+      | .error error => do
+          adapterError.set (some error)
+          pure (.error (.writeFailed error.toString))
+    read := fun count => do
+      match ← exchange.connection.run
+          (.readExchangeCount exchange.deadlineAt count) with
+      | .ok none => pure (.ok (.empty : ByteArray))
+      | .ok (some bytes) => pure (.ok bytes)
+      | .error error => do
+          adapterError.set (some error)
+          pure (.error (.readFailed error.toString)) }
+  match ← Http.H2.exchange carrier request with
+  | .ok result => pure (.ok (h2ResponseActions result))
+  | .error error =>
+      match error with
+      | .transport _ =>
+          match ← adapterError.get with
+          | some adapter => pure (.error adapter)
+          | none => pure (.error (.h2 error))
+      | _ => pure (.error (.h2 error))
+
 /-- One pull, shared by `nextEvent` and `nextEventWhileSending`. The two differ only in whether
 this pull advances a deferred request body: the ordinary route writes it synchronously once the
 head has been delivered, while the sending route starts a transport pump that opens the source,
@@ -3048,6 +3199,18 @@ private def pullEvent (exchange : Exchange) (sendStep : Bool) :
       "the request body source was abandoned when the response arrived")
   if ← exchange.finished.get then
     return .ok none
+  match exchange.h2 with
+  | some h2 =>
+      match ← h2.get with
+      | some request => do
+          h2.set none
+          match ← runH2Exchange exchange request with
+          | .error error => do
+              terminate exchange
+              return .error error
+          | .ok actions => exchange.pending.set actions
+      | none => pure ()
+  | none => pure ()
   if sendStep then
     match ← exchange.deferredBody.get with
     | some source => do
@@ -3194,6 +3357,9 @@ def Exchange.close (exchange : Exchange) :
   exchange.pending.set #[]
   exchange.finished.set true
   exchange.refusalPending.set false
+  match exchange.h2 with
+  | some h2 => h2.set none
+  | none => pure ()
   settleSend exchange
   exchange.connection.run .releaseClaim
   Connection.close exchange.connection

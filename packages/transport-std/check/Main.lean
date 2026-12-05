@@ -42,7 +42,9 @@
   The reset-before-release case starts one carrier, reads the peer's `RESET` row before it pulls
   the exchange or releases the carrier, and asserts the pull's typed receive failure and a clean
   close result. The errno-22 case classifies one `invalidArgument` value directly and is a focused
-  classifier check rather than a peer outcome.
+  classifier check rather than a peer outcome. The zero-count carrier-read case runs the counted
+  read's seam with a stand-in callback: a zero count reports an empty result without running it,
+  and a positive count runs it and reports its bytes. It needs no peer and no network.
 
   Build the peer, then run from this package's directory:
     cc -O2 -std=c11 -Wall -Wextra -o peer/transport-std-peer peer/peer.c
@@ -53,6 +55,8 @@
     lake exe transport-std-check --pool-close-wait peer/transport-std-peer
   The close-regression cases run alone with
     lake exe transport-std-check --close-regressions peer/transport-std-peer
+  The zero-count carrier-read case runs alone with
+    lake exe transport-std-check --zero-count-read
 -/
 import TransportStd
 import TransportStd.Pool
@@ -1696,6 +1700,55 @@ def checkShutdownErrnoControl : IO Bool :=
           "expected .error (.sendFailed _), got .ok ()"
         pure false
 
+/-- The focused carrier-read edge: a zero-count read reports an empty byte array without running
+the underlying read callback, while a positive count runs it and reports its bytes. One shared
+callback counter serves both reads, so the zero-count assertion uses a detector the positive
+control proves counts: the counter stays at zero after the zero count, and the positive count
+raises it by exactly one. The seam's callback stands in for the socket or TLS read, so the case
+needs no peer and no network. -/
+def checkZeroCountRead : IO Bool :=
+  runCase "carrier read: a zero count reads nothing" fun failures => do
+    let calls ← IO.mkRef (0 : Nat)
+    let zero ← TransportStd.InternalTesting.readExchangeCount 0 fun _ => do
+      calls.modify fun count => count + 1
+      pure (.ok (some (ByteArray.mk #[42])))
+    let zeroNotCalled ← checkEq failures
+      "the zero-count read does not run the underlying read callback" 0 (← calls.get)
+    let zeroEmpty ←
+      match zero with
+      | .ok (some bytes) =>
+          checkEqBytes failures "the zero-count read reports an empty result"
+            ByteArray.empty bytes
+      | .ok none => do
+          fail failures "the zero-count read reports an empty result"
+            "expected .ok (some <empty>), got .ok none"
+          pure false
+      | .error error => do
+          fail failures "the zero-count read reports an empty result"
+            s!"expected .ok (some <empty>), got .error {toString error}"
+          pure false
+    let callsBeforePositive ← calls.get
+    let positive ← TransportStd.InternalTesting.readExchangeCount 4 fun count => do
+      calls.modify fun observed => observed + 1
+      pure (.ok (some (ByteArray.mk #[UInt8.ofNat count])))
+    let positiveInvoked ← checkEq failures
+      "the positive-count read runs the underlying read callback exactly once"
+      (callsBeforePositive + 1) (← calls.get)
+    let positiveBytes ←
+      match positive with
+      | .ok (some bytes) =>
+          checkEqBytes failures "the positive-count read reports the callback's bytes"
+            (ByteArray.mk #[4]) bytes
+      | .ok none => do
+          fail failures "the positive-count read reports the callback's bytes"
+            "expected .ok (some [4]), got .ok none"
+          pure false
+      | .error error => do
+          fail failures "the positive-count read reports the callback's bytes"
+            s!"expected .ok (some [4]), got .error {toString error}"
+          pure false
+    pure (zeroNotCalled && zeroEmpty && positiveInvoked && positiveBytes)
+
 /-! ## Pooled close wait
 
 Two public `Carrier.close` calls act on one acquired carrier, and no exchange ever starts on it,
@@ -2216,6 +2269,11 @@ def runBoundedBody : IO UInt32 := do
   ok := (← checkBoundedLoweredLimit) && ok
   pure (if ok then 0 else 1)
 
+/-- Run only the zero-count carrier-read case, which needs no peer and no network. -/
+def runZeroCountRead : IO UInt32 := do
+  let ok ← checkZeroCountRead
+  pure (if ok then 0 else 1)
+
 /-! ## Entry point -/
 
 /-- Run only the pooled close-wait case against the guard peer, so the focused route does not run
@@ -2260,6 +2318,7 @@ def runAll (args : List String) : IO UInt32 := do
   ok := (← checkUnsupportedScheme) && ok
   ok := (← checkEmptyHostRefused) && ok
   ok := (← checkUnrenderableRequestRefused) && ok
+  ok := (← checkZeroCountRead) && ok
   if !(← System.FilePath.pathExists peerExecutable) then do
     IO.println s!"FAIL peer: the loopback peer executable is missing at {peerExecutable}"
     IO.println
@@ -2288,6 +2347,7 @@ def runAll (args : List String) : IO UInt32 := do
 def run (args : List String) : IO UInt32 := do
   match args with
   | ["--bounded-body"] => runBoundedBody
+  | ["--zero-count-read"] => runZeroCountRead
   | "--pool-close-wait" :: rest =>
       match rest with
       | [peerExecutable] => runPoolCloseWait peerExecutable

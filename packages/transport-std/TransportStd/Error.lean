@@ -12,9 +12,12 @@
   engine's, not a second decision made here. `deadlineExpired` also reports a carrier setup that did
   not finish by `Config.connectTimeout` or the exchange deadline; that bound is decided before an
   `Exchange` exists, so no engine input is involved. A TLS refusal stays a `Tls.Error`, so
-  truncation, an untrusted chain and a hostname mismatch are never folded into a string.
+  truncation, an untrusted chain and a hostname mismatch are never folded into a string. An
+  HTTP/2 exchange's own refusal stays `Http.H2.ExchangeError`, so its transport, protocol and
+  compression classes are never folded into a string either.
 -/
 import Http.Engine
+import Http.H2.Exchange
 import Tls.Config
 
 namespace TransportStd
@@ -40,8 +43,10 @@ inductive Error where
   stream that ended without the peer's `close_notify` (`truncated`). The `Tls.Error` is preserved
   unchanged. -/
   | tls (error : Tls.Error)
-  /-- The peer selected an ALPN protocol this adapter does not speak. Only `http/1.1` is carried,
-  so another selection is refused instead of sending HTTP/1.1 bytes under a different protocol. -/
+  /-- The peer selected an ALPN protocol this route does not carry. `http/1.1` is carried on every
+  route, and `h2` only on the one-shot `exchange`; another selection, or `h2` on a route that
+  cannot hand it to the one-stream HTTP/2 exchange, is refused instead of writing the wrong
+  protocol's bytes. -/
   | alpnMismatch (protocol : String)
   /-- A deadline that applies to this operation expired before it completed. A response path that
   got as far as the engine observed the `.deadline` input and stopped, so the exchange is terminal;
@@ -54,6 +59,10 @@ inductive Error where
   /-- The exchange engine refused the response or stopped on its own signal. A wire failure is
   reported here, because it is the decoder's decision rather than a transport signal. -/
   | protocolFailed (failure : Http.Engine.Failure)
+  /-- The one-stream HTTP/2 exchange refused the response, the request, or the carrier. The
+  `Http.H2.ExchangeError` is preserved unchanged, so its transport, protocol, compression and
+  request classes stay distinguishable. -/
+  | h2 (error : Http.H2.ExchangeError)
 deriving Repr, BEq
 
 /-- The error as one line, naming its class and detail. -/
@@ -71,6 +80,7 @@ def Error.toString : Error → String
   | .deadlineExpired => "a configured deadline expired"
   | .cancelled => "the exchange was cancelled"
   | .protocolFailed failure => s!"protocol failure: {reprStr failure}"
+  | .h2 error => s!"HTTP/2 exchange failure: {reprStr error}"
 
 instance : ToString Error := ⟨Error.toString⟩
 

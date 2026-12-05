@@ -1,19 +1,32 @@
 # transport-std
 
 The HTTP/1.1 adapter over `Std.Async`: one exchange runs over one
-`Std.Async.TCP.Socket.Client`, and the pure `Http.Engine` decides every wire outcome.
+`Std.Async.TCP.Socket.Client`. On the HTTP/1.1 route the pure `Http.Engine` decides every wire
+outcome; a negotiated `h2` carrier on the one-shot route is driven by `Http.H2.exchange` instead.
 
 ## Scope
 
-The adapter carries both `http` and verified `https`. `TransportStd.exchange` resolves the request's
-authority, connects a client socket, writes the request head and body, and returns a live
-`TransportStd.Exchange`. For `https`, it first establishes the shared `Tls.Session`, verifies the
-peer's certificate, and checks the negotiated ALPN protocol before writing any request bytes.
-`TransportStd.nextEvent` delivers the response head, body chunks, trailers, and completion in the
-order the engine emits them.
+The adapter carries `http`, verified `https`, and, only on the one-shot `TransportStd.exchange`
+route, an `https` session that negotiated `h2`. `TransportStd.exchange` resolves the request's
+authority and connects a client socket on every route; for `https` it first establishes the shared
+`Tls.Session`, verifies the peer's certificate, and checks the negotiated ALPN protocol before
+writing any request bytes. On the HTTP/1.1 route it then writes the request head and body and
+returns a live `TransportStd.Exchange`, and `TransportStd.nextEvent` delivers the response head,
+body chunks, trailers, and completion in the order the engine emits them.
 
-The response body is streamed rather than assembled. Each `Event.body` contains one nonempty chunk
-as the transport delivered it; a caller that needs a whole body accumulates it itself.
+A negotiated `h2` is reachable only through `Config.tlsAlpn`; the default offer is unchanged and
+does not include it. The one-shot route hands such a carrier to the existing one-stream
+`Http.H2.exchange` instead of the HTTP/1.1 engine. It carries one stream, with no multiplexing and
+no general flow control. `exchange` returns the handle before any h2 frame is written, so the
+caller's first `nextEvent` drives the connection preface, the request write, and the response read,
+returning the head. `openExchange`, `connect`, and every route over a reused carrier accept only
+`http/1.1` or no ALPN selection, and refuse `h2` as `Error.alpnMismatch`.
+
+On the HTTP/1.1 route the response body is streamed rather than assembled. Each `Event.body`
+contains one nonempty chunk as the transport delivered it; a caller that needs a whole body
+accumulates it itself. On the negotiated `h2` route, the pull after the head returns the one
+`Event.body` the one-stream exchange accumulated when the body is nonempty; later pulls return the
+trailers and then completion.
 
 ## Requirements
 
@@ -31,14 +44,14 @@ always enabled; a caller can add a CA file to the platform trust store through `
 
 | Entry point | Purpose |
 | --- | --- |
-| `exchange : Config → Request → IO (Except Error Exchange)` | Resolve, connect, perform the verified TLS handshake for `https`, and write the request before returning the live exchange. |
+| `exchange : Config → Request → IO (Except Error Exchange)` | Resolve, connect, and perform the verified TLS handshake for `https`. On the HTTP/1.1 route, write the request before returning the live exchange. On a negotiated `h2` carrier, return the handle before any h2 frame is written: the first `nextEvent` drives the preface, the request write, and the response read and returns the head, and later pulls return the remaining events one per pull. |
 | `openExchange : Config → Request → IO (Except Error Exchange)` | Resolve, connect, perform the verified TLS handshake for `https`, and write the request head, returning the live exchange before a source-backed request body is first pulled. The first `nextEvent` reads the response head; the next pull writes the body and reports a write failure. For peers that answer before the request body completes. |
 | `Exchange.nextEventWhileSending : Exchange → IO (Except Error (Option Event))` | On an `openExchange` handle, drive the deferred source write while reading response events. |
 | `Exchange.close : Exchange → IO (Except ConnectionError (Option Error))` | End the handle early: discard an unwritten deferred request body without pulling it, release the carrier through the adapter's best-effort teardown, and report its close note. Idempotent; a later `nextEvent` returns `none`. |
 | `nextEvent : Exchange → IO (Except Error (Option Event))` | Pull the next response increment; `none` after completion or terminal failure. |
 | `Event` | `.head ResponseHead`, `.body ByteArray`, `.trailers (Array Header)`, or `.complete`. |
 | `Config` | `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, `tlsCaFile`, and `tlsAlpn`. |
-| `Error` | Typed URL, resolve, connect, send, receive, TLS, ALPN, deadline, cancellation, and engine protocol failures. |
+| `Error` | Typed URL, resolve, connect, send, receive, TLS, ALPN, deadline, cancellation, engine protocol, and one-stream HTTP/2 exchange failures. |
 | `Cancel.new` / `Cancel.signal` | Create a one-shot cancellation handle and signal it from another task or thread. |
 
 `TransportStd.Connection` and `TransportStd.Takeover` are capabilities over private carrier state:
@@ -63,10 +76,13 @@ connection exists, so the TLS handshake, request writes, and response reads are 
 handle, initially unsignalled. Calling `Cancel.signal token` is idempotent.
 
 For HTTPS, `tlsCaFile` adds a CA file to the platform trust roots; when it is `none`, only the
-platform roots are used. Verification cannot be disabled. `tlsAlpn` offers protocols in preference
-order. An empty array offers no ALPN extension; no selection is treated as HTTP/1.1. If the peer
-selects a protocol other than `http/1.1`, the exchange returns the typed `Error.alpnMismatch`
-without writing the HTTP request.
+platform roots are used. Verification cannot be disabled. `tlsAlpn` offers the caller's protocols
+in preference order; the default empty array offers no ALPN extension and no `h2`, so the existing
+HTTP/1.1 behavior is unchanged. No selection is treated as HTTP/1.1. If the peer selects a protocol
+other than `http/1.1`, or selects `h2` on a route other than the one-shot `exchange`, the exchange
+returns the typed `Error.alpnMismatch` without writing the HTTP request. When the caller does offer
+`h2` through `tlsAlpn` and the peer selects it, the one-shot `exchange` hands the carrier to the
+one-stream HTTP/2 exchange.
 
 The TLS pump drains session output after every operation and resumes a short plaintext write at the
 accepted offset. It passes transport EOF once through `Tls.Session.inputEof`. During response
@@ -76,10 +92,16 @@ reading, peer `close_notify` is a clean TLS end; TCP EOF without that alert is
 remains `Error.tls .truncated`.
 
 TLS failures retain their `Tls.Error` value in `Error.tls` (for example an untrusted CA, hostname
-mismatch, or `truncated` stream). Deadline and cancellation failures are `Error.deadlineExpired`
-and `Error.cancelled`; wire/decoder failures remain `Error.protocolFailed`. Once `exchange` returns
-an `Exchange`, a response-path failure is returned once and every later pull returns `.ok none`.
-An initial request-send failure is returned by `exchange` before an `Exchange` exists.
+mismatch, or `truncated` stream). A one-shot `exchange` that handed a negotiated `h2` carrier to the
+one-stream HTTP/2 exchange reports that exchange's refusals as the additive typed
+`Error.h2 (Http.H2.ExchangeError)`, which preserves its transport, protocol, compression, and
+request classes; a carrier failure keeps its own `Error` class. Deadline and cancellation failures
+are `Error.deadlineExpired` and `Error.cancelled`; wire/decoder failures remain
+`Error.protocolFailed`. Once `exchange` returns an `Exchange`, a response-path failure is returned
+once and every later pull returns `.ok none`. On the HTTP/1.1 route an initial request-send failure
+is returned by `exchange` before an `Exchange` exists; on the negotiated `h2` route the handle is
+already returned before any frame is written, so a preface or request-send failure is returned by
+the first `nextEvent`.
 
 ## Streaming and event order
 

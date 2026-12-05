@@ -1,2 +1,12 @@
 http
 Copyright 2026 Scidonia Limited
+
+This product includes software developed by Riley Betts Ltd
+(https://github.com/RileyBetts/lean-grpc), used under the Apache License 2.0.
+
+The HPACK implementation in `Http/H2/Codec/Hpack.lean` and under `Http/H2/Codec/Hpack/`,
+and the byte-slice helpers under `Http/H2/Codec/Bytes/`, are copied from
+RileyBetts/lean-grpc at commit 2e7712ae2f43a26a03790b573e2d788616cef655 and modified.
+`THIRD_PARTY.md` lists the copied files, their upstream blob hashes, and every change. The
+copied files retain their upstream copyright notice, and this repository's `LICENSE` carries
+the Apache License 2.0 text.

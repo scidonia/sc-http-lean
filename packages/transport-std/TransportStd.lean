@@ -2,13 +2,22 @@
 # `TransportStd`
 
 The HTTP/1.1 adapter over `Std.Async`: one exchange runs over one
-`Std.Async.TCP.Socket.Client`, and the pure `Http.Engine` decides every wire outcome.
+`Std.Async.TCP.Socket.Client`, and the pure `Http.Engine` decides every wire outcome on the
+HTTP/1.1 route. A carrier whose verified TLS session negotiated `h2` is supported only by the
+one-shot `TransportStd.exchange`, which drives the existing one-stream `Http.H2.exchange` over that
+carrier; every other route accepts only `http/1.1` or no ALPN selection. This adapter offers no h2
+multiplexing and no general flow control.
 
 `TransportStd.exchange` resolves and connects to the request's authority, establishes a verified
-TLS session for `https`, and writes the request head and body. It returns a live `Exchange`;
-`TransportStd.nextEvent` delivers the response head, body chunks, trailers and completion in the
-order the engine emits them. The body is never assembled into one buffer here: each `Event.body` is
-one chunk as it arrived.
+TLS session for `https`, and, on an `http/1.1` carrier (or one that negotiated no ALPN protocol),
+writes the request head and body before returning. It returns a live `Exchange`;
+`TransportStd.nextEvent` then delivers the response head, body chunks, trailers and completion in
+the order the engine emits them, and the body is never assembled into one buffer: each `Event.body`
+is one chunk as it arrived. On a carrier whose negotiated selection is `h2`, `exchange` returns the
+handle before any h2 frame is written: the connection preface and request write and the response
+read are driven at the caller's first pull, which returns the head. Later pulls return the one
+`Event.body` carrying the whole response body the one-stream exchange accumulated when that body is
+non-empty, then the trailers, then completion, one event per pull.
 
 `TransportStd.openExchange` is the additive early-head route. It returns the same `Exchange` after
 writing the request head, before a source-backed request body is first pulled. The first
