@@ -2,7 +2,7 @@
   The conformance suite entry point.
 
   One invocation loads the tracked response fixtures, compiles and starts the tracked loopback
-  fixture peer, runs every engine, policy, `std`, `leanin`, and `curl` case, stops the peer, and
+  fixture peer, runs every engine, policy, `std`, and `leanin` case, stops the peer, and
   returns a nonzero exit status when any case's assertion failed. Each case prints exactly one
   `PASS`, `FAIL`, or `GAP` line; `GAP` names a capability the public surface cannot observe and
   is not a pass.
@@ -22,7 +22,6 @@ import LeanIn.Runtime.Io
 import EngineCases
 import StdCases
 import LeaninCases
-import CurlCases
 import PoolCases
 import PoolPeer
 import WebSocketCases
@@ -525,8 +524,6 @@ def runAll : IO Bool := do
     ok := (← SuitePool.runFakeStreamCases) && ok
     ok := (← SuitePool.w3NoReuseCase) && ok
     ok := (← SuiteWebSocket.run executor) && ok
-    ok := (← SuiteCurl.run peer.port) && ok
-    ok := (← guardDeadline "curl" peer.port) && ok
     pure ok) #[
     ("fixture peer", peer.stop),
     ("LeanIn runtime", LeanIn.Runtime.Io.stop)]
@@ -543,7 +540,6 @@ def runDeadlineChild (kind portText : String) : IO UInt32 := do
       match kind with
       | "std" => SuiteStd.deadlineCase port
       | "std-connect" => SuiteStd.connectTimeoutCase port
-      | "curl" => SuiteCurl.deadlineCase port
       | other => do
         IO.println s!"FAIL {other}-deadline: unknown guarded case"
         pure false

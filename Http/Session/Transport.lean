@@ -33,6 +33,25 @@ inductive BoundedFailure (α : Type) where
   | cannotEnforceBodyBound
 deriving Repr, BEq, DecidableEq
 
+/-- How much of a request body a source send wrote before returning. -/
+inductive BodyProgress where
+  /-- No request-body byte was written to the wire. A fresh attempt may start a new cursor over
+  the same source, because the peer received no part of the body. -/
+  | notStarted
+  /-- At least one request-body byte was written to the wire. This counts bytes actually written,
+  not bytes merely read or pulled from the source, so an exchange that reached this point is no
+  longer safe to replay. -/
+  | started
+deriving Repr, BEq, DecidableEq
+
+/-- What one `Transport.sendSource?` call reports: how far its request body got and the outcome
+of the exchange. -/
+structure SourceSendResult (Error : Type) where
+  /-- Whether any request-body byte reached the wire. -/
+  progress : BodyProgress
+  /-- The response, or the transport's typed failure. -/
+  outcome : Except Error Response
+
 /-- How a session sends one exchange. -/
 structure Transport (Error : Type) where
   /-- Send `request` and return the whole response, or the transport's typed failure. This legacy
@@ -44,5 +63,14 @@ structure Transport (Error : Type) where
   decoding. The default is `none`, which keeps every existing transport literal source-compatible
   and lets a bounded session call refuse instead of using the unbounded `send`. -/
   sendBounded? : Option (Nat → Request → IO (Except (BoundedFailure Error) Response)) := none
+  /-- The streaming source route: send `request` from its `bodySource`, opening and pulling the
+  source as the response is read, and report whether any body byte reached the wire. This is the
+  only transport capability for a request body delivered from a `BodySource`; a session given a
+  source-backed request and no `sendSource?` refuses it rather than falling back to `send`. The
+  report must be honest about `BodyProgress.started`: a body byte actually written is started,
+  even when no response has arrived yet. When a final response arrives before the source is
+  exhausted, the remaining source stops: no later open, pull, or write is started. The default is
+  `none`. -/
+  sendSource? : Option (Request → IO (SourceSendResult Error)) := none
 
 end Http.Session

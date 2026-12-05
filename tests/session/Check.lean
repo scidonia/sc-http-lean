@@ -454,6 +454,662 @@ def checkLegacyOnlySessionRefusal : IO Bool := do
     "S14: the refused bounded call performs no legacy exchange" 1 (← exchanges.get)
   pure (controlOk && controlCountOk && refusalOk && countOk)
 
+/-! ## Source-backed request route
+
+The source route's fixtures are deterministic in-memory transports. A scripted body source records
+its token, every open, every piece it reads, and the response event, so an assertion about an
+unread tail is bound to the same request/source that produced the response. No thread, socket,
+clock, or randomness takes part. -/
+
+/-- One event a scripted source records, tagged with the source's token so reads and the response
+event are bound to the same request/source. -/
+abbrev SourceEvent := Nat × String
+
+/-- A scripted body source and the observations a check compares: opens, reads, and the ordered
+event log for the source's token. -/
+structure SourceProbe where
+  token : Nat
+  opens : IO.Ref Nat
+  reads : IO.Ref Nat
+  events : IO.Ref (Array SourceEvent)
+
+/-- One source built from `pieces`, with a token shared by every observation it records. -/
+def makeSourceProbe (token : Nat) (pieces : Array ByteArray) : IO (BodySource × SourceProbe) := do
+  let opens ← IO.mkRef 0
+  let reads ← IO.mkRef 0
+  let events ← IO.mkRef #[]
+  let source : BodySource := {
+    length := some (pieces.foldl (fun total piece => total + piece.size) 0)
+    openReader := do
+      opens.modify fun count => count + 1
+      let cursor ← IO.mkRef 0
+      pure { next := do
+        let index ← cursor.get
+        match pieces[index]? with
+        | some piece => do
+            cursor.set (index + 1)
+            reads.modify fun count => count + 1
+            events.modify fun prior => prior.push (token, s!"read {index}")
+            pure (.piece piece)
+        | none => do
+            events.modify fun prior => prior.push (token, "end")
+            pure .end } }
+  pure (source, { token, opens, reads, events })
+
+/-- Read a source to its end, as a legacy whole-body send does. The fuel keeps the loop obviously
+total; the fixtures are far shorter than it. -/
+def drainSource (source : BodySource) (fuel : Nat) : IO Unit := do
+  let reader ← source.openReader
+  let rec go (remaining : Nat) : IO Unit := do
+    match remaining with
+    | 0 => pure ()
+    | remaining + 1 =>
+      match ← reader.next with
+      | .piece _ => go remaining
+      | .end => pure ()
+      | .error detail => throw (IO.userError detail)
+  go fuel
+
+/-- The exact `Then` assertion for a source-route success: the response is the scripted one in
+every field. -/
+def checkSourceOutcome {Error : Type} [Repr Error] (label : String) (expected : Response)
+    (outcome : Except (Http.Session.SourceSendFailure Error) Response) : IO Bool :=
+  match outcome with
+  | .error failure => do
+      reportFailure label s!"the session reported {repr failure}"
+      pure false
+  | .ok response => checkResponse label expected response
+
+/-- A URL against the fixture origin at `path`. -/
+def fixtureUrl (path : String) : IO Url := do
+  match Url.parse? s!"http://127.0.0.1:8080{path}" with
+  | some url => pure url
+  | none => throw (IO.userError s!"the fixture URL for {path} is not representable")
+
+/-- A request with the given method against the fixture origin at `path`. -/
+def methodPathRequest (method : Method) (path : String) : IO Request := do
+  let url ← fixtureUrl path
+  pure { method, url }
+
+/-- A source-backed request with the given method, path, and body source. -/
+def sourcePathRequest (method : Method) (path : String) (source : BodySource) : IO Request := do
+  let request ← methodPathRequest method path
+  pure { request with bodySource := some source }
+
+/-- A redirect response of `code` whose `Location` is `location`. -/
+def codeLocationResponse (code : Nat) (location : String) : IO Response := do
+  let locationHeader ←
+    match Header.of? "Location" location with
+    | .ok header => pure header
+    | .error error =>
+        throw (IO.userError s!"the redirect fixture's Location is invalid: {reprStr error}")
+  pure { status := { code }, headers := #[locationHeader] }
+
+/-- The session configuration the source fixtures use unless a retry decision is under test. -/
+def permanentConfig : Http.Session.Config Nat where
+  classify := fun _ => .permanent
+
+/-- The typed transport failure the started-body case injects and classifies as retryable. -/
+inductive SourceTestError where
+  | sentinel
+  | other
+deriving Repr, BEq, DecidableEq
+
+/-- What a recorded redirect trace result names, reduced to the fields a fixture can compare. -/
+inductive RedirectSummary where
+  | resolved (destinationPath : String)
+  | unsupported
+  | blocked (destinationPath : String)
+deriving Repr, BEq, DecidableEq
+
+def summarizeRedirect : Http.Session.RedirectTraceResult → RedirectSummary
+  | .resolved destination _ => .resolved destination.path
+  | .unsupported => .unsupported
+  | .blocked destination => .blocked destination.path
+
+/-- One redirect event as the fixture records it: the request it belongs to, the response's
+status and raw `Location`, and what the session did with it. -/
+structure RedirectTrace where
+  requestPath : String
+  status : Nat
+  location : String
+  result : RedirectSummary
+deriving Repr, BEq, DecidableEq
+
+/-- Record every redirect event for later comparison, discarding attempt events. -/
+def recordRedirect (events : IO.Ref (Array RedirectTrace))
+    (event : Http.Session.TraceEvent Nat) : IO Unit :=
+  match event with
+  | .redirect request response location result =>
+      events.modify fun prior =>
+        prior.push { requestPath := request.url.path, status := response.status.code,
+                     location, result := summarizeRedirect result }
+  | .attempt _ _ _ => pure ()
+
+/-- One outgoing source-send attempt as the fixture observed it: the identity token assigned to
+that hop, the URL the hop actually carried, and the token of the source the request delivered. -/
+structure OutgoingHop where
+  identity : Nat
+  url : Url
+  sourceToken : Nat
+
+/-- Record one outgoing source-send attempt, whatever transport path served it, and return the
+identity token its response binds to. -/
+def recordOutgoingHop (outgoing : IO.Ref (Array OutgoingHop)) (sourceToken : Nat)
+    (hop : Request) : IO Nat := do
+  let prior ← outgoing.get
+  let identity := prior.size
+  outgoing.set (prior.push { identity, url := hop.url, sourceToken })
+  pure identity
+
+/-- Record that a response event belongs to the hop with `identity` and to the source token that
+hop carried. -/
+def recordResponseBinding (bindings : IO.Ref (Array (Nat × Nat)))
+    (identity sourceToken : Nat) : IO Unit :=
+  bindings.modify fun prior => prior.push (identity, sourceToken)
+
+/-- C1: the route returns the scripted final response while the same request's source still has a
+known tail unread, after the actual outgoing hop carried the submitted request's URL and the
+response is bound to that hop's identity and source token; it records no read after the response
+event. -/
+def checkResponseBeforeSourceEnds : IO Bool := do
+  let token := 4101
+  let first := "first-chunk".toUTF8
+  let tail := "tail-chunk".toUTF8
+  let (source, probe) ← makeSourceProbe token #[first, tail]
+  let expected ← fixedResponse
+  let sourceAttempts ← IO.mkRef 0
+  let outgoing ← IO.mkRef (#[] : Array OutgoingHop)
+  let responseBindings ← IO.mkRef (#[] : Array (Nat × Nat))
+  let request ← sourcePathRequest .post "/c1" source
+  let session : Http.Session.Session Nat := {
+    config := permanentConfig
+    transport := {
+      send := fun hop => do
+        let identity ← recordOutgoingHop outgoing probe.token hop
+        match hop.bodySource with
+        | some bodySource => drainSource bodySource 16
+        | none => pure ()
+        recordResponseBinding responseBindings identity probe.token
+        probe.events.modify fun prior => prior.push (probe.token, "response")
+        pure (.ok expected)
+      sendSource? := some fun hop => do
+        sourceAttempts.modify fun count => count + 1
+        let identity ← recordOutgoingHop outgoing probe.token hop
+        match hop.bodySource with
+        | some bodySource => do
+            let reader ← bodySource.openReader
+            match ← reader.next with
+            | .piece _ => do
+                recordResponseBinding responseBindings identity probe.token
+                probe.events.modify fun prior => prior.push (probe.token, "response")
+                pure { progress := .started, outcome := .ok expected }
+            | .end => pure { progress := .notStarted, outcome := .error 0 }
+            | .error _ => pure { progress := .notStarted, outcome := .error 0 }
+        | none => pure { progress := .notStarted, outcome := .error 0 } } }
+  let outcome ← Http.Session.Session.runWithBodySource session request
+  let mut ok := true
+  ok := (← checkSourceOutcome
+    "C1: the route returns the scripted final response while the source is in progress"
+    expected outcome) && ok
+  ok := (← checkEq "C1: the source send is attempted exactly once" 1
+    (← sourceAttempts.get)) && ok
+  ok := (← checkEq "C1: the source tail remains unread when the response returns" 1
+    (← probe.reads.get)) && ok
+  let events ← probe.events.get
+  ok := (← checkEq
+    "C1: every recorded event belongs to the same request/source token" true
+    (events.toList.all fun event => event.1 == probe.token)) && ok
+  ok := (← checkEq
+    "C1: the response event is the last event, with no read after it"
+    (some (probe.token, "response")) events.toList.reverse.head?) && ok
+  match (← outgoing.get)[0]? with
+  | none => do
+      reportFailure "C1: the source send records its outgoing hop"
+        "the fixture recorded no outgoing hop"
+      ok := false
+  | some recordedHop => do
+      ok := (← checkEq "C1: the outgoing hop carries the submitted request's URL"
+        request.url recordedHop.url) && ok
+      ok := (← checkEq "C1: the recorded hop carries the fixture source's token"
+        probe.token recordedHop.sourceToken) && ok
+      match (← responseBindings.get)[0]? with
+      | none => do
+          reportFailure "C1: the response event is bound to the outgoing hop"
+            "the fixture recorded no response binding"
+          ok := false
+      | some (identity, sourceToken) => do
+          ok := (← checkEq
+            "C1: the response event's hop identity is the recorded outgoing hop's identity"
+            recordedHop.identity identity) && ok
+          ok := (← checkEq
+            "C1: the response event's source token is the recorded hop's source token"
+            recordedHop.sourceToken sourceToken) && ok
+  pure ok
+
+/-- C2/C13: a bodyless request still succeeds through the route and increments the legacy-send
+counter, while a source request on a transport without the concurrent capability is refused
+without a legacy fallback and without opening the source. -/
+def checkMissingSourceCapability : IO Bool := do
+  let expected ← fixedResponse
+  let legacySends ← IO.mkRef 0
+  let opens ← IO.mkRef 0
+  let lazySource : BodySource := {
+    openReader := do
+      opens.modify fun count => count + 1
+      pure { next := pure .end } }
+  let bodyless ← methodPathRequest .get "/c2-control"
+  let session : Http.Session.Session Nat := {
+    config := permanentConfig
+    transport := {
+      send := fun _ => do
+        legacySends.modify fun count => count + 1
+        pure (.ok expected)
+      sendSource? := none } }
+  let control ← Http.Session.Session.runWithBodySource session bodyless
+  let controlOk ← checkSourceOutcome
+    "C2/C13: a bodyless request still succeeds through the source route" expected control
+  let controlCountOk ← checkEq
+    "C2/C13: the bodyless control is carried by the legacy send" 1
+    (← legacySends.get)
+  let sourceRequest ← sourcePathRequest .post "/c2-source" lazySource
+  let refused ← Http.Session.Session.runWithBodySource session sourceRequest
+  let refusalOk ←
+    match refused with
+    | .error .cannotSendSource => do
+        IO.println "PASS C2: a source request without the concurrent capability is refused"
+        pure true
+    | .error failure => do
+        reportFailure "C2: a source request without the concurrent capability is refused"
+          s!"got the typed failure {repr failure}"
+        pure false
+    | .ok response => do
+        reportFailure "C2: a source request without the concurrent capability is refused"
+          s!"got a {response.body.size}-octet response"
+        pure false
+  let noFallbackOk ← checkEq
+    "C2: the refused source request performs no legacy send" 1 (← legacySends.get)
+  let noOpenOk ← checkEq
+    "C2: the refused source request never opens the source" 0 (← opens.get)
+  pure (controlOk && controlCountOk && refusalOk && noFallbackOk && noOpenOk)
+
+/-- C12a: a nonempty buffered body with no source is refused as `.bufferedBody` and is not sent
+through the legacy route, with an ordinary `run` call as the send-counter control. -/
+def checkBufferedBodyRefusal : IO Bool := do
+  let expected ← fixedResponse
+  let legacySends ← IO.mkRef 0
+  let url ← fixtureUrl "/c12a"
+  let session : Http.Session.Session Nat := {
+    config := permanentConfig
+    transport := {
+      send := fun _ => do
+        legacySends.modify fun count => count + 1
+        pure (.ok expected) } }
+  let control ← Http.Session.Session.run session { method := .get, url }
+  let controlOk ← checkOutcome
+    "C12a: the positive control is carried by the counted legacy send" expected control
+  let controlCountOk ← checkEq
+    "C12a: the positive control performs exactly one legacy send" 1 (← legacySends.get)
+  let request : Request := { method := .post, url, body := "buffered".toUTF8 }
+  let refused ← Http.Session.Session.runWithBodySource session request
+  let refusalOk ←
+    match refused with
+    | .error .bufferedBody => do
+        IO.println "PASS C12a: a nonempty buffered body is refused with bufferedBody"
+        pure true
+    | .error failure => do
+        reportFailure "C12a: a nonempty buffered body is refused with bufferedBody"
+          s!"got the typed failure {repr failure}"
+        pure false
+    | .ok response => do
+        reportFailure "C12a: a nonempty buffered body is refused with bufferedBody"
+          s!"got a {response.body.size}-octet response"
+        pure false
+  let noSendOk ← checkEq
+    "C12a: the buffered-body refusal performs no legacy send" 1 (← legacySends.get)
+  pure (controlOk && controlCountOk && refusalOk && noSendOk)
+
+/-- C12b: a request carrying both nonempty bytes and a source is refused as `.bodyConflict`, with
+no legacy send and no source opened. -/
+def checkConflictingBodyForms : IO Bool := do
+  let expected ← fixedResponse
+  let legacySends ← IO.mkRef 0
+  let (source, probe) ← makeSourceProbe 4122 #["source-body".toUTF8]
+  let url ← fixtureUrl "/c12b"
+  let session : Http.Session.Session Nat := {
+    config := permanentConfig
+    transport := {
+      send := fun _ => do
+        legacySends.modify fun count => count + 1
+        pure (.ok expected) } }
+  let control ← Http.Session.Session.run session { method := .get, url }
+  let controlOk ← checkOutcome
+    "C12b: the positive control is carried by the counted legacy send" expected control
+  let controlCountOk ← checkEq
+    "C12b: the positive control performs exactly one legacy send" 1 (← legacySends.get)
+  let request : Request := { method := .post, url, body := "buffered".toUTF8,
+                             bodySource := some source }
+  let refused ← Http.Session.Session.runWithBodySource session request
+  let refusalOk ←
+    match refused with
+    | .error .bodyConflict => do
+        IO.println "PASS C12b: conflicting body forms are refused with bodyConflict"
+        pure true
+    | .error failure => do
+        reportFailure "C12b: conflicting body forms are refused with bodyConflict"
+          s!"got the typed failure {repr failure}"
+        pure false
+    | .ok response => do
+        reportFailure "C12b: conflicting body forms are refused with bodyConflict"
+          s!"got a {response.body.size}-octet response"
+        pure false
+  let noSendOk ← checkEq
+    "C12b: the conflicting-form refusal performs no legacy send" 1 (← legacySends.get)
+  let noOpenOk ← checkEq
+    "C12b: the conflicting-form refusal never opens the source" 0 (← probe.opens.get)
+  pure (controlOk && controlCountOk && refusalOk && noSendOk && noOpenOk)
+
+/-- C3/C14: a transport failure reported after a body byte was written is returned as
+`.bodyStarted` carrying the exact inner error, with one source send and one open, under a policy
+that would otherwise replay the idempotent request. -/
+def checkFailureAfterBodyStarted : IO Bool := do
+  let sourceAttempts ← IO.mkRef 0
+  let legacyAttempts ← IO.mkRef 0
+  let (source, probe) ← makeSourceProbe 4131 #["started-chunk".toUTF8]
+  let request ← sourcePathRequest .get "/c3" source
+  let session : Http.Session.Session SourceTestError := {
+    config := {
+      classify := fun error =>
+        match error with
+        | .sentinel => .retryable
+        | .other => .permanent
+      policy := { maxAttempts := 3 } }
+    transport := {
+      send := fun _ => do
+        legacyAttempts.modify fun count => count + 1
+        pure (.error .sentinel)
+      sendSource? := some fun hop => do
+        sourceAttempts.modify fun count => count + 1
+        match hop.bodySource with
+        | some bodySource => do
+            let reader ← bodySource.openReader
+            let _ ← reader.next
+            pure { progress := .started, outcome := .error .sentinel }
+        | none => pure { progress := .notStarted, outcome := .error .sentinel } } }
+  let outcome ← Http.Session.Session.runWithBodySource session request
+  let mut ok := true
+  match outcome with
+  | .error (.bodyStarted .sentinel) =>
+      IO.println
+        "PASS C3/C14: a started failure is wrapped as bodyStarted with the inner error"
+  | .error failure => do
+      reportFailure "C3/C14: a started failure is wrapped as bodyStarted with the inner error"
+        s!"got the failure {repr failure}"
+      ok := false
+  | .ok response => do
+      reportFailure "C3/C14: a started failure is wrapped as bodyStarted with the inner error"
+        s!"got a {response.body.size}-octet response"
+      ok := false
+  ok := (← checkEq "C3: a started exchange is attempted once and not replayed" 1
+    (← sourceAttempts.get)) && ok
+  ok := (← checkEq "C3/C14: the source is opened exactly once for the one attempt" 1
+    (← probe.opens.get)) && ok
+  ok := (← checkEq "C3: a started exchange performs no legacy send" 0
+    (← legacyAttempts.get)) && ok
+  pure ok
+
+/-! ### Redirect replay decision
+
+The peer below is the only transport behaviour both redirect requests see. It records the request
+it served, the status and raw `Location` it answered with, the state of that request's own source
+when the answer was returned, and a redirect-follow counter that advances whenever it serves a
+request for a destination it previously named in a `Location`. The caller makes the
+body-dropping 303 request first and the body-preserving 307 request second, through the public
+source route, so the 303's real follow establishes the detector before the 307 is judged. -/
+
+/-- One request the redirect peer served: what arrived, what the peer answered, and the state of
+the request's own source when the answer was returned. -/
+structure PeerExchange where
+  requestPath : String
+  requestMethod : Method
+  requestBodySize : Nat
+  carriedSource : Bool
+  responseStatus : Nat
+  responseLocation : Option String
+  sourceOpens : Nat
+  sourceReads : Nat
+
+/-- One scripted peer answer: the path it serves, the status and `Location` it sends, the response
+value, and the source whose counters are sampled when the answer is produced. -/
+structure PeerScript where
+  path : String
+  status : Nat
+  location : Option String
+  response : Response
+  probe : Option SourceProbe
+
+/-- The deterministic in-memory peer behind both redirect requests. -/
+structure RedirectPeer where
+  scripts : IO.Ref (Array PeerScript)
+  exchanges : IO.Ref (Array PeerExchange)
+  followTargets : IO.Ref (Array String)
+  followSends : IO.Ref Nat
+  fallback : Response
+
+/-- The path a recorded `Location` names, derived by parsing the value the peer actually sent. -/
+def locationPath? (location : String) : Option String :=
+  (Url.parse? location).map fun target => target.path
+
+/-- Record one served request, and remember the derived path of a `Location` the answer carried so
+a later request for it counts as a redirect follow. -/
+def peerRecord (peer : RedirectPeer) (hop : Request) (status : Nat)
+    (location : Option String) (sourceOpens sourceReads : Nat) : IO Unit := do
+  peer.exchanges.modify fun prior =>
+    prior.push {
+      requestPath := hop.url.path
+      requestMethod := hop.method
+      requestBodySize := hop.body.size
+      carriedSource := hop.bodySource.isSome
+      responseStatus := status
+      responseLocation := location
+      sourceOpens := sourceOpens
+      sourceReads := sourceReads }
+  match location with
+  | some value =>
+      match locationPath? value with
+      | some path => peer.followTargets.modify fun prior => prior.push path
+      | none => pure ()
+  | none => pure ()
+
+/-- Serve `hop` from the peer's script, or the fallback response for a path no script names. A
+request for a previously sent destination counts as a redirect follow. -/
+def peerServe (peer : RedirectPeer) (hop : Request) : IO Response := do
+  let targets ← peer.followTargets.get
+  if targets.contains hop.url.path then
+    peer.followSends.modify fun count => count + 1
+  let scripts ← peer.scripts.get
+  match scripts.find? fun script => script.path == hop.url.path with
+  | some script =>
+      let (sourceOpens, sourceReads) ←
+        match script.probe with
+        | some probe => do pure (← probe.opens.get, ← probe.reads.get)
+        | none => pure (0, 0)
+      peerRecord peer hop script.status script.location sourceOpens sourceReads
+      pure script.response
+  | none =>
+      peerRecord peer hop peer.fallback.status.code none 0 0
+      pure peer.fallback
+
+/-- C15/C16: the caller makes a body-dropping 303 request first and a body-preserving 307 request
+second through the public source route, against one recording peer. The 303 must follow to the
+path named by the `Location` the peer recorded, after that same request's source was pulled. The
+307 must return the peer's own 307 response with a blocked trace for the recorded destination,
+adding no follow-up request, no source reopen and no post-response pull. -/
+def checkRedirectReplayDecision : IO Bool := do
+  let controlFinal ← bodyResponse "control-follow".toUTF8
+  let fallback ← bodyResponse "unexpected-follow".toUTF8
+  let controlLocation := "http://127.0.0.1:8080/dropped-target"
+  let targetLocation := "http://127.0.0.1:8080/blocked-target"
+  let redirect303 ← codeLocationResponse 303 controlLocation
+  let redirect307 ← codeLocationResponse 307 targetLocation
+  let controlTarget ←
+    match locationPath? controlLocation with
+    | some path => pure path
+    | none => throw (IO.userError s!"the 303 fixture Location {controlLocation} is not a URL")
+  let (controlSource, controlProbe) ← makeSourceProbe 4151
+    #["control-body".toUTF8, "control-tail".toUTF8]
+  let (targetSource, targetProbe) ← makeSourceProbe 4171
+    #["target-body".toUTF8, "target-tail".toUTF8]
+  let traces ← IO.mkRef #[]
+  let scripts ← IO.mkRef #[
+    { path := "/dropping-start", status := 303, location := some controlLocation,
+      response := redirect303, probe := some controlProbe },
+    { path := controlTarget, status := 200, location := none,
+      response := controlFinal, probe := none },
+    { path := "/preserving-start", status := 307, location := some targetLocation,
+      response := redirect307, probe := some targetProbe }]
+  let peer : RedirectPeer := {
+    scripts := scripts
+    exchanges := ← IO.mkRef #[]
+    followTargets := ← IO.mkRef #[]
+    followSends := ← IO.mkRef 0
+    fallback := fallback }
+  let session : Http.Session.Session Nat := {
+    config := { classify := fun _ => .permanent, trace := recordRedirect traces }
+    transport := {
+      send := fun hop => do
+        match hop.bodySource with
+        | some source => drainSource source 64
+        | none => pure ()
+        pure (.ok (← peerServe peer hop))
+      sendSource? := some fun hop => do
+        match hop.bodySource with
+        | some source => do
+            let reader ← source.openReader
+            match ← reader.next with
+            | .piece _ => do
+                let response ← peerServe peer hop
+                pure { progress := .started, outcome := .ok response }
+            | .end => pure { progress := .notStarted, outcome := .error 0 }
+            | .error _ => pure { progress := .notStarted, outcome := .error 0 }
+        | none => pure { progress := .notStarted, outcome := .error 0 } } }
+  let mut ok := true
+
+  -- C16 positive control: the body-dropping 303 is followed first.
+  let controlBaseline ← peer.followSends.get
+  let controlRequest ← sourcePathRequest .post "/dropping-start" controlSource
+  let controlOutcome ← Http.Session.Session.runWithBodySource session controlRequest
+  let afterControl ← peer.followSends.get
+  let controlExchanges ← peer.exchanges.get
+  ok := (← checkSourceOutcome
+    "C16: the 303 control returns the scripted follow-up response"
+    controlFinal controlOutcome) && ok
+  ok := (← checkTrue
+    "C16: the 303 control advances the redirect-follow detector from its baseline"
+    (afterControl > controlBaseline && afterControl > 0)) && ok
+  match controlExchanges.zipIdx.findSome? (fun entry =>
+      if entry.1.requestPath == "/dropping-start" then some entry else none) with
+  | none => do
+      reportFailure "C16: the peer records the 303 source request"
+        "the recorded exchanges hold no request for /dropping-start"
+      ok := false
+  | some controlEntry => do
+      let controlExchange := controlEntry.1
+      let controlIndex := controlEntry.2
+      ok := (← checkEq
+        "C16: the peer answered that source request with the actual 303 status"
+        303 controlExchange.responseStatus) && ok
+      ok := (← checkTrue
+        "C16: the peer recorded a nonzero pull from that request's own source before answering"
+        (controlExchange.sourceReads > 0)) && ok
+      match controlExchange.responseLocation with
+      | none => do
+          reportFailure "C16: the 303 response records a Location"
+            "the peer recorded no Location for the 303 response"
+          ok := false
+      | some recordedLocation =>
+          match locationPath? recordedLocation with
+          | none => do
+              reportFailure "C16: the recorded 303 Location names a target"
+                s!"{recordedLocation} is not a representable URL"
+              ok := false
+          | some followPath =>
+              match controlExchanges[controlIndex + 1]? with
+              | none => do
+                  reportFailure "C16: the peer captures the 303 follow-up"
+                    "no request followed the recorded 303 response"
+                  ok := false
+              | some follow => do
+                  ok := (← checkEq
+                    "C16: the captured follow-up path equals the path of the recorded 303 Location"
+                    followPath follow.requestPath) && ok
+                  ok := (← checkEq
+                    "C16: the recorded 303 Location is followed as a GET"
+                    Method.get follow.requestMethod) && ok
+                  ok := (← checkEq
+                    "C16: the recorded 303 body drop sends an empty body"
+                    0 follow.requestBodySize) && ok
+                  ok := (← checkTrue
+                    "C16: the recorded 303 body drop carries no body source"
+                    (!follow.carriedSource)) && ok
+
+  -- C15 target: the body-preserving 307 is judged after the control.
+  let followSendsBeforeTarget ← peer.followSends.get
+  let targetRequest ← sourcePathRequest .post "/preserving-start" targetSource
+  let targetOutcome ← Http.Session.Session.runWithBodySource session targetRequest
+  let followSendsAfterTarget ← peer.followSends.get
+  let targetExchanges ← peer.exchanges.get
+  match targetExchanges.zipIdx.findSome? (fun entry =>
+      if entry.1.requestPath == "/preserving-start" then some entry else none) with
+  | none => do
+      reportFailure "C15: the peer records the 307 source request"
+        "the recorded exchanges hold no request for /preserving-start"
+      ok := false
+  | some targetEntry => do
+      let targetExchange := targetEntry.1
+      ok := (← checkEq
+        "C15: the peer answered that source request with the actual 307 status"
+        307 targetExchange.responseStatus) && ok
+      ok := (← checkTrue
+        "C15: the peer recorded a nonzero pull from the 307 request's own source before blocking"
+        (targetExchange.sourceReads > 0)) && ok
+      ok := (← checkEq
+        "C15: the 307 decision adds no source reopen after the recorded response"
+        targetExchange.sourceOpens (← targetProbe.opens.get)) && ok
+      ok := (← checkEq
+        "C15: the 307 decision adds no post-response source pull"
+        targetExchange.sourceReads (← targetProbe.reads.get)) && ok
+      ok := (← checkEq
+        "C15: the 307 adds no redirect follow-up send after the 303 control"
+        followSendsBeforeTarget followSendsAfterTarget) && ok
+      ok := (← checkTrue
+        "C15: the 303 control kept the redirect-follow detector live and nonzero"
+        (followSendsBeforeTarget > 0)) && ok
+      ok := (← checkSourceOutcome
+        "C15: the blocked 307 returns the peer's actual 307 response"
+        redirect307 targetOutcome) && ok
+      match targetExchange.responseLocation with
+      | none => do
+          reportFailure "C15: the 307 response records a Location"
+            "the peer recorded no Location for the 307 response"
+          ok := false
+      | some recordedTargetLocation =>
+          match locationPath? recordedTargetLocation with
+          | none => do
+              reportFailure "C15: the recorded 307 Location names a target"
+                s!"{recordedTargetLocation} is not a representable URL"
+              ok := false
+          | some destinationPath =>
+              let expectedTrace : RedirectTrace := {
+                requestPath := targetExchange.requestPath
+                status := targetExchange.responseStatus
+                location := recordedTargetLocation
+                result := .blocked destinationPath }
+              ok := (← checkTrue
+                "C15: the trace reports blocked for that same 307 and its recorded destination"
+                ((← traces.get).toList.any fun trace => trace == expectedTrace)) && ok
+  pure ok
+
 end SessionIOCheck
 
 open SessionIOCheck
@@ -467,6 +1123,12 @@ def main : IO Unit := do
   allOk := (← checkOmittedSessionLimitThroughPool) && allOk
   allOk := (← checkExplicitSessionLimitThroughPool) && allOk
   allOk := (← checkLegacyOnlySessionRefusal) && allOk
+  allOk := (← checkResponseBeforeSourceEnds) && allOk
+  allOk := (← checkMissingSourceCapability) && allOk
+  allOk := (← checkBufferedBodyRefusal) && allOk
+  allOk := (← checkConflictingBodyForms) && allOk
+  allOk := (← checkFailureAfterBodyStarted) && allOk
+  allOk := (← checkRedirectReplayDecision) && allOk
   if allOk then
     IO.println "session effect check: all assertions passed"
   else
