@@ -59,11 +59,13 @@ constructed directly, so
   unrepresentable. For a followable status with a present `Location`, the event follows the
   resolution and the redirect decision and precedes the next hop's send or the terminal return.
   It carries the raw peer-sent value and a `RedirectTraceResult`: a representable value reports
-  the `Url` the session resolved and the decision it took there, while an unrepresentable value
-  reports `unsupported` with no destination. A followable response at the cap still reports the
-  policy's `.resolved destination (.notFollowed (.hopLimit limit))` without sending another
-  request, and a response with no `Location` reports no redirect event. An exception a hook raises
-  propagates from `Session.run` unchanged, so a hook is expected not to fail.
+  the `Url` the session resolved and the decision it took there, except that the source route
+  reports `blocked` for a resolved destination it will not follow after the body started, while
+  an unrepresentable value reports `unsupported` with no destination. A followable response at
+  the cap still reports the policy's `.resolved destination (.notFollowed (.hopLimit limit))`
+  without sending another request, and a response with no `Location` reports no redirect event.
+  An exception a hook raises propagates from `Session.run` unchanged, so a hook is expected not
+  to fail.
 
   ## Whole-response body bound
 
@@ -105,6 +107,35 @@ inductive Failure (Error : Type) where
   | invalidRetryBudget
 deriving Repr, BEq, DecidableEq
 
+/-- Why the source-bodied route produced no complete response. It distinguishes an exchange that
+never wrote a request-body byte, which the retry policy may replay, from one that did, which is
+reported as `bodyStarted` and is never replayed. -/
+inductive SourceSendFailure (Error : Type) where
+  /-- The transport could not carry the exchange and no request-body byte was written. The retry
+  policy decides whether to replay; the adapter's typed error is preserved. -/
+  | transport (error : Error)
+  /-- The transport failed after at least one request-body byte reached the wire. The adapter's
+  error is preserved and the exchange is not replayed, because a started body may already have
+  been consumed. -/
+  | bodyStarted (error : Error)
+  /-- A followable redirect response's `Location` value is not representable by the shared `Url`
+  model. The raw header value is preserved so the caller can report it. -/
+  | unsupportedLocation (value : String)
+  /-- The retry policy permits no first attempt (`maxAttempts = 0`), so the exchange was not
+  sent. -/
+  | invalidRetryBudget
+  /-- The request carried nonempty whole-body bytes and no source, which this route does not
+  send. Nothing was sent or opened. -/
+  | bufferedBody
+  /-- The request carried both nonempty whole-body bytes and a body source. The two body forms
+  are exclusive, so neither was sent. -/
+  | bodyConflict
+  /-- The request carried a body source but the transport has no `sendSource?` capability. The
+  route refused instead of falling back to the legacy whole-response `send`, and the source was
+  not opened. -/
+  | cannotSendSource
+deriving Repr, BEq, DecidableEq
+
 /-- What a caller's transport failure means for replaying the request. -/
 inductive RetryClass where
   /-- The exchange may be replayed: a refused connection, a resolver failure, a failed send, a
@@ -125,13 +156,17 @@ def isRetryable : RetryClass → Bool
 end RetryClass
 
 /-- What a session did with the `Location` of a followable redirect response. A representable
-value names the `Url` the session resolved and judged; the decision is the redirect policy's
-outcome for it. -/
+value names the `Url` the session resolved; the decision is the redirect policy's outcome for it,
+except for `blocked`, which the source route reports when it refuses to replay a started body. -/
 inductive RedirectTraceResult where
   /-- The `Location` resolved to `destination`, where the policy decided `decision`. -/
   | resolved (destination : Url) (decision : Http.Policy.Redirect.Decision)
   /-- The `Location` is not representable by the shared `Url` model, so no destination exists. -/
   | unsupported
+  /-- The `Location` resolved to `destination`, but the source route refuses to replay a request
+  body that had already written at least one byte. The redirect response is returned as it is,
+  with no further request. -/
+  | blocked (destination : Url)
 
 /-- One step of an exchange, reported to `Config.trace` in the order the steps occur. A redirect
 event exists only for a followable response's `Location`; its resolved destination is what the
@@ -412,6 +447,116 @@ private def follow (session : Session Error) (sent : Request) (hops remaining : 
               | .ok nextResponse =>
                   follow session next.request next.followed remaining nextResponse
 
+/-- Send the source route's requests and replay them while the retry policy allows. `send`
+reports, per attempt, whether the transport wrote any body byte. Before a byte is written the
+route may replay: the next attempt is a fresh transport call and the trace reports it just as
+the legacy route does. Once a byte is reported written, the result is final: a response is
+returned without consulting the retry policy, and a transport failure is wrapped as
+`.bodyStarted` so it cannot be replayed. A zero attempt budget reports `.invalidRetryBudget`
+before any send. -/
+private def sendSourceWithRetry (session : Session Error)
+    (send : Request → IO (Except (SourceSendFailure Error) (SourceSendResult Error)))
+    (request : Request) :
+    IO (Except (SourceSendFailure Error) (Response × BodyProgress)) := do
+  if session.config.policy.maxAttempts == 0 then
+    pure (.error .invalidRetryBudget)
+  else do
+    let policy := session.config.policy
+    let idempotent := Http.Policy.Retry.isIdempotent request.method
+    let notStarted (outcome : Except Error Response) :
+        Except (SourceSendFailure Error) (Response × BodyProgress) :=
+      match outcome with
+      | .error error => .error (.transport error)
+      | .ok response => .ok (response, .notStarted)
+    let rec go (attempt fuel : Nat) (result : SourceSendResult Error) :
+        IO (Except (SourceSendFailure Error) (Response × BodyProgress)) :=
+      match result.progress with
+      | .started =>
+          match result.outcome with
+          | .error error => pure (.error (.bodyStarted error))
+          | .ok response => pure (.ok (response, .started))
+      | .notStarted =>
+          match fuel with
+          | 0 => pure (notStarted result.outcome)
+          | fuel + 1 =>
+              let failed : Http.Policy.Retry.Attempt Nat :=
+                match result.outcome with
+                | .error error =>
+                    { attempt := attempt, code := none
+                      transportFailure := (session.config.classify error).isRetryable }
+                | .ok response =>
+                    { attempt := attempt, code := some response.status.code
+                      transportFailure := false }
+              match Http.Policy.Retry.Policy.decide policy idempotent failed 0 with
+              | .stop => pure (notStarted result.outcome)
+              | .retry _ => do
+                  let jitter ←
+                    if policy.jitterCapMs == 0 then pure 0 else session.config.jitter
+                  match Http.Policy.Retry.Policy.decide policy idempotent failed jitter with
+                  | .stop => pure (notStarted result.outcome)
+                  | .retry delayMs => do
+                      session.config.sleep delayMs
+                      match ← send request with
+                      | .error failure => pure (.error failure)
+                      | .ok next => do
+                          session.config.trace (.attempt request (attempt + 1) next.outcome)
+                          go (attempt + 1) fuel next
+    match ← send request with
+    | .error failure => pure (.error failure)
+    | .ok first => do
+        session.config.trace (.attempt request 1 first.outcome)
+        go 1 policy.maxAttempts first
+
+/-- Drive the exchange after the first source-backed response. Redirect resolution, tracing,
+the hop cap, and the typed `unsupportedLocation` failure mirror `follow`. One rule is added: if
+the hop that produced the response had already written body bytes and the policy's next request
+would carry the body source again, the redirect is not followed. Its event reports the explicit
+`.blocked` result and the redirect response is returned. A policy redirect that drops the body
+carries no source, so it is followed normally; the dropped source is never reopened. -/
+private def followSource (session : Session Error)
+    (send : Request → IO (Except (SourceSendFailure Error) (SourceSendResult Error)))
+    (sent : Request) (hops remaining : Nat) (progress : BodyProgress)
+    (response : Response) : IO (Except (SourceSendFailure Error) Response) :=
+  if !Http.Policy.Redirect.isFollowable response.status then
+    pure (.ok response)
+  else
+    match response.header? "Location" with
+    | none => pure (.ok response)
+    | some reference =>
+      match resolveLocation sent.url reference with
+      | none => do
+        session.config.trace (.redirect sent response reference .unsupported)
+        pure (.error (.unsupportedLocation reference))
+      | some destination => do
+        let decision :=
+          Http.Policy.Redirect.decide session.redirectLimits hops sent response.status
+            destination
+        let retainsSource :=
+          match decision with
+          | .follow next =>
+              match progress with
+              | .started => next.request.bodySource.isSome
+              | .notStarted => false
+          | .notFollowed _ => false
+        if retainsSource then do
+          session.config.trace
+            (.redirect sent response reference (.blocked destination))
+          pure (.ok response)
+        else do
+          session.config.trace
+            (.redirect sent response reference (.resolved destination decision))
+          match decision with
+          | .notFollowed _ => pure (.ok response)
+          | .follow next =>
+            match remaining with
+            | 0 => pure (.ok response)
+            | remaining + 1 => do
+                match ← sendSourceWithRetry session send next.request with
+                | .error failure => pure (.error failure)
+                | .ok (nextResponse, nextProgress) =>
+                    followSource session send next.request next.followed remaining
+                      nextProgress nextResponse
+
 /-- Attach the typed session failure a bounded transport failure reports to a bounded outcome. -/
 private def boundedAsFailure (outcome : Except (BoundedFailure Error) Response) :
     Except (BoundedFailure (Failure Error)) Response :=
@@ -573,6 +718,65 @@ def runWithBodyLimit (session : Session Error) (request : Request)
       | .ok response =>
           followBounded session send limit request 0 session.redirectLimits.maxRedirects
             response
+
+/-- Send `request` through the session's source-bodied route, returning the final response or a
+typed `SourceSendFailure`.
+
+The request may carry at most one body form: a `bodySource` with no whole-body bytes is sent
+through the transport's `sendSource?`, while a request with neither a source nor body bytes has
+nothing to stream and is carried by the legacy `send`. The route refuses the forms it does not
+serve, and sends nothing for them: nonempty `body` bytes without a source
+(`.bufferedBody`), both forms at once (`.bodyConflict`), and a source-backed request on a
+transport without `sendSource?` (`.cannotSendSource`, with no fallback to `send`). A refused
+request opens no source and reaches no transport send.
+
+The transport reports, per attempt, whether any request-body byte reached the wire. Before one
+has, a failed attempt or a response the caller's policy treats as transient is replayed exactly
+as the whole-response route replays it, and each attempt makes a fresh transport call, so a
+source attempt opens a new cursor over the same source. After one has, the exchange is final: a
+response is returned without consulting the retry policy, and a transport failure becomes
+`SourceSendFailure.bodyStarted` carrying the adapter's error, never replayed. An early final
+response likewise ends the exchange: the response is returned and the remaining source stops,
+with no later open, pull, or write started.
+
+A followable redirect whose next request would carry the source again is not followed after the
+body started; its trace event reports `RedirectTraceResult.blocked` and the redirect response is
+returned as it is. A redirect that drops the body carries no source, so the existing redirect
+policy decides it and the dropped source is never reopened. Redirect resolution, the hop cap, the
+typed `unsupportedLocation` failure, and the `TraceEvent` order are those of `run`; a zero retry
+budget reports `.invalidRetryBudget` before any send. -/
+def runWithBodySource (session : Session Error) (request : Request) :
+    IO (Except (SourceSendFailure Error) Response) := do
+  -- A source-bearing request needs the concurrent capability; a bodyless request has nothing to
+  -- race, so it uses the legacy whole-response send. The capability is checked before `send`, so
+  -- a source request without it is refused rather than sent as a whole body.
+  let send : Request → IO (Except (SourceSendFailure Error) (SourceSendResult Error)) :=
+    fun hop =>
+      match hop.bodySource with
+      | some _ =>
+          match session.transport.sendSource? with
+          | some sendSource => do pure (.ok (← sendSource hop))
+          | none => pure (.error .cannotSendSource)
+      | none => do
+          let outcome ← session.transport.send hop
+          pure (.ok { progress := .notStarted, outcome })
+  let drive : IO (Except (SourceSendFailure Error) Response) := do
+    match ← sendSourceWithRetry session send request with
+    | .error failure => pure (.error failure)
+    | .ok (response, progress) =>
+        followSource session send request 0 session.redirectLimits.maxRedirects progress
+          response
+  match request.bodySource with
+  | some _ =>
+      if !request.body.isEmpty then
+        pure (.error .bodyConflict)
+      else
+        drive
+  | none =>
+      if request.body.isEmpty then
+        drive
+      else
+        pure (.error .bufferedBody)
 
 /-- Run `session` on `request` in the caller's effect `m`, applying the caller's `lift` to the one
 `IO` action `run session request`.
