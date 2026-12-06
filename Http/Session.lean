@@ -92,6 +92,7 @@ import Http.Session.Transport
 import Http.Policy.Redirect
 import Http.Policy.Retry
 import Http.Wire.Types
+import Std.Sync.Mutex
 
 namespace Http.Session
 
@@ -139,19 +140,26 @@ deriving Repr, BEq, DecidableEq
 /-- What a caller's transport failure means for replaying the request. -/
 inductive RetryClass where
   /-- The exchange may be replayed: a refused connection, a resolver failure, a failed send, a
-  truncated body, or a protocol failure that left the request safe to repeat. -/
+  truncated body, or a protocol failure that left the request safe to repeat. A non-idempotent
+  method is still not replayed under this class, because the request may have been processed. -/
   | retryable
   /-- The exchange must not be replayed: a deadline or cancellation the caller asked for, or a
   TLS refusal that another attempt will not change. -/
   | permanent
+  /-- The peer proved it did not process the request, so the exchange is safe to replay even when
+  the method is not idempotent. The stream route derives this class from the handle, which binds
+  the evidence to that handle's own stream identifier. -/
+  | unprocessed
 deriving Repr, BEq, DecidableEq
 
 namespace RetryClass
 
-/-- Whether a failure of this class may be replayed. -/
+/-- Whether a failure of this class permits a replay. `unprocessed` does; the request's method
+still decides whether `retryable` may be replayed. -/
 def isRetryable : RetryClass → Bool
   | .retryable => true
   | .permanent => false
+  | .unprocessed => true
 
 end RetryClass
 
@@ -180,6 +188,16 @@ inductive TraceEvent (Error : Type) where
   | redirect (request : Request) (response : Response) (location : String)
       (result : RedirectTraceResult)
 
+/-- One step of a multiplexed stream's exchange, reported to `Config.streamTrace`. It is a
+separate type from `TraceEvent` so every existing `TraceEvent` consumer keeps its constructor set
+and match arity; an event exists only once the transport allocated a concrete stream identifier,
+so a request still waiting for admission reports no stream event. -/
+inductive StreamTraceEvent (Error : Type) where
+  /-- The stream with `streamId` produced `outcome`. `request` is the request that stream carried;
+  a replay after an unprocessed failure reports the replay's own identifier. -/
+  | attempt (request : Request) (streamId : UInt32)
+      (outcome : Except (StreamFailure Error) Response)
+
 /-- What one session is told about retrying. The classifier is required because an unconstrained
 `Error` type carries no meaning of its own; the other seams default to a policy whose attempt
 budget covers the first call and two replays, no waiting, no jitter, and no trace reporting.
@@ -205,6 +223,11 @@ structure Config (Error : Type) where
   resolved and decided, in the order the steps occur; an exception the hook raises propagates
   from `Session.run` unchanged. -/
   trace : TraceEvent Error → IO Unit := fun _ => pure ()
+  /-- Report each multiplexed stream attempt once its transport allocated a stream identifier.
+  Called by the stream route only; the whole-response, bounded, and source routes never invoke
+  it, and a request still queued for admission reports nothing. The default discards events, so
+  every existing `Config` literal keeps its behaviour. -/
+  streamTrace : StreamTraceEvent Error → IO Unit := fun _ => pure ()
 
 /-- A session over one transport seam. -/
 structure Session (Error : Type) where
@@ -670,6 +693,121 @@ private def followBounded (session : Session Error)
                   followBounded session send limit next.request next.followed remaining
                     nextResponse
 
+/-- The mutable state one session stream handle shares with its retry driver: the current
+underlying transport handle and the caller's terminal signal. Keeping them in one guarded record
+means a signal and a handle replacement cannot cross: a signal is recorded before the current
+handle is copied out, and a replacement is installed only when no signal is waiting. -/
+private structure StreamRun (Error : Type) where
+  handle : StreamHandle Error
+  signal : Option (StreamFailure Error) := none
+
+/-- Observe and, where the policy allows, replay one multiplexed stream. The handle's own
+`unprocessed?` answer is bound to its stream identifier, so a failure that proves the peer did
+not process the request may be replayed even for a non-idempotent method; a `.retryable`
+transport failure and a retryable response code still require an idempotent method, exactly as
+the whole-response route.
+
+A caller signal is recorded in the shared `StreamRun` before it is forwarded to the current
+handle. The driver suppresses a replay both before its retry delay and again before resubmitting,
+and it installs a replacement handle only when no signal is waiting; a signal that arrives while
+the transport is submitting cancels the replacement and remains the reported failure instead of
+being lost or overwritten.
+
+Each completed attempt is reported to `Config.streamTrace` with the concrete stream identifier
+the transport allocated. A handle still waiting for admission reports no identifier and therefore
+emits no event; a replay reports the new attempt's identifier. The attempt budget is the same
+`Config.policy.maxAttempts` the other routes use, and delay and jitter are computed the same way. -/
+private partial def streamAttempt (session : Session Error)
+    (submit : Request → IO (Except (StreamFailure Error) (StreamHandle Error)))
+    (request : Request) (state : Std.Mutex (StreamRun Error)) (attempt : Nat) :
+    IO (Except (StreamFailure Error) Response) := do
+  let signalled? : IO (Option (StreamFailure Error)) :=
+    state.atomically do
+      let run ← get
+      pure run.signal
+  let handle ← state.atomically do
+    let run ← get
+    pure run.handle
+  let outcome ← handle.await
+  match ← handle.streamId? with
+  | some streamId => session.config.streamTrace (.attempt request streamId outcome)
+  | none => pure ()
+  let policy := session.config.policy
+  let idempotent := Http.Policy.Retry.isIdempotent request.method
+  -- Wait `delayMs`, then resubmit unless the caller signalled during the wait. A signal is
+  -- checked before sleeping and again before the resubmission, so a signal delivered during a
+  -- retry delay produces no replay. If a signal arrives while the transport is submitting, the
+  -- replacement is cancelled and the caller's signal is reported in place of the submission's
+  -- failure.
+  let replayAfter (delayMs : Nat) :
+      IO (Except (StreamFailure Error) Response) := do
+    match ← signalled? with
+    | some failure => pure (.error failure)
+    | none => do
+        session.config.sleep delayMs
+        match ← signalled? with
+        | some failure => pure (.error failure)
+        | none => do
+            match ← submit request with
+            | .error failure => do
+                match ← signalled? with
+                | some signal => pure (.error signal)
+                | none => pure (.error failure)
+            | .ok next => do
+                let installed ← state.atomically do
+                  let run ← get
+                  match run.signal with
+                  | some failure => pure (some failure)
+                  | none =>
+                      set { run with handle := next }
+                      pure none
+                match installed with
+                | some failure => do
+                    -- A signal arrived while the transport was submitting. Cancel the
+                    -- replacement and report the caller's signal, but surface a cancellation
+                    -- failure with the attempt and request context instead of hiding it.
+                    try
+                      next.cancel
+                    catch error =>
+                      throw (IO.userError
+                        s!"the session could not cancel the replayed stream for {reprStr request.url} on attempt {attempt + 1} after a caller signal: {error}")
+                    pure (.error failure)
+                | none => streamAttempt session submit request state (attempt + 1)
+  let replay (failed : Http.Policy.Retry.Attempt Nat)
+      (fallback : Except (StreamFailure Error) Response) :
+      IO (Except (StreamFailure Error) Response) := do
+    let jitter ← if policy.jitterCapMs == 0 then pure 0 else session.config.jitter
+    match Http.Policy.Retry.Policy.decide policy idempotent failed jitter with
+    | .stop => pure fallback
+    | .retry delayMs => replayAfter delayMs
+  match outcome with
+  | .ok response =>
+      let failed : Http.Policy.Retry.Attempt Nat :=
+        { attempt := attempt, code := some response.status.code }
+      replay failed (.ok response)
+  | .error (.transport error) =>
+      let classification : RetryClass :=
+        if handle.unprocessed? error then .unprocessed else session.config.classify error
+      let fallback : Except (StreamFailure Error) Response := .error (.transport error)
+      match classification with
+      | .permanent => pure fallback
+      | .retryable =>
+          replay { attempt := attempt, transportFailure := true } fallback
+      | .unprocessed =>
+          if attempt >= policy.maxAttempts then
+            pure fallback
+          else do
+            -- A non-idempotent method is safe here because the peer proved it did not process
+            -- the request, so the policy's idempotency guard is deliberately bypassed. The
+            -- attempt budget, delay, and jitter bounds still apply.
+            let jitter ←
+              if policy.jitterCapMs == 0 then pure 0 else session.config.jitter
+            let jitter :=
+              if policy.jitterCapMs == 0 then 0 else jitter % (policy.jitterCapMs + 1)
+            let delayMs := min (policy.delayFor attempt + jitter) policy.maxDelayMs
+            replayAfter delayMs
+  | .error failure => pure (.error failure)
+
 namespace Session
 
 /-- Send `request` through the session's transport, replaying it while the retry policy allows,
@@ -777,6 +915,51 @@ def runWithBodySource (session : Session Error) (request : Request) :
         drive
       else
         pure (.error .bufferedBody)
+
+/-- Submit `request` as one stream through the transport's `openStream?` capability and return
+its handle. A transport without that capability refuses with `StreamFailure.unsupported`; a
+policy whose `maxAttempts` is zero refuses with `StreamFailure.invalidRetryBudget` before anything
+is submitted.
+
+The returned handle exposes `streamId?`, `await`, `cancel`, `deadline`, and `unprocessed?`.
+`streamId?` reports the identifier the transport allocated, or `none` while the transport still
+holds the request for admission. `await` applies the session's `Config.policy` attempt budget and
+reports the terminal response or a `StreamFailure`. `cancel` and `deadline` carry the caller's
+signal to the current underlying handle; the signal also prevents a replay the policy would
+otherwise allow, including a replay whose delay is in progress. `Config.sleep` and `Config.jitter`
+bound a replay's wait, and `Config.streamTrace` receives one attempt event per handle that
+allocated an identifier. The whole-response routes are not used by this method. -/
+def openStream (session : Session Error) (request : Request) :
+    IO (Except (StreamFailure Error) (StreamHandle Error)) := do
+  if session.config.policy.maxAttempts == 0 then
+    pure (.error .invalidRetryBudget)
+  else
+    match session.transport.openStream? with
+    | none => pure (.error .unsupported)
+    | some submit =>
+        match ← submit request with
+        | .error failure => pure (.error failure)
+        | .ok first => do
+            let state ← Std.Mutex.new ({ handle := first } : StreamRun Error)
+            pure (.ok {
+              streamId? := do
+                let handle ← state.atomically do
+                  let run ← get
+                  pure run.handle
+                handle.streamId?
+              await := streamAttempt session submit request state 1
+              cancel := do
+                let handle ← state.atomically do
+                  let run ← get
+                  set { run with signal := some (.cancelled : StreamFailure Error) }
+                  pure run.handle
+                handle.cancel
+              deadline := do
+                let handle ← state.atomically do
+                  let run ← get
+                  set { run with signal := some (.deadline : StreamFailure Error) }
+                  pure run.handle
+                handle.deadline })
 
 /-- Run `session` on `request` in the caller's effect `m`, applying the caller's `lift` to the one
 `IO` action `run session request`.

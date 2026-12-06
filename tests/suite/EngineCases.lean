@@ -11,15 +11,18 @@
   redirect are not exercised here; pooled concrete-adapter integration is covered in `PoolCases`.
 -/
 import Http.Engine
+import Http.H2.Multiplexer
 import Http.Policy.Retry
 import Http.Policy.Redirect
 import Http.Policy.Reuse
 import Http.Session
+import Http.Session.Pool
 import TransportLeanin
 import LeanIn.Sched.Executor
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Io
+import Std.Sync.Mutex
 import SuiteReport
 
 open Http
@@ -769,6 +772,9 @@ require the exact value its transport returned to reach the caller unchanged. -/
 inductive SessionTestError where
   | unreachable
   | timedOut
+  | refused
+  | reset
+  | goAway (lastStreamId : UInt32)
 deriving Repr, BEq, DecidableEq
 
 /-- The test-only no-retry configuration: one attempt, permanent transport classification,
@@ -2354,6 +2360,1255 @@ def sessionNormalizesNetworkPathLocationDotSegmentsCase : IO Bool :=
     let next ← sessionExpectNext failures label requests expected
     pure (controls && next)
 
+/-! ## Multiplexed stream cases -/
+
+/-- A printable rendering of a stream outcome, since `Response` carries no `Repr`. -/
+def describeStreamOutcome
+    (outcome : Except (Http.Session.StreamFailure SessionTestError) Response) : String :=
+  match outcome with
+  | .ok response => s!"ok status {response.status.code}"
+  | .error (.transport error) => s!"transport {reprStr error}"
+  | .error .unsupported => "unsupported"
+  | .error .invalidRetryBudget => "invalidRetryBudget"
+  | .error .cancelled => "cancelled"
+  | .error .deadline => "deadline"
+  | .error (.adapterFailure detail) => s!"adapterFailure {detail}"
+
+/-- A printable rendering of an optional stream outcome. -/
+def describeStreamOutcome?
+    (outcome : Option (Except (Http.Session.StreamFailure SessionTestError) Response)) : String :=
+  match outcome with
+  | some value => describeStreamOutcome value
+  | none => "no outcome"
+
+/-- A transport stream handle whose outcome and caller signals are scripted in memory. -/
+def scriptedStreamHandle (streamId : UInt32)
+    (cell : IO.Ref (Option (Except (Http.Session.StreamFailure SessionTestError) Response)))
+    (signal : IO.Ref (Option (Http.Session.StreamFailure SessionTestError)))
+    (unprocessed : SessionTestError → Bool := fun _ => false) :
+    Http.Session.StreamHandle SessionTestError :=
+  { streamId? := pure (some streamId)
+    await := do
+      match ← signal.get with
+      | some failure => pure (.error failure)
+      | none =>
+          match ← cell.get with
+          | some outcome => pure outcome
+          | none => pure (.error (.transport .unreachable))
+    cancel := signal.set (some .cancelled)
+    deadline := signal.set (some .deadline)
+    unprocessed? := unprocessed }
+
+/-- Two stream handles opened through one session keep their own identifiers and outcomes: each
+attempt event carries the identifier of the handle it belongs to, and cancelling one handle
+leaves the other's response intact. -/
+def sessionStreamOwnIdentifierCase : IO Bool :=
+  runCase "session-stream-own-identifier" fun failures => do
+    let label := "session-stream-own-identifier"
+    let events ← IO.mkRef (#[] : Array (Http.Session.StreamTraceEvent SessionTestError))
+    let cellA ← IO.mkRef
+      (some (.ok ({ status := { code := 200 }, body := utf8 "stream-a" } : Response)))
+    let cellB ← IO.mkRef
+      (some (.ok ({ status := { code := 201 }, body := utf8 "stream-b" } : Response)))
+    let cellC ← IO.mkRef
+      (none : Option (Except (Http.Session.StreamFailure SessionTestError) Response))
+    let signalA ← IO.mkRef (none : Option (Http.Session.StreamFailure SessionTestError))
+    let signalB ← IO.mkRef (none : Option (Http.Session.StreamFailure SessionTestError))
+    let signalC ← IO.mkRef (none : Option (Http.Session.StreamFailure SessionTestError))
+    let opened ← IO.mkRef 0
+    let transport : Http.Session.Transport SessionTestError :=
+      { send := fun _ => pure (.error .unreachable)
+        openStream? := some fun _ => do
+          let index ← opened.modifyGet fun count => (count, count + 1)
+          if index == 0 then
+            pure (.ok (scriptedStreamHandle 1 cellA signalA))
+          else if index == 1 then
+            pure (.ok (scriptedStreamHandle 3 cellB signalB))
+          else
+            pure (.ok (scriptedStreamHandle 5 cellC signalC)) }
+    let config : Http.Session.Config SessionTestError :=
+      { classify := fun _ => .permanent
+        policy := { maxAttempts := 1 }
+        streamTrace := fun event => events.modify fun seen => seen.push event }
+    let session : Http.Session.Session SessionTestError := { config, transport }
+    let requestA : Request :=
+      { url := { scheme := "http", host := "stream.test", path := "/a" } }
+    let requestB : Request :=
+      { url := { scheme := "http", host := "stream.test", path := "/b" } }
+    let requestC : Request :=
+      { url := { scheme := "http", host := "stream.test", path := "/c" } }
+    match ← Http.Session.Session.openStream session requestA,
+        ← Http.Session.Session.openStream session requestB,
+        ← Http.Session.Session.openStream session requestC with
+    | .ok handleA, .ok handleB, .ok handleC => do
+        let idA ← handleA.streamId?
+        let idB ← handleB.streamId?
+        let idC ← handleC.streamId?
+        let firstId ← failures.eq (label ++ ": the first handle reports its own stream id")
+          (some 1) idA
+        let secondId ← failures.eq (label ++ ": the second handle reports its own stream id")
+          (some 3) idB
+        let thirdId ← failures.eq (label ++ ": the third handle reports its own stream id")
+          (some 5) idC
+        -- Cancel only the third handle. The first two still return their own responses.
+        handleC.cancel
+        let outcomeC ← handleC.await
+        let cancelledC ←
+          match outcomeC with
+          | .error .cancelled => pure true
+          | other => do
+              failures.add (label ++ ": the cancelled handle reports its own cancellation")
+                (describeStreamOutcome other)
+              pure false
+        let outcomeA ← handleA.await
+        let outcomeB ← handleB.await
+        let responseA ←
+          match outcomeA with
+          | .ok response => do
+              failures.eqBytes (label ++ ": the first handle returns its own body")
+                (utf8 "stream-a") response.body
+          | .error failure => do
+              failures.add (label ++ ": the first handle still returns its response")
+                (describeStreamOutcome (.error failure))
+              pure false
+        let responseB ←
+          match outcomeB with
+          | .ok response => do
+              failures.eqBytes (label ++ ": the second handle returns its own body")
+                (utf8 "stream-b") response.body
+          | .error failure => do
+              failures.add (label ++ ": the second handle still returns its response")
+                (describeStreamOutcome (.error failure))
+              pure false
+        let seen ← events.get
+        let eventFor? (request : Request) (streamId : UInt32) :
+            Option (Except (Http.Session.StreamFailure SessionTestError) Response) :=
+          seen.toList.findSome? fun event =>
+            match event with
+            | .attempt eventRequest eventId outcome =>
+                if eventRequest.url == request.url && eventId == streamId then some outcome
+                else none
+        let eventA ←
+          match eventFor? requestA 1 with
+          | some (.ok _) => pure true
+          | other => do
+            failures.add (label ++ ": the first attempt event binds request A to stream 1")
+              (describeStreamOutcome? other)
+            pure false
+        let eventB ←
+          match eventFor? requestB 3 with
+          | some (.ok _) => pure true
+          | other => do
+            failures.add (label ++ ": the second attempt event binds request B to stream 3")
+              (describeStreamOutcome? other)
+            pure false
+        let eventC ←
+          match eventFor? requestC 5 with
+          | some (.error .cancelled) => pure true
+          | other => do
+            failures.add (label ++ ": the third attempt event binds request C to stream 5")
+              (describeStreamOutcome? other)
+            pure false
+        let crossed :=
+          (eventFor? requestA 3).isSome || (eventFor? requestA 5).isSome
+            || (eventFor? requestB 1).isSome || (eventFor? requestB 5).isSome
+            || (eventFor? requestC 1).isSome || (eventFor? requestC 3).isSome
+        let noCross ← failures.true
+          (label ++ ": no stream event pairs one request with another handle's id") (!crossed)
+        pure (firstId && secondId && thirdId && cancelledC && responseA && responseB
+          && eventA && eventB && eventC && noCross)
+    | _, _, _ => do
+      failures.add (label ++ ": all three stream handles are returned") "a stream was refused"
+      pure false
+
+/-- One scripted attempt count for the unprocessed-retry case. The first stream fails with
+`firstError`; `unprocessed` receives the concrete stream identifier so a handle can compare a
+peer's GOAWAY last-stream identifier against the stream it actually occupies. -/
+def streamRetryRun (firstStreamId : UInt32)
+    (classify : SessionTestError → Http.Session.RetryClass)
+    (firstError : SessionTestError)
+    (unprocessed : UInt32 → SessionTestError → Bool) (method : Method)
+    (maxAttempts : Nat) :
+    IO (Nat × Except (Http.Session.StreamFailure SessionTestError) Response) := do
+  let attempts ← IO.mkRef 0
+  let transport : Http.Session.Transport SessionTestError :=
+    { send := fun _ => pure (.error .unreachable)
+      openStream? := some fun _ => do
+        let index ← attempts.modifyGet fun count => (count, count + 1)
+        let streamId := firstStreamId + UInt32.ofNat (2 * index)
+        if index == 0 then
+          pure (.ok {
+            streamId? := pure (some streamId)
+            await := pure (.error (.transport firstError))
+            cancel := pure ()
+            deadline := pure ()
+            unprocessed? := fun error => unprocessed streamId error })
+        else
+          pure (.ok {
+            streamId? := pure (some streamId)
+            await := pure (.ok ({ status := { code := 200 } } : Response))
+            cancel := pure ()
+            deadline := pure ()
+            unprocessed? := fun error => unprocessed streamId error }) }
+  let config : Http.Session.Config SessionTestError :=
+    { classify := classify, policy := { maxAttempts } }
+  let session : Http.Session.Session SessionTestError := { config, transport }
+  let request : Request :=
+    { method, url := { scheme := "http", host := "retry.test", path := "/submit" } }
+  match ← Http.Session.Session.openStream session request with
+  | .error failure => pure (0, .error failure)
+  | .ok handle => do
+      let outcome ← handle.await
+      let count ← attempts.get
+      pure (count, outcome)
+
+/-- A failure the handle proves the peer did not process permits replaying a POST; a processed
+reset and a merely retryable failure keep the existing non-idempotent rule. The GOAWAY rows bind
+the decision to the handle's own stream identifier: only a stream above the peer's last-stream
+identifier is unprocessed. -/
+def sessionStreamUnprocessedRetryCase : IO Bool :=
+  runCase "session-stream-unprocessed-retry" fun failures => do
+    let label := "session-stream-unprocessed-retry"
+    let run (name : String) (firstStreamId : UInt32)
+        (classify : SessionTestError → Http.Session.RetryClass)
+        (firstError : SessionTestError) (unprocessed : UInt32 → SessionTestError → Bool)
+        (method : Method) (maxAttempts expectedAttempts : Nat) (expectOk : Bool) : IO Bool := do
+      let (attempts, outcome) ←
+        streamRetryRun firstStreamId classify firstError unprocessed method maxAttempts
+      let count ← failures.eq (label ++ ": " ++ name ++ " attempts")
+        expectedAttempts attempts
+      let outcomeOk ←
+        match outcome, expectOk with
+        | .ok response, true =>
+            failures.eq (label ++ ": " ++ name ++ " returns the retried status")
+              200 response.status.code
+        | .error (.transport actual), false =>
+            failures.eq (label ++ ": " ++ name ++ " preserves the failure")
+              firstError actual
+        | other, _ => do
+            failures.add (label ++ ": " ++ name ++ " outcome") (describeStreamOutcome other)
+            pure false
+      pure (count && outcomeOk)
+    let unprocessedPost ←
+      run "an unprocessed POST" 1 (fun _ => .permanent) .refused
+        (fun _ error => error == .refused) .post 2 2 true
+    let processedPost ←
+      run "a processed POST" 1 (fun _ => .permanent) .reset
+        (fun _ _ => false) .post 2 1 false
+    let retryablePost ←
+      run "a retryable POST" 1 (fun _ => .retryable) .refused
+        (fun _ _ => false) .post 2 1 false
+    let retryableGet ←
+      run "a retryable GET" 1 (fun _ => .retryable) .refused
+        (fun _ _ => false) .get 2 2 true
+    let goAwayProcessed ←
+      run "a GOAWAY above the request stream" 1 (fun _ => .permanent) (.goAway 5)
+        (fun streamId error =>
+          match error with
+          | .goAway lastStreamId => streamId > lastStreamId
+          | _ => false)
+        .post 2 1 false
+    let goAwayUnprocessed ←
+      run "a GOAWAY below the request stream" 3 (fun _ => .permanent) (.goAway 1)
+        (fun streamId error =>
+          match error with
+          | .goAway lastStreamId => streamId > lastStreamId
+          | _ => false)
+        .post 2 2 true
+    pure (unprocessedPost && processedPost && retryablePost && retryableGet
+      && goAwayProcessed && goAwayUnprocessed)
+
+/-- A printable rendering of an HTTP/2-typed stream outcome, since `Response` carries no `Repr`. -/
+def describeH2StreamOutcome
+    (outcome : Except (Http.Session.StreamFailure Http.H2.StreamError) Response) : String :=
+  match outcome with
+  | .ok response => s!"ok status {response.status.code}"
+  | .error (.transport error) => s!"transport {reprStr error}"
+  | .error .unsupported => "unsupported"
+  | .error .invalidRetryBudget => "invalidRetryBudget"
+  | .error .cancelled => "cancelled"
+  | .error .deadline => "deadline"
+  | .error (.adapterFailure detail) => s!"adapterFailure {detail}"
+
+/-- One scripted session stream attempt over the real `Http.H2.StreamError` type. The first
+handle fails with `firstError`; later handles return a 200. Each session handle keeps its own
+reported identifier and installs the production HTTP/2 `unprocessed?` mapping for that identifier;
+the pair `(identifier, handle streamId?)` records both sides of that binding for every attempt. -/
+def h2StreamRetryRun (firstStreamId : UInt32) (firstError : Http.H2.StreamError)
+    (method : Method) (maxAttempts : Nat) :
+    IO (Nat × Array (UInt32 × Option UInt32) ×
+      Except (Http.Session.StreamFailure Http.H2.StreamError) Response) := do
+  let attempts ← IO.mkRef 0
+  let handles ← IO.mkRef (#[] : Array (UInt32 × Option UInt32))
+  let transport : Http.Session.Transport Http.H2.StreamError :=
+    { send := fun _ => pure (.error (.transport .closed))
+      openStream? := some fun _ => do
+        let index ← attempts.modifyGet fun count => (count, count + 1)
+        let streamId := firstStreamId + UInt32.ofNat (2 * index)
+        let scripted : Http.Session.StreamHandle Http.H2.StreamError :=
+          if index == 0 then
+            { streamId? := pure (some streamId)
+              await := pure (.error (.transport firstError))
+              cancel := pure ()
+              deadline := pure () }
+          else
+            { streamId? := pure (some streamId)
+              await := pure (.ok ({ status := { code := 200 } } : Response))
+              cancel := pure ()
+              deadline := pure () }
+        let reported ← scripted.streamId?
+        handles.modify fun seen => seen.push (streamId, reported)
+        pure (.ok (Http.Session.h2StreamHandle streamId scripted)) }
+  let config : Http.Session.Config Http.H2.StreamError :=
+    { classify := fun _ => .permanent
+      policy := { maxAttempts := maxAttempts }
+      sleep := fun _ => pure ()
+      jitter := pure 0 }
+  let session : Http.Session.Session Http.H2.StreamError := { config, transport }
+  let request : Request :=
+    { method, url := { scheme := "http", host := "h2-mapping.test", path := "/submit" } }
+  match ← Http.Session.Session.openStream session request with
+  | .error failure => pure (0, #[], .error failure)
+  | .ok handle => do
+      let outcome ← handle.await
+      let count ← attempts.get
+      let seen ← handles.get
+      pure (count, seen, outcome)
+
+/-- The production HTTP/2 mapping decides whether a multiplexed failure proves the peer did not
+process the request. Every row uses the real `Http.H2.StreamError` constructors and the production
+handle wrapper, and the fallback classifier is always `permanent`, so only the bound HTTP/2
+mapping can authorize replaying a POST. `REFUSED_STREAM` is unprocessed; a GOAWAY is unprocessed
+only for the stream above its last-stream identifier; every other failure, including a non-REFUSED
+reset, leaves the caller's policy in charge. -/
+def sessionStreamH2UnprocessedCase : IO Bool :=
+  runCase "session-stream-h2-unprocessed" fun failures => do
+    let label := "session-stream-h2-unprocessed"
+    let run (name : String) (firstStreamId : UInt32)
+        (firstError : Http.H2.StreamError) (expectedAttempts : Nat) (expectOk : Bool) :
+        IO Bool := do
+      let (attempts, handles, outcome) ←
+        h2StreamRetryRun firstStreamId firstError .post 2
+      let count ← failures.eq (label ++ ": " ++ name ++ " submissions")
+        expectedAttempts attempts
+      let handleCount ← failures.eq (label ++ ": " ++ name ++ " handles")
+        expectedAttempts handles.size
+      let checkHandle (index : Nat) : IO Bool := do
+        let expectedId := firstStreamId + UInt32.ofNat (2 * index)
+        match handles[index]? with
+        | some (bound, reported) => do
+            let boundOk ← failures.eq
+              (label ++ ": " ++ name ++ " handle " ++ toString index
+                ++ " binds the wrapper to its reported id")
+              expectedId bound
+            let reportedOk ← failures.eq
+              (label ++ ": " ++ name ++ " handle " ++ toString index ++ " reports that id")
+              (some expectedId) reported
+            pure (boundOk && reportedOk)
+        | none => do
+            failures.add (label ++ ": " ++ name ++ " handle " ++ toString index) "missing"
+            pure false
+      let mut bindings := true
+      for index in List.range expectedAttempts do
+        bindings := (← checkHandle index) && bindings
+      let outcomeOk ←
+        match outcome, expectOk with
+        | .ok response, true =>
+            failures.eq (label ++ ": " ++ name ++ " returns the retried status")
+              200 response.status.code
+        | .error (.transport actual), false =>
+            failures.eq (label ++ ": " ++ name ++ " preserves the typed transport failure")
+              firstError actual
+        | other, _ => do
+            failures.add (label ++ ": " ++ name ++ " outcome")
+              (describeH2StreamOutcome other)
+            pure false
+      pure (count && handleCount && bindings && outcomeOk)
+    let refusedPost ←
+      run "a REFUSED_STREAM reset" 1 (.protocol (.reset 0x7)) 2 true
+    let otherResetPost ←
+      run "a non-REFUSED reset" 1 (.protocol (.reset 0x1)) 1 false
+    let goAwayAbovePost ←
+      run "a GOAWAY above the request stream" 3 (.protocol (.goAway 0x0 1)) 2 true
+    let goAwayAtPost ←
+      run "a GOAWAY at the request stream" 3 (.protocol (.goAway 0x0 3)) 1 false
+    pure (refusedPost && otherResetPost && goAwayAbovePost && goAwayAtPost)
+
+/-- The in-memory connection the pooled-stream case drives: one increasing odd identifier, the
+scripted outcome cell of every stream opened on it, and how many times the pool acquired it. -/
+structure FakeMuxConnection where
+  nextId : IO.Ref UInt32
+  streams : IO.Ref
+    (Array (UInt32 × IO.Ref (Option (Except (Http.Session.StreamFailure SessionTestError)
+      Response))))
+  acquired : IO.Ref Nat
+  closed : IO.Ref Nat
+
+/-- A scripted stream handle over one outcome cell. -/
+def fakeMuxHandle (streamId : UInt32)
+    (cell : IO.Ref (Option (Except (Http.Session.StreamFailure SessionTestError) Response))) :
+    Http.Session.StreamHandle SessionTestError :=
+  { streamId? := pure (some streamId)
+    await := do
+      match ← cell.get with
+      | some outcome => pure outcome
+      | none => pure (.error (.transport .unreachable))
+    cancel := cell.set (some (.error .cancelled))
+    deadline := cell.set (some (.error .deadline)) }
+
+/-- Complete the scripted stream `streamId` on `connection` with `outcome`. -/
+def resolveFakeStream (connection : FakeMuxConnection) (streamId : UInt32)
+    (outcome : Except (Http.Session.StreamFailure SessionTestError) Response) : IO Unit := do
+  let streams ← connection.streams.get
+  match streams.findSome? (fun entry => if entry.1 == streamId then some entry.2 else none) with
+  | some cell => cell.set (some outcome)
+  | none => pure ()
+
+/-- The multiplexed capability of the fake connection: peer limit one, identifiers 1, 3, 5, … -/
+def fakeMuxCarrier (connection : FakeMuxConnection) (exchanges : IO.Ref Nat) :
+    Http.Session.Pool.Carrier FakeMuxConnection SessionTestError :=
+  { acquire := fun _ => do
+      connection.acquired.modify fun count => count + 1
+      pure (.ok connection)
+    exchange := fun _ _ => do
+      exchanges.modify fun count => count + 1
+      pure (.error .unreachable)
+    reusable? := fun _ => pure (.ok true)
+    close := fun _ => do
+      connection.closed.modify fun count => count + 1
+      pure none
+    multiplex? := some
+      { maxConcurrentStreams? := fun _ => pure (some 1)
+        openStream := fun conn _ => do
+          let streamId ← conn.nextId.modifyGet fun next => (next, next + 2)
+          let cell ← IO.mkRef
+            (none : Option (Except (Http.Session.StreamFailure SessionTestError) Response))
+          conn.streams.modify fun streams => streams.push (streamId, cell)
+          pure (.ok (fakeMuxHandle streamId cell)) } }
+
+/-- Two stream handles for one origin share one pooled multiplexed connection; the peer's limit of
+one queues the second without giving it an identifier, the queued third is retired before start,
+and the queued second is admitted in order once the first ends. The legacy `exchange` route is
+never used. -/
+def poolStreamCapacityCase : IO Bool :=
+  runCase "pool-stream-capacity" fun failures => do
+    let label := "pool-stream-capacity"
+    let nextId ← IO.mkRef 1
+    let streams ← IO.mkRef
+      (#[] : Array (UInt32 × IO.Ref (Option (Except (Http.Session.StreamFailure SessionTestError)
+        Response))))
+    let acquired ← IO.mkRef 0
+    let exchanges ← IO.mkRef 0
+    let closed ← IO.mkRef 0
+    let connection : FakeMuxConnection := { nextId, streams, acquired, closed }
+    let pool ← Http.Session.Pool.new
+      { maxIdlePerOrigin := 1, maxConcurrentStreamsPerOrigin := some 2 }
+      (fakeMuxCarrier connection exchanges)
+    let config : Http.Session.Config SessionTestError :=
+      { classify := fun _ => .permanent, policy := { maxAttempts := 1 } }
+    let session : Http.Session.Session SessionTestError :=
+      { config, transport := Http.Session.Pool.toTransport pool }
+    let requestA : Request :=
+      { url := { scheme := "http", host := "h2.test", path := "/a" } }
+    let requestB : Request :=
+      { url := { scheme := "http", host := "h2.test", path := "/b" } }
+    let requestC : Request :=
+      { url := { scheme := "http", host := "h2.test", path := "/c" } }
+    match ← Http.Session.Session.openStream session requestA,
+        ← Http.Session.Session.openStream session requestB,
+        ← Http.Session.Session.openStream session requestC with
+    | .ok handleA, .ok handleB, .ok handleC => do
+        let idA ← handleA.streamId?
+        let idB ← handleB.streamId?
+        let firstId ← failures.eq (label ++ ": the first stream has a concrete identifier")
+          (some 1) idA
+        let pendingId ← failures.eq (label ++ ": the queued stream reports no identifier")
+          (none) idB
+        handleC.cancel
+        let outcomeC ← handleC.await
+        let cancelledC ←
+          match outcomeC with
+          | .error .cancelled => pure true
+          | other => do
+            failures.add (label ++ ": the queued request is retired before start")
+              (describeStreamOutcome other)
+            pure false
+        resolveFakeStream connection 1
+          (.ok ({ status := { code := 200 }, body := utf8 "a" } : Response))
+        let outcomeA ← handleA.await
+        let responseA ←
+          match outcomeA with
+          | .ok response => do
+              failures.eqBytes (label ++ ": the first stream body") (utf8 "a") response.body
+          | .error failure => do
+              failures.add (label ++ ": the first stream completes") (reprStr failure)
+              pure false
+        let idBAdmitted ← handleB.streamId?
+        let admitted ← failures.eq
+          (label ++ ": the queued stream is admitted once the first ends")
+          (some 3) idBAdmitted
+        resolveFakeStream connection 3
+          (.ok ({ status := { code := 201 }, body := utf8 "b" } : Response))
+        let outcomeB ← handleB.await
+        let responseB ←
+          match outcomeB with
+          | .ok response => do
+              failures.eqBytes (label ++ ": the queued stream body") (utf8 "b") response.body
+          | .error failure => do
+              failures.add (label ++ ": the queued stream completes") (reprStr failure)
+              pure false
+        let acquiredCount ← acquired.get
+        let exchangeCount ← exchanges.get
+        let shared ← failures.eq
+          (label ++ ": both streams share one pooled connection") 1 acquiredCount
+        let exclusive ← failures.eq
+          (label ++ ": the legacy exchange route is not used") 0 exchangeCount
+        let next ← nextId.get
+        let retiredUnused ← failures.eq
+          (label ++ ": the retired queued request never consumed an identifier") 5 next
+        let closedCount ← closed.get
+        let released ← failures.eq
+          (label ++ ": the last stream's slot releases the shared connection") 1 closedCount
+        pure (firstId && pendingId && cancelledC && responseA && admitted && responseB
+          && shared && exclusive && retiredUnused && released)
+    | _, _, _ => do
+      failures.add (label ++ ": the session returns three stream handles") "a stream was refused"
+      pure false
+
+/-! ## Gated multiplexed-stream cases
+
+The cases in this group stop one operation at a gate, drive the competing operation while it is
+held, and then release the gate. Each gate is one-shot and carries no wall-clock wait, so the
+interleaving is deterministic: the case observes the held operation's entry and decides the next
+step from recorded state, never from elapsed time. -/
+
+/-- One-shot gate state: whether an operation should stop at the gate, whether one already did,
+and whether the case has released it. -/
+structure ScriptGateState where
+  armed : Bool := false
+  entered : Bool := false
+  released : Bool := false
+
+/-- A gate a scripted seam stops at once. Arming is separate from setup so fixture construction
+does not touch it. -/
+structure ScriptGate where
+  state : Std.Mutex ScriptGateState
+  changed : Std.Condvar
+
+namespace ScriptGate
+
+def new : IO ScriptGate := do
+  let state ← Std.Mutex.new ({} : ScriptGateState)
+  let changed ← Std.Condvar.new
+  pure { state, changed }
+
+def arm (gate : ScriptGate) : IO Unit := do
+  gate.state.atomically do
+    let state ← get
+    set { state with armed := true }
+  gate.changed.notifyAll
+
+def release (gate : ScriptGate) : IO Unit := do
+  gate.state.atomically do
+    let state ← get
+    set { state with released := true }
+  gate.changed.notifyAll
+
+/-- Stop here once if armed, then wait for the case to release the gate. Later calls pass. -/
+def passOnce (gate : ScriptGate) : IO Unit := do
+  let blocking ← gate.state.atomically do
+    let state ← get
+    if state.armed && !state.entered then
+      set { state with entered := true }
+      pure true
+    else
+      pure false
+  if blocking then do
+    gate.changed.notifyAll
+    gate.state.atomicallyOnce gate.changed
+      (pred := do
+        let state ← get
+        pure state.released)
+      (k := do pure ())
+
+/-- Block until an armed operation has reached the gate. -/
+def awaitEntered (gate : ScriptGate) : IO Unit :=
+  gate.state.atomicallyOnce gate.changed
+    (pred := do
+      let state ← get
+      pure state.entered)
+    (k := do pure ())
+
+end ScriptGate
+
+/-- One scripted multiplexed connection. Every adapter start records the request path, the
+allocated stream identifier, and this connection's identifier, so a case can assert start order
+and which connection carried the request. -/
+structure GatedMuxConnection where
+  id : Nat
+  nextId : IO.Ref UInt32
+  starts : IO.Ref (Array (String × UInt32 × Nat))
+  cells : IO.Ref
+    (Array (UInt32 × IO.Ref
+      (Option (Except (Http.Session.StreamFailure SessionTestError) Response))))
+  closed : IO.Ref Nat
+  rawCancels : IO.Ref Nat
+  rawDeadlines : IO.Ref Nat
+  /-- When set, a raw handle's `cancel` and `deadline` throw, so a case can observe how the pool
+  surfaces a cancellation failure. -/
+  signalThrows : IO.Ref Bool
+
+/-- The fixture a gated pool case drives: one pool over scripted multiplexed connections, the
+shared records its adapter writes, and the gates that hold one operation in flight. -/
+structure GatedMuxFixture where
+  pool : Http.Session.Pool GatedMuxConnection SessionTestError
+  session : Http.Session.Session SessionTestError
+  starts : IO.Ref (Array (String × UInt32 × Nat))
+  cells : IO.Ref
+    (Array (UInt32 × IO.Ref
+      (Option (Except (Http.Session.StreamFailure SessionTestError) Response))))
+  acquired : IO.Ref Nat
+  closed : IO.Ref Nat
+  capacityGate : ScriptGate
+  startGate : ScriptGate
+  /-- The request path whose adapter start stops at `startGate`, when set. -/
+  gatedPath : IO.Ref (Option String)
+  /-- The request path whose adapter start returns a typed reset, when set. -/
+  failPath : IO.Ref (Option String)
+  rawCancels : IO.Ref Nat
+  rawDeadlines : IO.Ref Nat
+  signalThrows : IO.Ref Bool
+
+/-- A request on the gated cases' canonical origin. -/
+def gatedRequest (path : String) : Request :=
+  { url := { scheme := "http", host := "gated.test", path } }
+
+/-- Build a pool over scripted multiplexed connections whose peer limit is `limit`. `acquire`
+hands out a fresh connection per call and records its identifier. The adapter start gate and the
+capacity gate are one-shot, so setup calls pass straight through before a case arms them. -/
+def gatedMuxFixture (limit : Nat) : IO GatedMuxFixture := do
+  let starts ← IO.mkRef (#[] : Array (String × UInt32 × Nat))
+  let cells ← IO.mkRef
+    (#[] : Array (UInt32 × IO.Ref
+      (Option (Except (Http.Session.StreamFailure SessionTestError) Response))))
+  let acquired ← IO.mkRef 0
+  let closed ← IO.mkRef 0
+  let nextId ← IO.mkRef 1
+  let rawCancels ← IO.mkRef 0
+  let rawDeadlines ← IO.mkRef 0
+  let signalThrows ← IO.mkRef false
+  let capacityGate ← ScriptGate.new
+  let startGate ← ScriptGate.new
+  let gatedPath ← IO.mkRef (none : Option String)
+  let failPath ← IO.mkRef (none : Option String)
+  let makeConnection : IO GatedMuxConnection := do
+    let id ← acquired.modifyGet fun count => (count + 1, count + 1)
+    pure { id, nextId, starts, cells, closed, rawCancels, rawDeadlines, signalThrows }
+  let carrier : Http.Session.Pool.Carrier GatedMuxConnection SessionTestError :=
+    { acquire := fun _ => do
+        pure (.ok (← makeConnection))
+      exchange := fun _ _ => pure (.error .unreachable)
+      reusable? := fun _ => pure (.ok true)
+      close := fun _ => do
+        closed.modify fun count => count + 1
+        pure none
+      multiplex? := some
+        { maxConcurrentStreams? := fun _ => do
+            capacityGate.passOnce
+            pure (some limit)
+          openStream := fun connection request => do
+            let path := request.url.path
+            if (← gatedPath.get) == some path then
+              startGate.passOnce
+            if (← failPath.get) == some path then
+              pure (.error .reset)
+            else do
+              let streamId ← connection.nextId.modifyGet fun next => (next, next + 2)
+              connection.starts.modify fun seen =>
+                seen.push (path, streamId, connection.id)
+              let cell ← IO.mkRef
+                (none : Option (Except (Http.Session.StreamFailure SessionTestError)
+                  Response))
+              connection.cells.modify fun entries => entries.push (streamId, cell)
+              pure (.ok {
+                streamId? := pure (some streamId)
+                await := do
+                  match ← cell.get with
+                  | some outcome => pure outcome
+                  | none => pure (.error (.transport .unreachable))
+                cancel := do
+                  if ← connection.signalThrows.get then
+                    throw (IO.userError "scripted raw cancel failure")
+                  connection.rawCancels.modify fun count => count + 1
+                  cell.set (some (.error .cancelled))
+                deadline := do
+                  if ← connection.signalThrows.get then
+                    throw (IO.userError "scripted raw deadline failure")
+                  connection.rawDeadlines.modify fun count => count + 1
+                  cell.set (some (.error .deadline))
+                unprocessed? := fun _ => false }) } }
+  let pool ← Http.Session.Pool.new
+    { maxIdlePerOrigin := 1
+      maxConcurrentStreamsPerOrigin := some limit }
+    carrier
+  let config : Http.Session.Config SessionTestError :=
+    { classify := fun _ => .permanent, policy := { maxAttempts := 1 } }
+  pure { pool
+         session := { config, transport := Http.Session.Pool.toTransport pool }
+         starts, cells, acquired, closed, capacityGate, startGate, gatedPath, failPath
+         rawCancels, rawDeadlines, signalThrows }
+
+/-- Complete the scripted stream `streamId` with `outcome`, when it was opened successfully. -/
+def GatedMuxFixture.resolve (fixture : GatedMuxFixture) (streamId : UInt32)
+    (outcome : Except (Http.Session.StreamFailure SessionTestError) Response) : IO Unit := do
+  let entries ← fixture.cells.get
+  match entries.findSome? (fun entry => if entry.1 == streamId then some entry.2 else none) with
+  | some cell => cell.set (some outcome)
+  | none => pure ()
+
+/-- The request paths of the adapter starts recorded so far, in order. -/
+def GatedMuxFixture.startPaths (fixture : GatedMuxFixture) : IO (Array String) := do
+  let starts ← fixture.starts.get
+  pure (starts.map fun entry => entry.1)
+
+/-- A queued request must not let a fresh submission take a freed slot ahead of it. With capacity
+two and two streams admitted, a third request queues. Releasing one admitted stream stops in the
+admission step's capacity read; a fresh submission made while that step is held reports no
+identifier and queues behind the older request. After the gate is released the older queued
+request starts first, and the fresh one follows when the older ends. -/
+def poolStreamQueuedPriorityCase : IO Bool :=
+  runCase "pool-stream-queued-priority" fun failures => do
+    let label := "pool-stream-queued-priority"
+    let fixture ← gatedMuxFixture 2
+    let requestA := gatedRequest "/a"
+    let requestD := gatedRequest "/d"
+    let requestB := gatedRequest "/b"
+    let requestC := gatedRequest "/c"
+    match ← Http.Session.Session.openStream fixture.session requestA,
+        ← Http.Session.Session.openStream fixture.session requestD,
+        ← Http.Session.Session.openStream fixture.session requestB with
+    | .ok handleA, .ok handleD, .ok handleB => do
+        let pendingB ← failures.eq (label ++ ": the third request queues with no identifier")
+          (none : Option UInt32) (← handleB.streamId?)
+        fixture.capacityGate.arm
+        fixture.resolve 3 (.ok ({ status := { code := 200 }, body := utf8 "d" } : Response))
+        let releaseD ← IO.asTask (do let _ ← handleD.await; pure ())
+        fixture.capacityGate.awaitEntered
+        let submittedC ← IO.asTask (Http.Session.Session.openStream fixture.session requestC)
+        let cOutcome ← IO.wait submittedC
+        let handleC? ←
+          match cOutcome with
+          | .ok (.ok handle) => pure (some handle)
+          | .ok (.error failure) => do
+              failures.add (label ++ ": the fresh submission is accepted as pending")
+                (describeStreamOutcome (.error failure))
+              pure none
+          | .error error => do
+              failures.add (label ++ ": the fresh submission completes") (toString error)
+              pure none
+        let pendingC ←
+          match handleC? with
+          | some handleC =>
+              failures.eq (label ++ ": the fresh request queues behind the older one")
+                (none : Option UInt32) (← handleC.streamId?)
+          | none => pure false
+        fixture.capacityGate.release
+        let releaseOk ←
+          match ← IO.wait releaseD with
+          | .ok () => pure true
+          | .error error => do
+              failures.add (label ++ ": the gated release completes") (toString error)
+              pure false
+        let afterRelease ← fixture.starts.get
+        let olderFirst ← failures.eq
+          (label ++ ": the older queued request starts before the fresh request")
+          (#[("/a", (1 : UInt32), 1), ("/d", (3 : UInt32), 1), ("/b", (5 : UInt32), 1)]
+            : Array (String × UInt32 × Nat))
+          afterRelease
+        match handleC? with
+        | none => pure (pendingB && pendingC && releaseOk && olderFirst)
+        | some handleC => do
+            fixture.resolve 5 (.ok ({ status := { code := 200 } } : Response))
+            let outcomeB ← handleB.await
+            let completedB ←
+              match outcomeB with
+              | .ok response =>
+                  failures.eq (label ++ ": the older queued request completes") 200
+                    response.status.code
+              | .error failure => do
+                  failures.add (label ++ ": the older queued request completes")
+                    (describeStreamOutcome (.error failure))
+                  pure false
+            let idC ← handleC.streamId?
+            let admittedC ← failures.eq
+              (label ++ ": the fresh request is admitted only after the older one ends")
+              (some 7) idC
+            let afterOlder ← fixture.starts.get
+            let finalOrder ← failures.eq (label ++ ": the final start order is FIFO")
+              (#[("/a", (1 : UInt32), 1), ("/d", (3 : UInt32), 1), ("/b", (5 : UInt32), 1),
+                 ("/c", (7 : UInt32), 1)] : Array (String × UInt32 × Nat))
+              afterOlder
+            fixture.resolve 7 (.ok ({ status := { code := 200 } } : Response))
+            let _ ← handleC.await
+            fixture.resolve 1 (.ok ({ status := { code := 200 } } : Response))
+            let _ ← handleA.await
+            let acquiredCount ← fixture.acquired.get
+            let closedCount ← fixture.closed.get
+            let shared ← failures.eq (label ++ ": every stream shares one connection")
+              1 acquiredCount
+            let released ← failures.eq (label ++ ": the empty connection is closed once")
+              1 closedCount
+            pure (pendingB && pendingC && releaseOk && olderFirst && completedB && admittedC
+              && finalOrder && shared && released)
+    | _, _, _ => do
+      failures.add (label ++ ": three stream handles are returned") "a stream was refused"
+      pure false
+
+/-- With capacity one, a request whose adapter start is in flight holds the origin's admission: a
+second submission stays pending, reporting no identifier and recording no adapter start. Releasing
+the first start records it, and the queued submission is admitted only when the first stream ends,
+so the adapter start order is the submission order. The pending handle's empty identifier is the
+public observable, and the later recorded start is the affirmative control for its absence. -/
+def poolStreamConcurrentReleaseCase : IO Bool :=
+  runCase "pool-stream-concurrent-release" fun failures => do
+    let label := "pool-stream-concurrent-release"
+    let fixture ← gatedMuxFixture 1
+    let requestB := gatedRequest "/b"
+    let requestC := gatedRequest "/c"
+    fixture.gatedPath.set (some "/b")
+    fixture.startGate.arm
+    let openingB ← IO.asTask (Http.Session.Session.openStream fixture.session requestB)
+    fixture.startGate.awaitEntered
+    match ← Http.Session.Session.openStream fixture.session requestC with
+    | .error failure => do
+        failures.add (label ++ ": the second submission queues")
+          (describeStreamOutcome (.error failure))
+        fixture.startGate.release
+        let _ ← IO.wait openingB
+        pure false
+    | .ok handleC => do
+        let duringB ← fixture.startPaths
+        let heldStart ← failures.eq
+          (label ++ ": the held adapter start has not recorded its own start")
+          (#[] : Array String) duringB
+        let pendingC ← failures.eq
+          (label ++ ": the queued submission reports no identifier while the start is held")
+          (none : Option UInt32) (← handleC.streamId?)
+        let noC ← failures.true
+          (label ++ ": no adapter start is recorded for the queued submission")
+          (!duringB.contains "/c")
+        fixture.startGate.release
+        let handleB? ←
+          match ← IO.wait openingB with
+          | .ok (.ok handle) => pure (some handle)
+          | .ok (.error failure) => do
+              failures.add (label ++ ": the held submission returns a stream handle")
+                (describeStreamOutcome (.error failure))
+              pure none
+          | .error error => do
+              failures.add (label ++ ": the held submission completes") (toString error)
+              pure none
+        match handleB? with
+        | none => pure false
+        | some handleB => do
+            let admittedB ← failures.eq (label ++ ": the held start is admitted with its identifier")
+              (some 1) (← handleB.streamId?)
+            fixture.resolve 1 (.ok ({ status := { code := 200 } } : Response))
+            let _ ← handleB.await
+            let afterFirst ← fixture.starts.get
+            let ordered ← failures.eq
+              (label ++ ": the queued submission starts after the held start completes")
+              (#[("/b", (1 : UInt32), 1), ("/c", (3 : UInt32), 1)]
+                : Array (String × UInt32 × Nat))
+              afterFirst
+            let admittedC ← failures.eq
+              (label ++ ": the queued submission is admitted when the first stream ends")
+              (some 3) (← handleC.streamId?)
+            fixture.resolve 3 (.ok ({ status := { code := 200 } } : Response))
+            let _ ← handleC.await
+            let closedCount ← fixture.closed.get
+            let released ← failures.eq (label ++ ": the empty connection is closed once")
+              1 closedCount
+            pure (heldStart && pendingC && noC && admittedB && ordered && admittedC
+              && released)
+
+/-- A replacement connection must not receive a reservation taken before it, and an adapter
+submission must never run on the connection that was replaced. An opening request stops in the
+capacity read; while it is held, its connection is released and replaced. The retry then starts
+on the replacement's identifier, never on the stale connection. -/
+def poolStreamReplacementCase : IO Bool :=
+  runCase "pool-stream-replacement" fun failures => do
+    let label := "pool-stream-replacement"
+    let fixture ← gatedMuxFixture 2
+    let requestA := gatedRequest "/a"
+    let requestR := gatedRequest "/r"
+    let requestS := gatedRequest "/s"
+    match ← Http.Session.Session.openStream fixture.session requestA with
+    | .error failure => do
+        failures.add (label ++ ": the first stream opens") (describeStreamOutcome (.error failure))
+        pure false
+    | .ok handleA => do
+        fixture.capacityGate.arm
+        let openingR ← IO.asTask (Http.Session.Session.openStream fixture.session requestR)
+        fixture.capacityGate.awaitEntered
+        fixture.resolve 1 (.ok ({ status := { code := 200 } } : Response))
+        let _ ← handleA.await
+        let closedFirst ← fixture.closed.get
+        let firstClosed ← failures.eq
+          (label ++ ": releasing the held connection closes it before replacement")
+          1 closedFirst
+        match ← Http.Session.Session.openStream fixture.session requestS with
+        | .error failure => do
+            failures.add (label ++ ": the replacement stream opens")
+              (describeStreamOutcome (.error failure))
+            pure false
+        | .ok handleS => do
+            let idS ← handleS.streamId?
+            let replacementId ← failures.eq (label ++ ": the replacement gets a fresh identifier")
+              (some 3) idS
+            fixture.capacityGate.release
+            let rOutcome ← IO.wait openingR
+            let handleR? ←
+              match rOutcome with
+              | .ok (.ok handle) => pure (some handle)
+              | .ok (.error failure) => do
+                  failures.add (label ++ ": the held request retries successfully")
+                    (describeStreamOutcome (.error failure))
+                  pure none
+              | .error error => do
+                  failures.add (label ++ ": the held request completes") (toString error)
+                  pure none
+            let rOnReplacement ←
+              match handleR? with
+              | none => pure false
+              | some handleR => do
+                  let idR ← handleR.streamId?
+                  failures.eq (label ++ ": the retried request opens on the replacement")
+                    (some 5) idR
+            let starts ← fixture.starts.get
+            let rRecord? : Option (String × UInt32 × Nat) :=
+              starts.findSome? fun (entry : String × UInt32 × Nat) =>
+                if entry.1 == "/r" then some entry else none
+            let usedReplacement ←
+              match rRecord? with
+              | some record =>
+                  failures.eq
+                    (label ++ ": the retried adapter call uses the replacement connection")
+                    (some ((5 : UInt32), 2)) (some (record.2.1, record.2.2))
+              | none => do
+                  failures.add (label ++ ": the retried request reaches the adapter")
+                    "no start was recorded"
+                  pure false
+            let staleAbsent ← failures.true
+              (label ++ ": the stale connection never carries the retried request")
+              (!(starts.any fun (entry : String × UInt32 × Nat) =>
+                entry.1 == "/r" && entry.2.2 == 1))
+            let acquiredCount ← fixture.acquired.get
+            let twoConnections ← failures.eq
+              (label ++ ": the fixture acquired exactly two connections") 2 acquiredCount
+            match handleR? with
+            | none => pure (firstClosed && replacementId && rOnReplacement && usedReplacement
+                && staleAbsent && twoConnections)
+            | some handleR => do
+                fixture.resolve 5 (.ok ({ status := { code := 200 } } : Response))
+                fixture.resolve 3 (.ok ({ status := { code := 200 } } : Response))
+                let _ ← handleR.await
+                let _ ← handleS.await
+                let closedCount ← fixture.closed.get
+                let bothClosed ← failures.eq
+                  (label ++ ": both connections are closed after their streams end")
+                  2 closedCount
+                pure (firstClosed && replacementId && rOnReplacement && usedReplacement
+                  && staleAbsent && twoConnections && bothClosed)
+
+/-- A caller signal delivered while the admission step is opening a queued request must remain
+the request's terminal outcome. The raw stream is cancelled on success, an adapter failure does
+not overwrite the signal, and the reservation is returned so the empty connection closes. -/
+def poolStreamOpeningSignalCase : IO Bool :=
+  runCase "pool-stream-opening-signal" fun failures => do
+    let runSignal (name : String)
+        (signal : Http.Session.StreamHandle SessionTestError → IO Unit)
+        (expected : Http.Session.StreamFailure SessionTestError)
+        (adapterFails : Bool) : IO Bool := do
+      let label := "pool-stream-opening-signal: " ++ name
+      let fixture ← gatedMuxFixture 1
+      let requestA := gatedRequest "/a"
+      let requestB := gatedRequest "/b"
+      match ← Http.Session.Session.openStream fixture.session requestA,
+          ← Http.Session.Session.openStream fixture.session requestB with
+      | .ok handleA, .ok handleB => do
+          fixture.gatedPath.set (some "/b")
+          if adapterFails then
+            fixture.failPath.set (some "/b")
+          fixture.startGate.arm
+          fixture.resolve 1 (.ok ({ status := { code := 200 } } : Response))
+          let releaseA ← IO.asTask (do let _ ← handleA.await; pure ())
+          fixture.startGate.awaitEntered
+          signal handleB
+          let early ← handleB.await
+          let earlyOk ←
+            match early with
+            | .error failure => do
+                if failure == expected then pure true
+                else do
+                  failures.add (label ++ ": the signal is the early outcome")
+                    (describeStreamOutcome (.error failure))
+                  pure false
+            | other => do
+                failures.add (label ++ ": the signal is the early outcome")
+                  (describeStreamOutcome other)
+                pure false
+          fixture.startGate.release
+          let releaseOk ←
+            match ← IO.wait releaseA with
+            | .ok () => pure true
+            | .error error => do
+                failures.add (label ++ ": the signed release completes") (toString error)
+                pure false
+          let late ← handleB.await
+          let preserved ←
+            match late with
+            | .error failure => do
+                if failure == expected then pure true
+                else do
+                  failures.add (label ++ ": the adapter failure does not overwrite the signal")
+                    (describeStreamOutcome (.error failure))
+                  pure false
+            | other => do
+                failures.add (label ++ ": the terminal outcome is the caller signal")
+                  (describeStreamOutcome other)
+                pure false
+          let paths ← fixture.startPaths
+          let startedOnlyAdmitted ← failures.eq
+            (label ++ ": a retired request never receives a visible start")
+            (if adapterFails then #["/a"] else #["/a", "/b"])
+            paths
+          let rawCancels ← fixture.rawCancels.get
+          let rawDeadlines ← fixture.rawDeadlines.get
+          let rawSignal ←
+            if adapterFails then
+              failures.true (label ++ ": an adapter refusal produces no raw handle")
+                (rawCancels == 0 && rawDeadlines == 0)
+            else
+              match expected with
+              | .cancelled =>
+                  failures.eq (label ++ ": the raw stream is cancelled on success") 1 rawCancels
+              | .deadline =>
+                  failures.eq (label ++ ": the raw stream receives the deadline") 1 rawDeadlines
+              | _ => pure false
+          let closedCount ← fixture.closed.get
+          let released ← failures.eq (label ++ ": the returned reservation closes the connection")
+            1 closedCount
+          pure (earlyOk && releaseOk && preserved && startedOnlyAdmitted && rawSignal && released)
+      | _, _ => do
+        failures.add (label ++ ": two stream handles are returned") "a stream was refused"
+        pure false
+    let cancelSuccess ←
+      runSignal "cancel during opening" (fun handle => handle.cancel) .cancelled false
+    let deadlineSuccess ←
+      runSignal "deadline during opening" (fun handle => handle.deadline) .deadline false
+    let cancelFailure ←
+      runSignal "cancel preserves over adapter refusal" (fun handle => handle.cancel) .cancelled
+        true
+    let deadlineFailure ←
+      runSignal "deadline preserves over adapter refusal" (fun handle => handle.deadline)
+        .deadline true
+    pure (cancelSuccess && deadlineSuccess && cancelFailure && deadlineFailure)
+
+/-- A caller signal delivered while the admission step is opening a queued request, followed by a
+throwing raw-stream cancellation, must surface that cancellation failure with the origin and
+connection generation. Exactly the stale generation's request reached the adapter, and the next
+queued request is not submitted after the failure. -/
+def poolStreamOpeningCancelFailureCase : IO Bool :=
+  runCase "pool-stream-opening-cancel-failure" fun failures => do
+    let label := "pool-stream-opening-cancel-failure"
+    let fixture ← gatedMuxFixture 1
+    let requestA := gatedRequest "/a"
+    let requestB := gatedRequest "/b"
+    let requestC := gatedRequest "/c"
+    match ← Http.Session.Session.openStream fixture.session requestA,
+        ← Http.Session.Session.openStream fixture.session requestB,
+        ← Http.Session.Session.openStream fixture.session requestC with
+    | .ok handleA, .ok handleB, .ok handleC => do
+        fixture.gatedPath.set (some "/b")
+        fixture.signalThrows.set true
+        fixture.startGate.arm
+        fixture.resolve 1 (.ok ({ status := { code := 200 } } : Response))
+        let releaseA ← IO.asTask (do let _ ← handleA.await; pure ())
+        fixture.startGate.awaitEntered
+        handleB.cancel
+        let early ← handleB.await
+        let earlyOk ←
+          match early with
+          | .error .cancelled => pure true
+          | other => do
+              failures.add (label ++ ": the caller signal retires the queued request")
+                (describeStreamOutcome other)
+              pure false
+        fixture.startGate.release
+        let surfaced ←
+          match ← IO.wait releaseA with
+          | .ok () => do
+              failures.add (label ++ ": a throwing raw cancellation fails the release")
+                "the release completed normally"
+              pure false
+          | .error error =>
+              let text := toString error
+              failures.true
+                (label ++ ": the raw cancellation failure names the origin and generation")
+                (text.contains "gated.test" && text.contains "generation"
+                  && text.contains "scripted raw cancel failure")
+        let paths ← fixture.startPaths
+        let staleOnly ← failures.eq
+          (label ++ ": only the stale generation's requests reached the adapter")
+          #["/a", "/b"] paths
+        let noReplacement ← failures.true
+          (label ++ ": no replacement submission follows the cancellation failure")
+          (!paths.contains "/c")
+        let idC ← handleC.streamId?
+        let nextStillQueued ← failures.eq
+          (label ++ ": the next queued request remains unsubmitted")
+          (none : Option UInt32) idC
+        pure (earlyOk && surfaced && staleOnly && noReplacement && nextStillQueued)
+    | _, _, _ => do
+      failures.add (label ++ ": three stream handles are returned") "a stream was refused"
+      pure false
+
+/-- A caller signal delivered during a replay's transport submission must cancel the replacement
+instead of submitting again. A throwing replacement cancellation is surfaced with the request and
+attempt context, and no further attempt is made. -/
+def sessionStreamReplayCancelFailureCase : IO Bool :=
+  runCase "session-stream-replay-cancel-failure" fun failures => do
+    let label := "session-stream-replay-cancel-failure"
+    let attempts ← IO.mkRef 0
+    let submitGate ← ScriptGate.new
+    let transport : Http.Session.Transport SessionTestError :=
+      { send := fun _ => pure (.error .unreachable)
+        openStream? := some fun _ => do
+          let index ← attempts.modifyGet fun count => (count, count + 1)
+          if index == 0 then
+            pure (.ok {
+              streamId? := pure (some 1)
+              await := pure (.error (.transport .refused))
+              cancel := pure ()
+              deadline := pure ()
+              unprocessed? := fun _ => false })
+          else do
+            submitGate.passOnce
+            pure (.ok {
+              streamId? := pure (some 3)
+              await := pure (.ok ({ status := { code := 200 } } : Response))
+              cancel := throw (IO.userError "scripted replacement cancel failure")
+              deadline := throw (IO.userError "scripted replacement deadline failure")
+              unprocessed? := fun _ => false }) }
+    let config : Http.Session.Config SessionTestError :=
+      { classify := fun _ => .retryable
+        policy := { maxAttempts := 3 } }
+    let session : Http.Session.Session SessionTestError := { config, transport }
+    let request : Request :=
+      { method := .get, url := { scheme := "http", host := "retry.test", path := "/submit" } }
+    match ← Http.Session.Session.openStream session request with
+    | .error failure => do
+        failures.add (label ++ ": the stream is submitted")
+          (describeStreamOutcome (.error failure))
+        pure false
+    | .ok handle => do
+        submitGate.arm
+        let awaiting ← IO.asTask handle.await
+        submitGate.awaitEntered
+        handle.cancel
+        submitGate.release
+        let surfaced ←
+          match ← IO.wait awaiting with
+          | .ok outcome => do
+              failures.add (label ++ ": a throwing replacement cancellation surfaces")
+                (describeStreamOutcome outcome)
+              pure false
+          | .error error =>
+              let text := toString error
+              failures.true
+                (label ++ ": the cancellation failure names the request and attempt")
+                (text.contains "/submit" && text.contains "attempt 2"
+                  && text.contains "scripted replacement cancel failure")
+        let count ← attempts.get
+        let noFurther ← failures.eq
+          (label ++ ": no further attempt follows the cancellation failure") 2 count
+        pure (surfaced && noFurther)
+
+/-- A caller signal delivered during a retry delay must suppress the replay. The first attempt
+fails with a retryable transport failure and the driver stops in the injected sleep; cancelling
+or delivering the deadline while it is held reports that signal and submits nothing further. The
+second submission would succeed, so a replay is observable as a second attempt. -/
+def sessionStreamRetrySignalCase : IO Bool :=
+  runCase "session-stream-retry-signal" fun failures => do
+    let runSignal (name : String)
+        (signal : Http.Session.StreamHandle SessionTestError → IO Unit)
+        (expected : Http.Session.StreamFailure SessionTestError) : IO Bool := do
+      let label := "session-stream-retry-signal: " ++ name
+      let attempts ← IO.mkRef 0
+      let sleepGate ← ScriptGate.new
+      let transport : Http.Session.Transport SessionTestError :=
+        { send := fun _ => pure (.error .unreachable)
+          openStream? := some fun _ => do
+            let index ← attempts.modifyGet fun count => (count, count + 1)
+            if index == 0 then
+              pure (.ok {
+                streamId? := pure (some 1)
+                await := pure (.error (.transport .refused))
+                cancel := pure ()
+                deadline := pure ()
+                unprocessed? := fun _ => false })
+            else
+              pure (.ok {
+                streamId? := pure (some 3)
+                await := pure (.ok ({ status := { code := 200 } } : Response))
+                cancel := pure ()
+                deadline := pure ()
+                unprocessed? := fun _ => false }) }
+      let config : Http.Session.Config SessionTestError :=
+        { classify := fun _ => .retryable
+          policy := { maxAttempts := 2 }
+          sleep := fun _ => sleepGate.passOnce }
+      let session : Http.Session.Session SessionTestError := { config, transport }
+      let request : Request :=
+        { method := .get, url := { scheme := "http", host := "retry.test", path := "/submit" } }
+      match ← Http.Session.Session.openStream session request with
+      | .error failure => do
+          failures.add (label ++ ": the stream is submitted")
+            (describeStreamOutcome (.error failure))
+          pure false
+      | .ok handle => do
+          sleepGate.arm
+          let awaiting ← IO.asTask handle.await
+          sleepGate.awaitEntered
+          signal handle
+          sleepGate.release
+          let outcome ← IO.wait awaiting
+          let outcomeOk ←
+            match outcome with
+            | .ok (.error failure) =>
+                if failure == expected then pure true
+                else do
+                  failures.add (label ++ ": the caller signal is the terminal outcome")
+                    (describeStreamOutcome (.error failure))
+                  pure false
+            | .ok (.ok response) => do
+                failures.add (label ++ ": the replay is suppressed")
+                  (describeStreamOutcome (.ok response))
+                pure false
+            | .error error => do
+                failures.add (label ++ ": the wait completes") (toString error)
+                pure false
+          let count ← attempts.get
+          let noReplay ← failures.eq (label ++ ": no request is submitted after the signal")
+            1 count
+          pure (outcomeOk && noReplay)
+    let cancelSleep ←
+      runSignal "cancel during retry sleep" (fun handle => handle.cancel) .cancelled
+    let deadlineSleep ←
+      runSignal "deadline during retry sleep" (fun handle => handle.deadline) .deadline
+    pure (cancelSleep && deadlineSleep)
+
 /-- Every session case. `SessionCheck.lean` runs this group alone, and `run` includes it. -/
 def sessionCases : IO Bool := do
   let mut ok := true
@@ -2381,6 +3636,17 @@ def sessionCases : IO Bool := do
   ok := (← sessionRejectsZeroRetryBudgetBeforeTransportCase) && ok
   ok := (← sessionNormalizesAbsoluteLocationDotSegmentsCase) && ok
   ok := (← sessionNormalizesNetworkPathLocationDotSegmentsCase) && ok
+  ok := (← sessionStreamOwnIdentifierCase) && ok
+  ok := (← sessionStreamUnprocessedRetryCase) && ok
+  ok := (← sessionStreamH2UnprocessedCase) && ok
+  ok := (← poolStreamCapacityCase) && ok
+  ok := (← poolStreamQueuedPriorityCase) && ok
+  ok := (← poolStreamConcurrentReleaseCase) && ok
+  ok := (← poolStreamReplacementCase) && ok
+  ok := (← poolStreamOpeningSignalCase) && ok
+  ok := (← poolStreamOpeningCancelFailureCase) && ok
+  ok := (← sessionStreamReplayCancelFailureCase) && ok
+  ok := (← sessionStreamRetrySignalCase) && ok
   let switchExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   ok := (← switchTakeoverCase switchExecutor) && ok
   pure ok

@@ -157,6 +157,13 @@ structure Config (Error : Type) where
   release, and expiry is measured against it at selection. Injected so a caller can drive it
   deterministically. -/
   now : IO Nat := IO.monoMsNow
+  /-- The most concurrent multiplexed streams this pool opens for one canonical origin, or `none`
+  for no pool-imposed limit. The effective capacity is the minimum of this value and the peer's
+  `MAX_CONCURRENT_STREAMS`, read from the connection when admission is considered. A stream
+  beyond capacity is queued, not blocked, and its handle reports no stream identifier until it is
+  admitted. This bound applies only to the multiplexed `openStream` route; idle carriers and the
+  legacy whole-response exchange keep their existing rules. -/
+  maxConcurrentStreamsPerOrigin : Option Nat := none
   /-- What to do with a close failure the adapter reports for a carrier the pool is dropping: a
   typed close failure or the adapter's close note. The default discards the diagnostic; a
   deployment that needs close failures visible supplies a logging sink here. A hook that returns
@@ -179,6 +186,16 @@ structure CarrierStream (Error : Type) where
   /-- Abandon an incomplete exchange, ending its claim on the carrier. Idempotent; a completed
   stream is left alone. -/
   close : IO Unit
+
+/-- The multiplexed-stream capability an adapter supplies for a connection type it already
+establishes. The pool holds one such connection per canonical origin and opens independent
+streams on it; the adapter reports the peer's current stream limit and returns a `StreamHandle`
+for each request, even when its own queue defers that request's HEADERS. -/
+structure Multiplex (Connection Error : Type) where
+  /-- The peer's current `MAX_CONCURRENT_STREAMS`, or `none` when the peer has named no limit. -/
+  maxConcurrentStreams? : Connection → IO (Option Nat)
+  /-- Submit one request as a stream on `connection` and return its handle. -/
+  openStream : Connection → Request → IO (Except Error (StreamHandle Error))
 
 /-- The adapter operations a pool drives. Each operation belongs to the adapter because only it
 knows how to open, exchange over, drain, inspect and close its own carrier type. -/
@@ -211,6 +228,12 @@ structure Carrier (Connection Error : Type) where
   unbounded `exchange`. An adapter that can enforce the bound overrides this operation. -/
   exchangeBounded? : Option (Nat → Connection → Request →
     IO (Except (BoundedFailure Error) Response)) := none
+  /-- The multiplexed-stream capability, when the adapter's connection type carries many
+  independent streams. The default is `none`, which keeps every existing carrier literal
+  source-compatible; `Pool.openStream` then refuses with `StreamFailure.unsupported` instead of
+  substituting a whole-response exchange. A carrier that supplies this capability keeps the
+  legacy `exchange` operations exclusive: the two routes use separate connection records. -/
+  multiplex? : Option (Multiplex Connection Error) := none
 
 /-! ## Idle state -/
 
@@ -220,15 +243,151 @@ private structure Idle (Connection : Type) where
   connection : Connection
   since : Nat
 
-/-- The pool's guarded state: one list of idle carriers per canonical origin. -/
-private structure State (Connection : Type) where
+/-- Where one queued multiplexed-stream request stands: waiting for a per-origin slot, being
+opened by the admission step, opened with its transport handle, or retired by a caller signal. A
+signal that arrives while the admission step is opening the request is recorded as retired; the
+admission step observes it after the adapter returns, forwards it to the raw stream, and does not
+install a handle. -/
+private inductive PendingStatus (Error : Type) where
+  | waiting
+  | opening
+  | opened (handle : StreamHandle Error)
+  | retired (failure : StreamFailure Error)
+
+/-- A queued request's shared cell: its status and the condition a waiting `await` uses. -/
+private structure PendingCell (Error : Type) where
+  status : Std.Mutex (PendingStatus Error)
+  ready : Std.Condvar
+
+namespace PendingCell
+
+/-- A fresh cell in the waiting state. -/
+private def new : IO (PendingCell Error) := do
+  let status ← Std.Mutex.new (.waiting : PendingStatus Error)
+  let ready ← Std.Condvar.new
+  pure { status, ready }
+
+/-- Wait until this request is opened or retired, then report the transport handle or the caller
+signal. The status lock is released while waiting, so admission or a signal can publish. -/
+private def await (cell : PendingCell Error) :
+    IO (Except (StreamFailure Error) Response) := do
+  let resolution ← cell.status.atomicallyOnce cell.ready
+    (pred := do
+      let status ← get
+      match status with
+      | .waiting => pure false
+      | .opening => pure false
+      | .opened _ => pure true
+      | .retired _ => pure true)
+    (k := do
+      let status ← get
+      pure status)
+  match resolution with
+  | .opened handle => handle.await
+  | .retired failure => pure (.error failure)
+  | .waiting => pure (.error .cancelled)
+  | .opening => pure (.error .cancelled)
+
+/-- Retire a queued request, or forward the signal to the handle once admission installed one.
+`cancel` and `deadline` are distinct caller signals but have the same queue semantics. A signal
+that arrives while the admission step is opening the request is recorded as the terminal signal
+before the adapter returns, so the adapter's own failure cannot replace it. -/
+private def signal (cell : PendingCell Error) (failure : StreamFailure Error)
+    (cancel : Bool) : IO Unit := do
+  let opened? ← cell.status.atomically do
+    let status ← get
+    match status with
+    | .waiting => set (.retired failure : PendingStatus Error); pure none
+    | .opening => set (.retired failure : PendingStatus Error); pure none
+    | .opened handle => pure (some handle)
+    | .retired _ => pure none
+  match opened? with
+  | some handle => if cancel then handle.cancel else handle.deadline
+  | none => pure ()
+  cell.ready.notifyAll
+
+/-- This queued request as a `StreamHandle`: it reports no identifier until admission installs a
+transport handle, and its signal methods retire it while it waits and cancel the raw stream if
+submission is already in flight. -/
+private def handle (cell : PendingCell Error) : StreamHandle Error :=
+  { streamId? := do
+      let status ← cell.status.atomically do
+        let status ← get
+        pure status
+      match status with
+      | .opened handle => handle.streamId?
+      | _ => pure none
+    await := cell.await
+    cancel := cell.signal .cancelled true
+    deadline := cell.signal .deadline false }
+
+end PendingCell
+
+/-- One request waiting in a per-origin stream queue. -/
+private structure PendingOpen (Error : Type) where
+  request : Request
+  cell : PendingCell Error
+
+/-- What one admission pass found: nothing to do, an empty entry whose connection must be closed
+outside the state lock, or a queued request whose slot is now reserved. -/
+private inductive AdmissionStep (Connection Error : Type) where
+  | done
+  | close (connection : Connection)
+  | claimed (connection : Connection) (pending : PendingOpen Error)
+
+/-- What an admission decision under the state lock found: the connection entry changed, the
+request joined the queue behind `cell`, or the caller may reserve a slot by starting its own
+adapter submission. -/
+private inductive OpenDecision (Error : Type) where
+  | missing
+  | start
+  | queued (cell : PendingCell Error)
+
+/-- What the admission step found when it tried to install a wrapped handle into a pending cell:
+either the cell was still opening, or a caller signal retired it first with that signal. Those are
+the only statuses a successfully claimed cell can reach here: the claim moves it from `waiting` to
+`opening`, a caller signal retires `waiting` or `opening`, and only this installation writes
+`opened`. No transition returns a cell to `waiting`, so no other status can be observed. -/
+private inductive InstallDecision (Error : Type) where
+  | installed
+  | signalled (failure : StreamFailure Error)
+
+/-- The installation match's panic target needs an inhabited type; `installed` is a default value
+that no reachable status produces. -/
+private instance : Inhabited (InstallDecision Error) := ⟨.installed⟩
+
+/-- What one serialized direct admission produced: the wrapper handle to return, a typed adapter
+refusal, or a request to redo the whole operation against the connection entry that replaced the
+one it validated. -/
+private inductive StartOutcome (Error : Type) where
+  | opened (handle : StreamHandle Error)
+  | failed (failure : StreamFailure Error)
+  | retry
+
+/-- One multiplexed connection and its stream accounting: how many streams are admitted and
+which requests wait for a slot. `generation` is unique to this entry, so a reservation, claim, or
+release carries the entry it was taken on and cannot change a replacement's accounting. A queued
+request occupies no slot and is skipped if it was retired before admission. -/
+private structure MuxEntry (Connection Error : Type) where
+  connection : Connection
+  generation : Nat
+  active : Nat := 0
+  queue : List (PendingOpen Error) := []
+
+/-- The pool's guarded state: one list of idle carriers per canonical origin, one multiplexed
+connection per origin together with its stream admissions and queue, the per-origin admission
+mutex that serializes adapter starts, and the next connection generation. -/
+private structure State (Connection Error : Type) where
   buckets : List (Origin × List (Idle Connection)) := []
+  multiplexed : List (Origin × MuxEntry Connection Error) := []
+  admissions : List (Origin × Std.Mutex Unit) := []
+  nextGeneration : Nat := 0
 
 namespace State
 
 /-- Add `entry` at the end of `origin`'s bucket, preserving release order. -/
-private def addIdle (state : State Connection) (origin : Origin) (entry : Idle Connection) :
-    State Connection :=
+private def addIdle (state : State Connection Error) (origin : Origin)
+    (entry : Idle Connection) : State Connection Error :=
   let rec go : List (Origin × List (Idle Connection)) →
       List (Origin × List (Idle Connection))
     | [] => [(origin, [entry])]
@@ -241,8 +400,8 @@ private def addIdle (state : State Connection) (origin : Origin) (entry : Idle C
 
 /-- Take the oldest idle carrier of `origin`, if any. Removing the last idle carrier of an origin
 also removes that origin's bucket, so an empty bucket does not outlive its last entry. -/
-private def takeIdle (state : State Connection) (origin : Origin) :
-    Option (Idle Connection) × State Connection :=
+private def takeIdle (state : State Connection Error) (origin : Origin) :
+    Option (Idle Connection) × State Connection Error :=
   let rec go : List (Origin × List (Idle Connection)) →
       Option (Idle Connection) × List (Origin × List (Idle Connection))
     | [] => (none, [])
@@ -262,8 +421,8 @@ private def takeIdle (state : State Connection) (origin : Origin) :
 those entries in release order. A bucket left with no entry is removed, the way `takeIdle` removes
 a bucket whose last entry it takes. `Nat` subtraction saturates, so a clock reading below an
 entry's stamp leaves it live unless `idleTtlMs` is `0`. -/
-private def expireIdle (state : State Connection) (origin : Origin) (now idleTtlMs : Nat) :
-    List (Idle Connection) × State Connection :=
+private def expireIdle (state : State Connection Error) (origin : Origin) (now idleTtlMs : Nat) :
+    List (Idle Connection) × State Connection Error :=
   match state.buckets.find? (fun (key, _) => key == origin) with
   | none => ([], state)
   | some (_, entries) =>
@@ -280,7 +439,7 @@ private def expireIdle (state : State Connection) (origin : Origin) (now idleTtl
         (expired, { state with buckets })
 
 /-- How many carriers are idle for `origin`. -/
-private def idleCount (state : State Connection) (origin : Origin) : Nat :=
+private def idleCount (state : State Connection Error) (origin : Origin) : Nat :=
   match state.buckets.find? (fun (key, _) => key == origin) with
   | some (_, entries) => entries.length
   | none => 0
@@ -290,8 +449,8 @@ returning the removed `(origin, connection)` pairs in bucket and release order. 
 no entry is removed, the way `takeIdle` removes a bucket whose last entry it takes; every live
 entry stays in its bucket and in its order. `Nat` subtraction saturates, so a clock reading below
 an entry's stamp leaves it live unless `idleTtlMs` is `0`. -/
-private def sweep (state : State Connection) (now idleTtlMs : Nat) :
-    List (Origin × Connection) × State Connection :=
+private def sweep (state : State Connection Error) (now idleTtlMs : Nat) :
+    List (Origin × Connection) × State Connection Error :=
   let step
       (acc : List (Origin × Connection) × List (Origin × List (Idle Connection)))
       (bucket : Origin × List (Idle Connection)) :
@@ -302,6 +461,74 @@ private def sweep (state : State Connection) (now idleTtlMs : Nat) :
     (pairs, if live.isEmpty then acc.2 else (bucket.1, live) :: acc.2)
   let (pairs, buckets) := state.buckets.foldl step ([], [])
   (pairs.reverse, { state with buckets := buckets.reverse })
+
+/-- The multiplexed connection recorded for `origin`, and its stream accounting, if any. -/
+private def findMux? (state : State Connection Error) (origin : Origin) :
+    Option (MuxEntry Connection Error) :=
+  state.multiplexed.findSome? fun entry =>
+    if entry.1 == origin then some entry.2 else none
+
+/-- Install `entry` as `origin`'s multiplexed connection, replacing any previous record. -/
+private def setMux (state : State Connection Error) (origin : Origin)
+    (entry : MuxEntry Connection Error) : State Connection Error :=
+  let rec go : List (Origin × MuxEntry Connection Error) →
+      List (Origin × MuxEntry Connection Error)
+    | [] => [(origin, entry)]
+    | (key, current) :: rest =>
+        if key == origin then (key, entry) :: rest else (key, current) :: go rest
+  { state with multiplexed := go state.multiplexed }
+
+/-- Install a fresh multiplexed connection for `origin`, assigning it the next generation and
+advancing the counter. The generation accompanies every reservation, claim, and release taken on
+this connection, so work that outlives a replacement cannot modify the replacement's accounting.
+Returns the generation with the updated state. -/
+private def installFreshMux (state : State Connection Error) (origin : Origin)
+    (connection : Connection) : Nat × State Connection Error :=
+  let generation := state.nextGeneration
+  let state := setMux state origin { connection, generation }
+  (generation, { state with nextGeneration := generation + 1 })
+
+/-- The multiplexed connection recorded for `origin` when it still has `generation`, or `none`
+when the origin has no record or a replacement took its place. -/
+private def findMuxGeneration? (state : State Connection Error) (origin : Origin)
+    (generation : Nat) : Option (MuxEntry Connection Error) :=
+  state.multiplexed.findSome? fun entry =>
+    if entry.1 == origin && entry.2.generation == generation then some entry.2 else none
+
+/-- Apply `f` to `origin`'s multiplexed record only when it still has `generation`, leaving every
+other record untouched. A replacement keeps its own accounting. -/
+private def updateMuxGeneration (state : State Connection Error) (origin : Origin)
+    (generation : Nat) (f : MuxEntry Connection Error → MuxEntry Connection Error) :
+    State Connection Error :=
+  { state with
+    multiplexed := state.multiplexed.map fun entry =>
+      if entry.1 == origin && entry.2.generation == generation then
+        (entry.1, f entry.2)
+      else entry }
+
+/-- Remove `origin`'s multiplexed record only when it still has `generation`, returning it so its
+connection can be closed outside the state lock. A replacement under the same origin is left in
+place. -/
+private def removeMuxGeneration (state : State Connection Error) (origin : Origin)
+    (generation : Nat) : State Connection Error × Option (MuxEntry Connection Error) :=
+  match findMuxGeneration? state origin generation with
+  | none => (state, none)
+  | some entry =>
+    ({ state with
+        multiplexed := state.multiplexed.filter fun record =>
+          !(record.1 == origin && record.2.generation == generation) },
+      some entry)
+
+/-- The admission mutex recorded for `origin`, if any. -/
+private def findAdmission? (state : State Connection Error) (origin : Origin) :
+    Option (Std.Mutex Unit) :=
+  state.admissions.findSome? fun entry =>
+    if entry.1 == origin then some entry.2 else none
+
+/-- Record `mutex` as `origin`'s admission mutex. -/
+private def installAdmission (state : State Connection Error) (origin : Origin)
+    (mutex : Std.Mutex Unit) : State Connection Error :=
+  { state with admissions := (origin, mutex) :: state.admissions }
 
 end State
 
@@ -316,15 +543,15 @@ structure Pool (Connection Error : Type) where
   config : Pool.Config Error
   /-- The adapter operations. -/
   carrier : Pool.Carrier Connection Error
-  /-- The idle buckets, guarded by one mutex. -/
-  private state : Std.Mutex (Pool.State Connection)
+  /-- The idle buckets and multiplexed connections, guarded by one mutex. -/
+  private state : Std.Mutex (Pool.State Connection Error)
 
 namespace Pool
 
 /-- Build an empty pool. -/
 def new (config : Config Error) (carrier : Carrier Connection Error) :
     IO (Pool Connection Error) := do
-  let state ← Std.Mutex.new ({} : State Connection)
+  let state ← Std.Mutex.new ({} : State Connection Error)
   pure { config, carrier, state }
 
 /-- One lock-guarded pass over `origin`'s bucket. When any entry has expired at the current clock
@@ -858,6 +1085,401 @@ def sendBounded (pool : Pool Connection Error) (request : Request)
               let settled ← pool.settleBuffered origin connection request response
               pure (.ok settled)
 
+/-! ## Multiplexed streams -/
+
+/-- The effective stream capacity for one origin: the smaller of the pool's configured bound and
+the peer's current `MAX_CONCURRENT_STREAMS`, where `none` on either side means no limit from that
+source. -/
+private def effectiveCapacity (pool : Pool Connection Error) (peer : Option Nat) : Option Nat :=
+  match pool.config.maxConcurrentStreamsPerOrigin, peer with
+  | some configured, some limit => some (min configured limit)
+  | some configured, none => some configured
+  | none, some limit => some limit
+  | none, none => none
+
+/-- Whether another stream may be admitted at `active` with `capacity`. -/
+private def hasCapacity (capacity : Option Nat) (active : Nat) : Bool :=
+  match capacity with
+  | some limit => decide (active < limit)
+  | none => true
+
+/-- The admission mutex for `origin`, created on first use. Every adapter start for that origin is
+serialized by this mutex, so submissions reach the adapter in the order admission dequeues them,
+while the pool-wide state lock is never held across an adapter call. Creation happens under the
+state lock, so two callers racing for the first admission use one mutex. -/
+private def admissionFor (pool : Pool Connection Error) (origin : Origin) :
+    IO (Std.Mutex Unit) := do
+  pool.state.atomically do
+    let state ← get
+    match State.findAdmission? state origin with
+    | some mutex => pure mutex
+    | none =>
+        let mutex ← Std.Mutex.new ()
+        set (State.installAdmission state origin mutex)
+        pure mutex
+
+/-- Run `action` while holding `origin`'s admission mutex. The mutex is per origin, so a slow
+adapter start for one origin blocks no other origin's admissions, and it is never held together
+with the pool-wide state lock: every state transition inside `action` takes that lock itself. -/
+private def withAdmission (pool : Pool Connection Error) (origin : Origin)
+    (action : IO α) : IO α := do
+  let admission ← pool.admissionFor origin
+  admission.mutex.lock
+  try
+    action
+  finally
+    admission.mutex.unlock
+
+/-- Give back one admission reservation taken on `origin`'s connection `generation`, without
+admitting a request. The caller uses this when a queued request was retired before it could
+occupy its slot or when the adapter refused the stream. A reservation whose generation was
+replaced is left alone, so stale work cannot change the replacement's accounting. Returns the
+connection when the entry is now empty and was removed, so the caller can close it outside the
+state lock. -/
+private def unclaim (pool : Pool Connection Error) (origin : Origin) (generation : Nat) :
+    IO (Option Connection) := do
+  pool.state.atomically do
+    let state ← get
+    match State.findMuxGeneration? state origin generation with
+    | none => pure none
+    | some entry =>
+      let active := entry.active - 1
+      if active == 0 && entry.queue.isEmpty then
+        let (next, removed) := State.removeMuxGeneration state origin generation
+        set next
+        pure (removed.map fun entry => entry.connection)
+      else
+        set (State.updateMuxGeneration state origin generation fun current =>
+          { current with active := active })
+        pure none
+
+/-- Forward the caller's terminal signal to the raw stream a pending request opened. The handle's
+signal methods report no typed outcome, so a failure is surfaced with the origin and connection
+generation rather than discarded: the admission step needs the raw stream reset before it can
+return the reservation and admit the next queued request. -/
+private def forwardPendingSignal (origin : Origin)
+    (generation : Nat) (handle : StreamHandle Error)
+    (failure : StreamFailure Error) : IO Unit := do
+  try
+    match failure with
+    | .cancelled => handle.cancel
+    | .deadline => handle.deadline
+    | _ => handle.cancel
+  catch error =>
+    let signal :=
+      match failure with
+      | .cancelled => "cancel"
+      | .deadline => "deadline"
+      | .unsupported => "unsupported"
+      | .invalidRetryBudget => "invalidRetryBudget"
+      | .transport _ => "transport failure"
+      | .adapterFailure detail => s!"adapterFailure {detail}"
+    throw (IO.userError
+      s!"the pool could not forward {signal} to the raw stream for {reprStr origin} generation {generation}: {error}")
+
+/-- Admit queued requests for `origin`'s connection `generation` while the effective capacity
+allows, oldest first. The caller holds the origin's admission mutex, so only one adapter start is
+in flight for the origin at a time and queued submissions reach the adapter in dequeue order even
+when the state lock is released for the adapter call. A request retired by a caller signal before
+the adapter is invoked is skipped without spending its slot. A request signalled while its
+adapter submission is in flight keeps that caller signal as its terminal outcome; the raw stream
+is cancelled and the reservation returned, and the adapter's own failure never overwrites the
+signal. When the last stream ends and no request waits, the connection is removed and closed. -/
+private partial def admitQueued (pool : Pool Connection Error)
+    (multiplex : Multiplex Connection Error) (origin : Origin) (generation : Nat)
+    (wrap : StreamHandle Error → IO (StreamHandle Error)) : IO Unit := do
+  let connection? ← pool.state.atomically do
+    let state ← get
+    pure ((State.findMuxGeneration? state origin generation).map fun entry => entry.connection)
+  match connection? with
+  | none => pure ()
+  | some connection =>
+    let peer ← multiplex.maxConcurrentStreams? connection
+    let step : AdmissionStep Connection Error ← pool.state.atomically do
+      let state ← get
+      match State.findMuxGeneration? state origin generation with
+      | none => pure .done
+      | some entry =>
+        if !hasCapacity (pool.effectiveCapacity peer) entry.active then
+          pure .done
+        else
+          match entry.queue with
+          | [] =>
+              if entry.active == 0 then
+                let (next, removed) := State.removeMuxGeneration state origin generation
+                set next
+                match removed with
+                | some entry => pure (.close entry.connection)
+                | none => pure .done
+              else
+                pure .done
+          | pending :: rest =>
+              set (State.updateMuxGeneration state origin generation fun current =>
+                { current with active := current.active + 1, queue := rest })
+              pure (.claimed entry.connection pending)
+    match step with
+    | .done => pure ()
+    | .close connection => pool.closeCarrier (some origin) connection
+    | .claimed connection pending =>
+        let claimed ← pending.cell.status.atomically do
+          let status ← get
+          match status with
+          | .waiting => set (.opening : PendingStatus Error); pure true
+          | _ => pure false
+        if !claimed then
+          -- The request was retired while it waited. Its reservation is returned and the next
+          -- queued request is considered.
+          match ← pool.unclaim origin generation with
+          | some connection => pool.closeCarrier (some origin) connection
+          | none => pool.admitQueued multiplex origin generation wrap
+        else
+          let opened : Except (StreamFailure Error) (StreamHandle Error) ←
+            try
+              match ← multiplex.openStream connection pending.request with
+              | .error error => pure (.error (.transport error))
+              | .ok handle => pure (.ok handle)
+            catch error => pure (.error (.adapterFailure (toString error)))
+          match opened with
+          | .error failure => do
+              -- A caller signal set while the adapter was submitting stays terminal; only a
+              -- request still opening is retired with the adapter's own failure.
+              pending.cell.status.atomically do
+                let status ← get
+                match status with
+                | .opening => set (.retired failure : PendingStatus Error)
+                | _ => pure ()
+              pending.cell.ready.notifyAll
+              match ← pool.unclaim origin generation with
+              | some connection => pool.closeCarrier (some origin) connection
+              | none => pool.admitQueued multiplex origin generation wrap
+          | .ok handle =>
+              -- The handle the queue installs is the pool's wrapper, so the caller's terminal
+              -- observation of the admitted stream returns the reservation exactly as a directly
+              -- admitted stream does.
+              let wrapped ← wrap handle
+              let install : InstallDecision Error ← pending.cell.status.atomically do
+                let status ← get
+                match status with
+                | .opening => set (.opened wrapped : PendingStatus Error); pure .installed
+                | .retired failure => pure (.signalled failure)
+                | .waiting | .opened _ =>
+                    -- The claim left this cell `opening`, and only a caller signal or this
+                    -- installation leaves that status, so neither arm is reachable.
+                    pure (unreachable!)
+              pending.cell.ready.notifyAll
+              match install with
+              | .installed =>
+                  -- Capacity may still remain for another queued request.
+                  pool.admitQueued multiplex origin generation wrap
+              | .signalled failure =>
+                  -- The caller signalled while the adapter was opening the stream: forward that
+                  -- exact signal to the raw stream, keep the caller's terminal outcome, and
+                  -- return the reservation. The wrapper's release is not used here because it was
+                  -- never installed.
+                  forwardPendingSignal origin generation handle failure
+                  match ← pool.unclaim origin generation with
+                  | some connection => pool.closeCarrier (some origin) connection
+                  | none => pool.admitQueued multiplex origin generation wrap
+
+/-- Release one admitted stream's slot taken on `origin`'s connection `generation` and admit the
+next queued request when capacity allows. The slot is returned under the state lock first, so a
+concurrent fresh submission sees the queue rather than the freed slot; admission then runs under
+the origin's admission mutex, so a freed slot cannot start a newer request ahead of one already
+queued and no adapter start interleaves with another. A release whose generation was replaced
+changes no accounting. When the last stream ends and no request waits, the connection leaves the
+pool and is closed outside the state lock and the admission mutex. -/
+private def releaseAndAdmit (pool : Pool Connection Error)
+    (multiplex : Multiplex Connection Error) (origin : Origin) (generation : Nat)
+    (wrap : StreamHandle Error → IO (StreamHandle Error)) : IO Unit := do
+  let target? ← pool.state.atomically do
+    let state ← get
+    match State.findMuxGeneration? state origin generation with
+    | none => pure none
+    | some entry =>
+      let active := entry.active - 1
+      if active == 0 && entry.queue.isEmpty then
+        let (next, removed) := State.removeMuxGeneration state origin generation
+        set next
+        pure (removed.map fun entry => entry.connection)
+      else
+        set (State.updateMuxGeneration state origin generation fun current =>
+          { current with active := active })
+        pure none
+  match target? with
+  | some connection => pool.closeCarrier (some origin) connection
+  | none =>
+      pool.withAdmission origin do
+        pool.admitQueued multiplex origin generation wrap
+
+/-- Wrap an admitted transport handle so its first terminal observation returns the pool's
+reservation on `generation`. `await`, `cancel`, and `deadline` each release once; a second
+observation through the same wrapper changes no accounting. A release for a connection that was
+replaced does nothing, so the wrapper cannot alter a later entry's active count. -/
+private partial def wrapStream (pool : Pool Connection Error)
+    (multiplex : Multiplex Connection Error) (origin : Origin) (generation : Nat)
+    (handle : StreamHandle Error) : IO (StreamHandle Error) := do
+  let released ← IO.mkRef false
+  let wrap : StreamHandle Error → IO (StreamHandle Error) := fun next =>
+    pool.wrapStream multiplex origin generation next
+  let release : IO Unit := do
+    let already ← released.modifyGet fun done => (done, true)
+    unless already do
+      pool.releaseAndAdmit multiplex origin generation wrap
+  return { streamId? := handle.streamId?
+           await := do
+             let outcome ←
+               try
+                 handle.await
+               finally
+                 release
+             pure outcome
+           cancel :=
+             try
+               handle.cancel
+             finally
+               release
+           deadline :=
+             try
+               handle.deadline
+             finally
+               release
+           unprocessed? := handle.unprocessed? }
+
+/-- Start a direct submission for `origin` while holding the origin's admission mutex. The
+decision revalidates the connection generation, refuses to take a slot ahead of queued work, and
+calls the adapter outside the state lock. An entry that was replaced before the decision is
+reported as `retry`, never used with the stale connection; once the decision reserves a slot, that
+reservation keeps the entry present for the rest of the adapter call, so the connection cannot be
+replaced underneath it. A request that must wait joins the queue under `cell` and its handle
+reports no identifier until admission. -/
+private partial def startDirect (pool : Pool Connection Error)
+    (multiplex : Multiplex Connection Error) (origin : Origin) (request : Request)
+    (cell : PendingCell Error) (connection : Connection) (generation : Nat) :
+    IO (StartOutcome Error) := do
+  let peer ← multiplex.maxConcurrentStreams? connection
+  let decision : OpenDecision Error ← pool.state.atomically do
+    let state ← get
+    match State.findMuxGeneration? state origin generation with
+    | none => pure .missing
+    | some entry =>
+        if !entry.queue.isEmpty
+            || !hasCapacity (pool.effectiveCapacity peer) entry.active then
+          set (State.updateMuxGeneration state origin generation fun current =>
+            { current with queue := current.queue ++ [{ request, cell }] })
+          pure (.queued cell)
+        else
+          set (State.updateMuxGeneration state origin generation fun current =>
+            { current with active := current.active + 1 })
+          pure .start
+  match decision with
+  | .missing => pure .retry
+  | .queued cell => do
+      -- Older requests are ahead of this one; drain what capacity already allows before the
+      -- nonblocking pending handle is returned.
+      pool.admitQueued multiplex origin generation
+        (fun handle => pool.wrapStream multiplex origin generation handle)
+      pure (.opened cell.handle)
+  | .start =>
+      let opened : Except (StreamFailure Error) (StreamHandle Error) ←
+        try
+          match ← multiplex.openStream connection request with
+          | .error error => pure (.error (.transport error))
+          | .ok handle => pure (.ok handle)
+        catch error => pure (.error (.adapterFailure (toString error)))
+      match opened with
+      | .error failure => do
+          match ← pool.unclaim origin generation with
+          | some connection => pool.closeCarrier (some origin) connection
+          | none =>
+              pool.admitQueued multiplex origin generation
+                (fun handle => pool.wrapStream multiplex origin generation handle)
+          pure (.failed failure)
+      | .ok handle =>
+          let wrapped ← pool.wrapStream multiplex origin generation handle
+          -- A queue may have grown while the adapter was submitting; drain what remaining
+          -- capacity admits, oldest first.
+          pool.admitQueued multiplex origin generation
+            (fun next => pool.wrapStream multiplex origin generation next)
+          pure (.opened wrapped)
+
+/-- Find or open the one multiplexed connection the pool keeps for `origin`, returning the
+connection and its entry generation together. Two callers that race to install the first
+connection both acquire one; the loser's connection is closed and the winner is used, so the pool
+never keeps two records for one origin. A reservation taken against the returned pair is
+validated against that generation before the adapter is called. -/
+private def ensureMuxConnection (pool : Pool Connection Error) (origin : Origin)
+    (request : Request) : IO (Except (StreamFailure Error) (Connection × Nat)) := do
+  let existing ← pool.state.atomically do
+    let state ← get
+    pure ((State.findMux? state origin).map fun entry => (entry.connection, entry.generation))
+  match existing with
+  | some pair => pure (.ok pair)
+  | none =>
+      match ← pool.carrier.acquire request with
+      | .error error => pure (.error (.transport error))
+      | .ok opened =>
+          let installed ← pool.state.atomically do
+            let state ← get
+            match State.findMux? state origin with
+            | some entry => pure ((some (entry.connection, entry.generation), 0))
+            | none =>
+                let (generation, state) := State.installFreshMux state origin opened
+                set state
+                pure (none, generation)
+          let winner? := installed.1
+          let generation := installed.2
+          match winner? with
+          | none => pure (.ok (opened, generation))
+          | some pair =>
+              pool.closeCarrier (some origin) opened
+              pure (.ok pair)
+
+/-- Submit `request` as one stream over the pool's multiplexed connection for its canonical
+origin and return its handle without waiting for the response. A request joins the origin's FIFO
+queue when an older request is already queued or when the effective capacity, the smaller of
+`Config.maxConcurrentStreamsPerOrigin` and the peer's `MAX_CONCURRENT_STREAMS`, is full; the
+queued handle reports no stream identifier until admission, and `cancel` or `deadline` retires it
+before any request octet is written. Admission for one origin is serialized, so queued submissions
+reach the adapter in queue order, and every reservation, claim, and release carries the connection
+generation it was taken on. Each terminal observation releases its slot, and the next queued
+request is admitted in order. A carrier without `multiplex?`, or a request whose URL has no
+canonical origin, is refused with `StreamFailure.unsupported`; the legacy `send`, `sendBounded`,
+and `sendStream` routes are untouched and remain exclusive. -/
+partial def openStream (pool : Pool Connection Error) (request : Request) :
+    IO (Except (StreamFailure Error) (StreamHandle Error)) := do
+  match pool.carrier.multiplex? with
+  | none => pure (.error .unsupported)
+  | some multiplex =>
+      match Origin.ofUrl? request.url with
+      | none => pure (.error .unsupported)
+      | some origin =>
+          match ← pool.ensureMuxConnection origin request with
+          | .error failure => pure (.error failure)
+          | .ok (connection, generation) => do
+              let peer ← multiplex.maxConcurrentStreams? connection
+              let cell ← PendingCell.new
+              let decision : OpenDecision Error ← pool.state.atomically do
+                let state ← get
+                match State.findMuxGeneration? state origin generation with
+                | none => pure .missing
+                | some entry =>
+                    if !entry.queue.isEmpty
+                        || !hasCapacity (pool.effectiveCapacity peer) entry.active then
+                      set (State.updateMuxGeneration state origin generation fun current =>
+                        { current with queue := current.queue ++ [{ request, cell }] })
+                      pure (.queued cell)
+                    else
+                      pure .start
+              match decision with
+              | .missing => pool.openStream request
+              | .queued cell => pure (.ok cell.handle)
+              | .start =>
+                  match ← pool.withAdmission origin
+                      (pool.startDirect multiplex origin request cell connection generation) with
+                  | .opened handle => pure (.ok handle)
+                  | .failed failure => pure (.error failure)
+                  | .retry => pool.openStream request
+
 /-- The pool as a session transport. The session driver sees one send per exchange and keeps
 owning retry, redirect and trace decisions. This transport is `IO`-typed like the pool behind it:
 a caller whose own runtime is another monad does not obtain a transport in that effect, it lifts
@@ -867,13 +1489,19 @@ caller's runner, and a carrier adapter that holds its own executor keeps holding
 `send` remains the unbounded legacy route. `sendBounded?` is present exactly when the carrier
 supplies `exchangeBounded?`, and it forwards to `Pool.sendBounded`, so a bounded session run
 over a carrier without that capability refuses with `BoundedFailure.cannotEnforceBodyBound`
-instead of using the legacy route. -/
+instead of using the legacy route. `openStream?` is present exactly when the carrier supplies
+the multiplexed `multiplex?` capability, and it forwards to `Pool.openStream`; a session asked
+for a stream from a carrier without it refuses instead of using a whole-response exchange. -/
 def toTransport (pool : Pool Connection Error) : Http.Session.Transport Error :=
   { send := pool.send
     sendBounded? :=
       match pool.carrier.exchangeBounded? with
       | none => none
-      | some _ => some fun limit request => pool.sendBounded request limit }
+      | some _ => some fun limit request => pool.sendBounded request limit
+    openStream? :=
+      match pool.carrier.multiplex? with
+      | none => none
+      | some _ => some pool.openStream }
 
 end Pool
 

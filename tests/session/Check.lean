@@ -14,11 +14,22 @@
   handoff. The `IO` control builds its own session over the same in-memory carrier fixture and the
   same fixed response, so both cases are bound to the same fixture rather than to two peers.
 
+  The same invocation also carries the multiplexed-stream peer-limit scenario: an HTTP client
+  caller submits two requests through the public `Http.H2.Multiplexer` over a scripted in-memory
+  carrier whose server SETTINGS names `MAX_CONCURRENT_STREAMS=1`. The carrier records the request
+  HEADERS frames the client emits. With stream 1 held open, the second request's HEADERS are
+  withheld until stream 1's terminal response; after that response the queued stream's HEADERS are
+  emitted and it completes. A control connection whose SETTINGS omits `MAX_CONCURRENT_STREAMS`
+  shows the same detector observing both requests before either completes, so the detector is
+  affirmed rather than merely reporting absence. No socket, clock, or external service takes part.
+
   Run from the repository root:
     nix develop "path:$PWD" -c lake env lean --run tests/session/Check.lean
 -/
 import Http.Session
 import Http.Session.Pool
+import Http.H2.Multiplexer
+import Std.Sync.Mutex
 
 open Http
 
@@ -1112,6 +1123,274 @@ def checkRedirectReplayDecision : IO Bool := do
 
 end SessionIOCheck
 
+/-! ## Peer stream-limit contract
+
+The multiplexed-stream fixtures are one deterministic in-memory carrier per connection. `read`
+blocks on a condition variable until the script supplies peer octets or ends the connection, and
+`write` parses every complete outgoing frame, recording the stream identifier of each request
+HEADERS frame the client emits. The detector therefore observes the client's own wire frames, not
+a mock's report of them, and the same detector serves the limited case and the unlimited control.
+No socket, clock, randomness, or external service takes part. -/
+
+namespace PeerStreamLimit
+
+open Http.H2
+
+/-- One scripted connection's state: the peer octets the reader may still consume, whether the
+peer ended the connection, the incoming write buffer a frame may straddle, whether the client
+preface has been consumed, and the request HEADERS stream identifiers observed so far. -/
+structure WireState where
+  pending : ByteArray := ByteArray.empty
+  eof : Bool := false
+  buffer : ByteArray := ByteArray.empty
+  prefaceSeen : Bool := false
+  requestHeaders : Array UInt32 := #[]
+
+/-- A deterministic in-memory carrier with a condition variable a script uses to release peer
+octets and an observer uses to wait for a recorded frame. -/
+structure WireGate where
+  state : Std.Mutex WireState
+  changed : Std.Condvar
+
+/-- A gate whose reader already holds `initial` peer octets. -/
+def WireGate.new (initial : ByteArray) : IO WireGate := do
+  let state ← Std.Mutex.new ({ pending := initial } : WireState)
+  let changed ← Std.Condvar.new
+  pure { state, changed }
+
+/-- Hand the reader `bytes` and wake every waiter. -/
+def WireGate.release (gate : WireGate) (bytes : ByteArray) : IO Unit :=
+  gate.state.atomically do
+    let state ← get
+    set { state with pending := state.pending ++ bytes }
+    gate.changed.notifyAll
+
+/-- End the connection after the octets the reader was already handed. -/
+def WireGate.endOfStream (gate : WireGate) : IO Unit :=
+  gate.state.atomically do
+    let state ← get
+    set { state with eof := true }
+    gate.changed.notifyAll
+
+/-- Read at most `count` octets, blocking while the reader has no octets and no end of stream. -/
+def WireGate.read (gate : WireGate) (count : Nat) : IO (Except TransportError ByteArray) :=
+  gate.state.atomicallyOnce gate.changed
+    (pred := do
+      let state ← get
+      pure (state.pending.size > 0 || state.eof))
+    (k := do
+      let state ← get
+      if state.pending.size > 0 then
+        let take := min count state.pending.size
+        let chunk := state.pending.extract 0 take
+        set { state with pending := state.pending.extract take state.pending.size }
+        pure (.ok chunk)
+      else
+        pure (.ok ByteArray.empty))
+
+/-- Drop the client connection preface once its octets are complete. -/
+def stripPreface (buffer : ByteArray) (seen : Bool) : ByteArray × Bool :=
+  if seen then (buffer, true)
+  else
+    let preface := connectionPreface
+    if buffer.size < preface.size then (buffer, false)
+    else if buffer.extract 0 preface.size == preface then
+      (buffer.extract preface.size buffer.size, true)
+    else (buffer, true)
+
+/-- Consume every complete frame in `buffer`, recording the stream identifier of each HEADERS
+frame the client emits. An incomplete trailing frame stays buffered for the next write. -/
+private partial def drainWrittenFrames (buffer : ByteArray) (headers : Array UInt32) :
+    ByteArray × Array UInt32 :=
+  if buffer.size < 9 then (buffer, headers)
+  else
+    match Codec.decodeHeader buffer with
+    | .error _ => (buffer, headers)
+    | .ok header =>
+      let total := 9 + header.length
+      if buffer.size < total then (buffer, headers)
+      else
+        let headers :=
+          if header.frameType == .headers then headers.push header.streamId else headers
+        drainWrittenFrames (buffer.extract total buffer.size) headers
+
+/-- Record the client's outgoing frames and succeed without moving octets. -/
+def WireGate.write (gate : WireGate) (bytes : ByteArray) : IO (Except TransportError Unit) := do
+  gate.state.atomically do
+    let state ← get
+    let (buffer, prefaceSeen) := stripPreface (state.buffer ++ bytes) state.prefaceSeen
+    let (buffer, requestHeaders) := drainWrittenFrames buffer state.requestHeaders
+    set { state with buffer, prefaceSeen, requestHeaders }
+    gate.changed.notifyAll
+    pure (.ok ())
+
+/-- The request HEADERS stream identifiers the client has emitted, in wire order. -/
+def WireGate.observedRequestHeaders (gate : WireGate) : IO (Array UInt32) :=
+  gate.state.atomically do
+    let state ← get
+    pure state.requestHeaders
+
+/-- Block until the detector has recorded a request HEADERS frame for `streamId`, or the peer
+ended the connection. This waits on recorded state, never on elapsed time. -/
+def WireGate.awaitRequestHeaders (gate : WireGate) (streamId : UInt32) : IO Unit :=
+  gate.state.atomicallyOnce gate.changed
+    (pred := do
+      let state ← get
+      pure (state.requestHeaders.contains streamId || state.eof))
+    (k := do
+      pure ())
+
+/-- The carrier this gate presents to the multiplexer. -/
+def WireGate.carrier (gate : WireGate) : Carrier :=
+  { write := gate.write, read := gate.read }
+
+/-- Encode one frame, reporting a construction failure as a case setup error. -/
+def encodeStreamLimitFrame (frame : Codec.Frame) : IO ByteArray := do
+  match Codec.encode frame with
+  | .ok bytes => pure bytes
+  | .error error =>
+    throw (IO.userError s!"the scripted frame did not encode: {reprStr error}")
+
+/-- Encode a frame sequence for the reader or a response. -/
+def encodeStreamLimitFrames (frames : Array Codec.Frame) : IO ByteArray := do
+  let mut out := ByteArray.empty
+  for frame in frames do
+    out := out ++ (← encodeStreamLimitFrame frame)
+  pure out
+
+/-- The server's initial SETTINGS carrying exactly `settings`. -/
+def peerInitialSettings (settings : Array Codec.Settings.Setting) : IO ByteArray := do
+  match Codec.Settings.frame settings with
+  | .ok frame => encodeStreamLimitFrame frame
+  | .error error =>
+    throw (IO.userError s!"the initial SETTINGS did not encode: {reprStr error}")
+
+/-- A valid complete response head: `:status 200`, which the static table encodes by index. -/
+def okStatusBlock : ByteArray :=
+  (Codec.Hpack.encodeHeaderList #[⟨":status".toUTF8, "200".toUTF8⟩]
+    Codec.Hpack.DynamicTable.empty .withoutIndexing false).1
+
+/-- One complete response head on `streamId` that ends the stream. -/
+def completeResponse (streamId : UInt32) : Codec.Frame :=
+  ⟨.headers, Codec.Flags.union Codec.Flags.endStream Codec.Flags.endHeaders, streamId,
+    okStatusBlock⟩
+
+/-- A request to `path` on the in-memory target; the scripted peer decides the response. -/
+def requestFor (path : String) : Http.Request :=
+  { url := { scheme := "http", host := "h2.test", path } }
+
+/-! ## Reporting -/
+
+def passAssert (label : String) : IO Bool := do
+  IO.println s!"PASS {label}"
+  pure true
+
+def failAssert (label detail : String) : IO Bool := do
+  IO.println s!"FAIL {label}: {detail}"
+  pure false
+
+def assertEq {α : Type} (label : String) (expected actual : α) [BEq α] [Repr α] : IO Bool :=
+  if expected == actual then passAssert label
+  else failAssert label s!"expected {repr expected}, got {repr actual}"
+
+/-- A handle that must complete with a 200 response. -/
+def checkCompleted (label : String) (handle : StreamHandle) : IO Bool := do
+  match ← handle.await with
+  | .ok result =>
+    if result.status.code == 200 then passAssert label
+    else failAssert label s!"expected status 200, got {result.status.code}"
+  | .error error => failAssert label s!"the handle reported {repr error}"
+
+/-- Start a multiplexer over a fresh gate whose reader has the server's SETTINGS and nothing
+more. -/
+def startMux (initial : ByteArray) : IO (Option (Multiplexer × WireGate)) := do
+  let gate ← WireGate.new initial
+  match ← Multiplexer.new (WireGate.carrier gate) with
+  | .ok mux => pure (some (mux, gate))
+  | .error error => do
+    let _ ← failAssert "connection setup" s!"the multiplexer handshake was refused: {repr error}"
+    pure none
+
+/-- Submit one request, reporting a refusal. -/
+def submitRequest (mux : Multiplexer) (path : String) : IO (Option StreamHandle) := do
+  match ← Multiplexer.submit mux (requestFor path) with
+  | .ok handle => pure (some handle)
+  | .error error => do
+    let _ ← failAssert "request submission" s!"{path} was refused: {repr error}"
+    pure none
+
+/-! ## The contract -/
+
+/-- The limited case: with the peer's `MAX_CONCURRENT_STREAMS=1` and stream 1 held open, the
+second request's HEADERS must not reach the wire. Once stream 1's terminal response arrives, the
+queued request's HEADERS are emitted and it completes. -/
+def checkPeerLimitCase : IO Bool := do
+  match ← startMux (← peerInitialSettings
+      #[{ id := .maxConcurrentStreams, value := 1 }]) with
+  | none => pure false
+  | some (mux, gate) => do
+    let mut ok := true
+    match ← submitRequest mux "/limited-first" with
+    | none =>
+      gate.endOfStream
+      pure false
+    | some first =>
+      match ← submitRequest mux "/limited-second" with
+      | none =>
+        gate.endOfStream
+        pure false
+      | some second => do
+        let observed ← gate.observedRequestHeaders
+        ok := (← assertEq
+          "a peer's MAX_CONCURRENT_STREAMS=1 withholds the second request's HEADERS until stream 1 ends"
+          #[first.streamId] observed) && ok
+        WireGate.release gate (← encodeStreamLimitFrames #[completeResponse first.streamId])
+        ok := (← checkCompleted
+          "stream 1 completes from the scripted terminal response" first) && ok
+        gate.awaitRequestHeaders second.streamId
+        let afterFirstEnds ← gate.observedRequestHeaders
+        ok := (← assertEq
+          "after stream 1 ends the queued second request's HEADERS are emitted"
+          #[first.streamId, second.streamId] afterFirstEnds) && ok
+        WireGate.release gate (← encodeStreamLimitFrames #[completeResponse second.streamId])
+        ok := (← checkCompleted
+          "the queued second stream completes once capacity frees" second) && ok
+        gate.endOfStream
+        pure ok
+
+/-- The affirmative detector control: with no `MAX_CONCURRENT_STREAMS` in the peer's SETTINGS the
+caller's cap is unlimited, so the same detector must record both request HEADERS before either
+completes. This shows the detector reports emitted frames rather than merely their absence. -/
+def checkUnlimitedControl : IO Bool := do
+  match ← startMux (← peerInitialSettings #[]) with
+  | none => pure false
+  | some (mux, gate) => do
+    match ← submitRequest mux "/unlimited-first" with
+    | none =>
+      gate.endOfStream
+      pure false
+    | some first =>
+      match ← submitRequest mux "/unlimited-second" with
+      | none =>
+        gate.endOfStream
+        pure false
+      | some second => do
+        let observed ← gate.observedRequestHeaders
+        let ok ← assertEq
+          "without MAX_CONCURRENT_STREAMS the same detector observes both requests before either completes"
+          #[first.streamId, second.streamId] observed
+        gate.endOfStream
+        pure ok
+
+/-- The peer stream-limit scenario: the limited case followed by its affirmative detector
+control in the same invocation. -/
+def checkPeerStreamLimit : IO Bool := do
+  let limited ← checkPeerLimitCase
+  let control ← checkUnlimitedControl
+  pure (limited && control)
+
+end PeerStreamLimit
+
 open SessionIOCheck
 
 def main : IO Unit := do
@@ -1129,6 +1408,7 @@ def main : IO Unit := do
   allOk := (← checkConflictingBodyForms) && allOk
   allOk := (← checkFailureAfterBodyStarted) && allOk
   allOk := (← checkRedirectReplayDecision) && allOk
+  allOk := (← PeerStreamLimit.checkPeerStreamLimit) && allOk
   if allOk then
     IO.println "session effect check: all assertions passed"
   else

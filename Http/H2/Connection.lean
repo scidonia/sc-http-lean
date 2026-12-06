@@ -37,12 +37,16 @@ def defaultInitialWindowSize : Nat := 65535
 /-- The limits the server's SETTINGS frame sets for what this exchange may send. The one-shot
 exchange uses only `MAX_FRAME_SIZE`, because its single request is one HEADERS block and it
 applies no flow control of its own; the multiplexer also uses `INITIAL_WINDOW_SIZE` to seed each
-stream's send window. -/
+stream's send window and `MAX_CONCURRENT_STREAMS` to decide how many streams it may have open.
+`MAX_CONCURRENT_STREAMS` has no protocol default, so `none` means the server has named no limit
+and the client may keep as many streams open as its own configuration allows. -/
 structure ServerSettings where
   /-- The largest frame payload the server accepts. -/
   maxFrameSize : Nat := Codec.defaultMaxFrameSize
   /-- The server's initial per-stream send window for a request body. -/
   initialWindowSize : Nat := defaultInitialWindowSize
+  /-- The server's `MAX_CONCURRENT_STREAMS`, or `none` when its SETTINGS does not name one. -/
+  maxConcurrentStreams : Option Nat := none
 
 /-- Concatenate chunks in order with one allocation for the result. -/
 def concatByteArrays (chunks : Array ByteArray) : ByteArray :=
@@ -110,6 +114,14 @@ def initialWindowSizeOf (settings : Array Codec.Settings.Setting) : Nat :=
     match setting.id with
     | .initialWindowSize => setting.value.toNat
     | _ => size) defaultInitialWindowSize
+
+/-- The server's `MAX_CONCURRENT_STREAMS`, or `none` when its SETTINGS does not name one. The
+value is already range-checked by `Settings.decode`. -/
+def maxConcurrentStreamsOf (settings : Array Codec.Settings.Setting) : Option Nat :=
+  settings.foldl (fun limit setting =>
+    match setting.id with
+    | .maxConcurrentStreams => some setting.value.toNat
+    | _ => limit) none
 
 /-- A big-endian 32-bit integer from a fixed-size frame payload. -/
 def readUInt32 (bytes : ByteArray) (offset : Nat) : UInt32 :=
@@ -210,6 +222,7 @@ def readInitialSettings (carrier : Carrier) :
           | .ok () =>
             pure (.ok
               { maxFrameSize := maxFrameSizeOf settings
-                initialWindowSize := initialWindowSizeOf settings })
+                initialWindowSize := initialWindowSizeOf settings
+                maxConcurrentStreams := maxConcurrentStreamsOf settings })
 
 end Http.H2

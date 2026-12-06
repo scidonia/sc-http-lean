@@ -100,12 +100,25 @@
   share stays consistent. An unknown, even or not-yet-allocated stream identifier remains a
   connection-level refusal.
 
+  The peer's `SETTINGS_MAX_CONCURRENT_STREAMS` bounds how many streams this connection writes
+  request HEADERS for at once. The limit is retained from the initial SETTINGS, replaced by a
+  later SETTINGS that names it, and left unchanged by one that omits it; `none` means the peer
+  named none. A submission beyond the current capacity still receives its `StreamHandle` with its
+  identifier allocated in submission order, but its HEADERS wait in the connection's queue. When
+  a stream ends or a SETTINGS raises the limit, queued submissions are admitted oldest first in
+  the same critical section that frees capacity, so wire order is submission order.
+  `StreamHandle.cancel` and `StreamHandle.deadline` retire a queued handle before any request
+  octet is written, and a queued request's body task does not pull its source or send DATA until
+  its HEADERS are admitted. `Multiplexer.maxConcurrentStreams?` reports the current limit so a
+  pool can combine it with its own per-origin stream capacity.
+
   The caller owns the carrier and its lifetime. This module sends no GOAWAY and closes nothing;
   when the carrier closes, the reader observes the closed connection, records the failure on the
   streams that are still open, and stops. TLS, ALPN, session and pool integration, and any
-  transport runtime remain outside this module: it imports `Std.Sync.Mutex` for its state lock and
-  the per-handle completion cells, and no runtime adapter, so the library's closure stays free of
-  LeanIn and `Std.Async`.
+  transport runtime remain outside this module: it exposes the per-connection values and handles
+  those layers combine, but imports `Std.Sync.Mutex` for its state lock and the per-handle
+  completion cells, and no runtime adapter, so the library's closure stays free of LeanIn and
+  `Std.Async`.
 -/
 import Std.Sync.Mutex
 import Http.H2.Connection
@@ -142,6 +155,17 @@ def ofExchangeError : ExchangeError → StreamError
   | .protocol error => .protocol error
   | .hpack error => .hpack error
   | .unsupportedRequest detail => .unsupportedRequest detail
+
+/-- Express this stream-terminal failure as the refusal shape `Multiplexer.submit` reports: the
+three peer families keep their identity and a local refusal stays local. The two caller signals
+are not submission refusals; they are reported as a local refusal so the mapping is total. -/
+def toExchangeError : StreamError → ExchangeError
+  | .transport error => .transport error
+  | .protocol error => .protocol error
+  | .hpack error => .hpack error
+  | .unsupportedRequest detail => .unsupportedRequest detail
+  | .cancelled => .unsupportedRequest "the stream was cancelled"
+  | .deadline => .unsupportedRequest "the stream reached its deadline"
 
 end StreamError
 
@@ -241,10 +265,26 @@ private structure PendingHeaderBlock where
   /-- The block's fragments in wire order. -/
   fragments : Array ByteArray := #[]
 
+/-- A request whose HEADERS the connection has not yet written because the peer's
+`MAX_CONCURRENT_STREAMS` limit is full. Its identifier is already allocated, so submission and
+wire order agree, and its completion cell lets `cancel` or `deadline` retire it before any
+request octet is written. -/
+private structure PendingSubmit where
+  /-- The client stream identifier this request will occupy. -/
+  streamId : UInt32
+  /-- The encoded request HEADERS payload. -/
+  block : ByteArray
+  /-- Whether the HEADERS frame ends the request stream, which it does when the request carries
+  no body. -/
+  endStream : Bool
+  /-- The handle's completion cell, where its terminal outcome is published. -/
+  completion : Completion
+
 /-- The connection's shared state: the next client stream identifier, the server's frame-size
-limit, the single HPACK dynamic table, an open fragmented header block, and the per-stream
-readings. `pending` is the frame-order rule: while a header block is fragmented, only a
-CONTINUATION for that stream may follow. -/
+limit, the peer's concurrent-stream limit and the submissions waiting on it, the single HPACK
+dynamic table, an open fragmented header block, and the per-stream readings. `pending` is the
+frame-order rule: while a header block is fragmented, only a CONTINUATION for that stream may
+follow. -/
 private structure MultiplexerState where
   /-- The next client-initiated stream identifier: odd and increasing. -/
   nextStreamId : Nat := 1
@@ -253,6 +293,12 @@ private structure MultiplexerState where
   /-- The peer's `INITIAL_WINDOW_SIZE` at the time a stream is opened. A later SETTINGS adjusts
   every open stream by the change and seeds the next stream with the new value. -/
   serverInitialWindowSize : Nat := defaultInitialWindowSize
+  /-- The peer's `MAX_CONCURRENT_STREAMS`, or `none` when it has named no limit. A later
+  SETTINGS that names the parameter replaces it; one that omits it leaves it in force. -/
+  serverMaxConcurrentStreams : Option Nat := none
+  /-- Requests whose identifiers are allocated but whose HEADERS wait for the peer's
+  concurrent-stream capacity, in submission order. -/
+  queued : Array PendingSubmit := #[]
   /-- The connection-wide remaining send credit for request DATA. It starts at the protocol
   default and only `WINDOW_UPDATE` frames on stream 0 change it. -/
   connectionSendWindow : Int := Int.ofNat defaultInitialWindowSize
@@ -331,9 +377,18 @@ retired-header count is cleared in the same transition: the connection accepts n
 so no discarded-frame history outlives the failure. -/
 private def failAll (state : MultiplexerState) (error : StreamError) :
     MultiplexerState × Array Retired :=
-  ({ state with closed := true, streams := #[], pending := none, retiredHeaderFrames := 0 },
-   state.streams.map fun entry =>
-     { completion := entry.2.completion, outcome := .error error })
+  let active := state.streams.map fun entry =>
+    { completion := entry.2.completion, outcome := .error error }
+  let waiting := state.queued.map fun pending =>
+    { completion := pending.completion, outcome := .error error }
+  let failed : MultiplexerState :=
+    { state with
+        closed := true
+        streams := #[]
+        queued := #[]
+        pending := none
+        retiredHeaderFrames := 0 }
+  (failed, active ++ waiting)
 
 /-- Publish each terminal outcome to the handle that owns it. -/
 private def publish (retired : Array Retired) : IO Unit := do
@@ -349,6 +404,54 @@ private def writeCarrier (mux : Multiplexer) (bytes : ByteArray) :
     mux.carrier.write bytes
   catch error =>
     pure (.error (.writeFailed (toString error)))
+
+/-- Write the request HEADERS of every queued submission the peer's current
+`MAX_CONCURRENT_STREAMS` admits, oldest first. The caller holds the state lock, so admission is
+serialized against every other frame the connection emits. Each admitted stream enters the
+routing table in the same transition that writes its HEADERS, so the reader may route its
+response as soon as the write returns. A queued request that `cancel` or `deadline` retired has
+already left the queue and is never written here.
+
+A request whose body is sent from a separate task starts that task at submission and parks it
+outside this critical section until its stream is admitted or retired, so no request DATA or
+body-source pull precedes the HEADERS write. `none` as the peer's limit means it named no limit,
+so every queued request is admitted. A framing or carrier write failure is returned as the typed
+failure; the caller fails the connection for every handle. -/
+private partial def admitQueued (mux : Multiplexer) (state : MultiplexerState) :
+    IO (Except StreamError MultiplexerState) := do
+  match state.queued[0]? with
+  | none => pure (.ok state)
+  | some pending =>
+    let atCapacity : Bool :=
+      match state.serverMaxConcurrentStreams with
+      | some limit => decide (state.streams.size >= limit)
+      | none => false
+    if atCapacity then
+      pure (.ok state)
+    else
+      let frame : Codec.Frame :=
+        { frameType := .headers
+          flags :=
+            if pending.endStream then
+              Codec.Flags.union Codec.Flags.endStream Codec.Flags.endHeaders
+            else Codec.Flags.endHeaders
+          streamId := pending.streamId
+          payload := pending.block }
+      match Codec.encode frame state.serverMaxFrameSize with
+      | .error error =>
+        pure (.error (.unsupportedRequest
+          s!"the multiplexer could not frame its own header block: {reprStr error}"))
+      | .ok bytes =>
+        match ← writeCarrier mux bytes with
+        | .error error => pure (.error (.transport error))
+        | .ok () =>
+          let state :=
+            { state with
+                queued := state.queued.extract 1 state.queued.size
+                streams := state.streams.push (pending.streamId,
+                  { completion := pending.completion
+                    sendWindow := Int.ofNat state.serverInitialWindowSize }) }
+          admitQueued mux state
 
 /-- Whether `id` names a client stream this connection opened and has since retired: a nonzero
 odd identifier below the next identifier it will allocate. Identifiers are allocated only in
@@ -543,6 +646,13 @@ private def stepFrame (state : MultiplexerState) (frame : Codec.Frame) :
             match setting.id with
             | .initialWindowSize => setting.value.toNat
             | _ => size) state.serverInitialWindowSize
+          -- RFC 9113 §6.5.3: an omitted parameter keeps its current value, so a later SETTINGS
+          -- that does not name MAX_CONCURRENT_STREAMS leaves the previously negotiated limit in
+          -- force.
+          let maxConcurrent := settings.foldl (fun limit setting =>
+            match setting.id with
+            | .maxConcurrentStreams => some setting.value.toNat
+            | _ => limit) state.serverMaxConcurrentStreams
           -- RFC 9113 §6.9.2: changing INITIAL_WINDOW_SIZE adjusts every stream's send window by
           -- the difference. A decrease may make a window negative; the sender tracks that and
           -- waits until WINDOW_UPDATE brings it back above zero.
@@ -564,6 +674,7 @@ private def stepFrame (state : MultiplexerState) (frame : Codec.Frame) :
             pure { state := { state with
                                serverMaxFrameSize := frameSize
                                serverInitialWindowSize := initialWindow
+                               serverMaxConcurrentStreams := maxConcurrent
                                streams }
                    outbound := #[Codec.Settings.ackFrame] }
   | .ping =>
@@ -812,7 +923,19 @@ private def dispatch (mux : Multiplexer) (frame : Codec.Frame) : IO (Except Stre
         publish retired
         set state
         return .error error
-      | none => return .ok ()
+      | none =>
+        -- A stream may have ended above, and a SETTINGS may have named a new limit. Both free
+        -- capacity the queue can use; admission writes each HEADERS in this same critical
+        -- section, so the queue's wire order is its submission order.
+        match ← admitQueued mux (← get) with
+        | .error error =>
+          let (state, retired) := failAll (← get) error
+          publish retired
+          set state
+          return .error error
+        | .ok state =>
+          set state
+          return .ok ()
   mux.sendReady.notifyAll
   pure outcome
 
@@ -832,6 +955,14 @@ private partial def readLoop (mux : Multiplexer) : IO Unit := do
     | .error _ => pure ()
     | .ok () => readLoop mux
 
+/-- The peer's current `MAX_CONCURRENT_STREAMS`, or `none` when its SETTINGS has named no limit.
+A later SETTINGS that names the parameter replaces it and one that omits it leaves it in force,
+so a caller that pools streams reads the value each time it decides whether to submit. -/
+def maxConcurrentStreams? (mux : Multiplexer) : IO (Option Nat) :=
+  mux.state.atomically do
+    let state ← get
+    pure state.serverMaxConcurrentStreams
+
 /-- The reader task's boundary: a carrier read that throws rather than returning its typed failure
 still ends the connection, so every waiting handle receives a terminal outcome instead of waiting
 forever. Write exceptions are converted at their call sites; this conversion is the reader task's
@@ -849,12 +980,14 @@ private def readLoopGuarded (mux : Multiplexer) : IO Unit := do
       set state
     mux.sendReady.notifyAll
 
-/-- Deliver a terminal signal to one stream: if its routing is still active, publish `outcome` to
-`completion` and serialize one RST_STREAM carrying its identifier while the state lock is held,
-then remove the routing. A stream that already reached an outcome has no routing and is unchanged;
-no frame is written. A returned or thrown write failure ends the connection for every stream
-without an outcome, including this one, and is reported as this stream's typed transport write
-failure. Every waiting sender is woken so it observes the connection or routing change. -/
+/-- Deliver a terminal signal to one stream. An active stream publishes `outcome` to
+`completion` and serializes one RST_STREAM carrying its identifier while the state lock is held;
+a queued stream is removed from the queue and publishes `outcome` without writing any frame,
+because no request octet reached the wire. Either removal can free capacity, so queued
+submissions are admitted in the same critical section. A stream that already reached an outcome
+is unchanged. A returned or thrown write failure ends the connection for every stream without an
+outcome, including this one, and is reported as this stream's typed transport write failure.
+Every waiting sender is woken so it observes the connection, queue, or routing change. -/
 private def terminateStream (mux : Multiplexer) (streamId : UInt32)
     (completion : Completion) (outcome : StreamError) :
     IO (Except StreamError Unit) := do
@@ -862,9 +995,19 @@ private def terminateStream (mux : Multiplexer) (streamId : UInt32)
     let state ← get
     match findReading? state.streams streamId with
     | none =>
-      -- A routing exists only while its stream is active, and it is removed in the same critical
-      -- section that publishes the stream's outcome, so no routing means this signal is a no-op.
-      return .ok ()
+      if state.queued.any fun pending => pending.streamId == streamId then
+        -- The request is still waiting for capacity: retire it before any wire write.
+        completion.deliver (.error outcome)
+        let current ← get
+        set { current with
+                queued := current.queued.filter fun pending =>
+                  pending.streamId != streamId }
+        return .ok ()
+      else
+        -- A routing exists only while its stream is active, and it is removed in the same
+        -- critical section that publishes its outcome, so no routing and no queue entry means
+        -- this signal is a no-op.
+        return .ok ()
     | some _ =>
       let frame : Codec.Frame := ⟨.rstStream, Codec.Flags.none, streamId, cancelPayload⟩
       match Codec.encode frame Codec.defaultMaxFrameSize with
@@ -886,8 +1029,17 @@ private def terminateStream (mux : Multiplexer) (streamId : UInt32)
           -- Publish this stream's outcome, then remove its routing, in one critical section.
           completion.deliver (.error outcome)
           let current ← get
-          set { current with streams := removeReading current.streams streamId }
-          return .ok ()
+          let reduced :=
+            { current with streams := removeReading current.streams streamId }
+          match ← admitQueued mux reduced with
+          | .error error =>
+            let (state, retired) := failAll (← get) error
+            publish retired
+            set state
+            return .error error
+          | .ok state =>
+            set state
+            return .ok ()
   mux.sendReady.notifyAll
   pure result
 
@@ -909,7 +1061,8 @@ def new (carrier : Carrier) : IO (Except ExchangeError Multiplexer) := do
     | .ok server =>
       let state ← Std.Mutex.new
         ({ serverMaxFrameSize := server.maxFrameSize
-           serverInitialWindowSize := server.initialWindowSize } : MultiplexerState)
+           serverInitialWindowSize := server.initialWindowSize
+           serverMaxConcurrentStreams := server.maxConcurrentStreams } : MultiplexerState)
       let sendReady ← Std.Condvar.new
       let mux : Multiplexer := { carrier, state, sendReady }
       let _ ← IO.asTask (readLoopGuarded mux)
@@ -1080,15 +1233,43 @@ private partial def sendSource (mux : Multiplexer) (handle : StreamHandle)
         else
           pure ()
 
-/-- Send a request's body, opening a fresh cursor when the request carries a source. -/
+/-- Wait until `handle`'s request is admitted, or report that it will never be admitted.
+A submission whose HEADERS wait for the peer's concurrent-stream capacity is still in the
+connection's queue; its body task parks on the connection's condition variable there, so no
+body octet and no body-source pull precedes the HEADERS write. A stream retired before admission,
+and a closed connection, both answer `false`. -/
+private partial def waitForAdmission (mux : Multiplexer) (handle : StreamHandle) : IO Bool := do
+  let step ← mux.state.atomically do
+    let state ← get
+    if state.closed then
+      return (some false)
+    else
+      match findReading? state.streams handle.streamId with
+      | some _ => return (some true)
+      | none =>
+        if state.queued.any fun pending => pending.streamId == handle.streamId then
+          Std.Condvar.wait mux.sendReady mux.state.mutex
+          return (none : Option Bool)
+        else
+          return (some false)
+  match step with
+  | some active => pure active
+  | none => waitForAdmission mux handle
+
+/-- Send a request's body, opening a fresh cursor when the request carries a source. The task
+waits for the stream's HEADERS admission first, so a queued request starts no body work before
+its stream reaches the wire. -/
 private def bodySender (mux : Multiplexer) (handle : StreamHandle)
     (request : Http.Request) : IO Unit := do
-  match request.bodySource with
-  | some source =>
-    let reader ← source.openReader
-    sendSource mux handle reader source.length 0 (← reader.next)
-  | none =>
-    let _ ← sendBody mux handle request.body true
+  if ← waitForAdmission mux handle then
+    match request.bodySource with
+    | some source =>
+      let reader ← source.openReader
+      sendSource mux handle reader source.length 0 (← reader.next)
+    | none =>
+      let _ ← sendBody mux handle request.body true
+      pure ()
+  else
     pure ()
 
 /-- The body sender task's boundary: an exception from the caller's source still ends this stream
@@ -1138,35 +1319,26 @@ def submit (mux : Multiplexer) (request : Http.Request) :
               ++ s!"{state.serverMaxFrameSize}-octet frame limit"
           return (.error (.unsupportedRequest detail), false)
         else
+          -- Allocate the identifier in submission order and enqueue the request. Admission
+          -- writes the HEADERS immediately when capacity exists and otherwise waits for a
+          -- stream to end or a SETTINGS to raise the peer's limit, so the queue's wire order is
+          -- its submission order.
           let id := UInt32.ofNat state.nextStreamId
-          let frame : Codec.Frame :=
-            { frameType := .headers
-              flags :=
-                if hasBody then Codec.Flags.endHeaders
-                else Codec.Flags.union Codec.Flags.endStream Codec.Flags.endHeaders
-              streamId := id
-              payload := block }
-          set { state with
-                  nextStreamId := state.nextStreamId + 2
-                  streams := state.streams.push (id,
-                    { completion := completion
-                      sendWindow := Int.ofNat state.serverInitialWindowSize }) }
-          match Codec.encode frame state.serverMaxFrameSize with
+          let pending : PendingSubmit :=
+            { streamId := id, block, endStream := !hasBody, completion }
+          let queued :=
+            { state with
+                nextStreamId := state.nextStreamId + 2
+                queued := state.queued.push pending }
+          match ← admitQueued mux queued with
           | .error error =>
-            let detail :=
-              s!"the multiplexer could not frame its own header block: {reprStr error}"
-            let (state, retired) := failAll (← get) (.unsupportedRequest detail)
+            let (state, retired) := failAll queued error
             publish retired
             set state
-            return (.error (.unsupportedRequest detail), true)
-          | .ok bytes =>
-            match ← writeCarrier mux bytes with
-            | .error error =>
-              let (state, retired) := failAll (← get) (.transport error)
-              publish retired
-              set state
-              return (.error (.transport error), true)
-            | .ok () => return (.ok { streamId := id, completion, mux }, false)
+            return (.error error.toExchangeError, true)
+          | .ok state =>
+            set state
+            return (.ok { streamId := id, completion, mux }, false)
       -- The failure transition closed the connection and published every handle's outcome. Wake
       -- senders parked on zero credit after it is installed so each rechecks the closed
       -- connection and returns instead of waiting for credit that will never arrive.
