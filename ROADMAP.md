@@ -90,10 +90,11 @@ consume whatever tag the collector then carries.
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin",
         "packages/transport-leanin/check",
-        "packages/transport-leanin/README.md"
+        "packages/transport-leanin/README.md",
+        "AGENTS.md"
       ],
       "overlap": "serialize",
-      "overlapNote": "the check directory is shared with I1 and the AGENTS command belongs to I1",
+      "overlapNote": "the check directory is shared with I1; I2 edits the transport-leanin AGENTS command while I3 edits the dependency note",
       "order": 2,
       "profile": "Assurance",
       "workflow": "build-first",
