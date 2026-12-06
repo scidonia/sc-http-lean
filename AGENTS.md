@@ -274,14 +274,19 @@ Run every command through the flake from the repository root.
 The adapter packages pin their native dependencies, and the suite requires those packages by
 path, so it inherits the same pins:
 
-- `sc_tls` is pinned to the `v0.4.0` release tag, so the delivered tree builds without a sibling
+- `sc_tls` is pinned to the `v0.5.0` release tag, so the delivered tree builds without a sibling
   checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep the
-  socket and feed the session. `v0.4.0` adds an optional client certificate/key pair for mTLS
+  socket and feed the session. `v0.4.0` added an optional client certificate/key pair for mTLS
   and the typed `clientCertificate`/`clientKey`/`clientKeyCheck`/`clientIdentityRequired`
-  refusals. `Session.shutdown` reports a typed `ShutdownOutcome`
-  (`queued`, `wantRead`, `wantWrite`, `refused`); the adapters treat `queued`/`want*` as the
-  close path and record `refused` as a record failure, because a session in the middle of a
-  write produces no `close_notify`.
+  refusals. `v0.5.0` adds `Tls.Session.failure?`: it processes ciphertext already
+  fed to the session, reports a pending fatal TLS alert without consuming
+  application plaintext, and records it so a following `read` replays the same
+  typed refusal. It reports `none` when application plaintext is buffered,
+  the session is idle or needs more input, a failure is not a fatal alert, or
+  the connection closes orderly. `Session.shutdown` reports a typed
+  `ShutdownOutcome` (`queued`, `wantRead`, `wantWrite`, `refused`); the adapters treat
+  `queued`/`want*` as the close path and record `refused` as a record failure, because a
+  session in the middle of a write produces no `close_notify`.
 - `transport-leanin` and `websocket-leanin` pin LeanIn to the `v0.6.1` release tag
   (`c1f95f0`), which carries the C read-buffer growth fix across `alloc_cb` chunks.
   `LeanIn` `main` carries size-aware cancelable reads (`recvSized?`) but that fix is not

@@ -35,7 +35,7 @@ require leanin from git "https://github.com/scidonia/leanin"@"v0.6.1"
 
 /-- The shared TLS session, pinned to its release tag. It performs no transport I/O; this package
 keeps the socket and feeds the session. -/
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.4.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.5.0"
 
 /-- The adapter library. The root module is `TransportLeanin`, and the submodule glob adds every
 module under `TransportLeanin/`, the refinement module included. The check and peer sources stay
