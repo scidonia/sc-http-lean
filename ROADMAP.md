@@ -1,4 +1,4 @@
-# Interop harness: HTTP/1.1, HTTP/2, WebSocket against real servers
+# Interop harness: HTTP/1.1 and HTTP/2 against real servers
 
 Validate the client against real server implementations from nixpkgs, not only against our own
 fixtures and proofs. The harness is loopback-only, starts and stops its own servers, and every case
@@ -10,9 +10,12 @@ request.
 
 ## Decisions
 
-- **Real servers, pinned by Nix.** `nghttpd` (from the `nghttp2` already locked for the peer),
-  `nginx`, and a WebSocket echo/conformance server are dev-shell inputs. No public network, no
-  root, ephemeral ports, temp dirs and certs, bounded start and stop, captured logs.
+- **Real servers, pinned by Nix.** `nghttpd` (from the `nghttp2` already locked for the peer)
+  and `nginx` are dev-shell inputs. No public network, no root, ephemeral ports, temp dirs and
+  certs, bounded start and stop, captured logs.
+- **WebSocket interop is deferred** to its own follow-up
+  ([#59](https://github.com/scidonia/sc-http-lean/issues/59)); this DAG validates HTTP/1.1 and
+  HTTP/2 only, and the flake does not gain a WebSocket server yet.
 - **Validation is not a manufactured red.** New harness cases are expected to pass on first run;
   a case that finds an incompatibility produces a defect with its own fix and red. The absence of
   a pre-fix red for a new validation case is recorded, not papered over.
@@ -30,14 +33,14 @@ request.
 | I2 | HTTP/1.1 interop against nginx | L | Standard | build-first |
 | I3 | Long-lived socket/TLS carrier for the multiplexer | L | Standard | build-first |
 | I4 | HTTP/2 interop against nghttpd | L | Standard | build-first |
-| I5 | WebSocket interop against a real server | L | Standard | build-first |
 
 ## Sequencing
 
-I1 lands first: it owns the supervisor and the flake/AGENTS surface. I2, I3 and I5 then run in
+I1 lands first: it owns the supervisor and the flake/AGENTS surface. I2 and I3 then run in
 parallel on separate directories; I4 consumes I3's carrier. All items edit `flake.nix`/`AGENTS.md`
 or the harness runner, so those paths serialize in declared order; per-suite directories do not
-overlap.
+overlap. WebSocket interop is deferred to
+[#59](https://github.com/scidonia/sc-http-lean/issues/59) and is not part of this DAG.
 
 ```json
 {
@@ -74,7 +77,7 @@ overlap.
         "AGENTS.md"
       ],
       "overlap": "serialize",
-      "overlapNote": "flake.nix and AGENTS.md are shared with I2-I5",
+      "overlapNote": "flake.nix and AGENTS.md are shared with I2-I4",
       "order": 1,
       "profile": "Standard",
       "workflow": "build-first",
@@ -95,7 +98,7 @@ overlap.
         "tests/interop/http1/"
       ],
       "overlap": "serialize",
-      "overlapNote": "the runner and AGENTS command entries are shared with I1/I4/I5",
+      "overlapNote": "the runner and AGENTS command entries are shared with I1/I4",
       "order": 2,
       "profile": "Standard",
       "workflow": "build-first",
@@ -135,7 +138,7 @@ overlap.
         "tests/interop/h2/"
       ],
       "overlap": "serialize",
-      "overlapNote": "the runner and AGENTS command entries are shared with I1/I2/I5",
+      "overlapNote": "the runner and AGENTS command entries are shared with I1/I2",
       "order": 4,
       "profile": "Standard",
       "workflow": "build-first",
@@ -145,27 +148,6 @@ overlap.
         "an independent nghttp/h2load request to the same server proves the server is genuinely h2"
       ],
       "commit": "test: add HTTP/2 interop cases against nghttpd"
-    },
-    {
-      "id": "I5",
-      "title": "WebSocket interop against a real server",
-      "outcome": "The RFC 6455 client is exercised against a real echo server and an independent conformance server: Upgrade, text/binary, fragmentation, ping/pong, and close codes, through the harness.",
-      "dependsOn": ["I1"],
-      "consumes": ["INTEROP-RUN"],
-      "ownedPaths": [
-        "tests/interop/websocket/"
-      ],
-      "overlap": "serialize",
-      "overlapNote": "the runner and AGENTS command entries are shared with I1/I2/I4",
-      "order": 5,
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "a text and a binary message echo through a real server",
-        "fragmented frames and ping/pong complete, and a close code is observed",
-        "the independent conformance server runs at least the basic cases, with named gaps for anything unsupported"
-      ],
-      "commit": "test: add WebSocket interop cases against real servers"
     }
   ]
 }
