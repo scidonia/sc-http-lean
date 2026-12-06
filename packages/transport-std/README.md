@@ -34,11 +34,20 @@ The package depends on the root `http` package and pins the shared TLS session t
 
 ```lean
 require http from "../.."
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.1.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.4.0"
 ```
 
 The `sc_tls` dependency provides the shared session and its OpenSSL bridge. TLS verification is
 always enabled; a caller can add a CA file to the platform trust store through `Config.tlsCaFile`.
+`Config.tlsClientCertFile` and `Config.tlsClientKeyFile` are an optional PEM client certificate and
+matching private key, passed together to that session. Supplying neither keeps the server-only
+behaviour; supplying only one is refused as `Error.tls .setup` before the handshake, a certificate
+or key that cannot be loaded is `.clientCertificate` or `.clientKey`, and a key that does not match
+its certificate is `.clientKeyCheck`. A peer that requests the identity decides whether to trust
+it, and the server certificate remains verified under the same rules. A TLS 1.3 peer that requires
+a client certificate and receives none yields `Error.tls .clientIdentityRequired` at the exchange
+call or its first response pull when its fatal alert is readable, while a TLS 1.2 requirement
+carries no dedicated reason and is reported as `.handshake`.
 
 ## API
 
@@ -50,7 +59,7 @@ always enabled; a caller can add a CA file to the platform trust store through `
 | `Exchange.close : Exchange → IO (Except ConnectionError (Option Error))` | End the handle early: discard an unwritten deferred request body without pulling it, release the carrier through the adapter's best-effort teardown, and report its close note. Idempotent; a later `nextEvent` returns `none`. |
 | `nextEvent : Exchange → IO (Except Error (Option Event))` | Pull the next response increment; `none` after completion or terminal failure. |
 | `Event` | `.head ResponseHead`, `.body ByteArray`, `.trailers (Array Header)`, or `.complete`. |
-| `Config` | `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, `tlsCaFile`, and `tlsAlpn`. |
+| `Config` | `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, `tlsCaFile`, `tlsClientCertFile`, `tlsClientKeyFile`, and `tlsAlpn`. |
 | `Error` | Typed URL, resolve, connect, send, receive, TLS, ALPN, deadline, cancellation, engine protocol, and one-stream HTTP/2 exchange failures. |
 | `Cancel.new` / `Cancel.signal` | Create a one-shot cancellation handle and signal it from another task or thread. |
 
@@ -83,6 +92,14 @@ other than `http/1.1`, or selects `h2` on a route other than the one-shot `excha
 returns the typed `Error.alpnMismatch` without writing the HTTP request. When the caller does offer
 `h2` through `tlsAlpn` and the peer selects it, the one-shot `exchange` hands the carrier to the
 one-stream HTTP/2 exchange.
+
+With both identity paths set, the session presents the certificate when the peer requests one. The
+one-shot HTTP/1.1 `exchange`, `H2Carrier.connect`, and a connection opened by `connect` and reused
+through `Connection.start` are the routes on which the peer accepts the configured identity;
+`openExchange` reaches the same TLS setup and carries the identity into its handshake. On a
+one-shot `exchange` whose ALPN negotiates `h2`, identity acceptance during TLS setup is the only
+client-identity result, and no completed H2 response with the configured identity is claimed. No
+other route's client identity is claimed.
 
 The TLS pump drains session output after every operation and resumes a short plaintext write at the
 accepted offset. It passes transport EOF once through `Tls.Session.inputEof`. During response
@@ -256,7 +273,10 @@ covers response framing, request echo, HEAD, the peer-observed single `Connectio
 and terminal receive failure. The runtime check covers deadlines, cancellation, a phase-boundary
 signal, the peer-observed retained-`OPEN`/explicit-close-`EOF` limit, a real loopback connect
 continuation, a real TLS request-write stall, TLS request/response streaming, clean
-`close_notify`, truncated TLS input, and an untrusted certificate. It compiles the pinned
+`close_notify`, truncated TLS input, an untrusted certificate, and the client identity: a peer that
+requires one on a one-shot HTTPS exchange, a mismatched key, an incomplete pair, a connection
+opened by `connect` and reused through `Connection.start`, and TLS setup for a negotiated-H2
+one-shot exchange. It compiles the pinned
 dependency's shared TLS peer and the tracked `check/abandonment-peer.c` and
 `check/TlsStallPeer.c` fixtures into temporary directories, and generates temporary localhost
 certificates; `cc` and `openssl` must be on `PATH`. No public network is used.

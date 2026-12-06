@@ -11,7 +11,7 @@ The package depends on the root `http` package and two pinned runtime dependenci
 ```lean
 require http from "../.."
 require leanin from git "https://github.com/scidonia/leanin"@"v0.6.1"
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.1.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.4.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked

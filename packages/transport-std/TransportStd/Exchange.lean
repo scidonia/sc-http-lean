@@ -2643,6 +2643,8 @@ private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
                   match ← Tls.Session.new {
                       host := request.url.host
                       caFile := config.tlsCaFile
+                      clientCertFile := config.tlsClientCertFile
+                      clientKeyFile := config.tlsClientKeyFile
                       alpn := config.tlsAlpn } with
                   | .error error => pure (.error (.tls error))
                   | .ok session => do
@@ -3784,8 +3786,10 @@ instance : ToString ConnectError := ⟨ConnectError.toString⟩
 /-- Establish a verified TLS connection to the origin `request` names and offer only ALPN `h2`.
 The request supplies its URL to the same resolve, connect, and TLS setup the one-shot routes use;
 it is never rendered or written, and the returned carrier sends only what the caller writes.
-`Config.tlsCaFile` is the certificate-authority file added to the platform trust store, and
-`Config.deadline`/`Config.connectTimeout` bound setup. No handshake byte is written before the
+`Config.tlsCaFile` is the certificate-authority file added to the platform trust store;
+`Config.tlsClientCertFile` and `Config.tlsClientKeyFile` are passed to the same setup, so the
+carrier presents that identity when the peer requests one and the peer decides whether to trust
+it. `Config.deadline`/`Config.connectTimeout` bound setup. No handshake byte is written before the
 peer's certificate verifies, and a selection other than `h2` — including no selection — is
 refused as `ConnectError.alpnMismatch` before the carrier is returned. Every other setup refusal
 is `ConnectError.setup` carrying the adapter's unchanged `Error`. The `https` scheme is required;
