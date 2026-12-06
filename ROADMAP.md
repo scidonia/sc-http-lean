@@ -107,8 +107,8 @@ consume whatever tag the collector then carries.
     },
     {
       "id": "I3",
-      "title": "Deterministic typed refusal after a failed request write",
-      "outcome": "The std adapter feeds received ciphertext and queries the shared TLS failure state after a failed request write, surfacing a pending typed alert without consuming early response plaintext, preserving unrelated sendFailed failures, and pinning sc-tls v0.5.0 once.",
+      "title": "sc-tls v0.5.0 pin and dependency documentation",
+      "outcome": "The repository pins sc-tls v0.5.0 once across both adapters and affected manifests, with the public version examples and the failure? input/plaintext limit documented. The failed-write recovery is out of this item: it is blocked on a post-handshake-auth capability tracked by sc-tls-lean#14 and remains open in sc-http-lean#66.",
       "dependsOn": [],
       "consumes": [],
       "ownedPaths": [
@@ -133,10 +133,9 @@ consume whatever tag the collector then carries.
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "with a delivered alert, ten consecutive public-boundary runs report the same typed clientIdentityRequired and no sendFailed",
-        "a reset with no readable alert still reports call-boundary sendFailed",
-        "an early-response control preserves the plaintext or records the existing limitation explicitly",
-        "all pre-existing identity, TLS and H2 contracts stay green on the v0.5.0 pin"
+        "all affected lakefiles and manifests resolve sc-tls v0.5.0, and the existing adapter, websocket, suite and H2 checks stay green",
+        "the public version examples name v0.5.0 and the AGENTS dependency note states the failure? input/plaintext limit without a recovery claim",
+        "the std bounded sendFailed-on-lost-alert limitation is stated, and no recovery behavior is claimed"
       ],
       "commit": "transport-std: recover a pending TLS refusal after a failed write"
     },
