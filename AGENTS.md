@@ -173,6 +173,12 @@ Run every command through the flake from the repository root.
     lake exe transport-std-check &&
     lake exe transport-std-runtime-check'
   ```
+- `transport-std` H2 carrier check. The check compiles the tracked `fixtures/h2/h2-peer.c` peer
+  with `cc` and drives it only over loopback; `cc` must be on `PATH` and no public network is
+  used.
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-std && lake build transport-std-h2-carrier-check && lake exe transport-std-h2-carrier-check'
+  ```
 - `transport-leanin` check. The peer binary and copies of the tracked certificate fixtures live
   in a temporary artifact directory; the peer binds only `127.0.0.1` and the run uses no public
   network.
@@ -205,11 +211,62 @@ Run every command through the flake from the repository root.
     lake exe websocket-leanin-check /tmp/websocket-leanin-peer ../transport-leanin/peer/fixtures'
   ```
 
+- Loopback interop harness smoke. This is a developer validation harness for the interop
+  suites under `tests/interop/`, not a supported client route. It starts nghttpd (h2c) and
+  nginx (TLS) on dynamically allocated `127.0.0.1` ports with a temporary document root,
+  certificates and logs, fetches the same static file with `nghttp` and `curl`, and exercises
+  readiness failure and bounded termination. No public network is used.
+  ```bash
+  nix develop "path:$PWD" -c bash tests/interop/smoke.sh
+  ```
+
 - `websocket-std` setup-phase check. Package-only, real-clock and bounded: a loopback
   target with a configured setup deadline, guarded by a 10 s outer ceiling; it uses no
   public network and is not part of the deterministic suite.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/websocket-std && lake build WebSocketStd && timeout --kill-after=1s 10s lake env lean --run check/Runtime.lean'
+  ```
+
+- HTTP/1.1 interop against nginx. The suite starts one nginx on three dynamically allocated
+  `127.0.0.1` ports with a temporary document root and logs, and a stalling C stub compiled into
+  that same temporary root. It drives the public `Http.Session.Session.run` through
+  `TransportStd.pooledPool` and asserts the client outcomes against nginx's own access log: the
+  five methods and their request bodies, chunked and close-delimited SSI responses, connection
+  reuse, a followed redirect, HEAD, 204, 304, a duplicate `Content-Length` from nginx, and the
+  1-second deadline against the stalled upstream. The deadline case alone runs as a child under
+  `timeout --kill-after=1s 10s`; the suite invocation itself is not wrapped. No public network is
+  used. The suite builds `TransportStd` and runs its Lean check with
+  `lake env lean --run` from that package's directory, so the check resolves the adapter's
+  modules from the package environment while the source itself lives under `tests/`.
+  ```bash
+  nix develop "path:$PWD" -c bash tests/interop/http1/run.sh
+  ```
+
+- HTTP/2 interop against nghttpd. The suite starts one h2c and one TLS nghttpd instance on
+  dynamically allocated `127.0.0.1` ports with a temporary document root and logs, both with
+  `--echo-upload` and `--window-bits=8`. Each run generates its own CA and `localhost` server
+  certificate below the harness per-run temporary root, presents the generated key and certificate
+  to the TLS instance, and points the TLS check and the `nghttp -nv` and `h2load` TLS controls at
+  the generated CA through an explicit CA-file argument and `SSL_CERT_FILE`; no tracked fixture
+  certificate is read. Its Lean check drives the public `Http.H2.Multiplexer` over a loopback
+  socket carrier for h2c and through `TransportStd.H2Carrier` for TLS, submits two gated uploads
+  so both request HEADERS are written before any body octet is released, and asserts distinct
+  ordered stream identifiers, status 200, and each stream's own echoed body. The runner asserts
+  the nghttpd verbose logs for both request paths and stream identifiers, the inbound DATA totals,
+  and the server-sent connection and stream `WINDOW_UPDATE` credit, then runs `nghttp -nv` and
+  `h2load` as independent controls against the same two instances. No assertion is made about
+  DATA frame alternation or interleaving between the two streams, about response completion order,
+  or about elapsed time. GOAWAY is covered only by the existing peer-based `h2-multiplexer-goaway`
+  case of `http-h2-check`, which runs against the tracked `fixtures/h2/h2-peer.c` peer; nothing
+  here claims nghttpd emitted GOAWAY. No public network is used. The suite builds the check as a
+  native executable from its own Lake package under `tests/interop/h2/`, which requires the root
+  `http` package and `packages/transport-std` by path. A native executable is required because the
+  TLS route links the pinned OpenSSL bridge as an external library, and `lake env lean --run` does
+  not link that archive, so the interpreter cannot start the TLS case. The runner runs that
+  executable from the nested package directory, passing the generated CA path explicitly for the
+  TLS case.
+  ```bash
+  nix develop "path:$PWD" -c bash tests/interop/h2/run.sh
   ```
 
 ## Dependencies

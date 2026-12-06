@@ -1,50 +1,50 @@
-# HTTP/2 multiplexing, flow control and the stream seam
+# Interop harness: HTTP/1.1 and HTTP/2 against real servers
 
-Follow-up to [#19](https://github.com/scidonia/sc-http-lean/issues/19), tracked in
-[#57](https://github.com/scidonia/sc-http-lean/issues/57). v0.8.0 shipped the pure codec, a
-one-stream h2c exchange, and TLS `h2` on the std carrier; this roadmap makes one connection carry
-many streams and gives callers a stream-scoped route.
+Validate the client against real server implementations from nixpkgs, not only against our own
+fixtures and proofs. The harness is loopback-only, starts and stops its own servers, and every case
+names the peer, the request and the observed response.
 
-## What this is
-
-Four items, all carrier-independent (the LeanIn parity leg stays deferred until LeanIn's next
-release): a multiplexed connection, connection/stream flow control, a session/pool stream seam
-with the retry classification HTTP/2 requires, and independent multi-stream conformance.
+This DAG started stacked on `dag/http2-multiplexing` because the HTTP/2 interop item needs the
+multiplexed client. That branch is merged into `main`, so the interop work applies cleanly on top.
 
 ## Decisions
 
-- **One socket, many streams.** The multiplexed client owns the only reader and writer on a
-  connection; streams never read the socket themselves. Per-stream cancellation resets that
-  stream and never closes the connection.
-- **Flow control is its own slice.** The writer obeys the peer's connection and stream windows,
-  sends `WINDOW_UPDATE` for received DATA, and refuses/park writes when a window is closed. A
-  zero-window stall is a bounded, deterministic case.
-- **The pool seam is new, not stretched.** `Pool.Carrier`'s one-exchange invariant stays; a new
-  stream-handle route carries per-stream deadlines, trace and cancellation. GOAWAY and
-  `REFUSED_STREAM` streams are classified as unprocessed and are safe to retry even for
-  non-idempotent requests.
-- **LeanIn parity is out of this DAG.** It follows when LeanIn's next executor model lands.
+- **Real servers, pinned by Nix.** `nghttpd` (from the `nghttp2` already locked for the peer)
+  and `nginx` are dev-shell inputs. No public network, no root, ephemeral ports, temp dirs and
+  certs, bounded start and stop, captured logs.
+- **WebSocket interop is deferred** to its own follow-up
+  ([#59](https://github.com/scidonia/sc-http-lean/issues/59)); this DAG validates HTTP/1.1 and
+  HTTP/2 only, and the flake does not gain a WebSocket server yet.
+- **Validation is not a manufactured red.** New harness cases are expected to pass on first run;
+  a case that finds an incompatibility produces a defect with its own fix and red. The absence of
+  a pre-fix red for a new validation case is recorded, not papered over.
+- **The h2 carrier is production work.** At the start of this DAG, the multiplexer had no
+  long-lived socket/TLS `Carrier`; interop needs that seam, and it is its own item with its own
+  focused checks.
+- **One command per suite**, documented in `AGENTS.md`; the final gate runs them all plus the
+  suite.
 
 ## Items
 
 | Id | Title | Size | Profile | Workflow |
 | --- | --- | --- | --- | --- |
-| M1 | Multiplexed connection and stream table | XL | Standard | build-first |
-| M2 | Connection and stream flow control | L | Standard | build-first |
-| M3 | Session/pool stream seam and retry classification | L | Standard | plan-first |
-| M4 | Multi-stream conformance and independent peer | L | Standard | build-first |
+| I1 | Loopback server harness and nixpkgs peers | L | Standard | build-first |
+| I2 | HTTP/1.1 interop against nginx | L | Standard | build-first |
+| I3 | Long-lived socket/TLS carrier for the multiplexer | L | Standard | build-first |
+| I4 | HTTP/2 interop against nghttpd | L | Standard | build-first |
 
 ## Sequencing
 
-M1 lands first and alone: it changes who owns the socket reader and is the riskiest piece. M2
-consumes the multiplexer; M3 consumes the flow-controlled streams; M4 consumes the flow-controlled
-multiplexer and lands last because it shares the fixtures and suite case file with the earlier
-items. All four edit the h2 suite/fixture surface, so they serialize in the declared order.
+I1 lands first: it owns the supervisor and the flake/AGENTS surface. I2 and I3 then run in
+parallel on separate directories; I4 consumes I3's carrier. All items edit `flake.nix`/`AGENTS.md`
+or the harness runner, so those paths serialize in declared order; per-suite directories do not
+overlap. WebSocket interop is deferred to
+[#59](https://github.com/scidonia/sc-http-lean/issues/59) and is not part of this DAG.
 
 ```json
 {
   "version": 2,
-  "collector": "dag/http2-multiplexing",
+  "collector": "dag/interop-harness",
   "base": "origin/main",
   "merge": "merge",
   "delivery": "branch",
@@ -52,119 +52,101 @@ items. All four edit the h2 suite/fixture surface, so they serialize in the decl
   "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && cd tests/suite && lake build && lake exe http-suite'",
   "interfaces": [
     {
-      "id": "H2MUX",
-      "name": "multiplexed HTTP/2 connection with a stream table",
-      "owner": "M1",
-      "surface": ["Http/H2.lean", "Http/H2/Multiplexer.lean"]
+      "id": "INTEROP-RUN",
+      "name": "documented harness runner and per-suite commands",
+      "owner": "I1",
+      "surface": ["tests/interop/", "AGENTS.md", "flake.nix"]
     },
     {
-      "id": "H2FLOW",
-      "name": "flow-controlled stream writer",
-      "owner": "M2",
-      "surface": ["Http/H2/Flow.lean", "Http/H2/Multiplexer.lean"]
-    },
-    {
-      "id": "H2STREAM",
-      "name": "session stream-handle seam",
-      "owner": "M3",
-      "surface": ["Http/Session/Transport.lean", "Http/Session/Pool.lean"]
+      "id": "H2-CARRIER",
+      "name": "long-lived socket/TLS carrier for the HTTP/2 multiplexer",
+      "owner": "I3",
+      "surface": ["packages/transport-std/"]
     }
   ],
   "items": [
     {
-      "id": "M1",
-      "title": "Multiplexed connection and stream table",
-      "outcome": "One HTTP/2 connection carries concurrent streams: a single reader demuxes frames by stream id, a writer serializes HEADERS/DATA/CONTROL, stream ids are allocated in order, and each stream has its own cancellation and completion; two interleaved streams complete independently on a loopback peer.",
+      "id": "I1",
+      "title": "Loopback server harness and nixpkgs peers",
+      "outcome": "One harness starts and stops local nghttpd and nginx instances on ephemeral loopback ports with temp certs and directories, waits for readiness deterministically, captures logs, kills on timeout, and exposes one documented command per suite; the flake provides the servers.",
       "dependsOn": [],
       "ownedPaths": [
-        "Http/H2/",
-        "tests/h2/",
-        "tests/suite/H2Cases.lean",
-        "fixtures/h2/"
+        "tests/interop/",
+        "flake.nix",
+        "AGENTS.md"
       ],
       "overlap": "serialize",
-      "overlapNote": "the h2 suite case file and fixtures are shared with M2-M4",
+      "overlapNote": "flake.nix and AGENTS.md are shared with I2-I4",
       "order": 1,
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "two streams are opened and interleaved on one loopback connection; both complete with their own status/body and neither waits for the other's response",
-        "cancelling one stream sends RST_STREAM and completes it without closing the connection; the other stream still completes",
-        "the existing one-stream exchange, codec contracts, import closure and all suite rows keep their behaviour"
+        "harness starts nghttpd and nginx on loopback, serves a static file, and stops both on success and on a forced failure",
+        "a readiness probe fails loudly if a server never accepts, and a bounded kill reaps it",
+        "the documented command runs from a clean shell with no public network"
       ],
-      "commit": "h2: multiplex concurrent streams over one connection"
+      "commit": "test: add the loopback interop harness and server peers"
     },
     {
-      "id": "M2",
-      "title": "Connection and stream flow control",
-      "outcome": "The multiplexed connection obeys the peer's connection and stream send windows: DATA is paced, WINDOW_UPDATE replenishes received credit, a zero-window stream parks instead of overrunning, and a large interleaved upload completes.",
-      "dependsOn": ["M1"],
-      "consumes": ["H2MUX"],
+      "id": "I2",
+      "title": "HTTP/1.1 interop against nginx",
+      "outcome": "The client is exercised against nginx over HTTP/1.1: methods, chunked and close-delimited responses, keep-alive reuse, redirects, HEAD, 204/304, malformed responses, and deadlines, with each case naming the server observations.",
+      "dependsOn": ["I1"],
+      "consumes": ["INTEROP-RUN"],
       "ownedPaths": [
-        "Http/H2/",
-        "tests/h2/",
-        "tests/suite/H2Cases.lean",
-        "fixtures/h2/"
+        "tests/interop/http1/"
       ],
       "overlap": "serialize",
-      "overlapNote": "the h2 suite case file and fixtures are shared with M1/M3/M4",
+      "overlapNote": "the runner and AGENTS command entries are shared with I1/I4",
       "order": 2,
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "a peer advertises a zero stream window; the client parks the stream without sending DATA past it, then resumes after WINDOW_UPDATE",
-        "a large body on one stream and a small body on another complete under connection-level windows without overrunning",
-        "received DATA is acknowledged with WINDOW_UPDATE and the connection window is replenished"
+        "each HTTP/1.1 case completes against nginx with the expected body/status, or reports a named gap",
+        "keep-alive reuse and redirect behaviour are observed on the wire, not inferred",
+        "a deadline case against a stalling endpoint fails typed and bounded"
       ],
-      "commit": "h2: add connection and stream flow control"
+      "commit": "test: add HTTP/1.1 interop cases against nginx"
     },
     {
-      "id": "M3",
-      "title": "Session/pool stream seam and retry classification",
-      "outcome": "A caller reaches multiplexed HTTP/2 streams through a stream-handle seam with per-stream deadlines and trace events; the pool shares a connection by origin capacity; and streams above GOAWAY's last id or refused with REFUSED_STREAM are classified as unprocessed and retried even for non-idempotent requests, while processed streams follow the existing policy.",
-      "dependsOn": ["M2"],
-      "consumes": ["H2FLOW"],
+      "id": "I3",
+      "title": "Long-lived socket/TLS carrier for the multiplexer",
+      "outcome": "The std adapter exposes a long-lived TCP/TLS carrier with ALPN h2 that the multiplexer can drive for many streams on one connection, including a clean close and typed transport failures.",
+      "dependsOn": ["I1"],
       "ownedPaths": [
-        "Http/Session.lean",
-        "Http/Session/Transport.lean",
-        "Http/Session/Pool.lean",
-        "tests/session/Check.lean",
-        "tests/suite/EngineCases.lean"
+        "packages/transport-std/"
       ],
       "overlap": "advisory",
       "order": 3,
       "profile": "Standard",
-      "workflow": "plan-first",
+      "workflow": "build-first",
       "evidence": [
-        "two streams through the session seam run concurrently on one pooled connection and each observes its own deadline/trace",
-        "the trace carries a stream id additively and existing trace consumers still match",
-        "a REFUSED_STREAM or a GOAWAY above the last id is retried on a non-idempotent request; a processed reset is not",
-        "the existing session retry/redirect cases and pool checks are unchanged"
+        "two streams share one TLS connection to a loopback h2 peer and complete independently",
+        "peer close and a mid-stream transport failure surface typed and release both streams",
+        "the existing one-shot exchange and its checks are unchanged"
       ],
-      "commit": "h2: add the session stream seam and retry classification"
+      "commit": "transport-std: add a long-lived carrier for multiplexed h2"
     },
     {
-      "id": "M4",
-      "title": "Multi-stream conformance and independent peer",
-      "outcome": "The multiplexed client is exercised against an independent multi-stream peer: interleaved streams, zero-window stall, GOAWAY and RST_STREAM cases pass, including an independent `libnghttp2`-linked peer for framing conformance, with each case reporting a pass, fail, or a named gap.",
-      "dependsOn": ["M2"],
-      "consumes": ["H2FLOW"],
+      "id": "I4",
+      "title": "HTTP/2 interop against nghttpd",
+      "outcome": "The multiplexed client drives real nghttpd instances over h2c and TLS h2: interleaved streams, request bodies, flow control, and GOAWAY, with nghttp/h2load as independent controls that the server speaks h2.",
+      "dependsOn": ["I1", "I3"],
+      "consumes": ["INTEROP-RUN", "H2-CARRIER"],
       "ownedPaths": [
-        "fixtures/h2/",
-        "tests/suite/H2Cases.lean",
-        "tests/h2/"
+        "tests/interop/h2/"
       ],
       "overlap": "serialize",
-      "overlapNote": "the h2 fixtures and suite case file are shared with M1-M3",
+      "overlapNote": "the runner and AGENTS command entries are shared with I1/I2",
       "order": 4,
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "interleaved streams, a zero-window stall, GOAWAY and RST_STREAM against the tracked peer",
-        "an independent peer linked against libnghttp2 frames at least one multi-stream response, with no public network",
-        "the suite reports one row per case and the existing rows are unchanged"
+        "two streams interleave over one connection to nghttpd and return their own bodies",
+        "an upload with flow-controlled DATA completes and nghttpd acknowledges it",
+        "an independent nghttp/h2load request to the same server proves the server is genuinely h2"
       ],
-      "commit": "h2: add multi-stream conformance cases"
+      "commit": "test: add HTTP/2 interop cases against nghttpd"
     }
   ]
 }

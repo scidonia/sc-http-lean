@@ -2,13 +2,14 @@ import Lake
 open Lake DSL
 
 /-!
-The `transport-std` package: the HTTP/1.1 adapter over `Std.Async`.
+The `transport-std` package: the `Std.Async` HTTP adapter.
 
-`TransportStd` is the library and a default target. It carries one exchange over a
+`TransportStd` is the library and a default target. Its one-shot route carries one exchange over a
 `Std.Async.TCP.Socket.Client` and pumps `Http.Engine`, delivering the response head, body chunks,
 trailers and completion in arrival order. An `https` exchange drives the pinned shared TLS session
-over the same socket. The check executables `transport-std-check` and
-`transport-std-runtime-check` live beside it under `check/`; both are default targets, so a plain
+over the same socket, and a negotiated `h2` on that one-shot route drives the one-stream
+`Http.H2.exchange`. The check executables `transport-std-check`, `transport-std-runtime-check` and
+`transport-std-h2-carrier-check` live beside it under `check/`; all are default targets, so a plain
 build elaborates them without running them.
 
 The shared HTTP package is the root library. The shared TLS session is pinned to its release tag
@@ -17,7 +18,7 @@ so the delivered tree builds without a sibling checkout.
 
 package «transport-std» where
   version := v!"0.1.0"
-  description := "The HTTP/1.1 adapter over Std.Async, pumping the shared exchange engine."
+  description := "The Std.Async HTTP transport adapter: HTTP/1.1 exchanges, plain or verified TLS."
   keywords := #["http", "transport", "std", "async"]
   license := "Apache-2.0"
   fixedToolchain := true
@@ -56,5 +57,14 @@ and `lake exe transport-std-runtime-check` does. -/
 @[default_target]
 lean_exe «transport-std-runtime-check» where
   root := `Runtime
+  srcDir := "check"
+  moreLinkArgs := opensslLinkArgs
+
+/-- The h2 carrier check executable: one focused loopback adapter check against the tracked H2
+peer. It is a default target, so `lake build` elaborates it; compiling does not run it, and
+`lake exe transport-std-h2-carrier-check` does. -/
+@[default_target]
+lean_exe «transport-std-h2-carrier-check» where
+  root := `H2CarrierCheck
   srcDir := "check"
   moreLinkArgs := opensslLinkArgs
