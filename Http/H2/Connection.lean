@@ -1,11 +1,12 @@
 /-
-  The one connection's HTTP/2 protocol work: the client preface, the SETTINGS exchange, and
-  frame reads and writes over the caller's `Carrier`.
+  The HTTP/2 protocol work over the caller's `Carrier`: the client preface, the SETTINGS exchange,
+  and frame reads and writes.
 
-  This is not a connection object and does not multiplex. `Stream` drives one stream on one
-  connection; the functions here move one frame at a time and keep no state of their own, so the
-  frames are handled strictly in wire order. A caller that already established an h2c or an
-  `https` connection sees the same functions.
+  These functions are stateless frame utilities, not a connection object. `Stream` drives one
+  stream through them, and `Multiplexer` owns the connection-level coordination — its single
+  reader, its serialized writer and its per-stream state — over the same helpers. Because the
+  helpers keep no state of their own, a caller that already established an h2c or an `https`
+  connection sees the same functions.
 
   The client sends the 24-octet connection preface followed by its SETTINGS, and nothing else,
   before it reads the server's SETTINGS. Its SETTINGS carries only `ENABLE_PUSH: 0`, because

@@ -20,6 +20,21 @@
  *   ordered-dynamic-table    insert `x-ordered` incrementally, then reference dynamic index 62
  *   goaway                   GOAWAY with error code 8 and last-stream identifier 1
  *   interleaved-ping         a fragmented 200 head, a valid PING, then the CONTINUATION
+ *   two-stream-interleaved   two request HEADERS, then interleaved 200 and 201 responses whose
+ *                            DATA frames alternate between the two streams
+ *   two-stream-cancel        two request HEADERS and the first stream's 200 head, then wait for
+ *                            the client's RST_STREAM for that stream; a late HEADERS block on it
+ *                            inserts a dynamic-table entry that the second stream's 201 head
+ *                            references before its END_STREAM DATA
+ *   two-stream-deadline      two request HEADERS, a 200 and a 201 head, then wait for the
+ *                            client's deadline RST_STREAM for the first stream; finish the second
+ *                            stream after a late DATA frame for the reset stream
+ *   mux-single               one request HEADERS, then a complete 200 response
+ *   settings-omit-max-frame  initial SETTINGS advertising MAX_FRAME_SIZE 32,768, then a later
+ *                            SETTINGS that omits it after the first acknowledgement; the first
+ *                            response follows the update's acknowledgement, and the second
+ *                            request is one 16,385-octet HEADERS frame on stream 3, answered
+ *                            with a 201 head and `frame-size-preserved`
  *
  * TLS modes take the certificate and key as two further arguments, complete a verified handshake,
  * print `ALPN <protocol>` (or `ALPN none`), and then behave as their mode names:
@@ -168,6 +183,119 @@ static int await_request(int fd) {
     free(payload);
     if (type == FRAME_HEADERS)
       return 0;
+  }
+  return -1;
+}
+
+/* The 31-bit stream identifier a frame header names. */
+static uint32_t frame_stream_id(const unsigned char header[9]) {
+  return ((uint32_t)(header[5] & 0x7fu) << 24) | ((uint32_t)header[6] << 16) |
+         ((uint32_t)header[7] << 8) | (uint32_t)header[8];
+}
+
+/* Read frames until `count` request HEADERS have arrived, recording their stream identifiers in
+ * the order the client emitted them. */
+static int read_request_ids(int fd, uint32_t *ids, size_t count) {
+  size_t found = 0;
+  for (int index = 0; index < 64 && found < count; index++) {
+    unsigned char header[9];
+    unsigned char *payload = NULL;
+    if (read_frame(fd, header, &payload) != 0)
+      return -1;
+    unsigned type = header[3];
+    if (type == FRAME_HEADERS)
+      ids[found++] = frame_stream_id(header);
+    free(payload);
+  }
+  return found == count ? 0 : -1;
+}
+
+/* Read frames until the client's RST_STREAM for `stream_id` arrives. */
+static int await_reset(int fd, uint32_t stream_id) {
+  for (int index = 0; index < 64; index++) {
+    unsigned char header[9];
+    unsigned char *payload = NULL;
+    if (read_frame(fd, header, &payload) != 0)
+      return -1;
+    unsigned type = header[3];
+    uint32_t stream = frame_stream_id(header);
+    free(payload);
+    if (type == FRAME_RST_STREAM && stream == stream_id)
+      return 0;
+  }
+  return -1;
+}
+
+/* Send the server's initial SETTINGS naming an explicit MAX_FRAME_SIZE. */
+static int send_server_max_frame_size(int fd, uint32_t limit) {
+  unsigned char payload[6] = {
+    0x00, 0x05,
+    (unsigned char)((limit >> 24) & 0xffu),
+    (unsigned char)((limit >> 16) & 0xffu),
+    (unsigned char)((limit >> 8) & 0xffu),
+    (unsigned char)(limit & 0xffu)
+  };
+  return send_frame(fd, FRAME_SETTINGS, 0, 0, payload, sizeof payload);
+}
+
+/* Read frames until one of the client's SETTINGS acknowledgements arrives. */
+static int await_settings_ack(int fd) {
+  for (int index = 0; index < 64; index++) {
+    unsigned char header[9];
+    unsigned char *payload = NULL;
+    if (read_frame(fd, header, &payload) != 0)
+      return -1;
+    unsigned type = header[3];
+    unsigned flags = header[4];
+    free(payload);
+    if (type == FRAME_SETTINGS && (flags & FLAG_ACK))
+      return 0;
+  }
+  return -1;
+}
+
+/* Read frames until one further SETTINGS acknowledgement and the first request HEADERS have
+ * arrived, recording that request's stream identifier. */
+static int await_ack_and_first_request(int fd, uint32_t *stream_id) {
+  int saw_request = 0;
+  int saw_ack = 0;
+  for (int index = 0; index < 64 && !(saw_request && saw_ack); index++) {
+    unsigned char header[9];
+    unsigned char *payload = NULL;
+    if (read_frame(fd, header, &payload) != 0)
+      return -1;
+    unsigned type = header[3];
+    unsigned flags = header[4];
+    uint32_t stream = frame_stream_id(header);
+    free(payload);
+    if (type == FRAME_SETTINGS && (flags & FLAG_ACK))
+      saw_ack = 1;
+    else if (type == FRAME_HEADERS && !saw_request) {
+      *stream_id = stream;
+      saw_request = 1;
+    }
+  }
+  return saw_request && saw_ack ? 0 : -1;
+}
+
+/* Read frames until the caller's next request arrives: one HEADERS frame on `stream_id` whose
+ * payload is exactly `length` octets and no larger than the peer's advertised `limit`. */
+static int await_second_request(int fd, uint32_t stream_id, size_t length, size_t limit) {
+  for (int index = 0; index < 64; index++) {
+    unsigned char header[9];
+    unsigned char *payload = NULL;
+    if (read_frame(fd, header, &payload) != 0)
+      return -1;
+    unsigned type = header[3];
+    size_t payload_length =
+        ((size_t)header[0] << 16) | ((size_t)header[1] << 8) | (size_t)header[2];
+    uint32_t stream = frame_stream_id(header);
+    free(payload);
+    if (type != FRAME_HEADERS)
+      continue;
+    if (stream != stream_id || payload_length != length || payload_length > limit)
+      return -1;
+    return 0;
   }
   return -1;
 }
@@ -482,6 +610,134 @@ static int serve_tls(int client, const char *mode, const char *cert, const char 
 static int serve_mode(int fd, const char *mode) {
   if (read_client_hello(fd) != 0)
     return -1;
+
+  if (strcmp(mode, "two-stream-interleaved") == 0 ||
+      strcmp(mode, "two-stream-cancel") == 0 ||
+      strcmp(mode, "two-stream-deadline") == 0) {
+    /* `:status 200` as static index 8, and `:status 201` as a literal without indexing whose
+     * name index is 8. */
+    static const unsigned char head_ok[] = {0x88};
+    static const unsigned char head_created[] = {0x08, 0x03, '2', '0', '1'};
+    /* `x: z` as a literal with incremental indexing: the block's only entry, so it is dynamic
+     * index 62 once inserted. The name and value are literal, so the block adds no static
+     * reference of its own. */
+    static const unsigned char late_insert[] = {
+      0x40, 0x01, 'x', 0x01, 'z'
+    };
+    /* `:status 201`, then dynamic index 62: the entry the late block on the reset stream
+     * inserted. */
+    static const unsigned char head_created_after_insert[] = {
+      0x08, 0x03, '2', '0', '1', 0xbe
+    };
+    uint32_t ids[2] = {0, 0};
+    if (send_server_settings(fd, 0) != 0)
+      return -1;
+    if (read_request_ids(fd, ids, 2) != 0)
+      return -1;
+    if (strcmp(mode, "two-stream-cancel") == 0) {
+      /* The first stream's head, then its reset. Once the reset is observed, the late HEADERS
+       * block on that stream inserts `x: z` into the connection-wide dynamic table, and only
+       * then does the second stream's head reference it. A client that skips decoding a reset
+       * stream's late block therefore cannot report the second stream's response. */
+      if (send_frame(fd, FRAME_HEADERS, FLAG_END_HEADERS, ids[0],
+                     head_ok, sizeof head_ok) != 0)
+        return -1;
+      if (await_reset(fd, ids[0]) != 0)
+        return -1;
+      if (send_frame(fd, FRAME_HEADERS, FLAG_END_HEADERS, ids[0],
+                     late_insert, sizeof late_insert) != 0)
+        return -1;
+      if (send_frame(fd, FRAME_HEADERS, FLAG_END_HEADERS, ids[1],
+                     head_created_after_insert,
+                     sizeof head_created_after_insert) != 0)
+        return -1;
+      if (send_frame(fd, FRAME_DATA, FLAG_END_STREAM, ids[1],
+                     (const unsigned char *)"alive", 5) != 0)
+        return -1;
+    } else {
+      if (send_frame(fd, FRAME_HEADERS, FLAG_END_HEADERS, ids[0],
+                     head_ok, sizeof head_ok) != 0)
+        return -1;
+      if (send_frame(fd, FRAME_HEADERS, FLAG_END_HEADERS, ids[1],
+                     head_created, sizeof head_created) != 0)
+        return -1;
+      if (strcmp(mode, "two-stream-interleaved") == 0) {
+        /* Three DATA frames across two streams: the second stream completes first. */
+        if (send_frame(fd, FRAME_DATA, 0, ids[0],
+                       (const unsigned char *)"first-", 6) != 0)
+          return -1;
+        if (send_frame(fd, FRAME_DATA, FLAG_END_STREAM, ids[1],
+                       (const unsigned char *)"second", 6) != 0)
+          return -1;
+        if (send_frame(fd, FRAME_DATA, FLAG_END_STREAM, ids[0],
+                       (const unsigned char *)"body", 4) != 0)
+          return -1;
+      } else {
+        /* Wait for the client's reset of the first stream, then finish the second. The late
+         * DATA frame for the reset stream precedes the surviving stream's completion, so a
+         * client that wrongly ends the connection on it cannot report the second stream's
+         * response. */
+        if (await_reset(fd, ids[0]) != 0)
+          return -1;
+        if (send_frame(fd, FRAME_DATA, FLAG_END_STREAM, ids[0],
+                       (const unsigned char *)"late", 4) != 0)
+          return -1;
+        if (send_frame(fd, FRAME_DATA, FLAG_END_STREAM, ids[1],
+                       (const unsigned char *)"alive", 5) != 0)
+          return -1;
+      }
+    }
+    drain(fd);
+    return 0;
+  }
+
+  if (strcmp(mode, "mux-single") == 0) {
+    if (send_server_settings(fd, 0) != 0)
+      return -1;
+    if (await_request(fd) != 0)
+      return -1;
+    if (send_valid_response(fd) != 0)
+      return -1;
+    drain(fd);
+    return 0;
+  }
+
+  if (strcmp(mode, "settings-omit-max-frame") == 0) {
+    /* MAX_FRAME_SIZE 32,768 in the initial SETTINGS; the later SETTINGS omits it. Each update is
+     * acknowledged in turn, and the first response follows the update's acknowledgement, so the
+     * caller's first completion orders the update before its large second submission. */
+    enum { ADVERTISED_MAX_FRAME_SIZE = 32768, LARGE_REQUEST_HEADERS = 16385 };
+    static const unsigned char head_ok[] = {0x88};
+    static const unsigned char head_created[] = {0x08, 0x03, '2', '0', '1'};
+    uint32_t first_id = 0;
+    if (send_server_max_frame_size(fd, ADVERTISED_MAX_FRAME_SIZE) != 0)
+      return -1;
+    if (await_settings_ack(fd) != 0)
+      return -1;
+    if (send_server_settings(fd, 0) != 0)
+      return -1;
+    if (await_ack_and_first_request(fd, &first_id) != 0)
+      return -1;
+    if (first_id != 1)
+      return -1;
+    if (send_frame(fd, FRAME_HEADERS, FLAG_END_HEADERS, first_id,
+                   head_ok, sizeof head_ok) != 0)
+      return -1;
+    if (send_frame(fd, FRAME_DATA, FLAG_END_STREAM, first_id,
+                   (const unsigned char *)"ready", 5) != 0)
+      return -1;
+    if (await_second_request(fd, first_id + 2, LARGE_REQUEST_HEADERS,
+                             ADVERTISED_MAX_FRAME_SIZE) != 0)
+      return -1;
+    if (send_frame(fd, FRAME_HEADERS, FLAG_END_HEADERS, first_id + 2,
+                   head_created, sizeof head_created) != 0)
+      return -1;
+    if (send_frame(fd, FRAME_DATA, FLAG_END_STREAM, first_id + 2,
+                   (const unsigned char *)"frame-size-preserved", 20) != 0)
+      return -1;
+    drain(fd);
+    return 0;
+  }
 
   if (strcmp(mode, "unexpected-settings-ack") == 0) {
     if (send_ack(fd) != 0)

@@ -84,7 +84,8 @@ zero.
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build http-session-check && lake exe http-session-check'
   ```
 - The HTTP/2-only entrypoint is `tests/suite/H2Check.lean` as the `http-h2-check`
-  executable; it runs only the one-stream HTTP/2 cases:
+  executable; it runs the HTTP/2 cases: the one-shot exchange and the multiplexer loopback
+  rows, plus the verified TLS route cases:
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build http-h2-check && lake exe http-h2-check'
   ```

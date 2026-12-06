@@ -1,8 +1,10 @@
 /-
-  The one-stream HTTP/2 exchange cases.
+  The HTTP/2 protocol cases.
 
-  Every case is an HTTP caller acting at the public `Http.H2.exchange` boundary: a `Carrier`
-  the caller supplies plus a request. The loopback cases carry that exchange to the tracked
+  Every case is an HTTP caller acting at a public HTTP/2 boundary: either the retained one-shot
+  `Http.H2.exchange` — a `Carrier` the caller supplies plus a request — or the
+  `Http.H2.Multiplexer` handle boundary, where one connection carries several streams and each
+  `StreamHandle` reports its own outcome. The loopback cases carry an exchange to the tracked
   `fixtures/h2/h2-peer.c` peer, compiled into a temporary directory, bound only to
   `127.0.0.1` on an ephemeral port, and stopped and removed after the case. The peer selects
   its scripted response by its mode argument, not by the request target, so a case can assert
@@ -20,6 +22,21 @@
     ordered-dynamic-table    insert `x-ordered` incrementally, then reference dynamic index 62
     goaway                   send GOAWAY with error code 8 and last-stream identifier 1
     interleaved-ping         fragment a 200 head, send PING, then the CONTINUATION
+    two-stream-interleaved   read two request HEADERS, then interleave a 200 and a 201 response
+                             across the two stream identifiers
+    two-stream-cancel        the same two requests and the first stream's 200 head, wait for the
+                             client's RST_STREAM for the first stream, send a late HEADERS block
+                             on it that inserts a dynamic-table entry, then the second stream's
+                             201 head referencing that entry and its END_STREAM DATA
+    two-stream-deadline      the same two requests and heads, wait for the client's deadline
+                             RST_STREAM, then a late DATA frame for the first stream and the
+                             second stream's END_STREAM DATA
+    mux-single               one request HEADERS, then a complete 200 response
+    settings-omit-max-frame  initial SETTINGS advertising MAX_FRAME_SIZE 32,768, then a later
+                             SETTINGS omitting it once the first is acknowledged; the first
+                             response follows that update's acknowledgement, and the second
+                             request is one 16,385-octet HEADERS frame on stream 3, which the
+                             peer answers with a 201 head and `frame-size-preserved`
 
   The TLS modes take the certificate and key after the mode. The peer completes a verified
   handshake, prints `ALPN <protocol>` (or `ALPN none`), and then behaves as its mode names:
@@ -331,6 +348,153 @@ def recordingCarrier (inbound : ByteArray) : IO RecordingCarrier := do
       remaining.set (data.extract take data.size)
       pure (.ok (data.extract 0 take)) }
   pure { carrier, captured, writes, reads }
+
+/-- The client frames of a captured stream, decoded from after the connection preface. -/
+def clientFrames (captured : ByteArray) : Except String (Array Http.H2.Codec.Frame) :=
+  decodeFrames captured Http.H2.connectionPreface.size #[]
+
+/-- The request DATA frames of a captured client stream: the preface-relative `clientFrames`
+decode, filtered by frame type. Every no-request-DATA assertion and its positive control go
+through this one detector. -/
+def clientDataFrames (captured : ByteArray) : Except String (Array Http.H2.Codec.Frame) := do
+  let frames ← clientFrames captured
+  pure (frames.filter fun frame => frame.frameType == .data)
+
+/-- A valid DATA frame on stream 1 with a nonempty payload, encoded after the connection
+preface. The frame is test-local, so a case can exercise the DATA detector while a DATA frame
+is present before it asserts that a capture carries none. -/
+def dataDetectorControlBytes : IO ByteArray := do
+  let frame : Http.H2.Codec.Frame :=
+    ⟨.data, Http.H2.Codec.Flags.endStream, 1, "control-data".toUTF8⟩
+  pure (Http.H2.connectionPreface ++ (← encodedFrame frame))
+
+/-- Assert that a capture carries no request DATA, after the same detector found exactly one
+DATA frame in the test-local control within this run. -/
+def expectNoRequestData (failures : Failures) (label : String)
+    (captured : ByteArray) : IO Bool := do
+  let mut ok := true
+  let control ←
+    match clientDataFrames (← dataDetectorControlBytes) with
+    | .ok frames => pure frames
+    | .error error => do
+      failures.add "the DATA detector control decodes" error
+      pure (#[] : Array Http.H2.Codec.Frame)
+  ok := (← failures.eq "the DATA detector finds the control DATA frame"
+    1 control.size) && ok
+  let data ←
+    match clientDataFrames captured with
+    | .ok frames => pure frames
+    | .error error => do
+      failures.add s!"{label}: the captured frames decode" error
+      pure (#[] : Array Http.H2.Codec.Frame)
+  ok := (← failures.eq label 0 data.size) && ok
+  pure ok
+
+/-- The captured client RST_STREAM frames. -/
+def requestResetFrames (captured : ByteArray) :
+    Except String (Array Http.H2.Codec.Frame) := do
+  let frames ← clientFrames captured
+  pure (frames.filter fun frame => frame.frameType == .rstStream)
+
+/-- Start a multiplexer over one loopback peer, hand it and the caller's recorded octets to
+`body`, and always shut the connection down and stop the peer. A handshake refusal is recorded
+and the peer is stopped without running `body`. -/
+def withMuxPeer (build : PeerBuild) (failures : Failures) (mode : String)
+    (body : Http.H2.Multiplexer → IO.Ref ByteArray → IO Bool) : IO Bool := do
+  withPeer build mode fun port => do
+    let captured ← IO.mkRef ByteArray.empty
+    let client ← connectTo port
+    let ok ←
+      match ← Http.H2.Multiplexer.new (socketCarrier client (some captured)) with
+      | .error error => do
+        failures.add "the multiplexer connection" (reprStr error)
+        pure false
+      | .ok mux => body mux captured
+    try
+      Std.Async.Async.block (Std.Async.TCP.Socket.Client.shutdown client)
+    catch _ => pure ()
+    pure ok
+
+/-- Submit one bodyless request, recording a typed refusal instead of a handle. -/
+def submitOne (failures : Failures) (mux : Http.H2.Multiplexer) (path : String) :
+    IO (Option Http.H2.StreamHandle) := do
+  match ← Http.H2.Multiplexer.submit mux (requestFor path) with
+  | .ok handle => pure (some handle)
+  | .error error => do
+    failures.add s!"the submission of {path}" (reprStr error)
+    pure none
+
+/-- Submit two bodyless requests on the same connection. -/
+def submitTwo (failures : Failures) (mux : Http.H2.Multiplexer)
+    (first second : String) :
+    IO (Option Http.H2.StreamHandle × Option Http.H2.StreamHandle) := do
+  let one ← submitOne failures mux first
+  let two ← submitOne failures mux second
+  pure (one, two)
+
+/-- Record a stream submission's typed refusal, or the handle that replaced it. -/
+def expectSubmitError (failures : Failures) (label : String)
+    (expected : Http.H2.ExchangeError)
+    (outcome : Except Http.H2.ExchangeError Http.H2.StreamHandle) : IO Bool :=
+  match outcome with
+  | .error actual => failures.eq label expected actual
+  | .ok _ => do
+    failures.add label "the submission returned a handle instead of the typed refusal"
+    pure false
+
+/-- Record a completed stream, or the typed stream outcome that replaced it. -/
+def expectStreamResult (failures : Failures) (label : String)
+    (outcome : Except Http.H2.StreamError Http.H2.Result)
+    (check : Http.H2.Result → IO Bool) : IO Bool :=
+  match outcome with
+  | .error error => do
+    failures.add label s!"the stream was refused: {repr error}"
+    pure false
+  | .ok result => check result
+
+/-- Record a stream's terminal signal outcome, or the completed response that replaced it. -/
+def expectStreamError (failures : Failures) (label : String)
+    (expected : Http.H2.StreamError)
+    (outcome : Except Http.H2.StreamError Http.H2.Result) : IO Bool :=
+  match outcome with
+  | .error actual => failures.eq label expected actual
+  | .ok _ => do
+    failures.add label "the stream completed instead of the typed outcome"
+    pure false
+
+/-- Record a `StreamHandle.cancel` or `StreamHandle.deadline` signal outcome. -/
+def expectSignal (failures : Failures) (label : String)
+    (outcome : Except Http.H2.StreamError Unit) : IO Bool :=
+  match outcome with
+  | .ok () => pure true
+  | .error error => do
+    failures.add label s!"the signal was refused: {repr error}"
+    pure false
+
+/-- The captured request frames of a multiplexed case: exactly two HEADERS frames on increasing
+odd identifiers, each ending the header block and the stream, and no request DATA frame. The
+DATA absence is checked by `expectNoRequestData`, which first validates its detector against a
+valid DATA control. -/
+def expectBodylessRequests (failures : Failures) (captured : ByteArray) : IO Bool := do
+  let mut ok := true
+  let frames ←
+    match clientFrames captured with
+    | .ok frames => pure frames
+    | .error error => do
+      failures.add "the captured request frames decode" error
+      pure (#[] : Array Http.H2.Codec.Frame)
+  let headers := frames.filter fun frame => frame.frameType == .headers
+  ok := (← failures.eq "the captured request HEADERS count" 2 headers.size) && ok
+  ok := (← failures.eq "the request HEADERS stream identifiers"
+    (#[1, 3] : Array UInt32) (headers.map fun frame => frame.streamId)) && ok
+  for frame in headers do
+    ok := (← failures.true s!"stream {frame.streamId} request HEADERS end the stream"
+      (Http.H2.Codec.Flags.has frame.flags .endStream)) && ok
+    ok := (← failures.true s!"stream {frame.streamId} request HEADERS end the header block"
+      (Http.H2.Codec.Flags.has frame.flags .endHeaders)) && ok
+  ok := (← expectNoRequestData failures
+    "the multiplexer emitted no request DATA" captured) && ok
+  pure ok
 
 /-- C1: the emitted request binds the HTTP/2 pseudo-header fields to the request and leaves
 every connection-specific field and `Host` out, while the same exchange completes. -/
@@ -949,6 +1113,251 @@ def tlsBodyRefusalCase (build : PeerBuild) (fixturesDir : System.FilePath) : IO 
           (← reportLine)) && ok
       pure ok
 
+/-- C1: one connection carries two concurrent streams on increasing odd identifiers. Each handle
+reports its own status and body, the second stream completes before the first, and the captured
+request frames bind the identifiers to bodyless HEADERS frames with no request DATA. -/
+def multiplexerInterleavedCase (build : PeerBuild) : IO Bool :=
+  runCase "h2-multiplexer-interleaved" fun failures => do
+    withMuxPeer build failures "two-stream-interleaved" fun mux captured => do
+      let mut ok := true
+      let (first?, second?) ← submitTwo failures mux "/first" "/second"
+      match first?, second? with
+      | some first, some second => do
+        ok := (← failures.eq "the first stream identifier" 1 first.streamId) && ok
+        ok := (← failures.eq "the second stream identifier" 3 second.streamId) && ok
+        -- The peer completes the second stream while the first still has body DATA outstanding.
+        ok := (← expectStreamResult failures "the second stream's response" (← second.await)
+          fun result => do
+            let mut ok := true
+            ok := (← failures.eq "the second stream status" (some 201)
+              (some result.status.code)) && ok
+            ok := (← failures.eqBytes "the second stream body" "second".toUTF8
+              result.body) && ok
+            pure ok) && ok
+        ok := (← expectStreamResult failures "the first stream's response" (← first.await)
+          fun result => do
+            let mut ok := true
+            ok := (← failures.eq "the first stream status" (some 200)
+              (some result.status.code)) && ok
+            ok := (← failures.eqBytes "the first stream body" "first-body".toUTF8
+              result.body) && ok
+            pure ok) && ok
+      | _, _ => pure ()
+      ok := (← expectBodylessRequests failures (← captured.get)) && ok
+      pure ok
+
+/-- C2: cancelling one handle emits RST_STREAM for that identifier, that handle terminates,
+and the connection stays open: after the reset the peer sends a late HEADERS block on the
+cancelled stream whose HPACK insertion enters the connection-wide dynamic table, and the
+surviving stream's response references that entry, so its status and body are reported only
+when the late block was decoded. -/
+def multiplexerCancelCase (build : PeerBuild) : IO Bool :=
+  runCase "h2-multiplexer-cancel" fun failures => do
+    withMuxPeer build failures "two-stream-cancel" fun mux captured => do
+      let mut ok := true
+      let (first?, second?) ← submitTwo failures mux "/first" "/second"
+      match first?, second? with
+      | some first, some second => do
+        ok := (← expectSignal failures "the first stream's cancellation"
+          (← first.cancel)) && ok
+        ok := (← expectStreamResult failures "the surviving stream's response"
+          (← second.await) fun result => do
+            let mut ok := true
+            ok := (← failures.eq "the surviving stream status" (some 201)
+              (some result.status.code)) && ok
+            ok := (← failures.eqBytes "the surviving stream body" "alive".toUTF8
+              result.body) && ok
+            pure ok) && ok
+        ok := (← expectStreamError failures "the cancelled stream's outcome"
+          .cancelled (← first.await)) && ok
+        let resets ←
+          match requestResetFrames (← captured.get) with
+          | .ok frames => pure frames
+          | .error error => do
+            failures.add "the captured reset frames decode" error
+            pure (#[] : Array Http.H2.Codec.Frame)
+        ok := (← failures.eq "the emitted RST_STREAM count" 1 resets.size) && ok
+        match resets[0]? with
+        | some reset => do
+          ok := (← failures.eq "the reset stream identifier" first.streamId
+            reset.streamId) && ok
+          ok := (← failures.eq "the reset error code" 8
+            (Http.H2.readUInt32 reset.payload 0)) && ok
+        | none => pure ()
+      | _, _ => pure ()
+      ok := (← expectBodylessRequests failures (← captured.get)) && ok
+      pure ok
+
+/-- C3: the deadline signal is terminal for its own handle only. The signal is a value the case
+delivers, not a timer; the peer releases the reader by sending the surviving stream's completion
+after the reset, and no elapsed time is asserted. -/
+def multiplexerDeadlineCase (build : PeerBuild) : IO Bool :=
+  runCase "h2-multiplexer-deadline" fun failures => do
+    withMuxPeer build failures "two-stream-deadline" fun mux captured => do
+      let mut ok := true
+      let (first?, second?) ← submitTwo failures mux "/first" "/second"
+      match first?, second? with
+      | some first, some second => do
+        ok := (← expectSignal failures "the first stream's deadline signal"
+          (← first.deadline)) && ok
+        ok := (← expectStreamResult failures "the surviving stream's response"
+          (← second.await) fun result => do
+            let mut ok := true
+            ok := (← failures.eq "the surviving stream status" (some 201)
+              (some result.status.code)) && ok
+            ok := (← failures.eqBytes "the surviving stream body" "alive".toUTF8
+              result.body) && ok
+            pure ok) && ok
+        ok := (← expectStreamError failures "the expired stream's outcome"
+          .deadline (← first.await)) && ok
+        let resets ←
+          match requestResetFrames (← captured.get) with
+          | .ok frames => pure frames
+          | .error error => do
+            failures.add "the captured reset frames decode" error
+            pure (#[] : Array Http.H2.Codec.Frame)
+        ok := (← failures.eq "the deadline emitted one RST_STREAM" 1 resets.size) && ok
+      | _, _ => pure ()
+      ok := (← expectBodylessRequests failures (← captured.get)) && ok
+      pure ok
+
+/-- C4: a request body is refused on the multiplexed route before any request octet, and a
+bodyless control request on the same route opens its stream, completes, and emits no request
+DATA. -/
+def multiplexerBodylessCase (build : PeerBuild) : IO Bool :=
+  runCase "h2-multiplexer-bodyless" fun failures => do
+    let mut ok := true
+    -- The refused submission writes only the handshake, so the script carries just its SETTINGS.
+    let settings ← emptySettingsBytes
+    let refusalCarrier ← recordingCarrier settings
+    match ← Http.H2.Multiplexer.new refusalCarrier.carrier with
+    | .error error => do
+      failures.add "the multiplexer handshake for the refusal" (reprStr error)
+      ok := false
+    | .ok mux => do
+      let bodyRequest : Http.Request :=
+        { requestFor "/body" with body := "a request body".toUTF8 }
+      ok := (← expectSubmitError failures "the multiplexed body refusal"
+        (.unsupportedRequest "the multiplexed route sends no request body")
+        (← Http.H2.Multiplexer.submit mux bodyRequest)) && ok
+      let frames ←
+        match clientFrames (← refusalCarrier.captured.get) with
+        | .ok frames => pure frames
+        | .error error => do
+          failures.add "the refused submission's captured frames decode" error
+          pure (#[] : Array Http.H2.Codec.Frame)
+      ok := (← failures.eq "the refused submission wrote only the setup frames"
+        2 frames.size) && ok
+      ok := (← failures.eq "the refused submission emitted no request HEADERS"
+        0 (frames.filter fun frame => frame.frameType == .headers).size) && ok
+      ok := (← expectNoRequestData failures
+        "the refused submission emitted no request DATA"
+        (← refusalCarrier.captured.get)) && ok
+    -- The bodyless control request on a fresh connection opens its stream and completes.
+    ok := (← withMuxPeer build failures "mux-single" fun mux captured => do
+      let mut ok := true
+      match ← Http.H2.Multiplexer.submit mux (requestFor "/control") with
+      | .error error => do
+        failures.add "the bodyless control submission" (reprStr error)
+        ok := false
+      | .ok handle => do
+        ok := (← failures.eq "the control stream identifier" 1 handle.streamId) && ok
+        ok := (← expectStreamResult failures "the bodyless control response"
+          (← handle.await) fun result =>
+            failures.eq "the control response status" (some 200)
+              (some result.status.code)) && ok
+        let frames ←
+          match clientFrames (← captured.get) with
+          | .ok frames => pure frames
+          | .error error => do
+            failures.add "the control's captured frames decode" error
+            pure (#[] : Array Http.H2.Codec.Frame)
+        ok := (← failures.eq "the control emitted one request HEADERS frame"
+          1 (frames.filter fun frame => frame.frameType == .headers).size) && ok
+        ok := (← expectNoRequestData failures "the control emitted no request DATA"
+          (← captured.get)) && ok
+      pure ok) && ok
+    pure ok
+
+/-- C7: a later SETTINGS that omits MAX_FRAME_SIZE keeps the frame limit the initial SETTINGS
+negotiated. The peer advertises 32,768 octets, sends an update without that parameter, and
+releases the first response only after that update's acknowledgement, so awaiting the first
+handle orders the update before the second submission. That submission's encoded header block is
+16,385 octets — one above the protocol default and within the advertised limit — and its handle,
+on stream 3, reports the peer's 201 response with body `frame-size-preserved`. -/
+def multiplexerSettingsOmissionCase (build : PeerBuild) : IO Bool :=
+  runCase "h2-multiplexer-settings-omission" fun failures => do
+    withMuxPeer build failures "settings-omit-max-frame" fun mux captured => do
+      let advertisedFrameSize : Nat := 32768
+      let mut ok := true
+      -- The first request fits either limit; its response is the ordering point for the update
+      -- that omits MAX_FRAME_SIZE, because the peer sends that response only after it has seen
+      -- the update's acknowledgement.
+      match ← Http.H2.Multiplexer.submit mux (requestFor "/first") with
+      | .error error => do
+        failures.add "the first stream's response" (reprStr error)
+        pure false
+      | .ok first => do
+        ok := (← expectStreamResult failures "the first stream's response" (← first.await)
+          fun result => do
+            let mut ok := true
+            ok := (← failures.eq "the first stream status" (some 200)
+              (some result.status.code)) && ok
+            ok := (← failures.eqBytes "the first stream body" "ready".toUTF8
+              result.body) && ok
+            pure ok) && ok
+        -- The large header is the one-shot row's shape, whose encoded block is 16,385 octets.
+        let largeHeader ←
+          match Http.Header.of? "x-large"
+              (String.ofList (List.replicate 16361 'a')) with
+          | .ok header => pure header
+          | .error error =>
+            throw (IO.userError s!"the large request header did not build: {reprStr error}")
+        let largeRequest : Http.Request :=
+          { method := .get
+            url := { scheme := "http", host := "h2.test", path := "/" }
+            headers := #[largeHeader] }
+        let block :=
+          (Http.H2.Codec.Hpack.encodeHeaderList (Http.H2.requestFields largeRequest)
+            .empty .withoutIndexing false).1
+        ok := (← failures.eq "the large request's encoded header block size" 16385
+          block.size) && ok
+        match ← Http.H2.Multiplexer.submit mux largeRequest with
+        | .error error => do
+          failures.add "the second stream's response"
+            s!"the submission was refused: {reprStr error}"
+          pure false
+        | .ok second => do
+          ok := (← failures.eq "the second stream identifier" 3 second.streamId) && ok
+          ok := (← expectStreamResult failures "the second stream's response"
+            (← second.await) fun result => do
+              let mut ok := true
+              ok := (← failures.eq "the second stream status" (some 201)
+                (some result.status.code)) && ok
+              ok := (← failures.eqBytes "the second stream body"
+                "frame-size-preserved".toUTF8 result.body) && ok
+              pure ok) && ok
+          let frames ←
+            match decodeFrames (← captured.get) Http.H2.connectionPreface.size #[]
+                Http.H2.Codec.maxFramePayload with
+            | .ok frames => pure frames
+            | .error error => do
+              failures.add "the second request's captured frames decode" error
+              pure (#[] : Array Http.H2.Codec.Frame)
+          let requestHeaders := frames.filter fun frame =>
+            frame.frameType == .headers && frame.streamId == second.streamId
+          ok := (← failures.eq "the second stream's request HEADERS count" 1
+            requestHeaders.size) && ok
+          match requestHeaders[0]? with
+          | some frame => do
+            ok := (← failures.eq "the second request's HEADERS payload length" 16385
+              frame.payload.size) && ok
+            ok := (← failures.true
+              "the second request's HEADERS payload is within the peer's limit"
+              (frame.payload.size <= advertisedFrameSize)) && ok
+          | none => pure ()
+          pure ok
+
 /-- Run every H2 case against one compiled peer binary. The binary's temporary directory is
 removed after the cases, and its absence is checked. -/
 def run : IO Bool := do
@@ -971,6 +1380,11 @@ def run : IO Bool := do
     ok := (← continuationInterleavedPingCase build) && ok
     ok := (← bodyRefusalCase) && ok
     ok := (← oversizedHeaderCase) && ok
+    ok := (← multiplexerInterleavedCase build) && ok
+    ok := (← multiplexerCancelCase build) && ok
+    ok := (← multiplexerDeadlineCase build) && ok
+    ok := (← multiplexerBodylessCase build) && ok
+    ok := (← multiplexerSettingsOmissionCase build) && ok
     ok := (← tlsH2ResponseCase build fixturesDir) && ok
     ok := (← tlsUnsupportedAlpnCase build fixturesDir) && ok
     ok := (← tlsDefaultAlpnCase build fixturesDir) && ok
