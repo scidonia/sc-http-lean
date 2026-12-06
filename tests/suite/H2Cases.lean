@@ -4,12 +4,12 @@
   Every case is an HTTP caller acting at a public HTTP/2 boundary: either the retained one-shot
   `Http.H2.exchange` — a `Carrier` the caller supplies plus a request — or the
   `Http.H2.Multiplexer` handle boundary, where one connection carries several streams and each
-  `StreamHandle` reports its own outcome. The loopback cases carry an exchange to the tracked
-  `fixtures/h2/h2-peer.c` peer, compiled into a temporary directory, bound only to
-  `127.0.0.1` on an ephemeral port, and stopped and removed after the case. The peer selects
-  its scripted response by its mode argument, not by the request target, so a case can assert
-  an emitted field independently of what the peer serves. The in-memory cases use a
-  deterministic duplex byte carrier and reach no socket, clock, or external service.
+  `StreamHandle` reports its own outcome. The loopback cases carry an exchange to a tracked peer
+  compiled into a temporary directory, bound only to `127.0.0.1` on an ephemeral port, and
+  stopped and removed after the case. The scripted `h2-peer.c` peer selects its response by its
+  mode argument, not by the request target, so a case can assert an emitted field independently
+  of what the peer serves. The in-memory cases use a deterministic duplex byte carrier and reach
+  no socket, clock, or external service.
 
   The peer modes are:
     healthy                  accept the preface, SETTINGS, ACK and request, send a 200 response
@@ -31,6 +31,10 @@
     two-stream-deadline      the same two requests and heads, wait for the client's deadline
                              RST_STREAM, then a late DATA frame for the first stream and the
                              second stream's END_STREAM DATA
+    two-stream-goaway        two request HEADERS, then GOAWAY with error code 11 and last-stream
+                             identifier 1 while both streams are still active
+    two-stream-reset         two request HEADERS, then RST_STREAM for the first stream with code
+                             7 and a complete 201 response on the second
     mux-single               one request HEADERS, then a complete 200 response
     mux-receive-window       one request HEADERS, then a 200 head and 70,000 wire DATA octets:
                              the first padded, 69,992 application octets, with the final 4,465
@@ -41,6 +45,12 @@
                              response follows that update's acknowledgement, and the second
                              request is one 16,385-octet HEADERS frame on stream 3, which the
                              peer answers with a 201 head and `frame-size-preserved`
+
+  The `h2-nghttp2-multistream` case uses a second peer source,
+  `fixtures/h2/h2-nghttp2-peer.c`. That peer performs no framing itself: libnghttp2 consumes the
+  client's frames and produces both response streams, so the case checks the client against an
+  independent implementation. It is compiled with the `pkg-config` flags the development shell
+  reports for `libnghttp2`.
 
   The TLS modes take the certificate and key after the mode. The peer completes a verified
   handshake, prints `ALPN <protocol>` (or `ALPN none`), and then behaves as its mode names:
@@ -158,6 +168,47 @@ def buildPeer (fixturesDir : System.FilePath) : IO PeerBuild := do
   if compiled.exitCode != 0 then do
     SuitePeer.throwAfterCleanup
       s!"cc failed to build the H2 fixture peer: {compiled.stderr.trimAscii.toString}"
+      (SuitePeer.removeTemp tempDir)
+  pure { executable, tempDir }
+
+/-- The compile and link flags the development shell's `pkg-config` reports for `libnghttp2`.
+The check never hard-codes a store path, so the peer links the library the shell exposes. -/
+def nghttp2PkgConfigFlags : IO (Array String) := do
+  let output ←
+    try
+      IO.Process.output {
+        cmd := "pkg-config"
+        args := #["--cflags", "--libs", "libnghttp2"] }
+    catch error =>
+      throw (IO.userError
+        s!"pkg-config could not be started for libnghttp2: {error}; run this check through the repository flake")
+  if output.exitCode != 0 then
+    throw (IO.userError
+      s!"pkg-config reported no libnghttp2 flags: {output.stderr.trimAscii.toString}")
+  let flags := (output.stdout.trimAscii.toString.replace "\n" " ").splitOn " "
+  pure (flags.filter fun flag => !flag.isEmpty).toArray
+
+/-- Compile the independent `libnghttp2`-linked peer into a fresh temporary directory. Its
+source does no HTTP/2 framing itself: the library consumes the client's frames and produces the
+responses. The flags come from the shell's `pkg-config`, not a store path. -/
+def buildNghttp2Peer (fixturesDir : System.FilePath) : IO PeerBuild := do
+  let flags ← nghttp2PkgConfigFlags
+  let tempDir ← IO.FS.createTempDir
+  let executable := tempDir / "h2-nghttp2-peer"
+  let source := fixturesDir / "h2-nghttp2-peer.c"
+  let compiled ←
+    try
+      IO.Process.output {
+        cmd := "cc"
+        args := #["-O2", "-std=c11", "-Wall", "-Wextra", "-pthread",
+          "-o", executable.toString, source.toString] ++ flags }
+    catch error => do
+      SuitePeer.throwAfterCleanup
+        s!"cc could not be started for the nghttp2 fixture peer: {error}"
+        (SuitePeer.removeTemp tempDir)
+  if compiled.exitCode != 0 then do
+    SuitePeer.throwAfterCleanup
+      s!"cc failed to build the nghttp2 fixture peer: {compiled.stderr.trimAscii.toString}"
       (SuitePeer.removeTemp tempDir)
   pure { executable, tempDir }
 
@@ -888,6 +939,85 @@ def goAwayCase (build : PeerBuild) : IO Bool :=
     loopbackExchange build "goaway" (requestFor "/goaway") fun outcome _ =>
       expectError failures "the GOAWAY refusal"
         (.protocol (.goAway 8 1)) outcome
+
+/-- C14-mux: GOAWAY that arrives while two streams are active is the documented typed
+connection-level failure for both handles, preserving the peer's error code and last-stream
+identifier. The peer names last-stream identifier 1 while streams 1 and 3 are both open, so a
+handle reporting a locally invented identifier does not pass. -/
+def multiplexerGoAwayCase (build : PeerBuild) : IO Bool :=
+  runCase "h2-multiplexer-goaway" fun failures => do
+    withMuxPeer build failures "two-stream-goaway" fun mux _captured => do
+      let mut ok := true
+      let (first?, second?) ← submitTwo failures mux "/first" "/second"
+      match first?, second? with
+      | some first, some second => do
+        ok := (← failures.eq "the first GOAWAY stream identifier" 1 first.streamId) && ok
+        ok := (← failures.eq "the second GOAWAY stream identifier" 3 second.streamId) && ok
+        ok := (← expectStreamError failures "the first active handle's GOAWAY outcome"
+          (.protocol (.goAway 11 1)) (← first.await)) && ok
+        ok := (← expectStreamError failures "the second active handle's GOAWAY outcome"
+          (.protocol (.goAway 11 1)) (← second.await)) && ok
+      | _, _ => pure ()
+      pure ok
+
+/-- C5-mux: the peer resets the first stream with code 7 and completes the second stream with
+its own 201 response. The reset handle reports the typed reset code while the sibling handle
+reports only its own response. -/
+def multiplexerResetCase (build : PeerBuild) : IO Bool :=
+  runCase "h2-multiplexer-reset" fun failures => do
+    withMuxPeer build failures "two-stream-reset" fun mux _captured => do
+      let mut ok := true
+      let (first?, second?) ← submitTwo failures mux "/first" "/second"
+      match first?, second? with
+      | some first, some second => do
+        ok := (← failures.eq "the reset stream identifier" 1 first.streamId) && ok
+        ok := (← failures.eq "the surviving stream identifier" 3 second.streamId) && ok
+        ok := (← expectStreamError failures "the reset handle's typed outcome"
+          (.protocol (.reset 7)) (← first.await)) && ok
+        ok := (← expectStreamResult failures "the surviving handle's response"
+          (← second.await) fun result => do
+            let mut ok := true
+            ok := (← failures.eq "the surviving stream status" (some 201)
+              (some result.status.code)) && ok
+            ok := (← failures.eqBytes "the surviving stream body" "sibling".toUTF8
+              result.body) && ok
+            pure ok) && ok
+      | _, _ => pure ()
+      pure ok
+
+/-- C5-independent: an independent peer linked against libnghttp2 serves two client-initiated
+streams over one connection. The peer frames both responses through the library, and each public
+handle reports the status and body bound to its own stream. -/
+def nghttp2MultiStreamCase (build : PeerBuild) : IO Bool :=
+  runCase "h2-nghttp2-multistream" fun failures => do
+    withMuxPeer build failures "multi-stream" fun mux captured => do
+      let mut ok := true
+      let (first?, second?) ← submitTwo failures mux "/first" "/second"
+      match first?, second? with
+      | some first, some second => do
+        ok := (← failures.eq "the independent peer's first stream identifier" 1
+          first.streamId) && ok
+        ok := (← failures.eq "the independent peer's second stream identifier" 3
+          second.streamId) && ok
+        ok := (← expectStreamResult failures "the independent peer's first response"
+          (← first.await) fun result => do
+            let mut ok := true
+            ok := (← failures.eq "the independent peer's first status" (some 200)
+              (some result.status.code)) && ok
+            ok := (← failures.eqBytes "the independent peer's first body"
+              "first".toUTF8 result.body) && ok
+            pure ok) && ok
+        ok := (← expectStreamResult failures "the independent peer's second response"
+          (← second.await) fun result => do
+            let mut ok := true
+            ok := (← failures.eq "the independent peer's second status" (some 201)
+              (some result.status.code)) && ok
+            ok := (← failures.eqBytes "the independent peer's second body"
+              "second".toUTF8 result.body) && ok
+            pure ok) && ok
+      | _, _ => pure ()
+      ok := (← expectBodylessRequests failures (← captured.get)) && ok
+      pure ok
 
 /-- C15: a PING that arrives while a response header block is still open is refused, because
 only CONTINUATION may follow a HEADERS block until END_HEADERS. -/
@@ -1791,6 +1921,11 @@ removed after the cases, and its absence is checked. -/
 def run : IO Bool := do
   let fixturesDir ← locatePeerFixtures
   let build ← buildPeer fixturesDir
+  let nghttp2Build ←
+    try
+      buildNghttp2Peer fixturesDir
+    catch error =>
+      SuitePeer.throwAfterCleanup (toString error) (SuitePeer.removeTemp build.tempDir)
   let ok ← SuitePeer.withCleanup (do
     let mut ok := true
     ok := (← requestFieldsCase build) && ok
@@ -1805,6 +1940,9 @@ def run : IO Bool := do
     ok := (← dynamicTableOrderCase build) && ok
     ok := (← httpsSchemeCase) && ok
     ok := (← goAwayCase build) && ok
+    ok := (← multiplexerGoAwayCase build) && ok
+    ok := (← multiplexerResetCase build) && ok
+    ok := (← nghttp2MultiStreamCase nghttp2Build) && ok
     ok := (← continuationInterleavedPingCase build) && ok
     ok := (← bodyRefusalCase) && ok
     ok := (← oversizedHeaderCase) && ok
@@ -1820,12 +1958,18 @@ def run : IO Bool := do
     ok := (← tlsExplicitHttp1Case build fixturesDir) && ok
     ok := (← tlsOpenExchangeRefusalCase build fixturesDir) && ok
     ok := (← tlsBodyRefusalCase build fixturesDir) && ok
-    pure ok) #[("H2 peer build directory", SuitePeer.removeTemp build.tempDir)]
+    pure ok) #[
+    ("H2 peer build directory", SuitePeer.removeTemp build.tempDir),
+    ("H2 nghttp2 peer build directory", SuitePeer.removeTemp nghttp2Build.tempDir)]
+  let mut ok := ok
   if ← System.FilePath.pathExists build.tempDir then do
     IO.println
       "FAIL h2-peer-cleanup: the temporary peer build directory was not removed"
-    pure false
-  else
-    pure ok
+    ok := false
+  if ← System.FilePath.pathExists nghttp2Build.tempDir then do
+    IO.println
+      "FAIL h2-nghttp2-peer-cleanup: the temporary peer build directory was not removed"
+    ok := false
+  pure ok
 
 end SuiteH2

@@ -89,6 +89,14 @@ zero.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build http-h2-check && lake exe http-h2-check'
   ```
+  The multiplexer rows include interleaved responses, zero-window uploads, GOAWAY delivered while
+  both handles are active, and RST_STREAM while the sibling response still completes. Before any
+  case row, the entrypoint compiles `fixtures/h2/h2-nghttp2-peer.c` into a temporary directory
+  with the flags `pkg-config --cflags --libs libnghttp2` reports; the development shell exposes
+  `pkgs.nghttp2`. That independent peer serves two client-initiated streams on one connection
+  through libnghttp2, and each handle must report its own bound response. Both peer binaries bind
+  only `127.0.0.1`, their build directories are removed after the run, and no public network is
+  used.
 - Interleaved shared-window uploads over the HTTP/2 multiplexer. The check compiles the tracked
   `fixtures/h2/h2-peer.c` peer into a temporary directory for its `mux-interleaved-upload` mode,
   binds only `127.0.0.1` on an ephemeral port, and uses no public network. Two gated `BodySource`s

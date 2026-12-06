@@ -29,6 +29,10 @@
  *   two-stream-deadline      two request HEADERS, a 200 and a 201 head, then wait for the
  *                            client's deadline RST_STREAM for the first stream; finish the second
  *                            stream after a late DATA frame for the reset stream
+ *   two-stream-goaway        two request HEADERS, then GOAWAY with error code 11 and last-stream
+ *                            identifier 1 while both streams are still active
+ *   two-stream-reset         two request HEADERS, then RST_STREAM for the first stream with code
+ *                            7, followed by a complete 201 response on the second stream
  *   mux-single               one request HEADERS, then a complete 200 response
  *   zero-window-upload       initial SETTINGS advertise INITIAL_WINDOW_SIZE 0; after the first
  *                            request HEADERS the peer sends a PING, rejects DATA until both the
@@ -989,6 +993,46 @@ static int serve_mode(int fd, const char *mode) {
           return -1;
       }
     }
+    drain(fd);
+    return 0;
+  }
+
+  if (strcmp(mode, "two-stream-goaway") == 0) {
+    /* Both request streams are still active when the peer ends the connection. The last-stream
+     * identifier is 1 even though stream 3 was already opened, so the caller's handles must
+     * carry the peer's code and identifier rather than a locally invented value. */
+    static const unsigned char payload[] = {
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0b
+    };
+    uint32_t ids[2] = {0, 0};
+    if (send_server_settings(fd, 0) != 0)
+      return -1;
+    if (read_request_ids(fd, ids, 2) != 0)
+      return -1;
+    if (send_frame(fd, FRAME_GOAWAY, 0, 0, payload, sizeof payload) != 0)
+      return -1;
+    drain(fd);
+    return 0;
+  }
+
+  if (strcmp(mode, "two-stream-reset") == 0) {
+    /* The peer resets the first request stream and completes the second one. The surviving
+     * stream's response must still arrive after the reset, bound to its own identifier. */
+    static const unsigned char reset[] = {0x00, 0x00, 0x00, 0x07};
+    static const unsigned char head_created[] = {0x08, 0x03, '2', '0', '1'};
+    uint32_t ids[2] = {0, 0};
+    if (send_server_settings(fd, 0) != 0)
+      return -1;
+    if (read_request_ids(fd, ids, 2) != 0)
+      return -1;
+    if (send_frame(fd, FRAME_RST_STREAM, 0, ids[0], reset, sizeof reset) != 0)
+      return -1;
+    if (send_frame(fd, FRAME_HEADERS, FLAG_END_HEADERS, ids[1],
+                   head_created, sizeof head_created) != 0)
+      return -1;
+    if (send_frame(fd, FRAME_DATA, FLAG_END_STREAM, ids[1],
+                   (const unsigned char *)"sibling", 7) != 0)
+      return -1;
     drain(fd);
     return 0;
   }

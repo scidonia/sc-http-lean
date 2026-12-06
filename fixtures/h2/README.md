@@ -9,9 +9,11 @@ Test-only material for the loopback HTTP/2 exchange cases under `tests/suite`:
   only to `127.0.0.1` on an ephemeral port. Its modes script one-shot exchange responses and the
   multiplexer cases: `two-stream-interleaved` interleaves two response streams on one accepted
   connection, `two-stream-cancel` and `two-stream-deadline` wait for the client's RST_STREAM
-  before completing the surviving stream, `mux-single` serves one multiplexed request, and
-  `settings-omit-max-frame` verifies that a later SETTINGS without MAX_FRAME_SIZE preserves the
-  earlier negotiated limit.
+  before completing the surviving stream, `two-stream-goaway` sends GOAWAY with error code 11
+  and last-stream identifier 1 while both request streams are active, `two-stream-reset` resets
+  the first request stream with code 7 and completes the second, `mux-single` serves one
+  multiplexed request, and `settings-omit-max-frame` verifies that a later SETTINGS without
+  MAX_FRAME_SIZE preserves the earlier negotiated limit.
 
   Three modes exercise flow control over a single loopback connection. Unless the mode's SETTINGS
   says otherwise, the peer starts with the protocol-default 65,535-octet connection and stream
@@ -34,6 +36,14 @@ Test-only material for the loopback HTTP/2 exchange cases under `tests/suite`:
     after their bodies end. It replenishes shared connection credit after the default 65,535
     octets are spent, in 1,024-octet steps, and replenishes each stream only when its own credit
     is spent.
+
+- `h2-nghttp2-peer.c` is the independent multi-stream peer. It does no HTTP/2 framing itself:
+  libnghttp2 consumes the connection preface, SETTINGS and request frames and produces the two
+  response HEADERS/DATA pairs, so the conformance case checks the client against a different
+  implementation. Its only mode is `multi-stream`; it serves stream 1 with status 200 and body
+  `first` and stream 3 with status 201 and body `second`, binds only to `127.0.0.1` on an
+  ephemeral port, and is compiled into a temporary directory with the `pkg-config` flags the
+  development shell reports for `libnghttp2`.
 
 These files exist only for those tests. Do not reuse the CA, certificate, or private key for any
 other test, service, or production endpoint; the committed key authenticates nothing beyond this
