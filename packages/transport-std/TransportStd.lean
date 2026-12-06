@@ -43,7 +43,18 @@ reports the carrier's close note.
 
 An `https` exchange drives the shared `Tls.Session` over the same socket, so the response keeps
 streaming through the same engine and the peer's certificate is verified before a request byte is
-written. A deadline and a cancellation handle are carried per exchange: a parked read races
+written. `Config.tlsClientCertFile` and `Config.tlsClientKeyFile` are an optional PEM client
+certificate and matching private key, passed together to that session. Supplying neither keeps the
+server-only behaviour; supplying only one is refused as `Error.tls .setup` before the handshake, a
+certificate or key that cannot be loaded is `.clientCertificate` or `.clientKey`, and a key that
+does not match its certificate is `.clientKeyCheck`. A peer that requests the identity decides
+whether to trust it, and the server certificate is verified under the same rules. A configured
+identity is accepted by the peer on the one-shot HTTP/1.1 `exchange`, through `H2Carrier.connect`,
+and on a connection opened by `connect` and reused through `Connection.start`; `openExchange`
+reaches the same TLS setup and carries the identity into its handshake. On a one-shot `exchange`
+whose ALPN negotiates `h2`, identity acceptance during TLS setup is the only client-identity
+result, and no completed H2 response with the configured identity is claimed. A deadline and a
+cancellation handle are carried per exchange: a parked read races
 `recvSelector` against the deadline timer and the cancellation selector, and the signal that wins
 is fed to the engine. `Config.connectTimeout` bounds how long `exchange` or `connect` waits for name
 resolution and for each TCP connect attempt, with one budget shared across every resolved address;

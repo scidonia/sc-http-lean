@@ -86,7 +86,10 @@ TLS session.
 - `openExchange` returns before a source-backed request body is first pulled, for peers that answer
   before the request body completes.
 - `Config` carries the engine limits, read size, exchange deadline, connect timeout, cancellation
-  handle, CA file and ALPN offer. Certificate verification cannot be disabled. The one-shot
+  handle, CA file, optional client certificate and key PEM paths, and ALPN offer. Certificate
+  verification cannot be disabled. The client identity is supplied as a pair: with neither path the
+  TLS session keeps its server-only behaviour, and with only one it is refused as a typed TLS setup
+  error. A peer that requests the identity decides whether to trust it. The one-shot
   `exchange` route accepts `http/1.1` and, when `tlsAlpn` offers it, `h2`; its `h2` path carries
   one stream and does not multiplex. The `openExchange`, `connect`, and pooled HTTP/1.1 carrier
   APIs accept only `http/1.1` or no ALPN selection.
@@ -198,5 +201,5 @@ the `cc`/`openssl` requirements:
 - [websocket-std](packages/websocket-std/README.md)
 
 The root package has no dependencies. The native adapters pin the shared TLS session `sc_tls` at
-`v0.1.0`; `transport-leanin` and `websocket-leanin` pin LeanIn at `v0.6.1`. The library is
+`v0.4.0`; `transport-leanin` and `websocket-leanin` pin LeanIn at `v0.6.1`. The library is
 Apache-2.0; see `LICENSE` and `NOTICE`.

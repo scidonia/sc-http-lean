@@ -3,7 +3,8 @@
 
   A `Config` carries only what the adapter performs: the engine's head and trailer bounds, the size
   of one parked read, the exchange-wide deadline, the carrier-setup timeout, the cancellation
-  handle, and the trust an `https` exchange verifies against. It carries no timer of its own: the
+  handle, the trust an `https` exchange verifies against, and an optional client identity the
+  TLS session presents. It carries no timer of its own: the
   deadline is measured by one exchange from the moment it starts, and a cancelled exchange stops at
   a parked read or at the next phase boundary. Setup waiting is bounded by the earlier of the setup
   timeout and the exchange deadline; the native lookup and connect themselves are not cancelled.
@@ -41,6 +42,18 @@ structure Config where
   /-- The certificate-authority file an `https` exchange adds to the platform trust store. `none`
   trusts only the platform roots. Verification of the peer's certificate is not optional. -/
   tlsCaFile : Option String := none
+  /-- A PEM client certificate presented when the TLS peer requests one, supplied together with
+  `tlsClientKeyFile`. `none` on both fields keeps the session's server-only behaviour; supplying
+  only one of the pair is refused as `Tls.Error.setup` before the handshake. A client certificate
+  or key that cannot be loaded is refused as `Tls.Error.clientCertificate` or
+  `Tls.Error.clientKey`. Whether a peer requests and trusts the identity is the peer's decision,
+  and the server certificate is verified under the unchanged trust rules either way. -/
+  tlsClientCertFile : Option String := none
+  /-- The PEM private key matching `tlsClientCertFile`, supplied together with it. A client
+  certificate or key that cannot be loaded is refused as `Tls.Error.clientCertificate` or
+  `Tls.Error.clientKey`, and a key that does not match its certificate is refused as
+  `Tls.Error.clientKeyCheck`. -/
+  tlsClientKeyFile : Option String := none
   /-- The ALPN protocols an `https` exchange offers, in preference order; the offer is the
   caller's, unchanged. Empty offers no extension, which carries HTTP/1.1 by default. A one-shot
   `exchange` that negotiates `h2` carries the one-stream HTTP/2 exchange; `openExchange`, `connect`,

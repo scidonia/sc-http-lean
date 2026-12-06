@@ -25,6 +25,10 @@
     - `tls-h2-truncated`: the peer reports the two request identifiers, announces a DATA frame
       longer than it sends and ends TCP without a `close_notify`; both handles settle with
       `StreamError.transport (.readFailed _)`.
+    - `tls-no-alpn`: the public `H2Carrier.connect` route refuses the connection as exactly
+      `H2Carrier.ConnectError.alpnMismatch "none"`, whose `toString` is
+      `the peer selected ALPN protocol none, but this route offers only h2`, and the peer's report
+      confirms it selected no protocol.
   Also asserted: the shared one-shot `TransportStd.Error.alpnMismatch` still renders
   `the peer selected ALPN protocol h2, but this adapter carries http/1.1`.
 
@@ -430,6 +434,24 @@ def checkLegacyAlpnText (failures : Failures) : IO Unit := do
   else
     fail failures label s!"expected {repr expected}, got {repr actual}"
 
+/-- The public H2 route's ALPN refusal keeps its `ConnectError.alpnMismatch` wrapper and exact
+rendering when the peer selects no protocol: the `h2`-only offer cannot select under the peer's
+no-selection answer, so the connection is refused rather than returned. -/
+def noAlpnCase (failures : Failures) (fixturesDir : System.FilePath)
+    (port : Nat) (stdout : IO.FS.Handle) : IO Unit := do
+  match ← H2Carrier.connect (tlsConfig fixturesDir) (originRequest port "/h2") with
+  | .error error => do
+      checkEq failures "the h2 carrier's ALPN refusal wrapper"
+        (H2Carrier.ConnectError.alpnMismatch "none") error
+      checkEq failures "the h2 carrier's ALPN refusal rendering"
+        "the peer selected ALPN protocol none, but this route offers only h2"
+        (toString error)
+  | .ok _ =>
+      fail failures "the h2 carrier's ALPN refusal"
+        "the carrier was returned instead of refused"
+  checkEq failures "the peer's ALPN report for the connection" "ALPN none"
+    (← readReport stdout)
+
 /-- Run one peer mode, collecting its failed checks. A mode that throws contributes the thrown
 error; a mode whose checks all pass contributes one `PASS` line. -/
 def runMode (allFailures : Failures) (build : PeerBuild) (fixturesDir : System.FilePath)
@@ -474,6 +496,8 @@ def main : IO UInt32 := do
         "both handles settled with transport.closed on the peer's close"
       runMode failures build fixturesDir "tls-h2-truncated" truncatedCase
         "both handles settled with transport.readFailed on the truncated stream"
+      runMode failures build fixturesDir "tls-no-alpn" noAlpnCase
+        "the h2-only route refused a peer that selected no protocol"
       pure none
     catch error => pure (some (toString error))
   match ← buildRef.get with

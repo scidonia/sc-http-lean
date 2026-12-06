@@ -45,11 +45,31 @@
                then reports the session's typed `truncated`, followed by `none`.
     untrusted  a certificate the client does not trust is refused as `untrustedCa` before an HTTP
                response.
+    identity   a configured client certificate and key are accepted by a strict TLS 1.3 peer on the
+               one-shot, early-open, and `connect`/`Connection.start` routes, and the public h2
+               carrier presents that exact certificate, whose subject the peer reports back over
+               TLS.
+    h2-setup   a configured client identity is accepted during negotiated-h2 TLS setup on the
+               one-shot route; the strict peer echoes the plaintext preface, so the first public
+               response pull reports the exact frame-size refusal rather than an HTTP/2 response.
+    alert      a readable TLS 1.3 missing-client-identity alert, from a strict peer that keeps the
+               connection open, is returned exactly `Tls.Error.clientIdentityRequired` on the first
+               response pull after the request write completed.
+    reset      a peer that completes TLS 1.3 without requesting a client identity, reads positive
+               request ciphertext, and resets during request writing with no readable TLS alert
+               makes the one-shot exchange return `Error.sendFailed` at its call boundary. This
+               does not demonstrate that a `certificate_required` identity alert was emitted and
+               then lost.
+    key-check  a valid client certificate with a different valid private key is refused as
+               `Tls.Error.clientKeyCheck` before a stream is returned.
+    pair       exactly one identity path is refused as `Tls.Error.setup` before the handshake.
 
   The TLS cases drive the pinned dependency's own peer fixture
   (`.lake/packages/sc_tls/fixtures/bridge/peer.c`) with credentials generated under a temporary
   directory by the OpenSSL recipe the dependency's harness uses. The shared peer source is an
   external input: it is compiled under the temporary directory and never copied into this package.
+  The readable-alert and reset controls instead use the tracked `check/MtlsRefusalPeer.c`, compiled
+  into that same temporary directory; every other TLS case keeps the pinned peer.
 
   The parked-read cases exercise the read race only. The phase-boundary case observes the same
   signal where no read is parked yet. The `retain` and `close` cases show only what the peer
@@ -89,9 +109,14 @@
     timeout --kill-after=1s 75s lake exe transport-std-runtime-check
   The HTTP peer path may be overridden by the first argument or by
   `TRANSPORT_STD_RUNTIME_PEER`; the shared TLS peer source by the second argument or
-  `SC_TLS_BRIDGE_PEER_C`. `openssl` and a C compiler must be on `PATH`. The abandonment and TLS
-  stall peers are tracked `check/` sources that the check compiles into temporary directories
-  itself, so they need no separate build step and leave nothing behind.
+  `SC_TLS_BRIDGE_PEER_C`; and the compiled mTLS refusal peer by the third argument, with the
+  tracked `check/MtlsRefusalPeer.c` compiled into the temporary directory when it is omitted.
+  `--case c5-delivered-alert`, `--case c5-reset-no-readable-alert`,
+  `--case c11-connect-start-identity`, or `--case c12-one-shot-h2-identity` runs only that control;
+  without a selector every case runs. `openssl` and a C compiler must be on `PATH`. The
+  abandonment, TLS stall and mTLS refusal peers are tracked `check/` sources that the check
+  compiles into temporary directories itself, so they need no separate build step and leave
+  nothing behind.
 -/
 import TransportStd
 import Std.Async
@@ -789,6 +814,16 @@ def caseConnectContinuation : IO Bool :=
 
 /-! ## Verified TLS against the pinned shared peer -/
 
+/-- The generated client identity: a CA-signed certificate with a known subject, its matching
+private key, and a second valid private key that does not belong to the certificate. -/
+structure TlsClient where
+  cert : System.FilePath
+  key : System.FilePath
+  /-- A valid private key that does not match `cert`. -/
+  mismatchedKey : System.FilePath
+  /-- The RFC 2253 subject the generated certificate carries, as OpenSSL reports it. -/
+  subject : String
+
 structure TlsEnv where
   peer : System.FilePath
   cert : System.FilePath
@@ -796,6 +831,8 @@ structure TlsEnv where
   ca : System.FilePath
   /-- A valid but unrelated authority the peer's chain does not terminate in. -/
   unrelatedCa : System.FilePath
+  /-- The client identity issued by the same generated authority. -/
+  client : TlsClient
 
 def runTool (cmd : String) (args : Array String) : IO Unit := do
   let output ← IO.Process.output { cmd := cmd, args := args }
@@ -803,8 +840,18 @@ def runTool (cmd : String) (args : Array String) : IO Unit := do
     throw (IO.userError
       s!"{cmd} exited {output.exitCode}: {output.stderr.trimAscii.toString}")
 
+/-- Run a tool and return its standard output, failing on a nonzero status. -/
+def runToolOutput (cmd : String) (args : Array String) : IO String := do
+  let output ← IO.Process.output { cmd := cmd, args := args }
+  if output.exitCode != 0 then
+    throw (IO.userError
+      s!"{cmd} exited {output.exitCode}: {output.stderr.trimAscii.toString}")
+  pure output.stdout
+
 /-- Compile the shared peer fixture and generate fresh trust material under `dir`, following the
-recipe the pinned dependency's own harness uses. Nothing is written outside `dir`. -/
+recipe the pinned dependency's own harness uses. The client identity, its RFC 2253 subject and a
+separate valid key are generated from the same authority, so a peer that verifies client
+certificates against it accepts exactly this pair. Nothing is written outside `dir`. -/
 def setupTls (dir : System.FilePath) (source : String) : IO TlsEnv := do
   let caKey := dir / "ca.key"
   let caCert := dir / "ca.crt"
@@ -840,10 +887,39 @@ def setupTls (dir : System.FilePath) (source : String) : IO TlsEnv := do
     "-CA", caCert.toString, "-CAkey", caKey.toString, "-CAcreateserial",
     "-out", serverCert.toString, "-days", "2", "-sha256",
     "-extfile", extension.toString]
+  let clientKey := dir / "client.key"
+  let clientCsr := dir / "client.csr"
+  let clientCert := dir / "client.crt"
+  let clientExtension := dir / "client.ext"
+  let mismatchedKey := dir / "mismatched-client.key"
+  IO.FS.writeFile clientExtension
+    ("basicConstraints=critical,CA:FALSE\n"
+      ++ "keyUsage=critical,digitalSignature,keyEncipherment\n"
+      ++ "extendedKeyUsage=clientAuth\n")
+  runTool "openssl" #[
+    "req", "-newkey", "rsa:2048", "-nodes", "-sha256",
+    "-keyout", clientKey.toString, "-out", clientCsr.toString,
+    "-subj", "/CN=transport-std-mtls-client"]
+  runTool "openssl" #[
+    "x509", "-req", "-in", clientCsr.toString,
+    "-CA", caCert.toString, "-CAkey", caKey.toString,
+    "-out", clientCert.toString, "-days", "2", "-sha256",
+    "-extfile", clientExtension.toString]
+  runTool "openssl" #[
+    "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
+    "-out", mismatchedKey.toString]
+  let subjectLine ← runToolOutput "openssl" #[
+    "x509", "-in", clientCert.toString, "-noout", "-subject", "-nameopt", "RFC2253"]
+  let subject ←
+    if subjectLine.startsWith "subject=" then
+      pure (subjectLine.drop 8).toString.trimAscii.toString
+    else
+      throw (IO.userError s!"openssl printed {reprStr subjectLine} instead of a subject")
   let peer := dir / "tls-peer"
   runTool "cc" #[
     "-O2", "-Wall", "-Wextra", "-o", peer.toString, source, "-lssl", "-lcrypto"]
-  pure { peer, cert := serverCert, key := serverKey, ca := caCert, unrelatedCa }
+  pure { peer, cert := serverCert, key := serverKey, ca := caCert, unrelatedCa,
+         client := { cert := clientCert, key := clientKey, mismatchedKey, subject } }
 
 def startTlsPeer (env : TlsEnv) (mode : String) (plaintext : Option String) : IO Peer := do
   let mut args : Array String := #[
@@ -855,6 +931,40 @@ def startTlsPeer (env : TlsEnv) (mode : String) (plaintext : Option String) : IO
   | some text => args := args ++ #["--plaintext", text]
   | none => pure ()
   startPeer env.peer.toString args parseTlsReadiness
+
+/-- Start the shared peer confined to TLS 1.3 and requiring a client certificate issued by the
+generated authority. It selects the offered `alpn` protocol when the caller supplies one. -/
+def startStrictTlsPeer (env : TlsEnv) (mode : String) (plaintext : Option String)
+    (alpn : Option String) : IO Peer := do
+  let mut args : Array String := #[
+    "--port", "0",
+    "--cert", env.cert.toString,
+    "--key", env.key.toString,
+    "--mode", mode,
+    "--min-proto", "tls1.3",
+    "--max-proto", "tls1.3",
+    "--require-client-cert", env.ca.toString]
+  match plaintext with
+  | some text => args := args ++ #["--plaintext", text]
+  | none => pure ()
+  match alpn with
+  | some protocol => args := args ++ #["--alpn", protocol]
+  | none => pure ()
+  startPeer env.peer.toString args parseTlsReadiness
+
+/-- Start the tracked mTLS refusal peer in one of its two modes against the generated server
+credentials. `delivered-alert` also needs the generated authority so its handshake can demand a
+client identity the caller does not present. -/
+def startMtlsRefusalPeer (env : TlsEnv) (executable : System.FilePath) (mode : String) :
+    IO Peer := do
+  let mut args : Array String := #[
+    "--port", "0",
+    "--cert", env.cert.toString,
+    "--key", env.key.toString,
+    "--mode", mode]
+  if mode == "delivered-alert" then
+    args := args ++ #["--ca", env.ca.toString]
+  startPeer executable.toString args parseTlsReadiness
 
 def tlsUrl (port : Nat) (path : String) : Url :=
   { scheme := "https", host := "localhost", port := some port, path }
@@ -877,6 +987,28 @@ def shortBodyResponse : String :=
     ++ "Connection: close\r\n"
     ++ "\r\n"
     ++ "partial-body"
+
+/-- The response the strict TLS 1.3 peer sends only after it has accepted the configured client
+identity on the early-open route. -/
+def openExchangeMtlsResponse : String :=
+  "HTTP/1.1 200 OK\r\n"
+    ++ "Content-Length: 18\r\n"
+    ++ "Connection: close\r\n"
+    ++ "\r\n"
+    ++ "open-exchange-mtls"
+
+/-- The response the strict TLS 1.3 peer sends only after it has accepted the configured client
+identity on the one-shot route. -/
+def oneShotMtlsResponse : String :=
+  "HTTP/1.1 200 OK\r\n"
+    ++ "Content-Length: 16\r\n"
+    ++ "Connection: close\r\n"
+    ++ "\r\n"
+    ++ "one-shot-mtls-ok"
+
+/-- The empty response a strict peer sends after a refused or unneeded request, so a case that
+expects a refusal still drives a peer that is otherwise ready to serve. -/
+def emptyResponse : String := "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
 
 /-- A deterministic request body larger than the pinned bridge's 1 MiB per-call write clamp, so the
 adapter's offset loop must resume at least once. The HTTP API exposes no accepted-count, so this
@@ -1080,6 +1212,224 @@ def caseHttpsUntrustedCa (env : TlsEnv) : IO Bool :=
     finally
       peer.stop
 
+/-- The client identity is accepted on the early-open route: the strict TLS 1.3 peer requires a
+certificate from the generated authority and sends its configured response only after the
+handshake verified the presented pair, which the caller observes as a status 200 head followed by
+that exact body and no typed error. -/
+def caseOpenExchangeMtls (env : TlsEnv) : IO Bool :=
+  runCase "tls: a configured client identity is accepted on openExchange" do
+    let peer ← startStrictTlsPeer env "close-notify" (some openExchangeMtlsResponse) none
+    try
+      match ← openExchange
+          { tlsCaFile := some env.ca.toString,
+            tlsClientCertFile := some env.client.cert.toString,
+            tlsClientKeyFile := some env.client.key.toString }
+          { method := .get, url := tlsUrl peer.port "/mtls" } with
+      | .error error =>
+          throw (IO.userError s!"the exchange failed before returning: {error}")
+      | .ok stream => do
+          let (events, failure) ← collectUntilError stream 16
+          match failure with
+          | some error =>
+              throw (IO.userError s!"the configured identity was not accepted: {error}")
+          | none => pure ()
+          match headOf? events with
+          | none =>
+              throw (IO.userError s!"no response head arrived ({events.size} events)")
+          | some head =>
+              expectEq 200 head.status.code "the response status is 200"
+          expectBytes "open-exchange-mtls".toUTF8 (bodyBytes events)
+            "the peer's configured response body"
+    finally
+      peer.stop
+
+/-- The client identity is accepted on the one-shot route: the strict TLS 1.3 peer requires a
+certificate from the generated authority and its configured response arrives complete, with no
+typed failure at the handshake, write, or response-pull phase. -/
+def caseExchangeMtls (env : TlsEnv) : IO Bool :=
+  runCase "tls: a one-shot exchange presents the configured client identity" do
+    let peer ← startStrictTlsPeer env "close-notify" (some oneShotMtlsResponse) none
+    try
+      match ← exchange
+          { tlsCaFile := some env.ca.toString,
+            tlsClientCertFile := some env.client.cert.toString,
+            tlsClientKeyFile := some env.client.key.toString,
+            deadline := some (Std.Time.Millisecond.Offset.ofNat 5000) }
+          { method := .get, url := tlsUrl peer.port "/mtls" } with
+      | .error error =>
+          throw (IO.userError s!"the exchange failed before returning: {error}")
+      | .ok stream => do
+          let (events, failure) ← collectUntilError stream 16
+          match failure with
+          | some error =>
+              throw (IO.userError s!"the configured identity was not accepted: {error}")
+          | none => pure ()
+          match headOf? events with
+          | none =>
+              throw (IO.userError s!"no response head arrived ({events.size} events)")
+          | some head =>
+              expectEq 200 head.status.code "the response status is 200"
+          expectBytes "one-shot-mtls-ok".toUTF8 (bodyBytes events)
+            "the peer's configured response body"
+          expect (lastIsComplete events) "complete is the last event"
+    finally
+      peer.stop
+
+/-- The label of the reused-connection identity case. -/
+def tlsConnectStartIdentityLabel : String :=
+  "tls: a configured client identity is accepted on connect and Connection.start"
+
+/-- The label of the negotiated-h2 one-shot identity-acceptance case. -/
+def tlsOneShotH2IdentityLabel : String :=
+  "tls: a configured client identity is accepted during negotiated-h2 setup"
+
+/-- The configured identity is accepted on the reused-connection route. `connect` opens the carrier
+against the strict TLS 1.3 peer that requires a certificate from the generated authority without
+writing a request; the following `Connection.start` reuses that verified session, and the peer's
+fixed response arrives with status 200, the expected body, and clean completion. -/
+def caseConnectStartMtls (env : TlsEnv) : IO Bool :=
+  runCase tlsConnectStartIdentityLabel do
+    let peer ← startStrictTlsPeer env "close-notify" (some oneShotMtlsResponse) none
+    try
+      let config : Config :=
+        { tlsCaFile := some env.ca.toString,
+          tlsClientCertFile := some env.client.cert.toString,
+          tlsClientKeyFile := some env.client.key.toString,
+          deadline := some (Std.Time.Millisecond.Offset.ofNat 5000) }
+      let request : Request := { method := .get, url := tlsUrl peer.port "/mtls" }
+      match ← connect config request with
+      | .error error =>
+          throw (IO.userError s!"connect reported {error} instead of a carrier")
+      | .ok connection =>
+          match ← Connection.start connection request with
+          | .error error =>
+              throw (IO.userError
+                s!"Connection.start reported {error} instead of a stream")
+          | .ok stream => do
+              let (events, failure) ← collectUntilError stream 16
+              match failure with
+              | some error =>
+                  throw (IO.userError
+                    s!"the configured identity was not accepted: {error}")
+              | none => pure ()
+              match headOf? events with
+              | none =>
+                  throw (IO.userError
+                    s!"no response head arrived ({events.size} events)")
+              | some head =>
+                  expectEq 200 head.status.code "the response status is 200"
+              expectBytes "one-shot-mtls-ok".toUTF8 (bodyBytes events)
+                "the peer's configured response body"
+              expect (lastIsComplete events) "complete is the last event"
+    finally
+      peer.stop
+
+/-- The configured identity is accepted during negotiated-h2 TLS setup on the one-shot route. The
+strict TLS 1.3 peer requires a certificate from the generated authority, selects h2, and echoes the
+client's plaintext; the first public response pull therefore reports the exact frame-size refusal
+the echoed preface produces. The echo only follows a handshake that accepted the identity, but this
+is an identity-acceptance witness, not a successful HTTP/2 response contract. -/
+def caseOneShotH2Identity (env : TlsEnv) : IO Bool :=
+  runCase tlsOneShotH2IdentityLabel do
+    let peer ← startStrictTlsPeer env "echo" none (some "h2")
+    try
+      match ← exchange
+          { tlsCaFile := some env.ca.toString,
+            tlsClientCertFile := some env.client.cert.toString,
+            tlsClientKeyFile := some env.client.key.toString,
+            tlsAlpn := #["h2"],
+            deadline := some (Std.Time.Millisecond.Offset.ofNat 5000) }
+          { method := .get, url := tlsUrl peer.port "/mtls" } with
+      | .error error =>
+          throw (IO.userError
+            s!"the exchange reported {error} at its call boundary instead of a stream")
+      | .ok stream =>
+          let first ← withWatchdog 5000 "the first response pull after the h2 identity handshake"
+            (nextEvent stream)
+          match first with
+          | .error error =>
+              expectEq
+                (Error.h2 (.protocol (.malformedFrame (.frameTooLarge 0x505249 16384))))
+                error
+                "the first response pull reports the echoed preface's frame-size refusal"
+          | .ok none =>
+              throw (IO.userError
+                "the first response pull ended without the echoed preface's frame-size refusal")
+          | .ok (some event) =>
+              throw (IO.userError
+                s!"the first response pull produced {describeEvent event} instead of the frame-size refusal")
+    finally
+      peer.stop
+
+/-- The bytes before the first newline, once one has arrived. -/
+def firstLine? (bytes : ByteArray) : Option String :=
+  let rec newlineAt (index : Nat) : Option Nat :=
+    if index ≥ bytes.size then none
+    else if bytes.get! index == 10 then some index
+    else newlineAt (index + 1)
+  match newlineAt 0 with
+  | some position => String.fromUTF8? (bytes.extract 0 position)
+  | none => none
+
+/-- The subject a peer's report line carries, when the line is its `client-subject=` form. -/
+def parseClientSubject (line : String) : Option String :=
+  if line.startsWith "client-subject=" then
+    some ((line.drop 15).toString)
+  else
+    none
+
+/-- Collect the peer's one newline-terminated plaintext report from the public carrier, bounded in
+both bytes and reads so a missing report fails the case instead of waiting. -/
+def readCarrierLine (carrier : Http.H2.Carrier) : IO String := do
+  let mut received : ByteArray := .empty
+  let mut finished : Option String := none
+  let mut closed := false
+  let mut reads : Nat := 0
+  while finished.isNone && !closed && reads < 16 do
+    match firstLine? received with
+    | some line => finished := some line
+    | none => do
+        reads := reads + 1
+        match ← carrier.read 4096 with
+        | .error error =>
+            throw (IO.userError s!"the carrier read refused the report: {reprStr error}")
+        | .ok bytes =>
+            if bytes.isEmpty then closed := true
+            else received := received ++ bytes
+  match finished with
+  | some line => pure line
+  | none =>
+      throw (IO.userError
+        (if closed then "the peer's report ended before its newline"
+         else s!"the peer's report did not end with a newline after {reads} reads"))
+
+/-- The public h2 carrier presents the exact configured certificate: the strict TLS 1.3 peer
+requires the generated authority, selects h2, and reports the subject of the certificate it
+verified, which the caller reads over the public carrier and compares with the subject of the
+certificate assigned to the config. -/
+def caseH2CarrierClientSubject (env : TlsEnv) : IO Bool :=
+  runCase "tls: the h2 carrier presents the configured client certificate" do
+    let peer ← startStrictTlsPeer env "report-subject" none (some "h2")
+    try
+      match ← H2Carrier.connect
+          { tlsCaFile := some env.ca.toString,
+            tlsClientCertFile := some env.client.cert.toString,
+            tlsClientKeyFile := some env.client.key.toString }
+          { method := .get, url := tlsUrl peer.port "/h2" } with
+      | .error error =>
+          throw (IO.userError s!"the h2 carrier was refused: {toString error}")
+      | .ok carrier => do
+          let line ← readCarrierLine (H2Carrier.carrier carrier)
+          match parseClientSubject line with
+          | none =>
+              throw (IO.userError
+                s!"the peer's report carried no client subject: {reprStr line}")
+          | some observed =>
+              expectEq env.client.subject observed
+                "the reported subject is the configured certificate's subject"
+    finally
+      peer.stop
+
 /-- A request body source that yields `pieceSize`-byte pieces until `total` bytes. Only the piece
 being written is allocated, so the 64 MiB body is produced incrementally. -/
 def generatedBodySource (total pieceSize : Nat) : BodySource :=
@@ -1100,6 +1450,124 @@ def generatedBodySource (total pieceSize : Nat) : BodySource :=
               pure (.piece full)
             else
               pure (.piece (ByteArray.mk (Array.replicate count (0x78 : UInt8)))) } }
+
+/-- The labels of the two bounded missing-identity controls. -/
+def tlsDeliveredAlertLabel : String :=
+  "tls: a readable missing-identity alert is refused on the first response pull"
+
+def tlsResetNoReadableAlertLabel : String :=
+  "tls: a reset during request writing with no readable TLS alert preserves the call-boundary send failure"
+
+/-- A strict TLS 1.3 peer that requires a client certificate refuses a session that presents no
+identity, sends the fatal `certificate_required` alert, and keeps the connection open. The
+one-shot exchange therefore completes its request write and returns a stream, whose first public
+response pull observes exactly the typed missing-identity refusal and no response event. -/
+def caseDeliveredIdentityAlert (env : TlsEnv) (peerExecutable : System.FilePath) : IO Bool :=
+  runCase tlsDeliveredAlertLabel do
+    let peer ← startMtlsRefusalPeer env peerExecutable "delivered-alert"
+    try
+      match ← exchange
+          { tlsCaFile := some env.ca.toString,
+            deadline := some (Std.Time.Millisecond.Offset.ofNat 5000) }
+          { method := .get, url := tlsUrl peer.port "/mtls" } with
+      | .error error =>
+          throw (IO.userError
+            s!"the exchange reported {error} at its call boundary instead of a stream")
+      | .ok stream =>
+          let first ← withWatchdog 5000 "the first response pull after a readable alert"
+            (nextEvent stream)
+          match first with
+          | .error error =>
+              expectEq (Error.tls Tls.Error.clientIdentityRequired) error
+                "the first response pull reports the readable missing-identity alert"
+          | .ok none =>
+              throw (IO.userError
+                "the first response pull ended without the missing-identity refusal")
+          | .ok (some event) =>
+              throw (IO.userError
+                s!"the first response pull produced {describeEvent event} instead of the refusal")
+    finally
+      peer.stop
+
+/-- A peer that completes TLS 1.3 without requesting a client identity, reads positive request
+ciphertext, and then resets the connection during request writing leaves no readable TLS alert.
+The one-shot exchange reports the existing call-boundary `Error.sendFailed` and returns no stream,
+and the peer exits 0 only after it read at least one request-ciphertext byte before issuing the
+abortive reset. This demonstrates the fallback for that reset condition; it does not demonstrate
+a `certificate_required` identity alert being emitted and then lost. -/
+def caseResetNoReadableAlert (env : TlsEnv) (peerExecutable : System.FilePath) : IO Bool :=
+  runCase tlsResetNoReadableAlertLabel do
+    let peer ← startMtlsRefusalPeer env peerExecutable "reset-during-write"
+    try
+      let request : Request := {
+        method := .post,
+        url := tlsUrl peer.port "/mtls",
+        bodySource := some (generatedBodySource (64 * 1024 * 1024) 65536) }
+      let outcome ← withWatchdog 20000 "the reset-during-write exchange" do
+        exchange
+          { tlsCaFile := some env.ca.toString,
+            deadline := some (Std.Time.Millisecond.Offset.ofNat 10000) }
+          request
+      match outcome with
+      | .error (.sendFailed _) => pure ()
+      | .error error =>
+          throw (IO.userError
+            s!"the exchange reported {error} instead of the call-boundary send failure")
+      | .ok _ =>
+          throw (IO.userError
+            "the exchange returned a stream instead of the call-boundary send failure")
+      -- The peer exits 0 only after it read request ciphertext and issued the abortive reset, so
+      -- this binds the send failure to a request write that was actually in flight.
+      match ← peer.waitExit 5000 with
+      | some status =>
+          expectEq (0 : UInt32) status "the reset-during-write peer's exit status"
+      | none =>
+          throw (IO.userError
+            "the reset-during-write peer did not exit after the request write failed")
+    finally
+      peer.stop
+
+/-- A valid client certificate paired with a different valid private key is refused during TLS
+session setup: the call returns exactly the typed key-check refusal and no stream, so no HTTP
+request byte is written. -/
+def caseMismatchedClientKey (env : TlsEnv) : IO Bool :=
+  runCase "tls: a client key that does not match the certificate is refused" do
+    let peer ← startStrictTlsPeer env "close-notify" (some emptyResponse) none
+    try
+      match ← exchange
+          { tlsCaFile := some env.ca.toString,
+            tlsClientCertFile := some env.client.cert.toString,
+            tlsClientKeyFile := some env.client.mismatchedKey.toString }
+          { method := .get, url := tlsUrl peer.port "/mtls" } with
+      | .error error =>
+          expectEq (Error.tls Tls.Error.clientKeyCheck) error
+            "the mismatched key is refused as clientKeyCheck"
+      | .ok _ =>
+          throw (IO.userError
+            "the exchange returned a live stream instead of refusing the mismatched key")
+    finally
+      peer.stop
+
+/-- Exactly one member of the identity pair is refused during TLS session setup: each orientation
+is a public `exchange` call against its own strict peer, and each returns exactly the typed setup
+refusal and no stream, before the handshake or any HTTP request byte. -/
+def caseIncompleteClientIdentity (env : TlsEnv) : IO Bool :=
+  runCase "tls: an incomplete client identity pair is refused during setup" do
+    let attempt (cert key : Option String) (detail : String) : IO Unit := do
+      let peer ← startStrictTlsPeer env "close-notify" (some emptyResponse) none
+      try
+        match ← exchange
+            { tlsCaFile := some env.ca.toString,
+              tlsClientCertFile := cert,
+              tlsClientKeyFile := key }
+            { method := .get, url := tlsUrl peer.port "/mtls" } with
+        | .error error => expectEq (Error.tls Tls.Error.setup) error detail
+        | .ok _ =>
+            throw (IO.userError s!"{detail}: the exchange returned a live stream")
+      finally
+        peer.stop
+    attempt (some env.client.cert.toString) none "certificate path only"
+    attempt none (some env.client.key.toString) "key path only"
 
 /-- The clean tuple the strict no-read peer prints after the client's `close_notify` reached it:
 a zero read, `SSL_ERROR_ZERO_RETURN` (6), and `SSL_RECEIVED_SHUTDOWN` set. -/
@@ -1281,7 +1749,16 @@ def tlsCaseLabels : Array String := #[
   "tls: a short Content-Length body is truncated after its partial bytes",
   "tls: an untrusted certificate is refused before a response",
   tlsCloseControlLabel,
-  tlsStallTargetLabel]
+  tlsStallTargetLabel,
+  "tls: a configured client identity is accepted on openExchange",
+  "tls: a one-shot exchange presents the configured client identity",
+  tlsConnectStartIdentityLabel,
+  tlsOneShotH2IdentityLabel,
+  "tls: the h2 carrier presents the configured client certificate",
+  tlsDeliveredAlertLabel,
+  tlsResetNoReadableAlertLabel,
+  "tls: a client key that does not match the certificate is refused",
+  "tls: an incomplete client identity pair is refused during setup"]
 
 def abandonmentCaseLabels : Array String := #[
   "retention: an unpulled retained exchange keeps the peer read side OPEN",
@@ -1313,30 +1790,75 @@ def runAbandonmentCases (dir : System.FilePath) : IO Bool := do
         ok := (← failCase label detail) && ok
       pure ok
 
-/-- Set up the shared peer once, then run the seven TLS cases. A missing fixture or a failed
-setup is reported as a failure of every TLS case that depends on it. -/
-def runTlsCases (dir : System.FilePath) (source : String) : IO Bool := do
+/-- The labels reported when setup fails under a selector. -/
+def selectorLabels (selector : Option String) : Array String :=
+  match selector with
+  | none => tlsCaseLabels
+  | some "c5-delivered-alert" => #[tlsDeliveredAlertLabel]
+  | some "c5-reset-no-readable-alert" => #[tlsResetNoReadableAlertLabel]
+  | some "c11-connect-start-identity" => #[tlsConnectStartIdentityLabel]
+  | some "c12-one-shot-h2-identity" => #[tlsOneShotH2IdentityLabel]
+  | some name => #[s!"runtime case {name}"]
+
+/-- Whether the optional selector admits the named control. -/
+def selectorAdmits (selector : Option String) (name : String) : Bool :=
+  match selector with
+  | none => true
+  | some selected => selected == name
+
+/-- Set up the shared peer once, then run the TLS cases. A missing fixture or a failed setup is
+reported as a failure of every TLS case that depends on it. The third peer executable is the
+mTLS refusal peer's own binary; when it is absent, the tracked source is compiled into
+`dir`. The selector runs one named control only. -/
+def runTlsCases (dir : System.FilePath) (source : String)
+    (mtlsPeer? : Option System.FilePath) (selector : Option String) : IO Bool := do
   if !(← System.FilePath.pathExists source) then do
     let detail := s!"the shared TLS peer source is missing at {source}"
     let mut ok := true
-    for label in tlsCaseLabels do
+    for label in selectorLabels selector do
       ok := (← failCase label detail) && ok
     pure ok
   else
     try
       let env ← setupTls dir source
+      let mtlsPeer ←
+        match mtlsPeer? with
+        | some executable => pure executable
+        | none => do
+            let peerSource := "check/MtlsRefusalPeer.c"
+            if !(← System.FilePath.pathExists peerSource) then
+              throw (IO.userError
+                s!"the mTLS refusal peer source is missing at {peerSource}")
+            let executable := dir / "mtls-refusal-peer"
+            runTool "cc" #["-O2", "-std=c11", "-Wall", "-Wextra", "-o",
+              executable.toString, peerSource, "-lssl", "-lcrypto"]
+            pure executable
       let mut ok := true
-      ok := (← caseHttpsChunked env) && ok
-      ok := (← caseHttpsCloseDelimited env) && ok
-      ok := (← caseHttpsEchoRequest env) && ok
-      ok := (← caseHttpsTruncated env) && ok
-      ok := (← caseHttpsUntrustedCa env) && ok
-      ok := (← caseTlsWriteStall dir env) && ok
+      if selectorAdmits selector "all" then do
+        ok := (← caseHttpsChunked env) && ok
+        ok := (← caseHttpsCloseDelimited env) && ok
+        ok := (← caseHttpsEchoRequest env) && ok
+        ok := (← caseHttpsTruncated env) && ok
+        ok := (← caseHttpsUntrustedCa env) && ok
+        ok := (← caseTlsWriteStall dir env) && ok
+        ok := (← caseOpenExchangeMtls env) && ok
+        ok := (← caseExchangeMtls env) && ok
+        ok := (← caseH2CarrierClientSubject env) && ok
+        ok := (← caseMismatchedClientKey env) && ok
+        ok := (← caseIncompleteClientIdentity env) && ok
+      if selectorAdmits selector "c5-delivered-alert" then
+        ok := (← caseDeliveredIdentityAlert env mtlsPeer) && ok
+      if selectorAdmits selector "c5-reset-no-readable-alert" then
+        ok := (← caseResetNoReadableAlert env mtlsPeer) && ok
+      if selectorAdmits selector "c11-connect-start-identity" then
+        ok := (← caseConnectStartMtls env) && ok
+      if selectorAdmits selector "c12-one-shot-h2-identity" then
+        ok := (← caseOneShotH2Identity env) && ok
       pure ok
     catch e => do
       let detail := s!"TLS setup failed: {e}"
       let mut ok := true
-      for label in tlsCaseLabels do
+      for label in selectorLabels selector do
         ok := (← failCase label detail) && ok
       pure ok
 
@@ -1353,41 +1875,82 @@ def withTempDir (body : System.FilePath → IO Bool) : IO Bool := do
   try IO.FS.removeDirAll dir catch _ => pure ()
   pure ok
 
-def run (args : List String) : IO UInt32 := do
+/-- Split an optional `--case <name>` selector out of the argument list, keeping the positional
+paths in order. -/
+def splitSelector (args : List String) : Except String (Option String × List String) :=
+  let rec go (remaining positional : List String) (selected : Option String) :
+      Except String (Option String × List String) :=
+    match remaining with
+    | [] => .ok (selected, positional.reverse)
+    | "--case" :: [] => .error "the --case option needs a value"
+    | "--case" :: name :: tail => go tail positional (some name)
+    | flag :: tail =>
+        if flag.startsWith "--" then .error s!"unknown option {flag}"
+        else go tail (flag :: positional) selected
+  go args [] none
+
+/-- Whether the named selector exists. -/
+def caseSelectorKnown : Option String → Bool
+  | none => true
+  | some "c5-delivered-alert" => true
+  | some "c5-reset-no-readable-alert" => true
+  | some "c11-connect-start-identity" => true
+  | some "c12-one-shot-h2-identity" => true
+  | some _ => false
+
+def runCases (selector : Option String) (positional : List String) : IO UInt32 := do
   let peerExecutable ←
-    match args.head? with
-    | some executable => pure executable
-    | none =>
+    match positional with
+    | executable :: _ => pure executable
+    | [] =>
         match ← IO.getEnv "TRANSPORT_STD_RUNTIME_PEER" with
         | some executable => pure executable
         | none => pure "peer/transport-std-runtime-peer"
   let tlsSource ←
-    match args with
+    match positional with
     | _ :: source :: _ => pure source
     | _ =>
         match ← IO.getEnv "SC_TLS_BRIDGE_PEER_C" with
         | some source => pure source
         | none => pure ".lake/packages/sc_tls/fixtures/bridge/peer.c"
+  let mtlsPeer? ←
+    match positional with
+    | _ :: _ :: executable :: _ => pure (some executable)
+    | _ => pure none
   let mut ok := true
-  if !(← System.FilePath.pathExists peerExecutable) then do
-    IO.println s!"FAIL runtime: the loopback peer executable is missing at {peerExecutable}"
-    IO.println
-      s!"     build it with: cc -O2 -std=c11 -Wall -Wextra -o {peerExecutable} peer/runtime-peer.c"
-    ok := false
-  else do
-    ok := (← caseDeadlineParked peerExecutable) && ok
-    ok := (← caseDeadlineMidBody peerExecutable) && ok
-    ok := (← caseCancelParked peerExecutable) && ok
-    ok := (← caseCancelBoundary peerExecutable) && ok
-    ok := (← caseControl peerExecutable) && ok
-  ok := (← withTempDir fun dir => runAbandonmentCases dir) && ok
-  ok := (← caseConnectContinuation) && ok
-  ok := (← withTempDir fun dir => runTlsCases dir tlsSource) && ok
+  if selector.isNone then do
+    if !(← System.FilePath.pathExists peerExecutable) then do
+      IO.println
+        s!"FAIL runtime: the loopback peer executable is missing at {peerExecutable}"
+      IO.println
+        s!"     build it with: cc -O2 -std=c11 -Wall -Wextra -o {peerExecutable} peer/runtime-peer.c"
+      ok := false
+    else do
+      ok := (← caseDeadlineParked peerExecutable) && ok
+      ok := (← caseDeadlineMidBody peerExecutable) && ok
+      ok := (← caseCancelParked peerExecutable) && ok
+      ok := (← caseCancelBoundary peerExecutable) && ok
+      ok := (← caseControl peerExecutable) && ok
+    ok := (← withTempDir fun dir => runAbandonmentCases dir) && ok
+    ok := (← caseConnectContinuation) && ok
+  ok := (← withTempDir fun dir => runTlsCases dir tlsSource mtlsPeer? selector) && ok
   IO.println (if ok then
     "PASS transport-std-runtime: all cases passed"
   else
     "FAIL transport-std-runtime: one or more cases failed")
   pure (if ok then 0 else 1)
+
+def run (args : List String) : IO UInt32 := do
+  match splitSelector args with
+  | .error detail => do
+      IO.println s!"FAIL runtime: {detail}"
+      pure 1
+  | .ok (selector, positional) =>
+      if caseSelectorKnown selector then
+        runCases selector positional
+      else do
+        IO.println "FAIL runtime: unknown --case selector"
+        pure 1
 
 end RuntimeCheck
 
