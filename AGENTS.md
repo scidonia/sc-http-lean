@@ -205,6 +205,15 @@ Run every command through the flake from the repository root.
     lake exe websocket-leanin-check /tmp/websocket-leanin-peer ../transport-leanin/peer/fixtures'
   ```
 
+- Loopback interop harness smoke. This is a developer validation harness for the interop
+  suites under `tests/interop/`, not a supported client route. It starts nghttpd (h2c) and
+  nginx (TLS) on dynamically allocated `127.0.0.1` ports with a temporary document root,
+  certificates and logs, fetches the same static file with `nghttp` and `curl`, and exercises
+  readiness failure and bounded termination. No public network is used.
+  ```bash
+  nix develop "path:$PWD" -c bash tests/interop/smoke.sh
+  ```
+
 - `websocket-std` setup-phase check. Package-only, real-clock and bounded: a loopback
   target with a configured setup deadline, guarded by a 10 s outer ceiling; it uses no
   public network and is not part of the deterministic suite.

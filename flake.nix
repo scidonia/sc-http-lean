@@ -88,7 +88,9 @@
           # compiler, OpenSSL's headers and libraries for an adapter that links the shared
           # TLS session, and libnghttp2's headers, library and pkg-config metadata for the
           # independent HTTP/2 conformance peer. Lake compiles no C source for this package
-          # today, so no store path appears in a build flag.
+          # today, so no store path appears in a build flag. The loopback interop harness
+          # additionally needs the nghttpd/nghttp binaries, nginx, curl and a shell runner;
+          # nginx and curl are named explicitly rather than inherited from the host profile.
           devShells.default = pkgs.mkShell {
             name = "sc-http";
 
@@ -96,6 +98,10 @@
               lean4
               pkgs.stdenv.cc
               pkgs.git
+              pkgs.bash
+              pkgs.coreutils
+              pkgs.curl
+              pkgs.nginx
               config.treefmt.build.wrapper
             ];
 
