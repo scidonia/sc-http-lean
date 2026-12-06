@@ -28,8 +28,8 @@
   finalized later.
 
   The module is imported directly by a caller that wants pooling; it is not re-exported from the
-  package root, so the one-shot `exchange` route and its documented behaviour stay the package's
-  advertised surface.
+  package root. The package root exposes the one-shot `exchange` route and the separate
+  `TransportStd.H2Carrier` connection; pooling is neither of those surfaces.
 -/
 import Http.Session.Pool
 import Http.Wire.BodyAccumulator

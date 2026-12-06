@@ -1,8 +1,8 @@
 /-
-  HTTP/1.1 exchanges over a `Std.Async` TCP client, plain or verified TLS. A carrier whose verified
-  TLS session negotiated `h2` is served only by the one-shot `exchange` route, which drives the
-  existing one-stream `Http.H2.exchange` over that carrier; every other route accepts only
-  `http/1.1` or no ALPN selection, and no multiplexing or general flow control is offered.
+  One-shot HTTP exchanges over a `Std.Async` TCP client, plain or verified TLS. Within this module,
+  `exchange` accepts `http/1.1` and, when `tlsAlpn` offers it, `h2`; its `h2` path drives one
+  `Http.H2.exchange` stream, not a multiplexer. The `openExchange`, `connect`, and pooled HTTP/1.1
+  routes accept only `http/1.1` or no ALPN selection.
 
   A `Connection` is one open carrier: the connected client socket and, for `https`, one verified
   TLS session. It carries one exchange at a time, and `Connection.start` writes another exchange's
@@ -3393,5 +3393,456 @@ def classifySocketShutdown (error : IO.Error) : Except Error Unit :=
   socketShutdownResult error
 
 end InternalTesting
+
+/-! ## The verified-TLS h2 carrier
+
+This namespace reuses this file's setup, bound, and TLS helpers around one verified TLS session,
+adding only the serialized session driver and the explicit close. -/
+
+/-- The connection's shared state: whether the read side ended or the caller closed the carrier,
+and whether a close has already reserved the teardown. -/
+private structure H2CarrierState where
+  /-- The connection can no longer carry frames: the peer's input ended, a transport failure was
+  reported, or the caller closed the carrier. -/
+  closed : Bool := false
+  /-- A close reserved the teardown; later closes report that close's result. -/
+  closeStarted : Bool := false
+
+/-- What one serialized socket receive produced. `stopped` means the local close woke the
+receive; it is not the transport's end. -/
+private inductive InputEvent where
+  | bytes (chunk : ByteArray)
+  | endOfInput
+  | stopped
+
+/-- What one receive-and-feed attempt means for the operation that needed input. `fed` and
+`endOfInput` mean the session now has that input and the operation may be retried; `progressed`
+means another task fed the session while this one waited for the serialized receive, so the
+operation is retried without a receive; `stopped` means the carrier closed. -/
+private inductive RawInput where
+  | fed
+  | endOfInput
+  | progressed
+  | stopped
+
+/-- The result of one session operation performed under the carrier's session lock. -/
+private inductive ReadAttempt where
+  | data (bytes : ByteArray)
+  | closed
+  | again
+  | needInput
+  | failure (error : Http.H2.TransportError)
+
+/-- The result of one session write performed under the carrier's session lock. -/
+private inductive WriteAttempt where
+  | written (count : USize)
+  | again
+  | needInput
+  | failure (error : Http.H2.TransportError)
+
+/-- One verified-TLS carrier. The raw socket and TLS session are private: a caller drives the
+connection only through `carrier` and `close`, so no other code can reach the session
+unsynchronized. -/
+structure H2Carrier where
+  private mk ::
+  /-- The connected client socket. -/
+  private socket : TCP.Socket.Client
+  /-- The verified TLS session over that socket. -/
+  private session : Tls.Session
+  /-- The configuration setup used; only `recvChunkSize` is read after setup. -/
+  private config : Config
+  /-- Serializes every session call and every send of the ciphertext it queued. -/
+  private sessionLock : Std.Mutex Unit
+  /-- Serializes socket receives, which `Std.Async` does not support in parallel. -/
+  private inputLock : Std.Mutex Unit
+  /-- Whether `inputEof` was already delivered to the session. -/
+  private inputEnded : IO.Ref Bool
+  /-- Bumped whenever received ciphertext or the transport's end reached the session, so a task
+  waiting for the serialized receive can tell that another task already supplied what it needs. -/
+  private inputGeneration : IO.Ref Nat
+  /-- `closed` and `closeStarted`. -/
+  private state : Std.Mutex H2CarrierState
+  /-- Wakes a parked socket receive when the carrier closes. -/
+  private stopInput : Cancel
+  /-- The first reserved close's typed result. -/
+  private closeNote : IO.Ref (Option Error)
+  /-- Resolved when the reserved close has published that result. -/
+  private closeDone : IO.Promise Unit
+
+namespace H2Carrier
+
+/-! ## Errors -/
+
+/-- The carrier error for an adapter failure. A socket write failure stays a write failure; every
+other adapter failure names the read. -/
+private def transportErrorOfAdapter : Error → Http.H2.TransportError
+  | .sendFailed detail => .writeFailed detail
+  | .receiveFailed detail => .readFailed detail
+  | error => .readFailed error.toString
+
+/-- The carrier error for one TLS session refusal. `truncated` is the peer's end without
+`close_notify`; every other refusal is reported with its `Tls.Error` name. -/
+private def readErrorOfTls (error : Tls.Error) : Http.H2.TransportError :=
+  match error with
+  | .truncated =>
+      .readFailed "the peer ended the connection without a TLS close_notify"
+  | error => .readFailed s!"the TLS session refused a read: {reprStr error}"
+
+/-- The carrier error for one TLS write refusal. -/
+private def writeErrorOfTls (error : Tls.Error) : Http.H2.TransportError :=
+  match error with
+  | .truncated =>
+      .writeFailed "the peer ended the connection before the write completed"
+  | error => .writeFailed s!"the TLS session refused a write: {reprStr error}"
+
+/-! ## Connection state -/
+
+/-- Whether the connection is closed, under the state lock. -/
+private def closedNow (carrier : H2Carrier) : IO Bool :=
+  carrier.state.atomically do
+    return (← get).closed
+
+/-- Mark the connection closed; a later read reports an empty result and a later write fails
+without reaching the session. -/
+private def markClosed (carrier : H2Carrier) : IO Unit :=
+  carrier.state.atomically do
+    let state := ← get
+    set { state with closed := true }
+
+/-! ## Serialized transport operations -/
+
+/-- Feed received ciphertext to the session and send whatever it queued. The caller holds the
+session lock. -/
+private def feedLocked (carrier : H2Carrier) (bytes : ByteArray) : IO (Except Error Unit) := do
+  match ← Tls.Session.feed carrier.session bytes with
+  | .error error => pure (.error (.tls error))
+  | .ok () => do
+      carrier.inputGeneration.modify (· + 1)
+      drainOutput carrier.socket carrier.session 65536
+
+/-- Report the transport's end to the session once. The caller holds the session lock. -/
+private def endInputLocked (carrier : H2Carrier) : IO Unit := do
+  if !(← carrier.inputEnded.get) then do
+    carrier.inputEnded.set true
+    Tls.Session.inputEof carrier.session
+  carrier.inputGeneration.modify (· + 1)
+
+/-- One serialized receive that also feeds the session before releasing the input lock. Keeping
+the receive and the feed under that one lock is what lets a task waiting for input observe that
+another task already supplied it, instead of parking on a socket that no longer carries what the
+operation needs. The session lock is taken inside, never held while this waits for a socket. -/
+private def receiveAndFeed (carrier : H2Carrier) (generation : Nat) :
+    IO (Except Error RawInput) := do
+  if ← carrier.closedNow then
+    return .ok .stopped
+  try
+    carrier.inputLock.atomically do
+      if ← carrier.closedNow then
+        return .ok .stopped
+      if (← carrier.inputGeneration.get) != generation then
+        return .ok .progressed
+      let recv : Selectable InputEvent :=
+        { selector := TCP.Socket.Client.recvSelector carrier.socket carrier.config.recvChunkSize
+          cont := fun received => pure (match received with
+            | some bytes => .bytes bytes
+            | none => .endOfInput) }
+      let stopSelector ← Cancel.selector carrier.stopInput
+      let stop : Selectable InputEvent :=
+        { selector := stopSelector, cont := fun () => pure .stopped }
+      match ← Async.block (Selectable.one #[recv, stop]) with
+      | .stopped => pure (.ok .stopped)
+      | .endOfInput => do
+          let ended : Bool ← carrier.sessionLock.atomically do
+            if ← carrier.closedNow then
+              return false
+            carrier.endInputLocked
+            return true
+          pure (.ok (if ended then .endOfInput else .stopped))
+      | .bytes bytes => do
+          let fed : Except Error Bool ← carrier.sessionLock.atomically do
+            if ← carrier.closedNow then
+              return (.ok false)
+            match ← carrier.feedLocked bytes with
+            | .error error => return .error error
+            | .ok () => return .ok true
+          match fed with
+          | .error error => pure (.error error)
+          | .ok true => pure (.ok .fed)
+          | .ok false => pure (.ok .stopped)
+  catch error =>
+    pure (.error (.receiveFailed s!"reading the connection: {error}"))
+
+/-- Read one plaintext increment, performing one session call per attempt. The session lock is
+released before waiting for input; the serialized receive feeds the session before releasing, so a
+retry either sees new input or reports that another task already supplied it. `fuel` bounds the
+number of attempts so a session that reports neither data nor a stop cannot spin. -/
+private partial def readPlaintext (carrier : H2Carrier) (count fuel : Nat) :
+    IO (Except Http.H2.TransportError ByteArray) := do
+  if count == 0 then
+    return .ok .empty
+  if fuel = 0 then
+    return .error (.readFailed "the TLS session made no read progress")
+  let generation ← carrier.inputGeneration.get
+  let attempt : ReadAttempt ← carrier.sessionLock.atomically do
+    if ← carrier.closedNow then
+      return .closed
+    match ← Tls.Session.read carrier.session count with
+    | .error error => do
+        carrier.markClosed
+        return .failure (readErrorOfTls error)
+    | .ok outcome =>
+        match ← drainOutput carrier.socket carrier.session 65536 with
+        | .error error => do
+            carrier.markClosed
+            return .failure (transportErrorOfAdapter error)
+        | .ok () =>
+            match outcome with
+            | .data bytes =>
+                if bytes.isEmpty then return .again else return .data bytes
+            | .eof => do
+                carrier.markClosed
+                return .closed
+            | .wantWrite => return .again
+            | .wantRead => do
+                if ← carrier.inputEnded.get then do
+                  carrier.markClosed
+                  return .failure (.readFailed
+                    "the peer ended the connection without a TLS close_notify")
+                else
+                  return .needInput
+  match attempt with
+  | .data bytes => pure (.ok bytes)
+  | .closed => pure (.ok .empty)
+  | .again => readPlaintext carrier count (fuel - 1)
+  | .failure error => pure (.error error)
+  | .needInput =>
+      match ← receiveAndFeed carrier generation with
+      | .error error => pure (.error (transportErrorOfAdapter error))
+      | .ok .stopped => pure (.error .closed)
+      | .ok _ => readPlaintext carrier count (fuel - 1)
+
+/-- Write every octet of `bytes` from `offset`, resuming at the count the session accepts and
+waiting for input outside the session lock when the session reports it needs some. -/
+private partial def writePlaintext (carrier : H2Carrier) (bytes : ByteArray) (offset : USize)
+    (fuel : Nat) : IO (Except Http.H2.TransportError Unit) := do
+  if offset.toNat >= bytes.size then
+    pure (.ok ())
+  else if fuel = 0 then
+    pure (.error (.writeFailed "the TLS session accepted no plaintext"))
+  else
+    let generation ← carrier.inputGeneration.get
+    let attempt : WriteAttempt ← carrier.sessionLock.atomically do
+      if ← carrier.closedNow then
+        return .failure (.writeFailed "the connection is closed")
+      match ← Tls.Session.write carrier.session bytes offset with
+      | .error error => do
+          carrier.markClosed
+          return .failure (writeErrorOfTls error)
+      | .ok outcome =>
+          match ← drainOutput carrier.socket carrier.session 65536 with
+          | .error error => do
+              carrier.markClosed
+              return .failure (transportErrorOfAdapter error)
+          | .ok () =>
+              match outcome with
+              | .written count =>
+                  if count.toNat == 0 then return .again else return .written count
+              | .wantWrite => return .again
+              | .wantRead => do
+                  if ← carrier.inputEnded.get then do
+                    carrier.markClosed
+                    return .failure (.writeFailed
+                      "the peer ended the connection before the write completed")
+                  else
+                    return .needInput
+    match attempt with
+    | .written count => writePlaintext carrier bytes (offset + count) (fuel - 1)
+    | .again => writePlaintext carrier bytes offset (fuel - 1)
+    | .failure error => pure (.error error)
+    | .needInput =>
+        match ← receiveAndFeed carrier generation with
+        | .error error => pure (.error (transportErrorOfAdapter error))
+        | .ok .stopped => pure (.error (.writeFailed "the connection is closed"))
+        | .ok _ => writePlaintext carrier bytes offset (fuel - 1)
+
+/-- The byte carrier over the connection. Its `write` accepts every octet or reports a typed
+write failure, and its `read` returns at most the requested count, keeping any remainder in the
+session for the next call. A clean peer close is an empty read. -/
+def carrier (connection : H2Carrier) : Http.H2.Carrier where
+  write := fun bytes => writePlaintext connection bytes (0 : USize) 65536
+  read := fun count => readPlaintext connection count 65536
+
+/-- The reserved close's teardown: queue this side's `close_notify`, send what the close queued,
+free the session, and shut down the socket's write side. Each step is attempted even when an
+earlier one fails, so a later session release or socket shutdown still runs; the first typed
+failure is stored in `closeNote`, and nothing escapes to the reserving close. -/
+private def tearDown (connection : H2Carrier) : IO Unit := do
+  let note ← IO.mkRef (none : Option Error)
+  let record (error : Error) : IO Unit := do
+    if (← note.get).isNone then
+      note.set (some error)
+  let attempt {α : Type} (errorOf : IO.Error → Error) (action : IO α) : IO (Option α) := do
+    try
+      return some (← action)
+    catch error => do
+      record (errorOf error)
+      return none
+  let _ ← attempt (fun error => .sendFailed s!"signalling the carrier's close: {error}")
+    (Cancel.signal connection.stopInput)
+  let locked : IO Unit := do
+    connection.sessionLock.atomically do
+      let started ← attempt
+        (fun error => .sendFailed s!"starting the TLS close: {error}")
+        (Tls.Session.shutdown connection.session)
+      match started with
+      | some .refused => record (.tls .record)
+      | _ => pure ()
+      let rec drain (fuel : Nat) : IO Unit := do
+        if fuel = 0 then
+          pure ()
+        else do
+          match ← attempt
+              (fun error => .sendFailed s!"taking the TLS close_notify: {error}")
+              (Tls.Session.takeOutput connection.session) with
+          | none => pure ()
+          | some bytes =>
+              if bytes.isEmpty then
+                pure ()
+              else do
+                let _ ← attempt
+                  (fun error => .sendFailed s!"sending the TLS close_notify: {error}")
+                  (Async.block (TCP.Socket.Client.sendAll connection.socket #[bytes]))
+                drain (fuel - 1)
+      drain 64
+      let _ ← attempt
+        (fun error => .sendFailed s!"releasing the carrier: {error}")
+        (Tls.Session.free connection.session)
+      pure ()
+  let _ ← attempt (fun error => .sendFailed s!"starting the close: {error}") locked
+  let socketShutdown : Except Error Unit ←
+    try
+      Async.block (TCP.Socket.Client.shutdown connection.socket)
+      pure (.ok ())
+    catch error =>
+      pure (socketShutdownResult error)
+  match socketShutdown with
+  | .error error => record error
+  | .ok () => pure ()
+  connection.closeNote.set (← note.get)
+
+/-- Close the connection: queue this side's `close_notify`, send what the close queued, free the
+session, and shut down the socket's write side. The first call reserves the teardown; a later call
+reports the same result, and a close that finds the teardown already reserved waits for it. A
+refused TLS shutdown (the session produced no `close_notify`) is reported as `Error.tls
+.record`, and a socket or send failure is reported as `Error.sendFailed`; a clean close is `.ok
+()`. The teardown attempts each of its steps even after an earlier one fails, and its first typed
+failure is the result: it is returned to the reserving call, never raised, and a later call
+reports the same note. `Std.Async` has no full client-socket close, so the socket's remaining
+resources may be finalized later. -/
+def close (connection : H2Carrier) : IO (Except Error Unit) := do
+  let owner ← connection.state.atomically do
+    let state := ← get
+    if state.closeStarted then
+      return false
+    else do
+      set { state with closeStarted := true, closed := true }
+      return true
+  if !owner then
+    let _ ← IO.wait connection.closeDone.result?
+  else do
+    try
+      tearDown connection
+    catch error => do
+      if (← connection.closeNote.get).isNone then
+        connection.closeNote.set (some (.sendFailed s!"releasing the carrier: {error}"))
+    finally
+      connection.closeDone.resolve ()
+  match ← connection.closeNote.get with
+  | some error => pure (.error error)
+  | none => pure (.ok ())
+
+/-! ## Setup errors -/
+
+/-- Why `H2Carrier.connect` returned no carrier. `setup` carries the adapter's ordinary setup
+failure — an unsupported scheme, an unusable URL, a resolve or connect refusal, a deadline, a
+cancellation, or a TLS refusal — and `alpnMismatch` names the selection this `h2`-only route
+refused (`"none"` when the peer selected no protocol). The shared `TransportStd.Error` and its
+`alpnMismatch` rendering stay exactly the one-shot routes' vocabulary. -/
+inductive ConnectError where
+  | setup (error : Error)
+  | alpnMismatch (protocol : String)
+deriving Repr, BEq
+
+/-- A setup refusal as one line, naming its class and detail. -/
+def ConnectError.toString : ConnectError → String
+  | .setup error => error.toString
+  | .alpnMismatch protocol =>
+      s!"the peer selected ALPN protocol {protocol}, but this route offers only h2"
+
+instance : ToString ConnectError := ⟨ConnectError.toString⟩
+
+/-- Establish a verified TLS connection to the origin `request` names and offer only ALPN `h2`.
+The request supplies its URL to the same resolve, connect, and TLS setup the one-shot routes use;
+it is never rendered or written, and the returned carrier sends only what the caller writes.
+`Config.tlsCaFile` is the certificate-authority file added to the platform trust store, and
+`Config.deadline`/`Config.connectTimeout` bound setup. No handshake byte is written before the
+peer's certificate verifies, and a selection other than `h2` — including no selection — is
+refused as `ConnectError.alpnMismatch` before the carrier is returned. Every other setup refusal
+is `ConnectError.setup` carrying the adapter's unchanged `Error`. The `https` scheme is required;
+no cleartext connection is made. -/
+def connect (config : Config) (request : Request) : IO (Except ConnectError H2Carrier) := do
+  let scheme := request.url.scheme.toLower
+  if scheme != "https" then
+    return .error (.setup (.unsupportedScheme request.url.scheme))
+  match portFor scheme request.url with
+  | .error error => return .error (.setup error)
+  | .ok _ => do
+      let now ← productionSetupHooks.now
+      let deadlineAt := instantFromNow now config.deadline
+      let setupAt := setupBound now config.connectTimeout deadlineAt
+      let origin : Request := { method := .get, url := request.url }
+      let start := Http.Engine.start config.limits origin
+        (requestHeadMode origin .keepAlive)
+      match startFailure? start with
+      | some failure => return .error (.setup (errorOfFailure failure))
+      | none => do
+          let state ← IO.mkRef start.state
+          let tlsConfig : Config := { config with tlsAlpn := #["h2"] }
+          match ← openCarrier productionSetupHooks tlsConfig origin deadlineAt setupAt state
+              .http11OrH2 with
+          | .error failure =>
+              match failure.cause with
+              | .alpnMismatch protocol => pure (.error (.alpnMismatch protocol))
+              | error => pure (.error (.setup error))
+          | .ok impl =>
+              match impl.raw.tls with
+              | none =>
+                  pure (.error (.setup (.connectFailed
+                    "the TLS session was not established")))
+              | some session =>
+                  match ← Tls.Session.negotiatedAlpn session with
+                  | some protocol =>
+                      if protocol == "h2" then do
+                        let sessionLock ← Std.Mutex.new ()
+                        let inputLock ← Std.Mutex.new ()
+                        let inputGeneration ← IO.mkRef 0
+                        let carrierState ← Std.Mutex.new ({} : H2CarrierState)
+                        let stopInput ← Cancel.new
+                        let closeNote ← IO.mkRef (none : Option Error)
+                        let closeDone ← (IO.Promise.new : IO (IO.Promise Unit))
+                        pure (.ok {
+                          socket := impl.raw.socket, session, config
+                          sessionLock, inputLock, inputEnded := impl.raw.inputEnded
+                          inputGeneration, state := carrierState
+                          stopInput, closeNote, closeDone })
+                      else do
+                        Tls.Session.free session
+                        pure (.error (.alpnMismatch protocol))
+                  | none => do
+                      Tls.Session.free session
+                      pure (.error (.alpnMismatch "none"))
+
+
+end H2Carrier
 
 end TransportStd

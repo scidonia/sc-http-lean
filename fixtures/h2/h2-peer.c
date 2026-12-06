@@ -70,6 +70,15 @@
  *   tls-h1                   select http/1.1, serve the fixed HTTP/1.1 200 response
  *   tls-no-alpn              select no protocol, report `ALPN none`, serve the fixed HTTP/1.1 200
  *                            response
+ *   tls-h2-two-stream        select h2, read both request HEADERS, report `STREAMS <id> <id>`,
+ *                            serve the first stream with status 200 and body `first` and the
+ *                            second with status 201 and body `second` on the one connection, then
+ *                            report the client's close as `CLOSE close-notify` or `CLOSE abrupt`
+ *   tls-h2-peer-close        select h2, read both request HEADERS, report `STREAMS <id> <id>`,
+ *                            send the peer's close_notify, and exit without a response
+ *   tls-h2-truncated         select h2, read both request HEADERS, report `STREAMS <id> <id>`,
+ *                            send a DATA frame header that announces more payload than follows,
+ *                            then end the TCP stream without a close_notify
  *
  * Every connection is served on the calling thread: each case starts one peer instance, runs
  * one exchange, and stops it. The peer never reads a public network interface.
@@ -753,6 +762,66 @@ static int tls_await_request(SSL *ssl) {
   return -1;
 }
 
+/* Read frames until the client's two request HEADERS over the decrypted channel arrive, in wire
+ * order, and retain their stream identifiers. SETTINGS acknowledgements and other control frames
+ * between the preface and the requests are consumed. */
+static int tls_read_request_ids(SSL *ssl, uint32_t ids[2]) {
+  size_t found = 0;
+  for (int index = 0; index < 32 && found < 2; index++) {
+    unsigned char header[9];
+    unsigned char *payload = NULL;
+    if (tls_read_frame(ssl, header, &payload) != 0)
+      return -1;
+    unsigned type = header[3];
+    uint32_t stream_id = frame_stream_id(header);
+    free(payload);
+    if (type != FRAME_HEADERS)
+      continue;
+    if (stream_id == 0 || (stream_id & 1u) == 0)
+      return -1;
+    if (found > 0 && stream_id <= ids[0])
+      return -1;
+    ids[found++] = stream_id;
+  }
+  return found == 2 ? 0 : -1;
+}
+
+/* Send a DATA frame header announcing `declared` payload octets, then only `sent` of them. The
+ * transport is ended by the caller without a close_notify, so the client sees a truncated frame
+ * rather than a clean end. */
+static int tls_send_truncated_data(SSL *ssl, uint32_t stream_id, size_t declared, size_t sent) {
+  unsigned char header[9];
+  header[0] = (unsigned char)((declared >> 16) & 0xffu);
+  header[1] = (unsigned char)((declared >> 8) & 0xffu);
+  header[2] = (unsigned char)(declared & 0xffu);
+  header[3] = (unsigned char)FRAME_DATA;
+  header[4] = 0;
+  header[5] = (unsigned char)((stream_id >> 24) & 0x7fu);
+  header[6] = (unsigned char)((stream_id >> 16) & 0xffu);
+  header[7] = (unsigned char)((stream_id >> 8) & 0xffu);
+  header[8] = (unsigned char)(stream_id & 0xffu);
+  if (tls_send_all(ssl, header, sizeof header) != 0)
+    return -1;
+  return sent > 0 ? tls_send_all(ssl, "trunc", sent) : 0;
+}
+
+/* Read until the client's half closes, then report whether its last record was the TLS close
+ * alert (`CLOSE close-notify`) or the transport simply stopped (`CLOSE abrupt`). */
+static int tls_report_client_close(SSL *ssl) {
+  unsigned char sink[4096];
+  for (;;) {
+    int received = SSL_read(ssl, sink, (int)sizeof sink);
+    if (received > 0)
+      continue;
+    int error = SSL_get_error(ssl, received);
+    int clean = (SSL_get_shutdown(ssl) & SSL_RECEIVED_SHUTDOWN) != 0 &&
+                (error == SSL_ERROR_ZERO_RETURN || error == SSL_ERROR_SYSCALL);
+    printf("CLOSE %s\n", clean ? "close-notify" : "abrupt");
+    fflush(stdout);
+    return 0;
+  }
+}
+
 /* Read the HTTP/1.x request head up to the empty line that ends it. */
 static int tls_read_h1_request(SSL *ssl) {
   size_t used = 0;
@@ -822,7 +891,10 @@ static int serve_tls(int client, const char *mode, const char *cert, const char 
   if (context == NULL)
     return -1;
   const char *selection = NULL;
-  if (strcmp(mode, "tls-h2-response") == 0 || strcmp(mode, "tls-h2-close") == 0)
+  if (strcmp(mode, "tls-h2-response") == 0 || strcmp(mode, "tls-h2-close") == 0 ||
+      strcmp(mode, "tls-h2-two-stream") == 0 ||
+      strcmp(mode, "tls-h2-peer-close") == 0 ||
+      strcmp(mode, "tls-h2-truncated") == 0)
     selection = "h2";
   else if (strcmp(mode, "tls-h3") == 0)
     selection = "h3";
@@ -894,6 +966,58 @@ static int serve_tls(int client, const char *mode, const char *cert, const char 
     size_t received = tls_drain_count(ssl);
     printf("CLOSED %zu\n", received);
     fflush(stdout);
+  } else if (strcmp(mode, "tls-h2-two-stream") == 0 ||
+             strcmp(mode, "tls-h2-peer-close") == 0 ||
+             strcmp(mode, "tls-h2-truncated") == 0) {
+    /* The peer's initial SETTINGS, then the two bodyless request HEADERS. The request
+     * identifiers are reported, so a caller can bind both streams to this one TLS handshake. */
+    static const unsigned char head_ok[] = {0x88};
+    static const unsigned char head_created[] = {0x08, 0x03, '2', '0', '1'};
+    uint32_t ids[2] = {0, 0};
+    if (tls_read_client_hello(ssl) != 0)
+      result = -1;
+    if (result == 0 && tls_send_frame(ssl, FRAME_SETTINGS, 0, 0, NULL, 0) != 0)
+      result = -1;
+    if (result == 0 && tls_read_request_ids(ssl, ids) != 0)
+      result = -1;
+    if (result == 0) {
+      printf("STREAMS %u %u\n", (unsigned)ids[0], (unsigned)ids[1]);
+      fflush(stdout);
+    }
+    if (result == 0 && strcmp(mode, "tls-h2-two-stream") == 0) {
+      if (tls_send_frame(ssl, FRAME_HEADERS, FLAG_END_HEADERS, ids[0],
+                         head_ok, sizeof head_ok) != 0)
+        result = -1;
+      if (result == 0 &&
+          tls_send_frame(ssl, FRAME_HEADERS, FLAG_END_HEADERS, ids[1],
+                         head_created, sizeof head_created) != 0)
+        result = -1;
+      if (result == 0 &&
+          tls_send_frame(ssl, FRAME_DATA, FLAG_END_STREAM, ids[0],
+                         (const unsigned char *)"first", 5) != 0)
+        result = -1;
+      if (result == 0 &&
+          tls_send_frame(ssl, FRAME_DATA, FLAG_END_STREAM, ids[1],
+                         (const unsigned char *)"second", 6) != 0)
+        result = -1;
+      /* Both streams are complete; the caller's close is the next event on this connection. */
+      if (result == 0 && tls_report_client_close(ssl) != 0)
+        result = -1;
+    } else if (result == 0 && strcmp(mode, "tls-h2-peer-close") == 0) {
+      /* A clean close of the whole connection while both handles are still active: no stream
+       * received END_STREAM. */
+      if (SSL_shutdown(ssl) < 0)
+        result = -1;
+      printf("CLOSE sent\n");
+      fflush(stdout);
+    } else if (result == 0 && strcmp(mode, "tls-h2-truncated") == 0) {
+      /* A frame that stops mid-payload, then an abortive transport close with no close_notify,
+       * while both request streams are still active. */
+      if (tls_send_truncated_data(ssl, ids[0], 64, 5) != 0)
+        result = -1;
+      printf("TRUNCATED sent\n");
+      fflush(stdout);
+    }
   } else if (strcmp(mode, "tls-h3") == 0) {
     (void)tls_drain_count(ssl);
   } else {

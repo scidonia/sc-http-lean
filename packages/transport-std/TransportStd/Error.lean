@@ -43,10 +43,12 @@ inductive Error where
   stream that ended without the peer's `close_notify` (`truncated`). The `Tls.Error` is preserved
   unchanged. -/
   | tls (error : Tls.Error)
-  /-- The peer selected an ALPN protocol this route does not carry. `http/1.1` is carried on every
-  route, and `h2` only on the one-shot `exchange`; another selection, or `h2` on a route that
-  cannot hand it to the one-stream HTTP/2 exchange, is refused instead of writing the wrong
-  protocol's bytes. -/
+  /-- The peer selected an ALPN protocol this route does not carry. `http/1.1` is carried by
+  `exchange`, `openExchange`, `connect`, and a reused carrier; `h2` is carried by the one-shot
+  `exchange`. Another selection, or `h2` on a route that cannot hand it to the one-stream HTTP/2
+  exchange, is refused instead of writing the wrong protocol's bytes. `TransportStd.H2Carrier`
+  reports its own setup refusal as `H2Carrier.ConnectError`, so this variant stays the one-shot
+  routes' vocabulary and its rendering is unchanged. -/
   | alpnMismatch (protocol : String)
   /-- A deadline that applies to this operation expired before it completed. A response path that
   got as far as the engine observed the `.deadline` input and stopped, so the exchange is terminal;
