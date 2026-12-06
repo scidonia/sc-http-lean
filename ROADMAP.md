@@ -121,6 +121,8 @@ consume whatever tag the collector then carries.
         "packages/websocket-leanin/lake-manifest.json",
         "tests/suite/lake-manifest.json",
         "tests/interop/h2/lake-manifest.json",
+        "README.md",
+        "packages/transport-std/README.md",
         "AGENTS.md"
       ],
       "overlap": "serialize",
