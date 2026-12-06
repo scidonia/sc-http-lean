@@ -1,10 +1,12 @@
 /-
-  The one-stream HTTP/2 exchange.
+  The one-shot HTTP/2 exchange.
 
   `exchange` drives stream 1 of one connection: the client preface and SETTINGS, the server's
   SETTINGS and its acknowledgement, one GET request as a HEADERS frame with `END_STREAM`, and the
-  response HEADERS, DATA, and trailing HEADERS in wire order. It is the only entry point a caller
-  needs; `Http.H2` documents the route and the limits this file implements.
+  response HEADERS, DATA, and trailing HEADERS in wire order. It is the retained one-shot entry
+  point; the connection-owned `Http.H2.Multiplexer` adds multiple concurrent streams over one
+  carrier, while this file keeps the single-stream route and its byte-for-byte behavior. `Http.H2`
+  documents both routes and the limits this file implements.
 
   The request's four pseudo-header fields are `:method` from `Request.method`, `:scheme` from
   `Request.url.scheme` verbatim, `:authority` from `Http.Wire.requestAuthority`, and `:path` from
@@ -75,8 +77,8 @@ private def connectionSpecific (name : String) : Bool :=
   | _ => false
 
 /-- The request's HPACK field list: the four pseudo-header fields followed by every regular field
-that HTTP/2 permits this exchange to send. -/
-private def requestFields (request : Http.Request) : Array Codec.Hpack.HeaderField :=
+that HTTP/2 permits a bodyless route to send. -/
+def requestFields (request : Http.Request) : Array Codec.Hpack.HeaderField :=
   let authority := Http.Wire.requestAuthority request.url
   let target := Http.Wire.requestTarget request.url
   let pseudo : Array Codec.Hpack.HeaderField := #[
@@ -92,14 +94,20 @@ private def requestFields (request : Http.Request) : Array Codec.Hpack.HeaderFie
       some (⟨name.toUTF8, storedOctets header.value⟩ : Codec.Hpack.HeaderField)
   pseudo ++ regular
 
-/-- Refuse a request this single-stream, no-body exchange cannot send, before writing anything. -/
-private def validateRequest (request : Http.Request) : Except ExchangeError Unit := do
+/-- Refuse a request body, which a bodyless route cannot send. The detail names the route, so a
+caller sees which route refused the request; the refusal is `ExchangeError.unsupportedRequest`
+whatever the route. -/
+def refuseBody (request : Http.Request) (detail : String) : Except ExchangeError Unit := do
   match request.bodySource with
-  | some _ =>
-    throw (.unsupportedRequest "the one-stream exchange sends no request body")
+  | some _ => throw (.unsupportedRequest detail)
   | none =>
     if !request.body.isEmpty then
-      throw (.unsupportedRequest "the one-stream exchange sends no request body")
+      throw (.unsupportedRequest detail)
+
+/-- Refuse a request whose URL cannot be written as an HTTP/2 origin-form request: no scheme, no
+authority, a target that is not an origin-form path, an unwritable target, or an authority that
+cannot form the `Host` field. -/
+def validateRequestTarget (request : Http.Request) : Except ExchangeError Unit := do
   if request.url.scheme.isEmpty then
     throw (.unsupportedRequest "the request URL has no scheme")
   if request.url.host.isEmpty then
@@ -113,6 +121,11 @@ private def validateRequest (request : Http.Request) : Except ExchangeError Unit
   | .error error =>
     throw (.unsupportedRequest s!"the request authority is not writable: {reprStr error}")
   | .ok _ => pure ()
+
+/-- Refuse a request this single-stream, no-body exchange cannot send, before writing anything. -/
+private def validateRequest (request : Http.Request) : Except ExchangeError Unit := do
+  refuseBody request "the one-stream exchange sends no request body"
+  validateRequestTarget request
 
 /-- A decoded three-digit status value. -/
 private def decodeStatus (value : ByteArray) : Except ProtocolError Http.Status := do
@@ -135,7 +148,7 @@ private def headerOfField (field : Codec.Hpack.HeaderField) :
 
 /-- The response head: `:status` first, then regular fields. A pseudo-header field other than
 `:status`, or one after a regular field, is refused. -/
-private def parseHead (fields : Array Codec.Hpack.HeaderField) :
+def parseHead (fields : Array Codec.Hpack.HeaderField) :
     Except ProtocolError (Http.Status × Array Http.Header) := do
   let mut status? : Option Http.Status := none
   let mut headers : Array Http.Header := #[]
@@ -155,7 +168,7 @@ private def parseHead (fields : Array Codec.Hpack.HeaderField) :
   | none => throw .missingStatus
 
 /-- The trailing block's regular fields. A pseudo-header field may not appear in trailers. -/
-private def parseTrailers (fields : Array Codec.Hpack.HeaderField) :
+def parseTrailers (fields : Array Codec.Hpack.HeaderField) :
     Except ProtocolError (Array Http.Header) := do
   let mut trailers : Array Http.Header := #[]
   for field in fields do

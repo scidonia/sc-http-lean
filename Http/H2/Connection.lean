@@ -1,11 +1,12 @@
 /-
-  The one connection's HTTP/2 protocol work: the client preface, the SETTINGS exchange, and
-  frame reads and writes over the caller's `Carrier`.
+  The HTTP/2 protocol work over the caller's `Carrier`: the client preface, the SETTINGS exchange,
+  and frame reads and writes.
 
-  This is not a connection object and does not multiplex. `Stream` drives one stream on one
-  connection; the functions here move one frame at a time and keep no state of their own, so the
-  frames are handled strictly in wire order. A caller that already established an h2c or an
-  `https` connection sees the same functions.
+  These functions are stateless frame utilities, not a connection object. `Stream` drives one
+  stream through them, and `Multiplexer` owns the connection-level coordination — its single
+  reader, its serialized writer and its per-stream state — over the same helpers. Because the
+  helpers keep no state of their own, a caller that already established an h2c or an `https`
+  connection sees the same functions.
 
   The client sends the 24-octet connection preface followed by its SETTINGS, and nothing else,
   before it reads the server's SETTINGS. Its SETTINGS carries only `ENABLE_PUSH: 0`, because
@@ -29,12 +30,23 @@ protocol default for every other limit. -/
 def clientSettings : Array Codec.Settings.Setting :=
   #[{ id := .enablePush, value := 0 }]
 
-/-- The limits the server's SETTINGS frame sets for what this exchange may send. Only
-`MAX_FRAME_SIZE` applies: the one-stream request is a single HEADERS block, and this exchange
-applies no flow control of its own. -/
+/-- The protocol's initial stream flow-control window (RFC 9113 §6.9.2): 65,535 octets, the value
+a peer's `INITIAL_WINDOW_SIZE` overrides. -/
+def defaultInitialWindowSize : Nat := 65535
+
+/-- The limits the server's SETTINGS frame sets for what this exchange may send. The one-shot
+exchange uses only `MAX_FRAME_SIZE`, because its single request is one HEADERS block and it
+applies no flow control of its own; the multiplexer also uses `INITIAL_WINDOW_SIZE` to seed each
+stream's send window and `MAX_CONCURRENT_STREAMS` to decide how many streams it may have open.
+`MAX_CONCURRENT_STREAMS` has no protocol default, so `none` means the server has named no limit
+and the client may keep as many streams open as its own configuration allows. -/
 structure ServerSettings where
   /-- The largest frame payload the server accepts. -/
   maxFrameSize : Nat := Codec.defaultMaxFrameSize
+  /-- The server's initial per-stream send window for a request body. -/
+  initialWindowSize : Nat := defaultInitialWindowSize
+  /-- The server's `MAX_CONCURRENT_STREAMS`, or `none` when its SETTINGS does not name one. -/
+  maxConcurrentStreams : Option Nat := none
 
 /-- Concatenate chunks in order with one allocation for the result. -/
 def concatByteArrays (chunks : Array ByteArray) : ByteArray :=
@@ -94,6 +106,22 @@ def maxFrameSizeOf (settings : Array Codec.Settings.Setting) : Nat :=
     match setting.id with
     | .maxFrameSize => setting.value.toNat
     | _ => size) Codec.defaultMaxFrameSize
+
+/-- The server's `INITIAL_WINDOW_SIZE`, or the protocol default when its SETTINGS does not name
+one. The value is already range-checked by `Settings.decode`. -/
+def initialWindowSizeOf (settings : Array Codec.Settings.Setting) : Nat :=
+  settings.foldl (fun size setting =>
+    match setting.id with
+    | .initialWindowSize => setting.value.toNat
+    | _ => size) defaultInitialWindowSize
+
+/-- The server's `MAX_CONCURRENT_STREAMS`, or `none` when its SETTINGS does not name one. The
+value is already range-checked by `Settings.decode`. -/
+def maxConcurrentStreamsOf (settings : Array Codec.Settings.Setting) : Option Nat :=
+  settings.foldl (fun limit setting =>
+    match setting.id with
+    | .maxConcurrentStreams => some setting.value.toNat
+    | _ => limit) none
 
 /-- A big-endian 32-bit integer from a fixed-size frame payload. -/
 def readUInt32 (bytes : ByteArray) (offset : Nat) : UInt32 :=
@@ -191,6 +219,10 @@ def readInitialSettings (carrier : Carrier) :
         | none =>
           match ← sendFrame carrier Codec.Settings.ackFrame Codec.defaultMaxFrameSize with
           | .error error => pure (.error error)
-          | .ok () => pure (.ok { maxFrameSize := maxFrameSizeOf settings })
+          | .ok () =>
+            pure (.ok
+              { maxFrameSize := maxFrameSizeOf settings
+                initialWindowSize := initialWindowSizeOf settings
+                maxConcurrentStreams := maxConcurrentStreamsOf settings })
 
 end Http.H2

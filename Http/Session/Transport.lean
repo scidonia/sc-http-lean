@@ -18,6 +18,7 @@
   1,048,576 assembled body bytes when the caller selects none, and accept a per-call override.
 -/
 import Http.Value
+import Http.H2.Multiplexer
 
 namespace Http.Session
 
@@ -52,6 +53,65 @@ structure SourceSendResult (Error : Type) where
   /-- The response, or the transport's typed failure. -/
   outcome : Except Error Response
 
+/-- Why one response-stream handle produced no response: the transport's own typed failure, a
+caller signal delivered to that handle, or a refusal because the route has no stream capability
+or cannot key the request's origin. -/
+inductive StreamFailure (Error : Type) where
+  /-- The transport could not carry this stream. The adapter's typed error is preserved. -/
+  | transport (error : Error)
+  /-- This route has no multiplexed-stream capability, so nothing was submitted. -/
+  | unsupported
+  /-- The retry policy permits no first attempt (`maxAttempts = 0`), so no stream was submitted. -/
+  | invalidRetryBudget
+  /-- The caller cancelled this handle. -/
+  | cancelled
+  /-- The caller delivered the deadline signal to this handle. -/
+  | deadline
+  /-- The adapter threw instead of reporting a typed failure while opening the stream. The
+  thrown error's text is preserved so the handle can still report a terminal outcome. -/
+  | adapterFailure (detail : String)
+deriving Repr, BEq
+
+/-- A transport's handle for one response stream. Each handle owns its stream identifier and its
+terminal outcome: cancelling or signalling the deadline of one handle changes no other handle.
+The identifier is available only once the transport has allocated a concrete stream, so a handle
+whose request waits in a queue reports `none` until admission rather than a sentinel value. -/
+structure StreamHandle (Error : Type) where
+  /-- The stream identifier once the transport allocated one, or `none` while the request still
+  waits for admission. -/
+  streamId? : IO (Option UInt32)
+  /-- Wait for this handle's terminal response or stream failure. -/
+  await : IO (Except (StreamFailure Error) Response)
+  /-- Cancel this handle. A handle whose stream has not started is retired before any request
+  octet is written, and no other handle is affected. -/
+  cancel : IO Unit
+  /-- Deliver the caller's deadline signal to this handle, with the same independence as
+  `cancel`. -/
+  deadline : IO Unit
+  /-- Whether `error` proves the peer did not process this stream's request, which makes the
+  request safe to replay even when its method is not idempotent. The answer is bound to this
+  handle's own stream identifier, so a peer's GOAWAY is judged against the stream the request
+  occupied. -/
+  unprocessed? : Error → Bool := fun _ => false
+
+/-- Whether a peer's HTTP/2 stream failure proves it did not process the request on `streamId`.
+`REFUSED_STREAM` (0x7) is the peer's explicit refusal before processing (RFC 9113 §7.2.2). A
+GOAWAY proves this only for a stream above the last-stream identifier it reports. Any other reset,
+and a GOAWAY at or below `lastStreamId`, does not prove that the peer left the stream unprocessed,
+so the caller's ordinary classification still decides. -/
+def h2Unprocessed? (streamId : UInt32) : Http.H2.StreamError → Bool
+  | .protocol (.reset code) => code == 0x7
+  | .protocol (.goAway _ lastStreamId) => streamId > lastStreamId
+  | _ => false
+
+/-- Install the HTTP/2 `unprocessed?` mapping on a session stream handle for the HTTP/2 stream
+`streamId`. `streamId` is the identifier of the adapted `Http.H2.StreamHandle`, and every other
+field — `streamId?`, `await`, `cancel`, and `deadline` — is the handle's own. The installed
+closure judges a GOAWAY against the stream this request actually occupied. -/
+def h2StreamHandle (streamId : UInt32) (handle : StreamHandle Http.H2.StreamError) :
+    StreamHandle Http.H2.StreamError :=
+  { handle with unprocessed? := h2Unprocessed? streamId }
+
 /-- How a session sends one exchange. -/
 structure Transport (Error : Type) where
   /-- Send `request` and return the whole response, or the transport's typed failure. This legacy
@@ -72,5 +132,12 @@ structure Transport (Error : Type) where
   exhausted, the remaining source stops: no later open, pull, or write is started. The default is
   `none`. -/
   sendSource? : Option (Request → IO (SourceSendResult Error)) := none
+  /-- Submit `request` as one stream over a multiplexed connection and return its handle. The
+  call returns without waiting for the response, and a handle may report its stream identifier
+  only after admission, so a queued request is represented by `StreamHandle.streamId? = none`
+  rather than by blocking or inventing an identifier. The default is `none`, which keeps every
+  existing transport literal source-compatible; a session asked for a stream from a transport
+  without it refuses instead of substituting a whole-response exchange. -/
+  openStream? : Option (Request → IO (Except (StreamFailure Error) (StreamHandle Error))) := none
 
 end Http.Session

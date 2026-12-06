@@ -85,9 +85,10 @@
           };
 
           # The dev shell carries what a build and a check need: the pinned toolchain, a C
-          # compiler, and OpenSSL's headers and libraries for an adapter that links the shared
-          # TLS session. Lake compiles no C source for this package today, so no store path
-          # appears in a build flag.
+          # compiler, OpenSSL's headers and libraries for an adapter that links the shared
+          # TLS session, and libnghttp2's headers, library and pkg-config metadata for the
+          # independent HTTP/2 conformance peer. Lake compiles no C source for this package
+          # today, so no store path appears in a build flag.
           devShells.default = pkgs.mkShell {
             name = "sc-http";
 
@@ -103,6 +104,8 @@
               pkgs.openssl.dev
               pkgs.libuv
               pkgs.libuv.dev
+              pkgs.nghttp2
+              pkgs.nghttp2.dev
               pkgs.pkg-config
             ];
 

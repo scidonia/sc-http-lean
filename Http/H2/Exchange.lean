@@ -15,8 +15,9 @@
   closes it after `exchange` returns either outcome.
 
   `Result` keeps the trailing header block as `trailers`, because `Http.Response` has no trailer
-  field. The exchange reads the response to `END_STREAM` on stream 1; it sends no `WINDOW_UPDATE`
-  and makes no multiplexing or general flow-control promise (`Http.H2` states the limitation).
+  field. The one-shot exchange reads the response to `END_STREAM` on stream 1; it sends no
+  `WINDOW_UPDATE` and makes no multiplexing or general flow-control promise. The connection-level
+  multiplexer route is `Http.H2.Multiplexer`, which shares these carrier and result values.
 -/
 import Http.H2.Codec
 import Http.Value
@@ -74,6 +75,9 @@ inductive ProtocolError where
   | invalidFramePayload (frameType : Codec.FrameType) (length : Nat)
   /-- A trailing HEADERS block did not carry `END_STREAM`. -/
   | trailersWithoutEndStream
+  /-- The peer's flow-control accounting was invalid: a zero `WINDOW_UPDATE` increment or a
+  window that overflowed the protocol's 31-bit limit. -/
+  | flowControl (detail : String)
   /-- The exchange read more frames than it is willing to read for one response. -/
   | tooManyFrames (limit : Nat)
   /-- The peer reset stream 1 with this error code (RFC 9113 §7). -/

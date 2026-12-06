@@ -58,8 +58,8 @@ lean_exe «http-session-check» where
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The focused one-stream HTTP/2 check: every H2 case, including the verified TLS route
-cases, without the rest of the suite. -/
+/-- The focused HTTP/2 check: every H2 case, the one-shot and multiplexer loopback rows included,
+plus the verified TLS route cases, without the rest of the suite. -/
 lean_exe «http-h2-check» where
   root := `H2Check
   srcDir := "."
