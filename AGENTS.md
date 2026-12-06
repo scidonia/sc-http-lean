@@ -274,9 +274,11 @@ Run every command through the flake from the repository root.
 The adapter packages pin their native dependencies, and the suite requires those packages by
 path, so it inherits the same pins:
 
-- `sc_tls` is pinned to the `v0.3.0` release tag, so the delivered tree builds without a sibling
+- `sc_tls` is pinned to the `v0.4.0` release tag, so the delivered tree builds without a sibling
   checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep the
-  socket and feed the session. `Session.shutdown` reports a typed `ShutdownOutcome`
+  socket and feed the session. `v0.4.0` adds an optional client certificate/key pair for mTLS
+  and the typed `clientCertificate`/`clientKey`/`clientKeyCheck`/`clientIdentityRequired`
+  refusals. `Session.shutdown` reports a typed `ShutdownOutcome`
   (`queued`, `wantRead`, `wantWrite`, `refused`); the adapters treat `queued`/`want*` as the
   close path and record `refused` as a record failure, because a session in the middle of a
   write produces no `close_notify`.
