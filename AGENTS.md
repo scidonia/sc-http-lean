@@ -221,6 +221,21 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash -c 'cd packages/websocket-std && lake build WebSocketStd && timeout --kill-after=1s 10s lake env lean --run check/Runtime.lean'
   ```
 
+- HTTP/1.1 interop against nginx. The suite starts one nginx on three dynamically allocated
+  `127.0.0.1` ports with a temporary document root and logs, and a stalling C stub compiled into
+  that same temporary root. It drives the public `Http.Session.Session.run` through
+  `TransportStd.pooledPool` and asserts the client outcomes against nginx's own access log: the
+  five methods and their request bodies, chunked and close-delimited SSI responses, connection
+  reuse, a followed redirect, HEAD, 204, 304, a duplicate `Content-Length` from nginx, and the
+  1-second deadline against the stalled upstream. The deadline case alone runs as a child under
+  `timeout --kill-after=1s 10s`; the suite invocation itself is not wrapped. No public network is
+  used. The suite builds `TransportStd` and runs its Lean check with
+  `lake env lean --run` from that package's directory, so the check resolves the adapter's
+  modules from the package environment while the source itself lives under `tests/`.
+  ```bash
+  nix develop "path:$PWD" -c bash tests/interop/http1/run.sh
+  ```
+
 ## Dependencies
 
 The adapter packages pin their native dependencies, and the suite requires those packages by
