@@ -31,17 +31,50 @@
   promised. Timer semantics are outside this module; `StreamHandle.deadline` takes the signal as
   a value the caller delivers.
 
-  Requests on this route remain bodyless. A request carrying body bytes or a body source is
+  A request on this route may carry either of the request's existing body forms: the whole-body
+  `Request.body`, or the incremental `Request.bodySource` with its reader. Carrying both is
   refused with `ExchangeError.unsupportedRequest` before any stream identifier is allocated or
-  any request octet is written, and the route emits no request DATA. The route implements no
-  general flow control: it sends no `WINDOW_UPDATE`, leaves the protocol's initial windows in
-  force, and accepts a response's DATA without a body-size negotiation. A response's DATA is
-  accumulated until its stream ends. The reader is bounded by `Codec.defaultMaxFrameSize` per
-  received frame and by `maxFramesPerStreamResponse` frames for one response, so one stream's
-  buffered response is finite. A fragmented header block is counted frame by frame against that
-  same per-stream budget while its stream is active, and against the count the open block retains
-  after a local cancel removes the stream's routing; its fragments are retained as a bounded array
-  joined once when the block ends. The reader treats a frame that
+  any request octet is written. The request HEADERS frame ends the stream when the request carries
+  neither body bytes nor a body source; otherwise it is sent without `END_STREAM`, and a separate
+  task emits the body as request DATA. The route applies send-side flow control. Its connection
+  send window starts at the protocol default of 65,535 octets, and a new stream's send window
+  starts from the peer's `SETTINGS_INITIAL_WINDOW_SIZE` (the protocol default until the peer names
+  another value). A later SETTINGS that changes `INITIAL_WINDOW_SIZE` adjusts every open stream's
+  send window by the difference, and a lower value can leave a window negative. A change whose
+  delta would take any active stream's send window above the 31-bit maximum of 2^31 - 1 is a
+  connection-level flow-control error: the changed setting is not committed, and every active
+  handle receives the typed `ProtocolError.flowControl` failure. `WINDOW_UPDATE` on stream 0
+  adds connection credit; on a nonzero stream identifier it adds that stream's credit.
+  Each request DATA frame carries at most the smallest of the remaining connection credit, that
+  stream's credit, and the peer's `SETTINGS_MAX_FRAME_SIZE`, and the octets it carries debit both
+  windows. When the available credit is not positive, the sending task waits on the connection's
+  condition variable, which releases the state lock, so the single reader remains free to
+  process SETTINGS and `WINDOW_UPDATE` and wake the sender. Credit increases are applied under
+  the state lock, and the reader notifies the condition after each dispatched frame. A local
+  carrier write failure that closes the connection publishes the typed failure to every open
+  handle and then notifies the condition, so a sender parked on zero credit rechecks the closed
+  connection and returns instead of remaining asleep.
+
+  The route applies receive-side flow control. Its connection and per-stream receive windows
+  start at the protocol default of 65,535 octets. The reader charges each DATA frame's full wire
+  payload length, including any pad length and padding, against both windows before stripping the
+  padding to keep the application-body octets, and for a frame with a nonzero payload it returns
+  the consumed credit with one `WINDOW_UPDATE` on the stream and one on stream 0, written in the
+  same serialized critical section as the other control frames. A DATA frame whose wire payload
+  exceeds the remaining connection or stream receive window ends the connection with
+  `ProtocolError.flowControl`. DATA on a stream this connection has already retired still spends
+  and immediately returns connection credit, so a late frame never strands the connection
+  window; it returns no stream credit because that stream has no receive window left to
+  replenish. The client sends no `SETTINGS_INITIAL_WINDOW_SIZE`, so both receive windows keep the
+  protocol default; the peer's value configures only this connection's send windows. A
+  response's DATA is accumulated until its stream ends. The route adds no priority scheduling,
+  no server push, and no congestion-control tuning, and it promises no fairness, DATA
+  segmentation, stream arrival order, or completion order. The reader is bounded by
+  `Codec.defaultMaxFrameSize` per received frame and by `maxFramesPerStreamResponse` frames for
+  one response, so one stream's buffered response is finite. A fragmented header block is counted
+  frame by frame against that same per-stream budget while its stream is active, and against the
+  count the open block retains after a local cancel removes the stream's routing; its fragments
+  are retained as a bounded array joined once when the block ends. The reader treats a frame that
   violates the connection's framing or header compression as a connection-level failure: every
   stream without a terminal outcome receives that failure and the reader stops. GOAWAY and a
   closed carrier end the connection the same way, and a later submission is refused. A frame on a
@@ -178,6 +211,14 @@ private structure StreamReading where
   completion : Completion
   /-- The number of frames this stream has consumed. -/
   frames : Nat := 0
+  /-- This stream's remaining send credit for request DATA. A peer's lower
+  `INITIAL_WINDOW_SIZE` can make it negative, and the sender then waits for enough
+  `WINDOW_UPDATE` credit to bring it back above zero. -/
+  sendWindow : Int := 0
+  /-- This stream's remaining receive credit for response DATA. It starts at the protocol
+  default, because this client advertises no `INITIAL_WINDOW_SIZE`, and is restored as the
+  reader consumes each DATA frame's wire payload. -/
+  receiveWindow : Nat := defaultInitialWindowSize
 
 /-- The response one reading has accumulated, as the outcome its handle reports. -/
 private def StreamReading.outcome (reading : StreamReading) : Except StreamError Result :=
@@ -209,6 +250,16 @@ private structure MultiplexerState where
   nextStreamId : Nat := 1
   /-- The largest frame payload the server accepts. -/
   serverMaxFrameSize : Nat := Codec.defaultMaxFrameSize
+  /-- The peer's `INITIAL_WINDOW_SIZE` at the time a stream is opened. A later SETTINGS adjusts
+  every open stream by the change and seeds the next stream with the new value. -/
+  serverInitialWindowSize : Nat := defaultInitialWindowSize
+  /-- The connection-wide remaining send credit for request DATA. It starts at the protocol
+  default and only `WINDOW_UPDATE` frames on stream 0 change it. -/
+  connectionSendWindow : Int := Int.ofNat defaultInitialWindowSize
+  /-- The connection-wide remaining receive credit for response DATA across every stream. It
+  starts at the protocol default and is restored as the reader consumes each DATA frame's wire
+  payload. -/
+  connectionReceiveWindow : Nat := defaultInitialWindowSize
   /-- The one HPACK dynamic table the reader threads across every header block. -/
   table : Codec.Hpack.DynamicTable := .empty
   /-- An open fragmented header block: its stream, whether it ends the stream, and its fragments. -/
@@ -233,6 +284,9 @@ structure Multiplexer where
   private carrier : Carrier
   /-- The connection state, guarded by one mutex. -/
   private state : Std.Mutex MultiplexerState
+  /-- Woken when send credit, a stream's routing, or the connection's open state changes, so a
+  parked body sender rechecks the state it waits on. -/
+  private sendReady : Std.Condvar
 
 /-- One submitted request on a multiplexer: its client stream identifier, its completion cell and
 the connection it belongs to. The handle's outcomes are produced by `await`, `cancel` and
@@ -327,8 +381,40 @@ private def discardHeaderBlock (state : MultiplexerState) (block : ByteArray) :
     | .ok decoded => pure decoded
   pure { state with table := decoded.2 }
 
+/-- The four-octet RST_STREAM payload carrying a big-endian error code (RFC 9113 §6.8). -/
+private def resetPayload (code : UInt32) : ByteArray :=
+  ByteArray.mk #[(code >>> 24).toUInt8, (code >>> 16).toUInt8, (code >>> 8).toUInt8,
+    code.toUInt8]
+
 /-- The four-octet RST_STREAM payload carrying the CANCEL error code (RFC 9113 §7). -/
-private def cancelPayload : ByteArray := ByteArray.mk (#[0, 0, 0, 8] : Array UInt8)
+private def cancelPayload : ByteArray := resetPayload 8
+
+/-- The credit a stream may spend on its next request DATA frame: the smaller of the connection
+window, that stream's window, and the peer's frame-size limit. A non-positive result parks the
+sender until a `WINDOW_UPDATE` or a SETTINGS change wakes it. -/
+private def sendCredit (state : MultiplexerState) (reading : StreamReading) : Int :=
+  min (min state.connectionSendWindow reading.sendWindow)
+    (Int.ofNat state.serverMaxFrameSize)
+
+/-- The largest value a flow-control window may hold: 2^31 - 1 (RFC 9113 §6.9.1). -/
+private def maxFlowWindow : Int := Int.ofNat Codec.maxStreamId.toNat
+
+/-- A WINDOW_UPDATE frame carrying `increment` octets of credit for `streamId`. -/
+private def windowUpdateFrame (streamId : UInt32) (increment : Nat) : Codec.Frame :=
+  { frameType := .windowUpdate
+    flags := Codec.Flags.none
+    streamId
+    payload := ByteArray.mk
+      #[(increment >>> 24).toUInt8, (increment >>> 16).toUInt8,
+        (increment >>> 8).toUInt8, increment.toUInt8] }
+
+/-- The stream and connection WINDOW_UPDATE frames that return the credit one consumed DATA
+frame charged. A zero-length frame charges nothing, and a zero increment is a protocol error, so
+no update is emitted for it. -/
+private def receiveWindowUpdates (streamId : UInt32) (increment : Nat) :
+    Array Codec.Frame :=
+  if increment == 0 then #[]
+  else #[windowUpdateFrame streamId increment, windowUpdateFrame 0 increment]
 
 /-- Decode one complete header block as the head or the trailers of active stream `id`, updating
 the one connection-level dynamic table. A malformed block, an illegal pseudo-header field, or a
@@ -453,8 +539,33 @@ private def stepFrame (state : MultiplexerState) (frame : Codec.Frame) :
             match setting.id with
             | .maxFrameSize => setting.value.toNat
             | _ => size) state.serverMaxFrameSize
-          pure { state := { state with serverMaxFrameSize := frameSize }
-                 outbound := #[Codec.Settings.ackFrame] }
+          let initialWindow := settings.foldl (fun size setting =>
+            match setting.id with
+            | .initialWindowSize => setting.value.toNat
+            | _ => size) state.serverInitialWindowSize
+          -- RFC 9113 §6.9.2: changing INITIAL_WINDOW_SIZE adjusts every stream's send window by
+          -- the difference. A decrease may make a window negative; the sender tracks that and
+          -- waits until WINDOW_UPDATE brings it back above zero.
+          let delta := Int.ofNat initialWindow - Int.ofNat state.serverInitialWindowSize
+          let streams :=
+            if delta == 0 then state.streams
+            else state.streams.map fun entry =>
+              (entry.1, { entry.2 with sendWindow := entry.2.sendWindow + delta })
+          -- RFC 9113 §6.9.2 with §6.9.1: the adjustment must not take any active stream's send
+          -- window above the 31-bit maximum of 2^31 - 1. A valid stream WINDOW_UPDATE can leave a
+          -- window exactly at that maximum, so a later SETTINGS increase whose delta would exceed
+          -- it is a connection-level flow-control error. Refusing before the new value is
+          -- committed leaves the accepted state unchanged: the changed setting is not applied and
+          -- every active handle receives the typed connection-level refusal.
+          if delta != 0 && streams.any fun entry => entry.2.sendWindow > maxFlowWindow then
+            throw (.protocol (.flowControl
+              "a SETTINGS INITIAL_WINDOW_SIZE change overflowed an active stream's send window"))
+          else
+            pure { state := { state with
+                               serverMaxFrameSize := frameSize
+                               serverInitialWindowSize := initialWindow
+                               streams }
+                   outbound := #[Codec.Settings.ackFrame] }
   | .ping =>
     if Codec.Flags.has frame.flags Codec.Flags.ack then
       pure { state }
@@ -544,12 +655,25 @@ private def stepFrame (state : MultiplexerState) (frame : Codec.Frame) :
             else
               throw (.protocol (.unexpectedContinuation frame.streamId))
   | .data =>
+    let wire := frame.payload.size
     match findReading? state.streams frame.streamId with
     | none =>
       if retiredStream state frame.streamId then
         -- A DATA frame the peer sent before it observed the stream's end. The stream already has
-        -- its outcome, and the octets belong to no live response.
-        pure { state }
+        -- its outcome, but the frame still spent connection receive credit the peer is waiting
+        -- on; the reader consumes it and returns that credit with a connection WINDOW_UPDATE,
+        -- so a late frame cannot strand the connection window.
+        if wire > state.connectionReceiveWindow then
+          throw (.protocol (.flowControl
+            "a DATA frame exceeded the connection receive window"))
+        else
+          let state :=
+            { state with
+                connectionReceiveWindow :=
+                  (state.connectionReceiveWindow - wire) + wire }
+          let outbound :=
+            if wire == 0 then #[] else #[windowUpdateFrame 0 wire]
+          pure { state, outbound }
       else
         throw (.protocol (.unexpectedFrame .data frame.streamId))
     | some reading =>
@@ -560,24 +684,79 @@ private def stepFrame (state : MultiplexerState) (frame : Codec.Frame) :
         match Codec.applicationPayload? frame with
         | .error error => throw (.protocol (.malformedFrame error))
         | .ok bytes =>
-          let reading :=
-            { reading with body := reading.body.push bytes, frames := reading.frames + 1 }
-          if Codec.Flags.has frame.flags Codec.Flags.endStream then
-            let (state, retired) := retire state frame.streamId reading
-            pure { state, retired }
+          if wire > state.connectionReceiveWindow then
+            throw (.protocol (.flowControl
+              "a DATA frame exceeded the connection receive window"))
+          else if wire > reading.receiveWindow then
+            throw (.protocol (.flowControl
+              "a DATA frame exceeded the stream receive window"))
           else
-            pure { state := { state with
-                                streams := updateReading state.streams frame.streamId
-                                  (fun _ => reading) } }
+            -- The reader consumes this frame's application octets into the stream's buffered
+            -- body in this same step, so the receive credit the frame charged is returned at
+            -- once by the WINDOW_UPDATE frames emitted below.
+            let connectionWindow :=
+              (state.connectionReceiveWindow - wire) + wire
+            let streamWindow := (reading.receiveWindow - wire) + wire
+            let reading :=
+              { reading with
+                  body := reading.body.push bytes
+                  frames := reading.frames + 1
+                  receiveWindow := streamWindow }
+            let state :=
+              { state with connectionReceiveWindow := connectionWindow }
+            let outbound := receiveWindowUpdates frame.streamId wire
+            if Codec.Flags.has frame.flags Codec.Flags.endStream then
+              let (state, retired) := retire state frame.streamId reading
+              pure { state, outbound, retired }
+            else
+              pure { state := { state with
+                                  streams := updateReading state.streams frame.streamId
+                                    (fun _ => reading) }, outbound }
   | .windowUpdate =>
     if frame.payload.size != 4 then
       throw (.protocol (.invalidFramePayload .windowUpdate frame.payload.size))
     else
-      match findReading? state.streams frame.streamId with
-      | some _ => pure { state }
-      | none =>
-        if frame.streamId == 0 || retiredStream state frame.streamId then pure { state }
-        else throw (.protocol (.unexpectedFrame .windowUpdate frame.streamId))
+      let increment := readUInt32 frame.payload 0 &&& Codec.maxStreamId
+      if frame.streamId == 0 then
+        if increment == 0 then
+          throw (.protocol (.flowControl
+            "a connection WINDOW_UPDATE carried a zero increment"))
+        else
+          let window := state.connectionSendWindow + Int.ofNat increment.toNat
+          if window > maxFlowWindow then
+            throw (.protocol (.flowControl
+              "a connection WINDOW_UPDATE overflowed the connection send window"))
+          else
+            pure { state := { state with connectionSendWindow := window } }
+      else
+        match findReading? state.streams frame.streamId with
+        | none =>
+          if retiredStream state frame.streamId then pure { state }
+          else throw (.protocol (.unexpectedFrame .windowUpdate frame.streamId))
+        | some reading =>
+          if increment == 0 then
+            -- RFC 9113 §6.9: a stream WINDOW_UPDATE with a zero increment is a stream error.
+            pure { state := { state with
+                              streams := removeReading state.streams frame.streamId }
+                   outbound := #[⟨.rstStream, Codec.Flags.none, frame.streamId,
+                                   resetPayload 1⟩]
+                   retired := #[{ completion := reading.completion
+                                  outcome := .error (.protocol (.flowControl
+                                    "a stream WINDOW_UPDATE carried a zero increment")) }] }
+          else
+            let window := reading.sendWindow + Int.ofNat increment.toNat
+            if window > maxFlowWindow then
+              pure { state := { state with
+                                streams := removeReading state.streams frame.streamId }
+                     outbound := #[⟨.rstStream, Codec.Flags.none, frame.streamId,
+                                     resetPayload 3⟩]
+                     retired := #[{ completion := reading.completion
+                                    outcome := .error (.protocol (.flowControl
+                                      "a stream WINDOW_UPDATE overflowed the stream send window")) }] }
+            else
+              pure { state := { state with
+                                streams := updateReading state.streams frame.streamId
+                                  fun current => { current with sendWindow := window } } }
   | .priority =>
     if frame.payload.size != 5 then
       throw (.protocol (.invalidFramePayload .priority frame.payload.size))
@@ -595,7 +774,7 @@ installed. A refusal gives every still-open handle the typed connection-level fa
 the connection. A control frame whose carrier write throws is mapped to the typed transport write
 failure before the connection is failed. -/
 private def dispatch (mux : Multiplexer) (frame : Codec.Frame) : IO (Except StreamError Unit) := do
-  mux.state.atomically do
+  let outcome ← mux.state.atomically do
     let state ← get
     -- While a fragmented header block is pending, only its CONTINUATION may arrive (RFC 9113
     -- §6.2); every other frame type or stream is a connection-level refusal.
@@ -634,6 +813,8 @@ private def dispatch (mux : Multiplexer) (frame : Codec.Frame) : IO (Except Stre
         set state
         return .error error
       | none => return .ok ()
+  mux.sendReady.notifyAll
+  pure outcome
 
 /-- Read frames until the connection ends. A read or protocol failure ends the connection for
 every active stream and wakes its handle; the reader then stops. -/
@@ -645,6 +826,7 @@ private partial def readLoop (mux : Multiplexer) : IO Unit := do
       let (state, retired) := failAll (← get) failure
       publish retired
       set state
+    mux.sendReady.notifyAll
   | .ok frame =>
     match ← dispatch mux frame with
     | .error _ => pure ()
@@ -665,23 +847,26 @@ private def readLoopGuarded (mux : Multiplexer) : IO Unit := do
       let (state, retired) := failAll (← get) failure
       publish retired
       set state
+    mux.sendReady.notifyAll
 
-/-- Deliver a terminal signal to one handle: if the handle has no outcome yet, publish `outcome`
-and serialize one RST_STREAM carrying its identifier while the state lock is held, then remove the
-routing. A handle that already reached an outcome has no routing and is unchanged; no frame is
-written. A returned or thrown write failure ends the connection for every stream without an
-outcome, including this one, and is reported as this handle's typed transport write failure. -/
-private def signal (handle : StreamHandle) (outcome : StreamError) :
+/-- Deliver a terminal signal to one stream: if its routing is still active, publish `outcome` to
+`completion` and serialize one RST_STREAM carrying its identifier while the state lock is held,
+then remove the routing. A stream that already reached an outcome has no routing and is unchanged;
+no frame is written. A returned or thrown write failure ends the connection for every stream
+without an outcome, including this one, and is reported as this stream's typed transport write
+failure. Every waiting sender is woken so it observes the connection or routing change. -/
+private def terminateStream (mux : Multiplexer) (streamId : UInt32)
+    (completion : Completion) (outcome : StreamError) :
     IO (Except StreamError Unit) := do
-  handle.mux.state.atomically do
+  let result ← mux.state.atomically do
     let state ← get
-    match findReading? state.streams handle.streamId with
+    match findReading? state.streams streamId with
     | none =>
       -- A routing exists only while its stream is active, and it is removed in the same critical
-      -- section that publishes the handle's outcome, so no routing means this signal is a no-op.
+      -- section that publishes the stream's outcome, so no routing means this signal is a no-op.
       return .ok ()
     | some _ =>
-      let frame : Codec.Frame := ⟨.rstStream, Codec.Flags.none, handle.streamId, cancelPayload⟩
+      let frame : Codec.Frame := ⟨.rstStream, Codec.Flags.none, streamId, cancelPayload⟩
       match Codec.encode frame Codec.defaultMaxFrameSize with
       | .error error =>
         let detail :=
@@ -691,19 +876,25 @@ private def signal (handle : StreamHandle) (outcome : StreamError) :
         set state
         return .error (.unsupportedRequest detail)
       | .ok bytes =>
-        match ← writeCarrier handle.mux bytes with
+        match ← writeCarrier mux bytes with
         | .error error =>
           let (state, retired) := failAll (← get) (.transport error)
           publish retired
           set state
           return .error (.transport error)
         | .ok () =>
-          -- Publish this handle's outcome, then remove its routing, in one critical section.
-          handle.completion.deliver (.error outcome)
+          -- Publish this stream's outcome, then remove its routing, in one critical section.
+          completion.deliver (.error outcome)
           let current ← get
-          set { current with
-                  streams := removeReading current.streams handle.streamId }
+          set { current with streams := removeReading current.streams streamId }
           return .ok ()
+  mux.sendReady.notifyAll
+  pure result
+
+/-- Cancel one handle: terminate its stream with the caller's terminal outcome. -/
+private def signal (handle : StreamHandle) (outcome : StreamError) :
+    IO (Except StreamError Unit) :=
+  terminateStream handle.mux handle.streamId handle.completion outcome
 
 /-- Open a multiplexer over an already-established connection: send the client connection preface
 and SETTINGS, read and acknowledge the server's initial SETTINGS, then start the single reader.
@@ -717,54 +908,249 @@ def new (carrier : Carrier) : IO (Except ExchangeError Multiplexer) := do
     | .error error => pure (.error error)
     | .ok server =>
       let state ← Std.Mutex.new
-        ({ serverMaxFrameSize := server.maxFrameSize } : MultiplexerState)
-      let mux : Multiplexer := { carrier, state }
+        ({ serverMaxFrameSize := server.maxFrameSize
+           serverInitialWindowSize := server.initialWindowSize } : MultiplexerState)
+      let sendReady ← Std.Condvar.new
+      let mux : Multiplexer := { carrier, state, sendReady }
       let _ ← IO.asTask (readLoopGuarded mux)
       pure (.ok mux)
 
-/-- Submit one bodyless request on `mux` and return its `StreamHandle`. The request HEADERS frame
-is written with `END_STREAM` and `END_HEADERS` in the same critical section that allocates the
-next odd stream identifier, so the identifiers appear on the wire in increasing order. A request
-carrying body bytes or a body source is refused with `ExchangeError.unsupportedRequest` before
-anything is allocated or written, so the route emits no request DATA. A closed connection refuses
-the request with `ExchangeError.transport .closed`, and an exhausted identifier space or an
-oversized header block is refused with `ExchangeError.unsupportedRequest`. A carrier write that
-throws is reported as `ExchangeError.transport (.writeFailed detail)`, and the connection is
-closed for every handle already open. -/
+/-- Frame one request DATA payload. The caller holds the state lock, so this write is serialized
+against every other frame the connection emits. -/
+private def writeDataFrame (mux : Multiplexer) (streamId : UInt32) (payload : ByteArray)
+    (endStream : Bool) (maxFrameSize : Nat) : IO (Except StreamError Unit) := do
+  let frame : Codec.Frame :=
+    { frameType := .data
+      flags := if endStream then Codec.Flags.endStream else Codec.Flags.none
+      streamId
+      payload }
+  match Codec.encode frame maxFrameSize with
+  | .error error =>
+    pure (.error (.unsupportedRequest
+      s!"the multiplexer could not frame its own DATA: {reprStr error}"))
+  | .ok bytes =>
+    match ← writeCarrier mux bytes with
+    | .error error => pure (.error (.transport error))
+    | .ok () => pure (.ok ())
+
+/-- End this stream locally with `outcome`: publish the outcome and serialize one RST_STREAM with
+the CANCEL code unless the stream already reached a terminal outcome. -/
+private def abortUpload (mux : Multiplexer) (handle : StreamHandle)
+    (outcome : StreamError) : IO Unit := do
+  let _ ← terminateStream mux handle.streamId handle.completion outcome
+  pure ()
+
+/-- Send `body` on `handle`'s stream as DATA frames, one frame per critical section, never more
+than the connection window, the stream window, and the peer's frame-size limit allow. A sender
+that finds no credit waits on the connection's `sendReady` condition, which releases the state
+lock, so the reader keeps dispatching `WINDOW_UPDATE` and SETTINGS. Returns `true` while the
+stream is still active and `false` once the connection ended, the stream was retired, or a write
+failed (in which case the failure is already published). -/
+private def sendBodyFrom (mux : Multiplexer) (handle : StreamHandle)
+    (body : ByteArray) (endStream : Bool) (offset : Nat) : IO Bool := do
+  let mut offset := offset
+  let mut active : Bool := decide (offset < body.size)
+  while active do
+    let (next?, failed) ← mux.state.atomically do
+      let state ← get
+      if state.closed then
+        return ((none : Option Nat), false)
+      else
+        match findReading? state.streams handle.streamId with
+        | none => return ((none : Option Nat), false)
+        | some reading =>
+          let available := sendCredit state reading
+          if available <= 0 then
+            -- The condition releases the state lock while this sender waits; the reader can
+            -- then record the update that supplies the credit.
+            Std.Condvar.wait mux.sendReady mux.state.mutex
+            return (some offset, false)
+          else
+            let chunk := min (body.size - offset) (Int.toNat available)
+            let last := offset + chunk == body.size
+            let payload := body.extract offset (offset + chunk)
+            match ← writeDataFrame mux handle.streamId payload (endStream && last)
+                state.serverMaxFrameSize with
+            | .error error =>
+              let (state, retired) := failAll (← get) error
+              publish retired
+              set state
+              return ((none : Option Nat), true)
+            | .ok () =>
+              set { state with
+                      connectionSendWindow :=
+                        state.connectionSendWindow - Int.ofNat chunk
+                      streams := updateReading state.streams handle.streamId
+                        fun current =>
+                          { current with
+                              sendWindow := current.sendWindow - Int.ofNat chunk } }
+              return (some (offset + chunk), false)
+    -- The failure transition above closed the connection and published every handle's outcome.
+    -- Wake senders parked on zero credit after the transition is installed so each one rechecks
+    -- the closed connection and returns instead of waiting for credit that will never arrive.
+    if failed then
+      mux.sendReady.notifyAll
+    else
+      pure ()
+    match next? with
+    | some next =>
+      offset := next
+      active := offset < body.size
+    | none => active := false
+  pure (offset >= body.size)
+
+/-- Send a whole body piece, ending the stream with it when `endStream` is set. An empty body
+with `endStream` set still emits the empty DATA frame that ends the request. -/
+private def sendBody (mux : Multiplexer) (handle : StreamHandle) (body : ByteArray)
+    (endStream : Bool) : IO Bool := do
+  if body.isEmpty then
+    if endStream then do
+      let (sent, failed) ← mux.state.atomically do
+        let state ← get
+        if state.closed then
+          return (false, false)
+        else
+          match findReading? state.streams handle.streamId with
+          | none => return (false, false)
+          | some _ =>
+            match ← writeDataFrame mux handle.streamId ByteArray.empty true
+                state.serverMaxFrameSize with
+            | .error error =>
+              let (state, retired) := failAll (← get) error
+              publish retired
+              set state
+              return (false, true)
+            | .ok () => return (true, false)
+      -- The failure transition closed the connection and published every handle's outcome. Wake
+      -- senders parked on zero credit after it is installed so each rechecks the closed
+      -- connection and returns instead of waiting for credit that will never arrive.
+      if failed then
+        mux.sendReady.notifyAll
+      else
+        pure ()
+      pure sent
+    else
+      pure true
+  else
+    sendBodyFrom mux handle body endStream 0
+
+/-- The mismatch between a body source's declared length and the octets actually pulled, if any. -/
+private def declaredLengthFailure? (declared : Option Nat) (sent : Nat) :
+    Option String :=
+  match declared with
+  | some length =>
+    if sent == length then none
+    else some s!"the request body source produced {sent} octets, not its declared {length}"
+  | none => none
+
+/-- Pull a body source outside the state lock and send each non-empty piece. A lookahead piece
+lets the last non-empty DATA frame carry `END_STREAM`, so no trailing empty frame is emitted for
+a non-empty source. A source failure or a declared-length mismatch ends this stream with a typed
+outcome and a reset. -/
+private partial def sendSource (mux : Multiplexer) (handle : StreamHandle)
+    (reader : Http.BodyReader) (declared : Option Nat) (sent : Nat)
+    (observation : Http.BodyRead) : IO Unit := do
+  match observation with
+  | .error detail =>
+    abortUpload mux handle
+      (.unsupportedRequest s!"the request body source failed: {detail}")
+  | .end =>
+    match declaredLengthFailure? declared sent with
+    | some detail => abortUpload mux handle (.unsupportedRequest detail)
+    | none => do
+      let _ ← sendBody mux handle ByteArray.empty true
+      pure ()
+  | .piece bytes =>
+    if bytes.isEmpty then
+      sendSource mux handle reader declared sent (← reader.next)
+    else
+      match ← reader.next with
+      | .error detail =>
+        abortUpload mux handle
+          (.unsupportedRequest s!"the request body source failed: {detail}")
+      | .end =>
+        match declaredLengthFailure? declared (sent + bytes.size) with
+        | some detail => abortUpload mux handle (.unsupportedRequest detail)
+        | none => do
+          let _ ← sendBody mux handle bytes true
+          pure ()
+      | .piece next =>
+        if ← sendBody mux handle bytes false then
+          sendSource mux handle reader declared (sent + bytes.size) (.piece next)
+        else
+          pure ()
+
+/-- Send a request's body, opening a fresh cursor when the request carries a source. -/
+private def bodySender (mux : Multiplexer) (handle : StreamHandle)
+    (request : Http.Request) : IO Unit := do
+  match request.bodySource with
+  | some source =>
+    let reader ← source.openReader
+    sendSource mux handle reader source.length 0 (← reader.next)
+  | none =>
+    let _ ← sendBody mux handle request.body true
+    pure ()
+
+/-- The body sender task's boundary: an exception from the caller's source still ends this stream
+with a typed outcome instead of leaving its handle waiting forever. -/
+private def bodySenderGuarded (mux : Multiplexer) (handle : StreamHandle)
+    (request : Http.Request) : IO Unit := do
+  try
+    bodySender mux handle request
+  catch error =>
+    abortUpload mux handle
+      (.unsupportedRequest s!"the request body sender failed: {toString error}")
+
+/-- Submit one request on `mux` and return its `StreamHandle`. The request HEADERS frame is
+written in the same critical section that allocates the next odd stream identifier, so the
+identifiers appear on the wire in increasing order. A request with no body ends its stream in the
+HEADERS frame; a request carrying whole-body bytes or a body source opens its stream and then
+sends the body as flow-controlled DATA from a separate task. A request that carries both body
+forms is refused with `ExchangeError.unsupportedRequest` before anything is allocated or written.
+A closed connection refuses the request with `ExchangeError.transport .closed`, and an exhausted
+identifier space or an oversized header block is refused with
+`ExchangeError.unsupportedRequest`. A carrier write that throws is reported as
+`ExchangeError.transport (.writeFailed detail)`, and the connection is closed for every handle
+already open. -/
 def submit (mux : Multiplexer) (request : Http.Request) :
     IO (Except ExchangeError StreamHandle) := do
-  match refuseBody request "the multiplexed route sends no request body" with
-  | .error error => pure (.error error)
-  | .ok () =>
+  match request.bodyConflict? with
+  | some detail => pure (.error (.unsupportedRequest detail))
+  | none =>
     match validateRequestTarget request with
     | .error error => pure (.error error)
     | .ok () =>
+      let hasBody := request.bodySource.isSome || !request.body.isEmpty
       let block :=
         (Codec.Hpack.encodeHeaderList (requestFields request)
           Codec.Hpack.DynamicTable.empty .withoutIndexing false).1
       let completion ← Completion.new
-      mux.state.atomically do
+      let submitted : Except ExchangeError StreamHandle × Bool ← mux.state.atomically do
         let state ← get
         if state.closed then
-          return .error (.transport .closed)
+          return (.error (.transport .closed), false)
         else if state.nextStreamId > Codec.maxStreamId.toNat then
-          return .error (.unsupportedRequest
-            "the connection has no unused client stream identifiers left")
+          return (.error (.unsupportedRequest
+            "the connection has no unused client stream identifiers left"), false)
         else if block.size > state.serverMaxFrameSize then
           let detail :=
             s!"the request header block is {block.size} octets, above the server's "
               ++ s!"{state.serverMaxFrameSize}-octet frame limit"
-          return .error (.unsupportedRequest detail)
+          return (.error (.unsupportedRequest detail), false)
         else
           let id := UInt32.ofNat state.nextStreamId
           let frame : Codec.Frame :=
             { frameType := .headers
-              flags := Codec.Flags.union Codec.Flags.endStream Codec.Flags.endHeaders
+              flags :=
+                if hasBody then Codec.Flags.endHeaders
+                else Codec.Flags.union Codec.Flags.endStream Codec.Flags.endHeaders
               streamId := id
               payload := block }
           set { state with
                   nextStreamId := state.nextStreamId + 2
-                  streams := state.streams.push (id, { completion := completion }) }
+                  streams := state.streams.push (id,
+                    { completion := completion
+                      sendWindow := Int.ofNat state.serverInitialWindowSize }) }
           match Codec.encode frame state.serverMaxFrameSize with
           | .error error =>
             let detail :=
@@ -772,15 +1158,28 @@ def submit (mux : Multiplexer) (request : Http.Request) :
             let (state, retired) := failAll (← get) (.unsupportedRequest detail)
             publish retired
             set state
-            return .error (.unsupportedRequest detail)
+            return (.error (.unsupportedRequest detail), true)
           | .ok bytes =>
             match ← writeCarrier mux bytes with
             | .error error =>
               let (state, retired) := failAll (← get) (.transport error)
               publish retired
               set state
-              return .error (.transport error)
-            | .ok () => return .ok { streamId := id, completion, mux }
+              return (.error (.transport error), true)
+            | .ok () => return (.ok { streamId := id, completion, mux }, false)
+      -- The failure transition closed the connection and published every handle's outcome. Wake
+      -- senders parked on zero credit after it is installed so each rechecks the closed
+      -- connection and returns instead of waiting for credit that will never arrive.
+      if submitted.2 then
+        mux.sendReady.notifyAll
+      else
+        pure ()
+      match submitted.1 with
+      | .error error => pure (.error error)
+      | .ok handle =>
+        if hasBody then
+          let _ ← IO.asTask (bodySenderGuarded mux handle request)
+        pure (.ok handle)
 
 end Multiplexer
 

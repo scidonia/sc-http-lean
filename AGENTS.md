@@ -89,6 +89,26 @@ zero.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build http-h2-check && lake exe http-h2-check'
   ```
+- Interleaved shared-window uploads over the HTTP/2 multiplexer. The check compiles the tracked
+  `fixtures/h2/h2-peer.c` peer into a temporary directory for its `mux-interleaved-upload` mode,
+  binds only `127.0.0.1` on an ephemeral port, and uses no public network. Two gated `BodySource`s
+  of 70,000 and 4,096 octets are submitted on separate streams; both public handles must return
+  status 200 with body `ok`, which the peer sends only after validating each DATA frame's stream,
+  body bytes, connection and stream credit, frame size, and END_STREAM position. The check then
+  kills and reaps the peer instead of waiting on its exit:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/h2/InterleavedUploadCheck.lean
+  ```
+- SETTINGS send-window overflow over the HTTP/2 multiplexer. The check drives the public
+  `Http.H2.Multiplexer` over a deterministic in-memory carrier whose first read carries the
+  peer's `SETTINGS` with `INITIAL_WINDOW_SIZE=0`; it submits two bodyless requests, then hands the
+  reader a valid stream-1 `WINDOW_UPDATE` with the 31-bit maximum increment, a valid `SETTINGS`
+  frame changing `INITIAL_WINDOW_SIZE` from 0 to 1, and EOF. Both active handles must report the
+  typed connection-level `StreamError.protocol (.flowControl _)`; success, a stream reset, and
+  the transport-closed outcome all fail. The check uses no socket, peer binary, or public network:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/h2/InitialWindowOverflowContract.lean
+  ```
 - The `http-contract` executable declared in the root `lakefile.lean` (root module `Main`,
   `srcDir := "tests/suite"`) is not the suite entry point: the root package does not depend on
   the adapter packages, so that target cannot link them. The suite is the `http-suite` executable

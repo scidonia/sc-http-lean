@@ -75,6 +75,9 @@ inductive ProtocolError where
   | invalidFramePayload (frameType : Codec.FrameType) (length : Nat)
   /-- A trailing HEADERS block did not carry `END_STREAM`. -/
   | trailersWithoutEndStream
+  /-- The peer's flow-control accounting was invalid: a zero `WINDOW_UPDATE` increment or a
+  window that overflowed the protocol's 31-bit limit. -/
+  | flowControl (detail : String)
   /-- The exchange read more frames than it is willing to read for one response. -/
   | tooManyFrames (limit : Nat)
   /-- The peer reset stream 1 with this error code (RFC 9113 §7). -/

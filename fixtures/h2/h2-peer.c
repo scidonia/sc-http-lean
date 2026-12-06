@@ -30,6 +30,26 @@
  *                            client's deadline RST_STREAM for the first stream; finish the second
  *                            stream after a late DATA frame for the reset stream
  *   mux-single               one request HEADERS, then a complete 200 response
+ *   zero-window-upload       initial SETTINGS advertise INITIAL_WINDOW_SIZE 0; after the first
+ *                            request HEADERS the peer sends a PING, rejects DATA until both the
+ *                            PING acknowledgement and a second bodyless request HEADERS arrive,
+ *                            then grants stream credit in 20,000-octet WINDOW_UPDATE steps,
+ *                            adding the next step only when the current one is consumed; the
+ *                            connection credit uses the protocol-default 65,535 octets
+ *   mux-receive-window       one request HEADERS, then a 200 head and 70,000 wire DATA octets:
+ *                            exactly the initial 65,535-octet connection and stream credit in
+ *                            four frames (the first padded), a PING, then the final 4,465
+ *                            octets only after the client returned enough stream and connection
+ *                            credit before the PING acknowledgement; the application body is
+ *                            69,992 indexed octets
+ *   mux-interleaved-upload   two request HEADERS, then the two request bodies under the shared
+ *                            connection credit: stream 1 carries 70,000 indexed octets (octet i
+ *                            is i % 251) and stream 3 carries a distinct 4,096 indexed octets
+ *                            (octet i is (i + 128) % 251); after the protocol-default
+ *                            65,535-octet connection credit is spent, stream-0 WINDOW_UPDATEs
+ *                            return it in 1,024-octet increments, and each stream is replenished
+ *                            the same way only when its own credit is spent; both streams are
+ *                            answered 200 after their bodies end
  *   settings-omit-max-frame  initial SETTINGS advertising MAX_FRAME_SIZE 32,768, then a later
  *                            SETTINGS that omits it after the first acknowledgement; the first
  *                            response follows the update's acknowledgement, and the second
@@ -78,6 +98,7 @@ enum {
   FRAME_SETTINGS = 0x4,
   FRAME_PING = 0x6,
   FRAME_GOAWAY = 0x7,
+  FRAME_WINDOW_UPDATE = 0x8,
   FRAME_CONTINUATION = 0x9
 };
 
@@ -322,6 +343,287 @@ static int send_server_settings(int fd, int enable_push) {
 
 static int send_ack(int fd) {
   return send_frame(fd, FRAME_SETTINGS, FLAG_ACK, 0, NULL, 0);
+}
+
+/* Send one WINDOW_UPDATE for `stream_id`, granting `increment` octets of send credit. */
+static int send_window_update(int fd, uint32_t stream_id, uint32_t increment) {
+  unsigned char payload[4] = {
+    (unsigned char)((increment >> 24) & 0x7fu),
+    (unsigned char)((increment >> 16) & 0xffu),
+    (unsigned char)((increment >> 8) & 0xffu),
+    (unsigned char)(increment & 0xffu)
+  };
+  return send_frame(fd, FRAME_WINDOW_UPDATE, 0, stream_id, payload, sizeof payload);
+}
+
+/* Wait for the PING acknowledgement and second request HEADERS before granting
+ * stream credit, rejecting any DATA received before both markers. These are
+ * reader/control-progress evidence only; they do not establish whether the
+ * body sender has run or parked. The ordered Carrier trace checks that no
+ * stream-1 DATA write precedes WINDOW_UPDATE. No clock is involved. */
+static int await_upload_barrier(int fd, uint32_t first_id, uint32_t *second_id) {
+  int saw_ping_ack = 0;
+  int saw_second = 0;
+  for (int index = 0; index < 128 && !(saw_ping_ack && saw_second); index++) {
+    unsigned char header[9];
+    unsigned char *payload = NULL;
+    if (read_frame(fd, header, &payload) != 0)
+      return -1;
+    unsigned type = header[3];
+    unsigned flags = header[4];
+    uint32_t stream = frame_stream_id(header);
+    free(payload);
+    if (type == FRAME_DATA)
+      return -1;
+    if (type == FRAME_PING && (flags & FLAG_ACK))
+      saw_ping_ack = 1;
+    else if (type == FRAME_HEADERS && stream != first_id) {
+      *second_id = stream;
+      saw_second = 1;
+    }
+  }
+  return saw_ping_ack && saw_second ? 0 : -1;
+}
+
+/* Read the request body on `stream_id`, accounting every DATA payload against the then-outstanding
+ * stream credit, the connection send window, and the peer's 16,384-octet frame limit. The caller
+ * has already granted one `increment`-octet stream window, and the peer grants the next increment
+ * only once the current one has been consumed, so a frame above the outstanding credit is an
+ * overrun. The frame payload must be the deterministic 70,000-octet indexed body, and END_STREAM
+ * must fall on the frame that completes it. Consumed connection credit is returned with connection
+ * WINDOW_UPDATEs, so the protocol's default 65,535-octet window is not a ceiling. Any legal DATA
+ * segmentation is accepted; no frame count or frame size is expected. No clock is involved. */
+static int read_upload_frames(int fd, uint32_t stream_id, uint32_t increment) {
+  enum { BODY_SIZE = 70000, FRAME_LIMIT = 16384, CONNECTION_WINDOW = 65535 };
+  uint32_t stream_credit = increment;
+  uint32_t connection_credit = CONNECTION_WINDOW;
+  size_t received = 0;
+  for (int index = 0; index < 8192; index++) {
+    unsigned char header[9];
+    unsigned char *payload = NULL;
+    if (read_frame(fd, header, &payload) != 0)
+      return -1;
+    unsigned type = header[3];
+    unsigned flags = header[4];
+    size_t length = ((size_t)header[0] << 16) | ((size_t)header[1] << 8) | (size_t)header[2];
+    uint32_t stream = frame_stream_id(header);
+    int invalid = 0;
+    if (type == FRAME_DATA) {
+      if (stream != stream_id || length > FRAME_LIMIT ||
+          length > stream_credit || length > connection_credit ||
+          received + length > BODY_SIZE) {
+        invalid = 1;
+      } else {
+        for (size_t octet = 0; octet < length; octet++) {
+          if (payload[octet] != (unsigned char)((received + octet) % 251)) {
+            invalid = 1;
+            break;
+          }
+        }
+      }
+    }
+    if (!invalid && type == FRAME_DATA) {
+      received += length;
+      stream_credit -= (uint32_t)length;
+      connection_credit -= (uint32_t)length;
+      if (flags & FLAG_END_STREAM) {
+        free(payload);
+        return received == BODY_SIZE ? 0 : -1;
+      }
+      /* Return the consumed connection credit, then grant the next stream step only after the
+       * current one has been fully spent. */
+      if (length > 0) {
+        if (send_window_update(fd, 0, (uint32_t)length) != 0) {
+          free(payload);
+          return -1;
+        }
+        connection_credit += (uint32_t)length;
+      }
+      if (length > 0 && stream_credit == 0) {
+        if (send_window_update(fd, stream_id, increment) != 0) {
+          free(payload);
+          return -1;
+        }
+        stream_credit += increment;
+      }
+    }
+    free(payload);
+    if (invalid)
+      return -1;
+  }
+  return -1;
+}
+
+/* Send one DATA frame on `stream_id` whose wire payload is exactly `wire_length` octets and whose
+ * application octets continue the deterministic indexed body from `*index` (octet i is i % 251).
+ * A padded frame carries the PADDED flag, a one-octet pad length of 7 and seven padding octets,
+ * which the receiver must charge to flow control but strip from the application body. */
+static int send_indexed_data(int fd, uint32_t stream_id, unsigned flags, size_t wire_length,
+                             int padded, size_t *index) {
+  unsigned char *payload = malloc(wire_length == 0 ? 1 : wire_length);
+  if (payload == NULL)
+    return -1;
+  size_t app_length = padded ? wire_length - 8 : wire_length;
+  size_t used = 0;
+  if (padded)
+    payload[used++] = 7;
+  for (size_t octet = 0; octet < app_length; octet++)
+    payload[used + octet] = (unsigned char)((*index + octet) % 251);
+  *index += app_length;
+  used += app_length;
+  if (padded)
+    for (int pad = 0; pad < 7; pad++)
+      payload[used++] = 0;
+  int result = send_frame(fd, FRAME_DATA, flags, stream_id, payload, wire_length);
+  free(payload);
+  return result;
+}
+
+/* Read client frames until the PING acknowledgement arrives, summing the WINDOW_UPDATE credit the
+ * client returned for `stream_id` and for stream 0 before that acknowledgement. No clock is
+ * involved; a bounded frame count ends the wait. */
+static int await_update_barrier(int fd, uint32_t stream_id, size_t *stream_credit,
+                                size_t *connection_credit) {
+  for (int index = 0; index < 512; index++) {
+    unsigned char header[9];
+    unsigned char *payload = NULL;
+    if (read_frame(fd, header, &payload) != 0)
+      return -1;
+    unsigned type = header[3];
+    unsigned flags = header[4];
+    size_t length = ((size_t)header[0] << 16) | ((size_t)header[1] << 8) | (size_t)header[2];
+    uint32_t stream = frame_stream_id(header);
+    if (type == FRAME_PING && (flags & FLAG_ACK)) {
+      free(payload);
+      return 0;
+    }
+    if (type == FRAME_WINDOW_UPDATE) {
+      uint32_t increment;
+      if (length != 4) {
+        free(payload);
+        return -1;
+      }
+      increment = ((uint32_t)(payload[0] & 0x7fu) << 24) |
+                  ((uint32_t)payload[1] << 16) |
+                  ((uint32_t)payload[2] << 8) | (uint32_t)payload[3];
+      if (stream == stream_id)
+        *stream_credit += increment;
+      else if (stream == 0)
+        *connection_credit += increment;
+    }
+    free(payload);
+  }
+  return -1;
+}
+
+/* A complete valid response on one stream: `:status 200` followed by a body that ends it. */
+static int send_ok_response_on(int fd, uint32_t stream_id) {
+  static const unsigned char status_ok[] = {0x88};
+  if (send_frame(fd, FRAME_HEADERS, FLAG_END_HEADERS, stream_id,
+                 status_ok, sizeof status_ok) != 0)
+    return -1;
+  return send_frame(fd, FRAME_DATA, FLAG_END_STREAM, stream_id,
+                    (const unsigned char *)"ok", 2);
+}
+
+/* Read the two interleaved request bodies of `mux-interleaved-upload` and answer each stream once
+ * both have ended. Stream 1 carries `LARGE_BODY` indexed octets whose octet i is i % 251, and
+ * stream 3 carries `SMALL_BODY` indexed octets whose octet i is (i + 128) % 251. The connection
+ * send window starts at the protocol default 65,535 octets and each stream window at the same
+ * default. Every DATA payload is charged against the then-outstanding connection credit, its own
+ * stream's credit, and the default 16,384-octet frame limit before its bytes are compared with
+ * that stream's indexed body. Once the connection credit is spent the peer returns it in
+ * 1,024-octet stream-0 increments, and it returns a stream's credit in the same step only when
+ * that stream's credit is spent; each increment is sent only after the previous one has been
+ * consumed. END_STREAM must fall exactly on the frame that completes a body. Any DATA
+ * segmentation and any arrival order across the two streams is accepted. No clock is involved. */
+static int read_interleaved_uploads(int fd) {
+  enum {
+    LARGE_BODY = 70000,
+    SMALL_BODY = 4096,
+    FRAME_LIMIT = 16384,
+    INITIAL_WINDOW = 65535,
+    CREDIT_STEP = 1024
+  };
+  const uint32_t stream_ids[2] = {1, 3};
+  const size_t expected[2] = {LARGE_BODY, SMALL_BODY};
+  const unsigned pattern_shift[2] = {0, 128};
+  size_t received[2] = {0, 0};
+  uint32_t stream_credit[2] = {INITIAL_WINDOW, INITIAL_WINDOW};
+  uint32_t connection_credit = INITIAL_WINDOW;
+  int ended[2] = {0, 0};
+  int completed = 0;
+  for (int index = 0; index < 8192 && completed < 2; index++) {
+    unsigned char header[9];
+    unsigned char *payload = NULL;
+    if (read_frame(fd, header, &payload) != 0)
+      return -1;
+    unsigned type = header[3];
+    unsigned flags = header[4];
+    size_t length = ((size_t)header[0] << 16) | ((size_t)header[1] << 8) |
+                    (size_t)header[2];
+    uint32_t stream = frame_stream_id(header);
+    int slot = stream == stream_ids[0] ? 0 : stream == stream_ids[1] ? 1 : -1;
+    int invalid = 0;
+    if (type == FRAME_DATA) {
+      if (slot < 0 || ended[slot] || length > FRAME_LIMIT ||
+          length > stream_credit[slot] || length > connection_credit ||
+          received[slot] + length > expected[slot]) {
+        invalid = 1;
+      } else {
+        for (size_t octet = 0; octet < length; octet++) {
+          if (payload[octet] !=
+              (unsigned char)((received[slot] + octet + pattern_shift[slot]) % 251)) {
+            invalid = 1;
+            break;
+          }
+        }
+      }
+    }
+    if (type == FRAME_DATA && invalid) {
+      free(payload);
+      return -1;
+    }
+    if (type != FRAME_DATA) {
+      free(payload);
+      continue;
+    }
+    received[slot] += length;
+    stream_credit[slot] -= (uint32_t)length;
+    connection_credit -= (uint32_t)length;
+    int ends = (flags & FLAG_END_STREAM) != 0;
+    if (received[slot] == expected[slot]) {
+      if (!ends) {
+        free(payload);
+        return -1;
+      }
+      ended[slot] = 1;
+      completed++;
+    } else if (ends) {
+      free(payload);
+      return -1;
+    }
+    free(payload);
+    if (completed == 2)
+      break;
+    if (connection_credit == 0) {
+      if (send_window_update(fd, 0, CREDIT_STEP) != 0)
+        return -1;
+      connection_credit += CREDIT_STEP;
+    }
+    if (!ended[slot] && stream_credit[slot] == 0) {
+      if (send_window_update(fd, stream_ids[slot], CREDIT_STEP) != 0)
+        return -1;
+      stream_credit[slot] += CREDIT_STEP;
+    }
+  }
+  if (completed != 2)
+    return -1;
+  if (send_ok_response_on(fd, stream_ids[0]) != 0)
+    return -1;
+  if (send_ok_response_on(fd, stream_ids[1]) != 0)
+    return -1;
+  return 0;
 }
 
 /* A complete valid response: `:status 200` followed by a body that ends the stream. */
@@ -739,6 +1041,66 @@ static int serve_mode(int fd, const char *mode) {
     return 0;
   }
 
+  if (strcmp(mode, "zero-window-upload") == 0) {
+    /* Advertise INITIAL_WINDOW_SIZE 0 and a 16,384-octet MAX_FRAME_SIZE, so the body sender starts
+     * with no stream credit and a bounded frame. The caller submits the body request first and a
+     * second, bodyless request on another stream while the sender has no credit; the peer rejects
+     * any DATA until both the reader's PING acknowledgement and that second request HEADERS have
+     * arrived. Only then does it grant stream credit in 20,000-octet steps, adding the next step
+     * when the current one has been consumed, and it accounts the connection window from the
+     * protocol default 65,535. No clock or elapsed-time check is involved. */
+    static const unsigned char upload_settings[] = {
+      0x00, 0x04, 0x00, 0x00, 0x00, 0x00,  /* INITIAL_WINDOW_SIZE 0 */
+      0x00, 0x05, 0x00, 0x00, 0x40, 0x00   /* MAX_FRAME_SIZE 16,384 */
+    };
+    static const unsigned char ping_payload[] = {
+      'z', 'e', 'r', 'o', 'w', 'i', 'n', 'd'
+    };
+    enum { UPLOAD_CREDIT = 20000 };
+    uint32_t first_id = 0;
+    uint32_t second_id = 0;
+    if (send_frame(fd, FRAME_SETTINGS, 0, 0, upload_settings,
+                   sizeof upload_settings) != 0)
+      return -1;
+    if (read_request_ids(fd, &first_id, 1) != 0)
+      return -1;
+    if (first_id == 0)
+      return -1;
+    if (send_frame(fd, FRAME_PING, 0, 0, ping_payload, sizeof ping_payload) != 0)
+      return -1;
+    if (await_upload_barrier(fd, first_id, &second_id) != 0)
+      return -1;
+    if (second_id == 0 || second_id == first_id)
+      return -1;
+    if (send_window_update(fd, first_id, UPLOAD_CREDIT) != 0)
+      return -1;
+    if (read_upload_frames(fd, first_id, UPLOAD_CREDIT) != 0)
+      return -1;
+    if (send_ok_response_on(fd, second_id) != 0)
+      return -1;
+    if (send_ok_response_on(fd, first_id) != 0)
+      return -1;
+    drain(fd);
+    return 0;
+  }
+
+  if (strcmp(mode, "mux-interleaved-upload") == 0) {
+    /* Both request HEADERS arrive before any body byte, because the caller releases its body
+     * sources only after both submissions returned. The peer answers each stream only after both
+     * request bodies have ended, so a response never depends on which sender ran first. */
+    uint32_t ids[2] = {0, 0};
+    if (send_server_settings(fd, 0) != 0)
+      return -1;
+    if (read_request_ids(fd, ids, 2) != 0)
+      return -1;
+    if (!((ids[0] == 1 && ids[1] == 3) || (ids[0] == 3 && ids[1] == 1)))
+      return -1;
+    if (read_interleaved_uploads(fd) != 0)
+      return -1;
+    drain(fd);
+    return 0;
+  }
+
   if (strcmp(mode, "unexpected-settings-ack") == 0) {
     if (send_ack(fd) != 0)
       return -1;
@@ -771,6 +1133,55 @@ static int serve_mode(int fd, const char *mode) {
     return -1;
   if (await_request(fd) != 0)
     return -1;
+
+  if (strcmp(mode, "mux-receive-window") == 0) {
+    /* A 200 head, then exactly the protocol-default 65,535 octets of connection and stream
+     * receive credit across four DATA frames. The first frame is padded (a one-octet pad length
+     * and seven padding octets), so the four frames carry 65,527 application octets. The peer
+     * then sends a PING and reads the client's frames through its acknowledgement, summing the
+     * stream and connection WINDOW_UPDATE credit returned before it. Only when both windows have
+     * at least the final frame's 4,465 octets does it send that frame, ending the stream;
+     * otherwise it resets the stream. The resulting body is 69,992 indexed octets. No clock is
+     * involved. */
+    enum { FIRST_WINDOW = 65535, FINAL_DATA = 4465 };
+    static const unsigned char head_ok[] = {0x88};
+    static const unsigned char ping_payload[] = {
+      'r', 'e', 'c', 'v', 'w', 'n', 'd', 'w'
+    };
+    uint32_t stream_id = 1;
+    size_t index = 0;
+    size_t stream_credit = 0;
+    size_t connection_credit = 0;
+    if (send_frame(fd, FRAME_HEADERS, FLAG_END_HEADERS, stream_id,
+                   head_ok, sizeof head_ok) != 0)
+      return -1;
+    if (send_indexed_data(fd, stream_id, FLAG_PADDED, 16384, 1, &index) != 0)
+      return -1;
+    if (send_indexed_data(fd, stream_id, 0, 16384, 0, &index) != 0)
+      return -1;
+    if (send_indexed_data(fd, stream_id, 0, 16384, 0, &index) != 0)
+      return -1;
+    if (send_indexed_data(fd, stream_id, 0, 16383, 0, &index) != 0)
+      return -1;
+    if (index != (size_t)(FIRST_WINDOW - 8))
+      return -1;
+    if (send_frame(fd, FRAME_PING, 0, 0, ping_payload, sizeof ping_payload) != 0)
+      return -1;
+    if (await_update_barrier(fd, stream_id, &stream_credit, &connection_credit) != 0)
+      return -1;
+    if (stream_credit >= FINAL_DATA && connection_credit >= FINAL_DATA) {
+      if (send_indexed_data(fd, stream_id, FLAG_END_STREAM, FINAL_DATA, 0, &index) != 0)
+        return -1;
+      if (index != (size_t)(FIRST_WINDOW - 8 + FINAL_DATA))
+        return -1;
+    } else {
+      static const unsigned char reset[] = {0x00, 0x00, 0x00, 0x08};
+      if (send_frame(fd, FRAME_RST_STREAM, 0, stream_id, reset, sizeof reset) != 0)
+        return -1;
+    }
+    drain(fd);
+    return 0;
+  }
 
   if (strcmp(mode, "healthy") == 0) {
     if (send_valid_response(fd) != 0)

@@ -37,27 +37,56 @@
   one handle and serialize an RST_STREAM carrying its identifier; they do not close the
   connection or change another handle's outcome. The deadline signal is a caller-delivered value,
   not a timer: it does not interrupt an already-blocked `Carrier.read`, and no elapsed-time or
-  preemption behavior is promised. Requests on the multiplexed route are bodyless in this
-  delivery: a body is refused with the typed unsupported-request outcome and no request DATA is
-  emitted. `Http/H2/Multiplexer.lean` states the reader's frame and payload bounds.
+  preemption behavior is promised. A request on the multiplexed route may carry its existing
+  whole-body `Request.body` or its incremental `Request.bodySource`, but not both: two body forms
+  are refused with the typed unsupported-request outcome before any stream identifier is
+  allocated. The whole body, or the source's pieces as the source yields them, is emitted as
+  request DATA from a separate task. `Http/H2/Multiplexer.lean` states the reader's frame and
+  payload bounds.
 
   Refusals are typed and belong to the layer that produced them: `ExchangeError.transport` (or
   `StreamError.transport`) for the caller's carrier, the `protocol` family for the peer's HTTP/2
   behavior (frame structure, SETTINGS, an unexpected frame, RST_STREAM with its error code,
   GOAWAY with its error code and last-stream identifier), the `hpack` family for an unreadable
-  header block, and the `unsupportedRequest` family for a request a bodyless route cannot send.
+  header block, and the `unsupportedRequest` family for a request the route cannot frame,
+  including a body on the one-shot route or two body forms on the multiplexed one.
 
-  Neither route promises general flow control: no `WINDOW_UPDATE` is sent, and the client's
-  SETTINGS leave the protocol's window defaults in force. A response's DATA is accumulated until
-  its stream ends, with no incremental body surface and no body-size negotiation. The one-shot
-  reader is bounded: one response may occupy at most 1,024 frames, and each inbound frame is read
-  with a 16,384-octet payload limit (`Codec.defaultMaxFrameSize`), so one response's aggregate
-  frame payload is bounded by 16,777,216 octets (16 MiB); a frame for any stream other than 1 is
-  a protocol refusal. The multiplexer applies the same per-frame limit and a per-response frame
-  bound to each stream it opened; its reader treats a frame for a stream it never opened, and a
-  framing or compression violation, as a connection-level refusal that closes the connection and
-  gives every open handle the typed connection-level failure. Only the multiplexer demultiplexes
-  more than one stream; `exchange` remains a one-shot stream-1 exchange.
+  The two routes make different flow-control promises. The one-shot `exchange` applies no flow
+  control of its own: it sends no `WINDOW_UPDATE`, and the client's SETTINGS leave the protocol's
+  window defaults in force, so the route promises no general flow-control behavior. The
+  multiplexed route obeys the peer's send windows and replenishes its own receive credit. Its
+  connection send window starts at the protocol default of 65,535 octets, and each stream's send
+  window starts from the peer's `SETTINGS_INITIAL_WINDOW_SIZE` (65,535 unless the peer changes
+  it); a later `INITIAL_WINDOW_SIZE` adjusts every open stream's send window by the difference.
+  A delta that would take an active stream's send window above the 31-bit maximum is a
+  connection-level `ProtocolError.flowControl` error: the changed setting is not committed and
+  every active handle receives that typed failure. A stream-0 `WINDOW_UPDATE` adds connection
+  credit and a nonzero stream identifier's `WINDOW_UPDATE` adds that stream's credit. Each
+  request DATA frame carries at most the smallest of the remaining connection credit, that
+  stream's credit, and the peer's `SETTINGS_MAX_FRAME_SIZE`, and its octets debit both windows.
+  When the available credit is not positive, that stream's sender waits on a condition the
+  connection's reader can signal, with the state lock released, so the one reader stays free to
+  process SETTINGS and `WINDOW_UPDATE`. A local connection write failure that closes the
+  multiplexer wakes a sender parked on zero credit, so it rechecks the closed connection and
+  terminates instead of waiting forever.
+  The client advertises no `INITIAL_WINDOW_SIZE`, so both receive windows start at 65,535 octets.
+  The reader charges each received DATA frame's full wire payload, including padding, at the
+  connection and stream levels, and returns that credit with matching stream and connection
+  `WINDOW_UPDATE` frames as it consumes the frame; DATA that arrives for an already-retired
+  stream returns only connection credit. A response's DATA is accumulated until its stream ends,
+  with no incremental body surface and no body-size negotiation. The multiplexed route adds no
+  priority scheduling, no server push, and no congestion-control tuning, and it promises no
+  fairness, stream arrival order, or completion order.
+
+  The one-shot reader is bounded: one response may occupy at most 1,024 frames, and each inbound
+  frame is read with a 16,384-octet payload limit (`Codec.defaultMaxFrameSize`), so one
+  response's aggregate frame payload is bounded by 16,777,216 octets (16 MiB); a frame for any
+  stream other than 1 is a protocol refusal. The multiplexer applies the same per-frame limit and
+  a per-response frame bound to each stream it opened; its reader treats a frame for a stream it
+  never opened, and a framing or compression violation, as a connection-level refusal that closes
+  the connection and gives every open handle the typed connection-level failure. Only the
+  multiplexer demultiplexes more than one stream; `exchange` remains a one-shot stream-1
+  exchange.
 -/
 import Http.H2.Codec
 import Http.H2.Exchange

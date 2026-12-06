@@ -32,6 +32,10 @@
                              RST_STREAM, then a late DATA frame for the first stream and the
                              second stream's END_STREAM DATA
     mux-single               one request HEADERS, then a complete 200 response
+    mux-receive-window       one request HEADERS, then a 200 head and 70,000 wire DATA octets:
+                             the first padded, 69,992 application octets, with the final 4,465
+                             octets released only after the client returned enough stream and
+                             connection WINDOW_UPDATE credit before its PING acknowledgement
     settings-omit-max-frame  initial SETTINGS advertising MAX_FRAME_SIZE 32,768, then a later
                              SETTINGS omitting it once the first is acknowledged; the first
                              response follows that update's acknowledgement, and the second
@@ -244,6 +248,132 @@ def socketCarrier (client : Std.Async.TCP.Socket.Client)
       catch error =>
         pure (.error (.readFailed (toString error))) }
 
+/-- The direction one frame crossed the caller's `Carrier` boundary. -/
+inductive MuxTraceDirection where
+  | inbound
+  | outbound
+  deriving BEq, Repr
+
+/-- One observation at the caller's `Carrier` boundary: a decoded frame, or a byte span that did
+not decode as a frame. Every observation shares one trace, so the array order is the order the
+boundary observed them. -/
+inductive MuxTraceEvent where
+  | frame (direction : MuxTraceDirection) (frame : Http.H2.Codec.Frame)
+  | undecodable (detail : String)
+
+/-- The frames decoded from the front of a byte span and the octets they occupy. A malformed frame
+is recorded as an `undecodable` event and stops the scan; a trailing incomplete frame is left for
+the next read. -/
+structure TraceScan where
+  events : Array MuxTraceEvent := #[]
+  consumed : Nat := 0
+  failure : Option String := none
+
+/-- Decode every complete frame in `bytes` from `offset`, in order. -/
+partial def scanTraceFrames (bytes : ByteArray) (offset : Nat)
+    (direction : MuxTraceDirection) (scan : TraceScan) : TraceScan :=
+  if offset >= bytes.size then
+    scan
+  else
+    match Http.H2.Codec.decode bytes offset Http.H2.Codec.defaultMaxFrameSize with
+    | .ok (frame, next) =>
+        scanTraceFrames bytes next direction
+          { scan with events := scan.events.push (.frame direction frame), consumed := next }
+    | .error (Http.H2.Codec.FrameError.incompleteHeader) => scan
+    | .error (Http.H2.Codec.FrameError.incompletePayload _ _) => scan
+    | .error error =>
+        { scan with
+          events := scan.events.push (.undecodable
+            s!"the frame at octet {offset} did not decode: {reprStr error}") }
+
+/-- The ordered Carrier's inbound finalization step: a still-buffered partial frame tail is
+recorded as an `undecodable` event, so a trace snapshotted after the multiplexer's handles
+complete cannot silently omit a truncated frame. The truncated-frame control applies this same
+function to its own pending buffer. -/
+def finalizeInboundTail (record : MuxTraceEvent → IO Unit)
+    (pending : Std.Mutex ByteArray) : IO Unit := do
+  let rest ← pending.atomically do get
+  if !rest.isEmpty then
+    record (.undecodable
+      s!"a partial inbound frame of {rest.size} octets remained buffered")
+
+/-- The caller's ordered Carrier and its inbound finalization step. `finalizeInbound` records a
+still-buffered partial inbound frame as an `undecodable` event, so a trace snapshotted after the
+multiplexer's handles complete cannot silently omit a truncated frame tail. -/
+structure OrderedCarrier where
+  carrier : Http.H2.Carrier
+  finalizeInbound : IO Unit
+
+/-- The caller's `Carrier` over one loopback socket, with every complete frame recorded in one
+ordered trace at the boundary: an outbound frame at `write` entry before its octets are forwarded,
+and an inbound frame once its last octet has arrived but before any of them are handed to the
+reader. Inbound chunks are buffered until they form a complete frame, so the reader's own chunk
+boundary is preserved. The pending tail is guarded by a mutex, so `finalizeInbound` observes the
+same buffer the reader filled without a sleep or elapsed-time assumption. -/
+def orderedSocketCarrier (client : Std.Async.TCP.Socket.Client)
+    (trace : IO.Ref (Array MuxTraceEvent)) : IO OrderedCarrier := do
+  let ready ← IO.mkRef (ByteArray.empty : ByteArray)
+  let pending ← Std.Mutex.new (ByteArray.empty : ByteArray)
+  let traceLock ← Std.Mutex.new ()
+  let record : MuxTraceEvent → IO Unit := fun event =>
+    traceLock.atomically do
+      trace.modify fun events => events.push event
+  let recordAll (events : Array MuxTraceEvent) : IO Unit := do
+    for event in events do
+      record event
+  let finalizeInbound : IO Unit := finalizeInboundTail record pending
+  let carrier : Http.H2.Carrier := {
+    write := fun bytes => do
+      let skip :=
+        if bytes.size >= clientPreface.size
+            && bytes.extract 0 clientPreface.size == clientPreface then
+          clientPreface.size
+        else
+          0
+      let scan := scanTraceFrames bytes skip .outbound {}
+      recordAll scan.events
+      try
+        Std.Async.Async.block (Std.Async.TCP.Socket.Client.send client bytes)
+        pure (.ok ())
+      catch error =>
+        pure (.error (.writeFailed (toString error)))
+    read := fun count => do
+      try
+        let mut out ← ready.get
+        let mut closed := false
+        while out.isEmpty && !closed do
+          match ← Std.Async.Async.block
+              (Std.Async.TCP.Socket.Client.recv? client 65536) with
+          | none => do
+              closed := true
+              let rest ← pending.atomically do
+                let bytes ← get
+                set ByteArray.empty
+                pure bytes
+              if !rest.isEmpty then
+                record (.undecodable
+                  s!"the peer closed with {rest.size} octets of a partial frame")
+          | some chunk => do
+              let (buffered, scan) ← pending.atomically do
+                let bytes := (← get) ++ chunk
+                let scan := scanTraceFrames bytes 0 .inbound {}
+                set (bytes.extract scan.consumed bytes.size)
+                pure (bytes, scan)
+              recordAll scan.events
+              ready.set (buffered.extract 0 scan.consumed)
+              match scan.failure with
+              | some detail => do
+                  pending.atomically do set ByteArray.empty
+                  throw (IO.userError detail)
+              | none => pure ()
+              out ← ready.get
+        let take := min count out.size
+        ready.set (out.extract take out.size)
+        pure (.ok (out.extract 0 take))
+      catch error =>
+        pure (.error (.readFailed (toString error))) }
+  pure { carrier, finalizeInbound }
+
 /-- Open one loopback connection to a peer instance. -/
 def connectTo (port : Nat) : IO Std.Async.TCP.Socket.Client := do
   let client ← Std.Async.TCP.Socket.Client.mk
@@ -410,6 +540,27 @@ def withMuxPeer (build : PeerBuild) (failures : Failures) (mode : String)
         failures.add "the multiplexer connection" (reprStr error)
         pure false
       | .ok mux => body mux captured
+    try
+      Std.Async.Async.block (Std.Async.TCP.Socket.Client.shutdown client)
+    catch _ => pure ()
+    pure ok
+
+/-- Start a multiplexer over one loopback peer with the ordered Carrier, hand it, the trace and the
+inbound finalization step to `body`, and always shut the connection down and stop the peer. A
+handshake refusal is recorded and the peer is stopped without running `body`. -/
+def withOrderedMuxPeer (build : PeerBuild) (failures : Failures) (mode : String)
+    (body : Http.H2.Multiplexer → IO.Ref (Array MuxTraceEvent) → IO Unit → IO Bool) :
+    IO Bool := do
+  withPeer build mode fun port => do
+    let trace ← IO.mkRef (#[] : Array MuxTraceEvent)
+    let client ← connectTo port
+    let ordered ← orderedSocketCarrier client trace
+    let ok ←
+      match ← Http.H2.Multiplexer.new ordered.carrier with
+      | .error error => do
+        failures.add "the multiplexer connection" (reprStr error)
+        pure false
+      | .ok mux => body mux trace ordered.finalizeInbound
     try
       Std.Async.Async.block (Std.Async.TCP.Socket.Client.shutdown client)
     catch _ => pure ()
@@ -1221,38 +1372,239 @@ def multiplexerDeadlineCase (build : PeerBuild) : IO Bool :=
       ok := (← expectBodylessRequests failures (← captured.get)) && ok
       pure ok
 
-/-- C4: a request body is refused on the multiplexed route before any request octet, and a
-bodyless control request on the same route opens its stream, completes, and emits no request
-DATA. -/
+/-- The indices in `events` of the frames matching `direction`, `frameType` and `streamId`. -/
+def traceFrameIndices (events : Array MuxTraceEvent)
+    (direction : MuxTraceDirection) (frameType : Http.H2.Codec.FrameType)
+    (streamId : UInt32) : Array Nat :=
+  let rec go (index : Nat) (rest : List MuxTraceEvent) (acc : Array Nat) : Array Nat :=
+    match rest with
+    | [] => acc
+    | event :: tail =>
+        let acc :=
+          match event with
+          | .frame eventDirection frame =>
+              if eventDirection == direction && frame.frameType == frameType
+                  && frame.streamId == streamId then
+                acc.push index
+              else
+                acc
+          | .undecodable _ => acc
+        go (index + 1) tail acc
+  go 0 events.toList #[]
+
+/-- The frames in `events` that crossed the boundary in `direction`. -/
+def traceFrames (events : Array MuxTraceEvent) (direction : MuxTraceDirection) :
+    Array Http.H2.Codec.Frame :=
+  events.filterMap fun event =>
+    match event with
+    | .frame eventDirection frame =>
+        if eventDirection == direction then some frame else none
+    | .undecodable _ => none
+
+/-- The byte spans a Carrier could not decode. -/
+def traceUndecodableDetails (events : Array MuxTraceEvent) : Array String :=
+  events.filterMap fun event =>
+    match event with
+    | .undecodable detail => some detail
+    | .frame _ _ => none
+
+/-- The increment a WINDOW_UPDATE frame credits, from its four-octet big-endian payload with the
+reserved high bit masked. A payload of any other length, or a zero increment, is not a creditable
+update and yields `none`. -/
+def windowUpdateIncrement? (frame : Http.H2.Codec.Frame) : Option Nat :=
+  if frame.payload.size != 4 then none
+  else
+    let increment := (Http.H2.readUInt32 frame.payload 0 &&& Http.H2.Codec.maxStreamId).toNat
+    if increment == 0 then none else some increment
+
+/-- The truncated-inbound detector's positive control: encode a valid inbound WINDOW_UPDATE, keep
+only its nine-octet header and two of its four payload octets, and hand that span to the same
+inbound scan and finalization step the ordered Carrier uses. A fresh trace must be flagged as
+truncated, while the whole encoded frame scanned the same way stays clean, so the flag depends on
+the missing payload rather than on the frame's value. -/
+def expectTruncatedInboundDetected (failures : Failures) (label : String) : IO Bool := do
+  let frame : Http.H2.Codec.Frame := {
+    frameType := .windowUpdate
+    flags := Http.H2.Codec.Flags.none
+    streamId := 1
+    payload := ByteArray.mk #[0, 0, 0x4e, 0x20] }
+  match Http.H2.Codec.encode frame with
+  | .error error => do
+    failures.add s!"{label}: the truncated-frame control encodes" (reprStr error)
+    pure false
+  | .ok encoded => do
+    let truncatedSpan := encoded.extract 0 (9 + 2)
+    let whole := scanTraceFrames encoded 0 .inbound {}
+    let truncatedScan := scanTraceFrames truncatedSpan 0 .inbound {}
+    let mut ok := true
+    ok := (← failures.eq s!"{label}: the whole control frame decodes" 1
+      whole.events.size) && ok
+    ok := (← failures.eq s!"{label}: the truncated control span decodes no frame" 0
+      truncatedScan.events.size) && ok
+    -- The upload trace's own event source: a fresh trace and its finalization step.
+    let trace ← IO.mkRef (#[] : Array MuxTraceEvent)
+    let lock ← Std.Mutex.new ()
+    let record : MuxTraceEvent → IO Unit := fun event =>
+      lock.atomically do trace.modify fun events => events.push event
+    let pending :=
+      truncatedSpan.extract truncatedScan.consumed truncatedSpan.size
+    finalizeInboundTail record (← Std.Mutex.new pending)
+    let details := traceUndecodableDetails (← trace.get)
+    ok := (← failures.eq s!"{label}: the truncated frame is flagged once" 1
+      details.size) && ok
+    ok := (← failures.true s!"{label}: the flag reports the buffered partial frame"
+      (details.any fun detail => "a partial inbound frame".isPrefixOf detail)) && ok
+    ok := (← failures.true s!"{label}: the whole control frame is not flagged"
+      (traceUndecodableDetails whole.events).isEmpty) && ok
+    pure ok
+
+/-- The deterministic upload body: the octet at index `index` is `index % 251`. -/
+def indexedBody (size : Nat) : ByteArray :=
+  ByteArray.mk (Array.ofFn fun index : Fin size => UInt8.ofNat (index.val % 251))
+
+/-- A `BodySource` that declares `body.size` and yields the body in the given piece sizes. The
+piece boundaries are inputs; they make no claim about how the transport frames its DATA. -/
+def bodySourceFor (body : ByteArray) (pieceSizes : Array Nat) : IO Http.BodySource := do
+  let source : Http.BodySource := {
+    length := some body.size
+    openReader := do
+      let pieceIndex ← IO.mkRef (0 : Nat)
+      let offset ← IO.mkRef (0 : Nat)
+      pure {
+        next := do
+          let index ← pieceIndex.get
+          match pieceSizes[index]? with
+          | some size => do
+              let start ← offset.get
+              pieceIndex.set (index + 1)
+              offset.set (start + size)
+              pure (.piece (body.extract start (start + size)))
+          | none => pure .end } }
+  pure source
+
+/-- The flow-control contract of one upload example: the peer's stream-1 WINDOW_UPDATE was
+observed before every stream-1 DATA write, every request DATA frame is bound to stream 1, the
+concatenated payload equals the submitted body, the body request HEADERS do not end its stream,
+END_STREAM is set on the final DATA frame and on no earlier one, and the second bodyless request
+on stream 3 ends in its HEADERS. A missing positive control or an undecodable span fails too. -/
+def expectFlowControlledUpload (failures : Failures) (label : String)
+    (events : Array MuxTraceEvent) (body : ByteArray) : IO Bool := do
+  let mut ok := true
+  let undecodable := traceUndecodableDetails events
+  ok := (← failures.that s!"{label}: the Carrier trace decoded every frame"
+    (String.intercalate "; " undecodable.toList)
+    undecodable.isEmpty) && ok
+  let updates := traceFrameIndices events .inbound .windowUpdate 1
+  let dataIndices := traceFrameIndices events .outbound .data 1
+  ok := (← failures.true s!"{label}: the peer sent a stream-1 WINDOW_UPDATE"
+    !updates.isEmpty) && ok
+  ok := (← failures.true s!"{label}: the client queued stream-1 DATA"
+    !dataIndices.isEmpty) && ok
+  match updates[0]? with
+  | some firstUpdate =>
+      ok := (← failures.true
+        s!"{label}: the first stream-1 WINDOW_UPDATE precedes every stream-1 DATA write"
+        (dataIndices.all fun index => firstUpdate < index)) && ok
+  | none => pure ()
+  let outbound := traceFrames events .outbound
+  let headers := outbound.filter fun frame =>
+    frame.frameType == .headers && frame.streamId == 1
+  ok := (← failures.eq s!"{label}: the upload request emitted one HEADERS frame"
+    1 headers.size) && ok
+  for frame in headers do
+    ok := (← failures.true s!"{label}: the upload HEADERS do not end the stream"
+      (!Http.H2.Codec.Flags.has frame.flags .endStream)) && ok
+    ok := (← failures.true s!"{label}: the upload HEADERS end the header block"
+      (Http.H2.Codec.Flags.has frame.flags .endHeaders)) && ok
+  let data := outbound.filter fun frame => frame.frameType == .data
+  ok := (← failures.true s!"{label}: every request DATA frame is bound to stream 1"
+    (data.all fun frame => frame.streamId == 1)) && ok
+  let payload := data.foldl (fun acc frame => acc ++ frame.payload) ByteArray.empty
+  ok := (← failures.eqBytes
+    s!"{label}: the DATA payloads concatenate to the submitted body" body payload) && ok
+  ok := (← failures.true s!"{label}: the final DATA frame ends the stream"
+    (match data.back? with
+     | some frame => Http.H2.Codec.Flags.has frame.flags .endStream
+     | none => false)) && ok
+  let earlier :=
+    if data.size == 0 then (#[] : Array Http.H2.Codec.Frame)
+    else data.extract 0 (data.size - 1)
+  ok := (← failures.true s!"{label}: no earlier DATA frame ends the stream"
+    (earlier.all fun frame =>
+      !Http.H2.Codec.Flags.has frame.flags .endStream)) && ok
+  let controlHeaders := outbound.filter fun frame =>
+    frame.frameType == .headers && frame.streamId == 3
+  ok := (← failures.eq s!"{label}: the control request emitted one HEADERS frame"
+    1 controlHeaders.size) && ok
+  for frame in controlHeaders do
+    ok := (← failures.true s!"{label}: the control HEADERS end the stream"
+      (Http.H2.Codec.Flags.has frame.flags .endStream)) && ok
+  pure ok
+
+/-- Run one upload example on a fresh connection to the zero-window peer: submit the body request,
+then a bodyless request on the same connection while the first stream is open, and require both
+handles to complete before checking the ordered trace. A refused submission is recorded and
+returns immediately, so the connection is torn down without awaiting a handle or a peer barrier. -/
+def uploadExample (build : PeerBuild) (failures : Failures) (label : String)
+    (body : ByteArray) (request : IO Http.Request) : IO Bool := do
+  withOrderedMuxPeer build failures "zero-window-upload" fun mux trace finalize => do
+    let mut ok := true
+    -- The ordered trace's truncated-tail detector is positively shown to reject a partial
+    -- inbound frame before either upload assertion can end the example.
+    ok := (← expectTruncatedInboundDetected failures label) && ok
+    match ← Http.H2.Multiplexer.submit mux (← request) with
+    | .error error => do
+      failures.add s!"{label}: the upload submission was refused" (reprStr error)
+      pure false
+    | .ok first => do
+      ok := (← failures.eq s!"{label}: the upload stream identifier" 1
+        first.streamId) && ok
+      match ← Http.H2.Multiplexer.submit mux (requestFor "/control") with
+      | .error error => do
+        failures.add s!"{label}: the control submission was refused" (reprStr error)
+        pure false
+      | .ok second => do
+        ok := (← failures.eq s!"{label}: the control stream identifier" 3
+          second.streamId) && ok
+        ok := (← expectStreamResult failures s!"{label}: the upload response"
+          (← first.await) fun result => do
+            let mut ok := true
+            ok := (← failures.eq s!"{label}: the upload status" (some 200)
+              (some result.status.code)) && ok
+            ok := (← failures.eqBytes s!"{label}: the upload response body"
+              "ok".toUTF8 result.body) && ok
+            pure ok) && ok
+        ok := (← expectStreamResult failures s!"{label}: the control response"
+          (← second.await) fun result => do
+            let mut ok := true
+            ok := (← failures.eq s!"{label}: the control status" (some 200)
+              (some result.status.code)) && ok
+            ok := (← failures.eqBytes s!"{label}: the control response body"
+              "ok".toUTF8 result.body) && ok
+            pure ok) && ok
+        -- Both handles complete, so the reader has delivered every frame that spans them.
+        -- Record a still-buffered partial tail before the trace is inspected.
+        finalize
+        ok := (← expectFlowControlledUpload failures label (← trace.get) body) && ok
+        pure ok
+
+/-- C1: both request body forms are flow-controlled on the multiplexed route. Each example uses a
+fresh connection to a peer that advertises a zero stream window: the client submits a
+70,000-octet indexed body request, then a bodyless request on stream 3 while the sender has no
+stream credit, and both handles complete. The ordered Carrier trace shows a stream-1
+WINDOW_UPDATE before every stream-1 DATA write, the concatenated DATA payload equals the
+submitted body, the body request HEADERS do not end the stream, and END_STREAM falls on the final
+DATA frame only. A bodyless control on its own connection completes and emits no request DATA. -/
 def multiplexerBodylessCase (build : PeerBuild) : IO Bool :=
   runCase "h2-multiplexer-bodyless" fun failures => do
     let mut ok := true
-    -- The refused submission writes only the handshake, so the script carries just its SETTINGS.
-    let settings ← emptySettingsBytes
-    let refusalCarrier ← recordingCarrier settings
-    match ← Http.H2.Multiplexer.new refusalCarrier.carrier with
-    | .error error => do
-      failures.add "the multiplexer handshake for the refusal" (reprStr error)
-      ok := false
-    | .ok mux => do
-      let bodyRequest : Http.Request :=
-        { requestFor "/body" with body := "a request body".toUTF8 }
-      ok := (← expectSubmitError failures "the multiplexed body refusal"
-        (.unsupportedRequest "the multiplexed route sends no request body")
-        (← Http.H2.Multiplexer.submit mux bodyRequest)) && ok
-      let frames ←
-        match clientFrames (← refusalCarrier.captured.get) with
-        | .ok frames => pure frames
-        | .error error => do
-          failures.add "the refused submission's captured frames decode" error
-          pure (#[] : Array Http.H2.Codec.Frame)
-      ok := (← failures.eq "the refused submission wrote only the setup frames"
-        2 frames.size) && ok
-      ok := (← failures.eq "the refused submission emitted no request HEADERS"
-        0 (frames.filter fun frame => frame.frameType == .headers).size) && ok
-      ok := (← expectNoRequestData failures
-        "the refused submission emitted no request DATA"
-        (← refusalCarrier.captured.get)) && ok
+    let body := indexedBody 70000
+    ok := (← uploadExample build failures "the whole-body upload" body
+      (pure { requestFor "/upload" with body := body })) && ok
+    let sourceBody := indexedBody 70000
+    let source ← bodySourceFor sourceBody #[1, 16384, 100, 20000, 33515]
+    ok := (← uploadExample build failures "the BodySource upload" sourceBody
+      (pure { requestFor "/upload" with bodySource := some source })) && ok
     -- The bodyless control request on a fresh connection opens its stream and completes.
     ok := (← withMuxPeer build failures "mux-single" fun mux captured => do
       let mut ok := true
@@ -1278,6 +1630,82 @@ def multiplexerBodylessCase (build : PeerBuild) : IO Bool :=
           (← captured.get)) && ok
       pure ok) && ok
     pure ok
+
+/-- The receive-side flow-control contract of one bodyless response: the peer sends exactly the
+protocol-default 65,535 octets of connection and stream credit in four DATA frames (the first
+PADDED, so 65,527 application octets), then a PING, and releases the final 4,465 octets only if
+the client returned enough stream and connection WINDOW_UPDATE credit before its PING
+acknowledgement. The handle reports status 200 and the 69,992-octet indexed body; the ordered
+Carrier trace carries the five inbound DATA wire lengths totaling 70,000 octets and outbound
+stream-1 and stream-0 WINDOW_UPDATE totals of exactly 70,000 octets each, including the update
+that follows the final DATA's END_STREAM. Reading the wire payload, not the stripped application
+octets, charges the eight PADDED octets a payload-only check would miss. -/
+def multiplexerReceiveWindowCase (build : PeerBuild) : IO Bool :=
+  runCase "h2-multiplexer-receive-window" fun failures => do
+    withOrderedMuxPeer build failures "mux-receive-window" fun mux trace finalize => do
+      let label := "the receive-window response"
+      let mut ok := true
+      -- The ordered trace's truncated-tail detector is positively shown to reject a partial
+      -- inbound frame before the live trace is inspected.
+      ok := (← expectTruncatedInboundDetected failures label) && ok
+      match ← Http.H2.Multiplexer.submit mux (requestFor "/receive-window") with
+      | .error error => do
+        failures.add s!"{label}: the submission was refused" (reprStr error)
+        pure false
+      | .ok handle => do
+        ok := (← failures.eq s!"{label}: the stream identifier" 1 handle.streamId) && ok
+        ok := (← expectStreamResult failures label (← handle.await) fun result => do
+          let mut ok := true
+          ok := (← failures.eq s!"{label}: the status" (some 200)
+            (some result.status.code)) && ok
+          ok := (← failures.eqBytes s!"{label}: the body"
+            (indexedBody 69992) result.body) && ok
+          pure ok) && ok
+        -- A completed handle's terminal signal is a no-op that still takes the state mutex:
+        -- the final DATA's dispatch publishes the response before writing the WINDOW_UPDATE
+        -- frames it returned, and those writes happen under that same mutex.
+        let _ ← handle.cancel
+        finalize
+        let events ← trace.get
+        let undecodable := traceUndecodableDetails events
+        ok := (← failures.that s!"{label}: the Carrier trace decoded every frame"
+          (String.intercalate "; " undecodable.toList)
+          undecodable.isEmpty) && ok
+        let inbound := (traceFrames events .inbound).filter fun frame =>
+          frame.frameType == .data && frame.streamId == 1
+        let lengths := inbound.map fun frame => frame.payload.size
+        ok := (← failures.eq s!"{label}: the inbound DATA wire lengths"
+          (#[16384, 16384, 16384, 16383, 4465] : Array Nat) lengths) && ok
+        let wireTotal := lengths.foldl (fun total length => total + length) 0
+        ok := (← failures.eq s!"{label}: the inbound DATA wire total" 70000
+          wireTotal) && ok
+        let updates := (traceFrames events .outbound).filter fun frame =>
+          frame.frameType == .windowUpdate
+        let malformed := updates.filterMap fun frame =>
+          match windowUpdateIncrement? frame with
+          | some _ => none
+          | none => some s!"stream {frame.streamId} carried {frame.payload.size} payload octets"
+        for detail in malformed do
+          failures.add s!"{label}: the outbound WINDOW_UPDATE decoded" detail
+        ok := malformed.isEmpty && ok
+        let foreign := updates.filter fun frame =>
+          frame.streamId != 0 && frame.streamId != 1
+        for frame in foreign do
+          failures.add s!"{label}: the outbound WINDOW_UPDATE credits only streams 1 and 0"
+            s!"stream {frame.streamId} received an update"
+        ok := foreign.isEmpty && ok
+        let creditFor (streamId : UInt32) : Nat :=
+          updates.foldl (fun total frame =>
+            if frame.streamId == streamId then
+              match windowUpdateIncrement? frame with
+              | some increment => total + increment
+              | none => total
+            else total) 0
+        ok := (← failures.eq s!"{label}: the stream-1 WINDOW_UPDATE total" 70000
+          (creditFor 1)) && ok
+        ok := (← failures.eq s!"{label}: the stream-0 WINDOW_UPDATE total" 70000
+          (creditFor 0)) && ok
+        pure ok
 
 /-- C7: a later SETTINGS that omits MAX_FRAME_SIZE keeps the frame limit the initial SETTINGS
 negotiated. The peer advertises 32,768 octets, sends an update without that parameter, and
@@ -1384,6 +1812,7 @@ def run : IO Bool := do
     ok := (← multiplexerCancelCase build) && ok
     ok := (← multiplexerDeadlineCase build) && ok
     ok := (← multiplexerBodylessCase build) && ok
+    ok := (← multiplexerReceiveWindowCase build) && ok
     ok := (← multiplexerSettingsOmissionCase build) && ok
     ok := (← tlsH2ResponseCase build fixturesDir) && ok
     ok := (← tlsUnsupportedAlpnCase build fixturesDir) && ok
