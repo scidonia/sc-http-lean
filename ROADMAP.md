@@ -4,9 +4,8 @@ Validate the client against real server implementations from nixpkgs, not only a
 fixtures and proofs. The harness is loopback-only, starts and stops its own servers, and every case
 names the peer, the request and the observed response.
 
-The collector starts stacked on `dag/http2-multiplexing` (four commits ahead of `main`) because the
-HTTP/2 interop item needs the multiplexed client. Land that branch before this one opens a pull
-request.
+This DAG started stacked on `dag/http2-multiplexing` because the HTTP/2 interop item needs the
+multiplexed client. That branch is merged into `main`, so the interop work applies cleanly on top.
 
 ## Decisions
 
