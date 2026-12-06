@@ -242,6 +242,33 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash tests/interop/http1/run.sh
   ```
 
+- HTTP/2 interop against nghttpd. The suite starts one h2c and one TLS nghttpd instance on
+  dynamically allocated `127.0.0.1` ports with a temporary document root and logs, both with
+  `--echo-upload` and `--window-bits=8`. Each run generates its own CA and `localhost` server
+  certificate below the harness per-run temporary root, presents the generated key and certificate
+  to the TLS instance, and points the TLS check and the `nghttp -nv` and `h2load` TLS controls at
+  the generated CA through an explicit CA-file argument and `SSL_CERT_FILE`; no tracked fixture
+  certificate is read. Its Lean check drives the public `Http.H2.Multiplexer` over a loopback
+  socket carrier for h2c and through `TransportStd.H2Carrier` for TLS, submits two gated uploads
+  so both request HEADERS are written before any body octet is released, and asserts distinct
+  ordered stream identifiers, status 200, and each stream's own echoed body. The runner asserts
+  the nghttpd verbose logs for both request paths and stream identifiers, the inbound DATA totals,
+  and the server-sent connection and stream `WINDOW_UPDATE` credit, then runs `nghttp -nv` and
+  `h2load` as independent controls against the same two instances. No assertion is made about
+  DATA frame alternation or interleaving between the two streams, about response completion order,
+  or about elapsed time. GOAWAY is covered only by the existing peer-based `h2-multiplexer-goaway`
+  case of `http-h2-check`, which runs against the tracked `fixtures/h2/h2-peer.c` peer; nothing
+  here claims nghttpd emitted GOAWAY. No public network is used. The suite builds the check as a
+  native executable from its own Lake package under `tests/interop/h2/`, which requires the root
+  `http` package and `packages/transport-std` by path. A native executable is required because the
+  TLS route links the pinned OpenSSL bridge as an external library, and `lake env lean --run` does
+  not link that archive, so the interpreter cannot start the TLS case. The runner runs that
+  executable from the nested package directory, passing the generated CA path explicitly for the
+  TLS case.
+  ```bash
+  nix develop "path:$PWD" -c bash tests/interop/h2/run.sh
+  ```
+
 ## Dependencies
 
 The adapter packages pin their native dependencies, and the suite requires those packages by
