@@ -58,7 +58,8 @@
     completes;
   * a TLS stream that ends without `close_notify` is the session's truncation, never completion,
     and a close that succeeds on that carrier exposes the unsent TLS close notice as a TLS failure;
-  * a TLS exchange under an untrusted anchor is a typed TLS failure, never a silent downgrade;
+  * a TLS exchange under an untrusted anchor is a typed TLS failure, never a silent downgrade,
+    and a trusted anchor with a certificate name mismatch is refused before a response;
   * a TLS exchange that offers only `h2` and whose peer selects it is exactly
     `unsupportedAlpn "h2"` and the peer's decrypted HTTP-request detector reports no request, while
     the same detector affirmatively reports the request when the peer selects `http/1.1`;
@@ -1760,6 +1761,26 @@ def checkTlsTrustRefusal (e : CheckExecutor) (executable certsDir : String) : IO
          | .tlsFailed _ => true
          | _ => false)
 
+/-- A trusted anchor does not make a certificate valid for another URL hostname. The URL uses the
+peer's loopback address, while the fixture certificate is valid for `localhost`; refusal at
+`openStream` means no HTTP response stream was produced. -/
+def checkTlsNameRefusal (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+  withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
+    let controls ← unscriptedControls e
+    let config := exchangeConfig (some (certsDir ++ "/ca.crt"))
+    let url : Url := { tlsUrl peer.port with host := "127.0.0.1" }
+    match ← runEA e (openStream config (getRequest url) controls) with
+    | .ok stream => do
+      let _ ← runEA e (Stream.close stream)
+      reportFailure "TLS name refusal: a trusted certificate for another hostname must be refused"
+        "the exchange produced a response stream"
+      pure false
+    | .error error =>
+      checkEq
+        "TLS name refusal: the trusted CA's certificate name mismatch is refused before a response"
+        (Error.tlsFailed .hostnameMismatch) error
+
+
 /-! ## TLS ALPN and read geometry -/
 
 /-- A TLS exchange that offers only `h2` and whose peer selects it is exactly `unsupportedAlpn`:
@@ -3183,6 +3204,7 @@ def runCases (executable certsDir : String) : IO UInt32 := do
       ok := (← checkTlsClose e executable certsDir) && ok
       ok := (← checkTlsTruncation e executable certsDir) && ok
       ok := (← checkTlsTrustRefusal e executable certsDir) && ok
+      ok := (← checkTlsNameRefusal e executable certsDir) && ok
       ok := (← checkTlsZeroChunk e executable certsDir) && ok
       ok := (← checkAlpnRefusal e executable certsDir) && ok
       ok := (← checkAlpnControl e executable certsDir) && ok
