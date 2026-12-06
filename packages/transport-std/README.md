@@ -223,8 +223,8 @@ nix develop "path:$PWD" -c bash -c '
 '
 ```
 
-`lake build` elaborates the library and both check executables; it does not run the checks. Run the
-HTTP and runtime checks separately:
+`lake build` elaborates the library and all three check executables; it does not run the checks.
+Run the HTTP and runtime checks separately:
 
 ```bash
 nix develop "path:$PWD" -c bash -c '
@@ -235,6 +235,16 @@ nix develop "path:$PWD" -c bash -c '
 nix develop "path:$PWD" -c bash -c '
   cd packages/transport-std &&
   timeout --kill-after=1s 75s lake exe transport-std-runtime-check
+'
+```
+
+The H2 carrier check is a native executable target; build and run it with:
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-std &&
+  lake build transport-std-h2-carrier-check &&
+  lake exe transport-std-h2-carrier-check
 '
 ```
 

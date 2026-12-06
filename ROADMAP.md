@@ -16,8 +16,9 @@ request.
 - **Validation is not a manufactured red.** New harness cases are expected to pass on first run;
   a case that finds an incompatibility produces a defect with its own fix and red. The absence of
   a pre-fix red for a new validation case is recorded, not papered over.
-- **The h2 carrier is production work.** Today the multiplexer has no long-lived socket/TLS
-  `Carrier`; interop needs that seam, and it is its own item with its own focused checks.
+- **The h2 carrier is production work.** At the start of this DAG, the multiplexer had no
+  long-lived socket/TLS `Carrier`; interop needs that seam, and it is its own item with its own
+  focused checks.
 - **One command per suite**, documented in `AGENTS.md`; the final gate runs them all plus the
   suite.
 

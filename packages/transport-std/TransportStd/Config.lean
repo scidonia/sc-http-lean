@@ -43,9 +43,11 @@ structure Config where
   tlsCaFile : Option String := none
   /-- The ALPN protocols an `https` exchange offers, in preference order; the offer is the
   caller's, unchanged. Empty offers no extension, which carries HTTP/1.1 by default. A one-shot
-  `exchange` that negotiates `h2` carries the one-stream HTTP/2 exchange; every other route
-  carries only an `http/1.1` selection (or no selection), and any other selection is refused as
-  `Error.alpnMismatch` before the request is written. -/
+  `exchange` that negotiates `h2` carries the one-stream HTTP/2 exchange; `openExchange`, `connect`,
+  and every route over a reused carrier carry only an `http/1.1` selection (or no selection), and
+  any other selection is refused as `Error.alpnMismatch` before the request is written.
+  `TransportStd.H2Carrier.connect` does not read this field: that route offers only `h2` and
+  refuses any other selection as `H2Carrier.ConnectError.alpnMismatch`. -/
   tlsAlpn : Array String := #[]
 
 end TransportStd

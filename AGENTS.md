@@ -173,6 +173,12 @@ Run every command through the flake from the repository root.
     lake exe transport-std-check &&
     lake exe transport-std-runtime-check'
   ```
+- `transport-std` H2 carrier check. The check compiles the tracked `fixtures/h2/h2-peer.c` peer
+  with `cc` and drives it only over loopback; `cc` must be on `PATH` and no public network is
+  used.
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-std && lake build transport-std-h2-carrier-check && lake exe transport-std-h2-carrier-check'
+  ```
 - `transport-leanin` check. The peer binary and copies of the tracked certificate fixtures live
   in a temporary artifact directory; the peer binds only `127.0.0.1` and the run uses no public
   network.

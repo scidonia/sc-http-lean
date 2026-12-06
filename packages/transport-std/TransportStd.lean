@@ -3,10 +3,10 @@
 
 The HTTP/1.1 adapter over `Std.Async`: one exchange runs over one
 `Std.Async.TCP.Socket.Client`, and the pure `Http.Engine` decides every wire outcome on the
-HTTP/1.1 route. A carrier whose verified TLS session negotiated `h2` is supported only by the
-one-shot `TransportStd.exchange`, which drives the existing one-stream `Http.H2.exchange` over that
-carrier; every other route accepts only `http/1.1` or no ALPN selection. This adapter offers no h2
-multiplexing and no general flow control.
+HTTP/1.1 route. On the one-shot `TransportStd.exchange` route, a carrier whose verified TLS session
+negotiated `h2` drives the existing one-stream `Http.H2.exchange`; the pooled `connect` route and
+`openExchange` accept only `http/1.1` or no ALPN selection. This adapter adds no general flow
+control.
 
 `TransportStd.exchange` resolves and connects to the request's authority, establishes a verified
 TLS session for `https`, and, on an `http/1.1` carrier (or one that negotiated no ALPN protocol),
