@@ -163,7 +163,11 @@ Run every command through the flake from the repository root.
   ```
 - `transport-std` base and runtime checks. The runtime check compiles the pinned TLS peer on
   loopback and generates temporary localhost certificates, so `cc` and `openssl` must be on
-  `PATH`; it uses no public network.
+  `PATH`; it uses no public network. It also drives TLS 1.3 post-handshake authentication
+  requested after the request bytes: a configured identity is accepted and the peer's raw
+  post-verification report reaches the engine as its ordinary protocol failure, a request with no
+  configured identity yields `.clientIdentityRequired`, and the h2 carrier's raw extension-status
+  pair shows the opt-in and default-false difference.
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/transport-std &&
@@ -328,11 +332,11 @@ Run every command through the flake from the repository root.
 The adapter packages pin their native dependencies, and the suite requires those packages by
 path, so it inherits the same pins:
 
-- `sc_tls` is pinned to the `v0.5.0` release tag, so the delivered tree builds without a sibling
-  checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep the
-  socket and feed the session. `v0.4.0` added an optional client certificate/key pair for mTLS
+- `sc_tls` is pinned to the `v0.6.0` release tag (`de0adf1`), so the delivered tree builds without
+  a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
+  the socket and feed the session. `v0.4.0` added an optional client certificate/key pair for mTLS
   and the typed `clientCertificate`/`clientKey`/`clientKeyCheck`/`clientIdentityRequired`
-  refusals. `v0.5.0` adds `Tls.Session.failure?`: it processes ciphertext already
+  refusals. `v0.5.0` added `Tls.Session.failure?`: it processes ciphertext already
   fed to the session, reports a pending fatal TLS alert without consuming
   application plaintext, and records it so a following `read` replays the same
   typed refusal. It reports `none` when application plaintext is buffered,
@@ -341,6 +345,12 @@ path, so it inherits the same pins:
   `ShutdownOutcome` (`queued`, `wantRead`, `wantWrite`, `refused`); the adapters treat
   `queued`/`want*` as the close path and record `refused` as a record failure, because a
   session in the middle of a write produces no `close_notify`.
+  `v0.6.0` added `Tls.Config.postHandshakeAuth`, an opt-in TLS 1.3 post-handshake authentication
+  offer whose default `false` leaves the `post_handshake_auth` extension out of the ClientHello.
+  `TransportStd.Config.tlsPostHandshakeAuth` forwards it. That adapter covers only a peer that
+  requests the identity after it has received the request bytes: the write path feeds ciphertext
+  without servicing the session's read, so a request arriving before those bytes is not supported,
+  may surface the existing `Error.sendFailed` outcome, and no before-data result is claimed.
 - `transport-leanin` and `websocket-leanin` pin LeanIn to the `v0.6.1` release tag
   (`c1f95f0`), which carries the C read-buffer growth fix across `alloc_cb` chunks.
   `LeanIn` `main` carries size-aware cancelable reads (`recvSized?`) but that fix is not

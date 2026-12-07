@@ -34,7 +34,7 @@ The package depends on the root `http` package and pins the shared TLS session t
 
 ```lean
 require http from "../.."
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.5.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.6.0"
 ```
 
 The `sc_tls` dependency provides the shared session and its OpenSSL bridge. TLS verification is
@@ -51,6 +51,19 @@ carries no dedicated reason and is reported as `.handshake`.
 If a reset discards the alert before it is readable, the exchange retains the existing
 `Error.sendFailed` outcome.
 
+`Config.tlsPostHandshakeAuth` is opt-in TLS 1.3 post-handshake authentication, `false` by default.
+Left false, the session leaves the `post_handshake_auth` extension out of the ClientHello. Set
+true, a TLS 1.3 peer may request the client identity after the handshake: the configured
+certificate/key pair answers the request, and a request arriving with no configured identity is
+reported as `Error.tls .clientIdentityRequired`. This adapter covers the request a peer makes after
+it has received the application request data. A peer that requests the identity before the request
+bytes are written is not promised: the write path feeds ciphertext without servicing the session's
+read, so that request may surface the existing `Error.sendFailed` outcome. Acceptance is a TLS
+result, not an HTTP one: a peer's post-handshake report arrives as non-HTTP plaintext, which the
+one-shot exchange refuses as `Error.protocolFailed` on its first pull, and no HTTP response, parsed
+body, or verified client subject is implied. The setting has no effect on TLS 1.2 and does not
+change the reset fallback above.
+
 ## API
 
 | Entry point | Purpose |
@@ -61,7 +74,7 @@ If a reset discards the alert before it is readable, the exchange retains the ex
 | `Exchange.close : Exchange → IO (Except ConnectionError (Option Error))` | End the handle early: discard an unwritten deferred request body without pulling it, release the carrier through the adapter's best-effort teardown, and report its close note. Idempotent; a later `nextEvent` returns `none`. |
 | `nextEvent : Exchange → IO (Except Error (Option Event))` | Pull the next response increment; `none` after completion or terminal failure. |
 | `Event` | `.head ResponseHead`, `.body ByteArray`, `.trailers (Array Header)`, or `.complete`. |
-| `Config` | `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, `tlsCaFile`, `tlsClientCertFile`, `tlsClientKeyFile`, and `tlsAlpn`. |
+| `Config` | `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, `tlsCaFile`, `tlsClientCertFile`, `tlsClientKeyFile`, `tlsPostHandshakeAuth`, and `tlsAlpn`. |
 | `Error` | Typed URL, resolve, connect, send, receive, TLS, ALPN, deadline, cancellation, engine protocol, and one-stream HTTP/2 exchange failures. |
 | `Cancel.new` / `Cancel.signal` | Create a one-shot cancellation handle and signal it from another task or thread. |
 
@@ -102,6 +115,18 @@ through `Connection.start` are the routes on which the peer accepts the configur
 one-shot `exchange` whose ALPN negotiates `h2`, identity acceptance during TLS setup is the only
 client-identity result, and no completed H2 response with the configured identity is claimed. No
 other route's client identity is claimed.
+
+Post-handshake authentication is covered only at the after-request-data timing the setting
+describes. The runtime check drives the pinned TLS peer through the one-shot `exchange` with the
+configured identity: the peer writes its raw report only after verifying that identity, and the
+first pull returns `Error.protocolFailed` for those non-HTTP bytes; the same request and peer with
+no configured identity return `Error.tls .clientIdentityRequired` on the first pull. That report
+is TLS plaintext, not an HTTP response: the check parses no body, binds no client subject, and
+does not use the peer process's exit status as evidence. A paired `H2Carrier.connect` case reads
+only the raw TLS extension status: the enabled session advertises `post_handshake_auth` and its
+post-handshake request succeeds, while the default-false session omits the extension and the peer
+refuses the request as the missing extension. That pairing is raw TLS status, not an HTTP or mTLS
+application exchange.
 
 The TLS pump drains session output after every operation and resumes a short plaintext write at the
 accepted offset. It passes transport EOF once through `Tls.Session.inputEof`. During response
@@ -277,8 +302,10 @@ signal, the peer-observed retained-`OPEN`/explicit-close-`EOF` limit, a real loo
 continuation, a real TLS request-write stall, TLS request/response streaming, clean
 `close_notify`, truncated TLS input, an untrusted certificate, and the client identity: a peer that
 requires one on a one-shot HTTPS exchange, a mismatched key, an incomplete pair, a connection
-opened by `connect` and reused through `Connection.start`, and TLS setup for a negotiated-H2
-one-shot exchange. It compiles the pinned
+opened by `connect` and reused through `Connection.start`, TLS setup for a negotiated-H2
+one-shot exchange, and TLS 1.3 post-handshake authentication requested after the request bytes
+(accepted with a configured identity; refused as `.clientIdentityRequired` without one), plus the
+h2 carrier's same-run raw extension-status pair. It compiles the pinned
 dependency's shared TLS peer and the tracked `check/abandonment-peer.c` and
 `check/TlsStallPeer.c` fixtures into temporary directories, and generates temporary localhost
 certificates; `cc` and `openssl` must be on `PATH`. No public network is used.
