@@ -2645,6 +2645,7 @@ private def openCarrier (hooks : InternalTesting.SetupHooks) (config : Config)
                       caFile := config.tlsCaFile
                       clientCertFile := config.tlsClientCertFile
                       clientKeyFile := config.tlsClientKeyFile
+                      postHandshakeAuth := config.tlsPostHandshakeAuth
                       alpn := config.tlsAlpn } with
                   | .error error => pure (.error (.tls error))
                   | .ok session => do

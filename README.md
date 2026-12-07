@@ -86,13 +86,17 @@ TLS session.
 - `openExchange` returns before a source-backed request body is first pulled, for peers that answer
   before the request body completes.
 - `Config` carries the engine limits, read size, exchange deadline, connect timeout, cancellation
-  handle, CA file, optional client certificate and key PEM paths, and ALPN offer. Certificate
-  verification cannot be disabled. The client identity is supplied as a pair: with neither path the
-  TLS session keeps its server-only behaviour, and with only one it is refused as a typed TLS setup
-  error. A peer that requests the identity decides whether to trust it. The one-shot
-  `exchange` route accepts `http/1.1` and, when `tlsAlpn` offers it, `h2`; its `h2` path carries
-  one stream and does not multiplex. The `openExchange`, `connect`, and pooled HTTP/1.1 carrier
-  APIs accept only `http/1.1` or no ALPN selection.
+  handle, CA file, optional client certificate and key PEM paths, an opt-in TLS 1.3 post-handshake
+  authentication flag (default `false`), and ALPN offer. Certificate verification cannot be
+  disabled. The client identity is supplied as a pair: with neither path the TLS session keeps its
+  server-only behaviour, and with only one it is refused as a typed TLS setup error. A peer that
+  requests the identity decides whether to trust it. The post-handshake flag is forwarded to the
+  shared session: it covers only a peer that requests the identity after it has received the
+  application request data, and a before-data request is not promised. Acceptance there is a TLS
+  result, not an HTTP response, parsed body, or verified client subject. The one-shot `exchange`
+  route accepts `http/1.1` and, when `tlsAlpn` offers it, `h2`; its `h2` path carries one stream and
+  does not multiplex. The `openExchange`, `connect`, and pooled HTTP/1.1 carrier APIs accept only
+  `http/1.1` or no ALPN selection.
 - The module `TransportStd.Pool` exposes `pooledCarrier` and `pooledPool` for the shared pool.
 
 `Std.Async` has no eager close for a client socket, so the adapter's close is a best-effort TLS
@@ -201,5 +205,5 @@ the `cc`/`openssl` requirements:
 - [websocket-std](packages/websocket-std/README.md)
 
 The root package has no dependencies. The native adapters pin the shared TLS session `sc_tls` at
-`v0.5.0`; `transport-leanin` and `websocket-leanin` pin LeanIn at `v0.6.1`. The library is
+`v0.6.0`; `transport-leanin` and `websocket-leanin` pin LeanIn at `v0.6.1`. The library is
 Apache-2.0; see `LICENSE` and `NOTICE`.

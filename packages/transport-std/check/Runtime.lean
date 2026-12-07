@@ -63,6 +63,16 @@
     key-check  a valid client certificate with a different valid private key is refused as
                `Tls.Error.clientKeyCheck` before a stream is returned.
     pair       exactly one identity path is refused as `Tls.Error.setup` before the handshake.
+    pha-after-data
+               a configured client identity advertised for TLS 1.3 post-handshake authentication is
+               presented after the peer has read and compared the exact request bytes, and the
+               peer's raw report reaches the HTTP engine as exactly the typed protocol failure; the
+               same request and peer with no configured identity report exactly
+               `Tls.Error.clientIdentityRequired` on the first pull instead.
+    pha-status a same-run pair over the public h2 carrier shows the enabled ClientHello advertising
+               post_handshake_auth with its post-handshake request succeeding, and the
+               default-false ClientHello omitting it with its request refused as the missing
+               extension.
 
   The TLS cases drive the pinned dependency's own peer fixture
   (`.lake/packages/sc_tls/fixtures/bridge/peer.c`) with credentials generated under a temporary
@@ -112,7 +122,9 @@
   `SC_TLS_BRIDGE_PEER_C`; and the compiled mTLS refusal peer by the third argument, with the
   tracked `check/MtlsRefusalPeer.c` compiled into the temporary directory when it is omitted.
   `--case c5-delivered-alert`, `--case c5-reset-no-readable-alert`,
-  `--case c11-connect-start-identity`, or `--case c12-one-shot-h2-identity` runs only that control;
+  `--case c11-connect-start-identity`, `--case c12-one-shot-h2-identity`,
+  `--case pha-after-data-identity`, `--case pha-after-data-no-identity`, or
+  `--case pha-status-control` runs only that control;
   without a selector every case runs. `openssl` and a C compiler must be on `PATH`. The
   abandonment, TLS stall and mTLS refusal peers are tracked `check/` sources that the check
   compiles into temporary directories itself, so they need no separate build step and leave
@@ -1430,6 +1442,264 @@ def caseH2CarrierClientSubject (env : TlsEnv) : IO Bool :=
     finally
       peer.stop
 
+/-! ## TLS 1.3 post-handshake authentication -/
+
+/-- The label of the configured-identity post-handshake authentication case. -/
+def phaAfterDataIdentityLabel : String :=
+  "tls: a configured identity completes post-handshake authentication after the request bytes"
+
+/-- The label of the missing-identity post-handshake authentication case. -/
+def phaAfterDataNoIdentityLabel : String :=
+  "tls: omitting the client identity reports the post-handshake missing-identity refusal"
+
+/-- The label of the paired enabled/default-off post-handshake status control. -/
+def phaStatusControlLabel : String :=
+  "tls: the h2 carrier advertises post-handshake authentication only when it is enabled"
+
+/-- The one request both after-data cases send. The peer compares these exact bytes before it
+requests the post-handshake identity, so both cases derive their `--plaintext` from this value. -/
+def phaAfterDataRequest (port : Nat) : Request :=
+  { method := .get, url := tlsUrl port "/pha-after-data" }
+
+/-- The exact complete serialized request the one-shot `exchange` writes for `request`: the same
+renderer and connection mode the exchange uses, so the peer's expected bytes cannot drift from
+the bytes the caller sends. -/
+def renderRequestPlaintext (request : Request) : IO String := do
+  match renderRequestHead request .closing with
+  | .error error =>
+      throw (IO.userError s!"the request head was refused: {reprStr error}")
+  | .ok bytes =>
+      match String.fromUTF8? bytes with
+      | some text => pure text
+      | none => throw (IO.userError "the serialized request is not valid UTF-8")
+
+/-- A loopback port that was free a moment ago: the pinned peer binds an ephemeral port, reports
+it, and is reaped so the port is released for the after-data peer that must already know its
+port when it is started. The pinned API exposes no listener close, so the peer itself is the
+probe. -/
+def chooseFreePort (env : TlsEnv) : IO Nat := do
+  let probe ← startPeer env.peer.toString #[
+    "--port", "0",
+    "--cert", env.cert.toString,
+    "--key", env.key.toString,
+    "--mode", "echo"] parseTlsReadiness
+  probe.stop
+  pure probe.port
+
+/-- Start the pinned peer in `pha-after-data` mode at exactly `port`, with the exact request bytes
+as its expected plaintext. It requires TLS 1.3 and a client certificate issued by the generated
+authority, and selects no ALPN, matching the one-shot `exchange`. -/
+def startPhaAfterDataPeer (env : TlsEnv) (port : Nat) (plaintext : String) : IO Peer :=
+  startPeer env.peer.toString #[
+    "--port", toString port,
+    "--cert", env.cert.toString,
+    "--key", env.key.toString,
+    "--mode", "pha-after-data",
+    "--min-proto", "tls1.3",
+    "--max-proto", "tls1.3",
+    "--require-client-cert", env.ca.toString,
+    "--plaintext", plaintext] parseTlsReadiness
+
+/-- Start the after-data peer on a freshly chosen free port, rebuilding the exact request bytes
+for that port on every attempt. A peer that lost the bind race exits without a readiness line;
+`startPeer` reaps it, and the next attempt chooses another port and rebuilds the bytes. -/
+partial def startPhaAfterDataPeerAtFreePort (env : TlsEnv) (attempts : Nat) :
+    IO (Peer × Request) := do
+  if attempts == 0 then
+    throw (IO.userError "the pinned peer could not bind a freshly chosen loopback port")
+  let port ← chooseFreePort env
+  let request := phaAfterDataRequest port
+  let plaintext ← renderRequestPlaintext request
+  try
+    let peer ← startPhaAfterDataPeer env port plaintext
+    pure (peer, request)
+  catch error =>
+    if attempts == 1 then throw error
+    else startPhaAfterDataPeerAtFreePort env (attempts - 1)
+
+/-- The configured client identity services a TLS 1.3 CertificateRequest after the peer has read
+and compared the exact request bytes. The peer then sends its raw `request-hex` and
+`client-subject` report as plaintext; the HTTP engine refuses that non-HTTP input, so the first
+public event result is exactly the typed protocol failure. The peer is only required to terminate;
+its exit status is not identity evidence. -/
+def casePhaAfterDataIdentity (env : TlsEnv) : IO Bool :=
+  runCase phaAfterDataIdentityLabel do
+    let (peer, request) ← startPhaAfterDataPeerAtFreePort env 5
+    try
+      match ← exchange
+          { tlsCaFile := some env.ca.toString,
+            tlsClientCertFile := some env.client.cert.toString,
+            tlsClientKeyFile := some env.client.key.toString,
+            tlsPostHandshakeAuth := true,
+            deadline := some (Std.Time.Millisecond.Offset.ofNat 5000) }
+          request with
+      | .error error =>
+          throw (IO.userError
+            s!"the exchange reported {error} at its call boundary instead of a stream")
+      | .ok stream =>
+          let first ← withWatchdog 10000
+            "the first response pull after post-handshake authentication" (nextEvent stream)
+          match first with
+          | .error (.protocolFailed _) => pure ()
+          | .error error =>
+              throw (IO.userError
+                s!"the first response pull reported {error} instead of the protocol failure")
+          | .ok none =>
+              throw (IO.userError
+                "the first response pull ended without the raw report's protocol failure")
+          | .ok (some event) =>
+              throw (IO.userError
+                s!"the first response pull produced {describeEvent event} instead of the protocol failure")
+      match ← peer.waitExit 5000 with
+      | some _ => pure ()
+      | none =>
+          throw (IO.userError "the pha-after-data peer did not terminate after its report")
+    finally
+      peer.stop
+
+/-- The same request, peer mode and chosen-port procedure as the configured-identity case, but
+with neither client identity field set. The client advertises post-handshake authentication, the
+peer requests an identity after comparing the exact request bytes, and the first public event
+result is exactly the typed missing-identity refusal from the peer's `certificate_required` alert.
+The peer sends no report, is only required to terminate, and its exit status is not evidence. -/
+def casePhaAfterDataNoIdentity (env : TlsEnv) : IO Bool :=
+  runCase phaAfterDataNoIdentityLabel do
+    let (peer, request) ← startPhaAfterDataPeerAtFreePort env 5
+    try
+      match ← exchange
+          { tlsCaFile := some env.ca.toString,
+            tlsPostHandshakeAuth := true,
+            deadline := some (Std.Time.Millisecond.Offset.ofNat 5000) }
+          request with
+      | .error error =>
+          throw (IO.userError
+            s!"the exchange reported {error} at its call boundary instead of a stream")
+      | .ok stream =>
+          let first ← withWatchdog 10000
+            "the first response pull after the post-handshake identity request" (nextEvent stream)
+          match first with
+          | .error error =>
+              expectEq (Error.tls Tls.Error.clientIdentityRequired) error
+                "the first response pull reports the post-handshake missing-identity alert"
+          | .ok none =>
+              throw (IO.userError
+                "the first response pull ended without the missing-identity refusal")
+          | .ok (some event) =>
+              throw (IO.userError
+                s!"the first response pull produced {describeEvent event} instead of the refusal")
+      match ← peer.waitExit 5000 with
+      | some _ => pure ()
+      | none =>
+          throw (IO.userError "the pha-after-data peer did not terminate after its refusal")
+    finally
+      peer.stop
+
+/-- Split one newline-terminated line off the front of `bytes`, with the bytes after its newline. -/
+def takeLine? (bytes : ByteArray) : Option (String × ByteArray) :=
+  let rec newlineAt (index : Nat) : Option Nat :=
+    if index ≥ bytes.size then none
+    else if bytes.get! index == 10 then some index
+    else newlineAt (index + 1)
+  match newlineAt 0 with
+  | some position =>
+      some (String.fromUTF8? (bytes.extract 0 position) |>.getD "",
+        bytes.extract (position + 1) bytes.size)
+  | none => none
+
+/-- One `key=value` report field, split at the first `=`. -/
+def reportField? (line : String) : Option (String × String) :=
+  match line.splitOn "=" with
+  | [] => none
+  | [_] => none
+  | key :: value :: rest => some (key, String.intercalate "=" (value :: rest))
+
+/-- Read report lines from the public carrier until every requested key has arrived, keeping only
+those keyed fields and stopping as soon as they are in hand. A later field is neither waited for
+nor inspected. -/
+partial def readCarrierFields (carrier : Http.H2.Carrier) (wanted : Array String)
+    (found : Array (String × String)) (pending : ByteArray) (reads : Nat) :
+    IO (Array (String × String)) := do
+  if wanted.all (fun key => found.any (fun field => field.1 == key)) then
+    return found
+  else
+    match takeLine? pending with
+    | some (line, rest) =>
+        let found :=
+          match reportField? line with
+          | some field => if wanted.contains field.1 then found.push field else found
+          | none => found
+        readCarrierFields carrier wanted found rest reads
+    | none =>
+        if reads == 0 then
+          throw (IO.userError
+            "the peer's status report ended before every requested field arrived")
+        else
+          match ← carrier.read 4096 with
+          | .error error =>
+              throw (IO.userError
+                s!"the carrier read refused the status report: {reprStr error}")
+          | .ok bytes =>
+              if bytes.isEmpty then
+                throw (IO.userError
+                  "the peer's status report ended before every requested field arrived")
+              else
+                readCarrierFields carrier wanted found (pending ++ bytes) (reads - 1)
+
+/-- Assert one keyed field of the report the same carrier invocation produced. -/
+def expectReportField (fields : Array (String × String)) (key expected detail : String) :
+    IO Unit :=
+  match fields.find? (fun field => field.1 == key) with
+  | some field => expectEq expected field.2 detail
+  | none =>
+      throw (IO.userError s!"{detail}: the peer's report carried no {key} field")
+
+/-- Run one `pha-status` dialog over the public h2 carrier: the strict TLS 1.3 peer requires the
+generated authority, selects h2, and reports the ClientHello's post-handshake extension and the
+result of its own post-handshake identity request. `enabled` is the only config difference
+between the paired invocations. Only the two named fields are read; the peer is required to
+terminate, and its exit status is not used as evidence. -/
+def phaStatusFields (env : TlsEnv) (enabled : Bool) : IO (Array (String × String)) := do
+  let peer ← startStrictTlsPeer env "pha-status" none (some "h2")
+  try
+    match ← H2Carrier.connect
+        { tlsCaFile := some env.ca.toString,
+          tlsClientCertFile := some env.client.cert.toString,
+          tlsClientKeyFile := some env.client.key.toString,
+          tlsAlpn := #["h2"],
+          tlsPostHandshakeAuth := enabled,
+          deadline := some (Std.Time.Millisecond.Offset.ofNat 5000) }
+        { method := .get, url := tlsUrl peer.port "/pha-status" } with
+    | .error error =>
+        throw (IO.userError s!"the h2 carrier was refused: {toString error}")
+    | .ok carrier => do
+        let fields ← readCarrierFields (H2Carrier.carrier carrier)
+          #["extension", "pha-result"] #[] .empty 16
+        match ← peer.waitExit 5000 with
+        | some _ => pure ()
+        | none =>
+            throw (IO.userError "the pha-status peer did not terminate after its report")
+        pure fields
+  finally
+    peer.stop
+
+/-- One run presents the paired status dialogs from the same detector: the enabled invocation's
+ClientHello must advertise post-handshake authentication and its identity request must succeed,
+and the default-false invocation's ClientHello must omit the extension and its request must be
+refused as exactly the missing extension. The raw fields are the whole assertion; the peer's
+`client-subject` line is neither read as a field nor asserted. -/
+def casePhaStatusControl (env : TlsEnv) : IO Bool :=
+  runCase phaStatusControlLabel do
+    let enabled ← phaStatusFields env true
+    expectReportField enabled "extension" "present"
+      "the enabled invocation's ClientHello advertises post_handshake_auth"
+    expectReportField enabled "pha-result" "ok"
+      "the enabled invocation's post-handshake identity request succeeds"
+    let disabled ← phaStatusFields env false
+    expectReportField disabled "extension" "absent"
+      "the default-false invocation's ClientHello omits post_handshake_auth"
+    expectReportField disabled "pha-result" "SSL_R_EXTENSION_NOT_RECEIVED"
+      "the default-false invocation's request is refused as the missing extension"
+
 /-- A request body source that yields `pieceSize`-byte pieces until `total` bytes. Only the piece
 being written is allocated, so the 64 MiB body is produced incrementally. -/
 def generatedBodySource (total pieceSize : Nat) : BodySource :=
@@ -1758,7 +2028,10 @@ def tlsCaseLabels : Array String := #[
   tlsDeliveredAlertLabel,
   tlsResetNoReadableAlertLabel,
   "tls: a client key that does not match the certificate is refused",
-  "tls: an incomplete client identity pair is refused during setup"]
+  "tls: an incomplete client identity pair is refused during setup",
+  phaAfterDataIdentityLabel,
+  phaAfterDataNoIdentityLabel,
+  phaStatusControlLabel]
 
 def abandonmentCaseLabels : Array String := #[
   "retention: an unpulled retained exchange keeps the peer read side OPEN",
@@ -1798,6 +2071,9 @@ def selectorLabels (selector : Option String) : Array String :=
   | some "c5-reset-no-readable-alert" => #[tlsResetNoReadableAlertLabel]
   | some "c11-connect-start-identity" => #[tlsConnectStartIdentityLabel]
   | some "c12-one-shot-h2-identity" => #[tlsOneShotH2IdentityLabel]
+  | some "pha-after-data-identity" => #[phaAfterDataIdentityLabel]
+  | some "pha-after-data-no-identity" => #[phaAfterDataNoIdentityLabel]
+  | some "pha-status-control" => #[phaStatusControlLabel]
   | some name => #[s!"runtime case {name}"]
 
 /-- Whether the optional selector admits the named control. -/
@@ -1844,6 +2120,9 @@ def runTlsCases (dir : System.FilePath) (source : String)
         ok := (← caseOpenExchangeMtls env) && ok
         ok := (← caseExchangeMtls env) && ok
         ok := (← caseH2CarrierClientSubject env) && ok
+        ok := (← casePhaAfterDataIdentity env) && ok
+        ok := (← casePhaAfterDataNoIdentity env) && ok
+        ok := (← casePhaStatusControl env) && ok
         ok := (← caseMismatchedClientKey env) && ok
         ok := (← caseIncompleteClientIdentity env) && ok
       if selectorAdmits selector "c5-delivered-alert" then
@@ -1854,6 +2133,12 @@ def runTlsCases (dir : System.FilePath) (source : String)
         ok := (← caseConnectStartMtls env) && ok
       if selectorAdmits selector "c12-one-shot-h2-identity" then
         ok := (← caseOneShotH2Identity env) && ok
+      if selectorAdmits selector "pha-after-data-identity" then
+        ok := (← casePhaAfterDataIdentity env) && ok
+      if selectorAdmits selector "pha-after-data-no-identity" then
+        ok := (← casePhaAfterDataNoIdentity env) && ok
+      if selectorAdmits selector "pha-status-control" then
+        ok := (← casePhaStatusControl env) && ok
       pure ok
     catch e => do
       let detail := s!"TLS setup failed: {e}"
@@ -1896,6 +2181,9 @@ def caseSelectorKnown : Option String → Bool
   | some "c5-reset-no-readable-alert" => true
   | some "c11-connect-start-identity" => true
   | some "c12-one-shot-h2-identity" => true
+  | some "pha-after-data-identity" => true
+  | some "pha-after-data-no-identity" => true
+  | some "pha-status-control" => true
   | some _ => false
 
 def runCases (selector : Option String) (positional : List String) : IO UInt32 := do

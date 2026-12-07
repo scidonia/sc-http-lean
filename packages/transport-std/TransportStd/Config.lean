@@ -3,8 +3,9 @@
 
   A `Config` carries only what the adapter performs: the engine's head and trailer bounds, the size
   of one parked read, the exchange-wide deadline, the carrier-setup timeout, the cancellation
-  handle, the trust an `https` exchange verifies against, and an optional client identity the
-  TLS session presents. It carries no timer of its own: the
+  handle, the trust an `https` exchange verifies against, an optional client identity the TLS
+  session presents, and whether that session offers TLS 1.3 post-handshake authentication. It
+  carries no timer of its own: the
   deadline is measured by one exchange from the moment it starts, and a cancelled exchange stops at
   a parked read or at the next phase boundary. Setup waiting is bounded by the earlier of the setup
   timeout and the exchange deadline; the native lookup and connect themselves are not cancelled.
@@ -54,6 +55,19 @@ structure Config where
   `Tls.Error.clientKey`, and a key that does not match its certificate is refused as
   `Tls.Error.clientKeyCheck`. -/
   tlsClientKeyFile : Option String := none
+  /-- Whether the TLS session offers TLS 1.3 post-handshake authentication, passed unchanged to
+  the shared session's `postHandshakeAuth`. The default `false` leaves the `post_handshake_auth`
+  extension out of the ClientHello. With `true`, a TLS 1.3 peer may request the client identity
+  after the handshake: a configured `tlsClientCertFile`/`tlsClientKeyFile` pair answers the
+  request, and a request arriving with neither configured is reported as
+  `Tls.Error.clientIdentityRequired`. The setting covers the request a peer makes only after it
+  has received the application request data. A peer that requests the identity before those bytes
+  are written is not promised: the write path feeds ciphertext without servicing the session's
+  read, so that request may surface the existing `Error.sendFailed` outcome. An accepted identity
+  is a TLS result, not an HTTP one — it implies no HTTP response, parsed body, or verified client
+  subject — and this setting changes no send-failure handling, so a reset that leaves no readable
+  alert still surfaces `Error.sendFailed`. The setting has no effect on TLS 1.2. -/
+  tlsPostHandshakeAuth : Bool := false
   /-- The ALPN protocols an `https` exchange offers, in preference order; the offer is the
   caller's, unchanged. Empty offers no extension, which carries HTTP/1.1 by default. A one-shot
   `exchange` that negotiates `h2` carries the one-stream HTTP/2 exchange; `openExchange`, `connect`,
