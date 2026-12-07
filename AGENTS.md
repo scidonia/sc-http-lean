@@ -272,6 +272,34 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash tests/interop/h2/run.sh
   ```
 
+- Strict client-identity interop against nginx. The suite starts one TLS 1.3 nginx on a dynamically
+  allocated `127.0.0.1` port with `ssl_verify_client on`, a temporary document root and logs, and
+  per-run material below the harness temporary root: a server CA and `localhost` leaf, a trusted
+  client CA with one client identity, and a separate untrusted client CA with its own identity.
+  Its Lean check is a native executable from its own Lake package under `tests/interop/mtls/`, for
+  the same reason the HTTP/2 TLS case needs one: the TLS route links the pinned OpenSSL bridge,
+  which `lake env lean --run` does not link. The check drives one fresh one-shot
+  `TransportStd.exchange` and two sequential requests through `TransportStd.pooledPool` with the
+  trusted identity, and asserts the exact status and body of each response. A session presenting no
+  identity and a session presenting an identity signed by the untrusted client CA each complete the
+  TLS handshake; nginx verifies the presented identity and answers the request with HTTP 400, which
+  the check asserts instead of a typed TLS refusal. The runner asserts nginx's own access log: all
+  five requests appear; the three successful ones carry `$ssl_client_verify=SUCCESS` and the
+  trusted identity's subject; the missing-identity row carries `NONE`; the untrusted-identity row
+  carries `FAILED:`; and the two pooled requests share one worker PID and `$connection` at request
+  ordinals 1 and 2 on a connection distinct from the one-shot exchange. Typed
+  `clientIdentityRequired` and handshake or record-layer TLS refusals remain covered by the
+  packages' strict-peer runtime checks and are not claimed for nginx. Normal cleanup removes the
+  per-run directory; if a failed cleanup must keep it for its logs, every private key file is
+  removed first, and a scrub that cannot remove a key removes the whole directory instead so no
+  private material survives. A directory removal that fails before the scrub is retried after it,
+  whatever the scrub's outcome, and cleanup fails and reports the per-run root without key material
+  either way. The suite's own checks exercise that retained-root scrub, the fallback removal, and
+  injected removal failures before starting nginx. No public network is used.
+  ```bash
+  nix develop "path:$PWD" -c bash tests/interop/mtls/run.sh
+  ```
+
 ## Dependencies
 
 The adapter packages pin their native dependencies, and the suite requires those packages by
