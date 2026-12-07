@@ -300,6 +300,29 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash tests/interop/mtls/run.sh
   ```
 
+- WebSocket interop against independent loopback peers. The suite starts a Python `websockets`
+  server, an independent `websocat` mirror and a TLS nginx that proxies `/ws` to the Python
+  server, each on a dynamically allocated `127.0.0.1` port with a temporary document root and
+  logs, and a per-run CA and `localhost` leaf below the harness temporary root. The dev shell
+  provides a Python interpreter carrying the locked nixpkgs input's
+  `python3Packages.websockets` package, and the `websocat` binary. Its Lean check
+  is a native executable from its own Lake package under `tests/interop/ws/`, because the `wss`
+  route links the pinned OpenSSL bridge that `lake env lean --run` does not link. The
+  check drives only the public `WebSocketStd.connect`, `sendText`, `sendBinary`, `receive?` and
+  `close` operations: a Python text echo and binary echo, a server-fragmented text message
+  reassembled into one message, the continuation text the Python server sends only after its pong
+  waiter completes, a client close with code 4002 and reason `client goodbye`, the client's
+  observation of the server's close code 4001, the independent `websocat` text echo, and a `wss`
+  upgrade whose success is the client-validated 101 plus an echo through the nginx proxy. The
+  script runs an independent Python client directly against the Python server and asserts the
+  server's own records (`PONG` and `client-close|4002|client goodbye`) and nginx's access-log row
+  for `GET /ws` with status 101. Autobahn `wstest`, outbound fragmentation and an explicit client
+  ping are reported as named `GAP` lines, never as passes. Normal harness cleanup stops every
+  server and removes the per-run root; no public network is used.
+  ```bash
+  nix develop "path:$PWD" -c bash tests/interop/ws/run.sh
+  ```
+
 ## Dependencies
 
 The adapter packages pin their native dependencies, and the suite requires those packages by
