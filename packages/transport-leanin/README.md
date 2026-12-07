@@ -31,7 +31,7 @@ check executable needs. LeanIn is the `v0.6.1` release, which contains `LeanIn.N
 | `Stream.response : Http.StreamResponse` | The final head, available before any body byte. |
 | `Stream.read? : Stream → Task.EAsync Error (Option Http.StreamPiece)` | Pull one body chunk or the trailer section; `none` after completion. |
 | `Stream.close : Stream → Task.EAsync Error Unit` | Release the carrier early. Idempotent. |
-| `Config` | The engine's `Limits`, the TLS plaintext read size, the relative connect timeout (further capped by `Controls.deadlineAt`), the TLS trust anchor (`caFile`), and the ALPN offer. |
+| `Config` | The engine's `Limits`, TLS read size and connect timeout (capped by `Controls.deadlineAt`), CA trust anchor (`caFile`), optional paired client certificate/key (`tlsClientCertFile`/`tlsClientKeyFile`, both `none` by default), and ALPN offer. |
 | `Controls` | The caller's runtime `hooks` and `clock`, its stop token, the relative `readDeadline` bound for each carrier read, and the absolute `deadlineAt` instant, in nanoseconds on `clock.now`, for the whole exchange. `Controls.withoutStop hooks clock` makes a never-set token with neither bound. |
 | `Error` | URL/scheme refusals, resolve/connect/send/receive failures, a typed `Tls.Error`, an unsupported negotiated ALPN, an invalid TLS read geometry, the engine's typed `Failure`, and cleanup failure. A connect refused because the absolute deadline had already passed is `.connectFailed`; an expired TLS handshake or response read is `.protocolFailed .deadlineExpired`. |
 
@@ -86,6 +86,15 @@ is ever reported as an end of input.
 checks the chain against the platform store plus `Config.caFile`, checks the peer name against
 the URL host, and requires TLS 1.2 or later. A refused setup, chain, name, or protocol is
 `Error.tlsFailed`; a missing or unreadable trust anchor is the same class.
+
+The optional `Config.tlsClientCertFile` and `Config.tlsClientKeyFile` must be supplied together;
+both default to `none`, preserving server-only client-auth behavior. A one-sided pair is
+`Error.tlsFailed (Tls.Error.setup)` before the handshake. An unreadable client certificate or key
+is `Error.tlsFailed (Tls.Error.clientCertificate)` or `Error.tlsFailed (Tls.Error.clientKey)`, and a
+valid key that does not match its certificate is `Error.tlsFailed (Tls.Error.clientKeyCheck)`. When
+a strict peer requires a client identity and its alert is readable, the result is
+`Error.tlsFailed (Tls.Error.clientIdentityRequired)`. Server chain and hostname verification remain
+enabled as described above.
 
 The ALPN offer preserves `Config.tlsAlpn`'s order. After the handshake the adapter accepts only
 `none` or `some "http/1.1"`; a different negotiated selection is `Error.unsupportedAlpn protocol`,
@@ -152,9 +161,10 @@ repository requires to contain neither LeanIn nor `Std.Async`, is unchanged.
 
 ## Build and check
 
-Run the build and check from the repository root through the root dev shell. The artifacts
-directory holds the peer binary and copies of the tracked certificate fixtures, so a run never
-builds into the package tree:
+Run the build and check from the repository root through the root dev shell. The artifact
+directory holds both peer binaries and copies of the tracked server certificate fixtures; the
+check generates client identity and malformed-load inputs beneath it. Build artifacts stay outside
+the package tree:
 
 ```bash
 artifacts=$(mktemp -d /tmp/transport-leanin-check.XXXXXX)
@@ -168,16 +178,23 @@ export ARTIFACTS="$artifacts"
 nix develop "path:$PWD" -c bash -c '
   cd packages/transport-leanin &&
   cc -O2 -std=c11 -Wall -Wextra -o "$ARTIFACTS/transport-leanin-peer" peer/peer.c -lssl -lcrypto &&
+  cc -O2 -std=c11 -Wall -Wextra -o "$ARTIFACTS/transport-leanin-mtls-peer" check/MtlsPeer.c -lssl -lcrypto &&
   lake build &&
   lake build transport-leanin-check &&
-  lake exe transport-leanin-check "$ARTIFACTS/transport-leanin-peer" "$ARTIFACTS/certificates"'
+  timeout --kill-after=1s 60s lake exe transport-leanin-check "$ARTIFACTS/transport-leanin-peer" "$ARTIFACTS/certificates" "$ARTIFACTS/transport-leanin-mtls-peer"'
 ```
+
+The 60-second process-group timeout wraps only the executable after the compiler and Lake build
+steps; it prevents a stalled peer/alert readiness or check case from hanging the invocation.
+
 
 The committed fixtures under `peer/fixtures/` are the TLS material: `ca.crt` is the authority the
 verified-success case trusts, `server.crt` and `server.key` are a leaf for the DNS name
 `localhost` issued by it, and `untrusted.crt` is a different authority used as the trust-refusal
 case's anchor. Their validity is fixed (2020-01-01 through 2049-12-31), so a run depends on no
 clock-relative certificate creation; the check copies the four files into its artifact directory.
+The client-identity checks generate a client CA, certificate, matching and mismatched keys, and
+malformed client certificate/key files in that directory.
 
 The peer binds `127.0.0.1` on an ephemeral port, prints `PORT <n>`, and serves one connection.
 Plain modes are `normal`, `chunked`, `close`, `hold`, `stall`, and `trickle`; TLS modes are
@@ -189,11 +206,19 @@ byte, so the caller controls when the bytes arrive. Stall modes print one `READY
 request is fully received, and ALPN modes report `REQUEST` or `NO_REQUEST` for their decrypted
 channel.
 
+The separate strict mTLS peer is built from `check/MtlsPeer.c` and requires a TLS 1.3 client
+certificate issued by the generated client CA. It binds only `127.0.0.1`, prints `PORT` and
+`LISTENING` after the listener is ready, and reports `SUBJECT` only after accepting the client's
+identity. A missing required identity produces `ALERT_SENT` after the peer sends its TLS alert;
+the peer serves the same fixed five-byte response as the TLS peer.
+
 The check executable is `transport-leanin-check`, with its root module under `check/`. It is not a
 default target, so a plain `lake build` does not require the driver source; build it by name once
-its driver is present. The peer and certificate directory are the first two arguments, or
-`TRANSPORT_LEANIN_PEER` and `TRANSPORT_LEANIN_CERTIFICATES`; both must name the artifact copies,
-never a generated path in the package tree.
+its driver is present. The peer executable and certificate directory are the first two arguments,
+or `TRANSPORT_LEANIN_PEER` and `TRANSPORT_LEANIN_CERTIFICATES`; the strict mTLS peer is the optional
+third argument. Supply it to exercise client-identity success and required-identity refusal; when
+omitted, the check notes that those peer cases are skipped while setup/load refusal cases still run.
+All paths name artifact copies, never generated paths in the package tree.
 
 The package's checks stay here; the repository conformance suite does not collect them.
 
