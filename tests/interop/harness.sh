@@ -26,10 +26,13 @@
 #
 # harness_cleanup stops every registered process and reports each one it could not stop; a failed
 # pid stays registered and the per-run directory is kept so its logs remain available, and cleanup
-# returns nonzero. harness_exit_trap preserves the caller's exit status and turns a failed
-# cleanup into a nonzero exit. harness_signal_trap runs the same cleanup on INT or TERM and then
-# exits nonzero, with 128+the signal as the status when cleanup succeeds. Both handlers clear the
-# traps before cleaning up so a handler cannot re-enter itself.
+# returns nonzero. Before a retained directory is kept, every private key file below it is removed;
+# if a key cannot be removed, the whole directory is removed instead, and if that also fails the
+# failure is reported against the per-run root and cleanup still returns nonzero. harness_exit_trap
+# preserves the caller's exit status and turns a failed cleanup into a nonzero exit.
+# harness_signal_trap runs the same cleanup on INT or TERM and then exits nonzero, with 128+the
+# signal as the status when cleanup succeeds. Both handlers clear the traps before cleaning up so a
+# handler cannot re-enter itself.
 
 HARNESS_ROOT=
 HARNESS_PIDS=()
@@ -40,6 +43,7 @@ HARNESS_NGHTTPD_LOG=
 HARNESS_NGINX_PID=
 HARNESS_NGINX_PORT=
 HARNESS_NGINX_LOG=
+HARNESS_NGINX_ACCESS_LOG=
 
 # Create the per-run directory tree and reset the process registry so a nested harness starts
 # clean. Prints the directory path. Returns nonzero without touching any document-root, log or
@@ -214,13 +218,45 @@ harness_stop() {
   return 0
 }
 
+# Remove the private key files below root. Called only when cleanup must keep the per-run directory
+# for its diagnostic logs: the logs and public certificates stay readable, but no private key
+# material survives a failed cleanup. Every key is attempted; a failure is reported with the
+# per-run root and no key content, and returns nonzero.
+harness_scrub_credentials() {
+  local root=$1 removed=0 failed=0 key keys
+  [[ -n $root && -d $root ]] || return 0
+  if ! keys=$(find "$root" -type f -name '*.key' -print 2>/dev/null); then
+    printf 'harness: could not search %s for private key material\n' "$root" >&2
+    return 1
+  fi
+  while IFS= read -r key; do
+    [[ -n $key ]] || continue
+    if rm -f -- "$key" 2>/dev/null; then
+      removed=$((removed + 1))
+    else
+      failed=$((failed + 1))
+    fi
+  done <<<"$keys"
+  if ((failed)); then
+    printf 'harness: could not remove %s private key file(s) below %s\n' "$failed" "$root" >&2
+    return 1
+  fi
+  if ((removed)); then
+    printf 'harness: removed %s private key file(s) below %s\n' "$removed" "$root" >&2
+  fi
+  return 0
+}
+
 # Stop every registered process in reverse order, then remove the per-run directory. Every
 # registered pid is attempted even when one cannot be stopped: the failure is reported, that pid
 # stays registered (harness_stop unregisters only a process it reaped), and the per-run directory
-# is kept so its logs remain available. Returns nonzero when any stop failed or the directory
-# could not be removed. Safe to call more than once, from an EXIT trap, after a partial start, or
-# after an explicit stop. The registry is copied first because harness_stop unregisters as it
-# reaps.
+# is kept so its logs remain available after its private key material is removed. When a key cannot
+# be removed, the whole directory is removed instead. A directory removal that fails before the
+# scrub is retried after it, whatever the scrub's outcome, and every failure is reported against
+# the per-run root. Returns nonzero when any stop failed, a private key could not be removed, or the
+# directory could not be removed. Safe to call more than once, from an EXIT trap, after a partial
+# start, or after an explicit stop. The registry is copied first because harness_stop unregisters as
+# it reaps.
 harness_cleanup() {
   local i status=0 root=${HARNESS_ROOT:-}
   local -a pids=("${HARNESS_PIDS[@]}")
@@ -234,14 +270,49 @@ harness_cleanup() {
   done
   if ((status != 0)); then
     if [[ -n $root ]]; then
-      printf 'harness: cleanup kept %s because a registered process is still running\n' \
-        "$root" >&2
+      if harness_scrub_credentials "$root"; then
+        printf 'harness: cleanup kept %s because a registered process is still running\n' \
+          "$root" >&2
+      else
+        # Keeping a root whose private key material survived is not an option, so fall back to
+        # removing the whole directory. The scrub failure and the process failure both remain
+        # visible in the exit status either way.
+        if rm -rf "$root"; then
+          printf 'harness: cleanup removed %s because its private key material could not be removed\n' \
+            "$root" >&2
+        else
+          printf 'harness: cleanup kept %s because a registered process is still running and its private key material could not be removed\n' \
+            "$root" >&2
+        fi
+      fi
     fi
     return 1
   fi
   if [[ -n $root && -d $root ]]; then
     if ! rm -rf "$root"; then
-      printf 'harness: cleanup could not remove the per-run directory %s\n' "$root" >&2
+      local scrub_ok=1
+      if ! harness_scrub_credentials "$root"; then
+        scrub_ok=0
+      fi
+      # The first whole-root removal failed, so try it again after the scrub whether the scrub
+      # succeeded or not. Every outcome is reported against the per-run root only.
+      if rm -rf "$root"; then
+        if ((scrub_ok)); then
+          printf 'harness: cleanup removed %s after its initial directory removal failed\n' \
+            "$root" >&2
+        else
+          printf 'harness: cleanup removed %s after its private key material could not be removed\n' \
+            "$root" >&2
+        fi
+      else
+        if ((scrub_ok)); then
+          printf 'harness: cleanup could not remove the per-run directory %s after its initial removal failed\n' \
+            "$root" >&2
+        else
+          printf 'harness: cleanup could not remove the per-run directory %s or its private key material\n' \
+            "$root" >&2
+        fi
+      fi
       return 1
     fi
   fi
@@ -330,16 +401,82 @@ start_nghttpd() {
   return 1
 }
 
-# Start nginx with TLS serving root on a dynamically chosen loopback port, using the certificate
-# pair below certs and writing its logs below logdir. On success HARNESS_NGINX_PID,
-# HARNESS_NGINX_PORT and HARNESS_NGINX_LOG hold the process, its port and its error log.
-start_nginx() {
-  local root=$1 certs=$2 logdir=$3 attempts=${4:-20} attempt port prefix conf pid
-  for ((attempt = 1; attempt <= attempts; attempt++)); do
-    port=$(harness_pick_port)
-    prefix="$logdir/nginx-$attempt"
-    conf="$prefix/nginx.conf"
-    mkdir -p "$prefix"
+# Generate a client authority and one client identity below dir. Prints nothing; the authority is
+# dir/<stem>-ca.crt with its key, and the identity is dir/<stem>.crt and dir/<stem>.key with subject
+# CN=cn and the client-authentication extended key usage. The identity is signed by its own
+# authority, so a listener trusting one stem's authority refuses the other stem's identity.
+harness_generate_client_identity() {
+  local dir=$1 stem=$2 cn=$3 log=$1/openssl.log
+  mkdir -p "$dir" || return 1
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 \
+    -keyout "$dir/$stem-ca.key" -out "$dir/$stem-ca.crt" -days 1 \
+    -subj "/CN=interop $stem authority" \
+    -addext 'basicConstraints=critical,CA:TRUE' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    >>"$log" 2>&1 || return 1
+  openssl req -newkey rsa:2048 -nodes -sha256 \
+    -keyout "$dir/$stem.key" -out "$dir/$stem.csr" \
+    -subj "/CN=$cn" \
+    >>"$log" 2>&1 || return 1
+  cat >"$dir/$stem.ext" <<'EOF' || return 1
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=clientAuth
+EOF
+  openssl x509 -req -in "$dir/$stem.csr" \
+    -CA "$dir/$stem-ca.crt" -CAkey "$dir/$stem-ca.key" -CAcreateserial \
+    -out "$dir/$stem.crt" -days 1 -sha256 -extfile "$dir/$stem.ext" \
+    >>"$log" 2>&1 || return 1
+  chmod 600 "$dir/$stem-ca.key" "$dir/$stem.key" || return 1
+}
+
+# Generate the strict client-identity material below dir: the server authority and localhost leaf
+# from harness_generate_certificates, a trusted client authority with one identity, and a separate
+# untrusted client authority with its own identity. Every generated private key is mode 600.
+harness_generate_mtls_certificates() {
+  local dir=$1
+  mkdir -p "$dir" || return 1
+  harness_generate_certificates "$dir" || return 1
+  harness_generate_client_identity "$dir" trusted-client interop-trusted-client || return 1
+  harness_generate_client_identity "$dir" untrusted-client interop-untrusted-client || return 1
+}
+
+# Write one nginx configuration serving root on port with the server certificate pair below certs.
+# An empty client_ca keeps the server-authentication-only listener. A nonempty client_ca makes the
+# listener strict: TLS 1.3 only, the peer's client certificate required and verified against that
+# authority, one worker, and an access-log format that records the worker pid, the connection
+# serial and request ordinal, the target, the status, the client-verification result and the
+# client subject.
+harness_write_nginx_config() {
+  local conf=$1 prefix=$2 port=$3 certs=$4 root=$5 client_ca=$6
+  if [[ -n $client_ca ]]; then
+    cat >"$conf" <<EOF
+pid $prefix/nginx.pid;
+error_log $prefix/error.log info;
+worker_processes 1;
+events {
+  worker_connections 64;
+}
+http {
+  log_format interop_mtls '\$pid|\$connection|\$connection_requests|\$request_method|\$uri|\$status|\$ssl_client_verify|\$ssl_client_s_dn';
+  access_log $prefix/access.log interop_mtls;
+  server {
+    listen 127.0.0.1:$port ssl;
+    server_name localhost;
+    ssl_protocols TLSv1.3;
+    ssl_certificate $certs/server.crt;
+    ssl_certificate_key $certs/server.key;
+    ssl_client_certificate $client_ca;
+    ssl_verify_client on;
+    ssl_verify_depth 1;
+    root $root;
+    location / {
+      try_files \$uri =404;
+    }
+  }
+}
+EOF
+  else
     cat >"$conf" <<EOF
 pid $prefix/nginx.pid;
 error_log $prefix/error.log info;
@@ -360,21 +497,60 @@ http {
   }
 }
 EOF
+  fi
+}
+
+# Start one nginx process with a freshly generated configuration. Every listener must be owned by
+# the launched process before the caller proceeds; a failed start is stopped cleanly and retried on
+# a new port. client_ca selects the strict client-identity configuration; name labels the process
+# in harness diagnostics.
+harness_start_nginx() {
+  local root=$1 certs=$2 logdir=$3 attempts=$4 client_ca=$5 name=$6
+  local attempt port prefix conf pid
+  for ((attempt = 1; attempt <= attempts; attempt++)); do
+    port=$(harness_pick_port)
+    prefix="$logdir/nginx-$attempt"
+    conf="$prefix/nginx.conf"
+    mkdir -p "$prefix"
+    harness_write_nginx_config "$conf" "$prefix" "$port" "$certs" "$root" "$client_ca" || return 1
     nginx -p "$prefix" -c "$conf" -g 'daemon off;' >"$prefix/nginx.out" 2>"$prefix/nginx.err" &
     pid=$!
-    harness_register "$pid" nginx
+    harness_register "$pid" "$name"
     if harness_wait_tcp "$pid" 127.0.0.1 "$port" 20 0.05; then
       HARNESS_NGINX_PID=$pid
       HARNESS_NGINX_PORT=$port
       HARNESS_NGINX_LOG=$prefix/error.log
+      HARNESS_NGINX_ACCESS_LOG=$prefix/access.log
       return 0
     fi
-    if ! harness_stop "$pid" nginx; then
-      printf 'harness: nginx pid %s could not be stopped after a failed start; aborting\n' \
-        "$pid" >&2
+    if ! harness_stop "$pid" "$name"; then
+      printf 'harness: %s pid %s could not be stopped after a failed start; aborting\n' \
+        "$name" "$pid" >&2
       return 1
     fi
   done
-  printf 'harness: nginx could not bind on 127.0.0.1 after %s attempts\n' "$attempts" >&2
+  printf 'harness: %s could not bind on 127.0.0.1 after %s attempts\n' "$name" "$attempts" >&2
   return 1
+}
+
+# Start nginx with TLS serving root on a dynamically chosen loopback port, using the certificate
+# pair below certs and writing its logs below logdir. On success HARNESS_NGINX_PID,
+# HARNESS_NGINX_PORT, HARNESS_NGINX_LOG and HARNESS_NGINX_ACCESS_LOG hold the process, its port,
+# its error log and its access log.
+start_nginx() {
+  local root=$1 certs=$2 logdir=$3 attempts=${4:-20}
+  harness_start_nginx "$root" "$certs" "$logdir" "$attempts" "" nginx
+}
+
+# Start nginx in strict client-identity mode: the listener presents the server certificate pair
+# below certs, requires a client certificate verified against client_ca, and logs the worker pid,
+# connection serial, request ordinal, target, status, verification result and client subject. On
+# success the HARNESS_NGINX_* variables are set as for start_nginx.
+start_nginx_mtls() {
+  local root=$1 certs=$2 logdir=$3 client_ca=$4 attempts=${5:-20}
+  if [[ -z $client_ca ]]; then
+    printf 'harness: strict client-identity mode needs a client certificate authority\n' >&2
+    return 1
+  fi
+  harness_start_nginx "$root" "$certs" "$logdir" "$attempts" "$client_ca" nginx-mtls
 }

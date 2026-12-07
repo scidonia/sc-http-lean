@@ -2,9 +2,9 @@
   What one exchange is told about its response bounds, its reads, and its TLS verification.
 
   There is no switch that disables certificate verification: the shared `Tls.Session` verifies the
-  chain and the peer name, and this adapter exposes only the trust anchor and the ALPN offer it
-  adds to that verification. A missing or failing anchor is a typed TLS refusal, never a silent
-  downgrade.
+  chain and the peer name, and this adapter exposes the trust anchor, an optional client identity,
+  and the ALPN offer it adds to that verification. A missing or failing anchor is a typed TLS
+  refusal, never a silent downgrade.
 -/
 import Http.Wire.Types
 import LeanIn.Runtime.Clock
@@ -24,6 +24,20 @@ structure Config where
   /-- A certificate-authority file added to the platform trust store. Verification itself cannot
   be turned off. -/
   caFile : Option String := none
+  /-- A PEM client certificate presented when the TLS peer requests one, supplied together with
+  `tlsClientKeyFile`. `none` on both fields keeps the session's server-only behaviour; supplying
+  only one of the pair is refused as `Error.tlsFailed (Tls.Error.setup)` before the handshake. A
+  client certificate or key that cannot be loaded is refused as
+  `Error.tlsFailed (Tls.Error.clientCertificate)` or `Error.tlsFailed (Tls.Error.clientKey)`.
+  Whether a peer requests and trusts the identity is the peer's decision, and the server certificate
+  is verified under the unchanged trust rules either way. -/
+  tlsClientCertFile : Option String := none
+  /-- The PEM private key matching `tlsClientCertFile`, supplied together with it. A client
+  certificate or key that cannot be loaded is refused as
+  `Error.tlsFailed (Tls.Error.clientCertificate)` or `Error.tlsFailed (Tls.Error.clientKey)`, and a
+  key that does not match its certificate is refused as
+  `Error.tlsFailed (Tls.Error.clientKeyCheck)`. -/
+  tlsClientKeyFile : Option String := none
   /-- The ALPN protocols offered on an `https` exchange, in preference order. The session sends
   them in this order and the adapter does not reorder them. -/
   tlsAlpn : Array String := #["http/1.1"]

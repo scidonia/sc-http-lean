@@ -1,152 +1,167 @@
-# Interop harness: HTTP/1.1 and HTTP/2 against real servers
+# mTLS completion: LeanIn parity, write-failure evidence, real-server interop
 
-Validate the client against real server implementations from nixpkgs, not only against our own
-fixtures and proofs. The harness is loopback-only, starts and stops its own servers, and every case
-names the peer, the request and the observed response.
-
-This DAG started stacked on `dag/http2-multiplexing` because the HTTP/2 interop item needs the
-multiplexed client. That branch is merged into `main`, so the interop work applies cleanly on top.
+Finish the client-identity work around `TransportStd` and `TransportLeanin`, and validate
+client authentication against a real server. The LeanIn 0.7.0 migration and the remaining
+HTTP/2 work are explicitly out of scope for this DAG.
 
 ## Decisions
 
-- **Real servers, pinned by Nix.** `nghttpd` (from the `nghttp2` already locked for the peer)
-  and `nginx` are dev-shell inputs. No public network, no root, ephemeral ports, temp dirs and
-  certs, bounded start and stop, captured logs.
-- **WebSocket interop is deferred** to its own follow-up
-  ([#59](https://github.com/scidonia/sc-http-lean/issues/59)); this DAG validates HTTP/1.1 and
-  HTTP/2 only, and the flake does not gain a WebSocket server yet.
-- **Validation is not a manufactured red.** New harness cases are expected to pass on first run;
-  a case that finds an incompatibility produces a defect with its own fix and red. The absence of
-  a pre-fix red for a new validation case is recorded, not papered over.
-- **The h2 carrier is production work.** At the start of this DAG, the multiplexer had no
-  long-lived socket/TLS `Carrier`; interop needs that seam, and it is its own item with its own
-  focused checks.
-- **One command per suite**, documented in `AGENTS.md`; the final gate runs them all plus the
-  suite.
+- **Scope.** Four issues: #61 (LeanIn TLS/https loopback check), #65 (LeanIn client
+  identity parity), #66 (deterministic typed refusal on a failed write), #67 (real-server
+  mTLS interop and the pooled carrier). #50 waits for LeanIn 0.8.0; #57 and the HTTP/2
+  remainder wait with it.
+- **One pin bump.** I3 owns the single `sc-tls` v0.5.0 pin across both adapters, the
+  websocket packages, the suite and the interop H2 package, and the AGENTS dependency
+  note. No other item edits manifests or lakefiles.
+- **Evidence, not claims.** I3 may assert a typed refusal only when the alert is
+  readable; an alert lost to a reset stays `sendFailed`. Early-response bytes must be
+  preserved or the limitation recorded explicitly, never silently dropped. I4 names the
+  server-side observation that proves client authentication.
+- **Validation is not a manufactured red.** I1 and I4 are verification work; new cases
+  are expected to pass once real. A case that finds a defect produces its own fix and
+  red. I2 and I3 have behavior contracts in their selected workflow profiles.
+- **Profiles.** I2 is Assurance (client identity). I1, I3 and I4 are Standard.
 
 ## Items
 
-| Id | Title | Size | Profile | Workflow |
-| --- | --- | --- | --- | --- |
-| I1 | Loopback server harness and nixpkgs peers | L | Standard | build-first |
-| I2 | HTTP/1.1 interop against nginx | L | Standard | build-first |
-| I3 | Long-lived socket/TLS carrier for the multiplexer | L | Standard | build-first |
-| I4 | HTTP/2 interop against nghttpd | L | Standard | build-first |
+| Id | Title | Size | Profile | Workflow | Depends on |
+| --- | --- | --- | --- | --- | --- |
+| I1 | LeanIn TLS/https loopback check | L | Standard | build-first | - |
+| I2 | LeanIn client identity (mTLS parity) | M | Assurance | build-first | I1 |
+| I3 | Deterministic typed refusal after a failed request write | L | Standard | build-first | - |
+| I4 | Real-server mTLS interop and pooled carrier | M | Standard | build-first | - |
 
 ## Sequencing
 
-I1 lands first: it owns the supervisor and the flake/AGENTS surface. I2 and I3 then run in
-parallel on separate directories; I4 consumes I3's carrier. All items edit `flake.nix`/`AGENTS.md`
-or the harness runner, so those paths serialize in declared order; per-suite directories do not
-overlap. WebSocket interop is deferred to
-[#59](https://github.com/scidonia/sc-http-lean/issues/59) and is not part of this DAG.
+I1 lands first and builds the LeanIn TLS fixture/check. I2 reuses that fixture, so it
+follows I1; the two share `packages/transport-leanin/check`. I3 is independent of I1/I2
+and can run beside I2 once I1 is accepted. I4 shares `AGENTS.md` and `flake.nix` with
+I1/I3, so it runs after them. The single `sc-tls` pin bump belongs to I3; the other items
+consume whatever tag the collector then carries.
 
 ```json
 {
   "version": 2,
-  "collector": "dag/interop-harness",
+  "collector": "dag/mtls-completion",
   "base": "origin/main",
   "merge": "merge",
   "delivery": "branch",
-  "ci": "advisory",
   "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && cd tests/suite && lake build && lake exe http-suite'",
   "interfaces": [
     {
-      "id": "INTEROP-RUN",
-      "name": "documented harness runner and per-suite commands",
+      "id": "LEANIN-TLS-CHECK",
+      "name": "LeanIn TLS loopback check",
       "owner": "I1",
-      "surface": ["tests/interop/", "AGENTS.md", "flake.nix"]
-    },
-    {
-      "id": "H2-CARRIER",
-      "name": "long-lived socket/TLS carrier for the HTTP/2 multiplexer",
-      "owner": "I3",
-      "surface": ["packages/transport-std/"]
+      "surface": [
+        "packages/transport-leanin/check"
+      ]
     }
   ],
+  "settlements": [],
   "items": [
     {
       "id": "I1",
-      "title": "Loopback server harness and nixpkgs peers",
-      "outcome": "One harness starts and stops local nghttpd and nginx instances on ephemeral loopback ports with temp certs and directories, waits for readiness deterministically, captures logs, kills on timeout, and exposes one documented command per suite; the flake provides the servers.",
+      "title": "LeanIn TLS/https loopback check",
+      "outcome": "The transport-leanin check proves the TLS/https exchange against a loopback TLS peer: handshake and certificate verification, ALPN selection, and the clean close versus truncated outcomes, with temporary credentials and no public network.",
       "dependsOn": [],
+      "consumes": [],
       "ownedPaths": [
-        "tests/interop/",
-        "flake.nix",
+        "packages/transport-leanin/check",
         "AGENTS.md"
       ],
       "overlap": "serialize",
-      "overlapNote": "flake.nix and AGENTS.md are shared with I2-I4",
+      "overlapNote": "AGENTS.md is shared with I2-I4; the check directory is shared with I2",
       "order": 1,
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "harness starts nghttpd and nginx on loopback, serves a static file, and stops both on success and on a forced failure",
-        "a readiness probe fails loudly if a server never accepts, and a bounded kill reaps it",
-        "the documented command runs from a clean shell with no public network"
+        "a configured-CA https exchange completes and the response bytes are asserted",
+        "an untrusted CA and a name mismatch are refused before a response",
+        "ALPN offer/selection and the clean close_notify versus truncated distinction are asserted"
       ],
-      "commit": "test: add the loopback interop harness and server peers"
+      "commit": "test: add a TLS loopback exchange check to transport-leanin"
     },
     {
       "id": "I2",
-      "title": "HTTP/1.1 interop against nginx",
-      "outcome": "The client is exercised against nginx over HTTP/1.1: methods, chunked and close-delimited responses, keep-alive reuse, redirects, HEAD, 204/304, malformed responses, and deadlines, with each case naming the server observations.",
+      "title": "LeanIn client identity (mTLS parity)",
+      "outcome": "TransportLeanin can carry an optional client certificate/key pair into its verified TLS session, preserving the server-only default and the typed identity refusals, with loopback strict-peer evidence.",
       "dependsOn": ["I1"],
-      "consumes": ["INTEROP-RUN"],
+      "consumes": ["LEANIN-TLS-CHECK"],
       "ownedPaths": [
-        "tests/interop/http1/"
+        "packages/transport-leanin/TransportLeanin",
+        "packages/transport-leanin/check",
+        "packages/transport-leanin/README.md",
+        "AGENTS.md"
       ],
       "overlap": "serialize",
-      "overlapNote": "the runner and AGENTS command entries are shared with I1/I4",
+      "overlapNote": "the check directory is shared with I1; I2 edits the transport-leanin AGENTS command while I3 edits the dependency note",
       "order": 2,
-      "profile": "Standard",
+      "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
-        "each HTTP/1.1 case completes against nginx with the expected body/status, or reports a named gap",
-        "keep-alive reuse and redirect behaviour are observed on the wire, not inferred",
-        "a deadline case against a stalling endpoint fails typed and bounded"
+        "a configured client identity is accepted by a strict TLS 1.3 loopback peer and the response completes",
+        "no identity against the strict peer reports clientIdentityRequired when the alert is readable",
+        "one-only and mismatched pairs report setup and clientKeyCheck exactly"
       ],
-      "commit": "test: add HTTP/1.1 interop cases against nginx"
+      "commit": "transport-leanin: carry an optional client identity for mTLS"
     },
     {
       "id": "I3",
-      "title": "Long-lived socket/TLS carrier for the multiplexer",
-      "outcome": "The std adapter exposes a long-lived TCP/TLS carrier with ALPN h2 that the multiplexer can drive for many streams on one connection, including a clean close and typed transport failures.",
-      "dependsOn": ["I1"],
+      "title": "sc-tls v0.5.0 pin and dependency documentation",
+      "outcome": "The repository pins sc-tls v0.5.0 once across both adapters and affected manifests, with the public version examples and the failure? input/plaintext limit documented. The failed-write recovery is out of this item: it is blocked on a post-handshake-auth capability tracked by sc-tls-lean#14 and remains open in sc-http-lean#66.",
+      "dependsOn": [],
+      "consumes": [],
       "ownedPaths": [
-        "packages/transport-std/"
+        "packages/transport-std/TransportStd/Exchange.lean",
+        "packages/transport-std/check/Runtime.lean",
+        "packages/transport-std/check/MtlsRefusalPeer.c",
+        "packages/transport-std/lakefile.lean",
+        "packages/transport-std/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/websocket-std/lake-manifest.json",
+        "packages/websocket-leanin/lake-manifest.json",
+        "tests/suite/lake-manifest.json",
+        "tests/interop/h2/lake-manifest.json",
+        "README.md",
+        "packages/transport-std/README.md",
+        "AGENTS.md"
       ],
-      "overlap": "advisory",
+      "overlap": "serialize",
+      "overlapNote": "AGENTS.md is shared with I1 and I4; the pin files are this item's alone",
       "order": 3,
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "two streams share one TLS connection to a loopback h2 peer and complete independently",
-        "peer close and a mid-stream transport failure surface typed and release both streams",
-        "the existing one-shot exchange and its checks are unchanged"
+        "all affected lakefiles and manifests resolve sc-tls v0.5.0, and the existing adapter, websocket, suite and H2 checks stay green",
+        "the public version examples name v0.5.0 and the AGENTS dependency note states the failure? input/plaintext limit without a recovery claim",
+        "the std bounded sendFailed-on-lost-alert limitation is stated, and no recovery behavior is claimed"
       ],
-      "commit": "transport-std: add a long-lived carrier for multiplexed h2"
+      "commit": "transport-std: recover a pending TLS refusal after a failed write"
     },
     {
       "id": "I4",
-      "title": "HTTP/2 interop against nghttpd",
-      "outcome": "The multiplexed client drives real nghttpd instances over h2c and TLS h2: interleaved streams, request bodies, flow control, and GOAWAY, with nghttp/h2load as independent controls that the server speaks h2.",
-      "dependsOn": ["I1", "I3"],
-      "consumes": ["INTEROP-RUN", "H2-CARRIER"],
+      "title": "Real-server mTLS interop and pooled carrier",
+      "outcome": "The interop harness proves client authentication against a real server that verifies client certificates, including a pooled/reused connection, with temporary credentials and loopback-only execution.",
+      "dependsOn": [],
+      "consumes": [],
       "ownedPaths": [
-        "tests/interop/h2/"
+        "tests/interop/mtls",
+        "tests/interop/harness.sh",
+        "flake.nix",
+        "AGENTS.md"
       ],
       "overlap": "serialize",
-      "overlapNote": "the runner and AGENTS command entries are shared with I1/I2",
+      "overlapNote": "AGENTS.md and flake.nix are shared with I1/I3",
       "order": 4,
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "two streams interleave over one connection to nghttpd and return their own bodies",
-        "an upload with flow-controlled DATA completes and nghttpd acknowledges it",
-        "an independent nghttp/h2load request to the same server proves the server is genuinely h2"
+        "a real server configured to verify a client certificate accepts the configured identity and returns the expected response",
+        "a missing or untrusted client identity is refused by the server and reported as the typed client error",
+        "the same identity works on a reused pooled connection, and the server-side observation proves client authentication"
       ],
-      "commit": "test: add HTTP/2 interop cases against nghttpd"
+      "commit": "test: add mTLS interop against a real server"
     }
   ]
 }

@@ -34,7 +34,7 @@ The package depends on the root `http` package and pins the shared TLS session t
 
 ```lean
 require http from "../.."
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.4.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.5.0"
 ```
 
 The `sc_tls` dependency provides the shared session and its OpenSSL bridge. TLS verification is
@@ -48,6 +48,8 @@ it, and the server certificate remains verified under the same rules. A TLS 1.3 
 a client certificate and receives none yields `Error.tls .clientIdentityRequired` at the exchange
 call or its first response pull when its fatal alert is readable, while a TLS 1.2 requirement
 carries no dedicated reason and is reported as `.handshake`.
+If a reset discards the alert before it is readable, the exchange retains the existing
+`Error.sendFailed` outcome.
 
 ## API
 

@@ -201,5 +201,5 @@ the `cc`/`openssl` requirements:
 - [websocket-std](packages/websocket-std/README.md)
 
 The root package has no dependencies. The native adapters pin the shared TLS session `sc_tls` at
-`v0.4.0`; `transport-leanin` and `websocket-leanin` pin LeanIn at `v0.6.1`. The library is
+`v0.5.0`; `transport-leanin` and `websocket-leanin` pin LeanIn at `v0.6.1`. The library is
 Apache-2.0; see `LICENSE` and `NOTICE`.

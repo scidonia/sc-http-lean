@@ -58,13 +58,23 @@
     completes;
   * a TLS stream that ends without `close_notify` is the session's truncation, never completion,
     and a close that succeeds on that carrier exposes the unsent TLS close notice as a TLS failure;
-  * a TLS exchange under an untrusted anchor is a typed TLS failure, never a silent downgrade;
+  * a TLS exchange under an untrusted anchor is a typed TLS failure, never a silent downgrade,
+    and a trusted anchor with a certificate name mismatch is refused before a response;
   * a TLS exchange that offers only `h2` and whose peer selects it is exactly
     `unsupportedAlpn "h2"` and the peer's decrypted HTTP-request detector reports no request, while
     the same detector affirmatively reports the request when the peer selects `http/1.1`;
   * a TLS peer that selects the first supported protocol in the caller's offer order makes an offer
     of `h2` before `http/1.1` exactly `unsupportedAlpn "h2"` with no decrypted request, while the
     reversed offer selects `http/1.1` and carries the request, the body, and completion;
+  * an HTTPS exchange configured with a valid client certificate and its key completes against a
+    strict TLS 1.3 peer that requires a client certificate, returns that peer's exact five body
+    bytes, and the peer reports the configured certificate's subject; the same peer with no
+    identity yields exactly `clientIdentityRequired` when its alert is readable, with the exchange's
+    harness read bound advanced only after the peer reports that it sent the alert, so a client that
+    never consumes the alert fails its own assertion as the engine's deadline instead of parking; a
+    certificate without its key or a key without its certificate is exactly `setup`, an unloadable
+    certificate or key is exactly `clientCertificate` or `clientKey`, and a valid certificate with a
+    different valid key is exactly `clientKeyCheck`;
   * a TLS exchange configured with a zero `recvChunkSize` is exactly `invalidRecvChunkSize` and is
     refused before any TCP connection is accepted: the peer's append-only accept log is empty,
     while the ordinary verified HTTPS case ahead of it, through the same peer executable and the
@@ -100,16 +110,26 @@
   telemetry only. The peer is released only after `runEA` has returned and the client has been
   closed, so a socket end cannot race a scripted deadline or cancellation.
 
+  The strict TLS 1.3 peer prints `PORT`, then one `LISTENING` line after its listener is ready; the
+  check consumes both before it lets the caller connect, so a case never races the peer's startup.
+  Its refusal reports `ALERT_SENT` only after the certificate_required alert is on the socket, and
+  its verified handshake reports `SUBJECT` without an intervening line, so neither report shifts.
+  The strict case's own read deadline is armed on the harness clock; the check adds no wall-clock
+  timer, and the bound over the whole run is what ends a body that parks, so the peer is never
+  killed mid-exchange and its ephemeral port is not freed under a still-connecting client.
+
   The TLS material is fixed test-only fixture data under `peer/fixtures/`; it is copied into a temp
   artifact directory and passed as paths. The check never reads generated material from the package
-  tree, and the peer binary is built into that same temp directory. A case whose promise is about
+  tree, and both peer binaries are built into that same temp directory. The client-identity cases
+  generate their authority, certificate, matching key, second valid key and two unloadable PEM files
+  under that directory at run time, so no private key is tracked. A case whose promise is about
   accepted connections starts the peer with `--accept-log <path>` in that same artifact directory;
   the peer appends one `ACCEPT` line per accepted connection and closes the file at accept time, so
   the driver reads a settled count after stopping and reaping the peer, and a stale log is removed
   before that peer starts.
 
   Run the root dev shell from the repository root, then change into this package inside it before
-  compiling the peer and running Lake:
+  compiling the peers and running Lake:
 
     artifacts=$(mktemp -d /tmp/transport-leanin-check.XXXXXX)
     trap 'rm -rf "$artifacts"' EXIT
@@ -122,12 +142,15 @@
     nix develop "path:$PWD" -c bash -c '
       cd packages/transport-leanin &&
       cc -O2 -std=c11 -Wall -Wextra -o "$ARTIFACTS/transport-leanin-peer" peer/peer.c -lssl -lcrypto &&
+      cc -O2 -std=c11 -Wall -Wextra -o "$ARTIFACTS/transport-leanin-mtls-peer" check/MtlsPeer.c -lssl -lcrypto &&
       lake build transport-leanin-check &&
-      lake exe transport-leanin-check "$ARTIFACTS/transport-leanin-peer" "$ARTIFACTS/certificates"'
+      lake exe transport-leanin-check "$ARTIFACTS/transport-leanin-peer" "$ARTIFACTS/certificates" "$ARTIFACTS/transport-leanin-mtls-peer"'
 
   The peer executable and certificate directory are required as the first two arguments, or through
   `TRANSPORT_LEANIN_PEER` / `TRANSPORT_LEANIN_CERTIFICATES`; both must name the temp artifact copies,
-  never a generated path in the package tree.
+  never a generated path in the package tree. The optional third argument is the strict TLS 1.3 peer
+  executable compiled from `check/MtlsPeer.c`; without it the client-identity cases against that
+  peer do not run.
 -/
 import TransportLeanin
 import TransportLeanin.Pool
@@ -1760,6 +1783,26 @@ def checkTlsTrustRefusal (e : CheckExecutor) (executable certsDir : String) : IO
          | .tlsFailed _ => true
          | _ => false)
 
+/-- A trusted anchor does not make a certificate valid for another URL hostname. The URL uses the
+peer's loopback address, while the fixture certificate is valid for `localhost`; refusal at
+`openStream` means no HTTP response stream was produced. -/
+def checkTlsNameRefusal (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+  withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
+    let controls ← unscriptedControls e
+    let config := exchangeConfig (some (certsDir ++ "/ca.crt"))
+    let url : Url := { tlsUrl peer.port with host := "127.0.0.1" }
+    match ← runEA e (openStream config (getRequest url) controls) with
+    | .ok stream => do
+      let _ ← runEA e (Stream.close stream)
+      reportFailure "TLS name refusal: a trusted certificate for another hostname must be refused"
+        "the exchange produced a response stream"
+      pure false
+    | .error error =>
+      checkEq
+        "TLS name refusal: the trusted CA's certificate name mismatch is refused before a response"
+        (Error.tlsFailed .hostnameMismatch) error
+
+
 /-! ## TLS ALPN and read geometry -/
 
 /-- A TLS exchange that offers only `h2` and whose peer selects it is exactly `unsupportedAlpn`:
@@ -2077,6 +2120,337 @@ def checkTlsZeroChunk (e : CheckExecutor) (executable certsDir : String) : IO Bo
       "zero-chunk TLS exchange: the refusal accepts no TCP connection"
       (#[] : Array String) accepted
     pure (outcome && noConnection)
+
+/-! ## Client identity
+
+The identity material is generated at run time under the artifact certificate directory, so no
+private key is tracked. The strict TLS 1.3 peer requires a certificate issued by the generated
+client authority and reports the subject it verified; the expected subject is read from the same
+certificate with the same RFC 2253 form, so the equality binds the configured identity to the
+identity the peer observed. The option-refusal cases use the package's non-strict TLS peer because
+the session refuses its configuration before a handshake. -/
+
+/-- The client-identity material one run generates. Every path is under the artifact directory, and
+`expectedSubject` is `openssl`'s RFC 2253 reading of the certificate at `cert`. -/
+structure IdentityMaterial where
+  cert : String
+  key : String
+  otherKey : String
+  clientCa : String
+  malformedCert : String
+  malformedKey : String
+  expectedSubject : String
+
+/-- Run one `openssl` command against the generated material, reporting a failed step as the run's
+setup error rather than as a behavior assertion. -/
+def runOpenSsl (label : String) (args : Array String) : IO Unit := do
+  let output ← IO.Process.output { cmd := "openssl", args := args }
+  if output.exitCode != 0 then
+    throw (IO.userError
+      s!"{label}: openssl exited {output.exitCode}: {output.stderr.trimAscii.toString}")
+
+/-- Generate one client authority, a matching client certificate and key, a second valid private
+key, and two nonempty unloadable PEM files. The certificate's subject is read back from the file
+the caller will configure, so the comparison cannot drift from the generated identity. -/
+def generateIdentityMaterial (certsDir : String) : IO IdentityMaterial := do
+  let dir := certsDir ++ "/client-identity"
+  IO.FS.createDirAll dir
+  let clientCa := dir ++ "/client-ca.crt"
+  let clientCaKey := dir ++ "/client-ca.key"
+  let cert := dir ++ "/client.crt"
+  let key := dir ++ "/client.key"
+  let csr := dir ++ "/client.csr"
+  let otherKey := dir ++ "/client-other.key"
+  let malformedCert := dir ++ "/malformed.crt"
+  let malformedKey := dir ++ "/malformed.key"
+  runOpenSsl "client certificate authority" #[
+    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+    "-keyout", clientCaKey, "-out", clientCa, "-days", "2",
+    "-subj", "/CN=transport-leanin check client CA",
+    "-addext", "basicConstraints=critical,CA:TRUE",
+    "-addext", "keyUsage=critical,keyCertSign,cRLSign"]
+  runOpenSsl "client identity key and request" #[
+    "req", "-newkey", "rsa:2048", "-nodes", "-sha256",
+    "-keyout", key, "-out", csr,
+    "-subj", "/CN=transport-leanin check client identity"]
+  IO.FS.writeFile (dir ++ "/client.ext")
+    ("basicConstraints=critical,CA:FALSE\n"
+      ++ "keyUsage=critical,digitalSignature,keyEncipherment\n"
+      ++ "extendedKeyUsage=clientAuth\n")
+  runOpenSsl "client certificate signing" #[
+    "x509", "-req", "-in", csr, "-CA", clientCa, "-CAkey", clientCaKey,
+    "-CAcreateserial", "-out", cert, "-days", "2", "-sha256",
+    "-extfile", dir ++ "/client.ext"]
+  runOpenSsl "second client private key" #[
+    "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", otherKey]
+  IO.FS.writeFile malformedCert
+    "-----BEGIN CERTIFICATE-----\nnot a certificate\n-----END CERTIFICATE-----\n"
+  IO.FS.writeFile malformedKey
+    "-----BEGIN PRIVATE KEY-----\nnot a private key\n-----END PRIVATE KEY-----\n"
+  let subjectOutput ← IO.Process.output {
+    cmd := "openssl"
+    args := #["x509", "-in", cert, "-noout", "-subject", "-nameopt", "RFC2253"] }
+  if subjectOutput.exitCode != 0 then
+    throw (IO.userError
+      s!"configured client certificate subject: openssl exited {subjectOutput.exitCode}: {subjectOutput.stderr.trimAscii.toString}")
+  let text := subjectOutput.stdout.trimAscii.toString
+  let expectedSubject ←
+    match text.dropPrefix? "subject=" with
+    | some subject => pure subject.toString
+    | none => throw (IO.userError
+        s!"openssl printed no subject= line for {cert}: {reprStr text}")
+  pure { cert, key, otherKey, clientCa, malformedCert, malformedKey, expectedSubject }
+
+/-- The line the strict peer prints once its listener is ready, before it accepts the connection.
+The check consumes it in `startStrictPeer`; nothing else may report before `SUBJECT`/`ALERT_SENT`. -/
+def strictListeningLine : String := "LISTENING"
+
+/-- Start the strict TLS 1.3 peer, which requires a client certificate issued by the generated
+client authority. The peer prints `PORT`, then `LISTENING` once the listener is ready; this function
+consumes both, so the first line the case reads afterwards is the case's own report (`SUBJECT` after
+a verified handshake or `ALERT_SENT` after a refusal). -/
+def startStrictPeer (executable certsDir : String) : IO Peer := do
+  let child ← IO.Process.spawn {
+    cmd := executable
+    args := #["strict",
+      "--cert", certsDir ++ "/server.crt",
+      "--key", certsDir ++ "/server.key",
+      "--client-ca", certsDir ++ "/client-identity/client-ca.crt"]
+    stdin := .piped
+    stdout := .piped
+    stderr := .inherit }
+  let line ← readLineFrom child.stdout 128
+  let text := line.trimAscii.toString
+  let port? : Option Nat :=
+    if text.startsWith "PORT " then
+      (text.drop 5).toString.toNat?
+    else
+      none
+  match port? with
+  | some port => do
+    let readyLine ← readLineFrom child.stdout 128
+    let readyText := readyLine.trimAscii.toString
+    unless readyText == strictListeningLine do
+      try child.kill catch _ => pure ()
+      try
+        let _ ← child.wait
+        pure ()
+      catch _ => pure ()
+      throw (IO.userError
+        s!"the strict peer printed {reprStr readyText} instead of {strictListeningLine}")
+    let stopped ← Std.Mutex.new false
+    let nextLine : IO String := do
+      let line ← readLineFrom child.stdout 128
+      pure line.trimAscii.toString
+    -- The strict peer prints `SUBJECT <subject>` after a verified handshake or `ALERT_SENT` after a
+    -- refused one; the case reads that line through `nextLine`, so this never blocks on a line the
+    -- peer does not print.
+    let ready : IO Unit := pure ()
+    let sendLine : String → IO Unit := fun text => do
+      child.stdin.putStr (text ++ "\n")
+      child.stdin.flush
+    let stop : IO Unit := do
+      let first ← stopped.atomically do
+        let already ← get
+        if already then
+          return false
+        else do
+          set true
+          return true
+      if first then do
+        try child.kill catch _ => pure ()
+        try
+          let _ ← child.wait
+          pure ()
+        catch _ => pure ()
+    pure { port := port, ready := ready, nextLine := nextLine, sendLine := sendLine,
+           stop := stop }
+  | none => do
+    try child.kill catch _ => pure ()
+    throw (IO.userError s!"the strict peer printed {reprStr text} instead of a port line")
+
+/-- The line the strict peer prints after a refused handshake: the TLS 1.3 alert has been sent and
+the peer keeps the transport open and raw-drains it. -/
+def strictAlertSentLine : String := "ALERT_SENT"
+
+/-- The relative bound the missing-identity control arms on its read. The control does not wait it
+out while the alert arrives: the orchestrator advances the harness clock only after the peer
+reports that it sent the alert, so the bound fires only when the client cannot consume it. -/
+def missingIdentityReadDeadlineMs : Nat := 2000
+
+/-- Run one case against the strict peer the check starts and stops. A case's own deadline lives on
+the harness clock; this function adds no wall-clock timer of its own. Termination for a body that
+parks is the caller's bound over the whole check, which kills the process group, so the peer is
+never torn down while the exchange is still using it and its ephemeral port is never freed for a
+still-connecting client. An ordinary ending stops and reaps the peer before the next case. -/
+def withStrictPeer (executable certsDir : String) (body : Peer → IO Bool) : IO Bool := do
+  try
+    let peer ← startStrictPeer executable certsDir
+    let result ←
+      try body peer
+      catch error => do
+        IO.println s!"FAIL strict peer: {error}"
+        pure false
+    peer.stop
+    pure result
+  catch error => do
+    IO.println s!"FAIL strict peer: {error}"
+    pure false
+
+/-- Assert that a public call ended with exactly one TLS refusal; a stream instead of a refusal is
+reported by the caller's own assertion. -/
+def checkTlsError (e : CheckExecutor) (label : String) (expected : Tls.Error)
+    (outcome : Except Error Stream) : IO Bool :=
+  match outcome with
+  | .ok stream => do
+    let _ ← runEA e (Stream.close stream)
+    reportFailure label "the call returned a response stream instead of the typed refusal"
+    pure false
+  | .error error => checkEq label (Error.tlsFailed expected) error
+
+/-- A configured valid identity completes against the strict TLS 1.3 peer: the peer serves its
+exact five body bytes, and the subject it verified is the subject of the certificate the caller
+configured. -/
+def checkMtlsIdentity (e : CheckExecutor) (strictExecutable certsDir : String)
+    (material : IdentityMaterial) : IO Bool :=
+  withStrictPeer strictExecutable certsDir fun peer => do
+    let controls ← unscriptedControls e
+    let config : Config :=
+      { exchangeConfig (some (certsDir ++ "/ca.crt")) with
+        tlsClientCertFile := some material.cert
+        tlsClientKeyFile := some material.key }
+    match ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls) with
+    | .error error => do
+      reportFailure
+        "mTLS identity: the strict peer answers the configured identity with the exact response bytes"
+        s!"the exchange ended as {reprStr error}"
+      pure false
+    | .ok stream => do
+      let status ← checkEq "mTLS identity: the strict peer's status is 200"
+        200 stream.response.status.code
+      let length ← checkEq "mTLS identity: Content-Length is 5 octets"
+        (some "5") (headerOf? stream.response.headers "content-length")
+      let drained ← drain e stream #[]
+      let body ← checkEqBytes
+        "mTLS identity: the response body is the strict peer's exact five bytes"
+        fixedBody (dataBytes drained.pieces)
+      let complete ← checkCompleted
+        "mTLS identity: the identified exchange completes" drained.outcome
+      let observed ← peer.nextLine
+      let subject ←
+        match observed.dropPrefix? "SUBJECT " with
+        | some subject =>
+            checkEq
+              "mTLS identity: the peer-observed client certificate subject is the configured certificate's subject"
+              material.expectedSubject subject.toString
+        | none => do
+            reportFailure
+              "mTLS identity: the strict peer reports the accepted client certificate subject"
+              s!"the peer printed {reprStr observed}"
+            pure false
+      pure (status && length && body && complete && subject)
+
+/-- With no client identity configured, a strict TLS 1.3 peer whose alert is readable refuses the
+public call with exactly the client-identity refusal. The peer prints `ALERT_SENT` after sending
+the alert and then keeps the transport open and raw-drains it. The case's orchestrator waits for
+that line and for the exchange's read bound to be armed, then advances the harness clock once, so a
+client that cannot consume the alert fails its own assertion as the engine's typed deadline
+instead of parking the run. When the alert is consumed the exchange finishes first, `armed` is
+resolved as finished, and the clock is not advanced. -/
+def checkMtlsMissingIdentity (e : CheckExecutor) (strictExecutable certsDir : String) :
+    IO Bool :=
+  withStrictPeer strictExecutable certsDir fun peer => do
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let armed ← Armed.new
+    let stop ← neverSetStop
+    let controls ← harnessControls e hc armed stop
+      (Std.Time.Millisecond.Offset.ofNat missingIdentityReadDeadlineMs)
+    let _ ← IO.asTask (do
+        try
+          let line ← peer.nextLine
+          if line == strictAlertSentLine then
+            if ← armed.wait then
+              let _ ← LeanIn.Runtime.HarnessClock.advance hc
+          else if !line.isEmpty then
+            IO.println
+              s!"FAIL strict peer: the strict peer printed {reprStr line} instead of {strictAlertSentLine}"
+        catch error => do
+          IO.println s!"FAIL strict peer: {error}")
+      _root_.Task.Priority.dedicated
+    let outcome ← runEA e (resolveOnFinish armed
+      (openStream (exchangeConfig (some (certsDir ++ "/ca.crt")))
+        (getRequest (tlsUrl peer.port)) controls))
+    checkTlsError e
+      "mTLS missing identity: a strict peer's readable alert is exactly tlsFailed clientIdentityRequired"
+      .clientIdentityRequired outcome
+
+/-- A certificate without its key and a key without its certificate are each exactly the setup
+refusal, before a handshake. -/
+def checkTlsIncompleteIdentity (e : CheckExecutor) (executable certsDir : String)
+    (material : IdentityMaterial) : IO Bool := do
+  let certificateOnly ← withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
+    let controls ← unscriptedControls e
+    let config : Config :=
+      { exchangeConfig (some (certsDir ++ "/ca.crt")) with
+        tlsClientCertFile := some material.cert }
+    let outcome ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls)
+    checkTlsError e
+      "client identity pair: a certificate without its key is exactly tlsFailed setup"
+      .setup outcome
+  let keyOnly ← withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
+    let controls ← unscriptedControls e
+    let config : Config :=
+      { exchangeConfig (some (certsDir ++ "/ca.crt")) with
+        tlsClientKeyFile := some material.key }
+    let outcome ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls)
+    checkTlsError e
+      "client identity pair: a key without its certificate is exactly tlsFailed setup"
+      .setup outcome
+  pure (certificateOnly && keyOnly)
+
+/-- An existing but unloadable client certificate is exactly the certificate-load refusal, even
+with a matching key configured. -/
+def checkTlsClientCertificateLoad (e : CheckExecutor) (executable certsDir : String)
+    (material : IdentityMaterial) : IO Bool :=
+  withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
+    let controls ← unscriptedControls e
+    let config : Config :=
+      { exchangeConfig (some (certsDir ++ "/ca.crt")) with
+        tlsClientCertFile := some material.malformedCert
+        tlsClientKeyFile := some material.key }
+    let outcome ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls)
+    checkTlsError e
+      "client certificate load: an unloadable certificate is exactly tlsFailed clientCertificate"
+      .clientCertificate outcome
+
+/-- An existing but unloadable client key is exactly the key-load refusal, even with a valid
+certificate configured. -/
+def checkTlsClientKeyLoad (e : CheckExecutor) (executable certsDir : String)
+    (material : IdentityMaterial) : IO Bool :=
+  withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
+    let controls ← unscriptedControls e
+    let config : Config :=
+      { exchangeConfig (some (certsDir ++ "/ca.crt")) with
+        tlsClientCertFile := some material.cert
+        tlsClientKeyFile := some material.malformedKey }
+    let outcome ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls)
+    checkTlsError e
+      "client key load: an unloadable key is exactly tlsFailed clientKey"
+      .clientKey outcome
+
+/-- A valid certificate with a different valid private key is exactly the key-mismatch refusal. -/
+def checkTlsClientKeyCheck (e : CheckExecutor) (executable certsDir : String)
+    (material : IdentityMaterial) : IO Bool :=
+  withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
+    let controls ← unscriptedControls e
+    let config : Config :=
+      { exchangeConfig (some (certsDir ++ "/ca.crt")) with
+        tlsClientCertFile := some material.cert
+        tlsClientKeyFile := some material.otherKey }
+    let outcome ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls)
+    checkTlsError e
+      "client key check: a valid certificate with a different valid key is exactly tlsFailed clientKeyCheck"
+      .clientKeyCheck outcome
 
 /-! ## The absolute exchange deadline -/
 
@@ -3143,13 +3517,25 @@ def credentialsPresent (certsDir : String) : IO Bool := do
       "     copy peer/fixtures/{ca.crt,server.crt,server.key,untrusted.crt} into the artifact directory"
   pure ready
 
-def runCases (executable certsDir : String) : IO UInt32 := do
+def runCases (executable certsDir : String) (strictPeer? : Option String) : IO UInt32 := do
   if !(← System.FilePath.pathExists executable) then do
     IO.println s!"FAIL peer: the loopback peer executable is missing at {executable}"
     IO.println
       s!"     build it with: cc -O2 -std=c11 -Wall -Wextra -o {executable} peer/peer.c -lssl -lcrypto"
     pure 1
   else do
+    let strictReady ←
+      match strictPeer? with
+      | some path => do
+          if ← System.FilePath.pathExists path then
+            pure true
+          else do
+            IO.println s!"FAIL strict peer: the strict TLS peer executable is missing at {path}"
+            pure false
+      | none => do
+          IO.println
+            "NOTE mTLS: pass the strict TLS 1.3 peer executable as the third argument to run the client-identity cases"
+          pure false
     let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
     let mut ok := true
     ok := (← checkOneShotClosingDefault e executable) && ok
@@ -3183,11 +3569,33 @@ def runCases (executable certsDir : String) : IO UInt32 := do
       ok := (← checkTlsClose e executable certsDir) && ok
       ok := (← checkTlsTruncation e executable certsDir) && ok
       ok := (← checkTlsTrustRefusal e executable certsDir) && ok
+      ok := (← checkTlsNameRefusal e executable certsDir) && ok
       ok := (← checkTlsZeroChunk e executable certsDir) && ok
       ok := (← checkAlpnRefusal e executable certsDir) && ok
       ok := (← checkAlpnControl e executable certsDir) && ok
       ok := (← checkAlpnOrderH2First e executable certsDir) && ok
       ok := (← checkAlpnOrderH1First e executable certsDir) && ok
+      let material? ←
+        try
+          pure (some (← generateIdentityMaterial certsDir))
+        catch error => do
+          IO.println s!"FAIL client identity material: {error}"
+          pure (none : Option IdentityMaterial)
+      match material? with
+      | none => ok := false
+      | some material => do
+          match strictPeer? with
+          | some path =>
+              if strictReady then do
+                ok := (← checkMtlsIdentity e path certsDir material) && ok
+                ok := (← checkMtlsMissingIdentity e path certsDir) && ok
+              else
+                ok := false
+          | none => pure ()
+          ok := (← checkTlsIncompleteIdentity e executable certsDir material) && ok
+          ok := (← checkTlsClientCertificateLoad e executable certsDir material) && ok
+          ok := (← checkTlsClientKeyLoad e executable certsDir material) && ok
+          ok := (← checkTlsClientKeyCheck e executable certsDir material) && ok
     else
       ok := false
     LeanIn.Runtime.Io.stop
@@ -3433,8 +3841,12 @@ def runArtifacts (args : List String) : IO UInt32 := do
     match args with
     | _ :: dir :: _ => pure (some dir)
     | _ => IO.getEnv "TRANSPORT_LEANIN_CERTIFICATES"
+  let strictPeer? : Option String ←
+    match args with
+    | _ :: _ :: third :: _ => pure (some third)
+    | _ => pure none
   match executable?, certsDir? with
-  | some executable, some certsDir => runCases executable certsDir
+  | some executable, some certsDir => runCases executable certsDir strictPeer?
   | _, _ => do
     IO.println
       "FAIL artifacts: pass the temp peer executable and certificate directory as the first two arguments"
