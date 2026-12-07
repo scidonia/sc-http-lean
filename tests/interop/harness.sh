@@ -4,7 +4,8 @@
 # Reusable loopback harness for the interop suites.
 #
 # A sourcing script calls harness_init, installs these traps, and then starts servers with
-# start_nghttpd or start_nginx:
+# start_nghttpd or start_nginx. start_nginx_ws_proxy starts the same TLS nginx with an opt-in /ws
+# proxy to a loopback WebSocket backend:
 #
 #   trap harness_exit_trap EXIT
 #   trap 'harness_signal_trap 2' INT
@@ -446,9 +447,23 @@ harness_generate_mtls_certificates() {
 # listener strict: TLS 1.3 only, the peer's client certificate required and verified against that
 # authority, one worker, and an access-log format that records the worker pid, the connection
 # serial and request ordinal, the target, the status, the client-verification result and the
-# client subject.
+# client subject. A nonempty ws_backend additionally proxies the /ws path to that loopback port
+# with HTTP/1.1 and the Upgrade and Connection headers, leaving the static location unchanged.
 harness_write_nginx_config() {
-  local conf=$1 prefix=$2 port=$3 certs=$4 root=$5 client_ca=$6
+  local conf=$1 prefix=$2 port=$3 certs=$4 root=$5 client_ca=$6 ws_backend=${7:-}
+  local ws_location=
+  if [[ -n $ws_backend ]]; then
+    ws_location=$(cat <<EOF
+    location /ws {
+      proxy_pass http://127.0.0.1:$ws_backend;
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade \$http_upgrade;
+      proxy_set_header Connection "upgrade";
+      proxy_set_header Host \$host;
+    }
+EOF
+)
+  fi
   if [[ -n $client_ca ]]; then
     cat >"$conf" <<EOF
 pid $prefix/nginx.pid;
@@ -470,6 +485,7 @@ http {
     ssl_verify_client on;
     ssl_verify_depth 1;
     root $root;
+$ws_location
     location / {
       try_files \$uri =404;
     }
@@ -491,6 +507,7 @@ http {
     ssl_certificate $certs/server.crt;
     ssl_certificate_key $certs/server.key;
     root $root;
+$ws_location
     location / {
       try_files \$uri =404;
     }
@@ -502,17 +519,18 @@ EOF
 
 # Start one nginx process with a freshly generated configuration. Every listener must be owned by
 # the launched process before the caller proceeds; a failed start is stopped cleanly and retried on
-# a new port. client_ca selects the strict client-identity configuration; name labels the process
-# in harness diagnostics.
+# a new port. client_ca selects the strict client-identity configuration, and a nonempty ws_backend
+# adds the opt-in /ws proxy to that loopback port; name labels the process in harness diagnostics.
 harness_start_nginx() {
-  local root=$1 certs=$2 logdir=$3 attempts=$4 client_ca=$5 name=$6
+  local root=$1 certs=$2 logdir=$3 attempts=$4 client_ca=$5 name=$6 ws_backend=${7:-}
   local attempt port prefix conf pid
   for ((attempt = 1; attempt <= attempts; attempt++)); do
     port=$(harness_pick_port)
     prefix="$logdir/nginx-$attempt"
     conf="$prefix/nginx.conf"
     mkdir -p "$prefix"
-    harness_write_nginx_config "$conf" "$prefix" "$port" "$certs" "$root" "$client_ca" || return 1
+    harness_write_nginx_config "$conf" "$prefix" "$port" "$certs" "$root" "$client_ca" \
+      "$ws_backend" || return 1
     nginx -p "$prefix" -c "$conf" -g 'daemon off;' >"$prefix/nginx.out" 2>"$prefix/nginx.err" &
     pid=$!
     harness_register "$pid" "$name"
@@ -553,4 +571,16 @@ start_nginx_mtls() {
     return 1
   fi
   harness_start_nginx "$root" "$certs" "$logdir" "$attempts" "$client_ca" nginx-mtls
+}
+
+# Start nginx with TLS serving root and proxying its /ws path to the loopback WebSocket backend on
+# ws_backend. The static location is unchanged. On success the HARNESS_NGINX_* variables are set as
+# for start_nginx.
+start_nginx_ws_proxy() {
+  local root=$1 certs=$2 logdir=$3 backend=$4 attempts=${5:-20}
+  if [[ -z $backend ]]; then
+    printf 'harness: the WebSocket proxy mode needs a loopback backend port\n' >&2
+    return 1
+  fi
+  harness_start_nginx "$root" "$certs" "$logdir" "$attempts" "" nginx-ws "$backend"
 }

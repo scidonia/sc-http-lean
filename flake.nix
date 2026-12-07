@@ -68,6 +68,10 @@
               cp -a ./. $out/
             '';
           };
+          # The WebSocket interop suite's Python peer comes from the `python3Packages.websockets`
+          # package carried by the locked nixpkgs input, so it resolves hermetically without a
+          # source fetch of its own and without moving the flake input.
+          pythonWithWebsockets = pkgs.python3.withPackages (ps: [ ps.websockets ]);
         in
         {
           treefmt = {
@@ -91,6 +95,8 @@
           # today, so no store path appears in a build flag. The loopback interop harness
           # additionally needs the nghttpd/nghttp binaries, nginx, curl and a shell runner;
           # nginx and curl are named explicitly rather than inherited from the host profile.
+          # The WebSocket interop suite needs websocat and a Python interpreter with the
+          # websockets package, both named explicitly for the same reason.
           devShells.default = pkgs.mkShell {
             name = "sc-http";
 
@@ -102,6 +108,8 @@
               pkgs.coreutils
               pkgs.curl
               pkgs.nginx
+              pkgs.websocat
+              pythonWithWebsockets
               config.treefmt.build.wrapper
             ];
 
