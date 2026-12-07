@@ -179,9 +179,11 @@ Run every command through the flake from the repository root.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-std && lake build transport-std-h2-carrier-check && lake exe transport-std-h2-carrier-check'
   ```
-- `transport-leanin` check. The peer binary and copies of the tracked certificate fixtures live
-  in a temporary artifact directory; the peer binds only `127.0.0.1` and the run uses no public
-  network.
+- `transport-leanin` check. Peer binaries and copies of tracked server certificate fixtures live
+  in a temporary artifact directory. The peers bind only `127.0.0.1`; the check runtime uses loopback
+  only. `lake` may materialize pinned dependencies on first use, so the whole command is not
+  necessarily offline. The check executable runs under a 60-second process-group timeout because a
+  stalled peer/alert readiness or case must not hang the check; compiler and build steps are un-timed.
   ```bash
   artifacts=$(mktemp -d /tmp/transport-leanin-check.XXXXXX)
   trap 'rm -rf "$artifacts"' EXIT
@@ -194,9 +196,10 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash -c '
     cd packages/transport-leanin &&
     cc -O2 -std=c11 -Wall -Wextra -o "$ARTIFACTS/transport-leanin-peer" peer/peer.c -lssl -lcrypto &&
+    cc -O2 -std=c11 -Wall -Wextra -o "$ARTIFACTS/transport-leanin-mtls-peer" check/MtlsPeer.c -lssl -lcrypto &&
     lake build &&
     lake build transport-leanin-check &&
-    lake exe transport-leanin-check "$ARTIFACTS/transport-leanin-peer" "$ARTIFACTS/certificates"'
+    timeout --kill-after=1s 60s lake exe transport-leanin-check "$ARTIFACTS/transport-leanin-peer" "$ARTIFACTS/certificates" "$ARTIFACTS/transport-leanin-mtls-peer"'
   ```
 
 - `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn

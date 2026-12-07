@@ -534,6 +534,8 @@ private def tlsLink (client : LeanIn.Net.Tcp.Client) (config : Config) (url : Ur
     match ← liftIO (Tls.Session.new {
         host := url.host
         caFile := config.caFile
+        clientCertFile := config.tlsClientCertFile
+        clientKeyFile := config.tlsClientKeyFile
         alpn := config.tlsAlpn }) with
     | .error error =>
         match ← tryCloseTcp client with
