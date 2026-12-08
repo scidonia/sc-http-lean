@@ -2065,8 +2065,10 @@ def makeStdStreamLane : IO (StreamLane TransportStd.Error) := do
 
 /-- A fresh LeanIn pooled streaming lane over one pool, with the hooks, clock, and per-exchange
 stop tokens the buffered route uses, so its streamed and buffered operations share the idle
-bucket. -/
-def makeLeanInStreamLane (executor : LeanIn.Runtime.Executor 256) :
+bucket. The lane's operations submit on the caller's carrier loop, so they must all be issued from
+the loop's thread while `withCarrierLoop` that produced `lp` is alive. -/
+def makeLeanInStreamLane (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor 256) :
     IO (StreamLane TransportLeanin.Error) := do
   let closeFailures ← IO.mkRef 0
   let hooks ← LeanIn.Runtime.Hooks.new
@@ -2075,7 +2077,7 @@ def makeLeanInStreamLane (executor : LeanIn.Runtime.Executor 256) :
   let pool ← TransportLeanin.pooledPool
     { maxIdlePerOrigin := 1
       onCloseFailure := fun _ _ => closeFailures.modify fun count => count + 1 }
-    { connectTimeout := Std.Time.Millisecond.Offset.ofNat 3600000 } executor controls
+    { connectTimeout := Std.Time.Millisecond.Offset.ofNat 3600000 } executor lp controls
   pure {
     sendStream := Http.Session.Pool.sendStream pool
     send := Http.Session.Pool.send pool

@@ -3,7 +3,7 @@
 
   Each case runs on the package's own event executor with the caller's injected
   `LeanIn.Runtime.Clock`. The deadline case composes the harness clock with that executor's wake,
-  reports the harness instant scaled to nanoseconds, and advances the clock to the bound the
+  reports the harness instant in nanoseconds, and advances the clock to the bound the
   absolute exchange deadline reduced the retained relative bound to; it never waits on wall time.
   The peer is the same tracked loopback fixture peer, and every response byte comes from
   `fixtures/suite/responses/`.
@@ -34,9 +34,10 @@ namespace SuiteLeanin
 
 abbrev CheckExecutor := LeanIn.Runtime.Executor 256
 
-def runEA (e : CheckExecutor) {α : Type} (program : LeanIn.Task.EAsync Error α) :
+def runEA (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) {α : Type}
+    (program : LeanIn.Task.EAsync Error α) :
     IO (Except Error α) :=
-  LeanIn.Runtime.run e program
+  LeanIn.Runtime.runOn lp e program
 
 def utf8 (text : String) : ByteArray := text.toUTF8
 
@@ -132,13 +133,6 @@ def unscriptedControls (e : CheckExecutor) : IO Controls := do
   let hc ← LeanIn.Runtime.HarnessClock.new
   harnessControlsOf e hc (← neverSetStop) none
 
-/-- A clock whose reading is the harness's virtual millisecond instant scaled to nanoseconds. The
-scheduling operations stay the harness's own, so a whole-millisecond bound adds that many virtual
-milliseconds and an absolute instant stated in nanoseconds lands on the stated virtual
-millisecond. The case reads no wall time and replaces no scheduler. -/
-def scaledNowClock (base : LeanIn.Runtime.Clock) : LeanIn.Runtime.Clock :=
-  { base with now := do pure ((← base.now) * 1000000) }
-
 /-- Controls for the scripted stalled-head case: the caller's hooks, a never-set stop, the
 retained relative read bound, the absolute exchange deadline in nanoseconds, and a clock that
 signals every bound it arms. -/
@@ -149,7 +143,7 @@ def harnessControls (e : CheckExecutor) (hc : LeanIn.Runtime.HarnessClock) (arme
   let base := LeanIn.Runtime.HarnessClock.clockWithWake hc (LeanIn.Runtime.sharedPush e)
   pure {
     hooks
-    clock := scaledNowClock (armedClock base armed)
+    clock := armedClock base armed
     stop
     readDeadline := some readDeadline
     deadlineAt := some deadlineAt }
@@ -160,11 +154,11 @@ structure Drained where
   pieces : Array Http.StreamPiece
   outcome : Except Error Unit
 
-partial def drain (e : CheckExecutor) (stream : Stream) (pieces : Array Http.StreamPiece) :
+partial def drain (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (stream : Stream) (pieces : Array Http.StreamPiece) :
     IO Drained := do
-  match ← runEA e (Stream.read? stream) with
+  match ← runEA lp e (Stream.read? stream) with
   | .ok none => pure { pieces, outcome := .ok () }
-  | .ok (some piece) => drain e stream (pieces.push piece)
+  | .ok (some piece) => drain lp e stream (pieces.push piece)
   | .error error => pure { pieces, outcome := .error error }
 
 def dataBytes (pieces : Array Http.StreamPiece) : ByteArray :=
@@ -184,22 +178,25 @@ structure LeaninResult where
   pieces : Array Http.StreamPiece
   outcome : Except Error Unit
 
-def openResult (e : CheckExecutor) (request : Request) (controls : Controls) :
+def openResult (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (request : Request) (controls : Controls) :
     IO (Except Error LeaninResult) := do
-  match ← runEA e (openStream leaninConfig request controls) with
+  match ← runEA lp e (openStream leaninConfig request controls) with
   | .error error => pure (.error error)
   | .ok stream => do
-    let drained ← drain e stream #[]
+    let drained ← drain lp e stream #[]
     pure (.ok { response := stream.response, pieces := drained.pieces, outcome := drained.outcome })
 
-def openUnscripted (e : CheckExecutor) (request : Request) :
+def openUnscripted (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (request : Request) :
     IO (Except Error LeaninResult) := do
   let controls ← unscriptedControls e
-  openResult e request controls
+  openResult lp e request controls
 
-def openPath (e : CheckExecutor) (port : Nat) (path : String) (method : Method := .get) :
+def openPath (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat)
+    (path : String) (method : Method := .get) :
     IO (Except Error LeaninResult) :=
-  openUnscripted e (requestFor port path method)
+  openUnscripted lp e (requestFor port path method)
 
 def expectShape (failures : Failures) (label : String)
     (result : Except Error LeaninResult) (status : Nat) (body : ByteArray)
@@ -221,61 +218,62 @@ def expectShape (failures : Failures) (label : String)
         pure false
     pure (a && b && c && d)
 
-def fixedControl (failures : Failures) (label : String) (e : CheckExecutor)
+def fixedControl (failures : Failures) (label : String)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
     (port : Nat) : IO Bool := do
-  let result ← openPath e port "/fixed"
+  let result ← openPath lp e port "/fixed"
   expectShape failures (label ++ ": valid control") result 200 (utf8 "hello") #[]
 
 /-! ## Cases -/
 
-def fixedCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+def fixedCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool :=
   runCase "leanin-fixed" fun failures => do
-    let result ← openPath e port "/fixed"
+    let result ← openPath lp e port "/fixed"
     expectShape failures "leanin-fixed" result 200 (utf8 "hello") #[]
 
-def chunkedCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+def chunkedCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool :=
   runCase "leanin-chunked-trailer" fun failures => do
     match Header.of? "X-Trailer" "yes" with
     | .error error => do
       failures.add "leanin-chunked-trailer: expected trailer" (reprStr error)
       pure false
     | .ok expected => do
-      let result ← openPath e port "/chunked"
+      let result ← openPath lp e port "/chunked"
       expectShape failures "leanin-chunked-trailer" result 200 (utf8 "hello") #[expected]
 
-def closeCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+def closeCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool :=
   runCase "leanin-close" fun failures => do
-    let result ← openPath e port "/close"
+    let result ← openPath lp e port "/close"
     expectShape failures "leanin-close" result 200 (utf8 "close-delimited") #[]
 
-def noBodyCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+def noBodyCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool :=
   runCase "leanin-no-body" fun failures => do
-    let result204 ← openPath e port "/nobody204"
+    let result204 ← openPath lp e port "/nobody204"
     let a ← expectShape failures "leanin-no-body 204" result204 204 ByteArray.empty #[]
-    let result304 ← openPath e port "/nobody304"
+    let result304 ← openPath lp e port "/nobody304"
     let b ← expectShape failures "leanin-no-body 304" result304 304 ByteArray.empty #[]
     pure (a && b)
 
-def headCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+def headCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool :=
   runCase "leanin-head" fun failures => do
-    let result ← openPath e port "/head" .head
+    let result ← openPath lp e port "/head" .head
     expectShape failures "leanin-head" result 200 ByteArray.empty #[]
 
-def malformedCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+def malformedCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool :=
   runCase "leanin-malformed" fun failures => do
-    match ← openPath e port "/malformed" with
+    match ← openPath lp e port "/malformed" with
     | .error error => do
       let a ← failures.eq "leanin-malformed: typed wire refusal"
         (.protocolFailed (.wire .duplicateContentLength)) error
-      let b ← fixedControl failures "leanin-malformed" e port
+      let b ← fixedControl failures "leanin-malformed" lp e port
       pure (a && b)
     | .ok _ => do
       failures.add "leanin-malformed" "a malformed response completed"
       pure false
 
-def preflightCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+def preflightCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool :=
   runCase "leanin-preflight" fun failures => do
-    let refused ← openUnscripted e
+    let refused ← openUnscripted lp e
       { method := .get, url := { scheme := "ftp", host := "127.0.0.1", path := "/" } }
     let a ←
       match refused with
@@ -286,10 +284,10 @@ def preflightCase (e : CheckExecutor) (port : Nat) : IO Bool :=
       | .ok _ => do
         failures.add "leanin-preflight: typed unsupported scheme" "the exchange started"
         pure false
-    let b ← fixedControl failures "leanin-preflight" e port
+    let b ← fixedControl failures "leanin-preflight" lp e port
     pure (a && b)
 
-def deadlineCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+def deadlineCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool :=
   runCase "leanin-deadline" fun failures => do
     let hc ← LeanIn.Runtime.HarnessClock.new
     let armed ← Armed.new
@@ -303,10 +301,10 @@ def deadlineCase (e : CheckExecutor) (port : Nat) : IO Bool :=
           pure ()) _root_.Task.Priority.dedicated
     let program := resolveOnFinish armed
       (openStream leaninConfig (requestFor port "/stall") controls)
-    let result ← runEA e program
+    let result ← runEA lp e program
     match result with
     | .ok stream => do
-      let _ ← runEA e (Stream.close stream)
+      let _ ← runEA lp e (Stream.close stream)
       pure ()
     | .error _ => pure ()
     let orchestratorResult ← IO.wait orchestrator
@@ -328,9 +326,9 @@ def deadlineCase (e : CheckExecutor) (port : Nat) : IO Bool :=
         failures.add "leanin-deadline: exact typed deadline" "a response head arrived"
         pure false
 
-def redirectCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+def redirectCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool :=
   runCase "leanin-redirect-raw" fun failures => do
-    match ← openPath e port "/redirect" with
+    match ← openPath lp e port "/redirect" with
     | .error error => do
       failures.add "leanin-redirect-raw" (toString error)
       pure false
@@ -360,99 +358,87 @@ private def earlyHeadPath : String := "/early-head"
 `Exchange.nextEvent` first yields the parsed final 200 head while the source is still unpulled,
 and a later pull after the peer's reset raises the typed send failure without changing that
 head. -/
-def earlyHeadWriteFailureCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+def earlyHeadWriteFailureCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool :=
   runCase "leanin-early-head-write-failure" fun failures => do
     let gate ← SuitePeer.FirstEventGate.new
     let sourcePulled ← (IO.Promise.new : IO (IO.Promise Unit))
     let sourceRelease ← (IO.Promise.new : IO (IO.Promise Unit))
     let routeReturned ← (IO.Promise.new : IO (IO.Promise Unit))
     let order ← IO.mkRef false
-    let routeResult ← IO.mkRef (none : Option (Except Error Exchange))
     let controls ← unscriptedControls e
     let request : Request :=
       { method := .post
         url := urlFor port earlyHeadPath
         bodySource := some (SuitePeer.earlyHeadBodySource gate sourcePulled sourceRelease
           routeReturned order) }
-    let routeTask ← IO.asTask do
-      try
-        routeResult.set (some (← runEA e (openExchange leaninConfig request controls)))
-      finally
-        routeReturned.resolve ()
-        gate.mark true
-    try
+    let watchdog ← IO.asTask do
       let routeFirst ← gate.wait
       if !routeFirst then
-        -- The route pulled the source before returning. Release the source so the synchronous
-        -- call settles; the ordering assertion below records the violation.
         IO.Promise.resolve () sourceRelease
-      match ← IO.wait routeTask with
+    try
+      let routeOutcome ←
+        try
+          runEA lp e (openExchange leaninConfig request controls)
+        finally
+          routeReturned.resolve ()
+          gate.mark true
+      match routeOutcome with
       | .error error => do
           failures.add "leanin-early-head-write-failure: the route completes" (toString error)
           pure false
-      | .ok () =>
-        match ← routeResult.get with
-        | none => do
-            failures.add "leanin-early-head-write-failure: the route completes"
-              "the exchange call returned no result"
-            pure false
-        | some (.error error) => do
-            failures.add "leanin-early-head-write-failure: head before the first body pull"
-              s!"openExchange returned {repr error} without delivering a handle"
-            pure false
-        | some (.ok exchange) => do
-            match ← runEA e (Exchange.nextEvent exchange) with
-            | .error error => do
-                failures.add "leanin-early-head-write-failure: head before the first body pull"
-                  s!"the first pull failed before a head: {repr error}"
-                pure false
-            | .ok none => do
-                failures.add "leanin-early-head-write-failure: head before the first body pull"
-                  "the exchange ended before a response head"
-                pure false
-            | .ok (some (.head response)) => do
-                let status ← failures.eq "leanin-early-head-write-failure: status"
-                  200 response.status.code
-                let unpulled ← failures.true
-                  "leanin-early-head-write-failure: the source is unpulled when the head arrives"
-                  (!(← sourcePulled.isResolved))
-                SuitePeer.resetEarlyHead port
-                IO.Promise.resolve () sourceRelease
-                let sendFailed ←
-                  match ← runEA e (Exchange.nextEvent exchange) with
-                  | .error (.sendFailed _) => pure true
-                  | .error error => do
-                      failures.add
-                        "leanin-early-head-write-failure: a later pull reports the typed send failure"
-                        s!"expected a send failure, got {repr error}"
-                      pure false
-                  | .ok none => do
-                      failures.add
-                        "leanin-early-head-write-failure: a later pull reports the typed send failure"
-                        "the exchange completed without a write failure"
-                      pure false
-                  | .ok (some _) => do
-                      failures.add
-                        "leanin-early-head-write-failure: a later pull reports the typed send failure"
-                        "another exchange event arrived instead of a write failure"
-                      pure false
-                let pulled ← failures.true
-                  "leanin-early-head-write-failure: the later pull pulls the request-body source"
-                  (← sourcePulled.isResolved)
-                let retained ← failures.eq
-                  "leanin-early-head-write-failure: the delivered head remains 200"
-                  200 response.status.code
-                let ordered ← failures.true
-                  "leanin-early-head-write-failure: the route returns before the source is first pulled"
-                  (← order.get)
-                pure (status && unpulled && sendFailed && pulled && retained && ordered)
-            | .ok (some (.piece _)) => do
-                failures.add "leanin-early-head-write-failure: head before the first body pull"
-                  "a body piece arrived before the response head"
-                pure false
+      | .ok exchange => do
+          match ← runEA lp e (Exchange.nextEvent exchange) with
+          | .error error => do
+              failures.add "leanin-early-head-write-failure: head before the first body pull"
+                s!"the first pull failed before a head: {repr error}"
+              pure false
+          | .ok none => do
+              failures.add "leanin-early-head-write-failure: head before the first body pull"
+                "the exchange ended before a response head"
+              pure false
+          | .ok (some (.head response)) => do
+              let status ← failures.eq "leanin-early-head-write-failure: status"
+                200 response.status.code
+              let unpulled ← failures.true
+                "leanin-early-head-write-failure: the source is unpulled when the head arrives"
+                (!(← sourcePulled.isResolved))
+              SuitePeer.resetEarlyHead port
+              IO.Promise.resolve () sourceRelease
+              let sendFailed ←
+                match ← runEA lp e (Exchange.nextEvent exchange) with
+                | .error (.sendFailed _) => pure true
+                | .error error => do
+                    failures.add
+                      "leanin-early-head-write-failure: a later pull reports the typed send failure"
+                      s!"expected a send failure, got {repr error}"
+                    pure false
+                | .ok none => do
+                    failures.add
+                      "leanin-early-head-write-failure: a later pull reports the typed send failure"
+                      "the exchange completed without a write failure"
+                    pure false
+                | .ok (some _) => do
+                    failures.add
+                      "leanin-early-head-write-failure: a later pull reports the typed send failure"
+                      "another exchange event arrived instead of a write failure"
+                    pure false
+              let pulled ← failures.true
+                "leanin-early-head-write-failure: the later pull pulls the request-body source"
+                (← sourcePulled.isResolved)
+              let retained ← failures.eq
+                "leanin-early-head-write-failure: the delivered head remains 200"
+                200 response.status.code
+              let ordered ← failures.true
+                "leanin-early-head-write-failure: the route returns before the source is first pulled"
+                (← order.get)
+              pure (status && unpulled && sendFailed && pulled && retained && ordered)
+          | .ok (some (.piece _)) => do
+              failures.add "leanin-early-head-write-failure: head before the first body pull"
+                "a body piece arrived before the response head"
+              pure false
     finally
       IO.Promise.resolve () sourceRelease
-      let _ ← IO.wait routeTask
+      let _ ← IO.wait watchdog
 
 /-! ## Explicit handle termination and the pre-source stop boundary -/
 
@@ -469,21 +455,22 @@ private def stopBeforeBodyPath : String := "/stop-before-body"
 
 /-- Pull an early exchange to completion, so a control handle releases its carrier through the
 same completion path the target observes. Bounded so a control cannot outlive the run. -/
-private partial def drainEarlyExchange (e : CheckExecutor) (exchange : Exchange) (fuel : Nat) :
+private partial def drainEarlyExchange (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (e : CheckExecutor) (exchange : Exchange) (fuel : Nat) :
     IO Unit := do
   if fuel == 0 then
     pure ()
   else
-    match ← runEA e (Exchange.nextEvent exchange) with
+    match ← runEA lp e (Exchange.nextEvent exchange) with
     | .error _ => pure ()
     | .ok none => pure ()
-    | .ok (some _) => drainEarlyExchange e exchange (fuel - 1)
+    | .ok (some _) => drainEarlyExchange lp e exchange (fuel - 1)
 
 /-- LEANIN2: the parsed 200 head arrives while the request-body source is unpulled; two public
 `Exchange.close` calls end the handle without pulling it; the peer observes the carrier close; and
 a later pull is terminal with no event. A control exchange in the same run pulls a source built by
 the same detector, so both source effects are shown live. -/
-def closeBeforeBodyPullCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+def closeBeforeBodyPullCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool :=
   runCase "leanin-close-before-body-pull" fun failures => do
     let controlOpened ← (IO.Promise.new : IO (IO.Promise Unit))
     let controlPulled ← (IO.Promise.new : IO (IO.Promise Unit))
@@ -493,13 +480,13 @@ def closeBeforeBodyPullCase (e : CheckExecutor) (port : Nat) : IO Bool :=
         url := urlFor port earlyHeadClosePath
         bodySource := some (SuitePeer.sourceEffectBodySource controlOpened controlPulled) }
     let controlOk ←
-      match ← runEA e (openExchange leaninConfig controlRequest controlControls) with
+      match ← runEA lp e (openExchange leaninConfig controlRequest controlControls) with
       | .error error => do
           failures.add "leanin-close-before-body-pull: the control route opens" (toString error)
           pure false
       | .ok exchange => do
           let headOk ←
-            match ← runEA e (Exchange.nextEvent exchange) with
+            match ← runEA lp e (Exchange.nextEvent exchange) with
             | .ok (some (.head response)) =>
                 failures.eq "leanin-close-before-body-pull: control status"
                   200 response.status.code
@@ -517,7 +504,7 @@ def closeBeforeBodyPullCase (e : CheckExecutor) (port : Nat) : IO Bool :=
             "leanin-close-before-body-pull: the control source is unpulled at its head"
             (!(← controlOpened.isResolved) && !(← controlPulled.isResolved))
           let pullOk ←
-            match ← runEA e (Exchange.nextEvent exchange) with
+            match ← runEA lp e (Exchange.nextEvent exchange) with
             | .error error => do
                 failures.add "leanin-close-before-body-pull: the control pull completes"
                   (toString error)
@@ -529,7 +516,7 @@ def closeBeforeBodyPullCase (e : CheckExecutor) (port : Nat) : IO Bool :=
           let pulled ← failures.true
             "leanin-close-before-body-pull: the control source's first next runs on a pull"
             (← controlPulled.isResolved)
-          drainEarlyExchange e exchange 8
+          drainEarlyExchange lp e exchange 8
           let controlClosed ←
             match ← SuitePeer.attempt (SuitePeer.waitEarlyClose port) with
             | .ok _ => pure true
@@ -547,19 +534,19 @@ def closeBeforeBodyPullCase (e : CheckExecutor) (port : Nat) : IO Bool :=
         url := urlFor port earlyHeadClosePath
         bodySource := some (SuitePeer.sourceEffectBodySource targetOpened targetPulled) }
     let targetOk ←
-      match ← runEA e (openExchange leaninConfig targetRequest targetControls) with
+      match ← runEA lp e (openExchange leaninConfig targetRequest targetControls) with
       | .error error => do
           failures.add "leanin-close-before-body-pull: the target route opens" (toString error)
           pure false
       | .ok exchange => do
-          match ← runEA e (Exchange.nextEvent exchange) with
+          match ← runEA lp e (Exchange.nextEvent exchange) with
           | .ok (some (.head response)) => do
               let status ← failures.eq
                 "leanin-close-before-body-pull: target status" 200 response.status.code
               let unpulled ← failures.true
                 "leanin-close-before-body-pull: the target source is unpulled at its head"
                 (!(← targetOpened.isResolved) && !(← targetPulled.isResolved))
-              let first ← runEA e (Exchange.close exchange)
+              let first ← runEA lp e (Exchange.close exchange)
               let closed ←
                 match first with
                 | .ok (.ok ()) => pure true
@@ -571,7 +558,7 @@ def closeBeforeBodyPullCase (e : CheckExecutor) (port : Nat) : IO Bool :=
                     failures.add "leanin-close-before-body-pull: the exchange closes"
                       (toString error)
                     pure false
-              let second ← runEA e (Exchange.close exchange)
+              let second ← runEA lp e (Exchange.close exchange)
               let idempotent ←
                 match second with
                 | .ok (.ok ()) => pure true
@@ -602,7 +589,7 @@ def closeBeforeBodyPullCase (e : CheckExecutor) (port : Nat) : IO Bool :=
                           (toString error)
                         pure false
                   let terminal ←
-                    match ← runEA e (Exchange.nextEvent exchange) with
+                    match ← runEA lp e (Exchange.nextEvent exchange) with
                     | .ok none => pure true
                     | .error error => do
                         failures.add "leanin-close-before-body-pull: the later pull is terminal"
@@ -633,7 +620,7 @@ def closeBeforeBodyPullCase (e : CheckExecutor) (port : Nat) : IO Bool :=
 before the source's `openReader` or first `next` and before any request-body byte reaches the
 peer. A control source in the same run shows both detector markers and the peer's byte counter
 live. -/
-def preSourceStopCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+def preSourceStopCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool :=
   runCase "leanin-pre-source-stop" fun failures => do
     let controlOpened ← (IO.Promise.new : IO (IO.Promise Unit))
     let controlPulled ← (IO.Promise.new : IO (IO.Promise Unit))
@@ -643,13 +630,13 @@ def preSourceStopCase (e : CheckExecutor) (port : Nat) : IO Bool :=
         url := urlFor port sourceControlPath
         bodySource := some (SuitePeer.sourceEffectBodySource controlOpened controlPulled) }
     let controlOk ←
-      match ← runEA e (openExchange leaninConfig controlRequest controlControls) with
+      match ← runEA lp e (openExchange leaninConfig controlRequest controlControls) with
       | .error error => do
           failures.add "leanin-pre-source-stop: the control route opens" (toString error)
           pure false
       | .ok exchange => do
           let headOk ←
-            match ← runEA e (Exchange.nextEvent exchange) with
+            match ← runEA lp e (Exchange.nextEvent exchange) with
             | .ok (some (.head response)) =>
                 failures.eq "leanin-pre-source-stop: control status" 200 response.status.code
             | .error error => do
@@ -666,7 +653,7 @@ def preSourceStopCase (e : CheckExecutor) (port : Nat) : IO Bool :=
             "leanin-pre-source-stop: the control source is unpulled at its head"
             (!(← controlOpened.isResolved) && !(← controlPulled.isResolved))
           let pullOk ←
-            match ← runEA e (Exchange.nextEvent exchange) with
+            match ← runEA lp e (Exchange.nextEvent exchange) with
             | .error error => do
                 failures.add "leanin-pre-source-stop: the control pull completes"
                   (toString error)
@@ -678,7 +665,7 @@ def preSourceStopCase (e : CheckExecutor) (port : Nat) : IO Bool :=
           let pulled ← failures.true
             "leanin-pre-source-stop: the control source's first next runs on a pull"
             (← controlPulled.isResolved)
-          drainEarlyExchange e exchange 8
+          drainEarlyExchange lp e exchange 8
           let (reported, bytes, _) ← SuitePeer.reportBody port sourceControlPath
           let bound ← failures.eq
             "leanin-pre-source-stop: the control report names its own path"
@@ -695,12 +682,12 @@ def preSourceStopCase (e : CheckExecutor) (port : Nat) : IO Bool :=
         url := urlFor port stopBeforeBodyPath
         bodySource := some (SuitePeer.sourceEffectBodySource targetOpened targetPulled) }
     let targetOk ←
-      match ← runEA e (openExchange leaninConfig targetRequest controls) with
+      match ← runEA lp e (openExchange leaninConfig targetRequest controls) with
       | .error error => do
           failures.add "leanin-pre-source-stop: the target route opens" (toString error)
           pure false
       | .ok exchange => do
-          match ← runEA e (Exchange.nextEvent exchange) with
+          match ← runEA lp e (Exchange.nextEvent exchange) with
           | .ok (some (.head response)) => do
               let status ← failures.eq
                 "leanin-pre-source-stop: target status" 200 response.status.code
@@ -711,7 +698,7 @@ def preSourceStopCase (e : CheckExecutor) (port : Nat) : IO Bool :=
               -- already-set stop, not race an in-flight callback.
               (LeanIn.Task.Cancel.set controls.stop.token : IO Unit)
               let cancelled ←
-                match ← runEA e (Exchange.nextEvent exchange) with
+                match ← runEA lp e (Exchange.nextEvent exchange) with
                 | .error (.protocolFailed .cancelled) => pure true
                 | .error error => do
                     failures.add "leanin-pre-source-stop: the deferred pull reports cancellation"
@@ -754,10 +741,11 @@ tracked chunked response with its body and trailer and leaves the connection ope
 private def prefixResponsePath : String := "/prefix-response"
 
 /-- Open one exchange over the tracked prefix route with the given gated source. -/
-private def openPrefixExchange (e : CheckExecutor) (port : Nat)
+private def openPrefixExchange (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (e : CheckExecutor) (port : Nat)
     (source : SuitePeer.BoundedGatedSource) : IO (Except Error Exchange) := do
   let controls ← unscriptedControls e
-  runEA e (openExchange leaninConfig
+  runEA lp e (openExchange leaninConfig
     { method := .post
       url := urlFor port prefixResponsePath
       bodySource := some source.source }
@@ -788,21 +776,23 @@ private def sendingHead (failures : Failures) (label : String)
 
 /-- Pull the public sending route until it reports its terminal `none`. A typed failure is returned
 as an error; the events before the terminal `none` are returned in order. -/
-private partial def drainSending (e : CheckExecutor) (exchange : Exchange)
+private partial def drainSending (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (e : CheckExecutor) (exchange : Exchange)
     (events : Array ExchangeEvent) (fuel : Nat) : IO (Except Error (Array ExchangeEvent)) := do
   if fuel == 0 then
     pure (.ok events)
   else
-    match ← runEA e (Exchange.nextEventWhileSending exchange) with
+    match ← runEA lp e (Exchange.nextEventWhileSending exchange) with
     | .error error => pure (.error error)
     | .ok none => pure (.ok events)
-    | .ok (some event) => drainSending e exchange (events.push event) (fuel - 1)
+    | .ok (some event) => drainSending lp e exchange (events.push event) (fuel - 1)
 
 /-- Close an exchange and record a release failure. The carrier's half-close is what the peer's
 queue snapshot waits for. -/
-private def closeExchange (failures : Failures) (label : String) (e : CheckExecutor)
+private def closeExchange (failures : Failures) (label : String)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
     (exchange : Exchange) : IO Unit := do
-  match ← runEA e (Exchange.close exchange) with
+  match ← runEA lp e (Exchange.close exchange) with
   | .ok (.ok ()) => pure ()
   | .ok (.error error) => failures.add label (reprStr error)
   | .error error => failures.add label (toString error)
@@ -810,16 +800,17 @@ private def closeExchange (failures : Failures) (label : String) (e : CheckExecu
 /-- Subcase one: the final head arrives while the gated second pull is still in flight; releasing
 that callback and closing the exchange leaves the pull count at two, the source unexhausted, and no
 request-body byte beyond the peer's bounded prefix. -/
-private def inFlightHeadSubcase (failures : Failures) (e : CheckExecutor)
+private def inFlightHeadSubcase (failures : Failures)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
     (port : Nat) : IO Bool := do
   let source ← SuitePeer.boundedGatedSource (utf8 "abcd") (utf8 "efgh")
-  match ← openPrefixExchange e port source with
+  match ← openPrefixExchange lp e port source with
   | .error error => do
       failures.add
         "leanin-final-response-while-sending: the in-flight route opens" (toString error)
       pure false
   | .ok exchange => do
-    let stepTask ← IO.asTask (runEA e (Exchange.nextEventWhileSending exchange))
+    let stepOutcome ← runEA lp e (Exchange.nextEventWhileSending exchange)
     try
       let _ ← IO.wait source.secondEntered.result?
       let (reported, prefixBytes) ← SuitePeer.reportPrefix port prefixResponsePath
@@ -831,7 +822,7 @@ private def inFlightHeadSubcase (failures : Failures) (e : CheckExecutor)
         source.firstSize prefixBytes
       let head ← sendingHead failures
         "leanin-final-response-while-sending: the in-flight step returns a response head"
-        (← IO.wait stepTask)
+        (.ok stepOutcome)
       let delivered ← failures.true
         "leanin-final-response-while-sending: the in-flight step returns the final 200 head"
         head.isSome
@@ -861,7 +852,7 @@ private def inFlightHeadSubcase (failures : Failures) (e : CheckExecutor)
         "leanin-final-response-while-sending: the released remainder never reaches the source end"
         (!(← source.ended.isResolved))
       closeExchange failures
-        "leanin-final-response-while-sending: the in-flight exchange closes" e exchange
+        "leanin-final-response-while-sending: the in-flight exchange closes" lp e exchange
       let (queueReported, queuePrefix, queuedBytes) ←
         SuitePeer.reportPrefixQueue port prefixResponsePath
       let queueBound ← failures.eq
@@ -882,16 +873,17 @@ private def inFlightHeadSubcase (failures : Failures) (e : CheckExecutor)
 the gated callback still leaves the public 200 head arriving before the source end resolves, with
 the pull count at two. A ready source result consumed ahead of the response read would instead
 write the remainder, pull the end, and fail this assertion. -/
-private def readyStepHeadSubcase (failures : Failures) (e : CheckExecutor)
+private def readyStepHeadSubcase (failures : Failures)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
     (port : Nat) : IO Bool := do
   let source ← SuitePeer.boundedGatedSource (utf8 "abcd") (utf8 "efgh")
-  match ← openPrefixExchange e port source with
+  match ← openPrefixExchange lp e port source with
   | .error error => do
       failures.add
         "leanin-final-response-while-sending: the ready-step route opens" (toString error)
       pure false
   | .ok exchange => do
-    let stepTask ← IO.asTask (runEA e (Exchange.nextEventWhileSending exchange))
+    let stepOutcome ← runEA lp e (Exchange.nextEventWhileSending exchange)
     try
       let _ ← IO.wait source.secondEntered.result?
       let (reported, prefixBytes) ← SuitePeer.reportPrefix port prefixResponsePath
@@ -901,7 +893,6 @@ private def readyStepHeadSubcase (failures : Failures) (e : CheckExecutor)
       let exact ← failures.eq
         "leanin-final-response-while-sending: the ready-step peer reads exactly the prefix bytes"
         source.firstSize prefixBytes
-      let beforeRelease ← IO.hasFinished stepTask
       IO.Promise.resolve () source.release
       let _ ← IO.wait source.secondReturned.result?
       let pullsSettled ← source.pulls.get
@@ -910,10 +901,9 @@ private def readyStepHeadSubcase (failures : Failures) (e : CheckExecutor)
         "leanin-final-response-while-sending: the admitted second source job settles with the pull count still two and the source unexhausted"
         s!"source ended {endedSettled}, pulls {pullsSettled}"
         (pullsSettled == 2 && !endedSettled)
-      let callbackAfterHead ← IO.hasFinished stepTask
       let head ← sendingHead failures
         "leanin-final-response-while-sending: the ready-step step returns a response head"
-        (← IO.wait stepTask)
+        (.ok stepOutcome)
       let delivered := head.isSome
       let status ←
         match head with
@@ -925,10 +915,10 @@ private def readyStepHeadSubcase (failures : Failures) (e : CheckExecutor)
       let endedAtHead ← source.ended.isResolved
       let thenOk ← failures.that
         "leanin-final-response-while-sending: the public head arrives before the source end resolves with the pull count still two"
-        s!"head delivered {delivered}, source ended {endedAtHead}, pulls {pullsAtHead}, step finished before the callback release {beforeRelease}, callback observed after the step {callbackAfterHead}"
+        s!"head delivered {delivered}, source ended {endedAtHead}, pulls {pullsAtHead}"
         (delivered && !endedAtHead && pullsAtHead == 2)
       closeExchange failures
-        "leanin-final-response-while-sending: the ready-step exchange closes" e exchange
+        "leanin-final-response-while-sending: the ready-step exchange closes" lp e exchange
       pure (bound && exact && status && settled && thenOk)
     finally
       IO.Promise.resolve () source.release
@@ -936,7 +926,8 @@ private def readyStepHeadSubcase (failures : Failures) (e : CheckExecutor)
 /-- Subcase three: the parsed response tail after the head is exactly one data piece reading
 `hello`, then one trailer section carrying `X-Trailer: yes`, then the terminal `none`, with no
 further event. -/
-private def responseTailSubcase (failures : Failures) (e : CheckExecutor)
+private def responseTailSubcase (failures : Failures)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
     (port : Nat) : IO Bool := do
   match Header.of? "X-Trailer" "yes" with
   | .error error => do
@@ -944,13 +935,13 @@ private def responseTailSubcase (failures : Failures) (e : CheckExecutor)
       pure false
   | .ok expected => do
     let source ← SuitePeer.boundedGatedSource (utf8 "abcd") (utf8 "efgh")
-    match ← openPrefixExchange e port source with
+    match ← openPrefixExchange lp e port source with
     | .error error => do
         failures.add
           "leanin-final-response-while-sending: the tail route opens" (toString error)
         pure false
     | .ok exchange => do
-      let stepTask ← IO.asTask (runEA e (Exchange.nextEventWhileSending exchange))
+      let stepOutcome ← runEA lp e (Exchange.nextEventWhileSending exchange)
       try
         let _ ← IO.wait source.secondEntered.result?
         let (reported, prefixBytes) ← SuitePeer.reportPrefix port prefixResponsePath
@@ -962,7 +953,7 @@ private def responseTailSubcase (failures : Failures) (e : CheckExecutor)
           source.firstSize prefixBytes
         let head ← sendingHead failures
           "leanin-final-response-while-sending: the tail step returns a response head"
-          (← IO.wait stepTask)
+          (.ok stepOutcome)
         let delivered ← failures.true
           "leanin-final-response-while-sending: the tail step returns the final 200 head"
           head.isSome
@@ -978,7 +969,7 @@ private def responseTailSubcase (failures : Failures) (e : CheckExecutor)
         IO.Promise.resolve () source.release
         let _ ← IO.wait source.secondReturned.result?
         let tailOk ←
-          match ← drainSending e exchange #[] 32 with
+          match ← drainSending lp e exchange #[] 32 with
           | .error error => do
               failures.add
                 "leanin-final-response-while-sending: the response stream completes"
@@ -1003,7 +994,7 @@ private def responseTailSubcase (failures : Failures) (e : CheckExecutor)
                     s!"got {events.size} events"
                   pure false
         let noEvent ←
-          match ← runEA e (Exchange.nextEventWhileSending exchange) with
+          match ← runEA lp e (Exchange.nextEventWhileSending exchange) with
           | .ok none => pure true
           | .error (.sendFailed _) => pure true
           | .error error => do
@@ -1017,23 +1008,24 @@ private def responseTailSubcase (failures : Failures) (e : CheckExecutor)
                 "another event arrived"
               pure false
         closeExchange failures
-          "leanin-final-response-while-sending: the tail exchange closes" e exchange
+          "leanin-final-response-while-sending: the tail exchange closes" lp e exchange
         pure (bound && exact && delivered && status && inFlight && tailOk && noEvent)
       finally
         IO.Promise.resolve () source.release
 
 /-- Subcase four: after completion, exactly one typed `sendFailed` refusal follows, then both
 public pull routes report the terminal `none`, with no added source pull. -/
-private def abandonedRefusalSubcase (failures : Failures) (e : CheckExecutor)
+private def abandonedRefusalSubcase (failures : Failures)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
     (port : Nat) : IO Bool := do
   let source ← SuitePeer.boundedGatedSource (utf8 "abcd") (utf8 "efgh")
-  match ← openPrefixExchange e port source with
+  match ← openPrefixExchange lp e port source with
   | .error error => do
       failures.add
         "leanin-final-response-while-sending: the refusal route opens" (toString error)
       pure false
   | .ok exchange => do
-    let stepTask ← IO.asTask (runEA e (Exchange.nextEventWhileSending exchange))
+    let stepOutcome ← runEA lp e (Exchange.nextEventWhileSending exchange)
     try
       let _ ← IO.wait source.secondEntered.result?
       let (reported, prefixBytes) ← SuitePeer.reportPrefix port prefixResponsePath
@@ -1045,7 +1037,7 @@ private def abandonedRefusalSubcase (failures : Failures) (e : CheckExecutor)
         source.firstSize prefixBytes
       let head ← sendingHead failures
         "leanin-final-response-while-sending: the refusal step returns a response head"
-        (← IO.wait stepTask)
+        (.ok stepOutcome)
       let delivered ← failures.true
         "leanin-final-response-while-sending: the refusal step returns the final 200 head"
         head.isSome
@@ -1058,7 +1050,7 @@ private def abandonedRefusalSubcase (failures : Failures) (e : CheckExecutor)
       IO.Promise.resolve () source.release
       let _ ← IO.wait source.secondReturned.result?
       let completed ←
-        match ← drainSending e exchange #[] 32 with
+        match ← drainSending lp e exchange #[] 32 with
         | .error error => do
             failures.add
               "leanin-final-response-while-sending: the refusal response stream completes"
@@ -1066,7 +1058,7 @@ private def abandonedRefusalSubcase (failures : Failures) (e : CheckExecutor)
             pure false
         | .ok _ => pure true
       let refused ←
-        match ← runEA e (Exchange.nextEventWhileSending exchange) with
+        match ← runEA lp e (Exchange.nextEventWhileSending exchange) with
         | .error (.sendFailed _) => pure true
         | .error error => do
             failures.add
@@ -1079,7 +1071,7 @@ private def abandonedRefusalSubcase (failures : Failures) (e : CheckExecutor)
               "an event or end arrived instead"
             pure false
       let terminalNext ←
-        match ← runEA e (Exchange.nextEvent exchange) with
+        match ← runEA lp e (Exchange.nextEvent exchange) with
         | .ok none => pure true
         | .error error => do
             failures.add
@@ -1092,7 +1084,7 @@ private def abandonedRefusalSubcase (failures : Failures) (e : CheckExecutor)
               "another event arrived"
             pure false
       let terminalAgain ←
-        match ← runEA e (Exchange.nextEventWhileSending exchange) with
+        match ← runEA lp e (Exchange.nextEventWhileSending exchange) with
         | .ok none => pure true
         | .error error => do
             failures.add
@@ -1110,7 +1102,7 @@ private def abandonedRefusalSubcase (failures : Failures) (e : CheckExecutor)
         "leanin-final-response-while-sending: the released remainder is never adopted"
         (!(← source.ended.isResolved))
       closeExchange failures
-        "leanin-final-response-while-sending: the refusal exchange closes" e exchange
+        "leanin-final-response-while-sending: the refusal exchange closes" lp e exchange
       pure (bound && exact && delivered && status && completed && refused && terminalNext
         && terminalAgain && stable && notAdopted)
     finally
@@ -1121,29 +1113,32 @@ source is still being sent: the head is delivered beside an in-flight second pul
 callback starts no later pull or write, the parsed tail is the tracked `hello` body followed by
 exactly one matching trailer section and the terminal `none`, and completion is followed by one
 typed `sendFailed` refusal and then terminal pulls from both routes. -/
-def finalResponseWhileSendingCase (e : CheckExecutor) (port : Nat) : IO Bool :=
+def finalResponseWhileSendingCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool :=
   runCase "leanin-final-response-while-sending" fun failures => do
-    let inFlight ← inFlightHeadSubcase failures e port
-    let readyStep ← readyStepHeadSubcase failures e port
-    let tail ← responseTailSubcase failures e port
-    let refusal ← abandonedRefusalSubcase failures e port
+    let inFlight ← inFlightHeadSubcase failures lp e port
+    let readyStep ← readyStepHeadSubcase failures lp e port
+    let tail ← responseTailSubcase failures lp e port
+    let refusal ← abandonedRefusalSubcase failures lp e port
     pure (inFlight && readyStep && tail && refusal)
 
+/-- Run each case under its own caller-owned carrier loop, so every stream, exchange and
+connection the case opens submits on the loop that case created and the loop outlives the whole
+case. `Runtime.withCarrierLoop` refuses a nested loop, so no case may open a second one. -/
 def run (e : CheckExecutor) (port : Nat) : IO Bool := do
   let mut ok := true
-  ok := (← fixedCase e port) && ok
-  ok := (← chunkedCase e port) && ok
-  ok := (← closeCase e port) && ok
-  ok := (← noBodyCase e port) && ok
-  ok := (← headCase e port) && ok
-  ok := (← malformedCase e port) && ok
-  ok := (← preflightCase e port) && ok
-  ok := (← deadlineCase e port) && ok
-  ok := (← redirectCase e port) && ok
-  ok := (← earlyHeadWriteFailureCase e port) && ok
-  ok := (← closeBeforeBodyPullCase e port) && ok
-  ok := (← preSourceStopCase e port) && ok
-  ok := (← finalResponseWhileSendingCase e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => fixedCase lp e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => chunkedCase lp e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => closeCase lp e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => noBodyCase lp e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => headCase lp e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => malformedCase lp e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => preflightCase lp e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => deadlineCase lp e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => redirectCase lp e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => earlyHeadWriteFailureCase lp e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => closeBeforeBodyPullCase lp e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => preSourceStopCase lp e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => finalResponseWhileSendingCase lp e port) && ok
   pure ok
 
 end SuiteLeanin
