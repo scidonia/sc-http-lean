@@ -81,6 +81,42 @@ The LeanIn runtime hotfix release is the entry condition for **H0** and **S2**. 
           "to": "The Http library carries the server-side H1 parse and encode, a raw origin-form server RequestHead, the handler interface with an adapter-supplied context, and an arbitrary extension-method representation shared with the client; the client policy handles extension methods, with no LeanIn or Std.Async import."
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#user",
+      "reason": "The user chose core streaming and, for the serving loop, a caller-owned withCarrierLoop + runOn build with package-local serve wrappers, with the public serving-loop API filed as a LeanIn backfill issue.",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the LeanIn hotfix release tag and the server package's pin",
+            "loopback client/server conformance including keep-alive, streaming bodies, malformed requests and limits",
+            "the handler and Std.Async compatibility cases",
+            "pinned and shared serving under the explicit listener-driver mode",
+            "a loopback microservice case: a server handler calls an upstream through the same-loop client and returns the result",
+            "the full http-suite and the server package check"
+          ],
+          "to": [
+            "the LeanIn hotfix release tag and the server package's pin",
+            "the Http core streaming handler contract (live request body reader, response body source, buffered compatibility)",
+            "request CL/TE validation and body consumption tests",
+            "the wire framing tests",
+            "the server package loopback conformance including keep-alive, streaming, malformed requests and limits",
+            "a loopback microservice case: a server handler calls an upstream through the same-loop client and returns the result",
+            "the full http-suite and the server package check"
+          ]
+        },
+        {
+          "item": "S2",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "After the LeanIn hotfix release publishes, sc-http-lean serves HTTP/1.1 over LeanIn's runtime: a new server package drives Listener and Conn with serve/serveShared under the explicit listener-driver mode, runs handlers from the shared core, preserves the Std.Async compatibility shim, and passes the server conformance tests; the handler context carries the serving carrier loop and a per-loop HTTP client pool, so a handler can call an upstream service on the same loop, with the executor-local serve as the default route.",
+          "to": "After the LeanIn hotfix release publishes, sc-http-lean serves HTTP/1.1 over LeanIn's runtime: the Http core's handler receives a live request body reader and returns a live response body source, with request CL/TE validation and body consumption, while the buffered compatibility handler remains; the server package drives Listener/Conn on a caller-owned withCarrierLoop loop with package-local serve/serveShared wrappers and runOn, the handler context carries that serving loop and a per-loop HTTP client pool, and the server passes keep-alive, streaming, malformed/limits and loopback microservice conformance."
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-http-server",
@@ -174,7 +210,7 @@ The LeanIn runtime hotfix release is the entry condition for **H0** and **S2**. 
     {
       "id": "S2",
       "title": "LeanIn HTTP server adapter",
-      "outcome": "After the LeanIn hotfix release publishes, sc-http-lean serves HTTP/1.1 over LeanIn's runtime: a new server package drives Listener and Conn with serve/serveShared under the explicit listener-driver mode, runs handlers from the shared core, preserves the Std.Async compatibility shim, and passes the server conformance tests; the handler context carries the serving carrier loop and a per-loop HTTP client pool, so a handler can call an upstream service on the same loop, with the executor-local serve as the default route.",
+      "outcome": "After the LeanIn hotfix release publishes, sc-http-lean serves HTTP/1.1 over LeanIn's runtime: the Http core's handler receives a live request body reader and returns a live response body source, with request CL/TE validation and body consumption, while the buffered compatibility handler remains; the server package drives Listener/Conn on a caller-owned withCarrierLoop loop with package-local serve/serveShared wrappers and runOn, the handler context carries that serving loop and a per-loop HTTP client pool, and the server passes keep-alive, streaming, malformed/limits and loopback microservice conformance.",
       "dependsOn": [
         "S1"
       ],
@@ -190,9 +226,10 @@ The LeanIn runtime hotfix release is the entry condition for **H0** and **S2**. 
       "workflow": "build-first",
       "evidence": [
         "the LeanIn hotfix release tag and the server package's pin",
-        "loopback client/server conformance including keep-alive, streaming bodies, malformed requests and limits",
-        "the handler and Std.Async compatibility cases",
-        "pinned and shared serving under the explicit listener-driver mode",
+        "the Http core streaming handler contract (live request body reader, response body source, buffered compatibility)",
+        "request CL/TE validation and body consumption tests",
+        "the wire framing tests",
+        "the server package loopback conformance including keep-alive, streaming, malformed requests and limits",
         "a loopback microservice case: a server handler calls an upstream through the same-loop client and returns the result",
         "the full http-suite and the server package check"
       ],
