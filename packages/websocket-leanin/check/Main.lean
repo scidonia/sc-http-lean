@@ -84,14 +84,16 @@ namespace WebSocketLeaninCheck
 
 abbrev CheckExecutor := LeanIn.Runtime.Executor 256
 
-def runEA (e : CheckExecutor) {α : Type} (program : EA α) : IO (Except Error α) :=
-  LeanIn.Runtime.run e program
+def runEA (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) {α : Type}
+    (program : EA α) : IO (Except Error α) :=
+  LeanIn.Runtime.runOn lp e program
 
 /-- Run one carrier computation, keeping its own `TransportLeanin.Error` channel rather than the
 WebSocket layer's. -/
-def runTransportEA (e : CheckExecutor) {α : Type} (program : TransportLeanin.EA α) :
+def runTransportEA (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) {α : Type}
+    (program : TransportLeanin.EA α) :
     IO (Except TransportLeanin.Error α) :=
-  LeanIn.Runtime.run e program
+  LeanIn.Runtime.runOn lp e program
 
 def utf8 (text : String) : ByteArray := text.toUTF8
 
@@ -329,67 +331,67 @@ def wsConfig (maxMessageBytes : Nat := 1048576)
     (maxMessageFragments : Nat := 65536) : Config :=
   { maxMessageBytes, maxMessageFragments }
 
-def checkValid (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkValid (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "valid" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/chat") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/chat") controls) with
     | .error error => do
         reportFailure "valid upgrade: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/chat"
-        let message ← runEA e (receive? client)
+        let message ← runEA lp e (receive? client)
         let messageOk ← checkMessage
           "the prefetched first frame is consumed without another peer write"
           (some (.text "prefetched")) message
-        let closed ← runEA e (close client)
+        let closed ← runEA lp e (close client)
         let closeOk ← checkCompleted
           "close waits for the peer's close and releases the carrier" closed
         let line ← peer.nextLine
         let lineOk ← checkEq "the peer observes the released carrier" "CLOSED" line
         pure (head && messageOk && closeOk && lineOk)
 
-def checkEcho (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkEcho (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "echo" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/echo") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/echo") controls) with
     | .error error => do
         reportFailure "echo exchange: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/echo"
-        let textSent ← runEA e (sendText client "hello")
+        let textSent ← runEA lp e (sendText client "hello")
         let textSentOk ← checkCompleted "a text message is written" textSent
-        let text ← runEA e (receive? client)
+        let text ← runEA lp e (receive? client)
         let textOk ← checkMessage "the masked text echo arrives" (some (.text "hello")) text
         let binary := ByteArray.mk #[0x00, 0xFF, 0x7F]
-        let binarySent ← runEA e (sendBinary client binary)
+        let binarySent ← runEA lp e (sendBinary client binary)
         let binarySentOk ← checkCompleted "a binary message is written" binarySent
-        let binaryReceived ← runEA e (receive? client)
+        let binaryReceived ← runEA lp e (receive? client)
         let binaryOk ← checkMessage "the masked binary echo arrives"
           (some (.binary binary)) binaryReceived
-        let closed ← runEA e (close client)
+        let closed ← runEA lp e (close client)
         let closeOk ← checkCompleted "the echo carrier closes" closed
         let line ← peer.nextLine
         let lineOk ← checkEq "the echo peer observes the release" "CLOSED" line
         pure (head && textSentOk && textOk && binarySentOk && binaryOk && closeOk && lineOk)
 
-def checkFragmentedUtf8 (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkFragmentedUtf8 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "echo" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/fragments") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/fragments") controls) with
     | .error error => do
         reportFailure "fragmented UTF-8: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/fragments"
-        let sent ← runEA e (sendText client "é")
+        let sent ← runEA lp e (sendText client "é")
         let sentOk ← checkCompleted "a text message is written" sent
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let receivedOk ← checkMessage
           "a UTF-8 code point split across fragments is reassembled before validation"
           (some (.text "é")) received
-        let closed ← runEA e (close client)
+        let closed ← runEA lp e (close client)
         let closeOk ← checkCompleted "the fragmented carrier closes" closed
         let line ← peer.nextLine
         let lineOk ← checkEq "the fragmented peer observes the release" "CLOSED" line
@@ -403,17 +405,17 @@ def manyFragmentsPayload : ByteArray :=
 /-- A message split into one initial frame and eight empty continuations exceeds a four-fragment
 bound even though the collected payload is two bytes. The failure must be the exact typed
 `.fragmentLimit 4` rather than a bound on the payload, and the carrier must be released. -/
-def checkFragmentLimit (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkFragmentLimit (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "fragment-limit" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e
+    match ← runEA lp e
       (connect (wsConfig 1048576 4) (wsUrl peer.port "/fragment-limit") controls) with
     | .error error => do
         reportFailure "fragment limit: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/fragment-limit"
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let typed ←
           match received with
           | .error error =>
@@ -434,28 +436,28 @@ def checkFragmentLimit (e : CheckExecutor) (executable : String) : IO Bool :=
               pure false
         -- A refused receive has already released the carrier; a message wrongly accepted above
         -- still needs a close so the peer's script can finish.
-        let _ ← runEA e (close client)
+        let _ ← runEA lp e (close client)
         let line ← peer.nextLine
         let lineOk ← checkEq "the fragment-limit carrier is released" "CLOSED" line
         pure (head && typed && lineOk)
 
 /-- A binary message at exactly the configured frame count and byte bound is not refused: all
 16384 one-byte fragments reassemble into the peer's deterministic sequence. -/
-def checkManyFragments (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkManyFragments (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "many-fragments" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e
+    match ← runEA lp e
       (connect (wsConfig 16384 16384) (wsUrl peer.port "/many-fragments") controls) with
     | .error error => do
         reportFailure "many fragments: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/many-fragments"
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let receivedOk ← checkMessage
           "a message at the fragment and byte bounds reassembles byte for byte"
           (some (.binary manyFragmentsPayload)) received
-        let closed ← runEA e (close client)
+        let closed ← runEA lp e (close client)
         let closeOk ← checkCompleted "the many-fragments carrier closes" closed
         let line ← peer.nextLine
         let lineOk ← checkEq "the many-fragments peer observes the release" "CLOSED" line
@@ -466,17 +468,17 @@ non-final fragment, against a one-fragment bound. The peer sends the header and 
 write side without the payload, so only a count judged from the header can refuse it; waiting for
 the payload instead ends the carrier inside the message with a transport failure. The receive must
 report exactly `.fragmentLimit 1` and the peer must observe the carrier's release. -/
-def checkFragmentHeaderLimit (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkFragmentHeaderLimit (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "fragment-header-limit" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e
+    match ← runEA lp e
       (connect (wsConfig 1048576 1) (wsUrl peer.port "/fragment-header-limit") controls) with
     | .error error => do
         reportFailure "fragment header limit: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/fragment-header-limit"
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let typed ←
           match received with
           | .error (.fragmentLimit 1) => do
@@ -495,7 +497,7 @@ def checkFragmentHeaderLimit (e : CheckExecutor) (executable : String) : IO Bool
               pure false
         -- A refused receive has already released the carrier; a receive that wrongly completed
         -- still needs a close so the peer's half-closed script can finish.
-        let _ ← runEA e (close client)
+        let _ ← runEA lp e (close client)
         let line ← peer.nextLine
         let lineOk ← checkEq "the fragment-header carrier is released" "CLOSED" line
         pure (head && typed && lineOk)
@@ -504,17 +506,17 @@ def checkFragmentHeaderLimit (e : CheckExecutor) (executable : String) : IO Bool
 continuations, the last final. Against a three-fragment bound the fourth data frame is past the
 bound, so the receive must be exactly `.fragmentLimit 3` even though no payload octet arrived,
 and the refusal must release the carrier. -/
-def checkEmptyFragmentOver (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkEmptyFragmentOver (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "empty-fragments" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e
+    match ← runEA lp e
       (connect (wsConfig 1048576 3) (wsUrl peer.port "/empty-fragment-over") controls) with
     | .error error => do
         reportFailure "empty fragment over: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/empty-fragment-over"
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let typed ←
           match received with
           | .error (.fragmentLimit 3) => do
@@ -533,7 +535,7 @@ def checkEmptyFragmentOver (e : CheckExecutor) (executable : String) : IO Bool :
               pure false
         -- A refused receive has already released the carrier; a message wrongly accepted above
         -- still needs a close so the peer's script can finish.
-        let _ ← runEA e (close client)
+        let _ ← runEA lp e (close client)
         let line ← peer.nextLine
         let lineOk ← checkEq "the empty-fragment-over carrier is released" "CLOSED" line
         pure (head && typed && lineOk)
@@ -541,21 +543,21 @@ def checkEmptyFragmentOver (e : CheckExecutor) (executable : String) : IO Bool :
 /-- The same four frames against a four-fragment bound sit exactly at the count, so they are not
 refused: the empty message they encode must complete as `.text ""`, and the carrier must still
 close cleanly and release the peer. -/
-def checkEmptyFragmentAtBound (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkEmptyFragmentAtBound (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "empty-fragments" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e
+    match ← runEA lp e
       (connect (wsConfig 1048576 4) (wsUrl peer.port "/empty-fragment-at-bound") controls) with
     | .error error => do
         reportFailure "empty fragment at bound: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/empty-fragment-at-bound"
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let messageOk ← checkMessage
           "empty fragments at the fragment bound complete as the empty text message"
           (some (.text "")) received
-        let closed ← runEA e (close client)
+        let closed ← runEA lp e (close client)
         let closeOk ← checkCompleted "the empty-fragment-at-bound carrier closes" closed
         let line ← peer.nextLine
         let lineOk ← checkEq "the empty-fragment-at-bound peer observes the release" "CLOSED" line
@@ -565,17 +567,17 @@ def checkEmptyFragmentAtBound (e : CheckExecutor) (executable : String) : IO Boo
 continuations, five data frames against a four-fragment bound, then its close response. The
 close wait must count the frames it consumes and fail exactly `.fragmentLimit 4`, releasing the
 carrier; ignoring them and completing the close is the defect this pins. -/
-def checkCloseFragmentLimit (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkCloseFragmentLimit (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "close-fragment-limit" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e
+    match ← runEA lp e
       (connect (wsConfig 1048576 4) (wsUrl peer.port "/close-fragment-limit") controls) with
     | .error error => do
         reportFailure "close fragment limit: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/close-fragment-limit"
-        let closed ← runEA e (close client)
+        let closed ← runEA lp e (close client)
         let typed ←
           match closed with
           | .error (.fragmentLimit 4) => do
@@ -600,17 +602,17 @@ def checkCloseFragmentLimit (e : CheckExecutor) (executable : String) : IO Bool 
 payload octets in two frames of two and three octets, then its close response, against a
 four-octet message bound. Each frame individually fits, so only cumulative byte accounting during
 the close wait can refuse it with exactly `.messageLimit 4`, exhausting the carrier's release. -/
-def checkCloseByteLimit (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkCloseByteLimit (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "close-byte-limit" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e
+    match ← runEA lp e
       (connect (wsConfig 4 65536) (wsUrl peer.port "/close-byte-limit") controls) with
     | .error error => do
         reportFailure "close byte limit: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/close-byte-limit"
-        let closed ← runEA e (close client)
+        let closed ← runEA lp e (close client)
         let typed ←
           match closed with
           | .error (.messageLimit 4) => do
@@ -635,17 +637,17 @@ def checkCloseByteLimit (e : CheckExecutor) (executable : String) : IO Bool :=
 invalid UTF-8, then its close response in the same write. The close wait must validate the
 reassembled text and refuse it as a typed protocol failure, releasing the carrier; accepting the
 message and completing the close is the defect this pins. -/
-def checkCloseInvalidUtf8 (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkCloseInvalidUtf8 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "close-invalid-utf8" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e
+    match ← runEA lp e
       (connect (wsConfig) (wsUrl peer.port "/close-invalid-utf8") controls) with
     | .error error => do
         reportFailure "close invalid UTF-8: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/close-invalid-utf8"
-        let closed ← runEA e (close client)
+        let closed ← runEA lp e (close client)
         let typed ←
           match closed with
           | .error error => do
@@ -670,7 +672,7 @@ def manySmallReadsPayload : ByteArray :=
 the session for one plaintext octet per read. The message must reassemble exactly and the peer
 must observe the release. This pins the linear accumulation path without a timing threshold; the
 whole check still runs under the command's process ceiling. -/
-def checkManySmallReads (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+def checkManySmallReads (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
   let cert := certsDir ++ "/server.crt"
   let key := certsDir ++ "/server.key"
   let ca := certsDir ++ "/ca.crt"
@@ -682,17 +684,17 @@ def checkManySmallReads (e : CheckExecutor) (executable certsDir : String) : IO 
             connectTimeout := Std.Time.Millisecond.Offset.ofNat 10000
             recvChunkSize := 1 }
         maxMessageBytes := 1048576 }
-    match ← runEA e (connect config (wssUrl peer.port "/many-small-reads") controls) with
+    match ← runEA lp e (connect config (wssUrl peer.port "/many-small-reads") controls) with
     | .error error => do
         reportFailure "many small reads: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/many-small-reads"
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let payloadOk ← checkMessage
           "a 4096-octet message read one TLS octet at a time reassembles exactly"
           (some (.binary manySmallReadsPayload)) received
-        let closed ← runEA e (close client)
+        let closed ← runEA lp e (close client)
         let closeOk ← checkCompleted "the many-small-reads carrier closes" closed
         let line ← peer.nextLine
         let lineOk ← checkEq "the many-small-reads peer observes the release" "CLOSED" line
@@ -711,10 +713,10 @@ def coalescedFrameMessages : List Message :=
 /-- The peer writes the 101 and 48 complete frames in one call, so the client's first read after
 the head may carry many frames. Each receive must return the next frame's exact value in the
 peer's order, with no frame dropped or repeated, and the close must still release the carrier. -/
-def checkCoalescedFrames (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkCoalescedFrames (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "coalesced-frames" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/coalesced") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/coalesced") controls) with
     | .error error => do
         reportFailure "coalesced frames: the handshake completes" (reprStr error)
         pure false
@@ -723,49 +725,49 @@ def checkCoalescedFrames (e : CheckExecutor) (executable : String) : IO Bool :=
         let mut messagesOk := true
         let mut index := 0
         for expected in coalescedFrameMessages do
-          let received ← runEA e (receive? client)
+          let received ← runEA lp e (receive? client)
           let ok ← checkMessage
             s!"coalesced frames: message {index} arrives with its exact value in order"
             (some expected) received
           messagesOk := ok && messagesOk
           index := index + 1
-        let closed ← runEA e (close client)
+        let closed ← runEA lp e (close client)
         let closeOk ← checkCompleted "the coalesced-frames carrier closes" closed
         let line ← peer.nextLine
         let lineOk ← checkEq "the coalesced-frames peer observes the release" "CLOSED" line
         pure (head && messagesOk && closeOk && lineOk)
 
-def checkPing (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkPing (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "ping-pong" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/ping") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/ping") controls) with
     | .error error => do
         reportFailure "ping/pong: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/ping"
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let receivedOk ← checkMessage
           "the ping is answered with a matching pong before the next message"
           (some (.text "pong-ok")) received
         let pongLine ← peer.nextLine
         let pongOk ← checkEq "the peer observes the pong" "PONG" pongLine
-        let closed ← runEA e (close client)
+        let closed ← runEA lp e (close client)
         let closeOk ← checkCompleted "the ping carrier closes" closed
         let line ← peer.nextLine
         let lineOk ← checkEq "the ping peer observes the release" "CLOSED" line
         pure (head && receivedOk && pongOk && closeOk && lineOk)
 
-def checkPeerClose (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkPeerClose (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "close" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/close") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/close") controls) with
     | .error error => do
         reportFailure "peer close: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/close"
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let closeOk ←
           match received with
           | .ok (some (.close (some 1000) "bye")) => do
@@ -777,7 +779,7 @@ def checkPeerClose (e : CheckExecutor) (executable : String) : IO Bool :=
               pure false
         let line ← peer.nextLine
         let lineOk ← checkEq "the peer observes the close echo and released carrier" "CLOSED" line
-        let after ← runEA e (receive? client)
+        let after ← runEA lp e (receive? client)
         let afterOk ← checkMessage "a receive after close reports end of stream" none after
         pure (head && closeOk && lineOk && afterOk)
 
@@ -786,10 +788,10 @@ close can be written. The peer sends the 101 and the close in one write, then re
 once the check releases its barrier, so the close frame is already readable while the write side
 is failed. The receive must report the write's typed transport failure rather than the close
 message. -/
-def checkPeerCloseReplyFailure (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkPeerCloseReplyFailure (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "close-reply-reset" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/close-reply") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/close-reply") controls) with
     | .error error => do
         reportFailure "close reply failure: the handshake completes" (reprStr error)
         pure false
@@ -804,7 +806,7 @@ def checkPeerCloseReplyFailure (e : CheckExecutor) (executable : String) : IO Bo
         let resetOk ← checkEq
           "close reply failure: the peer resets the carrier before the answering close is written"
           "RESET" reset
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let typed ←
           match received with
           | .error (.transport (.sendFailed _)) => do
@@ -820,10 +822,10 @@ def checkPeerCloseReplyFailure (e : CheckExecutor) (executable : String) : IO Bo
               pure false
         pure (head && upgradedOk && resetOk && typed)
 
-def checkBadAccept (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkBadAccept (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "bad-accept" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/bad") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/bad") controls) with
     | .ok _ => do
         reportFailure "a bad accept is a typed handshake refusal"
           "the handshake completed"
@@ -841,10 +843,10 @@ def checkBadAccept (e : CheckExecutor) (executable : String) : IO Bool :=
 derived from the caller's actual request key. The upgrade is only defined for HTTP/1.1, so the
 handshake must be refused as a typed protocol failure before anything is taken over, and the peer
 must observe the response carrier released. The `valid` case is the HTTP/1.1 acceptance control. -/
-def checkHttpVersion10 (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkHttpVersion10 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "http-version-10" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/version") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/version") controls) with
     | .ok _ => do
         reportFailure "an HTTP/1.0 101 is a typed protocol refusal"
           "the handshake completed"
@@ -857,16 +859,16 @@ def checkHttpVersion10 (e : CheckExecutor) (executable : String) : IO Bool :=
         let lineOk ← checkEq "the refused HTTP/1.0 carrier is released" "CLOSED" line
         pure (head && typed && lineOk)
 
-def checkOversized (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkOversized (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "oversized" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e (connect (wsConfig 32) (wsUrl peer.port "/bound") controls) with
+    match ← runEA lp e (connect (wsConfig 32) (wsUrl peer.port "/bound") controls) with
     | .error error => do
         reportFailure "bound: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/bound"
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let typed ←
           match received with
           | .error (.messageLimit 32) => do
@@ -880,16 +882,16 @@ def checkOversized (e : CheckExecutor) (executable : String) : IO Bool :=
         let lineOk ← checkEq "the over-bound carrier is released" "CLOSED" line
         pure (head && typed && lineOk)
 
-def checkBadUtf8 (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkBadUtf8 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "bad-utf8" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/utf8") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/utf8") controls) with
     | .error error => do
         reportFailure "invalid UTF-8: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/utf8"
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let typed ←
           match received with
           | .error error => do
@@ -904,10 +906,10 @@ def checkBadUtf8 (e : CheckExecutor) (executable : String) : IO Bool :=
         let lineOk ← checkEq "the invalid-text carrier is released" "CLOSED" line
         pure (head && typed && lineOk)
 
-def checkDeadline (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkDeadline (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "deadline" none fun peer => do
     let controls ← controls (← neverSetStop) (some (Std.Time.Millisecond.Offset.ofNat 100))
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/deadline") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/deadline") controls) with
     | .error error => do
         reportFailure "deadline: the handshake completes" (reprStr error)
         pure false
@@ -915,7 +917,7 @@ def checkDeadline (e : CheckExecutor) (executable : String) : IO Bool :=
         let head ← checkPeerHead peer "/deadline"
         let ready ← peer.nextLine
         let readyOk ← checkEq "deadline: the peer parks after the upgrade" "READY" ready
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let typed ←
           match received with
           | .error error => do
@@ -952,13 +954,13 @@ def stopProgram (client : Client) (stopCell : LeanIn.Task.Join Unit)
   let _ ← LeanIn.Task.Async.await signalTask
   pure result
 
-def checkStop (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkStop (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "stop" none fun peer => do
     let stopCell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
     let stopToken ← LeanIn.Task.Cancel.new
     let stop : LeanIn.Task.Task Unit := { cell := stopCell, token := stopToken }
     let controls ← controls stop none
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/stop") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/stop") controls) with
     | .error error => do
         reportFailure "stop: the handshake completes" (reprStr error)
         pure false
@@ -966,7 +968,7 @@ def checkStop (e : CheckExecutor) (executable : String) : IO Bool :=
         let head ← checkPeerHead peer "/stop"
         let ready ← peer.nextLine
         let readyOk ← checkEq "stop: the peer parks after the upgrade" "READY" ready
-        let received ← runEA e
+        let received ← runEA lp e
           (stopProgram client stopCell stopToken (LeanIn.Runtime.sharedPush e))
         let typed ←
           match received with
@@ -986,16 +988,16 @@ def checkStop (e : CheckExecutor) (executable : String) : IO Bool :=
         let lineOk ← checkEq "the stopped carrier is released" "CLOSED" line
         pure (head && readyOk && typed && lineOk)
 
-def checkDisconnect (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkDisconnect (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "disconnect" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/disconnect") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/disconnect") controls) with
     | .error error => do
         reportFailure "transport failure: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/disconnect"
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let typed ←
           match received with
           | .error error => do
@@ -1028,16 +1030,16 @@ def busyProgram (client : Client) : EA BusyResult := do
   let third ← capture (receive? client)
   pure { first, second, third }
 
-def checkBusy (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkBusy (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "echo" none fun peer => do
     let controls ← unscriptedControls
-    match ← runEA e (connect (wsConfig) (wsUrl peer.port "/busy") controls) with
+    match ← runEA lp e (connect (wsConfig) (wsUrl peer.port "/busy") controls) with
     | .error error => do
         reportFailure "busy: the handshake completes" (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/busy"
-        match ← runEA e (busyProgram client) with
+        match ← runEA lp e (busyProgram client) with
         | .error error => do
             reportFailure "the concurrent receive case completes" (reprStr error)
             pure false
@@ -1061,7 +1063,7 @@ def checkBusy (e : CheckExecutor) (executable : String) : IO Bool :=
             let thirdOk ← checkMessage
               "the carrier stays open after the .busy refusal"
               (some (.text "third")) result.third
-            let closed ← runEA e (close client)
+            let closed ← runEA lp e (close client)
             let closeOk ← checkCompleted "the busy carrier closes" closed
             let line ← peer.nextLine
             let lineOk ← checkEq "the busy peer observes the release" "CLOSED" line
@@ -1119,7 +1121,7 @@ def releaseRequest (url : Http.Url) : Except String Http.Request :=
 
 /-- Build a `Connection` over the injected link, start the exchange until the `101` head, and take
 over the carrier, so the returned `Takeover` holds exactly the response's prefetched bytes. -/
-def startReleaseTakeover (e : CheckExecutor) (response : ByteArray)
+def startReleaseTakeover (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (response : ByteArray)
     (followUps : Array ByteArray) (failure : String) :
     IO (Except String (TransportLeanin.Takeover × IO.Ref Nat)) := do
   let url : Http.Url :=
@@ -1129,24 +1131,24 @@ def startReleaseTakeover (e : CheckExecutor) (response : ByteArray)
   | .ok request => do
       let controls ← unscriptedControls
       let (closes, link) ← releaseLink response followUps failure
-      match ← runTransportEA e
+      match ← runTransportEA lp e
           (TransportLeanin.InternalTesting.connectionWithLink
             ({} : TransportLeanin.Config) request link) with
       | .error error => pure (.error (toString error))
       | .ok connection =>
-          match ← runTransportEA e
+          match ← runTransportEA lp e
               (TransportLeanin.Connection.start connection request controls .keepAlive) with
           | .error error => pure (.error (toString error))
           | .ok (.error error) => pure (.error (reprStr error))
           | .ok (.ok stream) =>
-              match ← runTransportEA e (TransportLeanin.Stream.takeover? stream) with
+              match ← runTransportEA lp e (TransportLeanin.Stream.takeover? stream) with
               | .error error => pure (.error (toString error))
               | .ok none => pure (.error "the 101 response did not hand over its carrier")
               | .ok (some takeover) => pure (.ok (takeover, closes))
 
 /-- Build a live `Stream` over the injected link whose first close fails: the exchange `connect`
 starts before a handoff, with the carrier supplied instead of opened. -/
-def startReleaseStream (e : CheckExecutor) (response : ByteArray)
+def startReleaseStream (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (response : ByteArray)
     (followUps : Array ByteArray) (failure : String) :
     IO (Except String (TransportLeanin.Stream × IO.Ref Nat)) := do
   let url : Http.Url :=
@@ -1156,12 +1158,12 @@ def startReleaseStream (e : CheckExecutor) (response : ByteArray)
   | .ok request => do
       let controls ← unscriptedControls
       let (closes, link) ← releaseLink response followUps failure
-      match ← runTransportEA e
+      match ← runTransportEA lp e
           (TransportLeanin.InternalTesting.connectionWithLink
             ({} : TransportLeanin.Config) request link) with
       | .error error => pure (.error (toString error))
       | .ok connection =>
-          match ← runTransportEA e
+          match ← runTransportEA lp e
               (TransportLeanin.Connection.start connection request controls .closing) with
           | .error error => pure (.error (toString error))
           | .ok (.error error) => pure (.error (reprStr error))
@@ -1204,7 +1206,7 @@ def failingLink (response : ByteArray) (readFailure : Option TransportLeanin.Err
 /-- Build a `Connection` over `failingLink`, start the exchange until the `101` head, and take over
 the carrier. The write-failure switch comes back unarmed, so a caller fails only the writes after
 the handoff. -/
-def startFailingTakeover (e : CheckExecutor) (response : ByteArray)
+def startFailingTakeover (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (response : ByteArray)
     (readFailure : Option TransportLeanin.Error) (writeFailure : Option TransportLeanin.Error) :
     IO (Except String (TransportLeanin.Takeover × IO.Ref Nat × IO.Ref Bool)) := do
   let url : Http.Url :=
@@ -1214,17 +1216,17 @@ def startFailingTakeover (e : CheckExecutor) (response : ByteArray)
   | .ok request => do
       let controls ← unscriptedControls
       let (closes, failWrites, link) ← failingLink response readFailure writeFailure
-      match ← runTransportEA e
+      match ← runTransportEA lp e
           (TransportLeanin.InternalTesting.connectionWithLink
             ({} : TransportLeanin.Config) request link) with
       | .error error => pure (.error (toString error))
       | .ok connection =>
-          match ← runTransportEA e
+          match ← runTransportEA lp e
               (TransportLeanin.Connection.start connection request controls .keepAlive) with
           | .error error => pure (.error (toString error))
           | .ok (.error error) => pure (.error (reprStr error))
           | .ok (.ok stream) =>
-              match ← runTransportEA e (TransportLeanin.Stream.takeover? stream) with
+              match ← runTransportEA lp e (TransportLeanin.Stream.takeover? stream) with
               | .error error => pure (.error (toString error))
               | .ok none => pure (.error "the 101 response did not hand over its carrier")
               | .ok (some takeover) => pure (.ok (takeover, closes, failWrites))
@@ -1235,21 +1237,21 @@ def releaseCloseFrame : List UInt8 := [0x88, 0x02, 0x03, 0xE8]
 /-- The close handshake can complete and the local release still fail. The public `close` must
 report that cleanup as a typed transport failure, leave the handed-over client retryable, and the
 second `close` must perform the retried release. -/
-def checkCloseReleaseRetry (e : CheckExecutor) : IO Bool := do
-  match ← startReleaseTakeover e (releaseResponse releaseCloseFrame)
+def checkCloseReleaseRetry (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool := do
+  match ← startReleaseTakeover lp e (releaseResponse releaseCloseFrame)
       #[ByteArray.mk releaseCloseFrame.toArray]
       "injected carrier release failure" with
   | .error message => do
       reportFailure "close release retry: the injected carrier is taken over" message
       pure false
   | .ok (takeover, closes) =>
-      match ← runEA e (InternalTesting.clientFromTakeover takeover wsConfig) with
+      match ← runEA lp e (InternalTesting.clientFromTakeover takeover wsConfig) with
       | .error error => do
           reportFailure "close release retry: the client is built over the injected carrier"
             (reprStr error)
           pure false
       | .ok client => do
-          let first := ← runEA e (close client)
+          let first := ← runEA lp e (close client)
           let firstOk ←
             match first with
             | .error (.transport cause) =>
@@ -1266,7 +1268,7 @@ def checkCloseReleaseRetry (e : CheckExecutor) : IO Bool := do
                   "close release retry: the first close reports the typed cleanup failure"
                   "the close completed successfully"
                 pure false
-          let second := ← runEA e (close client)
+          let second := ← runEA lp e (close client)
           let secondOk ← checkCompleted
             "close release retry: a second close on the failed handle succeeds" second
           let attempts ← closes.get
@@ -1277,23 +1279,23 @@ def checkCloseReleaseRetry (e : CheckExecutor) : IO Bool := do
 /-- Closing can fail on both the protocol and the carrier release. The returned error must keep
 both causes: the protocol class for the primary failure, the transport class and cleanup detail for
 the release, and a description naming both. The failed handle must remain retryable. -/
-def checkClosePrimaryAndReleaseFailure (e : CheckExecutor) : IO Bool := do
+def checkClosePrimaryAndReleaseFailure (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool := do
   let invalidText : List UInt8 := [0x81, 0x01, 0xFF]
-  match ← startReleaseTakeover e (releaseResponse invalidText)
+  match ← startReleaseTakeover lp e (releaseResponse invalidText)
       #[ByteArray.mk releaseCloseFrame.toArray]
       "injected carrier release failure" with
   | .error message => do
       reportFailure "close primary and release failure: the injected carrier is taken over" message
       pure false
   | .ok (takeover, closes) =>
-      match ← runEA e (InternalTesting.clientFromTakeover takeover wsConfig) with
+      match ← runEA lp e (InternalTesting.clientFromTakeover takeover wsConfig) with
       | .error error => do
           reportFailure
             "close primary and release failure: the client is built over the injected carrier"
             (reprStr error)
           pure false
       | .ok client => do
-          let first := ← runEA e (close client)
+          let first := ← runEA lp e (close client)
           let firstOk ←
             match first with
             | .error (.cleanupFailed operation cleanup) => do
@@ -1319,7 +1321,7 @@ def checkClosePrimaryAndReleaseFailure (e : CheckExecutor) : IO Bool := do
                   "close primary and release failure: the close reports both causes structurally"
                   "the close completed successfully"
                 pure false
-          let second := ← runEA e (close client)
+          let second := ← runEA lp e (close client)
           let secondOk ← checkCompleted
             "close primary and release failure: a second close on the failed handle succeeds" second
           let attempts ← closes.get
@@ -1333,8 +1335,8 @@ stream. The returned failure must keep both causes structurally — the exact pr
 exact typed release failure — rather than a plain `.transport`, and the finalizer returns no value
 so no client escapes a refused handshake. The failed release is attempted exactly once here, before
 any handoff. -/
-def checkConnectStreamReleaseFailure (e : CheckExecutor) : IO Bool := do
-  match ← startReleaseStream e (releaseResponse []) #[]
+def checkConnectStreamReleaseFailure (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool := do
+  match ← startReleaseStream lp e (releaseResponse []) #[]
       "injected pre-handoff release failure" with
   | .error message => do
       reportFailure "connect stream release failure: the injected stream is started" message
@@ -1343,7 +1345,7 @@ def checkConnectStreamReleaseFailure (e : CheckExecutor) : IO Bool := do
       let refusal : EA Unit :=
         InternalTesting.finalizeUpgradeFailure stream
           (.protocol "injected pre-handoff protocol refusal")
-      let outcome ← runEA e refusal
+      let outcome ← runEA lp e refusal
       let outcomeOk ←
         match outcome with
         | .error (.cleanupFailed operation cleanup) => do
@@ -1378,22 +1380,22 @@ def checkConnectStreamReleaseFailure (e : CheckExecutor) : IO Bool := do
 through the public `receive?` as the exact typed cause. The two subcases drive the two carrier
 operations the receive can fail on: a read that fails while the client waits for a frame, and the
 answering close write for a peer close that is already in the prefetched input. -/
-def checkTransportFailureRelease (e : CheckExecutor) : IO Bool := do
+def checkTransportFailureRelease (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool := do
   let readFailure := TransportLeanin.Error.receiveFailed "injected carrier read failure"
   let readCase ←
-    match ← startFailingTakeover e (releaseResponse []) (some readFailure) none with
+    match ← startFailingTakeover lp e (releaseResponse []) (some readFailure) none with
     | .error message => do
         reportFailure
           "transport failure release: the read-failure carrier is taken over" message
         pure false
     | .ok (takeover, closes, _) =>
-        match ← runEA e (InternalTesting.clientFromTakeover takeover wsConfig) with
+        match ← runEA lp e (InternalTesting.clientFromTakeover takeover wsConfig) with
         | .error error => do
             reportFailure
               "transport failure release: the read-failure client is built" (reprStr error)
             pure false
         | .ok client => do
-            let received ← runEA e (receive? client)
+            let received ← runEA lp e (receive? client)
             let typed ←
               match received with
               | .error error =>
@@ -1413,7 +1415,7 @@ def checkTransportFailureRelease (e : CheckExecutor) : IO Bool := do
   let writeFailure :=
     TransportLeanin.Error.sendFailed "injected answering close write failure"
   let writeCase ←
-    match ← startFailingTakeover e (releaseResponse releaseCloseFrame) none
+    match ← startFailingTakeover lp e (releaseResponse releaseCloseFrame) none
         (some writeFailure) with
     | .error message => do
         reportFailure
@@ -1421,13 +1423,13 @@ def checkTransportFailureRelease (e : CheckExecutor) : IO Bool := do
         pure false
     | .ok (takeover, closes, failWrites) => do
         failWrites.set true
-        match ← runEA e (InternalTesting.clientFromTakeover takeover wsConfig) with
+        match ← runEA lp e (InternalTesting.clientFromTakeover takeover wsConfig) with
         | .error error => do
             reportFailure
               "transport failure release: the write-failure client is built" (reprStr error)
             pure false
         | .ok client => do
-            let received ← runEA e (receive? client)
+            let received ← runEA lp e (receive? client)
             let typed ←
               match received with
               | .error error =>
@@ -1446,7 +1448,7 @@ def checkTransportFailureRelease (e : CheckExecutor) : IO Bool := do
             pure (typed && released)
   pure (readCase && writeCase)
 
-def checkWss (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+def checkWss (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
   let cert := certsDir ++ "/server.crt"
   let key := certsDir ++ "/server.key"
   let ca := certsDir ++ "/ca.crt"
@@ -1455,19 +1457,19 @@ def checkWss (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
     let config : Config :=
       { transport := { caFile := some ca, connectTimeout := Std.Time.Millisecond.Offset.ofNat 10000 }
         maxMessageBytes := 1048576 }
-    match ← runEA e (connect config (wssUrl peer.port "/secure") controls) with
+    match ← runEA lp e (connect config (wssUrl peer.port "/secure") controls) with
     | .error error => do
         reportFailure "the wss handshake completes over the trusted local carrier"
           (reprStr error)
         pure false
     | .ok client => do
         let head ← checkPeerHead peer "/secure"
-        let sent ← runEA e (sendText client "tls")
+        let sent ← runEA lp e (sendText client "tls")
         let sentOk ← checkCompleted "a wss text message is written" sent
-        let received ← runEA e (receive? client)
+        let received ← runEA lp e (receive? client)
         let receivedOk ← checkMessage "a wss text echo arrives"
           (some (.text "tls")) received
-        let closed ← runEA e (close client)
+        let closed ← runEA lp e (close client)
         let closeOk ← checkCompleted "the wss carrier closes" closed
         let line ← peer.nextLine
         let lineOk ← checkEq "the wss peer observes the release" "CLOSED" line
@@ -1507,41 +1509,46 @@ def runCases (executable : String) (certs : Option String) : IO UInt32 := do
     let tlsCases : List (String × IO Bool) :=
       match certs with
       | some directory =>
-          [("wss", checkWss e executable directory),
-           ("many-small-reads", checkManySmallReads e executable directory)]
+          [("wss", LeanIn.Runtime.withCarrierLoop fun lp => checkWss lp e executable directory),
+           ("many-small-reads", LeanIn.Runtime.withCarrierLoop fun lp =>
+             checkManySmallReads lp e executable directory)]
       | none =>
           [("wss", reportMissingCertificates "the wss case"),
            ("many-small-reads", reportMissingCertificates "the many-small-reads case")]
     -- The cases in run order; this table is also the accepted `WEBSOCKET_LEANIN_CASE` vocabulary,
     -- so a selector that names no entry is refused before any case runs.
     let cases : List (String × IO Bool) := [
-      ("valid", checkValid e executable),
-      ("echo", checkEcho e executable),
-      ("fragmented", checkFragmentedUtf8 e executable),
-      ("fragment-limit", checkFragmentLimit e executable),
-      ("fragment-header-limit", checkFragmentHeaderLimit e executable),
-      ("empty-fragment-over", checkEmptyFragmentOver e executable),
-      ("empty-fragment-at-bound", checkEmptyFragmentAtBound e executable),
-      ("close-fragment-limit", checkCloseFragmentLimit e executable),
-      ("close-byte-limit", checkCloseByteLimit e executable),
-      ("close-invalid-utf8", checkCloseInvalidUtf8 e executable),
-      ("many-fragments", checkManyFragments e executable),
-      ("coalesced-frames", checkCoalescedFrames e executable),
-      ("ping", checkPing e executable),
-      ("close", checkPeerClose e executable),
-      ("close-reply-failure", checkPeerCloseReplyFailure e executable),
-      ("bad-accept", checkBadAccept e executable),
-      ("http-version-10", checkHttpVersion10 e executable),
-      ("oversized", checkOversized e executable),
-      ("bad-utf8", checkBadUtf8 e executable),
-      ("deadline", checkDeadline e executable),
-      ("stop", checkStop e executable),
-      ("disconnect", checkDisconnect e executable),
-      ("busy", checkBusy e executable),
-      ("close-release-retry", checkCloseReleaseRetry e),
-      ("close-primary-and-release-failure", checkClosePrimaryAndReleaseFailure e),
-      ("connect-stream-release-failure", checkConnectStreamReleaseFailure e),
-      ("transport-failure-release", checkTransportFailureRelease e)] ++ tlsCases
+      ("valid", LeanIn.Runtime.withCarrierLoop fun lp => checkValid lp e executable),
+      ("echo", LeanIn.Runtime.withCarrierLoop fun lp => checkEcho lp e executable),
+      ("fragmented", LeanIn.Runtime.withCarrierLoop fun lp => checkFragmentedUtf8 lp e executable),
+      ("fragment-limit", LeanIn.Runtime.withCarrierLoop fun lp => checkFragmentLimit lp e executable),
+      ("fragment-header-limit", LeanIn.Runtime.withCarrierLoop fun lp => checkFragmentHeaderLimit lp e executable),
+      ("empty-fragment-over", LeanIn.Runtime.withCarrierLoop fun lp => checkEmptyFragmentOver lp e executable),
+      ("empty-fragment-at-bound", LeanIn.Runtime.withCarrierLoop fun lp => checkEmptyFragmentAtBound lp e executable),
+      ("close-fragment-limit", LeanIn.Runtime.withCarrierLoop fun lp => checkCloseFragmentLimit lp e executable),
+      ("close-byte-limit", LeanIn.Runtime.withCarrierLoop fun lp => checkCloseByteLimit lp e executable),
+      ("close-invalid-utf8", LeanIn.Runtime.withCarrierLoop fun lp => checkCloseInvalidUtf8 lp e executable),
+      ("many-fragments", LeanIn.Runtime.withCarrierLoop fun lp => checkManyFragments lp e executable),
+      ("coalesced-frames", LeanIn.Runtime.withCarrierLoop fun lp => checkCoalescedFrames lp e executable),
+      ("ping", LeanIn.Runtime.withCarrierLoop fun lp => checkPing lp e executable),
+      ("close", LeanIn.Runtime.withCarrierLoop fun lp => checkPeerClose lp e executable),
+      ("close-reply-failure", LeanIn.Runtime.withCarrierLoop fun lp => checkPeerCloseReplyFailure lp e executable),
+      ("bad-accept", LeanIn.Runtime.withCarrierLoop fun lp => checkBadAccept lp e executable),
+      ("http-version-10", LeanIn.Runtime.withCarrierLoop fun lp => checkHttpVersion10 lp e executable),
+      ("oversized", LeanIn.Runtime.withCarrierLoop fun lp => checkOversized lp e executable),
+      ("bad-utf8", LeanIn.Runtime.withCarrierLoop fun lp => checkBadUtf8 lp e executable),
+      ("deadline", LeanIn.Runtime.withCarrierLoop fun lp => checkDeadline lp e executable),
+      ("stop", LeanIn.Runtime.withCarrierLoop fun lp => checkStop lp e executable),
+      ("disconnect", LeanIn.Runtime.withCarrierLoop fun lp => checkDisconnect lp e executable),
+      ("busy", LeanIn.Runtime.withCarrierLoop fun lp => checkBusy lp e executable),
+      ("close-release-retry", LeanIn.Runtime.withCarrierLoop fun lp =>
+         checkCloseReleaseRetry lp e),
+      ("close-primary-and-release-failure", LeanIn.Runtime.withCarrierLoop fun lp =>
+         checkClosePrimaryAndReleaseFailure lp e),
+      ("connect-stream-release-failure", LeanIn.Runtime.withCarrierLoop fun lp =>
+         checkConnectStreamReleaseFailure lp e),
+      ("transport-failure-release", LeanIn.Runtime.withCarrierLoop fun lp =>
+         checkTransportFailureRelease lp e)] ++ tlsCases
     let wants (name : String) : Bool :=
       match only? with
       | some requested => requested == name

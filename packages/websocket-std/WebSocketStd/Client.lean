@@ -49,6 +49,7 @@
   teardown under its own budget instead of racing or restarting it.
 -/
 import Http.Value
+import Http.WebSocket.Base64
 import Http.WebSocket.Frame
 import Http.WebSocket.Handshake
 import Http.WebSocket.Message
@@ -859,35 +860,6 @@ private def upgradeHeaders? (key : String) (protocol : Option String) :
   | none => pure ()
   return headers
 
-/-- RFC 4648 base64, standard alphabet with `=` padding. The upgrade nonce is the only caller, so
-it lives here rather than making this package depend on a runtime's crypto surface. -/
-private def base64 (input : ByteArray) : String := Id.run do
-  let alphabet : Array Char :=
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toList.toArray
-  let mut out := ""
-  let mut i := 0
-  while i + 3 ≤ input.size do
-    let x := (input[i]!.toNat <<< 16) ||| (input[i + 1]!.toNat <<< 8)
-      ||| input[i + 2]!.toNat
-    out := out.push alphabet[(x >>> 18) &&& 63]!
-    out := out.push alphabet[(x >>> 12) &&& 63]!
-    out := out.push alphabet[(x >>> 6) &&& 63]!
-    out := out.push alphabet[x &&& 63]!
-    i := i + 3
-  if input.size - i == 1 then
-    let x := input[i]!.toNat <<< 16
-    out := out.push alphabet[(x >>> 18) &&& 63]!
-    out := out.push alphabet[(x >>> 12) &&& 63]!
-    out := out.push '='
-    out := out.push '='
-  else if input.size - i == 2 then
-    let x := (input[i]!.toNat <<< 16) ||| (input[i + 1]!.toNat <<< 8)
-    out := out.push alphabet[(x >>> 18) &&& 63]!
-    out := out.push alphabet[(x >>> 12) &&& 63]!
-    out := out.push alphabet[(x >>> 6) &&& 63]!
-    out := out.push '='
-  return out
-
 /-- The response head of the upgrade exchange, or a typed failure. The head is the first event a
 well-formed response delivers; any other event before it is skipped under the fuel bound, so a
 response that never delivers a head is a protocol refusal rather than an accepted upgrade. -/
@@ -1167,8 +1139,8 @@ def close (client : Client) (code : Option Nat := some 1000) (reason : String :=
 /-- Connect to `url`, complete a validated upgrade, and take over its carrier.
 
 `url` must name `ws` or `wss`; those map to the transport's `http` and verified `https`. The
-handshake key is 16 random octets encoded with the local RFC 4648 base64; the caller's
-subprotocol, when present, is offered and must be echoed exactly. A failed status or field
+handshake key is 16 random octets encoded by the shared `Http.WebSocket.Base64.encode`; the
+caller's subprotocol, when present, is offered and must be echoed exactly. A failed status or field
 validation, and a response that does not hand over its carrier, release the carrier before the
 typed protocol error is reported.
 
@@ -1188,7 +1160,7 @@ def connect (config : Config) (url : String) : IO (Except ConnectFailure Client)
       | .error message => pure (.error ⟨.setup, .protocol message⟩)
       | .ok transportUrl => do
           let nonce ← IO.getRandomBytes 16
-          let key := base64 nonce
+          let key := Http.WebSocket.Base64.encode nonce
           match upgradeHeaders? key config.subprotocol with
           | .error message => pure (.error ⟨.setup, .protocol message⟩)
           | .ok headers => do

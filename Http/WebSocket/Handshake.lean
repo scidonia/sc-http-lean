@@ -18,6 +18,7 @@
 -/
 import Http.Value
 import Http.Wire.Body
+import Http.WebSocket.Base64
 import Http.WebSocket.Sha1
 
 namespace Http.WebSocket.Handshake
@@ -26,34 +27,6 @@ open Http
 
 /-- The RFC 6455 GUID appended to the caller's key before hashing. -/
 def guid : String := "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-
-/-- RFC 4648 base64, standard alphabet with `=` padding. The accept value is the only caller. -/
-private def base64 (input : ByteArray) : String := Id.run do
-  let alphabet : Array Char :=
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toList.toArray
-  let mut out := ""
-  let mut i := 0
-  while i + 3 ≤ input.size do
-    let x := (input[i]!.toNat <<< 16) ||| (input[i + 1]!.toNat <<< 8)
-      ||| input[i + 2]!.toNat
-    out := out.push alphabet[(x >>> 18) &&& 63]!
-    out := out.push alphabet[(x >>> 12) &&& 63]!
-    out := out.push alphabet[(x >>> 6) &&& 63]!
-    out := out.push alphabet[x &&& 63]!
-    i := i + 3
-  if input.size - i == 1 then
-    let x := input[i]!.toNat <<< 16
-    out := out.push alphabet[(x >>> 18) &&& 63]!
-    out := out.push alphabet[(x >>> 12) &&& 63]!
-    out := out.push '='
-    out := out.push '='
-  else if input.size - i == 2 then
-    let x := (input[i]!.toNat <<< 16) ||| (input[i + 1]!.toNat <<< 8)
-    out := out.push alphabet[(x >>> 18) &&& 63]!
-    out := out.push alphabet[(x >>> 12) &&& 63]!
-    out := out.push alphabet[(x >>> 6) &&& 63]!
-    out := out.push '='
-  return out
 
 /-- A field value's octets: each character's code point is written as the octet of the same code
 point, matching `Http.Wire`'s one-character-per-octet carrier. -/
@@ -64,7 +37,8 @@ private def fieldValueBytes (value : String) : ByteArray :=
 hashed as the field-value octets the upgrade request writes, so the accept value is derived from
 the same bytes the peer sees even where a caller supplied non-ASCII key text. -/
 def acceptKey (key : String) : String :=
-  base64 (Http.WebSocket.Sha1.sha1 ((fieldValueBytes key).append (fieldValueBytes guid)))
+  Http.WebSocket.Base64.encode
+    (Http.WebSocket.Sha1.sha1 ((fieldValueBytes key).append (fieldValueBytes guid)))
 
 /-- Why an upgrade request or a `101` response cannot be used. Each refusal names the field or
 condition that failed, so a caller never has to guess which part of the handshake was rejected. -/
