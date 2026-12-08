@@ -241,9 +241,10 @@ def checkCompleted (label : String) (outcome : Except Error Unit) : IO Bool :=
 
 abbrev CheckExecutor := LeanIn.Runtime.Executor 256
 
-def runEA (e : CheckExecutor) {α : Type} (program : LeanIn.Task.EAsync Error α) :
+def runEA (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) {α : Type}
+    (program : LeanIn.Task.EAsync Error α) :
     IO (Except Error α) :=
-  LeanIn.Runtime.run e program
+  LeanIn.Runtime.runOn lp e program
 
 /-- Every piece the stream returned, in order, and how it ended. Nothing is flattened here: the
 cases decide which sequence they assert. -/
@@ -252,11 +253,11 @@ structure Drained where
   outcome : Except Error Unit
 
 /-- Pull every returned piece until completion or a typed failure. -/
-partial def drain (e : CheckExecutor) (stream : Stream) (pieces : Array Http.StreamPiece) :
+partial def drain (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (stream : Stream) (pieces : Array Http.StreamPiece) :
     IO Drained := do
-  match ← runEA e (Stream.read? stream) with
+  match ← runEA lp e (Stream.read? stream) with
   | .ok none => pure { pieces := pieces, outcome := .ok () }
-  | .ok (some piece) => drain e stream (pieces.push piece)
+  | .ok (some piece) => drain lp e stream (pieces.push piece)
   | .error error => pure { pieces := pieces, outcome := .error error }
 
 def describePiece : Http.StreamPiece → String
@@ -965,15 +966,15 @@ def orchestrate (peer : Peer) (armed : Armed) (signal : IO Unit) : IO Unit := do
 for READY and the armed bound before advancing the clock or setting the stop token. The peer is
 released only after `runEA` returns, so the exchange observes the scripted signal rather than a
 socket end. `none` means the readiness barrier itself failed. -/
-def runScriptedExchange (e : CheckExecutor) (peer : Peer) (armed : Armed) (controls : Controls)
+def runScriptedExchange (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (peer : Peer) (armed : Armed) (controls : Controls)
     (signal : IO Unit) : IO (Option (Except Error Stream)) := do
   let orchestrator ← IO.asTask (orchestrate peer armed signal) _root_.Task.Priority.dedicated
   let exchange := resolveOnFinish armed
     (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls)
-  let result ← runEA e exchange
+  let result ← runEA lp e exchange
   match result with
   | .ok stream => do
-      let _ ← runEA e (Stream.close stream)
+      let _ ← runEA lp e (Stream.close stream)
       pure ()
   | .error _ => pure ()
   peer.stop
@@ -1028,10 +1029,10 @@ def harnessControls (e : CheckExecutor) (hc : LeanIn.Runtime.HarnessClock) (arme
 
 /-! ## Response shapes -/
 
-def checkFixedLength (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkFixedLength (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "normal" none fun peer => do
     let controls ← unscriptedControls e
-    match ← runEA e (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
+    match ← runEA lp e (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
     | .error error => do
       reportFailure "fixed-length exchange: a response head was expected" (toString error)
       pure false
@@ -1040,7 +1041,7 @@ def checkFixedLength (e : CheckExecutor) (executable : String) : IO Bool :=
         200 stream.response.status.code
       let length ← checkEq "fixed-length exchange: Content-Length is 5 octets"
         (some "5") (headerOf? stream.response.headers "content-length")
-      let drained ← drain e stream #[]
+      let drained ← drain lp e stream #[]
       let body ← checkEqBytes "fixed-length exchange: the binary body arrives whole"
         fixedBody (dataBytes drained.pieces)
       let oneEmptyTrailer :=
@@ -1063,24 +1064,24 @@ def checkFixedLength (e : CheckExecutor) (executable : String) : IO Bool :=
 /-- An unknown-length body source larger than 4 KiB is written as one HTTP chunk per nonempty
 source piece. The peer parses the request's chunked framing and reports each payload, so the check
 binds the actual wire chunk boundaries to the source's pieces rather than to the request value. -/
-def checkStreamingUpload (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkStreamingUpload (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withReportPeer executable "stream-upload" fun peer => do
     let controls ← unscriptedControls e
     let request := uploadRequest peer.port
-    match ← runEA e (openStream (exchangeConfig none) request controls) with
+    match ← runEA lp e (openStream (exchangeConfig none) request controls) with
     | .error error => do
         reportFailure "streaming upload: the exchange returns a stream" (toString error)
         abandonCarrierCase
     | .ok stream => do
         let status ← checkEq "streaming upload: the status is 200"
           200 stream.response.status.code
-        let drained ← drain e stream #[]
+        let drained ← drain lp e stream #[]
         let body ← checkEqBytes "streaming upload: the response body arrives whole"
           fixedBody (dataBytes drained.pieces)
         let complete ← checkCompleted "streaming upload: the exchange completes"
           drained.outcome
         let closed ← checkCompleted "streaming upload: the stream closes explicitly"
-          (← runEA e (Stream.close stream))
+          (← runEA lp e (Stream.close stream))
         let (report, malformed, exitCode) ← finishReportPeer peer
         let exited ← checkEq "streaming upload: the peer exits successfully" 0 exitCode
         let parsed ← checkTrue "streaming upload: every peer report row is well formed"
@@ -1104,7 +1105,7 @@ def checkStreamingUpload (e : CheckExecutor) (executable : String) : IO Bool :=
 actual request head and the body through EOF, reports the partial body without waiting for more,
 and exits successfully; the exchange returns the typed body-length refusal, and the source's own
 counter confirms the three bytes it yielded. -/
-def checkShortBodySource (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkShortBodySource (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withReportPeer executable "declared-body" fun peer => do
     let controls ← unscriptedControls e
     let (source, yielded) ← countedBodySource shortBodyDeclared shortBodyPieces
@@ -1112,12 +1113,12 @@ def checkShortBodySource (e : CheckExecutor) (executable : String) : IO Bool :=
       { method := .post
         url := { plainUrl peer.port with path := "/body" }
         bodySource := some source }
-    match ← runEA e (openStream (exchangeConfig none) request controls) with
+    match ← runEA lp e (openStream (exchangeConfig none) request controls) with
     | .ok stream => do
         reportFailure
           "short body source: the exchange returns the typed body-length refusal"
           "the exchange returned a stream instead"
-        let _ ← runEA e (Stream.close stream)
+        let _ ← runEA lp e (Stream.close stream)
         let _ ← finishReportPeer peer
         pure false
     | .error error => do
@@ -1164,7 +1165,7 @@ the positive control for the no-excess report on the adapter's request. The adap
 second whole piece before writing: the peer reads exactly the declared five bytes with no excess,
 the source's counter shows all seven yielded, and the exchange returns the typed body-length
 refusal. -/
-def checkOverlongBodySource (e : CheckExecutor) (executable : String) : IO Bool := do
+def checkOverlongBodySource (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool := do
   let controlOk ← withReportPeer executable "declared-body" fun peer => do
     let clientExit ← runPeerControl executable peer.port
     let clientExited ← checkEq
@@ -1198,12 +1199,12 @@ def checkOverlongBodySource (e : CheckExecutor) (executable : String) : IO Bool 
       { method := .post
         url := { plainUrl peer.port with path := "/body" }
         bodySource := some source }
-    match ← runEA e (openStream (exchangeConfig none) request controls) with
+    match ← runEA lp e (openStream (exchangeConfig none) request controls) with
     | .ok stream => do
         reportFailure
           "overlong body source: the exchange returns the typed body-length refusal"
           "the exchange returned a stream instead"
-        let _ ← runEA e (Stream.close stream)
+        let _ ← runEA lp e (Stream.close stream)
         let _ ← finishReportPeer peer
         pure false
     | .error error => do
@@ -1247,10 +1248,10 @@ def checkOverlongBodySource (e : CheckExecutor) (executable : String) : IO Bool 
         pure (refused && reportOk && headOk && bodyOk && noExcess && refusedWhole && counted)
   pure (controlOk && sourceOk)
 
-def checkChunked (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkChunked (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "chunked" none fun peer => do
     let controls ← unscriptedControls e
-    match ← runEA e (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
+    match ← runEA lp e (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
     | .error error => do
       reportFailure "chunked exchange: a response head was expected" (toString error)
       pure false
@@ -1258,7 +1259,7 @@ def checkChunked (e : CheckExecutor) (executable : String) : IO Bool :=
       let status ← checkEq "chunked exchange: the status is 200" 200 stream.response.status.code
       let encoding ← checkEq "chunked exchange: Transfer-Encoding is chunked"
         (some "chunked") (headerOf? stream.response.headers "transfer-encoding")
-      let drained ← drain e stream #[]
+      let drained ← drain lp e stream #[]
       match drained.pieces.toList with
       | [.data bytes, .trailers fields] => do
         let body ← checkEqBytes
@@ -1281,17 +1282,17 @@ def checkChunked (e : CheckExecutor) (executable : String) : IO Bool :=
 
 /-- A close-delimited response owes its completion to the peer's clean close. The stop is unset and
 the read bound is not armed. -/
-def checkCloseDelimited (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkCloseDelimited (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "close" none fun peer => do
     let controls ← unscriptedControls e
-    match ← runEA e (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
+    match ← runEA lp e (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
     | .error error => do
       reportFailure "close-delimited exchange: a response head was expected" (toString error)
       pure false
     | .ok stream => do
       let status ← checkEq "close-delimited exchange: the status is 200"
         200 stream.response.status.code
-      let drained ← drain e stream #[]
+      let drained ← drain lp e stream #[]
       let body ← checkEqBytes "close-delimited exchange: the body arrives before the peer's close"
         closeBody (dataBytes drained.pieces)
       let complete ← checkCompleted
@@ -1305,16 +1306,16 @@ successfully. The first completion is the release observation, because `Stream.c
 carrier's close; the second is idempotency. The `hold` peer sends the head and one body byte under a
 larger declared `Content-Length`, then blocks on the connection and reports the observed client
 close as telemetry; the check neither reads nor asserts that note. -/
-def checkStreamClose (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkStreamClose (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "hold" none fun peer => do
     let controls ← unscriptedControls e
-    match ← runEA e (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
+    match ← runEA lp e (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
     | .error error => do
       reportFailure "stream close: a response head was expected" (toString error)
       pure false
     | .ok stream => do
       peer.ready
-      let first ← runEA e (Stream.read? stream)
+      let first ← runEA lp e (Stream.read? stream)
       let body ←
         match first with
         | .ok (some (.data bytes)) =>
@@ -1333,8 +1334,8 @@ def checkStreamClose (e : CheckExecutor) (executable : String) : IO Bool :=
           reportFailure "stream close: the body byte arrives before the caller releases"
             s!"the pull ended as {reprStr error}"
           pure false
-      let firstClose ← runEA e (Stream.close stream)
-      let secondClose ← runEA e (Stream.close stream)
+      let firstClose ← runEA lp e (Stream.close stream)
+      let secondClose ← runEA lp e (Stream.close stream)
       let firstOk ← checkCompleted
         "stream close: the first close completes the carrier release" firstClose
       let secondOk ← checkCompleted
@@ -1343,7 +1344,7 @@ def checkStreamClose (e : CheckExecutor) (executable : String) : IO Bool :=
 
 /-! ## Scripted deadline and cancellation -/
 
-def checkDeadline (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkDeadline (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "stall" none fun peer => do
     let hc ← LeanIn.Runtime.HarnessClock.new
     let armed ← Armed.new
@@ -1352,7 +1353,7 @@ def checkDeadline (e : CheckExecutor) (executable : String) : IO Bool :=
     let signal : IO Unit := do
       let _ ← LeanIn.Runtime.HarnessClock.advance hc
       pure ()
-    let result? ← runScriptedExchange e peer armed controls signal
+    let result? ← runScriptedExchange lp e peer armed controls signal
     match result? with
     | none => pure false
     | some (.ok _) => do
@@ -1364,16 +1365,16 @@ def checkDeadline (e : CheckExecutor) (executable : String) : IO Bool :=
         "deadline exchange: an expired read bound is the engine's deadline, not a cancellation"
         (error.isDeadlineExpired && !error.isCancelled)
 
-def checkDeadlineControl (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkDeadlineControl (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "normal" none fun peer => do
     let controls ← boundedHarnessControls e 5000
-    match ← runEA e (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
+    match ← runEA lp e (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
     | .error error => do
       reportFailure "deadline control: an exchange that answers before its bound was expected"
         (toString error)
       pure false
     | .ok stream => do
-      let drained ← drain e stream #[]
+      let drained ← drain lp e stream #[]
       let body ← checkEqBytes "deadline control: the body arrives before any bound fires"
         fixedBody (dataBytes drained.pieces)
       let complete ← checkCompleted
@@ -1381,7 +1382,7 @@ def checkDeadlineControl (e : CheckExecutor) (executable : String) : IO Bool :=
         drained.outcome
       pure (body && complete)
 
-def checkCancellation (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkCancellation (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "stall" none fun peer => do
     let hc ← LeanIn.Runtime.HarnessClock.new
     let armed ← Armed.new
@@ -1392,7 +1393,7 @@ def checkCancellation (e : CheckExecutor) (executable : String) : IO Bool :=
     let signal : IO Unit := do
       stopToken.set
       LeanIn.Task.Join.resolveFirst stopCell (LeanIn.Runtime.sharedPush e) ()
-    let result? ← runScriptedExchange e peer armed controls signal
+    let result? ← runScriptedExchange lp e peer armed controls signal
     match result? with
     | none => pure false
     | some (.ok _) => do
@@ -1404,15 +1405,15 @@ def checkCancellation (e : CheckExecutor) (executable : String) : IO Bool :=
         "cancellation exchange: a set stop token cancels the parked read, not a deadline"
         (error.isCancelled && !error.isDeadlineExpired)
 
-def checkCancellationControl (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkCancellationControl (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "normal" none fun peer => do
     let controls ← boundedHarnessControls e 5000
-    match ← runEA e (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
+    match ← runEA lp e (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
     | .error error => do
       reportFailure "cancellation control: a fixed-length response was expected" (toString error)
       pure false
     | .ok stream => do
-      let drained ← drain e stream #[]
+      let drained ← drain lp e stream #[]
       let body ← checkEqBytes "cancellation control: the never-set stop leaves the body intact"
         fixedBody (dataBytes drained.pieces)
       let complete ← checkCompleted
@@ -1428,12 +1429,12 @@ def tlsMaterial (certsDir : String) : Option (String × String) :=
 /-- A verified HTTPS response delivers its fixed body and completes, and the peer records exactly
 one accepted TCP connection: this is the affirmative control for the accept-log marker the
 zero-chunk case reads as empty. The same peer executable and the same log reader are used. -/
-def checkTlsVerified (e : CheckExecutor) (executable certsDir : String) : IO Bool := do
+def checkTlsVerified (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) : IO Bool := do
   let logPath := acceptLogPath executable "tls-verified"
   withLoggedPeer executable "tls" (tlsMaterial certsDir) logPath fun peer => do
     let controls ← unscriptedControls e
     let config : Config := exchangeConfig (some (certsDir ++ "/ca.crt"))
-    match ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls) with
+    match ← runEA lp e (openStream config (getRequest (tlsUrl peer.port)) controls) with
     | .error error => do
       reportFailure "TLS verified exchange: a verified response was expected" (toString error)
       pure false
@@ -1442,7 +1443,7 @@ def checkTlsVerified (e : CheckExecutor) (executable certsDir : String) : IO Boo
         200 stream.response.status.code
       let length ← checkEq "TLS verified exchange: Content-Length is 5 octets"
         (some "5") (headerOf? stream.response.headers "content-length")
-      let drained ← drain e stream #[]
+      let drained ← drain lp e stream #[]
       let body ← checkEqBytes "TLS verified exchange: the binary body arrives whole"
         fixedBody (dataBytes drained.pieces)
       let complete ← checkCompleted "TLS verified exchange: the verified exchange completes"
@@ -1455,15 +1456,15 @@ def checkTlsVerified (e : CheckExecutor) (executable certsDir : String) : IO Boo
 
 /-- Pull the public sending route until its terminal `none`. A typed failure is returned as an
 error; the events before the terminal `none` are returned in order. -/
-private partial def drainSendingExchange (e : CheckExecutor) (exchange : Exchange)
+private partial def drainSendingExchange (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (exchange : Exchange)
     (events : Array ExchangeEvent) (fuel : Nat) : IO (Except Error (Array ExchangeEvent)) := do
   if fuel == 0 then
     pure (.ok events)
   else
-    match ← runEA e (Exchange.nextEventWhileSending exchange) with
+    match ← runEA lp e (Exchange.nextEventWhileSending exchange) with
     | .error error => pure (.error error)
     | .ok none => pure (.ok events)
-    | .ok (some event) => drainSendingExchange e exchange (events.push event) (fuel - 1)
+    | .ok (some event) => drainSendingExchange lp e exchange (events.push event) (fuel - 1)
 
 /-- Run the peer executable as the raw TLS control client for one bounded-prefix port and return
 its exit status. The client verifies the peer against the artifact directory's trusted root at the
@@ -1507,7 +1508,7 @@ request-body prefix and confirms it wrote the response before the gated second s
 released, so the public final head arrives while the source is unexhausted and the pull count is
 two; the parsed tail then completes, and completion is followed by one typed `sendFailed` refusal
 and terminal pulls from both routes. -/
-def checkTlsPrefixResponseWhileSending (e : CheckExecutor) (executable certsDir : String) :
+def checkTlsPrefixResponseWhileSending (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) :
     IO Bool :=
   withPeer executable "tls-prefix-response" (tlsMaterial certsDir) fun peer => do
     let firstPiece := utf8 "abcd"
@@ -1519,12 +1520,12 @@ def checkTlsPrefixResponseWhileSending (e : CheckExecutor) (executable certsDir 
       { method := .post
         url := { tlsUrl peer.port with path := "/prefix-response" }
         bodySource := some source.source }
-    match ← runEA e (openExchange config request controls) with
+    match ← runEA lp e (openExchange config request controls) with
     | .error error => do
         reportFailure "tls-prefix-response-while-sending: the route opens" (toString error)
         pure false
     | .ok exchange => do
-        let stepTask ← IO.asTask (runEA e (Exchange.nextEventWhileSending exchange))
+        let stepOutcome ← runEA lp e (Exchange.nextEventWhileSending exchange)
         try
           let _ ← IO.wait source.secondEntered.result?
           let prefixLine ← peer.nextLine
@@ -1535,14 +1536,14 @@ def checkTlsPrefixResponseWhileSending (e : CheckExecutor) (executable certsDir 
           let wroteOk ← checkEq
             "tls-prefix-response-while-sending: the peer wrote the response before the callback is released"
             "WROTE 4" wroteLine
-          let outcome ← IO.wait stepTask
-          let result ←
+          let outcome := stepOutcome
+          let result : Except Error (Option ExchangeEvent) ←
             match outcome with
             | .error error => do
                 reportFailure "tls-prefix-response-while-sending: the step completes"
                   (toString error)
                 pure (.ok none)
-            | .ok result => pure result
+            | .ok value => pure (.ok value)
           let head? ←
             match result with
             | .ok (some (.head head)) => pure (some head)
@@ -1591,7 +1592,7 @@ def checkTlsPrefixResponseWhileSending (e : CheckExecutor) (executable certsDir 
             match expected? with
             | none => pure false
             | some expected => do
-                let drained ← drainSendingExchange e exchange #[] 32
+                let drained ← drainSendingExchange lp e exchange #[] 32
                 match drained with
                 | .error error => do
                     reportFailure
@@ -1617,7 +1618,7 @@ def checkTlsPrefixResponseWhileSending (e : CheckExecutor) (executable certsDir 
                           s!"got {events.size} events"
                         pure false
           let refused ←
-            match ← runEA e (Exchange.nextEventWhileSending exchange) with
+            match ← runEA lp e (Exchange.nextEventWhileSending exchange) with
             | .error (.sendFailed _) => pure true
             | .error error => do
                 reportFailure
@@ -1630,7 +1631,7 @@ def checkTlsPrefixResponseWhileSending (e : CheckExecutor) (executable certsDir 
                   "an event or end arrived instead"
                 pure false
           let terminalNext ←
-            match ← runEA e (Exchange.nextEvent exchange) with
+            match ← runEA lp e (Exchange.nextEvent exchange) with
             | .ok none => pure true
             | .error error => do
                 reportFailure
@@ -1643,7 +1644,7 @@ def checkTlsPrefixResponseWhileSending (e : CheckExecutor) (executable certsDir 
                   "another event arrived"
                 pure false
           let terminalAgain ←
-            match ← runEA e (Exchange.nextEventWhileSending exchange) with
+            match ← runEA lp e (Exchange.nextEventWhileSending exchange) with
             | .ok none => pure true
             | .error error => do
                 reportFailure "tls-prefix-response-while-sending: later pulls stay terminal"
@@ -1661,7 +1662,7 @@ def checkTlsPrefixResponseWhileSending (e : CheckExecutor) (executable certsDir 
             "tls-prefix-response-while-sending: the released remainder is never adopted"
             (!(← source.ended.isResolved))
           let closed ←
-            match ← runEA e (Exchange.close exchange) with
+            match ← runEA lp e (Exchange.close exchange) with
             | .ok (.ok ()) => pure true
             | .ok (.error error) => do
                 reportFailure
@@ -1686,16 +1687,16 @@ def checkTlsPrefixResponseWhileSending (e : CheckExecutor) (executable certsDir 
           IO.Promise.resolve () source.release
 
 /-- A close-delimited TLS response completed by the peer's `close_notify` is a whole message. -/
-def checkTlsClose (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+def checkTlsClose (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
   withPeer executable "tls-close" (tlsMaterial certsDir) fun peer => do
     let controls ← unscriptedControls e
     let config : Config := exchangeConfig (some (certsDir ++ "/ca.crt"))
-    match ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls) with
+    match ← runEA lp e (openStream config (getRequest (tlsUrl peer.port)) controls) with
     | .error error => do
       reportFailure "TLS close-delimited exchange: a response head was expected" (toString error)
       pure false
     | .ok stream => do
-      let drained ← drain e stream #[]
+      let drained ← drain lp e stream #[]
       let body ← checkEqBytes
         "TLS close-delimited exchange: the body arrives before the peer's close_notify"
         closeBody (dataBytes drained.pieces)
@@ -1708,28 +1709,28 @@ def checkTlsClose (e : CheckExecutor) (executable certsDir : String) : IO Bool :
 completion here would hide a truncated message as a whole one. The same carrier is then closed
 through the public API: the release succeeds, and only then does the carrier expose the TLS close
 notice the session could not send. -/
-def checkTlsTruncation (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+def checkTlsTruncation (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
   withPeer executable "tls-truncated" (tlsMaterial certsDir) fun peer => do
     let controls ← unscriptedControls e
     let config : Config := exchangeConfig (some (certsDir ++ "/ca.crt"))
     let request := getRequest (tlsUrl peer.port)
-    match ← runEA e (connect config request controls) with
+    match ← runEA lp e (connect config request controls) with
     | .error error => do
       reportFailure "TLS truncation: the carrier opens for the request's origin"
         (toString error)
       pure false
     | .ok connection => do
-      match ← runEA e (Connection.start connection request controls) with
+      match ← runEA lp e (Connection.start connection request controls) with
       | .error error => do
         reportFailure "TLS truncation: a response head was expected" (toString error)
-        let _ ← runEA e (Connection.close connection)
+        let _ ← runEA lp e (Connection.close connection)
         pure false
       | .ok (.error error) => do
         reportFailure "TLS truncation: a response head was expected" (reprStr error)
-        let _ ← runEA e (Connection.close connection)
+        let _ ← runEA lp e (Connection.close connection)
         pure false
       | .ok (.ok stream) => do
-        let drained ← drain e stream #[]
+        let drained ← drain lp e stream #[]
         let body ← checkEqBytes "TLS truncation: the body before the transport end arrives"
           closeBody (dataBytes drained.pieces)
         let truncated ← checkTrue
@@ -1738,7 +1739,7 @@ def checkTlsTruncation (e : CheckExecutor) (executable certsDir : String) : IO B
            | .error error => error.isTlsTruncated
            | .ok () => false)
         let closed ←
-          match ← runEA e (Connection.close connection) with
+          match ← runEA lp e (Connection.close connection) with
           | .ok (.ok ()) =>
               checkTrue "TLS truncation: the carrier's close succeeds" true
           | .ok (.error error) => do
@@ -1750,7 +1751,7 @@ def checkTlsTruncation (e : CheckExecutor) (executable certsDir : String) : IO B
         if !closed then
           pure false
         else
-          match ← runEA e (Connection.closeNote? connection) with
+          match ← runEA lp e (Connection.closeNote? connection) with
           | .error error => do
               reportFailure
                 "TLS truncation: the successful close exposes the unsent TLS close notice"
@@ -1767,11 +1768,11 @@ def checkTlsTruncation (e : CheckExecutor) (executable certsDir : String) : IO B
 
 /-- An untrusted anchor refuses the exchange with a typed TLS failure; it never downgrades to
 plaintext or accepts an unverified peer. -/
-def checkTlsTrustRefusal (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+def checkTlsTrustRefusal (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
   withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
     let controls ← unscriptedControls e
     let config : Config := exchangeConfig (some (certsDir ++ "/untrusted.crt"))
-    match ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls) with
+    match ← runEA lp e (openStream config (getRequest (tlsUrl peer.port)) controls) with
     | .ok _ => do
       reportFailure "TLS trust refusal: an untrusted anchor must refuse the exchange"
         "the exchange produced a stream"
@@ -1786,14 +1787,14 @@ def checkTlsTrustRefusal (e : CheckExecutor) (executable certsDir : String) : IO
 /-- A trusted anchor does not make a certificate valid for another URL hostname. The URL uses the
 peer's loopback address, while the fixture certificate is valid for `localhost`; refusal at
 `openStream` means no HTTP response stream was produced. -/
-def checkTlsNameRefusal (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+def checkTlsNameRefusal (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
   withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
     let controls ← unscriptedControls e
     let config := exchangeConfig (some (certsDir ++ "/ca.crt"))
     let url : Url := { tlsUrl peer.port with host := "127.0.0.1" }
-    match ← runEA e (openStream config (getRequest url) controls) with
+    match ← runEA lp e (openStream config (getRequest url) controls) with
     | .ok stream => do
-      let _ ← runEA e (Stream.close stream)
+      let _ ← runEA lp e (Stream.close stream)
       reportFailure "TLS name refusal: a trusted certificate for another hostname must be refused"
         "the exchange produced a response stream"
       pure false
@@ -1809,16 +1810,16 @@ def checkTlsNameRefusal (e : CheckExecutor) (executable certsDir : String) : IO 
 the adapter must refuse the negotiated protocol before it writes an HTTP/1.1 request. The peer
 reports what its decrypted channel saw, so the assertion binds the refusal to the absence of a
 request rather than to the error value alone. -/
-def checkAlpnRefusal (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+def checkAlpnRefusal (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
   withPeer executable "tls-alpn-h2" (tlsMaterial certsDir) fun peer => do
     let controls ← unscriptedControls e
     let config : Config :=
       { exchangeConfig (some (certsDir ++ "/ca.crt")) with tlsAlpn := #["h2"] }
-    let result ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls)
+    let result ← runEA lp e (openStream config (getRequest (tlsUrl peer.port)) controls)
     let observed ← peer.nextLine
     match result with
     | .ok stream => do
-        let _ ← runEA e (Stream.close stream)
+        let _ ← runEA lp e (Stream.close stream)
         reportFailure
           "ALPN refusal: a peer that selects h2 is exactly unsupportedAlpn h2"
           "the exchange produced a stream"
@@ -1835,12 +1836,12 @@ def checkAlpnRefusal (e : CheckExecutor) (executable certsDir : String) : IO Boo
 /-- The positive control for the same detector: when the peer selects `http/1.1`, it must
 affirmatively report the request, so the absence assertion above cannot pass on a detector that
 never reports anything. -/
-def checkAlpnControl (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+def checkAlpnControl (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
   withPeer executable "tls-alpn-h1" (tlsMaterial certsDir) fun peer => do
     let controls ← unscriptedControls e
     let config : Config :=
       { exchangeConfig (some (certsDir ++ "/ca.crt")) with tlsAlpn := #["http/1.1"] }
-    match ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls) with
+    match ← runEA lp e (openStream config (getRequest (tlsUrl peer.port)) controls) with
     | .error error => do
         reportFailure "ALPN control: an http/1.1 selection carries the exchange" (toString error)
         pure false
@@ -1849,7 +1850,7 @@ def checkAlpnControl (e : CheckExecutor) (executable certsDir : String) : IO Boo
         let request ← checkEq
           "ALPN control: the peer's decrypted HTTP-request detector reports the request"
           "REQUEST" observed
-        let drained ← drain e stream #[]
+        let drained ← drain lp e stream #[]
         let body ← checkEqBytes
           "ALPN control: the body arrives under the selected protocol"
           fixedBody (dataBytes drained.pieces)
@@ -1861,16 +1862,16 @@ def checkAlpnControl (e : CheckExecutor) (executable certsDir : String) : IO Boo
 before `http/1.1` an `h2` exchange. The adapter must refuse the negotiated protocol before it
 writes an HTTP/1.1 request, so the peer's decrypted-channel verdict binds the exact refusal to the
 absence of a request rather than to the error value alone. -/
-def checkAlpnOrderH2First (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+def checkAlpnOrderH2First (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
   withPeer executable "tls-alpn-first" (tlsMaterial certsDir) fun peer => do
     let controls ← unscriptedControls e
     let config : Config :=
       { exchangeConfig (some (certsDir ++ "/ca.crt")) with tlsAlpn := #["h2", "http/1.1"] }
-    let result ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls)
+    let result ← runEA lp e (openStream config (getRequest (tlsUrl peer.port)) controls)
     let observed ← peer.nextLine
     match result with
     | .ok stream => do
-        let _ ← runEA e (Stream.close stream)
+        let _ ← runEA lp e (Stream.close stream)
         reportFailure
           "ALPN order: offering h2 first is exactly unsupportedAlpn h2"
           "the exchange produced a stream"
@@ -1887,12 +1888,12 @@ def checkAlpnOrderH2First (e : CheckExecutor) (executable certsDir : String) : I
 /-- The control that binds the selection to the caller's offer order: the same peer, offered
 `http/1.1` before `h2`, selects `http/1.1`, so the exchange carries its request, body, and
 completion rather than the `h2` refusal above. -/
-def checkAlpnOrderH1First (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+def checkAlpnOrderH1First (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
   withPeer executable "tls-alpn-first" (tlsMaterial certsDir) fun peer => do
     let controls ← unscriptedControls e
     let config : Config :=
       { exchangeConfig (some (certsDir ++ "/ca.crt")) with tlsAlpn := #["http/1.1", "h2"] }
-    match ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls) with
+    match ← runEA lp e (openStream config (getRequest (tlsUrl peer.port)) controls) with
     | .error error => do
         reportFailure "ALPN order: offering http/1.1 first carries the exchange" (toString error)
         pure false
@@ -1901,7 +1902,7 @@ def checkAlpnOrderH1First (e : CheckExecutor) (executable certsDir : String) : I
         let request ← checkEq
           "ALPN order: the peer's decrypted HTTP-request detector reports the request"
           "REQUEST" observed
-        let drained ← drain e stream #[]
+        let drained ← drain lp e stream #[]
         let body ← checkEqBytes
           "ALPN order: the body arrives under the selected protocol"
           fixedBody (dataBytes drained.pieces)
@@ -2056,17 +2057,17 @@ private def orchestrateTlsBound (peer : Peer) (gate : BoundGate)
 for the peer's `READY` and drives the harness clock. The peer is released only after `runEA`
 returns. `label` names the promise in an orchestrator-failure report and `url` is the exchange's
 target. -/
-private def runTlsBoundExchange (e : CheckExecutor) (label : String) (peer : Peer)
+private def runTlsBoundExchange (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (label : String) (peer : Peer)
     (config : Config) (gate : BoundGate) (hc : LeanIn.Runtime.HarnessClock)
     (controls : Controls) (url : Url) : IO (Option (Except Error Stream)) := do
   let orchestrator ← IO.asTask (orchestrateTlsBound peer gate hc)
     _root_.Task.Priority.dedicated
   let exchange := finishOnEnd gate
     (openStream config (getRequest url) controls)
-  let result ← runEA e exchange
+  let result ← runEA lp e exchange
   match result with
   | .ok stream => do
-      let _ ← runEA e (Stream.close stream)
+      let _ ← runEA lp e (Stream.close stream)
       pure ()
   | .error _ => pure ()
   peer.stop
@@ -2085,7 +2086,7 @@ assertion. The peer records every accepted connection in `logPath`; after the ty
 stops and reaps the peer, then reads that log, so no accept can land after the assertion. The
 ordinary verified HTTPS case runs through the same peer executable and the same reader and accepts
 exactly one connection, so an empty log is the refusal and not a broken marker. -/
-def checkTlsZeroChunk (e : CheckExecutor) (executable certsDir : String) : IO Bool := do
+def checkTlsZeroChunk (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) : IO Bool := do
   let logPath := acceptLogPath executable "tls-zero"
   withLoggedPeer executable "tls-stall" (tlsMaterial certsDir) logPath fun peer => do
     let hc ← LeanIn.Runtime.HarnessClock.new
@@ -2096,11 +2097,11 @@ def checkTlsZeroChunk (e : CheckExecutor) (executable certsDir : String) : IO Bo
     let config : Config :=
       { exchangeConfig (some (certsDir ++ "/ca.crt")) with recvChunkSize := 0 }
     let outcome ←
-      match ← runTlsBoundExchange e "zero-chunk TLS exchange" peer config gate hc controls
+      match ← runTlsBoundExchange lp e "zero-chunk TLS exchange" peer config gate hc controls
           (tlsUrl peer.port) with
       | none => pure false
       | some (.ok stream) => do
-          let _ ← runEA e (Stream.close stream)
+          let _ ← runEA lp e (Stream.close stream)
           reportFailure
             "zero-chunk TLS exchange: recvChunkSize 0 is exactly invalidRecvChunkSize"
             "the exchange produced a stream"
@@ -2299,11 +2300,11 @@ def withStrictPeer (executable certsDir : String) (body : Peer → IO Bool) : IO
 
 /-- Assert that a public call ended with exactly one TLS refusal; a stream instead of a refusal is
 reported by the caller's own assertion. -/
-def checkTlsError (e : CheckExecutor) (label : String) (expected : Tls.Error)
+def checkTlsError (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (label : String) (expected : Tls.Error)
     (outcome : Except Error Stream) : IO Bool :=
   match outcome with
   | .ok stream => do
-    let _ ← runEA e (Stream.close stream)
+    let _ ← runEA lp e (Stream.close stream)
     reportFailure label "the call returned a response stream instead of the typed refusal"
     pure false
   | .error error => checkEq label (Error.tlsFailed expected) error
@@ -2311,7 +2312,7 @@ def checkTlsError (e : CheckExecutor) (label : String) (expected : Tls.Error)
 /-- A configured valid identity completes against the strict TLS 1.3 peer: the peer serves its
 exact five body bytes, and the subject it verified is the subject of the certificate the caller
 configured. -/
-def checkMtlsIdentity (e : CheckExecutor) (strictExecutable certsDir : String)
+def checkMtlsIdentity (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (strictExecutable certsDir : String)
     (material : IdentityMaterial) : IO Bool :=
   withStrictPeer strictExecutable certsDir fun peer => do
     let controls ← unscriptedControls e
@@ -2319,7 +2320,7 @@ def checkMtlsIdentity (e : CheckExecutor) (strictExecutable certsDir : String)
       { exchangeConfig (some (certsDir ++ "/ca.crt")) with
         tlsClientCertFile := some material.cert
         tlsClientKeyFile := some material.key }
-    match ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls) with
+    match ← runEA lp e (openStream config (getRequest (tlsUrl peer.port)) controls) with
     | .error error => do
       reportFailure
         "mTLS identity: the strict peer answers the configured identity with the exact response bytes"
@@ -2330,7 +2331,7 @@ def checkMtlsIdentity (e : CheckExecutor) (strictExecutable certsDir : String)
         200 stream.response.status.code
       let length ← checkEq "mTLS identity: Content-Length is 5 octets"
         (some "5") (headerOf? stream.response.headers "content-length")
-      let drained ← drain e stream #[]
+      let drained ← drain lp e stream #[]
       let body ← checkEqBytes
         "mTLS identity: the response body is the strict peer's exact five bytes"
         fixedBody (dataBytes drained.pieces)
@@ -2357,7 +2358,7 @@ that line and for the exchange's read bound to be armed, then advances the harne
 client that cannot consume the alert fails its own assertion as the engine's typed deadline
 instead of parking the run. When the alert is consumed the exchange finishes first, `armed` is
 resolved as finished, and the clock is not advanced. -/
-def checkMtlsMissingIdentity (e : CheckExecutor) (strictExecutable certsDir : String) :
+def checkMtlsMissingIdentity (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (strictExecutable certsDir : String) :
     IO Bool :=
   withStrictPeer strictExecutable certsDir fun peer => do
     let hc ← LeanIn.Runtime.HarnessClock.new
@@ -2377,24 +2378,24 @@ def checkMtlsMissingIdentity (e : CheckExecutor) (strictExecutable certsDir : St
         catch error => do
           IO.println s!"FAIL strict peer: {error}")
       _root_.Task.Priority.dedicated
-    let outcome ← runEA e (resolveOnFinish armed
+    let outcome ← runEA lp e (resolveOnFinish armed
       (openStream (exchangeConfig (some (certsDir ++ "/ca.crt")))
         (getRequest (tlsUrl peer.port)) controls))
-    checkTlsError e
+    checkTlsError lp e
       "mTLS missing identity: a strict peer's readable alert is exactly tlsFailed clientIdentityRequired"
       .clientIdentityRequired outcome
 
 /-- A certificate without its key and a key without its certificate are each exactly the setup
 refusal, before a handshake. -/
-def checkTlsIncompleteIdentity (e : CheckExecutor) (executable certsDir : String)
+def checkTlsIncompleteIdentity (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String)
     (material : IdentityMaterial) : IO Bool := do
   let certificateOnly ← withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
     let controls ← unscriptedControls e
     let config : Config :=
       { exchangeConfig (some (certsDir ++ "/ca.crt")) with
         tlsClientCertFile := some material.cert }
-    let outcome ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls)
-    checkTlsError e
+    let outcome ← runEA lp e (openStream config (getRequest (tlsUrl peer.port)) controls)
+    checkTlsError lp e
       "client identity pair: a certificate without its key is exactly tlsFailed setup"
       .setup outcome
   let keyOnly ← withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
@@ -2402,15 +2403,15 @@ def checkTlsIncompleteIdentity (e : CheckExecutor) (executable certsDir : String
     let config : Config :=
       { exchangeConfig (some (certsDir ++ "/ca.crt")) with
         tlsClientKeyFile := some material.key }
-    let outcome ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls)
-    checkTlsError e
+    let outcome ← runEA lp e (openStream config (getRequest (tlsUrl peer.port)) controls)
+    checkTlsError lp e
       "client identity pair: a key without its certificate is exactly tlsFailed setup"
       .setup outcome
   pure (certificateOnly && keyOnly)
 
 /-- An existing but unloadable client certificate is exactly the certificate-load refusal, even
 with a matching key configured. -/
-def checkTlsClientCertificateLoad (e : CheckExecutor) (executable certsDir : String)
+def checkTlsClientCertificateLoad (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String)
     (material : IdentityMaterial) : IO Bool :=
   withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
     let controls ← unscriptedControls e
@@ -2418,14 +2419,14 @@ def checkTlsClientCertificateLoad (e : CheckExecutor) (executable certsDir : Str
       { exchangeConfig (some (certsDir ++ "/ca.crt")) with
         tlsClientCertFile := some material.malformedCert
         tlsClientKeyFile := some material.key }
-    let outcome ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls)
-    checkTlsError e
+    let outcome ← runEA lp e (openStream config (getRequest (tlsUrl peer.port)) controls)
+    checkTlsError lp e
       "client certificate load: an unloadable certificate is exactly tlsFailed clientCertificate"
       .clientCertificate outcome
 
 /-- An existing but unloadable client key is exactly the key-load refusal, even with a valid
 certificate configured. -/
-def checkTlsClientKeyLoad (e : CheckExecutor) (executable certsDir : String)
+def checkTlsClientKeyLoad (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String)
     (material : IdentityMaterial) : IO Bool :=
   withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
     let controls ← unscriptedControls e
@@ -2433,13 +2434,13 @@ def checkTlsClientKeyLoad (e : CheckExecutor) (executable certsDir : String)
       { exchangeConfig (some (certsDir ++ "/ca.crt")) with
         tlsClientCertFile := some material.cert
         tlsClientKeyFile := some material.malformedKey }
-    let outcome ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls)
-    checkTlsError e
+    let outcome ← runEA lp e (openStream config (getRequest (tlsUrl peer.port)) controls)
+    checkTlsError lp e
       "client key load: an unloadable key is exactly tlsFailed clientKey"
       .clientKey outcome
 
 /-- A valid certificate with a different valid private key is exactly the key-mismatch refusal. -/
-def checkTlsClientKeyCheck (e : CheckExecutor) (executable certsDir : String)
+def checkTlsClientKeyCheck (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String)
     (material : IdentityMaterial) : IO Bool :=
   withPeer executable "tls" (tlsMaterial certsDir) fun peer => do
     let controls ← unscriptedControls e
@@ -2447,19 +2448,12 @@ def checkTlsClientKeyCheck (e : CheckExecutor) (executable certsDir : String)
       { exchangeConfig (some (certsDir ++ "/ca.crt")) with
         tlsClientCertFile := some material.cert
         tlsClientKeyFile := some material.otherKey }
-    let outcome ← runEA e (openStream config (getRequest (tlsUrl peer.port)) controls)
-    checkTlsError e
+    let outcome ← runEA lp e (openStream config (getRequest (tlsUrl peer.port)) controls)
+    checkTlsError lp e
       "client key check: a valid certificate with a different valid key is exactly tlsFailed clientKeyCheck"
       .clientKeyCheck outcome
 
 /-! ## The absolute exchange deadline -/
-
-/-- A clock whose reading is the harness's virtual millisecond instant scaled to nanoseconds. The
-scheduling operations stay the harness's own, so a whole-millisecond bound adds that many virtual
-milliseconds: an absolute instant stated in nanoseconds therefore lands on the stated virtual
-millisecond without replacing the carrier's scheduler. No case reads wall time. -/
-def scaledNowClock (base : LeanIn.Runtime.Clock) : LeanIn.Runtime.Clock :=
-  { base with now := do pure ((← base.now) * 1000000) }
 
 /-- Controls over an unadvanced harness clock with the caller's relative bound, no stop token
 anyone sets, and an absolute exchange deadline in nanoseconds. -/
@@ -2474,9 +2468,9 @@ def absoluteControls (e : CheckExecutor) (hc : LeanIn.Runtime.HarnessClock)
     readDeadline
     deadlineAt := some deadlineAt }
 
-/-- Controls for a scripted exchange whose clock reports the harness instant scaled to
-nanoseconds and signals every bound it arms, so the orchestrator can wait for a read before
-releasing the byte that read is waiting for. The stop token is the caller's and is never set. -/
+/-- Controls for a scripted exchange whose clock reports the harness instant in nanoseconds and
+signals every bound it arms, so the orchestrator can wait for a read before releasing the byte
+that read is waiting for. The stop token is the caller's and is never set. -/
 def gatedAbsoluteControls (e : CheckExecutor) (hc : LeanIn.Runtime.HarnessClock)
     (gate : BoundGate) (stop : LeanIn.Task.Task Unit)
     (readDeadline : Std.Time.Millisecond.Offset) (deadlineAt : Nat) : IO Controls := do
@@ -2484,7 +2478,7 @@ def gatedAbsoluteControls (e : CheckExecutor) (hc : LeanIn.Runtime.HarnessClock)
   let base := LeanIn.Runtime.HarnessClock.clockWithWake hc (LeanIn.Runtime.sharedPush e)
   pure {
     hooks
-    clock := scaledNowClock (boundGateClock base gate)
+    clock := boundGateClock base gate
     stop
     readDeadline := some readDeadline
     deadlineAt := some deadlineAt }
@@ -2528,7 +2522,7 @@ private partial def driveTrickle (peer : Peer) (gate : BoundGate)
         pure ()
       else do
         let fired ← IO.mkRef false
-        LeanIn.Runtime.HarnessClock.schedule hc instant (do
+        LeanIn.Runtime.HarnessClock.schedule hc (instant * 1000000) (do
           peer.sendLine command
           fired.set true)
         let mut advanced := true
@@ -2543,7 +2537,7 @@ virtual milliseconds, the caller advances to the absolute instant of one second,
 fifth pull fails there. Only `abcd` is delivered: the outcome does not depend on which race branch
 wakes first, because the post-read and pre-delivery deadline checks prevent `e` from reaching the
 caller. -/
-def checkAbsoluteDeadlineBody (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkAbsoluteDeadlineBody (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "trickle" none fun peer => do
     let hc ← LeanIn.Runtime.HarnessClock.new
     let gate ← BoundGate.new
@@ -2552,7 +2546,7 @@ def checkAbsoluteDeadlineBody (e : CheckExecutor) (executable : String) : IO Boo
       (Std.Time.Millisecond.Offset.ofNat 500) 1000000000
     let releases : List (Nat × String) :=
       [(250, "a"), (500, "b"), (750, "c"), (950, "d"), (1000, "e")]
-    match ← runEA e
+    match ← runEA lp e
         (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
     | .error error => do
         reportFailure
@@ -2574,7 +2568,7 @@ def checkAbsoluteDeadlineBody (e : CheckExecutor) (executable : String) : IO Boo
         let mut outcome : Except Error Unit := .ok ()
         let mut pulling := true
         while pulling do
-          match ← runEA e (Stream.read? stream) with
+          match ← runEA lp e (Stream.read? stream) with
           | .ok none => pulling := false
           | .ok (some piece) => do
               pieces := pieces.push piece
@@ -2582,7 +2576,7 @@ def checkAbsoluteDeadlineBody (e : CheckExecutor) (executable : String) : IO Boo
               -- fixed-length body is not one of them.
               match piece with
               | .data _ =>
-                  instants := instants.push (← LeanIn.Runtime.HarnessClock.now hc)
+                  instants := instants.push ((← LeanIn.Runtime.HarnessClock.now hc) / 1000000)
               | .trailers _ => pure ()
           | .error error => do
               outcome := .error error
@@ -2633,7 +2627,7 @@ and 950 virtual milliseconds and is then left blocked, so no peer input competes
 read's bound: the pending pull fails there and the clock stops at that same instant. An
 implementation that rounds the remaining time up fires the bound at 1,001 virtual milliseconds,
 past the deadline; one that keeps the caller's 500 ms per-read bound fires it at 1,450. -/
-def checkSubMillisecondDeadlineBody (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkSubMillisecondDeadlineBody (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withPeer executable "trickle" none fun peer => do
     let hc ← LeanIn.Runtime.HarnessClock.new
     let gate ← BoundGate.new
@@ -2643,7 +2637,7 @@ def checkSubMillisecondDeadlineBody (e : CheckExecutor) (executable : String) : 
       (Std.Time.Millisecond.Offset.ofNat 500) deadlineAt
     let releases : List (Nat × String) :=
       [(250, "a"), (500, "b"), (750, "c"), (950, "d")]
-    match ← runEA e
+    match ← runEA lp e
         (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
     | .error error => do
         reportFailure
@@ -2666,7 +2660,7 @@ def checkSubMillisecondDeadlineBody (e : CheckExecutor) (executable : String) : 
         let mut failureNow : Option Nat := none
         let mut pulling := true
         while pulling do
-          match ← runEA e (Stream.read? stream) with
+          match ← runEA lp e (Stream.read? stream) with
           | .ok none => pulling := false
           | .ok (some piece) => pieces := pieces.push piece
           | .error error => do
@@ -2719,18 +2713,18 @@ is accepted: the caller sees a connection failure and the peer's accept log stay
 case first serves an ordinary logged exchange through the same peer binary and log reader and
 asserts that reader observes its `ACCEPT`, so the refusal's empty log is a refusal rather than a
 broken marker. -/
-def checkExpiredDeadlineRefusesConnect (e : CheckExecutor) (executable : String) : IO Bool := do
+def checkExpiredDeadlineRefusesConnect (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool := do
   let controlLogPath := acceptLogPath executable "absolute-deadline-connect-control"
   let control ← withLoggedPeer executable "normal" none controlLogPath fun peer => do
     let controls ← unscriptedControls e
-    match ← runEA e
+    match ← runEA lp e
         (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
     | .error error => do
         reportFailure "expired exchange control: an ordinary logged exchange is served"
           (toString error)
         pure false
     | .ok stream => do
-        let drained ← drain e stream #[]
+        let drained ← drain lp e stream #[]
         let body ← checkEqBytes
           "expired exchange control: the ordinary exchange delivers its body"
           fixedBody (dataBytes drained.pieces)
@@ -2745,7 +2739,7 @@ def checkExpiredDeadlineRefusesConnect (e : CheckExecutor) (executable : String)
   let outcome ← withLoggedPeer executable "normal" none logPath fun peer => do
     let hc ← LeanIn.Runtime.HarnessClock.new
     let controls ← absoluteControls e hc none 0
-    match ← runEA e
+    match ← runEA lp e
         (openStream (exchangeConfig none) (getRequest (plainUrl peer.port)) controls) with
     | .error (.connectFailed _) =>
         checkTrue "expired exchange: the caller sees a refused connection" true
@@ -2754,7 +2748,7 @@ def checkExpiredDeadlineRefusesConnect (e : CheckExecutor) (executable : String)
           s!"the exchange ended as {reprStr error}"
         pure false
     | .ok stream => do
-        let _ ← runEA e (Stream.close stream)
+        let _ ← runEA lp e (Stream.close stream)
         reportFailure "expired exchange: the caller sees a refused connection"
           "the exchange opened a stream"
         pure false
@@ -2766,11 +2760,11 @@ def checkExpiredDeadlineRefusesConnect (e : CheckExecutor) (executable : String)
 /-- An exchange started on an already-open carrier under an absolute deadline that is already
 reached is exactly the engine's typed deadline, before any request byte is written: the peer
 records the one accepted carrier with no request head and a received byte count of zero. -/
-def checkExpiredDeadlineRefusesExchange (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkExpiredDeadlineRefusesExchange (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withReportPeer executable "guard" fun peer => do
     let controls ← unscriptedControls e
     let request := getRequest (plainUrl peer.port)
-    match ← runEA e (connect (exchangeConfig none) request controls) with
+    match ← runEA lp e (connect (exchangeConfig none) request controls) with
     | .error error => do
         reportFailure "expired carrier: the carrier opens for the request's origin"
           (toString error)
@@ -2778,7 +2772,7 @@ def checkExpiredDeadlineRefusesExchange (e : CheckExecutor) (executable : String
     | .ok connection => do
         let mut ok := true
         let start : Controls := { controls with deadlineAt := some 0 }
-        match ← runEA e (Connection.start connection request start) with
+        match ← runEA lp e (Connection.start connection request start) with
         | .ok (.error (.exchange (.protocolFailed .deadlineExpired))) =>
             ok := (← checkTrue
               "expired carrier: the start is exactly the engine's typed deadline" true) && ok
@@ -2787,7 +2781,7 @@ def checkExpiredDeadlineRefusesExchange (e : CheckExecutor) (executable : String
               s!"the start ended as {reprStr error}"
             ok := false
         | .ok (.ok stream) => do
-            let _ ← runEA e (Stream.close stream)
+            let _ ← runEA lp e (Stream.close stream)
             reportFailure "expired carrier: the start is exactly the engine's typed deadline"
               "the exchange started"
             ok := false
@@ -2795,7 +2789,7 @@ def checkExpiredDeadlineRefusesExchange (e : CheckExecutor) (executable : String
             reportFailure "expired carrier: the start is exactly the engine's typed deadline"
               (toString error)
             ok := false
-        match ← runEA e (Connection.close connection) with
+        match ← runEA lp e (Connection.close connection) with
         | .ok (.ok ()) => pure ()
         | other => do
             reportFailure "expired carrier: the carrier closes after the refusal"
@@ -2812,7 +2806,7 @@ def checkExpiredDeadlineRefusesExchange (e : CheckExecutor) (executable : String
 /-- A stalled verified HTTPS response head is bounded by the absolute exchange instant rather
 than by the longer per-read fallback: the reported failure is the engine's typed deadline, and the
 harness instant observed after it is exactly the caller's stated instant. -/
-def checkTlsAbsoluteDeadline (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
+def checkTlsAbsoluteDeadline (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable certsDir : String) : IO Bool :=
   withPeer executable "tls-stall" (tlsMaterial certsDir) fun peer => do
     let hc ← LeanIn.Runtime.HarnessClock.new
     let gate ← BoundGate.new
@@ -2820,13 +2814,13 @@ def checkTlsAbsoluteDeadline (e : CheckExecutor) (executable certsDir : String) 
     let controls ← gatedAbsoluteControls e hc gate stop
       (Std.Time.Millisecond.Offset.ofNat 2000) 1000000000
     let config : Config := exchangeConfig (some (certsDir ++ "/ca.crt"))
-    let outcome ← runTlsBoundExchange e "stalled TLS head" peer config gate hc controls
+    let outcome ← runTlsBoundExchange lp e "stalled TLS head" peer config gate hc controls
       (tlsUrl peer.port)
     let instant ← controls.clock.now
     match outcome with
     | none => pure false
     | some (.ok stream) => do
-        let _ ← runEA e (Stream.close stream)
+        let _ ← runEA lp e (Stream.close stream)
         reportFailure "stalled TLS head: the response head was expected to expire"
           "a response head arrived"
         pure false
@@ -2846,7 +2840,7 @@ def checkTlsAbsoluteDeadline (e : CheckExecutor) (executable certsDir : String) 
 one `Connection: close`. This is the positive control for the request-head detector the reusable
 case uses to assert the field's absence, and it is not two-exchange evidence. The returned stream is
 closed explicitly, so the case does not depend on the carrier being left open. -/
-def checkOneShotClosingDefault (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkOneShotClosingDefault (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withReportPeer executable "request-head" fun peer => do
     let controls ← unscriptedControls e
     match Header.of? "Connection" "keep-alive" with
@@ -2857,7 +2851,7 @@ def checkOneShotClosingDefault (e : CheckExecutor) (executable : String) : IO Bo
         let url : Url := { plainUrl peer.port with path := "/one-shot" }
         let request : Request := {
           method := .get, url, headers := #[callerConnection] }
-        match ← runEA e (openStream (exchangeConfig none) request controls) with
+        match ← runEA lp e (openStream (exchangeConfig none) request controls) with
         | .error error => do
             reportFailure "one-shot closing default: the exchange returns a stream"
               (toString error)
@@ -2866,13 +2860,13 @@ def checkOneShotClosingDefault (e : CheckExecutor) (executable : String) : IO Bo
             let mut ok := true
             ok := (← checkEq "one-shot closing default: the status is 200"
               200 stream.response.status.code) && ok
-            let drained ← drain e stream #[]
+            let drained ← drain lp e stream #[]
             ok := (← checkEqBytes "one-shot closing default: the body arrives whole"
               fixedBody (dataBytes drained.pieces)) && ok
             ok := (← checkCompleted "one-shot closing default: the exchange completes"
               drained.outcome) && ok
             ok := (← checkCompleted "one-shot closing default: the stream closes explicitly"
-              (← runEA e (Stream.close stream))) && ok
+              (← runEA lp e (Stream.close stream))) && ok
             let (report, malformed, exitCode) ← finishReportPeer peer
             ok := (← checkPeerReport "one-shot closing default" report malformed exitCode
               #[1] #[(1, 1)]) && ok
@@ -2886,11 +2880,11 @@ def checkOneShotClosingDefault (e : CheckExecutor) (executable : String) : IO Bo
             pure ok
 
 /-- Assert one live stream delivers a fixed-length 200 carrying `fixedBody` and completes. -/
-def checkFixedExchange (e : CheckExecutor) (label : String) (stream : Stream) : IO Bool := do
+def checkFixedExchange (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (label : String) (stream : Stream) : IO Bool := do
   let status ← checkEq s!"{label}: the status is 200" 200 stream.response.status.code
   let length ← checkEq s!"{label}: Content-Length is fixed"
     (some "5") (headerOf? stream.response.headers "content-length")
-  let drained ← drain e stream #[]
+  let drained ← drain lp e stream #[]
   let body ← checkEqBytes s!"{label}: the body arrives whole"
     fixedBody (dataBytes drained.pieces)
   let complete ← checkCompleted s!"{label}: the exchange completes" drained.outcome
@@ -2901,19 +2895,19 @@ itself reusable, the second starts on that carrier, and the peer binds both comp
 1. Each actual head carries no `Connection` field, and the peer's all-byte total equals the two head
 lengths. The one-shot case ran first and showed the same detector finding exactly one
 `Connection: close`, so the absence assertion is not vacuous. -/
-def checkReusableSecondExchange (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkReusableSecondExchange (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withReportPeer executable "reuse" fun peer => do
     let controls ← unscriptedControls e
     let first : Url := { plainUrl peer.port with path := "/first" }
     let second : Url := { first with path := "/second" }
-    match ← runEA e (connect (exchangeConfig none) (getRequest first) controls) with
+    match ← runEA lp e (connect (exchangeConfig none) (getRequest first) controls) with
     | .error error => do
         reportFailure "reusable carrier: the carrier opens for the request's origin"
           (toString error)
         abandonCarrierCase
     | .ok connection => do
         let mut ok := true
-        match ← runEA e (Connection.start connection (getRequest first) controls) with
+        match ← runEA lp e (Connection.start connection (getRequest first) controls) with
         | .error error => do
             reportFailure "reusable carrier: the first exchange starts on the carrier"
               (toString error)
@@ -2923,8 +2917,8 @@ def checkReusableSecondExchange (e : CheckExecutor) (executable : String) : IO B
               (reprStr error)
             ok := false
         | .ok (.ok stream) =>
-            ok := (← checkFixedExchange e "first exchange" stream) && ok
-        match ← runEA e (Connection.reusable? connection) with
+            ok := (← checkFixedExchange lp e "first exchange" stream) && ok
+        match ← runEA lp e (Connection.reusable? connection) with
         | .ok true =>
             ok := (← checkTrue
               "reusable carrier: the carrier is reusable after the first completion"
@@ -2939,7 +2933,7 @@ def checkReusableSecondExchange (e : CheckExecutor) (executable : String) : IO B
               "reusable carrier: the carrier is reusable after the first completion"
               (toString error)
             ok := false
-        match ← runEA e (Connection.start connection (getRequest second) controls) with
+        match ← runEA lp e (Connection.start connection (getRequest second) controls) with
         | .error error => do
             reportFailure "reusable carrier: the second exchange starts on the same carrier"
               (toString error)
@@ -2949,8 +2943,8 @@ def checkReusableSecondExchange (e : CheckExecutor) (executable : String) : IO B
               (reprStr error)
             ok := false
         | .ok (.ok stream) =>
-            ok := (← checkFixedExchange e "second exchange" stream) && ok
-        match ← runEA e (Connection.close connection) with
+            ok := (← checkFixedExchange lp e "second exchange" stream) && ok
+        match ← runEA lp e (Connection.close connection) with
         | .ok (.ok ()) =>
             ok := (← checkTrue "reusable carrier: the carrier closes without an error"
               true) && ok
@@ -2978,18 +2972,18 @@ def checkReusableSecondExchange (e : CheckExecutor) (executable : String) : IO B
 /-- A fixed-length response carrying `Connection: close` ends the carrier: the caller sees the
 field on the first response, the old carrier is not reusable, its next start is refused, and
 request 2 arrives on a newly accepted carrier. -/
-def checkCloseHeaderRefusesReuse (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkCloseHeaderRefusesReuse (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withReportPeer executable "reuse-close-header" fun peer => do
     let controls ← unscriptedControls e
     let first : Url := { plainUrl peer.port with path := "/first" }
     let second : Url := { first with path := "/second" }
-    match ← runEA e (connect (exchangeConfig none) (getRequest first) controls) with
+    match ← runEA lp e (connect (exchangeConfig none) (getRequest first) controls) with
     | .error error => do
         reportFailure "closing response head: the first carrier opens" (toString error)
         abandonCarrierCase
     | .ok connection => do
         let mut ok := true
-        match ← runEA e (Connection.start connection (getRequest first) controls .keepAlive) with
+        match ← runEA lp e (Connection.start connection (getRequest first) controls .keepAlive) with
         | .error error => do
             reportFailure "closing response head: the first exchange starts" (toString error)
             ok := false
@@ -2997,11 +2991,11 @@ def checkCloseHeaderRefusesReuse (e : CheckExecutor) (executable : String) : IO 
             reportFailure "closing response head: the first exchange starts" (reprStr error)
             ok := false
         | .ok (.ok stream) => do
-            ok := (← checkFixedExchange e "first exchange" stream) && ok
+            ok := (← checkFixedExchange lp e "first exchange" stream) && ok
             ok := (← checkEq
               "closing response head: the first response carries exactly one Connection: close"
               #["close"] (headerValues stream.response.headers "connection")) && ok
-        match ← runEA e (Connection.reusable? connection) with
+        match ← runEA lp e (Connection.reusable? connection) with
         | .ok false =>
             ok := (← checkTrue
               "closing response head: the old carrier is not reusable" true) && ok
@@ -3013,7 +3007,7 @@ def checkCloseHeaderRefusesReuse (e : CheckExecutor) (executable : String) : IO 
             reportFailure "closing response head: the old carrier is not reusable"
               (toString error)
             ok := false
-        match ← runEA e (Connection.start connection (getRequest second) controls .keepAlive) with
+        match ← runEA lp e (Connection.start connection (getRequest second) controls .keepAlive) with
         | .ok (.error (.notReusable _)) =>
             ok := (← checkTrue "closing response head: the old carrier refuses request 2"
               true) && ok
@@ -3029,7 +3023,7 @@ def checkCloseHeaderRefusesReuse (e : CheckExecutor) (executable : String) : IO 
             reportFailure "closing response head: the old carrier refuses request 2"
               (toString error)
             ok := false
-        match ← runEA e (Connection.close connection) with
+        match ← runEA lp e (Connection.close connection) with
         | .ok (.ok ()) =>
             ok := (← checkTrue "closing response head: the old carrier closes without an error"
               true) && ok
@@ -3037,13 +3031,13 @@ def checkCloseHeaderRefusesReuse (e : CheckExecutor) (executable : String) : IO 
             reportFailure "closing response head: the old carrier closes without an error"
               (reprStr other)
             ok := false
-        match ← runEA e (connect (exchangeConfig none) (getRequest second) controls) with
+        match ← runEA lp e (connect (exchangeConfig none) (getRequest second) controls) with
         | .error error => do
             reportFailure "closing response head: a new carrier opens for request 2"
               (toString error)
             ok := false
         | .ok fresh => do
-            match ← runEA e (Connection.start fresh (getRequest second) controls) with
+            match ← runEA lp e (Connection.start fresh (getRequest second) controls) with
             | .error error => do
                 reportFailure "closing response head: request 2 starts on the new carrier"
                   (toString error)
@@ -3053,8 +3047,8 @@ def checkCloseHeaderRefusesReuse (e : CheckExecutor) (executable : String) : IO 
                   (reprStr error)
                 ok := false
             | .ok (.ok stream) =>
-                ok := (← checkFixedExchange e "second exchange" stream) && ok
-            match ← runEA e (Connection.close fresh) with
+                ok := (← checkFixedExchange lp e "second exchange" stream) && ok
+            match ← runEA lp e (Connection.close fresh) with
             | .ok (.ok ()) =>
                 ok := (← checkTrue
                   "closing response head: the new carrier closes without an error"
@@ -3078,18 +3072,18 @@ first response carries none of `Content-Length`, `Transfer-Encoding` or `Connect
 completes at the peer's close, the old carrier is not reusable and refuses request 2, and request 2
 arrives on a newly accepted carrier. The fixed-length and closing-header cases ran earlier, so the
 absent-field assertions use detectors shown working in this run. -/
-def checkCloseDelimitedRefusesReuse (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkCloseDelimitedRefusesReuse (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withReportPeer executable "reuse-close-delimited" fun peer => do
     let controls ← unscriptedControls e
     let first : Url := { plainUrl peer.port with path := "/first" }
     let second : Url := { first with path := "/second" }
-    match ← runEA e (connect (exchangeConfig none) (getRequest first) controls) with
+    match ← runEA lp e (connect (exchangeConfig none) (getRequest first) controls) with
     | .error error => do
         reportFailure "close-delimited response: the first carrier opens" (toString error)
         abandonCarrierCase
     | .ok connection => do
         let mut ok := true
-        match ← runEA e (Connection.start connection (getRequest first) controls .keepAlive) with
+        match ← runEA lp e (Connection.start connection (getRequest first) controls .keepAlive) with
         | .error error => do
             reportFailure "close-delimited response: the first exchange starts"
               (toString error)
@@ -3110,12 +3104,12 @@ def checkCloseDelimitedRefusesReuse (e : CheckExecutor) (executable : String) : 
               (headerOf? stream.response.headers "transfer-encoding")) && ok
             ok := (← checkEq "first exchange: no Connection field is reported"
               #[] (headerValues stream.response.headers "connection")) && ok
-            let drained ← drain e stream #[]
+            let drained ← drain lp e stream #[]
             ok := (← checkEqBytes "first exchange: the body runs to the peer's close"
               closeBody (dataBytes drained.pieces)) && ok
             ok := (← checkCompleted "first exchange: the peer's close completes the body"
               drained.outcome) && ok
-        match ← runEA e (Connection.reusable? connection) with
+        match ← runEA lp e (Connection.reusable? connection) with
         | .ok false =>
             ok := (← checkTrue
               "close-delimited response: the old carrier is not reusable" true) && ok
@@ -3127,7 +3121,7 @@ def checkCloseDelimitedRefusesReuse (e : CheckExecutor) (executable : String) : 
             reportFailure "close-delimited response: the old carrier is not reusable"
               (toString error)
             ok := false
-        match ← runEA e (Connection.start connection (getRequest second) controls .keepAlive) with
+        match ← runEA lp e (Connection.start connection (getRequest second) controls .keepAlive) with
         | .ok (.error (.notReusable _)) =>
             ok := (← checkTrue
               "close-delimited response: the old carrier refuses request 2" true) && ok
@@ -3143,7 +3137,7 @@ def checkCloseDelimitedRefusesReuse (e : CheckExecutor) (executable : String) : 
             reportFailure "close-delimited response: the old carrier refuses request 2"
               (toString error)
             ok := false
-        match ← runEA e (Connection.close connection) with
+        match ← runEA lp e (Connection.close connection) with
         | .ok (.ok ()) =>
             ok := (← checkTrue
               "close-delimited response: the old carrier closes without an error" true) && ok
@@ -3151,13 +3145,13 @@ def checkCloseDelimitedRefusesReuse (e : CheckExecutor) (executable : String) : 
             reportFailure "close-delimited response: the old carrier closes without an error"
               (reprStr other)
             ok := false
-        match ← runEA e (connect (exchangeConfig none) (getRequest second) controls) with
+        match ← runEA lp e (connect (exchangeConfig none) (getRequest second) controls) with
         | .error error => do
             reportFailure "close-delimited response: a new carrier opens for request 2"
               (toString error)
             ok := false
         | .ok fresh => do
-            match ← runEA e (Connection.start fresh (getRequest second) controls) with
+            match ← runEA lp e (Connection.start fresh (getRequest second) controls) with
             | .error error => do
                 reportFailure
                   "close-delimited response: request 2 starts on the new carrier"
@@ -3169,8 +3163,8 @@ def checkCloseDelimitedRefusesReuse (e : CheckExecutor) (executable : String) : 
                   (reprStr error)
                 ok := false
             | .ok (.ok stream) =>
-                ok := (← checkFixedExchange e "second exchange" stream) && ok
-            match ← runEA e (Connection.close fresh) with
+                ok := (← checkFixedExchange lp e "second exchange" stream) && ok
+            match ← runEA lp e (Connection.close fresh) with
             | .ok (.ok ()) =>
                 ok := (← checkTrue
                   "close-delimited response: the new carrier closes without an error"
@@ -3193,18 +3187,18 @@ def checkCloseDelimitedRefusesReuse (e : CheckExecutor) (executable : String) : 
 reaches the peer: the error names both origins, and the peer counts every client byte through EOF
 and reports one accepted carrier carrying none. The reusable case ran first and showed the same
 byte counter reporting a positive total. -/
-def checkForeignOriginRefused (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkForeignOriginRefused (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withReportPeer executable "guard" fun peer => do
     let controls ← unscriptedControls e
     let originA : Url := { plainUrl peer.port with path := "/first" }
     let originB : Url := { originA with host := "127.0.0.2" }
-    match ← runEA e (connect (exchangeConfig none) (getRequest originA) controls) with
+    match ← runEA lp e (connect (exchangeConfig none) (getRequest originA) controls) with
     | .error error => do
         reportFailure "carrier origin: the carrier opens for origin A" (toString error)
         abandonCarrierCase
     | .ok connection => do
         let mut ok := true
-        match ← runEA e (Connection.start connection (getRequest originB) controls) with
+        match ← runEA lp e (Connection.start connection (getRequest originB) controls) with
         | .ok (.error (.exchange (.invalidUrl detail))) => do
             ok := (← checkTrue "carrier origin: the refusal names the carried origin"
               (detail.contains s!"http://127.0.0.1:{peer.port}")) && ok
@@ -3216,7 +3210,7 @@ def checkForeignOriginRefused (e : CheckExecutor) (executable : String) : IO Boo
               (reprStr error)
             ok := false
         | .ok (.ok stream) => do
-            let _ ← runEA e (Stream.close stream)
+            let _ ← runEA lp e (Stream.close stream)
             reportFailure
               "carrier origin: the foreign-origin request is refused as an origin mismatch"
               "an exchange started"
@@ -3226,7 +3220,7 @@ def checkForeignOriginRefused (e : CheckExecutor) (executable : String) : IO Boo
               "carrier origin: the foreign-origin request is refused as an origin mismatch"
               (toString error)
             ok := false
-        match ← runEA e (Connection.close connection) with
+        match ← runEA lp e (Connection.close connection) with
         | .ok (.ok ()) =>
             ok := (← checkTrue "carrier origin: the carrier closes without an error"
               true) && ok
@@ -3246,18 +3240,18 @@ def checkForeignOriginRefused (e : CheckExecutor) (executable : String) : IO Boo
 before writing. Closing the first stream ends the carrier, and the peer reports one accept, one
 request, and a byte total equal to the first actual request head's length. The reusable case ran
 first and showed the same counter reporting a positive total. -/
-def checkBusyWhileActive (e : CheckExecutor) (executable : String) : IO Bool :=
+def checkBusyWhileActive (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executable : String) : IO Bool :=
   withReportPeer executable "hold-count" fun peer => do
     let controls ← unscriptedControls e
     let url : Url := { plainUrl peer.port with path := "/held" }
-    match ← runEA e (connect (exchangeConfig none) (getRequest url) controls) with
+    match ← runEA lp e (connect (exchangeConfig none) (getRequest url) controls) with
     | .error error => do
         reportFailure "active stream: the carrier opens for the request's origin"
           (toString error)
         abandonCarrierCase
     | .ok connection => do
         let mut ok := true
-        match ← runEA e (Connection.start connection (getRequest url) controls) with
+        match ← runEA lp e (Connection.start connection (getRequest url) controls) with
         | .error error => do
             reportFailure "active stream: the first exchange returns a live stream"
               (toString error)
@@ -3267,7 +3261,7 @@ def checkBusyWhileActive (e : CheckExecutor) (executable : String) : IO Bool :=
               (reprStr error)
             ok := false
         | .ok (.ok stream) => do
-            match ← runEA e (Connection.start connection (getRequest url) controls) with
+            match ← runEA lp e (Connection.start connection (getRequest url) controls) with
             | .ok (.error .busy) =>
                 ok := (← checkTrue
                   "active stream: a second start is refused as busy" true) && ok
@@ -3276,7 +3270,7 @@ def checkBusyWhileActive (e : CheckExecutor) (executable : String) : IO Bool :=
                   (reprStr error)
                 ok := false
             | .ok (.ok second) => do
-                let _ ← runEA e (Stream.close second)
+                let _ ← runEA lp e (Stream.close second)
                 reportFailure "active stream: a second start is refused as busy"
                   "a second exchange started"
                 ok := false
@@ -3284,7 +3278,7 @@ def checkBusyWhileActive (e : CheckExecutor) (executable : String) : IO Bool :=
                 reportFailure "active stream: a second start is refused as busy"
                   (toString error)
                 ok := false
-            match ← runEA e (Stream.close stream) with
+            match ← runEA lp e (Stream.close stream) with
             | .ok () =>
                 ok := (← checkTrue "active stream: closing the first stream ends the carrier"
                   true) && ok
@@ -3292,7 +3286,7 @@ def checkBusyWhileActive (e : CheckExecutor) (executable : String) : IO Bool :=
                 reportFailure "active stream: closing the first stream ends the carrier"
                   (toString error)
                 ok := false
-        let _ ← runEA e (Connection.close connection)
+        let _ ← runEA lp e (Connection.close connection)
         let (report, malformed, exitCode) ← finishReportPeer peer
         ok := (← checkPeerReport "active stream" report malformed exitCode #[1] #[(1, 1)]) && ok
         let firstHeadBytes :=
@@ -3337,13 +3331,13 @@ later explicit `Connection.close` performs the retry and succeeds. The no-body r
 its empty trailer section on the first read, and the following read consumes completion. The
 close counter is the positive control that a release was attempted, and the retry advances that
 same counter. -/
-def checkCompletionCloseFailure (e : CheckExecutor) : IO Bool := do
+def checkCompletionCloseFailure (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool := do
   let controls ← unscriptedControls e
   let (closes, link) ← completionCloseLink (utf8 "HTTP/1.1 204 No Content\r\n\r\n")
   let url : Url :=
     { scheme := "http", host := "127.0.0.1", port := some 9, path := "/completion-close" }
   let request := getRequest url
-  match ← runEA e
+  match ← runEA lp e
       (TransportLeanin.InternalTesting.connectionWithLink (exchangeConfig none) request link) with
   | .error error => do
       reportFailure
@@ -3351,7 +3345,7 @@ def checkCompletionCloseFailure (e : CheckExecutor) : IO Bool := do
       pure false
   | .ok connection => do
       let mut ok := true
-      match ← runEA e (Connection.start connection request controls .closing) with
+      match ← runEA lp e (Connection.start connection request controls .closing) with
       | .error error => do
           reportFailure
             "completion close failure: the closing-mode exchange returns its stream"
@@ -3365,7 +3359,7 @@ def checkCompletionCloseFailure (e : CheckExecutor) : IO Bool := do
       | .ok (.ok stream) => do
           ok := (← checkEq "completion close failure: the no-body response head arrives"
             204 stream.response.status.code) && ok
-          match ← runEA e (Stream.read? stream) with
+          match ← runEA lp e (Stream.read? stream) with
           | .ok (some (.trailers fields)) =>
               ok := (← checkThat
                 "completion close failure: the first read yields the empty trailer piece"
@@ -3385,7 +3379,7 @@ def checkCompletionCloseFailure (e : CheckExecutor) : IO Bool := do
                 "completion close failure: the first read yields the empty trailer piece"
                 s!"the read ended as {reprStr error}"
               ok := false
-          match ← runEA e (Stream.read? stream) with
+          match ← runEA lp e (Stream.read? stream) with
           | .error (.cleanupFailed detail) =>
               ok := (← checkEq
                 "completion close failure: the completion read reports the injected cleanup failure"
@@ -3403,7 +3397,7 @@ def checkCompletionCloseFailure (e : CheckExecutor) : IO Bool := do
           ok := (← checkEq
             "completion close failure: the completion read leaves the close attempted exactly once"
             1 (← closes.get)) && ok
-          match ← runEA e (Connection.close connection) with
+          match ← runEA lp e (Connection.close connection) with
           | .ok (.ok ()) =>
               ok := (← checkTrue
                 "completion close failure: the explicit close retries successfully" true) && ok
@@ -3438,13 +3432,13 @@ retried close that succeeds exposes exactly that notice. The typed carrier failu
 advancing close counter are the positive controls: the first close really attempted a release, and
 the second really performed a new one, so the note assertion is not vacuous about the retry. The
 note is read only after the retry succeeds. -/
-def checkCloseNoteAfterRetry (e : CheckExecutor) : IO Bool := do
+def checkCloseNoteAfterRetry (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool := do
   let note : Error := .tlsFailed .record
   let (closes, link) ← closeNoteLink note
   let url : Url :=
     { scheme := "http", host := "127.0.0.1", port := some 9, path := "/close-note" }
   let request := getRequest url
-  match ← runEA e
+  match ← runEA lp e
       (TransportLeanin.InternalTesting.connectionWithLink
         (exchangeConfig none) request link) with
   | .error error => do
@@ -3453,7 +3447,7 @@ def checkCloseNoteAfterRetry (e : CheckExecutor) : IO Bool := do
       pure false
   | .ok connection => do
       let mut ok := true
-      match ← runEA e (Connection.close connection) with
+      match ← runEA lp e (Connection.close connection) with
       | .ok (.error (.exchange error)) =>
           ok := (← checkEq
             "close note after retry: the first close reports the typed carrier failure"
@@ -3476,7 +3470,7 @@ def checkCloseNoteAfterRetry (e : CheckExecutor) : IO Bool := do
       ok := (← checkEq "close note after retry: the first close attempted one release"
         1 (← closes.get)) && ok
       let retryOk ←
-        match ← runEA e (Connection.close connection) with
+        match ← runEA lp e (Connection.close connection) with
         | .ok (.ok ()) =>
             checkTrue "close note after retry: the retried close releases the carrier" true
         | other => do
@@ -3489,7 +3483,7 @@ def checkCloseNoteAfterRetry (e : CheckExecutor) : IO Bool := do
       if !retryOk then
         pure false
       else
-        match ← runEA e (Connection.closeNote? connection) with
+        match ← runEA lp e (Connection.closeNote? connection) with
         | .error error => do
             reportFailure
               "close note after retry: the successful retry exposes exactly the pending close notice"
@@ -3538,43 +3532,43 @@ def runCases (executable certsDir : String) (strictPeer? : Option String) : IO U
           pure false
     let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
     let mut ok := true
-    ok := (← checkOneShotClosingDefault e executable) && ok
-    ok := (← checkReusableSecondExchange e executable) && ok
-    ok := (← checkCloseHeaderRefusesReuse e executable) && ok
-    ok := (← checkFixedLength e executable) && ok
-    ok := (← checkStreamingUpload e executable) && ok
-    ok := (← checkShortBodySource e executable) && ok
-    ok := (← checkOverlongBodySource e executable) && ok
-    ok := (← checkChunked e executable) && ok
-    ok := (← checkCloseDelimitedRefusesReuse e executable) && ok
-    ok := (← checkForeignOriginRefused e executable) && ok
-    ok := (← checkBusyWhileActive e executable) && ok
-    ok := (← checkCompletionCloseFailure e) && ok
-    ok := (← checkCloseNoteAfterRetry e) && ok
-    ok := (← checkCloseDelimited e executable) && ok
-    ok := (← checkStreamClose e executable) && ok
-    ok := (← checkDeadline e executable) && ok
-    ok := (← checkDeadlineControl e executable) && ok
-    ok := (← checkCancellation e executable) && ok
-    ok := (← checkCancellationControl e executable) && ok
-    ok := (← checkAbsoluteDeadlineBody e executable) && ok
-    ok := (← checkSubMillisecondDeadlineBody e executable) && ok
-    ok := (← checkExpiredDeadlineRefusesConnect e executable) && ok
-    ok := (← checkExpiredDeadlineRefusesExchange e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkOneShotClosingDefault lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkReusableSecondExchange lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkCloseHeaderRefusesReuse lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkFixedLength lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkStreamingUpload lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkShortBodySource lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkOverlongBodySource lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkChunked lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkCloseDelimitedRefusesReuse lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkForeignOriginRefused lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkBusyWhileActive lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkCompletionCloseFailure lp e) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkCloseNoteAfterRetry lp e) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkCloseDelimited lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkStreamClose lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkDeadline lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkDeadlineControl lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkCancellation lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkCancellationControl lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkAbsoluteDeadlineBody lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkSubMillisecondDeadlineBody lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkExpiredDeadlineRefusesConnect lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkExpiredDeadlineRefusesExchange lp e executable) && ok
     if ← credentialsPresent certsDir then do
-      ok := (← checkTlsVerified e executable certsDir) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsVerified lp e executable certsDir) && ok
       ok := (← checkTlsPrefixDrainControl executable certsDir) && ok
-      ok := (← checkTlsPrefixResponseWhileSending e executable certsDir) && ok
-      ok := (← checkTlsAbsoluteDeadline e executable certsDir) && ok
-      ok := (← checkTlsClose e executable certsDir) && ok
-      ok := (← checkTlsTruncation e executable certsDir) && ok
-      ok := (← checkTlsTrustRefusal e executable certsDir) && ok
-      ok := (← checkTlsNameRefusal e executable certsDir) && ok
-      ok := (← checkTlsZeroChunk e executable certsDir) && ok
-      ok := (← checkAlpnRefusal e executable certsDir) && ok
-      ok := (← checkAlpnControl e executable certsDir) && ok
-      ok := (← checkAlpnOrderH2First e executable certsDir) && ok
-      ok := (← checkAlpnOrderH1First e executable certsDir) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsPrefixResponseWhileSending lp e executable certsDir) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsAbsoluteDeadline lp e executable certsDir) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsClose lp e executable certsDir) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsTruncation lp e executable certsDir) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsTrustRefusal lp e executable certsDir) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsNameRefusal lp e executable certsDir) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsZeroChunk lp e executable certsDir) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkAlpnRefusal lp e executable certsDir) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkAlpnControl lp e executable certsDir) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkAlpnOrderH2First lp e executable certsDir) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkAlpnOrderH1First lp e executable certsDir) && ok
       let material? ←
         try
           pure (some (← generateIdentityMaterial certsDir))
@@ -3587,15 +3581,15 @@ def runCases (executable certsDir : String) (strictPeer? : Option String) : IO U
           match strictPeer? with
           | some path =>
               if strictReady then do
-                ok := (← checkMtlsIdentity e path certsDir material) && ok
-                ok := (← checkMtlsMissingIdentity e path certsDir) && ok
+                ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkMtlsIdentity lp e path certsDir material) && ok
+                ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkMtlsMissingIdentity lp e path certsDir) && ok
               else
                 ok := false
           | none => pure ()
-          ok := (← checkTlsIncompleteIdentity e executable certsDir material) && ok
-          ok := (← checkTlsClientCertificateLoad e executable certsDir material) && ok
-          ok := (← checkTlsClientKeyLoad e executable certsDir material) && ok
-          ok := (← checkTlsClientKeyCheck e executable certsDir material) && ok
+          ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsIncompleteIdentity lp e executable certsDir material) && ok
+          ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsClientCertificateLoad lp e executable certsDir material) && ok
+          ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsClientKeyLoad lp e executable certsDir material) && ok
+          ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsClientKeyCheck lp e executable certsDir material) && ok
     else
       ok := false
     LeanIn.Runtime.Io.stop
@@ -3675,10 +3669,10 @@ def boundedRequest (port : Nat) : Request :=
 
 /-- A pool over the public leanin adapter operation with a fresh harness clock, and no idle
 retention, so every case closes its own carrier. -/
-def boundedPool (e : CheckExecutor) : IO (Http.Session.Pool Connection Error) := do
+def boundedPool (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO (Http.Session.Pool Connection Error) := do
   let config : Http.Session.Pool.Config Error :=
     { maxIdlePerOrigin := 0, now := pure 0 }
-  pooledPool config {} e (unscriptedControls e)
+  pooledPool config {} e lp (unscriptedControls e)
 
 /-- The exact typed body-too-large failure at `expected`. -/
 def checkBoundedTypedError (label : String) (expected : Http.Wire.WireError)
@@ -3752,12 +3746,12 @@ def checkBoundedGzipFixture (label : String) (encoded : ByteArray) : IO Bool := 
 
 /-- S2: an omitted limit selects the shared default, and the compressed fixture's assembled body
 is over it, so the exact typed failure carries that default. -/
-def checkBoundedCompressedDefault (e : CheckExecutor) : IO Bool := do
+def checkBoundedCompressedDefault (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool := do
   let encoded := boundedGzipCommentBody
   let fixtureOk ← checkBoundedGzipFixture "S2" encoded
   let response ← boundedResponseBytes #[("Content-Encoding", "gzip")] encoded
   let source ← startBoundedSource response
-  let pool ← boundedPool e
+  let pool ← boundedPool lp e
   let outcome ← Http.Session.Pool.sendBounded pool (boundedRequest source.port)
   let resultOk ← checkBoundedTypedError
     "S2: the bounded call reports bodyTooLarge at the shared default"
@@ -3767,14 +3761,14 @@ def checkBoundedCompressedDefault (e : CheckExecutor) : IO Bool := do
 
 /-- S4: an omitted limit applies the shared default to an identity body of exactly one octet more
 than that default, with a matching `Content-Length`. -/
-def checkBoundedIdentityDefault (e : CheckExecutor) : IO Bool := do
+def checkBoundedIdentityDefault (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool := do
   let body := boundedOctets (Http.Wire.defaultMaxBodyBytes + 1) 0x42
   let fixtureOk ← checkTrue
     "S4: the identity fixture is exactly one octet over the shared default"
     (body.size == Http.Wire.defaultMaxBodyBytes + 1)
   let response ← boundedResponseBytes #[] body
   let source ← startBoundedSource response
-  let pool ← boundedPool e
+  let pool ← boundedPool lp e
   let outcome ← Http.Session.Pool.sendBounded pool (boundedRequest source.port)
   let resultOk ← checkBoundedTypedError
     "S4: the bounded call reports bodyTooLarge at the shared default"
@@ -3784,7 +3778,7 @@ def checkBoundedIdentityDefault (e : CheckExecutor) : IO Bool := do
 
 /-- S6: an explicit limit above the shared default admits a body that is above the default and at
 or below that selected limit, returned byte for byte. -/
-def checkBoundedRaisedLimit (e : CheckExecutor) : IO Bool := do
+def checkBoundedRaisedLimit (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool := do
   let selectedLimit := Http.Wire.defaultMaxBodyBytes + 1024
   let body := boundedOctets (Http.Wire.defaultMaxBodyBytes + 512) 0x43
   let fixtureOk ← checkTrue
@@ -3792,7 +3786,7 @@ def checkBoundedRaisedLimit (e : CheckExecutor) : IO Bool := do
     (Http.Wire.defaultMaxBodyBytes < body.size && body.size <= selectedLimit)
   let response ← boundedResponseBytes #[] body
   let source ← startBoundedSource response
-  let pool ← boundedPool e
+  let pool ← boundedPool lp e
   let outcome ← Http.Session.Pool.sendBounded pool (boundedRequest source.port) selectedLimit
   let resultOk ← checkBoundedAccepted
     "S6: the bounded call returns the exact fixture body" body outcome
@@ -3801,7 +3795,7 @@ def checkBoundedRaisedLimit (e : CheckExecutor) : IO Bool := do
 
 /-- S8: an explicit limit below the shared default refuses a body that exceeds the selected limit
 while staying below the default, and the carried bound is the selected one. -/
-def checkBoundedLoweredLimit (e : CheckExecutor) : IO Bool := do
+def checkBoundedLoweredLimit (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool := do
   let selectedLimit := 512
   let body := boundedOctets (selectedLimit + 1) 0x44
   let fixtureOk ← checkTrue
@@ -3809,7 +3803,7 @@ def checkBoundedLoweredLimit (e : CheckExecutor) : IO Bool := do
     (body.size > selectedLimit && body.size < Http.Wire.defaultMaxBodyBytes)
   let response ← boundedResponseBytes #[] body
   let source ← startBoundedSource response
-  let pool ← boundedPool e
+  let pool ← boundedPool lp e
   let outcome ← Http.Session.Pool.sendBounded pool (boundedRequest source.port) selectedLimit
   let resultOk ← checkBoundedTypedError
     "S8: the bounded call reports bodyTooLarge at the selected limit"
@@ -3821,10 +3815,10 @@ def checkBoundedLoweredLimit (e : CheckExecutor) : IO Bool := do
 def runBoundedBody : IO UInt32 := do
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let mut ok := true
-  ok := (← checkBoundedCompressedDefault e) && ok
-  ok := (← checkBoundedIdentityDefault e) && ok
-  ok := (← checkBoundedRaisedLimit e) && ok
-  ok := (← checkBoundedLoweredLimit e) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkBoundedCompressedDefault lp e) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkBoundedIdentityDefault lp e) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkBoundedRaisedLimit lp e) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkBoundedLoweredLimit lp e) && ok
   LeanIn.Runtime.Io.stop
   IO.println (if ok then
     "PASS transport-leanin: all bounded-body cases passed"

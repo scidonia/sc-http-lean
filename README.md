@@ -119,6 +119,9 @@ The adapter over LeanIn's TCP carrier. One exchange runs over one `LeanIn.Net.Tc
 - `TransportLeanin.ReadSignal`, in `TransportLeanin/Refinement.lean`, is the refinement seam between
   carrier observations and engine inputs and imports only the pure HTTP package.
 - The module `TransportLeanin.Pool` exposes `pooledCarrier` and `pooledPool` for the shared pool.
+  Both take a caller-supplied `LeanIn.Runtime.Io.CarrierLoop` and submit every carrier operation
+  with `Runtime.runOn` on that loop; the loop must come from `Runtime.withCarrierLoop` on the
+  calling thread, and the pool and its carriers must not outlive that continuation.
 
 ### WebSocket clients
 
@@ -205,5 +208,7 @@ the `cc`/`openssl` requirements:
 - [websocket-std](packages/websocket-std/README.md)
 
 The root package has no dependencies. The native adapters pin the shared TLS session `sc_tls` at
-`v0.6.0`; `transport-leanin` and `websocket-leanin` pin LeanIn at `v0.6.1`. The library is
-Apache-2.0; see `LICENSE` and `NOTICE`.
+`v0.6.0`; `transport-leanin` and `websocket-leanin` pin LeanIn at `v0.9.1` (`b365502`). No tracked
+source imports a `LeanIn.Net.WebSocket` module; the WebSocket clients and handshake encode through
+the core `Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP
+carrier and runtime. The library is Apache-2.0; see `LICENSE` and `NOTICE`.

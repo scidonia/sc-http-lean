@@ -24,9 +24,13 @@
   response has no HTTP body: its carrier is released through `Stream.takeover?` and
   `Takeover.close` before the head is returned.
 
-  Every carrier operation runs as `EAsync` on the caller's executor, and every exchange gets its
-  own `Controls`, so a later exchange is not bound to the stop token, read bound, or absolute
-  deadline of an earlier one.
+  Every carrier operation is submitted with `Runtime.runOn` on the caller's `CarrierLoop` and the
+  matching executor. The loop is caller-owned: it must be the loop the calling thread created with
+  `Runtime.withCarrierLoop`, and every operation must be issued from that same thread while the loop
+  is alive. An open `Connection` keeps submitting its reads, writes and close to that loop, so the
+  pool and its carriers must not outlive the `withCarrierLoop` continuation. Every exchange still
+  gets its own `Controls`, so a later exchange is not bound to the stop token, read bound, or
+  absolute deadline of an earlier one.
 
   The module is imported directly by a caller that wants pooling; it is not re-exported from the
   package root, so the one-shot `openStream` route and its documented behaviour stay the
@@ -88,17 +92,19 @@ private def exchangeProgram (limit? : Option Nat) (controls : Controls)
 `limit?`. The request uses the keep-alive rendering, so the adapter leaves a reusable carrier
 open; a response that ends the carrier is closed by the adapter at completion and reported by
 `Connection.reusable?` as the pool's veto. -/
-private def exchangeOnWithin {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+private def exchangeOnWithin {cap : Nat} (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
     (controls : IO Controls) (limit? : Option Nat) (connection : Connection)
     (request : Request) : IO (Except Error Response) := do
   let exchangeControls ← controls
-  LeanIn.Runtime.run executor (exchangeProgram limit? exchangeControls connection request)
+  LeanIn.Runtime.runOn lp executor (exchangeProgram limit? exchangeControls connection request)
 
 /-- The legacy whole-response route: assemble without a body bound. -/
-private def exchangeOn {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+private def exchangeOn {cap : Nat} (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
     (controls : IO Controls) (connection : Connection) (request : Request) :
     IO (Except Error Response) :=
-  exchangeOnWithin executor controls none connection request
+  exchangeOnWithin lp executor controls none connection request
 
 /-- Start one exchange and return its head with a pull-based piece source. The request uses the
 keep-alive rendering, so a completed response leaves the carrier for the pool's reuse decision. A
@@ -106,27 +112,28 @@ switching response has no HTTP body: its carrier is released through `Stream.tak
 `Takeover.close` before the head is returned, and the source then reports completion. A release
 failure is the stream-start failure: the carrier is left to the pool, which closes it and reports a
 close failure of its own through the pool's `onCloseFailure` hook. -/
-private def exchangeStreamOn {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+private def exchangeStreamOn {cap : Nat} (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
     (controls : IO Controls) (connection : Connection) (request : Request) :
     IO (Except Error (Http.Session.Pool.CarrierStream Error)) := do
   let exchangeControls ← controls
-  match ← LeanIn.Runtime.run executor
+  match ← LeanIn.Runtime.runOn lp executor
       (Connection.start connection request exchangeControls .keepAlive) with
   | .error error => pure (.error error)
   | .ok (.error connectionError) => pure (.error (connectionErrorToError connectionError))
   | .ok (.ok stream) => do
       let head := stream.response
       if head.status.code == 101 then do
-        match ← LeanIn.Runtime.run executor (Stream.takeover? stream) with
+        match ← LeanIn.Runtime.runOn lp executor (Stream.takeover? stream) with
         | .error error => do
-            let _ ← LeanIn.Runtime.run executor (Stream.close stream)
+            let _ ← LeanIn.Runtime.runOn lp executor (Stream.close stream)
             pure (.error error)
         | .ok none => do
-            let _ ← LeanIn.Runtime.run executor (Stream.close stream)
+            let _ ← LeanIn.Runtime.runOn lp executor (Stream.close stream)
             pure (.error (.receiveFailed
               "the switching response head had no takeover handle"))
         | .ok (some takeover) =>
-            match ← LeanIn.Runtime.run executor (Takeover.close takeover) with
+            match ← LeanIn.Runtime.runOn lp executor (Takeover.close takeover) with
             | .error error => pure (.error error)
             | .ok (some error) => pure (.error error)
             | .ok none => pure (.ok {
@@ -134,9 +141,9 @@ private def exchangeStreamOn {cap : Nat} (executor : LeanIn.Runtime.Executor cap
                 read? := pure (.ok none)
                 close := pure () })
       else do
-        let pull := LeanIn.Runtime.run executor (Stream.read? stream)
+        let pull := LeanIn.Runtime.runOn lp executor (Stream.read? stream)
         let stop := do
-          match ← LeanIn.Runtime.run executor (Stream.close stream) with
+          match ← LeanIn.Runtime.runOn lp executor (Stream.close stream) with
           | .ok () => pure ()
           | .error error => throw (IO.userError error.toString)
         pure (.ok {
@@ -144,35 +151,36 @@ private def exchangeStreamOn {cap : Nat} (executor : LeanIn.Runtime.Executor cap
           read? := pull
           close := stop })
 
-/-- The adapter operations the generic pool drives. `reusable?` lifts the carrier's query and
-returns a `Runtime.run` failure as `.error error`, never as a false answer, so the pool vetoes,
-closes and reports the diagnostic rather than merely closing. A close failure is a carrier-teardown
-diagnostic, not an exchange outcome: a pooled exchange has already returned its response or
-failure before the pool closes the carrier, so `close` reports the typed failure or the published
-close note as `some error` and a clean close as `none`, and the pool's sink decides what to do with
-it. The note is read only after a successful close, because a failed close leaves it pending and
-reports its own error. -/
+/-- The adapter operations the generic pool drives. Every operation is a `Runtime.runOn` call
+against the caller's loop and the matching executor, so it must run on the loop's thread while the
+loop is alive. `reusable?` lifts the carrier's query and returns a `Runtime.runOn` failure as
+`.error error`, never as a false answer, so the pool vetoes, closes and reports the diagnostic
+rather than merely closing. A close failure is a carrier-teardown diagnostic, not an exchange
+outcome: a pooled exchange has already returned its response or failure before the pool closes the
+carrier, so `close` reports the typed failure or the published close note as `some error` and a
+clean close as `none`, and the pool's sink decides what to do with it. The note is read only after
+a successful close, because a failed close leaves it pending and reports its own error. -/
 def pooledCarrier {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor cap)
-    (controls : IO Controls) : Http.Session.Pool.Carrier Connection Error where
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (controls : IO Controls) : Http.Session.Pool.Carrier Connection Error where
   acquire := fun request => do
     let exchangeControls ← controls
-    LeanIn.Runtime.run executor (connect config request exchangeControls)
-  exchange := fun connection request => exchangeOn executor controls connection request
+    LeanIn.Runtime.runOn lp executor (connect config request exchangeControls)
+  exchange := fun connection request => exchangeOn lp executor controls connection request
   exchangeBounded? := some fun limit connection request => do
-    match ← exchangeOnWithin executor controls (some limit) connection request with
+    match ← exchangeOnWithin lp executor controls (some limit) connection request with
     | .error error => pure (.error (.error error))
     | .ok response => pure (.ok response)
-  exchangeStream := some (exchangeStreamOn executor controls)
+  exchangeStream := some (exchangeStreamOn lp executor controls)
   reusable? := fun connection => do
-    match ← LeanIn.Runtime.run executor (Connection.reusable? connection) with
+    match ← LeanIn.Runtime.runOn lp executor (Connection.reusable? connection) with
     | .ok eligible => pure (.ok eligible)
     | .error error => pure (.error error)
   close := fun connection => do
-    match ← LeanIn.Runtime.run executor (Connection.close connection) with
+    match ← LeanIn.Runtime.runOn lp executor (Connection.close connection) with
     | .error error => pure (some error)
     | .ok (.error error) => pure (some (connectionErrorToError error))
     | .ok (.ok ()) =>
-        match ← LeanIn.Runtime.run executor (Connection.closeNote? connection) with
+        match ← LeanIn.Runtime.runOn lp executor (Connection.closeNote? connection) with
         | .error error => pure (some error)
         | .ok note => pure note
 
@@ -180,11 +188,17 @@ def pooledCarrier {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Execu
 `Http.Session.Transport` seam with `Http.Session.Pool.toTransport` and may keep the returned pool
 to invoke `Http.Session.Pool.sweep`. Acquisition expires only the origin it selects, so a
 long-lived caller should call `sweep` explicitly when it may stop acquiring an origin; the pool
-runs no timer or background task. The caller still supplies the executor and `Controls` factory
-its runtime requires. -/
+runs no timer or background task.
+
+The caller supplies a carrier loop it owns and the executor whose worker drives it. The loop must
+come from `Runtime.withCarrierLoop` on the calling thread, and every pool operation, and every
+subsequent use of a carrier the pool hands out, must be issued from that thread inside the same
+continuation. A pool or carrier that outlives the loop has no driver and its operations cannot
+complete. The caller also supplies the `Controls` factory its runtime requires. -/
 def pooledPool {cap : Nat} (poolConfig : Http.Session.Pool.Config Error) (config : Config)
-    (executor : LeanIn.Runtime.Executor cap) (controls : IO Controls) :
+    (executor : LeanIn.Runtime.Executor cap) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (controls : IO Controls) :
     IO (Http.Session.Pool Connection Error) :=
-  Http.Session.Pool.new poolConfig (pooledCarrier config executor controls)
+  Http.Session.Pool.new poolConfig (pooledCarrier config executor lp controls)
 
 end TransportLeanin

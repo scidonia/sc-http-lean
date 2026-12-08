@@ -504,33 +504,34 @@ private def describeReceiveOutcome (outcome : ReceiveOutcome) : String :=
 
 /-- Build a WebSocket client over the injected carrier: the exchange's `101` head is answered by
 `link`, and `clientFromTakeover` performs the same initialization `connect` does. -/
-private def buildInjectedClient (executor : LeanIn.Runtime.Executor 256)
+private def buildInjectedClient (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor 256)
     (controls : TransportLeanin.Controls) (link : TransportLeanin.Link) :
     IO (Except String WebSocketLeanin.Client) := do
   match injectedUpgradeRequest with
   | .error message => pure (.error s!"the injected upgrade request is invalid: {message}")
   | .ok request =>
-      match ← LeanIn.Runtime.run executor
+      match ← LeanIn.Runtime.runOn lp executor
           (TransportLeanin.InternalTesting.connectionWithLink
             ({} : TransportLeanin.Config) request link) with
       | .error error =>
           pure (.error s!"the injected connection was not built: {error}")
       | .ok connection =>
-          match ← LeanIn.Runtime.run executor
+          match ← LeanIn.Runtime.runOn lp executor
               (TransportLeanin.Connection.start connection request controls .keepAlive) with
           | .error error =>
               pure (.error s!"the injected exchange did not start: {error}")
           | .ok (.error error) =>
               pure (.error s!"the injected exchange did not start: {reprStr error}")
           | .ok (.ok stream) =>
-              match ← LeanIn.Runtime.run executor
+              match ← LeanIn.Runtime.runOn lp executor
                   (TransportLeanin.Stream.takeover? stream) with
               | .error error =>
                   pure (.error s!"the injected takeover failed: {error}")
               | .ok none =>
                   pure (.error "the 101 response did not hand over its carrier")
               | .ok (some takeover) =>
-                  match ← LeanIn.Runtime.run executor
+                  match ← LeanIn.Runtime.runOn lp executor
                       (WebSocketLeanin.InternalTesting.clientFromTakeover takeover
                         ({} : WebSocketLeanin.Config)) with
                   | .error error =>
@@ -546,6 +547,29 @@ private def advanceInjectedClock (clock : LeanIn.Runtime.HarnessClock) (instant 
   LeanIn.Runtime.HarnessClock.schedule clock instant (pure ())
   let _ ← LeanIn.Runtime.HarnessClock.advance clock
   pure ()
+
+/-- Run one injected-carrier case under a caller-owned loop. A throw from the loop entry or from
+the case body outside the body's own catches is recorded and reported under the case-specific
+`label`, so it fails a row naming the throw instead of escaping. The case bodies record a throw
+from their own direct `runOn` section in the same cell, so a direct-call throw is reported twice:
+through that case's receive-outcome row carrying the throw's message, and through this row
+reporting the recorded error. -/
+private def withDirectLoop (failures : Failures) (label : String)
+    (body : LeanIn.Runtime.Io.CarrierLoop → IO.Ref (Option IO.Error) → IO Bool) :
+    IO Bool := do
+  let directFailure ← IO.mkRef (none : Option IO.Error)
+  let loopOk ←
+    try
+      LeanIn.Runtime.withCarrierLoop fun lp => body lp directFailure
+    catch error => do
+      directFailure.set (some error)
+      pure false
+  let directOk ←
+    match ← directFailure.get with
+    | none => pure true
+    | some error => do
+        failures.that label (toString error) false
+  pure (loopOk && directOk)
 
 /-- `C1-LEANIN-STOP-RETRY`: a caller-stopped parked receive is the typed transport cancellation,
 delivers no message, and leaves the same client able to consume the queued message on a later
@@ -598,72 +622,80 @@ def leaninStopRetryCase (executor : LeanIn.Runtime.Executor 256) : IO Bool :=
         close := fun () => do
           let _ ← liftInjectedIO (closes.modify fun count => count + 1)
           pure none }
-    let outcome ← IO.mkRef (none : Option TwoReceiveResult)
-    let worker ← IO.asTask (do
-      let result ←
-        match ← buildInjectedClient executor controls link with
-        | .error message => pure (.error message)
-        | .ok client => do
-            let first ← LeanIn.Runtime.run executor
-              (WebSocketLeanin.receiveWith? client { stop := callerStop })
-            let second ← LeanIn.Runtime.run executor
-              (WebSocketLeanin.receiveWith? client { stop := retryStop })
-            pure (.ok (first, second))
-      outcome.set (some result)
-      gate.signal
-      gate.releaseGate) _root_.Task.Priority.dedicated
-    let guard ← stdDelayTask 1500 do
-      gate.signal
-      gate.releaseGate
-    let _ ← IO.wait gate.entered.result?
-    let parkedOk ← failures.that
-      "C1-LEANIN-STOP-RETRY the first receive is parked on its carrier read"
-      "the injected read was not entered before the cleanup bound"
-      (← gate.enteredOnce.get)
-    BaseIO.toIO callerStop.token.set
-    gate.releaseGate
-    let _ ← IO.wait worker
-    let guardOk ←
-      match ← IO.wait guard with
-      | .ok () => pure true
-      | .error error => do
-          failures.that "C1-LEANIN-STOP-RETRY the cleanup bound is joined"
-            (toString error) false
-    let result? ← outcome.get
-    let outcomeOk ←
-      match result? with
-      | none => do
-          failures.that "C1-LEANIN-STOP-RETRY the case completes"
-            "no receive outcome was recorded" false
-      | some (.error message) => do
-          failures.that "C1-LEANIN-STOP-RETRY the injected client is built" message false
-      | some (.ok (first, second)) => do
-          let firstOk ←
-            match first with
-            | .error error =>
-                failures.that
-                  "C1-LEANIN-STOP-RETRY the stopped receive is the typed transport cancellation"
-                  s!"got {describeReceiveOutcome first}"
-                  (error.isCancelled && error.isTransport)
-            | .ok _ =>
-                failures.that
-                  "C1-LEANIN-STOP-RETRY the stopped receive is the typed transport cancellation"
-                  s!"got {describeReceiveOutcome first}" false
-          let secondOk ←
-            match second with
-            | .ok (some (.text value)) =>
-                failures.that
-                  "C1-LEANIN-STOP-RETRY the later receive consumes what the stopped one left"
-                  s!"got {describeReceiveOutcome second}"
-                  (value == "later")
-            | _ =>
-                failures.that
-                  "C1-LEANIN-STOP-RETRY the later receive consumes what the stopped one left"
-                  s!"got {describeReceiveOutcome second}" false
-          pure (firstOk && secondOk)
-    let openOk ← failures.eq
-      "C1-LEANIN-STOP-RETRY the carrier is not closed before cleanup" 0 (← closes.get)
-    pure (parkedOk && outcomeOk && openOk && guardOk)
+    withDirectLoop failures "C1-LEANIN-STOP-RETRY the direct receive call returns a result" fun lp directFailure => do
+      let stopper ← IO.asTask do
+        try
+          let _ ← IO.wait gate.entered.result?
+          BaseIO.toIO callerStop.token.set
+        finally
+          gate.releaseGate
+      let guard ← stdDelayTask 1500 do
+        gate.signal
+        gate.releaseGate
+      let result? : TwoReceiveResult ←
+        try
+          match ← buildInjectedClient lp executor controls link with
+          | .error message => pure (.error message)
+          | .ok client => do
+              let first ← LeanIn.Runtime.runOn lp executor
+                (WebSocketLeanin.receiveWith? client { stop := callerStop })
+              let second ← LeanIn.Runtime.runOn lp executor
+                (WebSocketLeanin.receiveWith? client { stop := retryStop })
+              pure (.ok (first, second))
+        catch error => do
+          directFailure.set (some error)
+          pure (.error s!"the direct receive call threw: {error}")
+      let stopperOk ←
+        match ← IO.wait stopper with
+        | .ok () => pure true
+        | .error error => do
+            failures.that "C1-LEANIN-STOP-RETRY the caller stop is set" (toString error) false
+      let guardOk ←
+        match ← IO.wait guard with
+        | .ok () => pure true
+        | .error error => do
+            failures.that "C1-LEANIN-STOP-RETRY the cleanup bound is joined"
+              (toString error) false
+      let parkedOk ← failures.that
+        "C1-LEANIN-STOP-RETRY the first receive is parked on its carrier read"
+        "the injected read was not entered before the cleanup bound"
+        (← gate.enteredOnce.get)
+      let resultRecorded ← failures.true
+        "C1-LEANIN-STOP-RETRY the case completes with both receive outcomes"
+        (match result? with
+         | .ok _ => true
+         | .error _ => false)
+      let outcomeOk ←
+        match result? with
+        | .error message => do
+            failures.that "C1-LEANIN-STOP-RETRY the injected client is built" message false
+        | .ok (first, second) => do
+            let firstOk ←
+              match first with
+              | .error error =>
+                  failures.that
+                    "C1-LEANIN-STOP-RETRY the stopped receive is the typed transport cancellation"
+                    s!"got {describeReceiveOutcome first}"
+                    (error.isCancelled && error.isTransport)
+              | .ok _ =>
+                  failures.that
+                    "C1-LEANIN-STOP-RETRY the stopped receive is the typed transport cancellation"
+                    s!"got {describeReceiveOutcome first}" false
+            let secondOk ←
+              match second with
+              | .ok (some (.text value)) =>
+                  failures.that
+                    "C1-LEANIN-STOP-RETRY the later receive consumes what the stopped one left"
+                    s!"got {describeReceiveOutcome second}"
+                    (value == "later")
+              | _ =>
+                  failures.that
+                    "C1-LEANIN-STOP-RETRY the later receive consumes what the stopped one left"
+                    s!"got {describeReceiveOutcome second}" false
+            pure (firstOk && secondOk)
+      let openOk ← failures.eq
+        "C1-LEANIN-STOP-RETRY the carrier is not closed before cleanup" 0 (← closes.get)
+      pure (resultRecorded && parkedOk && outcomeOk && openOk && guardOk && stopperOk)
 
 /-- `C1-LEANIN-DEADLINE-RELEASE`: a receive whose caller-supplied relative budget expires while
 its payload read is parked is the typed transport deadline, delivers no message, and leaves read
@@ -720,73 +752,82 @@ def leaninDeadlineReleaseCase (executor : LeanIn.Runtime.Executor 256) : IO Bool
         close := fun () => do
           let _ ← liftInjectedIO (closes.modify fun count => count + 1)
           pure none }
-    let outcome ← IO.mkRef (none : Option TwoReceiveResult)
-    let worker ← IO.asTask (do
-      let result ←
-        match ← buildInjectedClient executor controls link with
-        | .error message => pure (.error message)
-        | .ok client => do
-            let first ← LeanIn.Runtime.run executor
-              (WebSocketLeanin.receiveWith? client
-                { stop := callerStop, readDeadline := some (Std.Time.Millisecond.Offset.ofNat 100) })
-            let second ← LeanIn.Runtime.run executor
-              (WebSocketLeanin.receiveWith? client { stop := retryStop })
-            pure (.ok (first, second))
-      outcome.set (some result)
-      gate.signal
-      gate.releaseGate) _root_.Task.Priority.dedicated
-    let guard ← stdDelayTask 1500 do
-      gate.signal
-      gate.releaseGate
-    let _ ← IO.wait gate.entered.result?
-    let parkedOk ← failures.that
-      "C1-LEANIN-DEADLINE-RELEASE the bounded receive is parked on its carrier read"
-      "the injected read was not entered before the cleanup bound"
-      (← gate.enteredOnce.get)
-    advanceInjectedClock clock 250000000
-    gate.releaseGate
-    let _ ← IO.wait worker
-    let guardOk ←
-      match ← IO.wait guard with
-      | .ok () => pure true
-      | .error error => do
-          failures.that "C1-LEANIN-DEADLINE-RELEASE the cleanup bound is joined"
-            (toString error) false
-    let result? ← outcome.get
-    let outcomeOk ←
-      match result? with
-      | none => do
-          failures.that "C1-LEANIN-DEADLINE-RELEASE the case completes"
-            "no receive outcome was recorded" false
-      | some (.error message) => do
-          failures.that "C1-LEANIN-DEADLINE-RELEASE the injected client is built" message false
-      | some (.ok (first, second)) => do
-          let firstOk ←
-            match first with
-            | .error error =>
-                failures.that
-                  "C1-LEANIN-DEADLINE-RELEASE the expired receive is the typed transport deadline"
-                  s!"got {describeReceiveOutcome first}"
-                  (error.isDeadlineExpired && error.isTransport)
-            | .ok _ =>
-                failures.that
-                  "C1-LEANIN-DEADLINE-RELEASE the expired receive is the typed transport deadline"
-                  s!"got {describeReceiveOutcome first}" false
-          let secondOk ←
-            match second with
-            | .ok (some (.text value)) =>
-                failures.that
-                  "C1-LEANIN-DEADLINE-RELEASE the later receive is admitted and consumes the queued text"
-                  s!"got {describeReceiveOutcome second}"
-                  (value == "after-deadline")
-            | _ =>
-                failures.that
-                  "C1-LEANIN-DEADLINE-RELEASE the later receive is admitted and consumes the queued text"
-                  s!"got {describeReceiveOutcome second}" false
-          pure (firstOk && secondOk)
-    let openOk ← failures.eq
-      "C1-LEANIN-DEADLINE-RELEASE the carrier is not closed before cleanup" 0 (← closes.get)
-    pure (parkedOk && outcomeOk && openOk && guardOk)
+    withDirectLoop failures "C1-LEANIN-DEADLINE-RELEASE the direct receive call returns a result" fun lp directFailure => do
+      let driver ← IO.asTask do
+        try
+          let _ ← IO.wait gate.entered.result?
+          advanceInjectedClock clock 250000000
+        finally
+          gate.releaseGate
+      let guard ← stdDelayTask 1500 do
+        gate.signal
+        gate.releaseGate
+      let result? : TwoReceiveResult ←
+        try
+          match ← buildInjectedClient lp executor controls link with
+          | .error message => pure (.error message)
+          | .ok client => do
+              let first ← LeanIn.Runtime.runOn lp executor
+                (WebSocketLeanin.receiveWith? client
+                  { stop := callerStop, readDeadline := some (Std.Time.Millisecond.Offset.ofNat 100) })
+              let second ← LeanIn.Runtime.runOn lp executor
+                (WebSocketLeanin.receiveWith? client { stop := retryStop })
+              pure (.ok (first, second))
+        catch error => do
+          directFailure.set (some error)
+          pure (.error s!"the direct receive call threw: {error}")
+      let driverOk ←
+        match ← IO.wait driver with
+        | .ok () => pure true
+        | .error error => do
+            failures.that "C1-LEANIN-DEADLINE-RELEASE the clock advance completes"
+              (toString error) false
+      let guardOk ←
+        match ← IO.wait guard with
+        | .ok () => pure true
+        | .error error => do
+            failures.that "C1-LEANIN-DEADLINE-RELEASE the cleanup bound is joined"
+              (toString error) false
+      let parkedOk ← failures.that
+        "C1-LEANIN-DEADLINE-RELEASE the bounded receive is parked on its carrier read"
+        "the injected read was not entered before the cleanup bound"
+        (← gate.enteredOnce.get)
+      let resultRecorded ← failures.true
+        "C1-LEANIN-DEADLINE-RELEASE the case completes with both receive outcomes"
+        (match result? with
+         | .ok _ => true
+         | .error _ => false)
+      let outcomeOk ←
+        match result? with
+        | .error message => do
+            failures.that "C1-LEANIN-DEADLINE-RELEASE the injected client is built" message false
+        | .ok (first, second) => do
+            let firstOk ←
+              match first with
+              | .error error =>
+                  failures.that
+                    "C1-LEANIN-DEADLINE-RELEASE the expired receive is the typed transport deadline"
+                    s!"got {describeReceiveOutcome first}"
+                    (error.isDeadlineExpired && error.isTransport)
+              | .ok _ =>
+                  failures.that
+                    "C1-LEANIN-DEADLINE-RELEASE the expired receive is the typed transport deadline"
+                    s!"got {describeReceiveOutcome first}" false
+            let secondOk ←
+              match second with
+              | .ok (some (.text value)) =>
+                  failures.that
+                    "C1-LEANIN-DEADLINE-RELEASE the later receive is admitted and consumes the queued text"
+                    s!"got {describeReceiveOutcome second}"
+                    (value == "after-deadline")
+              | _ =>
+                  failures.that
+                    "C1-LEANIN-DEADLINE-RELEASE the later receive is admitted and consumes the queued text"
+                    s!"got {describeReceiveOutcome second}" false
+            pure (firstOk && secondOk)
+      let openOk ← failures.eq
+        "C1-LEANIN-DEADLINE-RELEASE the carrier is not closed before cleanup" 0 (← closes.get)
+      pure (resultRecorded && parkedOk && outcomeOk && openOk && guardOk && driverOk)
 
 /-- `C1-LEANIN-PING-BUDGET`: a server ping answered during a bounded receive consumes that same
 receive's budget, so the receive ends as the typed transport deadline rather than delivering the
@@ -832,64 +873,75 @@ def leaninPingBudgetCase (executor : LeanIn.Runtime.Executor 256) : IO Bool :=
         close := fun () => do
           let _ ← liftInjectedIO (closes.modify fun count => count + 1)
           pure none }
-    let outcome ← IO.mkRef (none : Option SingleReceiveResult)
-    let worker ← IO.asTask (do
-      let result ←
-        match ← buildInjectedClient executor controls link with
-        | .error message => pure (.error message)
-        | .ok client =>
-            pure (.ok (← LeanIn.Runtime.run executor
-              (WebSocketLeanin.receiveWith? client
-                { stop := callerStop, readDeadline := some (Std.Time.Millisecond.Offset.ofNat 100) })))
-      outcome.set (some result)
-      gate.signal
-      gate.releaseGate) _root_.Task.Priority.dedicated
-    let guard ← stdDelayTask 1500 do
-      gate.signal
-      gate.releaseGate
-    let _ ← IO.wait gate.entered.result?
-    let pongOk ←
-      match ← pong.get with
-      | some bytes =>
-          failures.that
-            "C1-LEANIN-PING-BUDGET the answered ping is a pong frame"
-            s!"the client wrote {describeBytes bytes}"
-            (bytes.size > 0 && bytes.get! 0 == (0x8A : UInt8))
-      | none =>
-          failures.that
-            "C1-LEANIN-PING-BUDGET the answered ping is a pong frame"
-            "the client wrote no pong before the cleanup bound" false
-    advanceInjectedClock clock 250000000
-    gate.releaseGate
-    let _ ← IO.wait worker
-    let guardOk ←
-      match ← IO.wait guard with
-      | .ok () => pure true
-      | .error error => do
-          failures.that "C1-LEANIN-PING-BUDGET the cleanup bound is joined"
-            (toString error) false
-    let result? ← outcome.get
-    let outcomeOk ←
-      match result? with
-      | none => do
-          failures.that "C1-LEANIN-PING-BUDGET the case completes"
-            "no receive outcome was recorded" false
-      | some (.error message) => do
-          failures.that "C1-LEANIN-PING-BUDGET the injected client is built" message false
-      | some (.ok result) =>
-          match result with
-          | .error error =>
-              failures.that
-                "C1-LEANIN-PING-BUDGET the ping-answered receive is the typed deadline, not the next text"
-                s!"got {describeReceiveOutcome result}"
-                (error.isDeadlineExpired && error.isTransport)
-          | .ok _ =>
-              failures.that
-                "C1-LEANIN-PING-BUDGET the ping-answered receive is the typed deadline, not the next text"
-                s!"got {describeReceiveOutcome result}" false
-    let openOk ← failures.eq
-      "C1-LEANIN-PING-BUDGET the carrier is not closed before cleanup" 0 (← closes.get)
-    pure (pongOk && outcomeOk && openOk && guardOk)
+    withDirectLoop failures "C1-LEANIN-PING-BUDGET the direct receive call returns a result" fun lp directFailure => do
+      let pongAtGate ← IO.mkRef (none : Option ByteArray)
+      let driver ← IO.asTask do
+        try
+          let _ ← IO.wait gate.entered.result?
+          pongAtGate.set (← pong.get)
+          advanceInjectedClock clock 250000000
+        finally
+          gate.releaseGate
+      let guard ← stdDelayTask 1500 do
+        gate.signal
+        gate.releaseGate
+      let result? : SingleReceiveResult ←
+        try
+          match ← buildInjectedClient lp executor controls link with
+          | .error message => pure (.error message)
+          | .ok client =>
+              pure (.ok (← LeanIn.Runtime.runOn lp executor
+                (WebSocketLeanin.receiveWith? client
+                  { stop := callerStop, readDeadline := some (Std.Time.Millisecond.Offset.ofNat 100) })))
+        catch error => do
+          directFailure.set (some error)
+          pure (.error s!"the direct receive call threw: {error}")
+      let driverOk ←
+        match ← IO.wait driver with
+        | .ok () => pure true
+        | .error error => do
+            failures.that "C1-LEANIN-PING-BUDGET the pong probe and clock advance complete"
+              (toString error) false
+      let guardOk ←
+        match ← IO.wait guard with
+        | .ok () => pure true
+        | .error error => do
+            failures.that "C1-LEANIN-PING-BUDGET the cleanup bound is joined"
+              (toString error) false
+      let pongOk ←
+        match ← pongAtGate.get with
+        | some bytes =>
+            failures.that
+              "C1-LEANIN-PING-BUDGET the answered ping is a pong frame"
+              s!"the client wrote {describeBytes bytes}"
+              (bytes.size > 0 && bytes.get! 0 == (0x8A : UInt8))
+        | none =>
+            failures.that
+              "C1-LEANIN-PING-BUDGET the answered ping is a pong frame"
+              "the client wrote no pong before the cleanup bound" false
+      let resultRecorded ← failures.true
+        "C1-LEANIN-PING-BUDGET the case completes with a receive outcome"
+        (match result? with
+         | .ok _ => true
+         | .error _ => false)
+      let outcomeOk ←
+        match result? with
+        | .error message => do
+            failures.that "C1-LEANIN-PING-BUDGET the injected client is built" message false
+        | .ok result =>
+            match result with
+            | .error error =>
+                failures.that
+                  "C1-LEANIN-PING-BUDGET the ping-answered receive is the typed deadline, not the next text"
+                  s!"got {describeReceiveOutcome result}"
+                  (error.isDeadlineExpired && error.isTransport)
+            | .ok _ =>
+                failures.that
+                  "C1-LEANIN-PING-BUDGET the ping-answered receive is the typed deadline, not the next text"
+                  s!"got {describeReceiveOutcome result}" false
+      let openOk ← failures.eq
+        "C1-LEANIN-PING-BUDGET the carrier is not closed before cleanup" 0 (← closes.get)
+      pure (resultRecorded && pongOk && outcomeOk && openOk && guardOk && driverOk)
 
 /-- `C1-LEANIN-PREFETCHED-PING-BUDGET`: a ping already prefetched by the upgrade response is
 answered from the receive's budget measured at call entry, so the receive ends as the typed
@@ -935,66 +987,78 @@ def leaninPrefetchedPingBudgetCase (executor : LeanIn.Runtime.Executor 256) : IO
         close := fun () => do
           let _ ← liftInjectedIO (closes.modify fun count => count + 1)
           pure none }
-    let outcome ← IO.mkRef (none : Option SingleReceiveResult)
-    let worker ← IO.asTask (do
-      let result ←
-        match ← buildInjectedClient executor controls link with
-        | .error message => pure (.error message)
-        | .ok client =>
-            pure (.ok (← LeanIn.Runtime.run executor
-              (WebSocketLeanin.receiveWith? client
-                { stop := callerStop, readDeadline := some (Std.Time.Millisecond.Offset.ofNat 100) })))
-      outcome.set (some result)
-      gate.signal
-      gate.releaseGate) _root_.Task.Priority.dedicated
-    let guard ← stdDelayTask 1500 do
-      gate.signal
-      gate.releaseGate
-    let _ ← IO.wait gate.entered.result?
-    let pongOk ←
-      match ← pong.get with
-      | some bytes =>
-          failures.that
-            "C1-LEANIN-PREFETCHED-PING-BUDGET the answered prefetched ping is a pong frame"
-            s!"the client wrote {describeBytes bytes}"
-            (bytes.size > 0 && bytes.get! 0 == (0x8A : UInt8))
-      | none =>
-          failures.that
-            "C1-LEANIN-PREFETCHED-PING-BUDGET the answered prefetched ping is a pong frame"
-            "the client wrote no pong before the cleanup bound" false
-    advanceInjectedClock clock 250000000
-    gate.releaseGate
-    let _ ← IO.wait worker
-    let guardOk ←
-      match ← IO.wait guard with
-      | .ok () => pure true
-      | .error error => do
-          failures.that "C1-LEANIN-PREFETCHED-PING-BUDGET the cleanup bound is joined"
-            (toString error) false
-    let result? ← outcome.get
-    let outcomeOk ←
-      match result? with
-      | none => do
-          failures.that "C1-LEANIN-PREFETCHED-PING-BUDGET the case completes"
-            "no receive outcome was recorded" false
-      | some (.error message) => do
-          failures.that "C1-LEANIN-PREFETCHED-PING-BUDGET the injected client is built"
-            message false
-      | some (.ok result) =>
-          match result with
-          | .error error =>
-              failures.that
-                "C1-LEANIN-PREFETCHED-PING-BUDGET the prefetched-ping receive is the typed deadline, not the next text"
-                s!"got {describeReceiveOutcome result}"
-                (error.isDeadlineExpired && error.isTransport)
-          | .ok _ =>
-              failures.that
-                "C1-LEANIN-PREFETCHED-PING-BUDGET the prefetched-ping receive is the typed deadline, not the next text"
-                s!"got {describeReceiveOutcome result}" false
-    let openOk ← failures.eq
-      "C1-LEANIN-PREFETCHED-PING-BUDGET the carrier is not closed before cleanup"
-      0 (← closes.get)
-    pure (pongOk && outcomeOk && openOk && guardOk)
+    withDirectLoop failures "C1-LEANIN-PREFETCHED-PING-BUDGET the direct receive call returns a result" fun lp directFailure => do
+      let pongAtGate ← IO.mkRef (none : Option ByteArray)
+      let driver ← IO.asTask do
+        try
+          let _ ← IO.wait gate.entered.result?
+          pongAtGate.set (← pong.get)
+          advanceInjectedClock clock 250000000
+        finally
+          gate.releaseGate
+      let guard ← stdDelayTask 1500 do
+        gate.signal
+        gate.releaseGate
+      let result? : SingleReceiveResult ←
+        try
+          match ← buildInjectedClient lp executor controls link with
+          | .error message => pure (.error message)
+          | .ok client =>
+              pure (.ok (← LeanIn.Runtime.runOn lp executor
+                (WebSocketLeanin.receiveWith? client
+                  { stop := callerStop, readDeadline := some (Std.Time.Millisecond.Offset.ofNat 100) })))
+        catch error => do
+          directFailure.set (some error)
+          pure (.error s!"the direct receive call threw: {error}")
+      let driverOk ←
+        match ← IO.wait driver with
+        | .ok () => pure true
+        | .error error => do
+            failures.that
+              "C1-LEANIN-PREFETCHED-PING-BUDGET the pong probe and clock advance complete"
+              (toString error) false
+      let guardOk ←
+        match ← IO.wait guard with
+        | .ok () => pure true
+        | .error error => do
+            failures.that "C1-LEANIN-PREFETCHED-PING-BUDGET the cleanup bound is joined"
+              (toString error) false
+      let pongOk ←
+        match ← pongAtGate.get with
+        | some bytes =>
+            failures.that
+              "C1-LEANIN-PREFETCHED-PING-BUDGET the answered prefetched ping is a pong frame"
+              s!"the client wrote {describeBytes bytes}"
+              (bytes.size > 0 && bytes.get! 0 == (0x8A : UInt8))
+        | none =>
+            failures.that
+              "C1-LEANIN-PREFETCHED-PING-BUDGET the answered prefetched ping is a pong frame"
+              "the client wrote no pong before the cleanup bound" false
+      let resultRecorded ← failures.true
+        "C1-LEANIN-PREFETCHED-PING-BUDGET the case completes with a receive outcome"
+        (match result? with
+         | .ok _ => true
+         | .error _ => false)
+      let outcomeOk ←
+        match result? with
+        | .error message => do
+            failures.that "C1-LEANIN-PREFETCHED-PING-BUDGET the injected client is built"
+              message false
+        | .ok result =>
+            match result with
+            | .error error =>
+                failures.that
+                  "C1-LEANIN-PREFETCHED-PING-BUDGET the prefetched-ping receive is the typed deadline, not the next text"
+                  s!"got {describeReceiveOutcome result}"
+                  (error.isDeadlineExpired && error.isTransport)
+            | .ok _ =>
+                failures.that
+                  "C1-LEANIN-PREFETCHED-PING-BUDGET the prefetched-ping receive is the typed deadline, not the next text"
+                  s!"got {describeReceiveOutcome result}" false
+      let openOk ← failures.eq
+        "C1-LEANIN-PREFETCHED-PING-BUDGET the carrier is not closed before cleanup"
+        0 (← closes.get)
+      pure (resultRecorded && pongOk && outcomeOk && openOk && guardOk && driverOk)
 
 /-! ## The client-initiated close case -/
 
@@ -1006,62 +1070,88 @@ def closeCase (executor : LeanIn.Runtime.Executor 256) : IO Bool :=
   runCase "websocket-close" fun failures => do
     let handshakeOk ← withPeer "close-barrier" fun peer => do
       let completed ← IO.mkRef (none : Option (Except WebSocketLeanin.Error Unit))
+      let lines ← IO.mkRef (#[] : Array String)
+      let pendingAtWithhold ← IO.mkRef false
+      let observer ← IO.asTask do
+        try
+          let push : String → IO Unit := fun line =>
+            lines.modify fun seen => seen.push line
+          push (← peer.nextLine)
+          push (← peer.nextLine)
+          push (← peer.nextLine)
+          push (← peer.nextLine)
+          push (← peer.nextLine)
+          pendingAtWithhold.set (← completed.get).isNone
+        finally
+          peer.release
       let worker ← IO.asTask (do
         let outcome ←
           try
-            let hooks ← LeanIn.Runtime.Hooks.new
-            let clock := LeanIn.Runtime.Clock.live hooks
-            let controls ← TransportLeanin.Controls.withoutStop hooks clock
-            LeanIn.Runtime.run executor (show WebSocketLeanin.EA Unit from do
-              let client ← WebSocketLeanin.connect {}
-                s!"ws://127.0.0.1:{peer.port}/close-barrier" controls
-              WebSocketLeanin.close client)
-          catch error => pure (.error (.protocol s!"the close worker threw: {error}"))
-        completed.set (some outcome)) _root_.Task.Priority.dedicated
-      let headLine ← peer.nextLine
+            LeanIn.Runtime.withCarrierLoop fun lp => do
+              let hooks ← LeanIn.Runtime.Hooks.new
+              let clock := LeanIn.Runtime.Clock.live hooks
+              let controls ← TransportLeanin.Controls.withoutStop hooks clock
+              let result : Except WebSocketLeanin.Error Unit ←
+                try
+                  LeanIn.Runtime.runOn lp executor (show WebSocketLeanin.EA Unit from do
+                    let client ← WebSocketLeanin.connect {}
+                      s!"ws://127.0.0.1:{peer.port}/close-barrier" controls
+                    WebSocketLeanin.close client)
+                catch error => pure (.error (.protocol s!"the close worker threw: {error}"))
+              completed.set (some result)
+              pure result
+          catch error => do
+            let result : Except WebSocketLeanin.Error Unit :=
+              .error (.protocol s!"the close worker threw: {error}")
+            completed.set (some result)
+            pure result
+        pure outcome) _root_.Task.Priority.dedicated
+      let observerOk ←
+        match ← IO.wait observer with
+        | .ok () => pure true
+        | .error error => do
+            failures.that "W4-11: the close observer completes" (toString error) false
+      let _ ← IO.wait worker
+      let seen ← lines.get
+      let headLine := seen.getD 0 ""
       let headOk ← failures.that "W4-11: the client opens a websocket upgrade"
         s!"the peer printed {reprStr headLine} instead of a request head"
         (headLine.startsWith "HEAD ")
-      let upgraded ← peer.nextLine
+      let upgraded := seen.getD 1 ""
       let upgradedOk ← failures.eq "W4-11: the upgrade completes" "UPGRADED" upgraded
-      let closeLine ← peer.nextLine
+      let closeLine := seen.getD 2 ""
       let closeOk ← failures.that
         "W4-11: the client sends a masked close with code 1000"
         s!"the peer printed {reprStr closeLine} instead of the masked close"
         (closeLine == "CLOSE 2 1000")
-      let withholding ← peer.nextLine
+      let withholding := seen.getD 3 ""
       let withholdingOk ← failures.eq
         "W4-11: the peer records the close before it answers" "WITHHOLDING" withholding
-      let held ← peer.nextLine
-      let pending? ← completed.get
+      let held := seen.getD 4 ""
+      let pending := ← pendingAtWithhold.get
       let heldOk ← failures.that
         "W4-11: close remains pending while the peer withholds its close"
         (if held != "PONG" then
            s!"the peer observed `{held}` before it sent its close"
-         else match pending? with
-           | some _ => "the close returned before the peer's close frame"
-           | none => "the close returned without the peer's close frame")
-        (held == "PONG" && pending?.isNone)
-      peer.release
-      let _ ←
-        try IO.wait worker
-        catch error => pure (.error error)
-      let outcome? ← completed.get
+         else
+           "the close returned before the peer's close frame")
+        (held == "PONG" && pending)
       let outcomeOk ←
-        match outcome? with
+        match ← completed.get with
+        | none => do
+            failures.that
+              "W4-11: the close completes after the peer's close"
+              "the close did not return" false
         | some (.ok ()) => pure true
         | some (.error error) => do
             failures.that
               "W4-11: the close completes after the peer's close"
               (WebSocketLeanin.Error.toString error) false
-        | none => do
-            failures.that
-              "W4-11: the close completes after the peer's close"
-              "the close did not return" false
       let closedLine ← peer.nextLine
       let closedOk ← failures.eq
         "W4-11: the peer observes the carrier close after its own close" "CLOSED" closedLine
-      pure (headOk && upgradedOk && closeOk && withholdingOk && heldOk && outcomeOk && closedOk)
+      pure (headOk && upgradedOk && closeOk && withholdingOk && heldOk && outcomeOk
+        && closedOk && observerOk)
     let busyOk ← stdBusyNoConversionCase
     let closedSendOk ← stdClosedNoConversionCase
     let stopRetryOk ← leaninStopRetryCase executor
@@ -1198,116 +1288,117 @@ peer's fixed 200 body drains to completion, and the carrier reports itself reusa
 close releases it. -/
 def leaninUpgradeCase (executor : LeanIn.Runtime.Executor 256) : IO Bool :=
   runCase "websocket-leanin-upgrade" fun failures => do
-    withPeer "http-keepalive" fun peer => do
-      let upgrade ←
-        match Header.of? "Upgrade" "websocket" with
-        | .ok header => pure header
-        | .error error =>
-            throw (IO.userError s!"the Upgrade header is invalid: {reprStr error}")
-      let request : Request := {
-        method := .get
-        url := {
-          scheme := "http"
-          host := "127.0.0.1"
-          port := some peer.port
-          path := "/upgrade" }
-        headers := #[upgrade] }
-      let hooks ← LeanIn.Runtime.Hooks.new
-      let clock := LeanIn.Runtime.Clock.live hooks
-      let controls ← TransportLeanin.Controls.withoutStop hooks clock
-      match ← LeanIn.Runtime.run executor
-          (TransportLeanin.connect ({} : TransportLeanin.Config) request controls) with
-      | .error error => do
-          failures.that
-            "W4-04: the leanin carrier opens for an Upgrade request"
-            (TransportLeanin.Error.toString error) false
-      | .ok connection => do
-          match ← LeanIn.Runtime.run executor
-              (TransportLeanin.Connection.start connection request controls .keepAlive) with
-          | .error error => do
-              failures.that
-                "W4-04: the leanin carrier starts the Upgrade request"
-                (TransportLeanin.Error.toString error) false
-          | .ok (.error error) => do
-              failures.that
-                "W4-04: the leanin carrier starts the Upgrade request"
-                (TransportLeanin.ConnectionError.toString error) false
-          | .ok (.ok stream) => do
-              let mut body : ByteArray := ByteArray.empty
-              let mut completed := false
-              let mut failed : Option String := none
-              let mut reading := true
-              while reading do
-                match ← LeanIn.Runtime.run executor
-                    (TransportLeanin.Stream.read? stream) with
-                | .error error => do
-                    failed := some (TransportLeanin.Error.toString error)
-                    reading := false
-                | .ok (some (.data bytes)) => body := body ++ bytes
-                | .ok (some (.trailers _)) => pure ()
-                | .ok none => do
-                    completed := true
-                    reading := false
-              let headLine ← peer.nextLine
-              let headOk ←
-                if !headLine.startsWith "HEAD " then
-                  failures.that "W4-04: the leanin peer observes the request head"
-                    s!"the peer printed {reprStr headLine} instead of a HEAD row" false
-                else
-                  match decodeHex (headLine.drop 5).toString with
+    withPeer "http-keepalive" fun peer =>
+      LeanIn.Runtime.withCarrierLoop fun lp => do
+        let upgrade ←
+          match Header.of? "Upgrade" "websocket" with
+          | .ok header => pure header
+          | .error error =>
+              throw (IO.userError s!"the Upgrade header is invalid: {reprStr error}")
+        let request : Request := {
+          method := .get
+          url := {
+            scheme := "http"
+            host := "127.0.0.1"
+            port := some peer.port
+            path := "/upgrade" }
+          headers := #[upgrade] }
+        let hooks ← LeanIn.Runtime.Hooks.new
+        let clock := LeanIn.Runtime.Clock.live hooks
+        let controls ← TransportLeanin.Controls.withoutStop hooks clock
+        match ← LeanIn.Runtime.runOn lp executor
+            (TransportLeanin.connect ({} : TransportLeanin.Config) request controls) with
+        | .error error => do
+            failures.that
+              "W4-04: the leanin carrier opens for an Upgrade request"
+              (TransportLeanin.Error.toString error) false
+        | .ok connection => do
+            match ← LeanIn.Runtime.runOn lp executor
+                (TransportLeanin.Connection.start connection request controls .keepAlive) with
+            | .error error => do
+                failures.that
+                  "W4-04: the leanin carrier starts the Upgrade request"
+                  (TransportLeanin.Error.toString error) false
+            | .ok (.error error) => do
+                failures.that
+                  "W4-04: the leanin carrier starts the Upgrade request"
+                  (TransportLeanin.ConnectionError.toString error) false
+            | .ok (.ok stream) => do
+                let mut body : ByteArray := ByteArray.empty
+                let mut completed := false
+                let mut failed : Option String := none
+                let mut reading := true
+                while reading do
+                  match ← LeanIn.Runtime.runOn lp executor
+                      (TransportLeanin.Stream.read? stream) with
+                  | .error error => do
+                      failed := some (TransportLeanin.Error.toString error)
+                      reading := false
+                  | .ok (some (.data bytes)) => body := body ++ bytes
+                  | .ok (some (.trailers _)) => pure ()
+                  | .ok none => do
+                      completed := true
+                      reading := false
+                let headLine ← peer.nextLine
+                let headOk ←
+                  if !headLine.startsWith "HEAD " then
+                    failures.that "W4-04: the leanin peer observes the request head"
+                      s!"the peer printed {reprStr headLine} instead of a HEAD row" false
+                  else
+                    match decodeHex (headLine.drop 5).toString with
+                    | none => do
+                        failures.that "W4-04: the leanin peer observes the request head"
+                          "the HEAD row is not hexadecimal" false
+                    | some head => do
+                        let a ← failures.eq
+                          "W4-04: the leanin upgrade head carries exactly one generated Connection field"
+                          ["Upgrade"] (headFieldValues head "connection")
+                        let b ← failures.eq
+                          "W4-04: the leanin upgrade head names the websocket Upgrade field"
+                          ["websocket"] (headFieldValues head "upgrade")
+                        pure (a && b)
+                let drainedOk ←
+                  match failed with
+                  | some message => do
+                      failures.that "W4-04: the leanin keep-alive response drains" message false
                   | none => do
-                      failures.that "W4-04: the leanin peer observes the request head"
-                        "the HEAD row is not hexadecimal" false
-                  | some head => do
                       let a ← failures.eq
-                        "W4-04: the leanin upgrade head carries exactly one generated Connection field"
-                        ["Upgrade"] (headFieldValues head "connection")
-                      let b ← failures.eq
-                        "W4-04: the leanin upgrade head names the websocket Upgrade field"
-                        ["websocket"] (headFieldValues head "upgrade")
-                      pure (a && b)
-              let drainedOk ←
-                match failed with
-                | some message => do
-                    failures.that "W4-04: the leanin keep-alive response drains" message false
-                | none => do
-                    let a ← failures.eq
-                      "W4-04: the leanin response status is 200" 200
-                      stream.response.status.code
-                    let b ← failures.eqBytes
-                      "W4-04: the leanin response body is the fixed `ok`" "ok".toUTF8 body
-                    let c ← failures.true "W4-04: the leanin response completes" completed
-                    pure (a && b && c)
-              let reusable? ← LeanIn.Runtime.run executor
-                (TransportLeanin.Connection.reusable? connection)
-              let reusableOk ←
-                match reusable? with
-                | .error error => do
-                    failures.that
-                      "W4-04: the leanin keep-alive carrier stays reusable after the 200 response"
-                      (TransportLeanin.Error.toString error) false
-                | .ok reusable =>
-                    failures.true
-                      "W4-04: the leanin keep-alive carrier stays reusable after the 200 response"
-                      reusable
-              let closed? ← LeanIn.Runtime.run executor
-                (TransportLeanin.Connection.close connection)
-              let closeOk ←
-                match closed? with
-                | .error error => do
-                    failures.that
-                      "W4-04: the leanin carrier closes without an error"
-                      (TransportLeanin.Error.toString error) false
-                | .ok (.error error) => do
-                    failures.that
-                      "W4-04: the leanin carrier closes without an error"
-                      (TransportLeanin.ConnectionError.toString error) false
-                | .ok (.ok ()) => pure true
-              let closedLine ← peer.nextLine
-              let closedOk ← failures.eq
-                "W4-04: the leanin peer observes the carrier close after the exchange"
-                "CLOSED" closedLine
-              pure (headOk && drainedOk && reusableOk && closeOk && closedOk)
+                        "W4-04: the leanin response status is 200" 200
+                        stream.response.status.code
+                      let b ← failures.eqBytes
+                        "W4-04: the leanin response body is the fixed `ok`" "ok".toUTF8 body
+                      let c ← failures.true "W4-04: the leanin response completes" completed
+                      pure (a && b && c)
+                let reusable? ← LeanIn.Runtime.runOn lp executor
+                  (TransportLeanin.Connection.reusable? connection)
+                let reusableOk ←
+                  match reusable? with
+                  | .error error => do
+                      failures.that
+                        "W4-04: the leanin keep-alive carrier stays reusable after the 200 response"
+                        (TransportLeanin.Error.toString error) false
+                  | .ok reusable =>
+                      failures.true
+                        "W4-04: the leanin keep-alive carrier stays reusable after the 200 response"
+                        reusable
+                let closed? ← LeanIn.Runtime.runOn lp executor
+                  (TransportLeanin.Connection.close connection)
+                let closeOk ←
+                  match closed? with
+                  | .error error => do
+                      failures.that
+                        "W4-04: the leanin carrier closes without an error"
+                        (TransportLeanin.Error.toString error) false
+                  | .ok (.error error) => do
+                      failures.that
+                        "W4-04: the leanin carrier closes without an error"
+                        (TransportLeanin.ConnectionError.toString error) false
+                  | .ok (.ok ()) => pure true
+                let closedLine ← peer.nextLine
+                let closedOk ← failures.eq
+                  "W4-04: the leanin peer observes the carrier close after the exchange"
+                  "CLOSED" closedLine
+                pure (headOk && drainedOk && reusableOk && closeOk && closedOk)
 
 /-! ## The `WebSocketStd` client lane -/
 

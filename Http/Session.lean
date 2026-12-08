@@ -987,12 +987,14 @@ exception raised inside the run, including one a hook raises, is raised inside t
 lift receives, so the caller sees whatever its runner makes of a raised `IO` action; it is never
 converted to a typed `Failure`.
 
-This bridge does not promise that no executor is captured beneath a session. An `IO` transport or
-`Pool.Carrier` is built by an adapter, and an adapter may hold the executor its own carrier
-operations run on: the out-of-package `TransportLeanin.pooledCarrier` does exactly that, so a
-session carrying it keeps that capture under `runIO` as under `run`. Only the adapter's own
-interface decides otherwise; the pool and session structures themselves retain nothing from
-`lift`. -/
+This bridge does not promise that no runtime state is retained beneath a session. An `IO` transport
+or `Pool.Carrier` is built by an adapter and may depend on runtime resources its caller supplies:
+the out-of-package `TransportLeanin.pooledCarrier` takes a `LeanIn.Runtime.Io.CarrierLoop` and
+submits every carrier operation with `Runtime.runOn` on that loop. The loop comes from
+`Runtime.withCarrierLoop` on the calling thread; the pool is created and used on that thread inside
+the same continuation, and a pool or carrier that outlives the loop has no driver. Only the
+adapter's own interface decides these resources; the pool and session structures themselves retain
+nothing from `lift`. -/
 def runIO {m : Type → Type} (lift : {α : Type} → IO α → m α)
     (session : Session Error) (request : Request) :
     m (Except (Failure Error) Response) :=

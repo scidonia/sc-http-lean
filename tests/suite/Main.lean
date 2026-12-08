@@ -397,54 +397,60 @@ def runPoolStreamGapCase : IO UInt32 := do
   pure result
 
 /-- One fresh LeanIn pooled transport. The caller's hooks and clock are created with the pool,
-and the `Controls` factory supplies each exchange its own stop token. -/
-private def makeLeaninTransport (executor : LeanIn.Runtime.Executor 256) :
+and the `Controls` factory supplies each exchange its own stop token. The transport submits on the
+caller's carrier loop, so it must be created and used from the loop's thread inside the
+`withCarrierLoop` that produced `lp`. -/
+private def makeLeaninTransport (executor : LeanIn.Runtime.Executor 256)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) :
     IO (Http.Session.Transport TransportLeanin.Error) := do
   let hooks ← LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live hooks
   let controls : IO TransportLeanin.Controls := TransportLeanin.Controls.withoutStop hooks clock
   let pool ← TransportLeanin.pooledPool { maxIdlePerOrigin := 1 }
-    { connectTimeout := Std.Time.Millisecond.Offset.ofNat 3600000 } executor controls
+    { connectTimeout := Std.Time.Millisecond.Offset.ofNat 3600000 } executor lp controls
   pure (Http.Session.Pool.toTransport pool)
 
-/-- The declared capability gap for `POOL5` on the LeanIn route. Two independent IO callers each
-entering `TransportLeanin`'s `Runtime.run` on the same captured executor are unsupported:
-`Runtime.run` takes over the single-carrier loop and the executor has one driver flag, producing
-the observed libuv assertion before any peer event. `LeanIn.Runtime.runCarriers` can drive one
-rooted computation, so the missing capability is a supported off-carrier per-call submit-and-await
-API for independent IO callers on one executor. The sequential LeanIn cases and `POOL5-std`
-stay asserted. Upstream: scidonia/leanin#58. -/
+/-- The declared capability gap for `POOL5` on the LeanIn route. A pooled LeanIn transport
+submits every carrier operation with `Runtime.runOn` on one caller-owned `CarrierLoop`, and
+`runOn` must be called from the thread that owns the loop; the loop is driven only while that
+thread is inside its `withCarrierLoop` continuation. Two independent IO callers therefore cannot
+each await a pooled exchange on one loop, because neither may drive the other's loop. The missing
+capability is a supported off-carrier per-call submit-and-await API for independent IO callers on
+one loop. The sequential LeanIn cases and `POOL5-std` stay asserted. -/
 private def leaninConcurrencyGap : String :=
-  "two independent IO callers each entering TransportLeanin's Runtime.run on the same captured " ++
-    "executor are unsupported: Runtime.run takes over the single-carrier loop and the executor " ++
-    "has one driver flag, producing the observed libuv assertion before any peer event; " ++
-    "LeanIn.Runtime.runCarriers can drive one rooted computation, so the missing capability is " ++
-    "a supported off-carrier per-call submit-and-await API for independent IO callers on one " ++
-    "executor (upstream: scidonia/leanin#58)"
+  "two independent IO callers each awaiting a pooled exchange on one caller-owned CarrierLoop " ++
+    "are unsupported: TransportLeanin submits with Runtime.runOn, which must be called from the " ++
+    "thread that owns the loop, and the loop is driven only while that thread is inside its " ++
+    "withCarrierLoop continuation, so no independent caller may drive it; the missing capability " ++
+    "is a supported off-carrier per-call submit-and-await API for independent IO callers on one " ++
+    "loop"
 
 /-- A fresh LeanIn pooled streaming lane over one pool, with the hooks, clock, and per-exchange
 stop tokens the buffered route uses, so its streamed and buffered operations share the idle
-bucket. -/
-private def leaninStreamLane (executor : LeanIn.Runtime.Executor 256) :
+bucket. The lane submits on `lp`, so it must be built and used on the loop's thread. -/
+private def leaninStreamLane (executor : LeanIn.Runtime.Executor 256)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) :
     IO (SuitePool.StreamLane TransportLeanin.Error) :=
-  SuitePool.makeLeanInStreamLane executor
+  SuitePool.makeLeanInStreamLane lp executor
 
-private def leaninPoolRoutes (executor : LeanIn.Runtime.Executor 256) :
+private def leaninPoolRoutes (executor : LeanIn.Runtime.Executor 256)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) :
     SuitePool.Routes TransportLeanin.Error where
   label := "leanin"
-  make := makeLeaninTransport executor
+  make := makeLeaninTransport executor lp
   wireFailure? := fun error =>
     match error with
     | .protocolFailed (.wire wire) => some wire
     | _ => none
-  stream? := some (leaninStreamLane executor)
+  stream? := some (leaninStreamLane executor lp)
   concurrentGap := some leaninConcurrencyGap
 
-private def leaninVetoRoutes (executor : LeanIn.Runtime.Executor 256) :
+private def leaninVetoRoutes (executor : LeanIn.Runtime.Executor 256)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) :
     SuitePool.VetoRoutes TransportLeanin.Error where
   label := "leanin"
   makeFake := makeFakeLane
-  makeNative := makeLeaninTransport executor
+  makeNative := makeLeaninTransport executor lp
 
 def loadFixtures (fixturesDir : System.FilePath) : IO SuiteEngine.Fixtures := do
   let fixed ← SuitePeer.readResponse fixturesDir "fixed.http"
@@ -519,9 +525,11 @@ def runAll : IO Bool := do
     ok := (← SuitePool.runPool2n exchangeThrowLane probeThrowLane releaseThrowLane) && ok
     ok := (← SuiteMain.runPool4) && ok
     ok := (← SuitePool.run stdPoolRoutes stdVetoRoutes) && ok
-    ok := (← SuitePool.run (leaninPoolRoutes executor) (leaninVetoRoutes executor)) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp =>
+      SuitePool.run (leaninPoolRoutes executor lp) (leaninVetoRoutes executor lp)) && ok
     ok := (← SuitePool.runStream stdPoolRoutes) && ok
-    ok := (← SuitePool.runStream (leaninPoolRoutes executor)) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp =>
+      SuitePool.runStream (leaninPoolRoutes executor lp)) && ok
     ok := (← SuitePool.runFakeStreamCases) && ok
     ok := (← SuitePool.w3NoReuseCase) && ok
     ok := (← SuiteWebSocket.run executor) && ok
