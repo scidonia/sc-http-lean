@@ -27,6 +27,16 @@
   status code outside 100 through 999, and a reason phrase carrying a line feed are typed refusals
   with valid controls.
 
+  A parsed request head's framing fields are checked through the public
+  `Http.H1.requestBodyFraming` before any body byte is read: a request accepts exactly the single
+  `chunked` coding, while `identity, chunked`, a `chunked` that is not the final coding,
+  `Content-Length` together with `Transfer-Encoding`, a duplicate or non-decimal
+  `Content-Length`, and an unsupported coding are typed refusals. Public
+  `Http.H1.readRequestBody` then binds the exact declared or decoded body bytes, the trailer
+  fields, and the bytes beyond the body that belong to the next request; a truncated body and a
+  malformed chunk-size line are refused rather than returned short or completed. Every refusal is
+  paired, in this same run, with a valid input that exercises the same detector.
+
   The adapter composes scheme and authority separately from the raw origin-form target: the
   composed `Url`'s path and query reconstruct the head's target exactly, and the shared absolute
   `Url` still models that composition. A test-only adapter supplies a context value and a handler
@@ -564,6 +574,254 @@ def checkTargetWithoutQuery : IO Bool := do
       head.target composed.path
     pure (a && b)
 
+/-! ## C2: request framing and body consumption through the public H1 core -/
+
+/-- One framing decision, compared by constructor and payload. A fixture head that does not parse
+is reported as a failed check rather than silently skipped, and the failure names whether the
+framing or the refusal was expected. -/
+def checkFraming (label : String) (vector : ByteArray)
+    (expected : Except Http.Wire.WireError Http.Wire.RequestFraming) : IO Bool :=
+  match parseRequestHead defaultLimits vector with
+  | .error error => do
+    reportFailure s!"{label}: the fixture request head parses"
+      s!"got the refusal {repr error}"
+    pure false
+  | .ok (head, _) =>
+    match expected, requestBodyFraming head with
+    | .ok expectedFraming, .ok actualFraming => checkEq label expectedFraming actualFraming
+    | .error expectedError, .error actualError => checkEq label expectedError actualError
+    | .ok expectedFraming, .error actualError => do
+      reportFailure label
+        s!"expected the framing {repr expectedFraming}, got the refusal {repr actualError}"
+      pure false
+    | .error expectedError, .ok actualFraming => do
+      reportFailure label
+        s!"expected the refusal {repr expectedError}, got the framing {repr actualFraming}"
+      pure false
+
+/-- The framing decision one already-parsed head selected, or a failed check naming the refusal
+the head produced instead. -/
+def checkParsedFraming (label : String) (head : RequestHead)
+    (expected : Http.Wire.RequestFraming) : IO Bool :=
+  match requestBodyFraming head with
+  | .ok actual => checkEq label expected actual
+  | .error error => do
+    reportFailure label s!"expected the framing {repr expected}, got the refusal {repr error}"
+    pure false
+
+/-- One body read that must be refused with the constructor and payload that carry the contract. -/
+def checkBodyRefusal (label : String) (expected : Http.Wire.WireError)
+    (vector : ByteArray) : IO Bool :=
+  match parseRequestHead defaultLimits vector with
+  | .error error => do
+    reportFailure label s!"the fixture request head did not parse: {repr error}"
+    pure false
+  | .ok (head, rest) =>
+    match readRequestBody defaultLimits head rest with
+    | .error error => checkEq label expected error
+    | .ok (body, trailers, remaining) => do
+      reportFailure label
+        (s!"expected the refusal {repr expected}, but the read completed with the body "
+          ++ s!"{describeBytes body}, {trailers.size} trailer fields, and "
+          ++ s!"{describeBytes remaining} beyond it")
+      pure false
+
+/-- A valid control's completed body read, compared as one outcome: exact body bytes, exact
+trailer fields, and exact bytes beyond the body. -/
+def checkBodyControl (label : String) (expectedBody : ByteArray)
+    (expectedTrailers : Array (String × String)) (expectedRest : ByteArray)
+    (vector : ByteArray) : IO Bool :=
+  match parseRequestHead defaultLimits vector with
+  | .error error => do
+    reportFailure label s!"the fixture request head did not parse: {repr error}"
+    pure false
+  | .ok (head, rest) =>
+    match readRequestBody defaultLimits head rest with
+    | .error error => do
+      reportFailure label s!"expected a completed body, got the refusal {repr error}"
+      pure false
+    | .ok (body, trailers, remaining) =>
+      if expectedBody == body && expectedTrailers == headerPairs trailers
+          && expectedRest == remaining then do
+        IO.println s!"PASS {label}"
+        pure true
+      else do
+        reportFailure label
+          (s!"expected the body {describeBytes expectedBody}, the trailers "
+            ++ s!"{repr expectedTrailers}, and {describeBytes expectedRest} beyond it, "
+            ++ s!"but the read returned the body {describeBytes body}, the trailers "
+            ++ s!"{repr (headerPairs trailers)}, and {describeBytes remaining} beyond it")
+        pure false
+
+/-- C2a: a fixed-length body whose declared bytes are followed by the next request's first
+bytes. The head is parsed, the framing is validated, and the public read must return exactly the
+declared body, no trailers, and the remainder. -/
+def c2FixedRequest : ByteArray :=
+  headOf "POST /alpha HTTP/1.1" "Host: api.example\r\nContent-Length: 5" ++ utf8 "alphaNEXT"
+
+def checkFixedLengthBody : IO Bool := do
+  match parseRequestHead defaultLimits c2FixedRequest with
+  | .error error => do
+    reportFailure "C2a: a request with a fixed five-octet body and a following request parses"
+      s!"got the refusal {repr error}"
+    pure false
+  | .ok (head, rest) => do
+    let a ← checkParsedFraming
+      "C2a: the lone Content-Length selects its exact fixed framing" head (.fixed 5)
+    match readRequestBody defaultLimits head rest with
+    | .error error => do
+      reportFailure "C2a: the declared five body bytes are read"
+        s!"got the refusal {repr error}"
+      pure false
+    | .ok (body, trailers, remaining) => do
+      let b ← checkEqBytes
+        "C2a: the fixed-length body is exactly its five declared bytes" (utf8 "alpha") body
+      let c ← checkEq "C2a: a fixed-length body carries no trailer fields"
+        (#[] : Array (String × String)) (headerPairs trailers)
+      let d ← checkEqBytes
+        "C2a: the bytes after the fixed-length body are the next request's" (utf8 "NEXT")
+        remaining
+      pure (a && b && c && d)
+
+/-- C2b: a chunked body with two data chunks, a terminal chunk, and a trailer field, followed by
+the next request's first bytes. -/
+def c2ChunkedRequest : ByteArray :=
+  headOf "POST /chunked HTTP/1.1" "Host: api.example\r\nTransfer-Encoding: chunked"
+    ++ utf8 "3\r\nalp\r\n2\r\nha\r\n0\r\nX-Checksum: yes\r\n\r\nNEXT"
+
+def checkChunkedBody : IO Bool := do
+  match parseRequestHead defaultLimits c2ChunkedRequest with
+  | .error error => do
+    reportFailure "C2b: a request with a chunked body, trailers, and a following request parses"
+      s!"got the refusal {repr error}"
+    pure false
+  | .ok (head, rest) => do
+    let a ← checkParsedFraming
+      "C2b: the lone chunked coding selects chunked framing" head .chunked
+    match readRequestBody defaultLimits head rest with
+    | .error error => do
+      reportFailure "C2b: the chunked body is decoded whole"
+        s!"got the refusal {repr error}"
+      pure false
+    | .ok (body, trailers, remaining) => do
+      let b ← checkEqBytes
+        "C2b: the decoded chunked body is exactly the concatenated chunk data"
+        (utf8 "alpha") body
+      let c ← checkEq "C2b: the decoded trailer section is exactly the declared trailer"
+        (#[("X-Checksum", "yes")] : Array (String × String)) (headerPairs trailers)
+      let d ← checkEqBytes
+        "C2b: the bytes after the terminal chunk are the next request's" (utf8 "NEXT")
+        remaining
+      pure (a && b && c && d)
+
+/-- C2c: the valid framing controls and the contradictory or invalid framing fields, each
+asserted by its parsed framing decision rather than by the header tokens it carries. -/
+def checkFramingRefusals : IO Bool := do
+  let fixedControl ← checkFraming
+    "C2c: a lone Content-Length selects its fixed framing"
+    (headOf "POST /cl HTTP/1.1" "Host: api.example\r\nContent-Length: 5")
+    (.ok (.fixed 5))
+  let chunkedControl ← checkFraming
+    "C2c: a lone chunked coding selects chunked framing"
+    (headOf "POST /te HTTP/1.1" "Host: api.example\r\nTransfer-Encoding: chunked")
+    (.ok .chunked)
+  let conflicting ← checkFraming
+    "C2c: Content-Length together with Transfer-Encoding is refused as conflicting framing"
+    (headOf "POST /both HTTP/1.1"
+      "Host: api.example\r\nContent-Length: 5\r\nTransfer-Encoding: chunked")
+    (.error .conflictingFraming)
+  let duplicate ← checkFraming
+    "C2c: two Content-Length fields are refused as a duplicate count"
+    (headOf "POST /dup HTTP/1.1"
+      "Host: api.example\r\nContent-Length: 5\r\nContent-Length: 6")
+    (.error .duplicateContentLength)
+  let invalid ← checkFraming
+    "C2c: a non-decimal Content-Length is refused naming its text"
+    (headOf "POST /bad-cl HTTP/1.1" "Host: api.example\r\nContent-Length: 5x")
+    (.error (.invalidContentLength "5x"))
+  let unsupported ← checkFraming
+    "C2c: an unsupported gzip coding is refused naming its codings"
+    (headOf "POST /gzip HTTP/1.1" "Host: api.example\r\nTransfer-Encoding: gzip")
+    (.error (.unsupportedTransferCoding #["gzip"]))
+  pure (fixedControl && chunkedControl && conflicting && duplicate && invalid && unsupported)
+
+/-- C2d: the obsolete `identity, chunked` chain some peers emit is accepted for responses but
+must be refused for a request, where only the exact single `chunked` coding is decodable. -/
+def checkIdentityChunkedRefusal : IO Bool := do
+  let refused ← checkFraming
+    "C2d: a request coding chain `identity, chunked` is refused as unsupported"
+    (headOf "POST /legacy HTTP/1.1"
+      "Host: api.example\r\nTransfer-Encoding: identity, chunked")
+    (.error (.unsupportedTransferCoding #["identity", "chunked"]))
+  let control ← checkFraming
+    "C2d: the exact single `chunked` request selects chunked framing"
+    (headOf "POST /legacy HTTP/1.1" "Host: api.example\r\nTransfer-Encoding: chunked")
+    (.ok .chunked)
+  pure (refused && control)
+
+/-- C2e: `chunked` must be the final transfer coding; a chain with a coding after it is refused
+even though the same single `chunked` control selects chunked framing. -/
+def checkNonFinalChunkedRefusal : IO Bool := do
+  let refused ← checkFraming
+    "C2e: a request coding chain `chunked, identity` is refused as unsupported"
+    (headOf "POST /nonfinal HTTP/1.1"
+      "Host: api.example\r\nTransfer-Encoding: chunked, identity")
+    (.error (.unsupportedTransferCoding #["chunked", "identity"]))
+  let control ← checkFraming
+    "C2e: the exact single `chunked` request selects chunked framing"
+    (headOf "POST /nonfinal HTTP/1.1" "Host: api.example\r\nTransfer-Encoding: chunked")
+    (.ok .chunked)
+  pure (refused && control)
+
+/-- C2f: a non-hexadecimal chunk-size line is refused as malformed chunk syntax, while a
+complete chunked control in the same run decodes its declared data chunk. -/
+def checkMalformedChunkSize : IO Bool := do
+  let refused ← checkBodyRefusal
+    "C2f: a non-hexadecimal chunk-size line is refused naming that line"
+    (.invalidChunkSize "Z")
+    (headOf "POST /bad-size HTTP/1.1"
+      "Host: api.example\r\nTransfer-Encoding: chunked"
+      ++ utf8 "Z\r\n\r\n")
+  let control ← checkBodyControl
+    "C2f: the complete chunked control decodes its declared data chunk"
+    (utf8 "alp") #[] ByteArray.empty
+    (headOf "POST /ok-size HTTP/1.1"
+      "Host: api.example\r\nTransfer-Encoding: chunked"
+      ++ utf8 "3\r\nalp\r\n0\r\n\r\n")
+  pure (refused && control)
+
+/-- C2g: a fixed-length body shorter than its declared count is refused by the remaining count,
+while a complete five-octet control returns exactly its body. -/
+def checkTruncatedFixedBody : IO Bool := do
+  let refused ← checkBodyRefusal
+    "C2g: a fixed-length body shorter than its declared count is refused by that count"
+    (.bodyTooShort 1)
+    (headOf "POST /short-cl HTTP/1.1" "Host: api.example\r\nContent-Length: 5"
+      ++ utf8 "alph")
+  let control ← checkBodyControl
+    "C2g: the complete five-octet fixed-length control returns exactly its body"
+    (utf8 "alpha") #[] ByteArray.empty
+    (headOf "POST /full-cl HTTP/1.1" "Host: api.example\r\nContent-Length: 5"
+      ++ utf8 "alpha")
+  pure (refused && control)
+
+/-- C2h: a chunked body that ends before its terminal chunk is refused as incomplete, while a
+complete chunked control returns its exact data, trailers, and remainder. -/
+def checkTruncatedChunkedBody : IO Bool := do
+  let refused ← checkBodyRefusal
+    "C2h: a chunked body that ends before its terminal chunk is refused as incomplete"
+    .chunkIncomplete
+    (headOf "POST /short-te HTTP/1.1"
+      "Host: api.example\r\nTransfer-Encoding: chunked"
+      ++ utf8 "3\r\nalp\r\n")
+  let control ← checkBodyControl
+    "C2h: the complete chunked control returns its exact data, trailers, and remainder"
+    (utf8 "alp") #[] (utf8 "NEXT")
+    (headOf "POST /full-te HTTP/1.1"
+      "Host: api.example\r\nTransfer-Encoding: chunked"
+      ++ utf8 "3\r\nalp\r\n0\r\n\r\nNEXT")
+  pure (refused && control)
+
 /-! ## C2: the handler interface with adapter-supplied context -/
 
 /-- The test-only adapter context: the scheme and authority this adapter terminated. -/
@@ -810,6 +1068,9 @@ open ServerCheck
 #check @Http.Server.Request.buffer
 #check @Http.Method.ofString?
 #check @Http.MethodToken.of?
+#check Http.H1.requestBodyFraming
+#check Http.H1.readRequestBody
+#check Http.Wire.RequestFraming
 
 def main : IO Unit := do
   let mut allOk := true
@@ -820,6 +1081,14 @@ def main : IO Unit := do
   allOk := (← checkResponseEncoding) && allOk
   allOk := (← checkRawTargetComposition) && allOk
   allOk := (← checkTargetWithoutQuery) && allOk
+  allOk := (← checkFixedLengthBody) && allOk
+  allOk := (← checkChunkedBody) && allOk
+  allOk := (← checkFramingRefusals) && allOk
+  allOk := (← checkIdentityChunkedRefusal) && allOk
+  allOk := (← checkNonFinalChunkedRefusal) && allOk
+  allOk := (← checkMalformedChunkSize) && allOk
+  allOk := (← checkTruncatedFixedBody) && allOk
+  allOk := (← checkTruncatedChunkedBody) && allOk
   allOk := (← checkHandlerInvocation) && allOk
   allOk := (← checkBufferedCompatibility) && allOk
   allOk := (← checkStreamingHandlerInterface) && allOk

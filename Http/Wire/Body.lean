@@ -7,6 +7,10 @@
   and never more than the caller's `Limits.maxHeadBytes`. Body bytes leave as data outcomes and
   are not retained.
 
+  A request body is framed from its head's `Content-Length` or `Transfer-Encoding` fields and
+  consumed by the same chunk scanner. Its decoder has no head to read and no close to wait for, so
+  bytes after the body are returned as the next request's rather than refused as trailing.
+
   The head and the decoder share this module because the decoder must recognize the head it
   parses. `Http.Wire.Head` exposes the complete-head and request-head entry points on top of it.
 -/
@@ -258,6 +262,30 @@ def headerValues (headers : Array Header) (name : String) : Array String :=
 def headerValue? (headers : Array Header) (name : String) : Option String :=
   (headerValues headers name)[0]?
 
+/-- The transfer codings a `Transfer-Encoding` field section declares: each field value split on
+commas, each coding trimmed and lowercased, in received order. -/
+private def parseTransferCodings (values : Array String) : List String :=
+  values.toList.flatMap fun value =>
+    (value.splitOn ",").map fun coding => coding.trimAscii.toString.toLower
+
+/-- Whether a declared coding list is one this library decodes in a response: exactly `chunked`,
+or the obsolete `identity, chunked` some peers still emit. Any other list — another coding, a
+repeated `chunked`, or `chunked` that is not the final coding — is refused, because the body's
+length cannot be decided from it. -/
+private def responseChunkedTransferCoding? (codings : List String) : Bool :=
+  match codings with
+  | ["chunked"] => true
+  | ["identity", "chunked"] => true
+  | _ => false
+
+/-- Whether a declared coding list is one this library decodes in a request: exactly `chunked`.
+The obsolete `identity` prefix is accepted for a response only, so a request that carries it is
+refused along with every other list that is not the single coding. -/
+private def requestChunkedTransferCoding? (codings : List String) : Bool :=
+  match codings with
+  | ["chunked"] => true
+  | _ => false
+
 /-- The body framing the message announces, or why it is ambiguous: at most one `Content-Length`,
 a decimal value, no `Content-Length` together with `Transfer-Encoding`, and transfer codings that
 are exactly one `chunked` (an obsolete `identity` may precede it). Any other coding is refused
@@ -295,12 +323,9 @@ def framingFor (method : Method) (status : Status) (headers : Array Header) :
       match length? with
       | some _ => throw .conflictingFraming
       | none =>
-        let codings := transferCodings.toList.flatMap fun value =>
-          (value.splitOn ",").map fun coding => coding.trimAscii.toString.toLower
-        match codings with
-        | ["chunked"] => pure true
-        | ["identity", "chunked"] => pure true
-        | _ => throw (.unsupportedTransferCoding codings.toArray)
+        let codings := parseTransferCodings transferCodings
+        if responseChunkedTransferCoding? codings then pure true
+        else throw (.unsupportedTransferCoding codings.toArray)
   if status.code == 101 then
     throw .unsupportedProtocolSwitch
   else if method == .head || status.isNoBody || status.isInformational then
@@ -665,6 +690,173 @@ def endOfInput (state : DecoderState) : DecodeOutcome :=
   | .trailers => .error .chunkIncomplete
 
 end Decoder
+
+/-! ## Request body framing and decoding -/
+
+/-- How a request announces its body. Absent framing fields mean the request carries no body
+bytes, a `Content-Length` fixes the count, and a transfer coding selects chunked framing. This
+differs from a response, where absent framing means the body runs to the end of the connection: a
+request body on a connection the server keeps cannot be delimited by a close it does not own, so
+RFC 9112 §6.3 gives it length zero instead. -/
+inductive RequestFraming where
+  /-- No body bytes: neither `Content-Length` nor `Transfer-Encoding` is present. -/
+  | none
+  /-- Exactly `length` body bytes follow the head. -/
+  | fixed (length : Nat)
+  /-- Chunked transfer coding. -/
+  | chunked
+deriving Repr, BEq, DecidableEq
+
+/-- The body framing a request's field lines select, or why it is ambiguous or unsupported. The
+rules are the request half of RFC 9112 §6.3: at most one `Content-Length`, a decimal count, and
+never a `Content-Length` together with a `Transfer-Encoding`. A request's transfer coding must be
+exactly one `chunked`; any other list — another coding, a repeated `chunked`, an obsolete
+`identity` prefix, or `chunked` that is not the final coding — is refused as unsupported, because
+this library decodes nothing else and the framing would otherwise be ambiguous. This verdict is
+stricter than the response verdict, which tolerates the obsolete `identity, chunked` some peers
+emit. The framing is validated before an absent field can select a body, so a message that
+announces contradictory framing is refused rather than read as bodyless.
+
+This verdict reads the framing fields alone, not the request line's version. `Transfer-Encoding`
+is defined only for HTTP/1.1 (RFC 9112 §6.1), so a serving adapter that accepts an older request
+version must refuse that field itself rather than selecting chunked framing from it. -/
+def requestFramingFor (headers : Array Header) : Except WireError RequestFraming := do
+  let contentLengths := headerValues headers "content-length"
+  let transferCodings := headerValues headers "transfer-encoding"
+  if contentLengths.size > 1 then
+    throw .duplicateContentLength
+  let length? ←
+    match contentLengths[0]? with
+    | none => pure none
+    | some text =>
+      let trimmed := text.trimAscii.toString
+      if !isDecimal trimmed then
+        throw (.invalidContentLength text)
+      else
+        match trimmed.toNat? with
+        | some n => pure (some n)
+        | none => throw (.invalidContentLength text)
+  if transferCodings.isEmpty then
+    match length? with
+    | some n => pure (.fixed n)
+    | none => pure .none
+  else
+    match length? with
+    | some _ => throw .conflictingFraming
+    | none =>
+      let codings := parseTransferCodings transferCodings
+      if requestChunkedTransferCoding? codings then pure .chunked
+      else throw (.unsupportedTransferCoding codings.toArray)
+
+/- An incremental decoder for one request body, framed by `requestFramingFor`. Unlike the response
+decoder, its body is bounded by the head's own framing, so no head is read here and no close
+delimits a body: bytes after the body belong to the next request on the connection and leave as
+`Outcome.completed`'s `rest` rather than as a refusal. -/
+namespace RequestBody
+
+/-- The decoder's continuation state. `phase` is one of the framing phases a request body can
+reach: `.fixed`, `.chunkSize`, `.chunkData`, `.chunkDataEnd`, `.trailers`, or `.complete`. A
+request body has no head to read and no close to wait for, so the response-only phases are never
+selected by `initial`; a transition that finds one refuses it with a typed error instead of
+guessing a framing. `retained` holds the unfinished line it is reading — a chunk-size line, a
+chunk-data terminator, or a trailer field — and never more than `Limits.maxHeadBytes`. Body bytes
+leave as `Outcome.data` and are not retained. -/
+structure State where
+  /-- Where the decoder is. -/
+  phase : DecoderPhase := .complete
+  /-- The unfinished line's bytes, and nothing else. -/
+  retained : ByteArray := .empty
+  /-- Trailer fields accumulated so far. -/
+  trailers : Array Header := #[]
+
+/-- A decoder at the start of a request body framed by `framing`. A body with no bytes starts at
+`.complete`, whose first transition reports its (empty) end. -/
+def initial : RequestFraming → State
+  | .none => { phase := .complete }
+  | .fixed 0 => { phase := .complete }
+  | .fixed n => { phase := .fixed n }
+  | .chunked => { phase := .chunkSize }
+
+/-- One transition's result. `needMore` and `data` consume all of the input they are given;
+`data` is never empty because nothing is written when a framing unit completes without bytes.
+`completed` carries the body's final bytes, the trailer fields, and the input beyond the body, which
+belongs to the next request on the connection and is not a refusal. -/
+inductive Outcome where
+  /-- The input ended before the body's framing unit completed. -/
+  | needMore (next : State)
+  /-- Body bytes, and the state to continue from. -/
+  | data (bytes : ByteArray) (next : State)
+  /-- The body ended: its final bytes, its trailer fields, and the input beyond it. -/
+  | completed (bytes : ByteArray) (trailers : Array Header) (rest : ByteArray)
+  /-- The input is not a request body this framing accepts. -/
+  | error (error : WireError)
+
+/-- Read a `Content-Length` body. Every input byte up to the declared count is body; bytes beyond
+the count are the next request's, so they leave as `end`'s `rest` instead of being discarded or
+refused. -/
+def stepFixed (state : State) (remaining : Nat) (input : ByteArray) : Outcome :=
+  if remaining == 0 then
+    .completed .empty #[] input
+  else if input.size == 0 then
+    .needMore { state with phase := .fixed remaining }
+  else if input.size >= remaining then
+    .completed (input.extract 0 remaining) #[] (input.extract remaining input.size)
+  else
+    .data input { state with phase := .fixed (remaining - input.size) }
+
+/-- Read a chunked body from `state` through the shared chunk scanner, which already enforces the
+chunk grammar, the trailer field cap, and the retained-line bound. The scan stops at the terminal
+chunk, at an incomplete line, or at an error; whatever follows the terminal chunk is the next
+request's bytes. -/
+def stepChunked (limits : Limits) (state : State) (input : ByteArray) : Outcome :=
+  let bytes := state.retained ++ input
+  match Decoder.chunkScan limits bytes 0 state.phase state.trailers #[] with
+  | .failed e => .error e
+  | .finished stop pieces trailers =>
+    .completed (concatBytes pieces) trailers (bytes.extract stop bytes.size)
+  | .needMore phase retained pieces trailers =>
+    let next := { state with phase := phase, retained := retained, trailers := trailers }
+    let data := concatBytes pieces
+    if data.size == 0 then .needMore next else .data data next
+
+/-- The decoder's one transition. A `.complete` state reports the body's end, with all of the
+input as the next request's bytes. The response-only phases are refused: a request body is never
+close-delimited, and a request body decoder never reads a head. -/
+def step (limits : Limits) (state : State) (input : ByteArray) : Outcome :=
+  match state.phase with
+  | .complete => .completed .empty state.trailers input
+  | .fixed remaining => stepFixed state remaining input
+  | .chunkSize => stepChunked limits state input
+  | .chunkData _ => stepChunked limits state input
+  | .chunkDataEnd => stepChunked limits state input
+  | .trailers => stepChunked limits state input
+  | .terminal =>
+    if input.size == 0 then .completed .empty #[] .empty
+    else .error (.trailingBytes input.size)
+  | .head =>
+    .error (.malformedFraming "the request body decoder cannot be reading a response head")
+  | .untilClose =>
+    .error (.malformedFraming "a request body is never delimited by the connection's close")
+
+/-- The transition the peer's end of input causes. A body whose framing unit is complete ends
+here; a fixed body that still owes bytes and a chunked body inside its grammar are typed errors,
+so a truncated body is never passed off as a short one. -/
+def endOfInput (state : State) : Outcome :=
+  match state.phase with
+  | .complete => .completed .empty state.trailers .empty
+  | .fixed 0 => .completed .empty #[] .empty
+  | .fixed remaining => .error (.bodyTooShort remaining)
+  | .chunkSize => .error .chunkIncomplete
+  | .chunkData _ => .error .chunkIncomplete
+  | .chunkDataEnd => .error .chunkIncomplete
+  | .trailers => .error .chunkIncomplete
+  | .terminal => .completed .empty #[] .empty
+  | .head =>
+    .error (.malformedFraming "the request body decoder cannot be reading a response head")
+  | .untilClose =>
+    .error (.malformedFraming "a request body is never delimited by the connection's close")
+
+end RequestBody
 
 /-! ## Bounds and absorption -/
 
