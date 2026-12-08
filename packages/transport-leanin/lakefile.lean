@@ -28,10 +28,12 @@ package «transport-leanin» where
 /-- The shared HTTP package, whose values, wire codecs and exchange engine this adapter pumps. -/
 require http from "../.."
 
-/-- LeanIn is the concurrency runtime this adapter carries its exchange over, pinned to the
-immutable commit that contains `LeanIn.Net.Tcp` and `LeanIn.Net.Transport`; the `v0.6.0` tag
-predates those APIs. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.6.1"
+/-- LeanIn is the concurrency runtime this adapter carries its exchange over, pinned to its release
+tag. `v0.9.1` carries `cancelled` in `LeanIn.Net.Error` beside `deadline`; the carrier failure
+mapping keeps those two reasons distinct in the detail it reports, though both surface as
+`TransportLeanin.Error.connectFailed`; the `v0.6.0` tag predates the `LeanIn.Net.Tcp` and
+`LeanIn.Net.Transport` APIs this package uses. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.9.1"
 
 /-- The shared TLS session, pinned to its release tag. It performs no transport I/O; this package
 keeps the socket and feeds the session. -/
