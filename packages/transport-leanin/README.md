@@ -10,13 +10,23 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.6.1"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.9.1"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.6.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.6.1` release, which contains `LeanIn.Net.Tcp` and
-`LeanIn.Net.Transport`; the earlier `v0.6.0` tag predates both.
+check executable needs. LeanIn is the `v0.9.1` release (`b365502`), which contains
+`LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`. `sc_tls` stays at `v0.6.0`, which LeanIn
+`v0.9.1` itself declares.
+
+The `LeanIn` umbrella target builds the TLS bridge in this package graph under the `sc_tls v0.6.0`
+pin. Run this command from the repository root:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build LeanIn'
+```
+
+`LeanIn.Net.Tls` covers all thirteen `sc_tls` `Tls.Error` constructors.
 
 ## API
 
@@ -38,6 +48,25 @@ check executable needs. LeanIn is the `v0.6.1` release, which contains `LeanIn.N
 `Stream.read?` delivers `Http.StreamPiece.data` and `Http.StreamPiece.trailers` in engine order. The
 body is never assembled here: each data piece is one chunk as the engine emitted it. The trailer
 section is delivered once, including an empty one, and completion follows as `none`.
+
+## Pool
+
+`TransportLeanin.Pool` exposes the adapter to `Http.Session.Pool`. Callers obtain the unchanged
+`Http.Session.Transport` seam with `Http.Session.Pool.toTransport` and may keep the returned pool to
+call `Http.Session.Pool.sweep`.
+
+| Entry point | Signature |
+| --- | --- |
+| `pooledCarrier` | `{cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor cap) (lp : LeanIn.Runtime.Io.CarrierLoop) (controls : IO Controls) : Http.Session.Pool.Carrier Connection Error` |
+| `pooledPool` | `{cap : Nat} (poolConfig : Http.Session.Pool.Config Error) (config : Config) (executor : LeanIn.Runtime.Executor cap) (lp : LeanIn.Runtime.Io.CarrierLoop) (controls : IO Controls) : IO (Http.Session.Pool Connection Error)` |
+
+Every carrier operation is a `Runtime.runOn` call against the caller's loop and matching executor,
+so it must be issued on the loop's thread while the loop is alive. The loop must come from
+`Runtime.withCarrierLoop` on the calling thread, and the pool must be created and used, along with
+every later use of a carrier it hands out, on that thread inside the same continuation. A pool or
+carrier that outlives the loop has no driver and its operations cannot complete. Acquisition
+expires only the origin it selects and the pool runs no timer or background task, so a long-lived
+caller should call `sweep` explicitly when it may stop acquiring an origin.
 
 ## Carrier and engine
 
@@ -163,8 +192,11 @@ repository requires to contain neither LeanIn nor `Std.Async`, is unchanged.
 
 Run the build and check from the repository root through the root dev shell. The artifact
 directory holds both peer binaries and copies of the tracked server certificate fixtures; the
-check generates client identity and malformed-load inputs beneath it. Build artifacts stay outside
-the package tree:
+check generates client identity and malformed-load inputs beneath it. A check that exercises
+`TransportLeanin.Pool` must create its loop with `Runtime.withCarrierLoop` on the calling thread,
+issue every carrier operation through `Runtime.runOn` against that caller's loop, and keep the pool
+and its carriers on that thread inside the continuation; neither may outlive it. Build artifacts
+stay outside the package tree:
 
 ```bash
 artifacts=$(mktemp -d /tmp/transport-leanin-check.XXXXXX)

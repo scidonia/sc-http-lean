@@ -188,6 +188,10 @@ Run every command through the flake from the repository root.
   only. `lake` may materialize pinned dependencies on first use, so the whole command is not
   necessarily offline. The check executable runs under a 60-second process-group timeout because a
   stalled peer/alert readiness or case must not hang the check; compiler and build steps are un-timed.
+  A check that exercises `TransportLeanin.Pool` must create its loop with
+  `Runtime.withCarrierLoop` on the calling thread, issue every carrier operation through
+  `Runtime.runOn` against that caller's loop, and keep the pool and its carriers on that thread
+  inside the continuation; neither may outlive it.
   ```bash
   artifacts=$(mktemp -d /tmp/transport-leanin-check.XXXXXX)
   trap 'rm -rf "$artifacts"' EXIT
@@ -351,9 +355,12 @@ path, so it inherits the same pins:
   requests the identity after it has received the request bytes: the write path feeds ciphertext
   without servicing the session's read, so a request arriving before those bytes is not supported,
   may surface the existing `Error.sendFailed` outcome, and no before-data result is claimed.
-- `transport-leanin` and `websocket-leanin` pin LeanIn to the `v0.6.1` release tag
-  (`c1f95f0`), which carries the C read-buffer growth fix across `alloc_cb` chunks.
-  `LeanIn` `main` carries size-aware cancelable reads (`recvSized?`) but that fix is not
-  merged into it; pinning `main` reproduced `ENOBUFS` on a large response read. Move the
-  pin to a release that carries both when LeanIn merges them. `v0.6.0` predates
-  `LeanIn.Net.Tcp` and `LeanIn.Net.Transport`, which the adapter imports.
+- `transport-leanin` and `websocket-leanin` pin LeanIn to the `v0.9.1` release tag
+  (`b365502`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
+  `deadline`, and the size-aware cancelable read `recvSized?`; `LeanIn.Net.Tcp` and
+  `LeanIn.Net.Transport` are present. `sc_tls` stays at `v0.6.0`, which LeanIn `v0.9.1`
+  itself declares, and `lake build LeanIn` builds the umbrella in the transport package
+  graph, so `LeanIn.Net.Tls` covers all thirteen `sc_tls` `Tls.Error` constructors. No
+  tracked source imports a `LeanIn.Net.WebSocket` module; the WebSocket clients and
+  handshake encode through the core `Http.WebSocket.Base64.encode`. The `leanin` package
+  requirement remains for the TCP carrier and runtime.
