@@ -41,6 +41,85 @@ independent, so a wider frontier would only schedule the same files concurrently
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#steering",
+      "reason": "LeanIn v0.9.1 supersedes v0.8.1: it pins sc_tls v0.6.0 and covers the four client-identity Tls.Error constructors, so the umbrella build is green and C4's original evidence is restored. L3 retargets to v0.9.1 and the loop-scoped documentation; the earlier adapters-only and v0.8.1/v0.9.0 states are superseded.",
+      "changes": [
+        {
+          "item": "L1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "`lake build transport-leanin-check` and `lake build websocket-leanin-check` succeed with the v0.8.1 pin",
+            "`lake build` in tests/suite resolves the inherited v0.8.1 and compiles",
+            "`lake build LeanIn` under the root sc_tls v0.6.0 pin builds the umbrella, so LeanIn.Net.Tls tracks the same ShutdownOutcome shape",
+            "the adapter's exhaustive LeanIn.Net.Error match includes cancelled"
+          ],
+          "to": [
+            "`lake build transport-leanin-check` succeeds on LeanIn v0.9.1 (123 jobs)",
+            "`lake build websocket-leanin-check` succeeds on LeanIn v0.9.1 (102 jobs)",
+            "`lake build` in tests/suite resolves the inherited v0.9.1 and sc_tls v0.6.0 and compiles (192 jobs)",
+            "`lake build LeanIn` under the root sc_tls v0.6.0 pin exits 0 (53 jobs), including LeanIn.Net.Tls",
+            "Exchange.netMessage and netFailure carry an explicit .cancelled arm distinct from .deadline"
+          ]
+        },
+        {
+          "item": "L1",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "transport-leanin, websocket-leanin and the suite build against LeanIn v0.8.1 with sc_tls v0.6.0, and the adapter's transport error mapping covers LeanIn.Net.Error.cancelled.",
+          "to": "transport-leanin, websocket-leanin and the suite build against LeanIn v0.9.1 with sc_tls v0.6.0, the adapter's transport error mapping covers LeanIn.Net.Error.cancelled distinctly from deadline, and the LeanIn umbrella builds in the transport package graph."
+        },
+        {
+          "item": "L2",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "a pooled exchange completes across sequential runOn calls under one withCarrierLoop, with its assertion-level red observed against the L1-only tree",
+            "the transport-leanin and websocket-leanin checks pass with the loop-scoped shape",
+            "the full http-suite passes, including the pooled LeanIn lanes"
+          ],
+          "to": [
+            "a pooled exchange completes across sequential runOn calls under one withCarrierLoop, with its assertion-level red observed against the L1-only tree",
+            "the transport-leanin and websocket-leanin checks pass with the loop-scoped shape on v0.9.1",
+            "the full http-suite passes, including the pooled LeanIn lanes"
+          ]
+        },
+        {
+          "item": "L2",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "TransportLeanin.Pool drives every carrier operation with Runtime.runOn on a caller-supplied CarrierLoop, so one connected client serves sequential exchanges across calls under one Runtime.withCarrierLoop, and the LeanIn checks and suite cases pass on 0.8.1.",
+          "to": "TransportLeanin.Pool drives every carrier operation with Runtime.runOn on a caller-supplied CarrierLoop, so one connected client serves sequential exchanges across calls under one Runtime.withCarrierLoop, and the LeanIn checks and suite cases pass on v0.9.1."
+        },
+        {
+          "item": "L3",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "every dependency statement names v0.8.1 and sc_tls v0.6.0",
+            "the pool and check instructions describe the carrier-loop lifetime",
+            "no tracked page still claims the v0.6.1 pin or a per-operation Runtime.run"
+          ],
+          "to": [
+            "every dependency statement names v0.9.1 (b365502) and sc_tls v0.6.0",
+            "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
+            "the pool and check instructions describe the carrier-loop lifetime",
+            "the umbrella build command is recorded with the observed result cited from J009, not re-claimed"
+          ]
+        },
+        {
+          "item": "L3",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The README, AGENTS dependency notes and the transport-leanin README state the v0.8.1 pin, sc_tls v0.6.0, and the withCarrierLoop/runOn lifetime requirement with no stale v0.6.1 claims.",
+          "to": "The README, AGENTS dependency notes and the transport-leanin README state the v0.9.1 pin (b365502), sc_tls v0.6.0, the green umbrella build, and the withCarrierLoop/runOn lifetime requirement, with no stale v0.6.1 or v0.8.1 claims and no obsolete LeanIn main/ENOBUFS instruction."
+        }
+      ]
+    }
+  ],
   "collector": "dag/leanin-0.8.1",
   "base": "origin/main",
   "merge": "merge",
@@ -53,7 +132,7 @@ independent, so a wider frontier would only schedule the same files concurrently
     {
       "id": "L1",
       "title": "Pin LeanIn 0.8.1 and compile the adapters",
-      "outcome": "transport-leanin, websocket-leanin and the suite build against LeanIn v0.8.1 with sc_tls v0.6.0, and the adapter's transport error mapping covers LeanIn.Net.Error.cancelled.",
+      "outcome": "transport-leanin, websocket-leanin and the suite build against LeanIn v0.9.1 with sc_tls v0.6.0, the adapter's transport error mapping covers LeanIn.Net.Error.cancelled distinctly from deadline, and the LeanIn umbrella builds in the transport package graph.",
       "dependsOn": [],
       "ownedPaths": [
         "packages/transport-leanin/lakefile.lean",
@@ -68,18 +147,21 @@ independent, so a wider frontier would only schedule the same files concurrently
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "`lake build transport-leanin-check` and `lake build websocket-leanin-check` succeed with the v0.8.1 pin",
-        "`lake build` in tests/suite resolves the inherited v0.8.1 and compiles",
-        "`lake build LeanIn` under the root sc_tls v0.6.0 pin builds the umbrella, so LeanIn.Net.Tls tracks the same ShutdownOutcome shape",
-        "the adapter's exhaustive LeanIn.Net.Error match includes cancelled"
+        "`lake build transport-leanin-check` succeeds on LeanIn v0.9.1 (123 jobs)",
+        "`lake build websocket-leanin-check` succeeds on LeanIn v0.9.1 (102 jobs)",
+        "`lake build` in tests/suite resolves the inherited v0.9.1 and sc_tls v0.6.0 and compiles (192 jobs)",
+        "`lake build LeanIn` under the root sc_tls v0.6.0 pin exits 0 (53 jobs), including LeanIn.Net.Tls",
+        "Exchange.netMessage and netFailure carry an explicit .cancelled arm distinct from .deadline"
       ],
       "commit": "deps: pin LeanIn 0.8.1"
     },
     {
       "id": "L2",
       "title": "Run pooled exchanges on a caller-owned carrier loop",
-      "outcome": "TransportLeanin.Pool drives every carrier operation with Runtime.runOn on a caller-supplied CarrierLoop, so one connected client serves sequential exchanges across calls under one Runtime.withCarrierLoop, and the LeanIn checks and suite cases pass on 0.8.1.",
-      "dependsOn": ["L1"],
+      "outcome": "TransportLeanin.Pool drives every carrier operation with Runtime.runOn on a caller-supplied CarrierLoop, so one connected client serves sequential exchanges across calls under one Runtime.withCarrierLoop, and the LeanIn checks and suite cases pass on v0.9.1.",
+      "dependsOn": [
+        "L1"
+      ],
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin/Pool.lean",
         "packages/transport-leanin/check",
@@ -95,7 +177,7 @@ independent, so a wider frontier would only schedule the same files concurrently
       "workflow": "build-first",
       "evidence": [
         "a pooled exchange completes across sequential runOn calls under one withCarrierLoop, with its assertion-level red observed against the L1-only tree",
-        "the transport-leanin and websocket-leanin checks pass with the loop-scoped shape",
+        "the transport-leanin and websocket-leanin checks pass with the loop-scoped shape on v0.9.1",
         "the full http-suite passes, including the pooled LeanIn lanes"
       ],
       "commit": "transport-leanin: run pooled exchanges on a caller-owned carrier loop"
@@ -103,8 +185,11 @@ independent, so a wider frontier would only schedule the same files concurrently
     {
       "id": "L3",
       "title": "Document the pin and loop-scoped use",
-      "outcome": "The README, AGENTS dependency notes and the transport-leanin README state the v0.8.1 pin, sc_tls v0.6.0, and the withCarrierLoop/runOn lifetime requirement with no stale v0.6.1 claims.",
-      "dependsOn": ["L1", "L2"],
+      "outcome": "The README, AGENTS dependency notes and the transport-leanin README state the v0.9.1 pin (b365502), sc_tls v0.6.0, the green umbrella build, and the withCarrierLoop/runOn lifetime requirement, with no stale v0.6.1 or v0.8.1 claims and no obsolete LeanIn main/ENOBUFS instruction.",
+      "dependsOn": [
+        "L1",
+        "L2"
+      ],
       "ownedPaths": [
         "README.md",
         "AGENTS.md",
@@ -115,9 +200,10 @@ independent, so a wider frontier would only schedule the same files concurrently
       "profile": "Focused",
       "workflow": "build-first",
       "evidence": [
-        "every dependency statement names v0.8.1 and sc_tls v0.6.0",
+        "every dependency statement names v0.9.1 (b365502) and sc_tls v0.6.0",
+        "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
         "the pool and check instructions describe the carrier-loop lifetime",
-        "no tracked page still claims the v0.6.1 pin or a per-operation Runtime.run"
+        "the umbrella build command is recorded with the observed result cited from J009, not re-claimed"
       ],
       "commit": "docs: record the LeanIn 0.8.1 pin and loop-scoped client"
     }
