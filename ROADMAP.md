@@ -141,6 +141,75 @@ independent, so a wider frontier would only schedule the same files concurrently
           ]
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#steering",
+      "reason": "User-directed cleanup: the shared RFC 4648 encoder removes the last LeanIn WebSocket dependency; L2 owns the granted PoolStreamCheck and Base64/Handshake/client paths for this wave, and L3 documents the dependency boundary.",
+      "changes": [
+        {
+          "item": "L2",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/transport-leanin/check",
+            "packages/websocket-leanin/check",
+            "tests/suite/LeaninCases.lean",
+            "tests/suite/Main.lean",
+            "tests/suite/PoolCases.lean",
+            "tests/suite/WebSocketCases.lean"
+          ],
+          "to": [
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/transport-leanin/check",
+            "packages/websocket-leanin/check",
+            "tests/suite/LeaninCases.lean",
+            "tests/suite/Main.lean",
+            "tests/suite/PoolCases.lean",
+            "tests/suite/WebSocketCases.lean",
+            "tests/suite/PoolStreamCheck.lean",
+            "Http/WebSocket/Base64.lean",
+            "Http/WebSocket/Handshake.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Client.lean",
+            "packages/websocket-std/WebSocketStd/Client.lean"
+          ]
+        },
+        {
+          "item": "L2",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "a pooled exchange completes across sequential runOn calls under one withCarrierLoop, with its assertion-level red observed against the L1-only tree",
+            "the transport-leanin and websocket-leanin checks pass with the loop-scoped shape on v0.9.1",
+            "the full http-suite passes, including the pooled LeanIn lanes"
+          ],
+          "to": [
+            "a pooled exchange completes across sequential runOn calls under one withCarrierLoop, with its assertion-level red observed against the L1-only tree",
+            "the transport-leanin and websocket-leanin checks pass with the loop-scoped shape on v0.9.1",
+            "the full http-suite passes, including the pooled LeanIn lanes",
+            "the shared RFC 4648 encoder extraction passes the root build, HandshakeCheck, the websocket-leanin check and the suite build, and git grep 'LeanIn.Net.WebSocket' over tracked code returns nothing"
+          ]
+        },
+        {
+          "item": "L3",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "every dependency statement names v0.9.1 (b365502) and sc_tls v0.6.0",
+            "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
+            "the pool and check instructions describe the carrier-loop lifetime",
+            "the umbrella build command is recorded with the observed result cited from J009, not re-claimed"
+          ],
+          "to": [
+            "every dependency statement names v0.9.1 (b365502) and sc_tls v0.6.0",
+            "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
+            "the pool and check instructions describe the carrier-loop lifetime",
+            "the umbrella build command is recorded with the observed result cited from J009, not re-claimed",
+            "the docs state that the repository depends on LeanIn for its runtime and TCP surface, not for any WebSocket module, after the shared base64 extraction"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-0.8.1",
@@ -192,7 +261,12 @@ independent, so a wider frontier would only schedule the same files concurrently
         "tests/suite/LeaninCases.lean",
         "tests/suite/Main.lean",
         "tests/suite/PoolCases.lean",
-        "tests/suite/WebSocketCases.lean"
+        "tests/suite/WebSocketCases.lean",
+        "tests/suite/PoolStreamCheck.lean",
+        "Http/WebSocket/Base64.lean",
+        "Http/WebSocket/Handshake.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Client.lean",
+        "packages/websocket-std/WebSocketStd/Client.lean"
       ],
       "overlap": "advisory",
       "order": 2,
@@ -201,7 +275,8 @@ independent, so a wider frontier would only schedule the same files concurrently
       "evidence": [
         "a pooled exchange completes across sequential runOn calls under one withCarrierLoop, with its assertion-level red observed against the L1-only tree",
         "the transport-leanin and websocket-leanin checks pass with the loop-scoped shape on v0.9.1",
-        "the full http-suite passes, including the pooled LeanIn lanes"
+        "the full http-suite passes, including the pooled LeanIn lanes",
+        "the shared RFC 4648 encoder extraction passes the root build, HandshakeCheck, the websocket-leanin check and the suite build, and git grep 'LeanIn.Net.WebSocket' over tracked code returns nothing"
       ],
       "commit": "transport-leanin: run pooled exchanges on a caller-owned carrier loop"
     },
@@ -227,7 +302,8 @@ independent, so a wider frontier would only schedule the same files concurrently
         "every dependency statement names v0.9.1 (b365502) and sc_tls v0.6.0",
         "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
         "the pool and check instructions describe the carrier-loop lifetime",
-        "the umbrella build command is recorded with the observed result cited from J009, not re-claimed"
+        "the umbrella build command is recorded with the observed result cited from J009, not re-claimed",
+        "the docs state that the repository depends on LeanIn for its runtime and TCP surface, not for any WebSocket module, after the shared base64 extraction"
       ],
       "commit": "docs: record the LeanIn 0.8.1 pin and loop-scoped client"
     }
