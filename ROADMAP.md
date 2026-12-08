@@ -118,6 +118,29 @@ independent, so a wider frontier would only schedule the same files concurrently
           "to": "The README, AGENTS dependency notes and the transport-leanin README state the v0.9.1 pin (b365502), sc_tls v0.6.0, the green umbrella build, and the withCarrierLoop/runOn lifetime requirement, with no stale v0.6.1 or v0.8.1 claims and no obsolete LeanIn main/ENOBUFS instruction."
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "L2 moves the pool to a caller-owned CarrierLoop and runOn; the pooledCarrier executor-capture sentence in Http/Session.lean becomes stale and is documentation, so it belongs to L3's scope, not L2's implementation.",
+      "changes": [
+        {
+          "item": "L3",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "README.md",
+            "AGENTS.md",
+            "packages/transport-leanin/README.md"
+          ],
+          "to": [
+            "README.md",
+            "AGENTS.md",
+            "packages/transport-leanin/README.md",
+            "Http/Session.lean"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-0.8.1",
@@ -193,7 +216,8 @@ independent, so a wider frontier would only schedule the same files concurrently
       "ownedPaths": [
         "README.md",
         "AGENTS.md",
-        "packages/transport-leanin/README.md"
+        "packages/transport-leanin/README.md",
+        "Http/Session.lean"
       ],
       "overlap": "advisory",
       "order": 3,
