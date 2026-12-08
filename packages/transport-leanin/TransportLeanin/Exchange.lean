@@ -325,131 +325,14 @@ reported: the original failure and the release failure are both named. -/
 private def releaseFailure (primary cleanup : Error) : Error :=
   .cleanupFailed s!"{toString primary}; releasing the carrier failed: {cleanupDetail cleanup}"
 
-/-- A connect timeout as the carrier's whole-millisecond budget, the same conversion
-`Tcp.connectHost` applies to its own budget. -/
-private def connectBudgetMs (timeout : Std.Time.Millisecond.Offset) : UInt32 :=
-  let milliseconds := timeout.toInt
-  if milliseconds <= 0 then 0 else milliseconds.toNat.min 0xFFFFFFFF |>.toUInt32
-
-/-- The resolution outcome this connect path races against its one live timeout: the resolver's
-addresses in the resolver's own order, or the resolver's typed refusal and declared source. -/
-private abbrev ConnectAttemptOutcome :=
-  Except (LeanIn.Runtime.Io.ResolveFailure × LeanIn.Net.ResolvedSource)
-    (Array LeanIn.Net.Resolved × LeanIn.Net.ResolvedSource)
-
-/-- Capture one typed carrier computation as a value, so an address attempt's `.deadline` can be
-told apart from another connect failure. -/
-private def captureConnect {α : Type} (action : LeanIn.Task.EAsync LeanIn.Net.Error α) :
-    LeanIn.Task.EAsync LeanIn.Net.Error (Except LeanIn.Net.Error α) :=
-  ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
-
-/-- Run one `IO` action on the carrier-error channel. -/
-private def connectIO {α : Type} (action : IO α) :
-    LeanIn.Task.EAsync LeanIn.Net.Error α :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
-
-/-- Connect under one total budget measured from before the lookup, preserving
-`Tcp.connectHost`'s default sequential path: resolve once through the default resolver, then try
-the returned addresses in the resolver's order with the remaining milliseconds of the same budget,
-never a fresh per-address budget. The timeout is a live clock timer this helper schedules itself
-with `scheduleCancel`, and its returned retirement action is invoked as soon as the resolver or the
-timer wins, before the result is interpreted.
-
-The local scheduling is what a caller-owned carrier loop needs. `Tcp.connectHost` arms the same
-live timeout through `Clock.live.sleep`, and `Io.liveSchedule` discards the retirement action; a
-cancelled future timeout therefore stays in the loop's wheel until its deadline, and the first
-harness-clock arm on that loop is refused. Running the retirement here leaves the loop clean
-without changing the resolver, address order, budget, or error mapping. The helper retires the
-connect timeout itself because a live-clock cancellation drops the retirement action and leaves
-the wheel entry installed. -/
-private def connectWithinBudget (host : String) (port : UInt16)
-    (timeout : Std.Time.Millisecond.Offset) :
-    LeanIn.Task.EAsync LeanIn.Net.Error LeanIn.Net.Tcp.Client :=
-  ⟨fun k ctx => do
-    let start ← IO.monoNanosNow
-    let requested := connectBudgetMs timeout
-    let total := requested.toNat * 1000000
-    let connectHooks ← LeanIn.Runtime.Hooks.new
-    let clock := LeanIn.Runtime.Clock.live connectHooks
-    let timeoutValue : ConnectAttemptOutcome :=
-      .error ((.failed "the connect deadline expired during resolution"),
-        LeanIn.Net.Resolver.default.source)
-    let timeoutCell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join ConnectAttemptOutcome))
-    let timeoutToken ← LeanIn.Task.Cancel.new
-    let timeoutHandle : LeanIn.Task.Task ConnectAttemptOutcome :=
-      { cell := timeoutCell, token := timeoutToken }
-    let fire : IO Unit := do
-      unless ← LeanIn.Task.Cancel.isSet timeoutToken do
-        LeanIn.Task.Join.resolveFirst timeoutCell ctx.resumeShared timeoutValue
-    let retire ← clock.scheduleCancel (Std.Time.Millisecond.Offset.ofNat requested.toNat)
-      timeoutToken fire (pure ())
-    let retired ← IO.mkRef false
-    let retireOnce : IO Unit := do
-      let first ← retired.modifyGet fun done => (done, true)
-      unless first do retire
-    -- The observer runs retirement if this computation is cancelled while the race is parked;
-    -- the finalizer covers normal completion and a typed error. The once flag makes a
-    -- completion/cancellation race retire the timer exactly once.
-    -- `Task.cancel`/`Runtime.cancel` notify this observer; a bare `Task.Cancel.set` on an Async
-    -- context token bypasses observers, and `runOn` keeps its root token private.
-    match ← LeanIn.Runtime.watchCancel ctx.cancel retireOnce with
-    | none => pure ()
-    | some registration =>
-        let body : LeanIn.Task.EAsync LeanIn.Net.Error LeanIn.Net.Tcp.Client := do
-          let resolutionStep : LeanIn.Task.Async (LeanIn.Task.Task ConnectAttemptOutcome) :=
-            LeanIn.Task.Async.spawn
-              (LeanIn.Net.Resolver.default.resolveUntracked host port.toNat)
-          let resolution ← LeanIn.Task.EAsync.ofAsync resolutionStep
-          let (winner, value) ← LeanIn.Task.EAsync.ofAsync
-            (LeanIn.Runtime.race connectHooks timeoutValue resolution [timeoutHandle])
-          if winner != 0 then
-            throw .deadline
-          else
-            match value with
-            | .error ((.failed message), _) => throw (.dns message)
-            | .error ((.local message), _) => throw (.io message)
-            | .ok (resolved, _) =>
-                let addresses := resolved.map LeanIn.Net.Resolved.address
-                if addresses.isEmpty then
-                  throw (.dns s!"the resolver returned no addresses for {host}")
-                else do
-                  let mut last : Option LeanIn.Net.Error := none
-                  for address in addresses.toList do
-                    let now ← connectIO IO.monoNanosNow
-                    let spent := now - start
-                    if spent >= total then
-                      throw .deadline
-                    let remaining := total - spent
-                    let milliseconds : UInt32 :=
-                      ((remaining / 1000000).max 1).min 0xFFFFFFFF |>.toUInt32
-                    match ← captureConnect (LeanIn.Net.Tcp.connectAddr address
-                        (Std.Time.Millisecond.Offset.ofNat milliseconds.toNat)) with
-                    | .ok client => return client
-                    | .error .deadline => throw .deadline
-                    | .error error => last := some error
-                  throw (last.getD (.connect s!"no address of {host} connected"))
-        let finalize : IO Unit := do
-          try
-            retireOnce
-          finally
-            LeanIn.Runtime.unwatchCancel ctx.cancel registration
-        let finish (result : Except LeanIn.Net.Error LeanIn.Net.Tcp.Client)
-            (ctx' : LeanIn.Task.Ctx) : IO Unit := do
-          finalize
-          k result ctx'
-        try
-          body.step finish ctx
-        catch error => do
-          finalize
-          throw error⟩
-
 /-- Connect the URL's authority under the configured connect timeout, further bounded by the time
 left before the caller's absolute exchange deadline. The connect is not raced against the caller's
-stop token or read bound. It resolves through the default resolver and tries its addresses in
-order under one live total budget, then retires that budget's timer before returning so a
-caller-owned carrier loop carries no live wheel entry into a later harness-clock arm. A deadline
-already reached refuses the connect before it starts, and is checked once more after the carrier is
-open because the connect itself cannot be preempted. -/
+stop token or read bound. It resolves once through the default resolver and tries the returned
+addresses in the resolver's order under one live total budget measured from before the lookup; the
+release's connect path retires that budget's timer when the race settles, so a caller-owned carrier
+loop carries no live wheel entry into a later harness-clock arm. A deadline already reached refuses
+the connect before it starts, and is checked once more after the carrier is open because the
+connect itself cannot be preempted. -/
 private def connectClient (config : Config) (url : Url) (port : UInt16)
     (controls : Controls) : EA LeanIn.Net.Tcp.Client := do
   match ← deadlineState controls with
@@ -460,7 +343,7 @@ private def connectClient (config : Config) (url : Url) (port : UInt16)
         | .absent => config.connectTimeout
         | .pending milliseconds => boundedTimeout config.connectTimeout milliseconds
         | .reached => config.connectTimeout -- refused by the branch above
-      match ← captureNet (connectWithinBudget url.host port timeout) with
+      match ← captureNet (LeanIn.Net.Tcp.connectHost url.host port timeout) with
       | .error error => throw (netFailure "connect" error)
       | .ok client =>
           match ← deadlineState controls with
