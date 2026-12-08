@@ -18,7 +18,9 @@
 import SuiteReport
 import Peer
 import LeanIn.Sched.Executor
+import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Io
+import LeanIn.Net.Tcp
 import EngineCases
 import StdCases
 import LeaninCases
@@ -577,6 +579,66 @@ def runWebsocketCloseCase : IO UInt32 :=
 def runEngineTakeoverCase : IO UInt32 :=
   runWebsocketChild "engine-switch-takeover" SuiteEngine.switchTakeoverCase
 
+/-- Render a carrier failure by its constructor, so a case that expected one typed result reports
+the one it observed. -/
+def describeNetError : LeanIn.Net.Error → String
+  | .connect message => s!".connect {message}"
+  | .dns message => s!".dns {message}"
+  | .deadline => ".deadline"
+  | .cancelled => ".cancelled"
+  | .busy => ".busy"
+  | .closed => ".closed"
+  | .io message => s!".io {message}"
+
+/-- A write on a client whose owning runtime was released is exactly `LeanIn.Net.Error.closed`.
+A standalone caller connects to the suite's fixture peer and sends one `/stall` request inside
+`Runtime.runFresh`; that call returns the client and releases the runtime it created, so the
+following single nonempty write on that same client has no loop to submit on and must be
+classified as closed. The peer's `PORT` line is read before the connect, so its listener is bound
+first, and no other case runs. -/
+def runFreshClosedCase : IO UInt32 := do
+  let fixturesDir ← SuitePeer.locateFixtures
+  let peer ← SuitePeer.start fixturesDir
+  let result ←
+    try
+      let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let address : Std.Net.SocketAddress :=
+        .v4 { addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := UInt16.ofNat peer.port }
+      let request : ByteArray :=
+        "GET /stall HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".toUTF8
+      let program : LeanIn.Task.EAsync LeanIn.Net.Error LeanIn.Net.Tcp.Client := do
+        let client ← LeanIn.Net.Tcp.connectAddr address
+        LeanIn.Net.Tcp.transport.sendAll client #[request]
+        pure client
+      let connected ← LeanIn.Runtime.runFresh executor program
+      match connected with
+      | .error error => do
+          IO.println
+            s!"FAIL run-fresh-closed: the caller connects and sends one request inside its own runtime: the typed result was {describeNetError error}"
+          pure false
+      | .ok client =>
+          let outcome ← LeanIn.Runtime.run executor
+            (LeanIn.Net.Tcp.transport.sendAll client #[ByteArray.mk #[0x41]])
+          match outcome with
+          | .error .closed => do
+              IO.println
+                "PASS run-fresh-closed: a write on a client whose owning runtime was released is exactly the closed typed result"
+              pure true
+          | .ok () => do
+              IO.println
+                "FAIL run-fresh-closed: a write on a client whose owning runtime was released is exactly the closed typed result: the write reported success"
+              pure false
+          | .error error => do
+              IO.println
+                s!"FAIL run-fresh-closed: a write on a client whose owning runtime was released is exactly the closed typed result: the write reported {describeNetError error}"
+              pure false
+    catch error => do
+      IO.println s!"FAIL run-fresh-closed: {error}"
+      pure false
+  SuitePeer.withCleanup (pure ()) #[("fixture peer", peer.stop)]
+  LeanIn.Runtime.Io.stop
+  pure (if result then 0 else 1)
+
 
 end SuiteMain
 
@@ -608,6 +670,7 @@ def main (args : List String) : IO UInt32 :=
       pure 1
   | ["--pool-stream-std-case"] => SuiteMain.runPoolStreamStdCase
   | ["--pool-stream-gap-case"] => SuiteMain.runPoolStreamGapCase
+  | ["--run-fresh-closed"] => SuiteMain.runFreshClosedCase
   | _ => do
     try
       let ok ← SuiteMain.runAll
