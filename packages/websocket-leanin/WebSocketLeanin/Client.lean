@@ -25,10 +25,10 @@
   layer over a carrier it built, and to drive the refusal path with a stream whose close fails.
 -/
 import Http.Value
+import Http.WebSocket.Base64
 import Http.WebSocket.Frame
 import Http.WebSocket.Handshake
 import Http.WebSocket.Message
-import LeanIn.Net.WebSocket.Crypto
 import Std.Sync.Mutex
 import TransportLeanin
 import WebSocketLeanin.Config
@@ -562,7 +562,7 @@ def connect (config : Config) (url : String) (controls : TransportLeanin.Control
     | .ok transportUrl => pure transportUrl
     | .error message => throw (.protocol message)
   let nonce ← liftIO (IO.getRandomBytes 16)
-  let key := LeanIn.Net.WebSocket.Crypto.base64 nonce
+  let key := Http.WebSocket.Base64.encode nonce
   let headers ←
     match upgradeHeaders? key config.subprotocol with
     | .ok headers => pure headers
