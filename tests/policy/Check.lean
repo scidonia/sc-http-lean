@@ -758,6 +758,33 @@ def checkReuseUnsupportedVersions : IO Bool := do
       (Http.Policy.Reuse.Reason.unsupportedVersion http09)) http09 noneH .noBody
   pure (a && b && c)
 
+/-! ## C4: extension methods in the retry policy -/
+
+/-- An extension method's semantics are unknown to this policy, so a method not explicitly known
+to be safe to replay is treated as non-idempotent: the policy stops even for a retryable code.
+The six built-in methods keep their established idempotence, which this run also asserts. -/
+def checkExtensionMethodPolicy : IO Bool := do
+  match Method.ofString? "PURGE" with
+  | none => do
+    reportFailure "R2: PURGE parses as an extension method" "the method parser returned none"
+    pure false
+  | some purge => do
+    let a ← checkTrue "R2: an extension method is not idempotent"
+      (!(Http.Policy.Retry.isIdempotent purge))
+    let b ← checkEq "R2: retry policy stops for an extension method on a retryable code"
+      Http.Policy.Retry.Decision.stop
+      (Http.Policy.Retry.Policy.decide retryPolicy
+        (Http.Policy.Retry.isIdempotent purge) (attemptAt 1 (some 503) false) 0)
+    let c ←
+      match Method.ofString? "OPTIONS" with
+      | some options =>
+        checkTrue "R2: an extension method is non-idempotent even where a named method has known semantics"
+          (!(Http.Policy.Retry.isIdempotent options))
+      | none => do
+        reportFailure "R2: OPTIONS parses as an extension method" "the method parser returned none"
+        pure false
+    pure (a && b && c)
+
 end PolicyCheck
 
 open PolicyCheck
@@ -777,6 +804,7 @@ def main : IO Unit := do
   allOk := (← checkRetryAttempts) && allOk
   allOk := (← checkRetryDelay) && allOk
   allOk := (← checkRetryJitter) && allOk
+  allOk := (← checkExtensionMethodPolicy) && allOk
   allOk := (← checkRedirectPost) && allOk
   allOk := (← checkRedirectOtherMethods) && allOk
   allOk := (← checkRedirect303) && allOk

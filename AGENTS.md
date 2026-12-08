@@ -137,6 +137,10 @@ Run every command through the flake from the repository root.
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/wire/Check.lean
   ```
+- Server request heads and response heads:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/server/Check.lean
+  ```
 - Exchange engine:
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/engine/Check.lean

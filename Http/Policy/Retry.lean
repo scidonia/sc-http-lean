@@ -63,7 +63,9 @@ deriving Repr, BEq, DecidableEq
 
 /-- Whether a method is idempotent under RFC 9110: replaying it has the same effect as sending
 it once. `POST` and `PATCH` are not idempotent, so a caller derives the argument of `decide`
-from the request method with this function. -/
+from the request method with this function. An extension method's semantics are unknown to this
+policy, so it is treated as non-idempotent: a method not explicitly known to be safe to replay is
+never replayed. -/
 def isIdempotent : Method → Bool
   | .get => true
   | .head => true
@@ -71,6 +73,7 @@ def isIdempotent : Method → Bool
   | .delete => true
   | .post => false
   | .patch => false
+  | .extension _ => false
 
 namespace Policy
 

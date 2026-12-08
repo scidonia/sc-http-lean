@@ -2351,6 +2351,63 @@ def checkAcceptEncodingRequest : IO Bool := do
         (acceptFields.toList.all fun header => header.nameEq "Accept-Encoding")
       pure (count && value && trace && names)
 
+/-! ## C3/C4: extension methods through the client wire values -/
+
+/-- An arbitrary method token survives the shared method value and the client request-head
+renderer with its exact spelling in the request line, and an extension method's body is framed
+like any other whole body. Built-in methods keep their canonical text, an exact built-in spelling
+maps to its built-in method, and a lowercase spelling is the distinct extension token it is. -/
+def checkExtensionMethodWire : IO Bool := do
+  let url : Url :=
+    { scheme := "http", host := "api.example", path := "/v1", query := Query.raw "q=1" }
+  let headerless (method : Method) (body : ByteArray) : Request :=
+    { method := method, url := url, body := body }
+  let builtinTexts ← checkEq "C4: every built-in method writes its canonical text"
+    #["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]
+    #[Method.toString .get, Method.toString .post, Method.toString .put,
+      Method.toString .patch, Method.toString .delete, Method.toString .head]
+  let builtinMapping ← checkEq "C3: an exact built-in spelling maps to its built-in method"
+    (some Method.get) (Method.ofString? "GET")
+  match Method.ofString? "PURGE" with
+  | none => do
+    reportFailure "C3: PURGE parses as an extension method" "the method parser returned none"
+    pure false
+  | some purge => do
+    let text ← checkEq "C4: an extension method's text is its token"
+      "PURGE" (Method.toString purge)
+    let emptyHead ←
+      match renderRequestHead (headerless purge ByteArray.empty) with
+      | .error error => do
+        reportFailure "C3: the renderer writes an extension method's request line"
+          s!"expected a rendered head, got the refusal {repr error}"
+        pure false
+      | .ok bytes => do
+        checkEqBytes
+          "C3: the request line's method text is exactly the extension token"
+          (utf8 "PURGE /v1?q=1 HTTP/1.1\r\nHost: api.example\r\nConnection: close\r\n\r\n")
+          bytes
+    let bodyHead ←
+      match renderRequestHead (headerless purge (utf8 "abc")) with
+      | .error error => do
+        reportFailure "C3: an extension method's body is framed"
+          s!"expected a rendered head, got the refusal {repr error}"
+        pure false
+      | .ok bytes => do
+        checkEqBytes
+          "C3: an extension method's body is framed with Content-Length 3"
+          (utf8 "PURGE /v1?q=1 HTTP/1.1\r\nHost: api.example\r\nContent-Length: 3\r\nConnection: close\r\n\r\n")
+          bytes
+    let lowercase ←
+      match Method.ofString? "get" with
+      | some method =>
+        checkEq "C3: a lowercase get writes its own token text, not the built-in spelling"
+          "get" (Method.toString method)
+      | none => do
+        reportFailure "C3: a lowercase get parses as an extension method"
+          "the method parser returned none"
+        pure false
+    pure (builtinTexts && builtinMapping && text && emptyHead && bodyHead && lowercase)
+
 end WireCheck
 
 open WireCheck
@@ -2449,6 +2506,7 @@ def main : IO Unit := do
   allOk := (← checkUrlEncoding) && allOk
   allOk := (← checkUrlParsing) && allOk
   allOk := (← checkRequestHeads) && allOk
+  allOk := (← checkExtensionMethodWire) && allOk
   allOk := (← checkCanonicalAuthorityAndTarget) && allOk
   allOk := (← checkCanonicalSigningDescription) && allOk
   allOk := (← checkOriginFormFragment) && allOk
