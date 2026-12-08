@@ -46,3 +46,11 @@ lean_exe «http-server-leanin-c4-check» where
   root := `C4ServeSharedContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The streaming-body check: loopback exchanges through the executor-local `serve` route that
+observe live request and response bodies, response framing, and refusal before commitment. It
+is not a default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-c6-check» where
+  root := `C6StreamingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

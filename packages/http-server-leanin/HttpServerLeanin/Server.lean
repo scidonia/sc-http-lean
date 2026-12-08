@@ -1,6 +1,7 @@
 import HttpServerLeanin.Context
 import Http.H1
 import Http.Server
+import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
@@ -38,6 +39,8 @@ private def makeHeader (name value : String) :
   | .error error =>
       throw (.userError s!"invalid response header {name}: {reprStr error}")
 
+/-! ## Reading the request head -/
+
 /-- Read one request head from `input`, receiving more bytes while the head is incomplete.
 Bytes after the head are returned for the body reader. -/
 private partial def readHead (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
@@ -53,6 +56,12 @@ private partial def readHead (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtim
               throw (.userError "the peer closed before a complete request head arrived")
           | some bytes => readHead conn hooks (input ++ bytes)
       | _ => throw (.userError s!"malformed request head: {reprStr error}")
+
+/-! ## The buffered route's request and response bodies
+
+  The shared-scheduled route keeps the whole request body in memory and drains the handler's
+  whole response body before writing. These helpers are that route's; the executor-local route
+  streams both bodies instead. -/
 
 /-- Whether a body read stopped because the connection has not delivered the rest of the body
 yet, rather than because the framing is malformed. -/
@@ -105,44 +114,437 @@ private def drainBodySource (source : Http.BodySource) :
   let reader ← liftIO source.openReader
   drainReader reader ByteArray.empty
 
-/-- Write one response. The head is encoded by the shared H1 encoder, the body is drained from
-the handler's source, and the route adds the fields that make the bytes unambiguous on a
-connection it closes after the response. A handler's own `Transfer-Encoding` is refused rather
-than written as bytes that do not match it. -/
-private def writeResponse (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+/-! ## The final-response status policy
+
+  These routes write one final response and implement no interim/final exchange and no protocol
+  upgrade, so a handler-returned informational status is refused before any response byte is
+  written. A 205 response carries no content: its handler body source is never opened, the
+  framing is `Content-Length: 0` unless the handler already declared a zero, and any other
+  declared length is refused before the head. -/
+
+/-- The handler's declared `Content-Length`, or a loud failure for more than one field or a value
+that is not a decimal count. A response carries at most one `Content-Length`, so even two identical
+fields are refused rather than folded into one. -/
+private def declaredContentLength? (headers : Array Http.Header) :
+    LeanIn.Task.EAsync IO.Error (Option Nat) := do
+  let values := headers.filterMap fun header =>
+    if header.nameEq "content-length" then some header.value else none
+  if values.size > 1 then
+    throw (.userError
+      s!"the response carries {values.size} Content-Length fields; a response must carry at most one")
+  match values[0]? with
+  | none => pure none
+  | some text =>
+      match text.trimAscii.toString.toNat? with
+      | some length => pure (some length)
+      | none =>
+          throw (.userError
+            s!"the response declares an invalid Content-Length: {reprStr text}")
+
+/-- Refuse a handler-returned informational status before the route writes any response byte. -/
+private def refuseInformational (status : Http.Status) :
+    LeanIn.Task.EAsync IO.Error Unit :=
+  if status.isInformational then
+    throw (.userError
+      s!"the response status {status.code} is informational; this route writes one final response")
+  else pure ()
+
+/-- Whether the status carries no content whatever the handler's body source holds (205). -/
+private def statusForbidsContent (status : Http.Status) : Bool :=
+  status.code == 205
+
+/-- A 205 response may declare no length or exactly zero; any other declared length is refused
+before the head because a 205 never carries content. -/
+private def checkNoContentLength? (declared : Option Nat) :
+    LeanIn.Task.EAsync IO.Error Unit :=
+  match declared with
+  | some length =>
+      if length == 0 then pure ()
+      else
+        throw (.userError
+          s!"a 205 response must not declare Content-Length {length}; it carries no content")
+  | none => pure ()
+
+/-- The zero-length framing header a 205 response needs when the handler declared no length. -/
+private def noContentFramingHeader (declared : Option Nat) :
+    Option (String × String) :=
+  match declared with
+  | some _ => none
+  | none => some ("Content-Length", "0")
+
+/-- Write one final response for the buffered route. A handler's own `Transfer-Encoding` is
+refused before the head, and an informational status is refused before anything is written. A
+205 response is written bodyless and never opens its source; any other response drains its whole
+body and the head declares the drained size. The head is encoded by the shared H1 encoder and the
+route adds the fields that make the bytes unambiguous on a connection it closes after the
+response. -/
+private def writeResponseBuffered (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
     (method : Http.Method) (response : Http.Server.Response) :
     LeanIn.Task.EAsync IO.Error Unit := do
-  let body ← match response.body with
-    | none => pure ByteArray.empty
-    | some source => drainBodySource source
+  refuseInformational response.status
   if hasHeader response.headers "transfer-encoding" then
     throw (.userError
       "the response carries Transfer-Encoding, which this route does not write")
+  if statusForbidsContent response.status then do
+    let declared ← declaredContentLength? response.headers
+    checkNoContentLength? declared
+    let mut headers := response.headers
+    match noContentFramingHeader declared with
+    | some (name, value) => headers := headers.push (← makeHeader name value)
+    | none => pure ()
+    if !hasHeader headers "connection" then
+      headers := headers.push (← makeHeader "Connection" "close")
+    match Http.H1.encodeResponseHead response.status headers response.version "" with
+    | .error error =>
+        throw (.userError s!"cannot encode the response head: {reprStr error}")
+    | .ok head => LeanIn.Runtime.Conn.send conn hooks head
+  else do
+    let body ← match response.body with
+      | none => pure ByteArray.empty
+      | some source => drainBodySource source
+    let mut headers := response.headers
+    if !hasHeader headers "content-length" then
+      headers := headers.push (← makeHeader "Content-Length" (toString body.size))
+    if !hasHeader headers "connection" then
+      headers := headers.push (← makeHeader "Connection" "close")
+    match Http.H1.encodeResponseHead response.status headers response.version "" with
+    | .error error =>
+        throw (.userError s!"cannot encode the response head: {reprStr error}")
+    | .ok head =>
+        LeanIn.Runtime.Conn.send conn hooks head
+        if method != .head && !response.status.isNoBody && body.size > 0 then
+          LeanIn.Runtime.Conn.send conn hooks body
+
+/-! ## The executor-local route's streaming response
+
+  The head is written before the body source is opened, and each piece is written as it is
+  pulled. The source's `length` selects the framing: an exact length is written (and checked) as
+  `Content-Length`, an unknown length is chunked on HTTP/1.1 and close-delimited otherwise. A
+  HEAD request and a status that forbids a body write no body bytes and never open the source. -/
+
+/-- One lowercase hexadecimal digit. -/
+private def chunkHexDigit (n : Nat) : Char :=
+  if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
+
+/-- A byte count as lowercase hexadecimal digits, most significant first. -/
+private def hexDigits (n : Nat) : List Char :=
+  let rec go (n : Nat) (acc : List Char) : List Char :=
+    if n < 16 then chunkHexDigit n :: acc
+    else go (n / 16) (chunkHexDigit (n % 16) :: acc)
+  go n []
+
+/-- The size line of one HTTP chunk: its lowercase hexadecimal byte count and CRLF. -/
+private def chunkSizeLine (size : Nat) : ByteArray :=
+  String.toUTF8 (String.ofList (hexDigits size) ++ "\r\n")
+
+/-- The CRLF that ends one chunk's data. -/
+private def chunkDataEnd : ByteArray := String.toUTF8 "\r\n"
+
+/-- The terminal zero chunk: the body's last bytes on a chunked connection. -/
+private def lastChunk : ByteArray := String.toUTF8 "0\r\n\r\n"
+
+/-- The response body framing the adapter writes. -/
+private inductive ResponseFraming where
+  /-- No body bytes follow the head. -/
+  | noBody
+  /-- Exactly this many body bytes follow the head. -/
+  | fixed (length : Nat)
+  /-- Chunked framing on HTTP/1.1. -/
+  | chunked
+  /-- Body bytes run until the connection closes. -/
+  | closeDelimited
+
+/-- Write a fixed-length response body, checking every piece against the declared count and the
+final count against it exactly. An over-long piece is refused before it is written; a short body
+is an error after the declared bytes that were written, so the connection closes without a second
+response. -/
+private partial def streamFixed (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+    (reader : Http.BodyReader) (declared written : Nat) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  match ← liftIO reader.next with
+  | .piece piece =>
+      if written + piece.size > declared then
+        throw (.userError
+          s!"the response body exceeds its declared Content-Length {declared}: {written + piece.size} bytes were supplied")
+      if !piece.isEmpty then
+        LeanIn.Runtime.Conn.send conn hooks piece
+      streamFixed conn hooks reader declared (written + piece.size)
+  | .end =>
+      if written != declared then
+        throw (.userError
+          s!"the response body ended after {written} of {declared} declared bytes")
+  | .error detail =>
+      throw (.userError
+        s!"the response body source failed after {written} of {declared} bytes: {detail}")
+
+/-- Write a chunked response body. Each nonempty piece is its own chunk, and the terminal zero
+chunk is written only after the source reports its end; a source error after the head was written
+closes the connection without a terminal chunk or a second response. -/
+private partial def streamChunked (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+    (reader : Http.BodyReader) : LeanIn.Task.EAsync IO.Error Unit := do
+  match ← liftIO reader.next with
+  | .piece piece =>
+      if !piece.isEmpty then do
+        LeanIn.Runtime.Conn.send conn hooks (chunkSizeLine piece.size)
+        LeanIn.Runtime.Conn.send conn hooks piece
+        LeanIn.Runtime.Conn.send conn hooks chunkDataEnd
+      streamChunked conn hooks reader
+  | .end => LeanIn.Runtime.Conn.send conn hooks lastChunk
+  | .error detail =>
+      throw (.userError
+        s!"the response body source failed before the terminal chunk: {detail}")
+
+/-- Write a close-delimited response body: the pieces as they arrive, with the connection's close
+as the body's end. A source error closes the connection without a second response. -/
+private partial def streamUntilClose (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+    (reader : Http.BodyReader) : LeanIn.Task.EAsync IO.Error Unit := do
+  match ← liftIO reader.next with
+  | .piece piece =>
+      if !piece.isEmpty then LeanIn.Runtime.Conn.send conn hooks piece
+      streamUntilClose conn hooks reader
+  | .end => pure ()
+  | .error detail =>
+      throw (.userError s!"the response body source failed: {detail}")
+
+/-- The response body framing this route writes, together with the framing header it must add
+when the handler did not supply one. A HEAD request and a status that forbids a body never pull
+the source; a known source length is declared as `Content-Length`; an unknown length is chunked
+on HTTP/1.1 and close-delimited otherwise. -/
+private def chooseFraming (headOnly forbidsContentLength : Bool) (declared : Option Nat)
+    (response : Http.Server.Response) : ResponseFraming × Option (String × String) :=
+  let suppliedLength? : Option Nat :=
+    match response.body with
+    | none => if headOnly then none else some 0
+    | some source => source.length
+  if headOnly then
+    if !forbidsContentLength && declared.isNone then
+      match suppliedLength? with
+      | some length => (ResponseFraming.noBody, some ("Content-Length", toString length))
+      | none => (ResponseFraming.noBody, none)
+    else (ResponseFraming.noBody, none)
+  else
+    match response.body with
+    | none =>
+        if declared.isNone then
+          (ResponseFraming.noBody, some ("Content-Length", "0"))
+        else (ResponseFraming.noBody, none)
+    | some source =>
+        match source.length with
+        | some length =>
+            if declared.isNone then
+              (ResponseFraming.fixed length, some ("Content-Length", toString length))
+            else (ResponseFraming.fixed length, none)
+        | none =>
+            if response.version == Http.Version.http11 then
+              (ResponseFraming.chunked, some ("Transfer-Encoding", "chunked"))
+            else (ResponseFraming.closeDelimited, none)
+
+/-- Write one response head-first and stream its body piece by piece. An informational status is
+refused before the head, and a 205 response is written bodyless with zero-length framing without
+opening its source. The handler's own `Transfer-Encoding` is refused; a declared
+`Content-Length` is validated against the source's known length rather than trusted; a status
+that forbids `Content-Length` refuses one. The connection is closed after the response. -/
+private def writeResponseStreaming (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+    (method : Http.Method) (response : Http.Server.Response) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  refuseInformational response.status
+  if hasHeader response.headers "transfer-encoding" then
+    throw (.userError
+      "the response carries Transfer-Encoding, which this route does not write")
+  let declared ← declaredContentLength? response.headers
+  let (framing, framingHeader?) ←
+    if statusForbidsContent response.status then do
+      checkNoContentLength? declared
+      pure (ResponseFraming.noBody, noContentFramingHeader declared)
+    else do
+      let headOnly := method == .head || response.status.isNoBody
+      let forbidsContentLength := response.status.code == 204
+      if forbidsContentLength && declared.isSome then
+        throw (.userError
+          s!"the response status {response.status.code} must not carry Content-Length")
+      let suppliedLength? : Option Nat :=
+        match response.body with
+        | none => if headOnly then none else some 0
+        | some source => source.length
+      match declared with
+      | some declaredLength =>
+          match suppliedLength? with
+          | some length =>
+              if declaredLength != length then
+                throw (.userError
+                  s!"the response declares Content-Length {declaredLength}, but its body source supplies {length} bytes")
+          | none =>
+              if !headOnly then
+                throw (.userError
+                  "the response declares Content-Length, but its body source does not know its length")
+      | none => pure ()
+      pure (chooseFraming headOnly forbidsContentLength declared response)
   let mut headers := response.headers
-  if !hasHeader headers "content-length" then
-    headers := headers.push (← makeHeader "Content-Length" (toString body.size))
-  if !hasHeader headers "connection" then
-    headers := headers.push (← makeHeader "Connection" "close")
+  match framingHeader? with
+  | some (name, value) =>
+      let header ← makeHeader name value
+      headers := headers.push header
+  | none => pure ()
+  -- The route closes the connection after this one response, so the connection's semantics are
+  -- the route's, not the handler's: every handler-supplied Connection field is removed and
+  -- exactly one `Connection: close` is written.
+  headers := headers.filter fun header => !header.nameEq "connection"
+  headers := headers.push (← makeHeader "Connection" "close")
   match Http.H1.encodeResponseHead response.status headers response.version "" with
   | .error error =>
       throw (.userError s!"cannot encode the response head: {reprStr error}")
   | .ok head =>
       LeanIn.Runtime.Conn.send conn hooks head
-      if method != .head && !response.status.isNoBody && body.size > 0 then
-        LeanIn.Runtime.Conn.send conn hooks body
+  match framing with
+  | .noBody => pure ()
+  | .fixed length =>
+      match response.body with
+      | none => pure ()
+      | some source =>
+          let reader ← liftIO source.openReader
+          streamFixed conn hooks reader length 0
+  | .chunked =>
+      match response.body with
+      | none => pure ()
+      | some source =>
+          let reader ← liftIO source.openReader
+          streamChunked conn hooks reader
+  | .closeDelimited =>
+      match response.body with
+      | none => pure ()
+      | some source =>
+          let reader ← liftIO source.openReader
+          streamUntilClose conn hooks reader
 
-/-- Serve one accepted connection: read its request, invoke the handler, and write its
-response. `Conn.serveBody` owns the connection's close on both the return and failure paths. -/
-private def handleConnection {cap : Nat} (context : ServerContext cap)
+/-! ## The executor-local route's live request body
+
+  The cursor drives the shared incremental decoder directly and never holds the body as one
+  array. When the decoder needs more bytes, the cursor re-enters the caller-owned loop with
+  `Runtime.runOn` on the same loop and executor that serve the connection, so the handler's pull
+  parks on that loop and resumes on its owning thread. A nested `withCarrierLoop` is not used:
+  the runtime refuses it, and the connection already has the one loop it needs. -/
+
+/-- A live cursor over one request body: the incremental decoder, the bytes the connection has
+delivered but the decoder has not consumed, and the bytes the decoder returned beyond the
+completed body. -/
+private structure RequestCursor (cap : Nat) where
+  /-- The serving loop and executor the cursor re-enters for more bytes. -/
+  context : ServerContext cap
+  /-- The connection the body is read from. -/
+  conn : LeanIn.Runtime.Conn
+  /-- The connection's hooks. -/
+  hooks : LeanIn.Runtime.Hooks
+  /-- The decoder's continuation state. -/
+  state : IO.Ref Http.Wire.RequestBody.State
+  /-- Bytes delivered by the connection and not yet handed to the decoder. -/
+  pending : IO.Ref ByteArray
+  /-- Whether the body has ended. -/
+  finished : IO.Ref Bool
+  /-- The first failure this cursor reported, so later pulls report the same one. -/
+  failure : IO.Ref (Option String)
+  /-- The bytes beyond the completed body, belonging to the next request on the connection. The
+  one-request route closes after its response and does not parse them; a connection-reusing
+  route reads this rather than feeding those bytes to the head parser. -/
+  rest : IO.Ref ByteArray
+
+/-- A cursor at the start of a request body whose first input is the head's remainder. -/
+private def RequestCursor.new {cap : Nat} (context : ServerContext cap)
+    (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+    (state : Http.Wire.RequestBody.State) (pending : ByteArray) :
+    IO (RequestCursor cap) := do
+  let state ← IO.mkRef state
+  let pending ← IO.mkRef pending
+  let finished ← IO.mkRef false
+  let failure ← IO.mkRef (none : Option String)
+  let rest ← IO.mkRef ByteArray.empty
+  pure { context, conn, hooks, state, pending, finished, failure, rest }
+
+/-- Finish the body with its final bytes and the input beyond it. -/
+private def RequestCursor.finishWith (cursor : RequestCursor cap)
+    (bytes rest : ByteArray) : IO Http.BodyRead := do
+  cursor.rest.set rest
+  cursor.finished.set true
+  if bytes.isEmpty then pure .end else pure (.piece bytes)
+
+/-- Report one failure, and remember it so a later pull reports the same detail. -/
+private def RequestCursor.fail (cursor : RequestCursor cap) (detail : String) :
+    IO Http.BodyRead := do
+  cursor.failure.set (some detail)
+  pure (.error detail)
+
+/-- The next observation from the request body. The decoder's data and completion outcomes are
+returned to the handler; a connection that needs more bytes is read with a nested
+`Runtime.runOn` on the serving loop; end of input is completed through `RequestBody.endOfInput`
+only when the framing is complete, and a malformed or truncated body is a typed error. -/
+private partial def RequestCursor.next (cursor : RequestCursor cap) : IO Http.BodyRead := do
+  if ← cursor.finished.get then
+    pure .end
+  else
+    match ← cursor.failure.get with
+    | some detail => pure (.error detail)
+    | none =>
+        let input ← cursor.pending.get
+        cursor.pending.set ByteArray.empty
+        let state ← cursor.state.get
+        match Http.Wire.RequestBody.step limits state input with
+        | .data bytes nextState =>
+            cursor.state.set nextState
+            pure (.piece bytes)
+        | .completed bytes _trailers rest =>
+            cursor.finishWith bytes rest
+        | .error error =>
+            cursor.fail s!"request body framing refused: {reprStr error}"
+        | .needMore nextState =>
+            cursor.state.set nextState
+            match ← LeanIn.Runtime.runOn cursor.context.loop cursor.context.executor
+                (LeanIn.Runtime.Conn.recv cursor.conn cursor.hooks (65536 : UInt64)) with
+            | .error error =>
+                cursor.fail
+                  s!"the connection failed while reading the request body: {error}"
+            | .ok none =>
+                match Http.Wire.RequestBody.endOfInput nextState with
+                | .completed bytes _trailers rest => cursor.finishWith bytes rest
+                | .error error =>
+                    cursor.fail s!"request body framing refused: {reprStr error}"
+                | _ =>
+                    cursor.fail
+                      "the request body decoder did not complete at end of input"
+            | .ok (some bytes) =>
+                cursor.pending.set bytes
+                cursor.next
+
+/-! ## Connection handling -/
+
+/-- Serve one accepted connection on the shared-scheduled route: read its request, invoke the
+handler, and write its response after draining the response body. -/
+private def handleConnectionBuffered {cap : Nat} (context : ServerContext cap)
     (hooks : LeanIn.Runtime.Hooks)
-    (handler : ServerContext cap → Http.Server.Request →
-      LeanIn.Task.EAsync IO.Error Http.Server.Response)
+    (handler : SharedHandler (ServerContext cap))
     (conn : LeanIn.Runtime.Conn) : LeanIn.Task.EAsync IO.Error Unit := do
   let (head, afterHead) ← readHead conn hooks ByteArray.empty
   let (body, _rest) ← readBody conn hooks head afterHead
   let reader ← readerOver body
   let response ← handler context { head := head, body := reader }
-  writeResponse conn hooks head.method response
+  writeResponseBuffered conn hooks head.method response
+
+/-- Serve one accepted connection on the executor-local route: read its request head, hand the
+handler a live body cursor, and write its response head-first while streaming the body source
+piece by piece. The request body's framing is validated before the handler runs, so a
+contradictory request never reaches it. -/
+private def handleConnectionStreaming {cap : Nat} (context : ServerContext cap)
+    (hooks : LeanIn.Runtime.Hooks)
+    (handler : Http.Server.Handler (ServerContext cap))
+    (conn : LeanIn.Runtime.Conn) : LeanIn.Task.EAsync IO.Error Unit := do
+  let (head, afterHead) ← readHead conn hooks ByteArray.empty
+  let decoder ←
+    match Http.H1.requestBodyDecoder head with
+    | .ok state => pure state
+    | .error error =>
+        throw (.userError s!"request body framing refused: {reprStr error}")
+  let cursor ← liftIO (RequestCursor.new context conn hooks decoder afterHead)
+  let reader : Http.BodyReader := { next := cursor.next }
+  let response ← liftIO (handler context { head := head, body := reader })
+  writeResponseStreaming conn hooks head.method response
 
 /-- Accept until the executor is stopping, starting each accepted connection through
 `launch` and draining the bodies already started before returning. The poll interval is the
@@ -174,8 +576,7 @@ def serve {cap : Nat} (context : ServerContext cap) (listener : LeanIn.Runtime.L
     LeanIn.Task.EAsync IO.Error Unit := do
   let hooks : LeanIn.Runtime.Hooks ← liftIO LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live hooks
-  let body := handleConnection context hooks
-    (fun context request => liftIO (handler context request))
+  let body := handleConnectionStreaming context hooks handler
   let launch : LeanIn.Runtime.Conn → LeanIn.Task.EAsync IO.Error
       (LeanIn.Task.Task (Except IO.Error Unit)) :=
     fun client => LeanIn.Task.EAsync.ofAsync
@@ -190,7 +591,7 @@ def serveShared {cap : Nat} (context : ServerContext cap)
     LeanIn.Task.EAsync IO.Error Unit := do
   let hooks : LeanIn.Runtime.Hooks ← liftIO LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live hooks
-  let body := handleConnection context hooks handler
+  let body := handleConnectionBuffered context hooks handler
   let launch : LeanIn.Runtime.Conn → LeanIn.Task.EAsync IO.Error
       (LeanIn.Task.Task (Except IO.Error Unit)) :=
     fun client => liftIO
