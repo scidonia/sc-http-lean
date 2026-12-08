@@ -210,6 +210,40 @@ independent, so a wider frontier would only schedule the same files concurrently
           ]
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "#steering",
+      "reason": "L2 landed with the user-directed shared base64 and the caller-loop pool; L3 must document the precise no-tracked-LeanIn-WebSocket-import boundary and correct the pooledCarrier executor-capture sentence.",
+      "changes": [
+        {
+          "item": "L3",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "every dependency statement names v0.9.1 (b365502) and sc_tls v0.6.0",
+            "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
+            "the pool and check instructions describe the carrier-loop lifetime",
+            "the umbrella build command is recorded with the observed result cited from J009, not re-claimed",
+            "the docs state that the repository depends on LeanIn for its runtime and TCP surface, not for any WebSocket module, after the shared base64 extraction"
+          ],
+          "to": [
+            "every dependency statement names v0.9.1 (b365502) and sc_tls v0.6.0",
+            "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
+            "the pool and check instructions describe the carrier-loop lifetime",
+            "the umbrella build command is recorded with the observed result cited from J009, not re-claimed",
+            "the dependency notes state that no tracked source imports a `LeanIn.Net.WebSocket` module and that the WebSocket clients and handshake use `Http.WebSocket.Base64.encode`; the `leanin` package requirement remains for the TCP carrier/runtime",
+            "`Http/Session.lean`'s pooledCarrier description states the caller-supplied CarrierLoop and runOn shape, not an executor capture"
+          ]
+        },
+        {
+          "item": "L3",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The README, AGENTS dependency notes and the transport-leanin README state the v0.9.1 pin (b365502), sc_tls v0.6.0, the green umbrella build, and the withCarrierLoop/runOn lifetime requirement, with no stale v0.6.1 or v0.8.1 claims and no obsolete LeanIn main/ENOBUFS instruction.",
+          "to": "The README, AGENTS dependency notes and the transport-leanin README state the v0.9.1 pin (b365502), sc_tls v0.6.0, the green umbrella build, the withCarrierLoop/runOn lifetime requirement, and that no tracked source imports a `LeanIn.Net.WebSocket` module (the clients and handshake use `Http.WebSocket.Base64.encode`; LeanIn remains for TCP/runtime), with no stale v0.6.1 or v0.8.1 claims and no obsolete LeanIn main/ENOBUFS instruction."
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-0.8.1",
@@ -283,7 +317,7 @@ independent, so a wider frontier would only schedule the same files concurrently
     {
       "id": "L3",
       "title": "Document the pin and loop-scoped use",
-      "outcome": "The README, AGENTS dependency notes and the transport-leanin README state the v0.9.1 pin (b365502), sc_tls v0.6.0, the green umbrella build, and the withCarrierLoop/runOn lifetime requirement, with no stale v0.6.1 or v0.8.1 claims and no obsolete LeanIn main/ENOBUFS instruction.",
+      "outcome": "The README, AGENTS dependency notes and the transport-leanin README state the v0.9.1 pin (b365502), sc_tls v0.6.0, the green umbrella build, the withCarrierLoop/runOn lifetime requirement, and that no tracked source imports a `LeanIn.Net.WebSocket` module (the clients and handshake use `Http.WebSocket.Base64.encode`; LeanIn remains for TCP/runtime), with no stale v0.6.1 or v0.8.1 claims and no obsolete LeanIn main/ENOBUFS instruction.",
       "dependsOn": [
         "L1",
         "L2"
@@ -303,7 +337,8 @@ independent, so a wider frontier would only schedule the same files concurrently
         "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
         "the pool and check instructions describe the carrier-loop lifetime",
         "the umbrella build command is recorded with the observed result cited from J009, not re-claimed",
-        "the docs state that the repository depends on LeanIn for its runtime and TCP surface, not for any WebSocket module, after the shared base64 extraction"
+        "the dependency notes state that no tracked source imports a `LeanIn.Net.WebSocket` module and that the WebSocket clients and handshake use `Http.WebSocket.Base64.encode`; the `leanin` package requirement remains for the TCP carrier/runtime",
+        "`Http/Session.lean`'s pooledCarrier description states the caller-supplied CarrierLoop and runOn shape, not an executor capture"
       ],
       "commit": "docs: record the LeanIn 0.8.1 pin and loop-scoped client"
     }
