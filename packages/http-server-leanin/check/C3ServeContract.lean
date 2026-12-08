@@ -188,9 +188,7 @@ def runCheck : IO Bool := do
     let controls ← TransportLeanin.Controls.withoutStop hooks clock
     let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
       { maxIdlePerOrigin := 0, now := pure 0 }
-    let pool ← TransportLeanin.pooledPool poolConfig {} executor loop (pure controls)
-    let context : HttpServerLeanin.ServerContext 256 :=
-      { loop := loop, executor := executor, pool := pool }
+    let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
     let handlerBody : ByteArray := "C3-handler-result".toUTF8
     let bodySource : BodySource :=
       { length := some handlerBody.size, openReader := onePieceReader handlerBody }
