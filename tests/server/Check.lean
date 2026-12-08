@@ -4,8 +4,9 @@
 
   Actor: an HTTP package consumer that runs a server core in process, with no socket, no runtime
   adapter, and no clock. Boundary: bytes handed to `Http.H1.parseRequestHead`, bytes returned by
-  `Http.H1.encodeResponseHead`, and the `Http.Server.Handler` value invoked with a test-defined
-  adapter context.
+  `Http.H1.encodeResponseHead`, the `Http.Server.BufferedHandler` value invoked with a
+  test-defined adapter context, and the `Http.Server.Request.buffer` entry point that accumulates
+  a streamed request's live reader for that handler.
 
   A valid request vector binds the parsed method, the origin-form target exactly as it arrived,
   the version, the received field lines in order, and the body bytes after the head. A malformed
@@ -29,12 +30,19 @@
   The adapter composes scheme and authority separately from the raw origin-form target: the
   composed `Url`'s path and query reconstruct the head's target exactly, and the shared absolute
   `Url` still models that composition. A test-only adapter supplies a context value and a handler
-  observes it together with the parsed request, returning the response the check reads back. An
-  arbitrary method token round-trips through the server parser and the client request renderer
+  observes it together with the parsed request, returning the response the check reads back.
+
+  The streaming handler interface is checked as a typed consumer value: a handler pulls the
+  request's live reader and returns a response whose optional body source is live. A streamed
+  request also reaches the explicit buffered compatibility path, where `Request.buffer`
+  accumulates a deterministic in-memory reader's pieces and the buffered handler's response binds
+  the adapter context, the raw target, and both pieces.
+
+  An arbitrary method token round-trips through the server parser and the client request renderer
   with its exact spelling preserved.
 
-  Run from the repository root:
-    nix develop "path:$PWD" -c lake env lean --run tests/server/Check.lean
+  Run from the repository root, building the library first so its oleans are present:
+    nix develop "path:$PWD" -c bash -c 'lake build && lake env lean --run tests/server/Check.lean'
 -/
 import Http.Value
 import Http.H1
@@ -563,10 +571,10 @@ structure AdapterContext where
   scheme : String := "https"
   authority : String := "api.example"
 
-/-- The test adapter's handler. It answers with a status and a body that joins the
-adapter-supplied context, the request's raw target, and the request's body text, so the response
-the check reads back binds all three. -/
-def adapterHandler : Server.Handler AdapterContext := fun context request => do
+/-- The test adapter's buffered compatibility handler. It answers with a status and a body that
+joins the adapter-supplied context, the request's raw target, and the request's body text, so the
+response the check reads back binds all three. -/
+def adapterHandler : Server.BufferedHandler AdapterContext := fun context request => do
   let bodyText := (String.fromUTF8? request.body).getD "<binary>"
   pure { status := { code := 201 }
          body := utf8 s!"{context.scheme}://{context.authority}{request.head.target} {bodyText}" }
@@ -578,7 +586,7 @@ def checkHandlerInvocation : IO Bool := do
     reportFailure "C2: a request to hand to a handler parses" s!"got the refusal {repr error}"
     pure false
   | .ok (head, rest) => do
-    let request : Server.Request := { head := head, body := rest }
+    let request : Server.BufferedRequest := { head := head, body := rest }
     let context : AdapterContext := {}
     let response ← adapterHandler context request
     let expected := "https://api.example/items/7?dry=1 body-bytes"
@@ -596,6 +604,124 @@ def checkHandlerInvocation : IO Bool := do
       "C2: a different adapter context produces a different composed answer"
       (some "http://origin.example:8080/items/7?dry=1 body-bytes") otherResponse.text?
     pure (a && b && c && d)
+
+/-! ## Buffered compatibility from a streamed request -/
+
+/-- A deterministic in-memory request-body cursor: `next` yields the given pieces in arrival order
+and then reports `end`. No socket, clock, or shared state is involved. -/
+def readerOfPieces (pieces : Array ByteArray) : IO BodyReader := do
+  let cursor ← IO.mkRef (0 : Nat)
+  pure { next := do
+    let index ← cursor.get
+    match pieces[index]? with
+    | some piece =>
+      cursor.set (index + 1)
+      pure (.piece piece)
+    | none => pure .end }
+
+/-- A streamed request reaches the explicit buffered compatibility handler: `Request.buffer`
+accumulates a deterministic two-piece reader, and the returned `Http.Response` binds the
+adapter-supplied context, the raw target, and both pieces. -/
+def checkBufferedCompatibility : IO Bool := do
+  match parseRequestHead defaultLimits
+      (utf8 "PATCH /resume/9?take=2 HTTP/1.1\r\nHost: api.example\r\n\r\n") with
+  | .error error => do
+    reportFailure "buffered compatibility: a request with a streamed body parses"
+      s!"got the refusal {repr error}"
+    pure false
+  | .ok (head, _) => do
+    let reader ← readerOfPieces #[utf8 "alpha-", utf8 "omega"]
+    let streamed : Server.Request := { head := head, body := reader }
+    match ← Server.Request.buffer streamed with
+    | .error detail => do
+      reportFailure "buffered compatibility: the streamed request body accumulates in full"
+        s!"Request.buffer returned the refusal {detail}"
+      pure false
+    | .ok buffered => do
+      let response ← adapterHandler {} buffered
+      let expected := "https://api.example/resume/9?take=2 alpha-omega"
+      let a ← checkEq
+        "buffered compatibility: the handler returns the status it selected"
+        201 response.status.code
+      let b ← checkEqBytes
+        "buffered compatibility: the response body binds the context, the raw target, and both streamed pieces"
+        (utf8 expected) response.body
+      pure (a && b)
+
+/-! ## The streaming handler interface -/
+
+/-- A consumer's streaming handler, typed through the public `Server.Handler` alias: it pulls one
+piece from the request's live reader and returns a response whose body is a live source. The
+source declares the pulled piece's exact length and its reader yields that one piece and then
+`end`, so the source is finite. This is the interface shape an adapter drives, expressed as a
+consumer value. -/
+def streamingConsumerHandler : Server.Handler AdapterContext := fun _context request => do
+  let pulled ← request.body.next
+  let piece :=
+    match pulled with
+    | .piece bytes => bytes
+    | .end => ByteArray.empty
+    | .error _ => ByteArray.empty
+  pure { status := { code := 200 }
+         body := some { length := some piece.size
+                        openReader := readerOfPieces #[piece] } }
+
+/-- The typed consumer value accepts the adapter context and a request with a live reader, and the
+response it returns exposes a live body source whose cursor yields the piece it pulled. -/
+def checkStreamingHandlerInterface : IO Bool := do
+  match parseRequestHead defaultLimits
+      (utf8 "POST /upload HTTP/1.1\r\nHost: api.example\r\n\r\n") with
+  | .error error => do
+    reportFailure "streaming handler: a request carrying a live body parses"
+      s!"got the refusal {repr error}"
+    pure false
+  | .ok (head, _) => do
+    let reader ← readerOfPieces #[utf8 "streamed-piece"]
+    let request : Server.Request := { head := head, body := reader }
+    let response ← streamingConsumerHandler {} request
+    let a ← checkEq "streaming handler: the response carries the status the handler returned"
+      200 response.status.code
+    match response.body with
+    | none => do
+      reportFailure "streaming handler: the response exposes a live body source"
+        "the response body was none"
+      pure false
+    | some source => do
+      let b ← checkEq "streaming handler: the live source declares its exact length"
+        (some 14) source.length
+      let cursor ← source.openReader
+      match ← cursor.next with
+      | .piece bytes => do
+        let c ← checkEqBytes
+          "streaming handler: the live source yields the piece the handler pulled from the request reader"
+          (utf8 "streamed-piece") bytes
+        let d ←
+          match ← cursor.next with
+          | .end => do
+            IO.println
+              "PASS streaming handler: the source reports end after the piece its declared length covers"
+            pure true
+          | .piece further => do
+            reportFailure
+              "streaming handler: the source reports end after the piece its declared length covers"
+              s!"the source yielded a further piece {describeBytes further}"
+            pure false
+          | .error detail => do
+            reportFailure
+              "streaming handler: the source reports end after the piece its declared length covers"
+              s!"the source reported the error {detail}"
+            pure false
+        pure (a && b && c && d)
+      | .end => do
+        reportFailure
+          "streaming handler: the live source yields the piece the handler pulled from the request reader"
+          "the source reported end"
+        pure false
+      | .error detail => do
+        reportFailure
+          "streaming handler: the live source yields the piece the handler pulled from the request reader"
+          s!"the source reported the error {detail}"
+        pure false
 
 /-! ## C3: arbitrary method tokens through the shared value and the wire -/
 
@@ -680,6 +806,8 @@ open ServerCheck
 #check Http.Server.urlOf
 #check Http.Server.Handler
 #check Http.Server.Request
+#check Http.Server.BufferedHandler
+#check @Http.Server.Request.buffer
 #check @Http.Method.ofString?
 #check @Http.MethodToken.of?
 
@@ -693,6 +821,8 @@ def main : IO Unit := do
   allOk := (← checkRawTargetComposition) && allOk
   allOk := (← checkTargetWithoutQuery) && allOk
   allOk := (← checkHandlerInvocation) && allOk
+  allOk := (← checkBufferedCompatibility) && allOk
+  allOk := (← checkStreamingHandlerInterface) && allOk
   allOk := (← checkMethodTokens) && allOk
   allOk := (← checkMethodRoundTrip) && allOk
   if allOk then
