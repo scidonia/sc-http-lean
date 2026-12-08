@@ -93,13 +93,16 @@ private def netMessage : LeanIn.Net.Error → String
   | .connect message => message
   | .dns message => message
   | .deadline => "the carrier deadline expired"
+  | .cancelled => "the carrier operation was cancelled"
   | .busy => "the carrier is already busy with another operation"
   | .closed => "the carrier is closed"
   | .io message => message
 
-/-- A failure of one carrier operation, in the class of that operation. -/
+/-- A failure of one carrier operation, in the class of that operation. A cancelled operation keeps
+its own text, so a caller's withdrawal is not reported as an expired budget. -/
 private def netFailure (operation : String) : LeanIn.Net.Error → Error
   | .deadline => .connectFailed s!"{operation}: the deadline expired"
+  | .cancelled => .connectFailed s!"{operation}: {netMessage .cancelled}"
   | .dns message => .resolveFailed message
   | .connect message => .connectFailed message
   | error => .connectFailed s!"{operation}: {netMessage error}"
