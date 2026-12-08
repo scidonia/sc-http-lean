@@ -1,0 +1,48 @@
+import Lake
+open Lake DSL
+
+/-
+The `http-server-leanin` package. `HttpServerLeanin` is the library and the default target.
+
+The package requires the root `http` package, the `transport-leanin` path dependency, and LeanIn
+directly at the v0.9.2 release tag. The path dependency's workspace and pin are not edited here.
+-/
+
+package «http-server-leanin» where
+  version := v!"0.1.0"
+  description := "The LeanIn server adapter package."
+  keywords := #["http", "server", "leanin"]
+  license := "Apache-2.0"
+  fixedToolchain := true
+
+/-- The shared HTTP package. -/
+require http from "../.."
+
+/-- The existing LeanIn HTTP adapter. -/
+require «transport-leanin» from "../transport-leanin"
+
+/-- LeanIn, pinned to the v0.9.2 release tag. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.9.2"
+
+/-- The library. The root module is `HttpServerLeanin`, and the submodule glob adds every module
+under `HttpServerLeanin/`. -/
+@[default_target]
+lean_lib HttpServerLeanin where
+  globs := #[.one `HttpServerLeanin, .submodules `HttpServerLeanin]
+
+/-- The `serve` route check: one loopback exchange through the package's public route on a
+caller-owned listener and loop. It is not a default target, so a plain build does not require the
+check source. `-luv` is the libuv LeanIn's socket shim wraps; `-lssl -lcrypto` are the OpenSSL the
+package's TLS dependency wraps. -/
+lean_exe «http-server-leanin-c3-check» where
+  root := `C3ServeContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The `serveShared` route check: one loopback exchange through the package's public
+shared-scheduled route on a caller-owned listener and loop. It is likewise not a default target
+and links with the same native arguments as the `serve` route check. -/
+lean_exe «http-server-leanin-c4-check» where
+  root := `C4ServeSharedContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
