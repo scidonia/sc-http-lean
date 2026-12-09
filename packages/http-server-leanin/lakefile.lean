@@ -72,3 +72,11 @@ lean_exe «http-server-leanin-c7-check» where
   root := `C7KeepAliveContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The request-framing check: both core routes refuse malformed request framing before dispatch
+and end the connection after the refusal. It is not a default target and links with the same
+native arguments as the route checks. -/
+lean_exe «http-server-leanin-c8-check» where
+  root := `C8RequestFramingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

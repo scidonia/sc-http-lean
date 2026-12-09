@@ -78,6 +78,48 @@ private partial def readHead? (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runti
           | some bytes => readHead? conn hooks (input ++ bytes)
       | _ => throw (.userError s!"malformed request head: {reprStr error}")
 
+/-! ## Route-level request framing
+
+  A parsed head is not yet a message whose body this route can read: the framing fields are
+  validated before the handler is invoked and before any body byte is consumed, and both public
+  routes answer the same way. The shared framing verdict reports every refusal as one wire error,
+  so the route maps that verdict to the status the client observes and closes the connection in
+  every case. A request the client got wrong — a malformed or duplicated `Content-Length`, a
+  `Content-Length` together with `Transfer-Encoding`, a transfer-coding list that does not end in
+  `chunked`, or a `chunked` coding before the final one — is answered with 400. A final `chunked`
+  preceded by a coding this server does not decode is answered with 501.
+
+  `Transfer-Encoding` is defined only for HTTP/1.1. The shared framing verdict reads the framing
+  fields alone, so a request that names another version and carries the field is refused here. -/
+
+/-- The status a route answers when the request's framing fields are not one it can process, or
+`none` when they are. The final transfer coding decides whether the body's framing is one this
+server can be asked to read: a list that does not end in `chunked` is a request the client framed
+wrongly (400), as is a `chunked` coding placed before the final one. A final `chunked` preceded by
+a coding this server does not decode is a capability it does not implement (501). -/
+private def framingRefusal? (head : Http.H1.RequestHead) : Option Http.Status :=
+  let transferEncoding := Http.Wire.headerValues head.headers "transfer-encoding"
+  if !transferEncoding.isEmpty && head.version != Version.http11 then
+    some { code := 400 }
+  else
+    match Http.H1.requestBodyFraming head with
+    | .ok _ => none
+    | .error (.unsupportedTransferCoding codings) =>
+        let codings := codings.toList
+        let preceding := codings.dropLast
+        if codings.getLast? != some "chunked" then
+          some { code := 400 }
+        else if preceding.any (fun coding => coding == "chunked") then
+          some { code := 400 }
+        else some { code := 501 }
+    | .error _ => some { code := 400 }
+
+/-- The final response a route writes for a request it refuses before reading its body: the
+request's own version, the refusal status, no body, and a close. -/
+private def refusalResponse (head : Http.H1.RequestHead) (status : Http.Status) :
+    Http.Server.Response :=
+  { version := head.version, status := status, headers := #[], body := none }
+
 /-! ## The buffered route's request and response bodies
 
   The shared-scheduled route keeps the whole request body in memory and drains the handler's
@@ -582,14 +624,21 @@ private partial def handleConnectionBuffered {cap : Nat} (context : ServerContex
   match ← readHead? conn hooks pending with
   | none => pure ()
   | some (head, afterHead) => do
-      let (body, rest) ← readBody conn hooks head afterHead
-      let reader ← readerOver body
-      let response ← handler context { head := head, body := reader }
-      let reusable ←
-        writeResponseBuffered conn hooks head.method (reusableConnection head response) response
-      if reusable then
-        handleConnectionBuffered context hooks handler conn rest
-      else pure ()
+      match framingRefusal? head with
+      | some status => do
+          let _ ← writeResponseBuffered conn hooks head.method false
+            (refusalResponse head status)
+          pure ()
+      | none => do
+          let (body, rest) ← readBody conn hooks head afterHead
+          let reader ← readerOver body
+          let response ← handler context { head := head, body := reader }
+          let reusable ←
+            writeResponseBuffered conn hooks head.method (reusableConnection head response)
+              response
+          if reusable then
+            handleConnectionBuffered context hooks handler conn rest
+          else pure ()
 
 /-- Serve one accepted connection on the executor-local route: read one request head, hand the
 handler a live body cursor, and write its response head-first while streaming the body source
@@ -605,28 +654,34 @@ private partial def handleConnectionStreaming {cap : Nat} (context : ServerConte
   match ← readHead? conn hooks pending with
   | none => pure ()
   | some (head, afterHead) => do
-      let decoder ←
-        match Http.H1.requestBodyDecoder head with
-        | .ok state => pure state
-        | .error error =>
-            throw (.userError s!"request body framing refused: {reprStr error}")
-      let cursor ← liftIO (RequestCursor.new context conn hooks decoder afterHead)
-      let reader : Http.BodyReader := { next := cursor.next }
-      let response ← liftIO (handler context { head := head, body := reader })
-      -- The body must complete before the response's connection field is decided: a response
-      -- that leaves the connection reusable carries no close field, so a body that turns out
-      -- incomplete has to be answered with a close instead.
-      match ← drainRequestBody cursor with
-      | some rest => do
-          let reusable ←
-            writeResponseStreaming conn hooks head.method
-              (reusableConnection head response) response
-          if reusable then
-            handleConnectionStreaming context hooks handler conn rest
-          else pure ()
-      | none => do
-          let _ ← writeResponseStreaming conn hooks head.method false response
+      match framingRefusal? head with
+      | some status => do
+          let _ ← writeResponseStreaming conn hooks head.method false
+            (refusalResponse head status)
           pure ()
+      | none => do
+          let decoder ←
+            match Http.H1.requestBodyDecoder head with
+            | .ok state => pure state
+            | .error error =>
+                throw (.userError s!"request body framing refused: {reprStr error}")
+          let cursor ← liftIO (RequestCursor.new context conn hooks decoder afterHead)
+          let reader : Http.BodyReader := { next := cursor.next }
+          let response ← liftIO (handler context { head := head, body := reader })
+          -- The body must complete before the response's connection field is decided: a
+          -- response that leaves the connection reusable carries no close field, so a body that
+          -- turns out incomplete has to be answered with a close instead.
+          match ← drainRequestBody cursor with
+          | some rest => do
+              let reusable ←
+                writeResponseStreaming conn hooks head.method
+                  (reusableConnection head response) response
+              if reusable then
+                handleConnectionStreaming context hooks handler conn rest
+              else pure ()
+          | none => do
+              let _ ← writeResponseStreaming conn hooks head.method false response
+              pure ()
 
 /-- Accept until the executor is stopping, starting each accepted connection through
 `launch` and draining the bodies already started before returning. The poll interval is the
