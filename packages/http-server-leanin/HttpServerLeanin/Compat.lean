@@ -34,7 +34,7 @@ open LeanIn.Task
 
 /-- The bounds one compatibility serving route applies.
 
-`limits` is handed to the pinned H1 machine unchanged: the caller's `H1.Limits` keep their values,
+`limits` is handed to the pinned H1 machine unchanged: the caller's `LeanIn.Http.H1.Limits` keep their values,
 `autoContinue` among them. The machine writes its automatic interim `100 Continue` itself when that
 field is true, which it is in the default configuration, so a caller suppresses the interim
 response with `autoContinue := false`. `stallTimeout` bounds one connection read.
@@ -43,7 +43,7 @@ The stock handler's `onContinue` and `onFailure` hooks are never consulted, beca
 buffered before the handler runs. -/
 structure Config where
   /-- The protocol limits the H1 machine applies to each request. -/
-  limits : H1.Limits := {}
+  limits : LeanIn.Http.H1.Limits := {}
   /-- The longest a single connection read may wait for bytes or EOF. -/
   stallTimeout : Std.Time.Millisecond.Offset := 12000
 
@@ -55,9 +55,9 @@ under a fresh cancellation context, and its response is drained through the resp
 instance into the H1 head and the whole response body. An exception the handler raises stays on
 the `VM` error channel. -/
 def runStockHandlerVm {σ : Type} [Std.Http.Server.Handler σ] (state : σ)
-    (line : Std.Http.Request.Head) (body : ByteArray) : VM (H1.ResponseHead × ByteArray) := do
+    (line : Std.Http.Request.Head) (body : ByteArray) : VM (LeanIn.Http.H1.ResponseHead × ByteArray) := do
   let inst : Std.Http.Server.Handler σ := inferInstance
-  monadLift (show IO (H1.ResponseHead × ByteArray) from do
+  monadLift (show IO (LeanIn.Http.H1.ResponseHead × ByteArray) from do
     let stream ← LeanIn.Http.Compat.bodyStream body
     let ctx ← BaseIO.toIO Std.CancellationContext.new
     let request : Std.Http.Request Std.Http.Body.Stream := { line, body := stream }

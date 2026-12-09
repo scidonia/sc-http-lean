@@ -75,7 +75,7 @@
 -/
 import Http.Wire
 import HttpServerLeanin
-import LeanIn.Http.Contract
+import HttpServerLeanin.H1
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
@@ -396,7 +396,7 @@ def responseStream (status : Std.Http.Status) (headers : Std.Http.Headers)
   { line := { status := status, headers := headers }, body := .stream length? producer }
 
 /-- Read a request body to its end, returning every byte the connection supplied. -/
-def drainRequest (body : LeanIn.Http.Server.BodyReader VM) : VM ByteArray := do
+def drainRequest (body : HttpServerLeanin.H1.BodyReader) : VM ByteArray := do
   let mut received := ByteArray.empty
   let mut reading := true
   while reading do

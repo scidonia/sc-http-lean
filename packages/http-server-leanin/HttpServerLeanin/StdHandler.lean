@@ -4,11 +4,11 @@
   A `Handler` here takes a `Std.Http.Request` and returns a `Std.Http.Response`, so code written
   against `Std.Http.Server`'s request and response metadata runs on this package's caller-owned
   LeanIn loop with only its monad and body types changed: the request body is a live
-  `LeanIn.Http.Server.BodyReader Runtime.VM` and the response body a push `ResponseBody`. The
-  route is a conversion at dispatch, not a second protocol driver: `serve` hands each accepted
-  connection to LeanIn's H1 streaming driver, whose handler is the `Std`-shaped conversion
-  below, so the request head, body framing, keep-alive, and interim-response decisions stay with
-  the same machine the rest of this package's LeanIn serving runs on.
+  `HttpServerLeanin.H1.BodyReader` and the response body a push `ResponseBody`. The route is a
+  conversion at dispatch, not a second protocol driver: `serve` hands each accepted connection to
+  the package-local streaming driver, whose handler is the `Std`-shaped conversion below, so the
+  request head, body framing, keep-alive, and interim-response decisions stay with the
+  compatibility policy the rest of this package's LeanIn serving applies.
 
   The writer in this module is the route's own policy. It is deliberately not the core
   `HttpServerLeanin.serve`/`serveShared` final-response writer: those routes write one final
@@ -19,9 +19,7 @@
   clock of its own.
 -/
 import HttpServerLeanin.Context
-import LeanIn.Http.Contract
-import LeanIn.Http.H1
-import LeanIn.Http.Server
+import HttpServerLeanin.H1
 import LeanIn.Runtime.Net
 import LeanIn.Runtime.VM
 import LeanIn.Task.Error
@@ -29,7 +27,6 @@ import Std.Http.Server
 
 namespace HttpServerLeanin.StdHandler
 
-open LeanIn.Http
 open LeanIn.Runtime
 open LeanIn.Task
 
@@ -50,20 +47,26 @@ instance : Inhabited ResponseBody := ⟨.bytes .empty⟩
 /-- A request handler over `Std.Http`'s request and response types, with the two hooks the stock
 handler has. `onRequest` runs the request; `onContinue` answers an HTTP/1.1
 `Expect: 100-continue` before the request body is dispatched; `onFailure` is a notification. -/
-abbrev Handler :=
-  HandlerM VM VM (Server.BodyReader VM) ResponseBody
+structure Handler where
+  /-- Answer one request. -/
+  onRequest : Std.Http.Request H1.BodyReader → VM (Std.Http.Response ResponseBody)
+  /-- Whether to accept `Expect: 100-continue`. -/
+  onContinue : Std.Http.Request.Head → VM Bool := fun _ => pure true
+  /-- A notification of a handler, head, or transport failure. The failure still takes its usual
+  course. -/
+  onFailure : IO.Error → VM Unit := fun _ => pure ()
 
 /-! ## The route's options -/
 
 /-- The bounds and clock one `StdHandler` serving route applies.
 
-`limits` is handed to the pinned H1 machine unchanged. `stallTimeout` bounds one connection read.
-`date?` is the route's only source of a generated `Date`, and a provider is the default: a
-response that carries no `Date` of its own receives the IMF-fixdate of the instant the provider
-reports. An explicit provider is used in place of the default, and `none` disables generation
-entirely. -/
+`limits` is handed to the package-local compatibility driver unchanged. `stallTimeout` bounds one
+connection read. `date?` is the route's only source of a generated `Date`, and a provider is the
+default: a response that carries no `Date` of its own receives the IMF-fixdate of the instant the
+provider reports. An explicit provider is used in place of the default, and `none` disables
+generation entirely. -/
 structure Config where
-  /-- The protocol limits the H1 machine applies to each request. -/
+  /-- The protocol limits the driver applies to each request. -/
   limits : H1.Limits := {}
   /-- The longest a single connection read may wait for bytes or EOF. -/
   stallTimeout : Std.Time.Millisecond.Offset := 12000
@@ -74,15 +77,15 @@ structure Config where
 
 /-! ## Stock conversions
 
-  These mirror the pinned v0.9.2 `LeanIn.Http.StdHandler` conversions: the parsed head becomes a
-  stock `Std.Http.Request.Head`, a stock response head becomes the H1 head the driver writes,
+  These mirror the pinned v0.9.2 `StdHandler` conversions: the parsed head becomes a stock
+  `Std.Http.Request.Head`, a stock response head becomes the compatibility head the driver writes,
   and the peer address becomes the stock `RemoteAddr` extension. A head the conversion cannot
   represent is reported as an ordinary error, which the route answers with `400` after notifying
   `onFailure`, as upstream does. -/
 
-/-- H1's method to the stock method. A token the parser did not classify goes through
+/-- The codec's method to the stock method. A token the parser did not classify goes through
 `Std.Http.Method.ofString?`. -/
-private def methodToStock (h : H1.Head) : Except IO.Error Std.Http.Method :=
+private def methodToStock (h : H1.RequestHead) : Except IO.Error Std.Http.Method :=
   match h.method with
   | .get => .ok .get
   | .head => .ok .head
@@ -98,12 +101,12 @@ private def methodToStock (h : H1.Head) : Except IO.Error Std.Http.Method :=
       | some method => .ok method
       | none => .error (.userError s!"Http.StdHandler: unknown method {h.methodTokenString}")
 
-/-- H1's protocol version to the stock version. -/
+/-- The codec's protocol version to the stock version. -/
 private def versionToStock (v : H1.Version) : Std.Http.Version :=
   match v with | .v10 => .v10 | .v11 => .v11
 
-/-- The request head, with the header slices resolved to stock names and values. -/
-private def headToStock (h : H1.Head) : Except IO.Error Std.Http.Request.Head := do
+/-- The request head, with the field slices resolved to stock names and values. -/
+private def headToStock (h : H1.RequestHead) : Except IO.Error Std.Http.Request.Head := do
   let method ← methodToStock h
   let uri ← match Std.Http.RequestTarget.parse? h.targetString with
     | some uri => pure uri
@@ -153,7 +156,7 @@ private def suppliedContentLength? (rh : H1.ResponseHead) :
 
 /-- The `Extensions` a request starts with: the peer's address as
 `Std.Http.Server.RemoteAddr`, where `Std.Http.Server` puts it. -/
-private def extensionsOf (reader : Server.BodyReader VM) : Std.Http.Extensions :=
+private def extensionsOf (reader : H1.BodyReader) : Std.Http.Extensions :=
   match reader.peer with
   | some addr => Std.Http.Extensions.empty.insert (Std.Http.Server.RemoteAddr.mk addr)
   | none => Std.Http.Extensions.empty
@@ -203,11 +206,6 @@ private def withDate (date? : Option (IO Int)) (rh : H1.ResponseHead) : VM H1.Re
   A 205 is not one of those statuses, so a 205 response streams its body, and a handler's returned
   1xx status is written as its answered head. -/
 
-/-- Whether a status may not carry a body (RFC 9110 §6.4.1), as the pinned v0.9.2 Std writer
-applies it. A 205 is not in this set. -/
-private def bodyForbidden (status : Nat) : Bool :=
-  status < 200 || status == 204 || status == 304
-
 /-- Write a stock response through the driver's writer, adding a generated `Date` when the route
 has a clock and the handler gave none. A supplied `Content-Length` the writer retains is parsed
 as one decimal field and validated against the body it would frame: it must equal a `.bytes`
@@ -216,11 +214,11 @@ only declaration, so the writer counts the pieces against it and requires the to
 exactly there. A non-decimal or repeated value fails before the head. A `HEAD` response or a
 status that forbids a body skips the producer; a known stream length is still declared, and a
 forbidden status's supplied length is suppressed unread, as the pinned writer does. -/
-private def writeResponse (w : Server.ResponseWriter VM)
+private def writeResponse (w : H1.ResponseWriter)
     (response : Std.Http.Response ResponseBody) (date? : Option (IO Int))
     (headOnly : Bool := false) : VM Unit := do
   let rh ← withDate date? (responseHead response.line)
-  let forbidden := bodyForbidden response.line.status.toCode.toNat
+  let forbidden := H1.bodyForbidden response.line.status.toCode.toNat
   -- A forbidden status's supplied length is stripped rather than framing a body, so the pinned
   -- suppression leaves it unread.
   let declared ←
@@ -242,7 +240,7 @@ private def writeResponse (w : Server.ResponseWriter VM)
               throw (.userError
                 s!"Http.StdHandler: the response declares Content-Length {length}, but its body supplies {data.size} bytes")
         | none => pure ()
-        Server.Stream.respond w rh data
+        H1.respond w rh data
   | .stream length? write =>
       match declared with
       | some supplied =>
@@ -302,13 +300,13 @@ private def writeResponse (w : Server.ResponseWriter VM)
 already been read in full. The pinned writer appends its own `Connection: close` when the head
 already carries one, so refusing an undrained body, as a refused `Expect` does, sends both
 directives; that duplication is the pinned writer's output. -/
-private def refuse (reader : Server.BodyReader VM) (w : Server.ResponseWriter VM)
+private def refuse (reader : H1.BodyReader) (w : H1.ResponseWriter)
     (status : Nat) (reason : String) (date? : Option (IO Int)) : VM Unit := do
   let drained ← reader.drained
   let rh : H1.ResponseHead := { status, reason }
   let rh := if drained then rh else { rh with headers := rh.headers.push ("Connection", "close") }
   let rh ← withDate date? rh
-  Server.Stream.respond w rh .empty
+  H1.respond w rh .empty
 
 /-- Tell `onFailure` of a failure, discarding any error the hook raises itself. -/
 private def notify (handler : Handler) (error : IO.Error) : VM Unit := do
@@ -322,7 +320,7 @@ writer. `onContinue` decides the interim answer: accepted sends `100 Continue` a
 handler; refused, or raising, answers `417 Expectation Failed` without running it. `onFailure` is
 told of the failure and the failure then takes its usual course; a transport abort is told once
 and kept as the connection's outcome. -/
-private def toStream (handler : Handler) (date? : Option (IO Int)) : Server.VmStreamHandler :=
+private def toStream (handler : Handler) (date? : Option (IO Int)) : H1.StreamHandler :=
   fun head reader writer =>
     VM.tryAbort
       (try
@@ -357,19 +355,18 @@ private def toStream (handler : Handler) (date? : Option (IO Int)) : Server.VmSt
 The caller binds the listener and runs this route with `LeanIn.Runtime.runOn` on the same
 `Runtime.withCarrierLoop` loop and executor its `ServerContext` names; the route accepts until the
 executor is stopping and drains the connections already in flight. Each connection is handed to
-LeanIn's H1 streaming driver with the Std conversion above, and the continue decision is the
-handler's `onContinue`, so the driver's own automatic answer is off. -/
+the package-local compatibility driver with the Std conversion above, and the continue decision
+is the handler's `onContinue`, so the driver's own automatic answer is off. -/
 def serve {cap : Nat} (context : ServerContext cap) (listener : LeanIn.Runtime.Listener)
     (handler : Handler) (config : Config := {}) : LeanIn.Task.EAsync IO.Error Unit := do
   let hooks ← (monadLift (LeanIn.Runtime.Hooks.new : IO LeanIn.Runtime.Hooks) :
     LeanIn.Task.EAsync IO.Error LeanIn.Runtime.Hooks)
-  let driver : Server.Config :=
-    { clock := LeanIn.Runtime.Clock.live hooks
-      h1 := config.limits
+  let driver : H1.Config :=
+    { limits := config.limits
       stallTimeout := config.stallTimeout
       continuePolicy := .application }
   let body : LeanIn.Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit := fun conn =>
-    Server.serveConnStreamVm driver conn (toStream handler config.date?)
+    H1.serveConn driver (LeanIn.Runtime.Clock.live hooks) conn (toStream handler config.date?)
   LeanIn.Runtime.serveUntilStopped hooks context.executor listener
     (Std.Time.Millisecond.Offset.ofNat 10) body []
 
