@@ -105,8 +105,9 @@ private def methodToStock (h : H1.RequestHead) : Except IO.Error Std.Http.Method
 private def versionToStock (v : H1.Version) : Std.Http.Version :=
   match v with | .v10 => .v10 | .v11 => .v11
 
-/-- The request head, with the field slices resolved to stock names and values. -/
-private def headToStock (h : H1.RequestHead) : Except IO.Error Std.Http.Request.Head := do
+/-- The request head, with the field slices resolved to stock names and values. The buffered
+`Compat` route shares this conversion, as the pinned layer shares it between its two routes. -/
+def headToStock (h : H1.RequestHead) : Except IO.Error Std.Http.Request.Head := do
   let method ← methodToStock h
   let uri ← match Std.Http.RequestTarget.parse? h.targetString with
     | some uri => pure uri
