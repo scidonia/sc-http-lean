@@ -116,3 +116,10 @@ lean_exe «http-server-leanin-c12-check» where
   root := `C12SseContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The compiler-resolved import-closure check: it resolves every package library and check module
+with `Lean.importModules` and rejects a closure containing any `LeanIn.Http` module. It is not a
+default target, imports no native library, and needs no additional link arguments. -/
+lean_exe «http-server-leanin-import-closure-check» where
+  root := `ImportClosureCheck
+  srcDir := "check"

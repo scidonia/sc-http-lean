@@ -56,7 +56,6 @@
 -/
 import Http.Wire
 import HttpServerLeanin
-import LeanIn.Http.Contract
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock

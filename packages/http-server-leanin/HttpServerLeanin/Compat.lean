@@ -16,9 +16,8 @@
   generated: the stock handler's response head is written as the handler returned it.
 -/
 import HttpServerLeanin.Context
-import LeanIn.Http.Compat
-import LeanIn.Http.H1
-import LeanIn.Http.Server
+import HttpServerLeanin.H1
+import HttpServerLeanin.StdHandler
 import LeanIn.Runtime.Net
 import LeanIn.Runtime.VM
 import LeanIn.Task.Error
@@ -26,7 +25,6 @@ import Std.Http.Server
 
 namespace HttpServerLeanin.Compat
 
-open LeanIn.Http
 open LeanIn.Runtime
 open LeanIn.Task
 
@@ -34,10 +32,11 @@ open LeanIn.Task
 
 /-- The bounds one compatibility serving route applies.
 
-`limits` is handed to the pinned H1 machine unchanged: the caller's `H1.Limits` keep their values,
-`autoContinue` among them. The machine writes its automatic interim `100 Continue` itself when that
-field is true, which it is in the default configuration, so a caller suppresses the interim
-response with `autoContinue := false`. `stallTimeout` bounds one connection read.
+`limits` is handed to the package-local H1 machine unchanged: the caller's
+`HttpServerLeanin.H1.Limits` keep their values, `autoContinue` among them. The machine writes its
+automatic interim `100 Continue` itself when that field is true, which it is in the default
+configuration, so a caller suppresses the interim response with `autoContinue := false`.
+`stallTimeout` bounds one connection read.
 
 The stock handler's `onContinue` and `onFailure` hooks are never consulted, because the body is
 buffered before the handler runs. -/
@@ -47,38 +46,91 @@ structure Config where
   /-- The longest a single connection read may wait for bytes or EOF. -/
   stallTimeout : Std.Time.Millisecond.Offset := 12000
 
+/-! ## Stock conversions
+
+  These mirror the pinned v0.9.2 `Compat` conversions: the parsed head becomes a stock
+  `Std.Http.Request.Head` through the conversion the `Std`-shaped handler layer owns, the request
+  body becomes a stock body stream over the bytes already buffered, and a stock response is
+  drained through its body instance into a buffered head and body. -/
+
+/-- A stock body stream over bytes this route has already buffered. -/
+private def bodyStream (body : ByteArray) : IO Std.Http.Body.Stream :=
+  Std.Async.Async.block (Std.Http.Body.stream fun s => do
+    unless body.isEmpty do s.send ⟨body, #[]⟩
+    s.close)
+
+/-- Drain a stock response body through its `Std.Http.Body` instance. -/
+private partial def readBody {α : Type} (inst : Std.Http.Body α) (body : α)
+    (acc : ByteArray := .empty) : Std.Async.Async ByteArray := do
+  match ← Std.Http.Body.recv (self := inst) body with
+  | some chunk => readBody inst body (acc ++ chunk.data)
+  | none => pure acc
+
+/-- Convert a stock response to the compatibility head and its buffered body. The stock body is
+closed after its bytes are read and also when reading them fails. A close failure after a
+successful read propagates unchanged. When the read failed and the close then succeeds, the read
+error is rethrown unchanged; when the close fails as well, one `userError` names the read failure
+first and the close failure after it, since `IO.Error` has no cause field. -/
+private def responseToLeanIn {α : Type} (inst : Std.Http.Body α) (r : Std.Http.Response α) :
+    Std.Async.Async (H1.ResponseHead × ByteArray) := do
+  let body ← try
+      readBody inst r.body
+    catch readError => do
+      -- Only a close failure is captured here, so a successful close still leaves the read error
+      -- as the one this conversion raises.
+      let closed : Except IO.Error Unit ← try
+          Std.Http.Body.close (self := inst) r.body
+          pure (.ok ())
+        catch closeError => pure (.error closeError)
+      match closed with
+      | .ok () => throw readError
+      | .error closeError =>
+          throw (.userError
+            s!"Http.Compat: primary response body read failure: {readError}; additional cleanup failure while closing response body: {closeError}")
+  Std.Http.Body.close (self := inst) r.body
+  let headers := (r.line.headers.toList.map (fun (n, v) => (n.value, v.value))).toArray
+  return ({ status := r.line.status.toCode.toNat, reason := r.line.status.reasonPhrase, headers },
+    body)
+
+/-- Read a request body to completion through the driver's reader. The route buffers the whole
+body before the stock handler starts; the reader enforces `Limits.maxBody` and reports a
+transport failure or abort as usual. -/
+private partial def readAll (reader : H1.BodyReader) (acc : ByteArray := .empty) : VM ByteArray := do
+  match ← reader.recv 65536 with
+  | some chunk => readAll reader (acc ++ chunk)
+  | none => pure acc
+
 /-! ## Running a stock handler -/
 
 /-- Run a stock handler on one buffered request and return its converted response: the request
 head and the bytes of the request body become the stock request's `Body.Stream`, the handler runs
 under a fresh cancellation context, and its response is drained through the response body
-instance into the H1 head and the whole response body. An exception the handler raises stays on
-the `VM` error channel. -/
+instance into the compatibility head and the whole response body. An exception the handler raises
+stays on the `VM` error channel. -/
 def runStockHandlerVm {σ : Type} [Std.Http.Server.Handler σ] (state : σ)
     (line : Std.Http.Request.Head) (body : ByteArray) : VM (H1.ResponseHead × ByteArray) := do
   let inst : Std.Http.Server.Handler σ := inferInstance
   monadLift (show IO (H1.ResponseHead × ByteArray) from do
-    let stream ← LeanIn.Http.Compat.bodyStream body
+    let stream ← bodyStream body
     let ctx ← BaseIO.toIO Std.CancellationContext.new
     let request : Std.Http.Request Std.Http.Body.Stream := { line, body := stream }
     let response ← Std.Async.Async.block
       (ReaderT.run (inst.onRequest state request) ctx)
     Std.Async.Async.block
-      (LeanIn.Http.Compat.responseToLeanIn inst.responseBodyInstance response))
+      (responseToLeanIn inst.responseBodyInstance response))
 
 /-- The buffered conversion as the driver's streaming handler: convert the parsed head to the
 stock head, read the whole request body, run the stock handler, and write its response. A head the
 conversion cannot represent is thrown unchanged, so the driver answers it as the connection's
 failure. -/
-def ofStockVm {σ : Type} [Std.Http.Server.Handler σ] (state : σ) :
-    Server.VmStreamHandler :=
+def ofStockVm {σ : Type} [Std.Http.Server.Handler σ] (state : σ) : H1.StreamHandler :=
   fun head reader writer => do
-    let line ← match LeanIn.Http.Compat.headToStock head with
+    let line ← match StdHandler.headToStock head with
       | .ok line => pure line
       | .error error => throw error
-    let body ← Server.BodyReader.readAll reader
+    let body ← readAll reader
     let (rh, respBody) ← runStockHandlerVm state line body
-    Server.Stream.respond writer rh respBody
+    H1.respond writer rh respBody
 
 /-! ## The route -/
 
@@ -87,18 +139,19 @@ def ofStockVm {σ : Type} [Std.Http.Server.Handler σ] (state : σ) :
 The caller binds the listener and runs this route with `LeanIn.Runtime.runOn` on the same
 `Runtime.withCarrierLoop` loop and executor its `ServerContext` names; the route accepts until the
 executor is stopping and drains the connections already in flight. Each connection is handed to
-LeanIn's H1 streaming driver with the buffered conversion above. -/
+the package-local H1 streaming driver with the buffered conversion above, and the continue
+decision is the driver's own automatic answer, so the stock handler's hook is not consulted. -/
 def serve {cap : Nat} {σ : Type} [Std.Http.Server.Handler σ] (context : ServerContext cap)
     (listener : LeanIn.Runtime.Listener) (state : σ) (config : Config := {}) :
     LeanIn.Task.EAsync IO.Error Unit := do
   let hooks ← (monadLift (LeanIn.Runtime.Hooks.new : IO LeanIn.Runtime.Hooks) :
     LeanIn.Task.EAsync IO.Error LeanIn.Runtime.Hooks)
-  let driver : Server.Config :=
-    { clock := LeanIn.Runtime.Clock.live hooks
-      h1 := config.limits
-      stallTimeout := config.stallTimeout }
+  let driver : H1.Config :=
+    { limits := config.limits
+      stallTimeout := config.stallTimeout
+      continuePolicy := .automatic }
   let body : LeanIn.Runtime.Conn → LeanIn.Task.EAsync IO.Error Unit := fun conn =>
-    Server.serveConnStreamVm driver conn (ofStockVm state)
+    H1.serveConn driver (LeanIn.Runtime.Clock.live hooks) conn (ofStockVm state)
   LeanIn.Runtime.serveUntilStopped hooks context.executor listener
     (Std.Time.Millisecond.Offset.ofNat 10) body []
 
