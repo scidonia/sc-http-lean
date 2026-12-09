@@ -262,7 +262,7 @@ see `LICENSE` and `NOTICE`.
 
 ## Further reading
 
-- [http-server-leanin](packages/http-server-leanin/README.md) — the four server routes, request
+- [http-server-leanin](packages/http-server-leanin/README.md) — the five server routes, request
   limits, the caller-owned loop and context, and the package's build and checks
 - [transport-std](packages/transport-std/README.md)
 - [transport-leanin](packages/transport-leanin/README.md)

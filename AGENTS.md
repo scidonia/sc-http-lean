@@ -130,7 +130,8 @@ zero.
   `sorryAx`.
 - The caller binds the `LeanIn.Runtime.Listener`, builds a `ServerContext` from the loop and
   executor created with `Runtime.withCarrierLoop`, and runs each route with `Runtime.runOn` on that
-  same loop and executor. The core `serve` and `serveShared` routes poll `Listener.tryAccept` on
+  same loop and executor. The core `serve`, `serveUpgrade`, and `serveShared` routes poll
+  `Listener.tryAccept` on
   that executor until it reports stopping, then drain in-flight connections. `StdHandler` and
   `Compat` pass the same caller-bound listener to `Runtime.serveUntilStopped`; no package route
   starts its own loop, executor, or listener.
@@ -191,7 +192,8 @@ Run every command through the flake from the repository root.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
   ```
-- `http-server-leanin` server routes. The build, the C3–C11 route checks, and the import-closure
+- `http-server-leanin` server routes. The build, the C3–C12 route checks, the W2 upgrade and
+  SSE/WebSocket interleaving checks, and the import-closure
   check run from the package directory; each route check binds `127.0.0.1` and drives the route
   with a check-owned TCP client, while the import-closure check binds nothing and resolves every
   package library and check module with `Lean.importModules`. No external network, peer process, or
