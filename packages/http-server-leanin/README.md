@@ -5,7 +5,8 @@ The HTTP/1.1 server adapter over LeanIn's runtime. It drives `LeanIn.Runtime.Lis
 core's streaming handler interface through two package-local routes, and ships two `Std.Http`-shaped
 compatibility routes. The two core routes parse request heads and frame request bodies through the
 shared `Http.H1` and `Http.Wire` code; the compatibility routes run LeanIn's pinned H1 machine with
-the request and response types `Std.Http` defines.
+the request and response types `Std.Http` defines. `HttpServerLeanin.Sse` supplies the response
+fields and the body source an event stream is written with on the executor-local route.
 
 ## Requirements
 
@@ -25,7 +26,8 @@ pinned toolchain, `libuv`, and OpenSSL the linked check executables need.
 
 ## Routes
 
-`import HttpServerLeanin` brings in the context and all four routes.
+`import HttpServerLeanin` brings in the context, all four routes, and the server-sent-events
+response module.
 
 | Entry point | Route |
 | --- | --- |
@@ -60,6 +62,28 @@ connection closes without a status. A head declaring a fixed body longer than th
 answered `413` before the handler runs. A chunked body that crosses its cap is never answered with
 the handler's response: the connection closes without a status, and the streaming route's reader
 reports the cap error.
+
+## Server-sent events
+
+`HttpServerLeanin.Sse` supplies the transport-facing half of an event stream and serialises
+nothing: the producer supplies the bytes of one event at a time. `Sse.headers` is the response's
+`Content-Type: text/event-stream` and `Cache-Control: no-cache` fields, and `Sse.bodySource next`
+wraps a producer's successive `IO (Option ByteArray)` observations as a response `BodySource` —
+each `some piece` is one body piece, and `none` ends the stream.
+
+The source declares no length. On HTTP/1.1 the streaming `serve` route frames such a body with
+`Transfer-Encoding: chunked`: the head is written before the source is opened, and each nonempty
+piece is written as one complete chunk before the next is pulled. A chunked body's `openReader`
+and every pull run on a bounded blocking pool the route owns, so a producer that waits between
+events does not occupy the carrier and other connections on the same listener are served
+meanwhile; an exact-length body, and an unknown-length body that is close-delimited because the
+response is not HTTP/1.1, keep the inline pull. The route shuts the pool down before `serve`
+returns. `serveShared` drains the whole response body before the head declares its size, so a
+stream that stays open until the producer ends it is written on `serve`.
+
+An exception the producer raises reaches the route as that connection's failure and ends the
+stream without a terminal chunk. `openReader` repeats the producer action, so a producer that may
+be opened more than once has to be restartable; a live event stream opens it once.
 
 ## Context and loop
 
@@ -109,6 +133,17 @@ nix develop "path:$PWD" -c bash -c '
   done'
 ```
 
+The `c12` event-stream check runs on its own under an outer `timeout`: the check's own 10-second
+watchdog releases the gated event producer, so a route that parks its carrier fails its
+independence assertion instead of hanging, and the guard ends the process if anything else stalls.
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/http-server-leanin &&
+  lake build http-server-leanin-c12-check &&
+  timeout --kill-after=1s 40s lake exe http-server-leanin-c12-check'
+```
+
 | Target | What it checks |
 | --- | --- |
 | `http-server-leanin-c3-check` | `serve` forwards its handler's status and body source over a caller-owned listener and loop. |
@@ -120,6 +155,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-c9-check` | Both core routes apply the caller's head-byte, field-count, fixed-body, chunked-body, and trailer-field caps. |
 | `http-server-leanin-c10-check` | The `Std.Http`-shaped route: request and peer conversion, `Expect` handling, response status and body policy, known-length enforcement, failure notification. |
 | `http-server-leanin-c11-check` | The buffered stock-handler route with a `Std.Http.Server.Handler` value. |
+| `http-server-leanin-c12-check` | `serve` writes an event stream: the head fields, chunked framing, one complete chunk per piece and the terminal chunk, and a REST response on another connection while the event producer is still blocked. |
 
 The package keeps its checks; the repository conformance suite does not collect them. The core
 `Http.Server` handler and wire framing checks sit in the root workspace at `tests/server/Check.lean`
