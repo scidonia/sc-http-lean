@@ -89,3 +89,12 @@ lean_exe «http-server-leanin-c9-check» where
   root := `C9RequestLimitsContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The `Std.Http`-shaped route check: loopback exchanges through the public
+`StdHandler.serve` route observe request and peer conversion, `Expect` handling, response
+status and body policy, known-length enforcement, and failure notification. It is not a
+default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-c10-check» where
+  root := `C10StdHandlerContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
