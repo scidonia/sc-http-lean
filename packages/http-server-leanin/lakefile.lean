@@ -106,3 +106,12 @@ lean_exe «http-server-leanin-c11-check» where
   root := `C11CompatContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The upgrade-handover route check: loopback exchanges through the public `serveUpgrade` route
+observe the post-head bytes a continuation receives, the typed refusal and listener survival for
+a non-101 handover, and the request-entity guard against protocol bytes. It is not a default
+target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-w2-upgrade-contract» where
+  root := `W2UpgradeContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

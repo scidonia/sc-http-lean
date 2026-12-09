@@ -1,4 +1,5 @@
 import HttpServerLeanin.Context
+import HttpServerLeanin.Upgrade
 import Http.H1
 import Http.Server
 import LeanIn.Runtime.Basic
@@ -118,13 +119,14 @@ private partial def readHead? (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runti
 /-! ## Route-level request framing
 
   A parsed head is not yet a message whose body this route can read: the framing fields are
-  validated before the handler is invoked and before any body byte is consumed, and both public
-  routes answer the same way. The shared framing verdict reports every refusal as one wire error,
-  so the route maps that verdict to the status the client observes and closes the connection in
-  every case. A request the client got wrong — a malformed or duplicated `Content-Length`, a
-  `Content-Length` together with `Transfer-Encoding`, a transfer-coding list that does not end in
-  `chunked`, or a `chunked` coding before the final one — is answered with 400. A final `chunked`
-  preceded by a coding this server does not decode is answered with 501.
+  validated before the handler is invoked and before any body byte is consumed. `serve`,
+  `serveUpgrade`, and `serveShared` all reject the same invalid framing before dispatch. The shared
+  framing verdict reports every refusal as one wire error, so the route maps that verdict to the
+  status the client observes and closes the connection in every case. A request the client got
+  wrong — a malformed or duplicated `Content-Length`, a `Content-Length` together with
+  `Transfer-Encoding`, a transfer-coding list that does not end in `chunked`, or a `chunked` coding
+  before the final one — is answered with 400. A final `chunked` preceded by a coding this server does
+  not decode is answered with 501.
 
   `Transfer-Encoding` is defined only for HTTP/1.1. The shared framing verdict reads the framing
   fields alone, so a request that names another version and carries the field is refused here. -/
@@ -281,8 +283,9 @@ private def drainBodySource (source : Http.BodySource) :
 
 /-! ## The final-response status policy
 
-  These routes write one final response and implement no interim/final exchange and no protocol
-  upgrade, so a handler-returned informational status is refused before any response byte is
+  These final-response writers emit one response and do not implement interim responses or
+  protocol handover. The explicit `serveUpgrade` handover branch is handled separately; an
+  informational status returned as an ordinary response is refused before any response byte is
   written. A 205 response carries no content: its handler body source is never opened, the
   framing is `Content-Length: 0` unless the handler already declared a zero, and any other
   declared length is refused before the head. -/
@@ -831,15 +834,114 @@ private partial def handleConnectionBuffered {cap : Nat} (context : ServerContex
                   handleConnectionBuffered context hooks handler requestLimits conn rest
                 else pure ()
 
+/-! ## The upgrade handover channel
+
+  A continuation that takes over an accepted connection reaches it only through this channel. The
+  representation — the serving loop and executor, the accepted connection, and the connection's
+  hooks — stays private to the route that accepted it: an opaque spec keeps a public eliminator
+  off the type, so no caller can assemble a channel from parts it supplied, inspect one, or reach
+  the connection except through the channel's operations. Only the handover site below builds a
+  channel, over the connection this route is serving. -/
+
+/-- The representation of an upgrade channel: the serving loop and executor every operation runs
+on, the accepted connection, and that connection's hooks. -/
+private structure UpgradeChannelImpl (cap : Nat) where
+  /-- The serving loop and executor the channel's operations run on. -/
+  context : ServerContext cap
+  /-- The accepted connection the continuation owns. -/
+  conn : LeanIn.Runtime.Conn
+  /-- The connection's hooks. -/
+  hooks : LeanIn.Runtime.Hooks
+
+namespace UpgradeChannel
+
+/-- The operations behind an upgrade channel, kept in a private spec so the public type has no
+public eliminator: no `casesOn` can reach the connection or the serving context behind one. -/
+private structure Spec (cap : Nat) where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap the implementation the route constructed. -/
+  ofImpl : UpgradeChannelImpl cap → ty
+  /-- Unwrap a value for an operation in this module. -/
+  toImpl : ty → UpgradeChannelImpl cap
+
+private def specImpl (cap : Nat) : Spec cap where
+  ty := UpgradeChannelImpl cap
+  ofImpl := id
+  toImpl := id
+
+private opaque spec (cap : Nat) : Spec cap := specImpl cap
+
+end UpgradeChannel
+
+/-- **A connection an upgrade continuation owns.** A token rather than the connection itself: the
+serving context, connection, and hooks behind it are the private spec's, so only this route builds
+one, and a continuation holds it and issues every connection operation through `recv` and `send`.
+-/
+def UpgradeChannel (cap : Nat) : Type := (UpgradeChannel.spec cap).ty
+
+namespace UpgradeChannel
+
+/-- Build the channel over the connection this route has just accepted, for its continuation.
+Private: only the handover site in this module constructs one. -/
+private def ofConn {cap : Nat} (context : ServerContext cap) (conn : LeanIn.Runtime.Conn)
+    (hooks : LeanIn.Runtime.Hooks) : UpgradeChannel cap :=
+  (UpgradeChannel.spec cap).ofImpl ⟨context, conn, hooks⟩
+
+/-- The representation behind a channel, for this module's operations. -/
+private def toImpl {cap : Nat} (channel : UpgradeChannel cap) : UpgradeChannelImpl cap :=
+  (UpgradeChannel.spec cap).toImpl channel
+
+/-- Receive up to `size` bytes from the connection, re-entering the serving loop for the read.
+`none` is the peer's end of stream, which is not a failure. -/
+def recv {cap : Nat} (channel : UpgradeChannel cap) (size : UInt64 := 65536) :
+    IO (Option ByteArray) := do
+  let impl := UpgradeChannel.toImpl channel
+  match ← LeanIn.Runtime.runOn impl.context.loop impl.context.executor
+      (LeanIn.Runtime.Conn.recv impl.conn impl.hooks size) with
+  | .ok bytes => pure bytes
+  | .error error => throw error
+
+/-- Send one buffer on the connection, re-entering the serving loop for the write. -/
+def send {cap : Nat} (channel : UpgradeChannel cap) (bytes : ByteArray) : IO Unit := do
+  let impl := UpgradeChannel.toImpl channel
+  match ← LeanIn.Runtime.runOn impl.context.loop impl.context.executor
+      (LeanIn.Runtime.Conn.send impl.conn impl.hooks bytes) with
+  | .ok () => pure ()
+  | .error error => throw error
+
+end UpgradeChannel
+
+/-- The typed refusal that stops this handover before its head is written, or `none` when the
+head may be committed and the continuation run. -/
+def handoverRefusal? {cap : Nat} (framing : Http.Wire.RequestFraming)
+    (handover : Http.Server.Handover (UpgradeChannel cap)) : Option HandoverRefusal :=
+  if handover.response.status.code != 101 then
+    some (.statusNotSwitching handover.response.status)
+  else if handover.response.body.isSome then
+    some .responseCarriesBody
+  else if !(Http.Wire.headerValues handover.response.headers "content-length").isEmpty
+      || !(Http.Wire.headerValues handover.response.headers "transfer-encoding").isEmpty then
+    some .responseCarriesForbiddenFraming
+  else if requestFramingCarriesNoEntity framing then
+    none
+  else some (.requestCarriesEntity framing)
+
 /-- Serve one accepted connection on the executor-local route: read one request head, hand the
 handler a live body cursor, and write its response head-first while streaming the body source
 piece by piece. The request body's framing is validated before the handler runs, so a
-contradictory request never reaches it. After the handler returns, the body cursor is drained to
-its completion before the response's connection field is decided, so buffered body bytes are
-never parsed as the next request and a body that does not complete is answered with a close. -/
+contradictory request never reaches it. An ordinary response drains the body cursor to its
+completion before the response's connection field is decided, so buffered body bytes are never
+parsed as the next request and a body that does not complete is answered with a close. A
+handover instead leaves HTTP dispatch here: the retained bytes after the request head are the
+continuation's first bytes, so the cursor is never drained, the 101 head is written, the
+continuation runs inside this accepted connection's body, and no further request head is parsed
+on this connection. A refused handover is delivered to `onRefusal` as its typed value before any
+response byte, and only this connection then closes without a response. -/
 private partial def handleConnectionStreaming {cap : Nat} (context : ServerContext cap)
     (hooks : LeanIn.Runtime.Hooks)
-    (handler : Http.Server.Handler (ServerContext cap)) (requestLimits : RequestLimits)
+    (handler : Http.Server.UpgradeHandler (ServerContext cap) (UpgradeChannel cap))
+    (onRefusal : HandoverRefusal → IO Unit) (requestLimits : RequestLimits)
     (conn : LeanIn.Runtime.Conn) (pending : ByteArray) :
     LeanIn.Task.EAsync IO.Error Unit := do
   match ← readHead? conn hooks requestLimits pending with
@@ -870,32 +972,55 @@ private partial def handleConnectionStreaming {cap : Nat} (context : ServerConte
               (RequestCursor.new context conn hooks requestLimits.wire
                 requestLimits.maxBodyBytes decoder afterHead)
             let reader : Http.BodyReader := { next := cursor.next }
-            let response ← liftIO (handler context { head := head, body := reader })
-            -- The body must complete before the response's connection field is decided: a
-            -- response that leaves the connection reusable carries no close field, so a body
-            -- that turns out incomplete has to be answered with a close instead.
-            let rest? ← drainRequestBody cursor
-            if ← liftIO cursor.overflowed.get then
-              -- The body crossed its configured byte cap. The handler's response must not be
-              -- written, and the connection ends here.
-              pure ()
-            else if ← liftIO cursor.trailerLimited.get then
-              -- The chunked trailer section crossed the configured field cap. No trailer field
-              -- is exposed, the handler's response is suppressed, and the connection ends here
-              -- without a numeric status.
-              pure ()
-            else
-              match rest? with
-              | some rest => do
-                  let reusable ←
-                    writeResponseStreaming conn hooks head.method
-                      (reusableConnection head response) response
-                  if reusable then
-                    handleConnectionStreaming context hooks handler requestLimits conn rest
-                  else pure ()
-              | none => do
-                  let _ ← writeResponseStreaming conn hooks head.method false response
+            let result ← liftIO (handler context { head := head, body := reader })
+            match result with
+            | .response response => do
+                -- The body must complete before the response's connection field is decided: a
+                -- response that leaves the connection reusable carries no close field, so a body
+                -- that turns out incomplete has to be answered with a close instead.
+                let rest? ← drainRequestBody cursor
+                if ← liftIO cursor.overflowed.get then
+                  -- The body crossed its configured byte cap. The handler's response must not be
+                  -- written, and the connection ends here.
                   pure ()
+                else if ← liftIO cursor.trailerLimited.get then
+                  -- The chunked trailer section crossed the configured field cap. No trailer
+                  -- field is exposed, the handler's response is suppressed, and the connection
+                  -- ends here without a numeric status.
+                  pure ()
+                else
+                  match rest? with
+                  | some rest => do
+                      let reusable ←
+                        writeResponseStreaming conn hooks head.method
+                          (reusableConnection head response) response
+                      if reusable then
+                        handleConnectionStreaming context hooks handler onRefusal requestLimits
+                          conn rest
+                      else pure ()
+                  | none => do
+                      let _ ← writeResponseStreaming conn hooks head.method false response
+                      pure ()
+            | .handover handover => do
+                -- The handover is validated before any response byte. A refused handover is
+                -- delivered to the caller's observer as its typed value, and only this
+                -- connection closes: the route keeps serving and no response head is committed.
+                -- Response Content-Length and Transfer-Encoding fields are refused
+                -- case-insensitively; supplied fields are never rewritten.
+                -- The request's own framing verdict decides whether it carries an entity: only
+                -- an absent or a zero-length framing continues, because every other framing
+                -- would put HTTP body octets in the continuation's first bytes.
+                match Http.H1.requestBodyFraming head with
+                | .error error =>
+                    throw (.userError s!"request body framing refused: {reprStr error}")
+                | .ok framing =>
+                    match handoverRefusal? framing handover with
+                    | some refusal => liftIO (onRefusal refusal)
+                    | none => do
+                        writeHandoverHead conn hooks handover.response
+                        let channel := UpgradeChannel.ofConn context conn hooks
+                        liftIO (handover.continuation afterHead channel)
+                pure ()
 
 /-- Accept until the executor is stopping, starting each accepted connection through
 `launch` and draining the bodies already started before returning. The poll interval is the
@@ -922,14 +1047,20 @@ private partial def acceptLoop {cap : Nat} (context : ServerContext cap)
           LeanIn.Task.EAsync IO.Error Unit)
         acceptLoop context hooks clock listener interval launch registry
 
-def serve {cap : Nat} (context : ServerContext cap) (listener : LeanIn.Runtime.Listener)
-    (handler : Http.Server.Handler (ServerContext cap))
-    (requestLimits : RequestLimits := {}) :
+/-- Serve accepted connections on the executor-local route: one connection body per accepted
+client, launched on the executor and drained when the route stops. Both `serve` and
+`serveUpgrade` are this route; the handler result decides whether a connection ever leaves HTTP
+dispatch, and `onRefusal` is the route's channel for a handover it refused. -/
+private def serveExecutorLocal {cap : Nat} (context : ServerContext cap)
+    (listener : LeanIn.Runtime.Listener)
+    (handler : Http.Server.UpgradeHandler (ServerContext cap) (UpgradeChannel cap))
+    (onRefusal : HandoverRefusal → IO Unit) (requestLimits : RequestLimits) :
     LeanIn.Task.EAsync IO.Error Unit := do
   let hooks : LeanIn.Runtime.Hooks ← liftIO LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live hooks
   let body := fun client =>
-    handleConnectionStreaming context hooks handler requestLimits client ByteArray.empty
+    handleConnectionStreaming context hooks handler onRefusal requestLimits client
+      ByteArray.empty
   let launch : LeanIn.Runtime.Conn → LeanIn.Task.EAsync IO.Error
       (LeanIn.Task.Task (Except IO.Error Unit)) :=
     fun client => LeanIn.Task.EAsync.ofAsync
@@ -938,6 +1069,33 @@ def serve {cap : Nat} (context : ServerContext cap) (listener : LeanIn.Runtime.L
     liftIO LeanIn.Task.Registry.new
   acceptLoop context hooks clock listener (Std.Time.Millisecond.Offset.ofNat 10)
     launch registry
+
+/-- Serve ordinary HTTP responses on the executor-local route. This is the route's original
+call pattern: a `Http.Server.Handler` returns one response per request, the connection stays an
+HTTP connection, and no handover is possible, so the route installs a refusal channel nothing can
+reach. An adapter that also accepts handovers selects `serveUpgrade` instead; both routes share
+this executor-local connection path. -/
+def serve {cap : Nat} (context : ServerContext cap) (listener : LeanIn.Runtime.Listener)
+    (handler : Http.Server.Handler (ServerContext cap))
+    (requestLimits : RequestLimits := {}) :
+    LeanIn.Task.EAsync IO.Error Unit :=
+  serveExecutorLocal context listener
+    (Http.Server.Handler.asUpgrade handler) (fun _ => pure ()) requestLimits
+
+/-- Serve upgrade-capable results on the executor-local route. A handler result that is an
+ordinary response is written exactly as `serve` writes it; a handover writes its 101 head and
+runs its continuation over the same accepted connection, which then parses no further HTTP
+request. A handover the route refuses is delivered to `onRefusal` as its typed `HandoverRefusal`
+before any response byte; only that connection then closes without a response, and the route
+keeps serving. `onRefusal` is required, so a refusal is never dropped. This is the only route
+that executes a handover: `serveShared`, `StdHandler`, and `Compat` keep their own response
+policies and no upgrade path. -/
+def serveUpgrade {cap : Nat} (context : ServerContext cap) (listener : LeanIn.Runtime.Listener)
+    (handler : Http.Server.UpgradeHandler (ServerContext cap) (UpgradeChannel cap))
+    (onRefusal : HandoverRefusal → IO Unit)
+    (requestLimits : RequestLimits := {}) :
+    LeanIn.Task.EAsync IO.Error Unit :=
+  serveExecutorLocal context listener handler onRefusal requestLimits
 
 def serveShared {cap : Nat} (context : ServerContext cap)
     (listener : LeanIn.Runtime.Listener) (handler : SharedHandler (ServerContext cap))
