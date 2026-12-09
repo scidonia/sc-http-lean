@@ -134,6 +134,10 @@ nix develop "path:$PWD" -c bash -c '
   for n in 3 4 5 6 7 8 9 10 11; do
     lake build "http-server-leanin-c$n-check" &&
     lake exe "http-server-leanin-c$n-check" || exit 1
+  done &&
+  for n in w2-upgrade-contract sse-websocket-interleaving-contract; do
+    lake build "http-server-leanin-$n" &&
+    lake exe "http-server-leanin-$n" || exit 1
   done'
 ```
 
@@ -148,6 +152,8 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-c9-check` | `serve` and `serveShared` apply the caller's head-byte, field-count, fixed-body, chunked-body, and trailer-field caps. |
 | `http-server-leanin-c10-check` | The `Std.Http`-shaped route: request and peer conversion, `Expect` handling, response status and body policy, known-length enforcement, failure notification. |
 | `http-server-leanin-c11-check` | The buffered stock-handler route with a `Std.Http.Server.Handler` value. |
+| `http-server-leanin-w2-upgrade-contract` | Check-owned contract for executor-local handover bytes, refusal paths, and bare-101 behavior. |
+| `http-server-leanin-sse-websocket-interleaving-contract` | Check-owned integration contract for the W2 SSE/REST/WebSocket interleaving assertions. |
 
 The package keeps its checks; the repository conformance suite does not collect them. The core
 `Http.Server` handler and wire framing checks sit in the root workspace at `tests/server/Check.lean`

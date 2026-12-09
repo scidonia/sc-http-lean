@@ -89,10 +89,18 @@ namespace W2UpgradeContract
   property of the public signatures rather than of a wire exchange: no request an alternate route
   serves can ask it to leave HTTP dispatch. Each ascription spells out the route's complete public
   telescope — the implicit `cap`, `Compat`'s state type and its typeclass, the caller's context and
-  listener, the handler form expanded rather than named through an abbreviation, the options
-  parameter with its default, and the returned effect — and fails to elaborate if a parameter is
-  widened to an upgrade-capable handler or the telescope is reordered. This is a compile-time
-  interface check; it asserts no served behavior and observes no wire exchange.
+  listener, the handler form, the options parameter with its default, and the returned effect —
+  and fails to elaborate if a parameter is widened to an upgrade-capable handler or the telescope
+  is reordered. The anonymous handler forms are expanded in the ascription rather than named
+  through an abbreviation — the request handler function types of `serveUpgrade`, `serve`, and
+  `serveShared`, and `Compat`'s state type with its `Std.Http.Server.Handler` instance — while
+  `StdHandler.serve`'s handler form is the public `HttpServerLeanin.StdHandler.Handler` name.
+  Naming that handler type does not put the no-`Handover` property on the pin: source inspection of
+  `HttpServerLeanin.StdHandler.Handler` establishes it, because its `onRequest` returns an ordinary
+  `Std.Http.Response` rather than the `Http.Server.HandlerResult` a handover requires, so a handler
+  of that shape cannot construct one, and source inspection of each other route's own definition
+  and telescope establishes the same for its expanded form. This is a compile-time interface check;
+  it asserts no served behavior and observes no wire exchange.
 
   Each pin names the route with `@` and spells the defaulted options binder as the definition
   elaborates it, `optParam … {}`: a bare route ascription has its defaulted options argument filled
@@ -119,9 +127,7 @@ namespace W2UpgradeContract
 
 #check (@HttpServerLeanin.StdHandler.serve :
   {cap : Nat} → HttpServerLeanin.ServerContext cap → LeanIn.Runtime.Listener →
-    LeanIn.Http.HandlerM LeanIn.Runtime.VM LeanIn.Runtime.VM
-      (LeanIn.Http.Server.BodyReader LeanIn.Runtime.VM)
-      HttpServerLeanin.StdHandler.ResponseBody →
+    HttpServerLeanin.StdHandler.Handler →
     optParam HttpServerLeanin.StdHandler.Config {} → LeanIn.Task.EAsync IO.Error Unit)
 
 #check (@HttpServerLeanin.Compat.serve :

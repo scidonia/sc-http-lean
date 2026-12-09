@@ -3,6 +3,7 @@ import HttpServerLeanin.Upgrade
 import Http.H1
 import Http.Server
 import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Blocking
 import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
@@ -50,6 +51,16 @@ private def liftIO {α : Type} (action : IO α) : LeanIn.Task.EAsync IO.Error α
       (fun (error : IO.Error) =>
         (pure (Except.error error) : BaseIO (Except IO.Error α)))
     k result ctx⟩
+
+/-- The width of the route's blocking pool, which serves an unknown-length response body: such a
+producer may wait indefinitely between pieces — a kept-open event stream is the ordinary case — so
+its `openReader` and every `next` pull run on a pool thread and the carrier that would otherwise be
+parked inside the producer stays free for the next connection. A known-length body is finite and
+keeps its inline pull, which is also what keeps its close timing the route's. Several unknown-length
+streams may be waiting on their producers at the same time, so the width is more than one: one
+blocked provider must not hold up another streaming body. The pool is the route's, created with the
+route and shut down when the route has drained. -/
+private def streamingPoolWidth : Nat := 4
 
 /-- Whether a header with this name is already present, matched case-insensitively. -/
 private def hasHeader (headers : Array Http.Header) (name : String) : Bool :=
@@ -422,7 +433,12 @@ private def writeResponseBuffered (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.R
   The head is written before the body source is opened, and each piece is written as it is
   pulled. The source's `length` selects the framing: an exact length is written (and checked) as
   `Content-Length`, an unknown length is chunked on HTTP/1.1 and close-delimited otherwise. A
-  HEAD request and a status that forbids a body write no body bytes and never open the source. -/
+  HEAD request and a status that forbids a body write no body bytes and never open the source.
+
+  An unknown-length body may wait indefinitely between pieces, so a chunked body's reader is
+  opened and pulled on the route's blocking pool and the carrier stays free. A known-length body
+  is finite: its reader is opened and pulled inline, which keeps the connection's close timing
+  the route's. -/
 
 /-- One lowercase hexadecimal digit. -/
 private def chunkHexDigit (n : Nat) : Char :=
@@ -481,16 +497,18 @@ private partial def streamFixed (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Run
 
 /-- Write a chunked response body. Each nonempty piece is its own chunk, and the terminal zero
 chunk is written only after the source reports its end; a source error after the head was written
-closes the connection without a terminal chunk or a second response. -/
+closes the connection without a terminal chunk or a second response. The producer may wait
+indefinitely between pieces, so every pull runs on the route's blocking pool. -/
 private partial def streamChunked (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
-    (reader : Http.BodyReader) : LeanIn.Task.EAsync IO.Error Unit := do
-  match ← liftIO reader.next with
+    (pool : LeanIn.Runtime.BlockingPool) (reader : Http.BodyReader) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  match ← LeanIn.Runtime.spawnBlockingE pool hooks reader.next with
   | .piece piece =>
       if !piece.isEmpty then do
         LeanIn.Runtime.Conn.send conn hooks (chunkSizeLine piece.size)
         LeanIn.Runtime.Conn.send conn hooks piece
         LeanIn.Runtime.Conn.send conn hooks chunkDataEnd
-      streamChunked conn hooks reader
+      streamChunked conn hooks pool reader
   | .end => LeanIn.Runtime.Conn.send conn hooks lastChunk
   | .error detail =>
       throw (.userError
@@ -551,7 +569,8 @@ response that leaves the connection reusable carries none, and one that ends it 
 the response's version is not HTTP/1.1, or because a close-delimited body ends only when the
 connection does. Returns whether the connection remains reusable after the response. -/
 private def writeResponseStreaming (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
-    (method : Http.Method) (persist : Bool) (response : Http.Server.Response) :
+    (pool : LeanIn.Runtime.BlockingPool) (method : Http.Method) (persist : Bool)
+    (response : Http.Server.Response) :
     LeanIn.Task.EAsync IO.Error Bool := do
   refuseInformational response.status
   if hasHeader response.headers "transfer-encoding" then
@@ -618,8 +637,8 @@ private def writeResponseStreaming (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.
       match response.body with
       | none => pure ()
       | some source =>
-          let reader ← liftIO source.openReader
-          streamChunked conn hooks reader
+          let reader ← LeanIn.Runtime.spawnBlockingE pool hooks source.openReader
+          streamChunked conn hooks pool reader
   | .closeDelimited =>
       match response.body with
       | none => pure ()
@@ -939,7 +958,7 @@ continuation runs inside this accepted connection's body, and no further request
 on this connection. A refused handover is delivered to `onRefusal` as its typed value before any
 response byte, and only this connection then closes without a response. -/
 private partial def handleConnectionStreaming {cap : Nat} (context : ServerContext cap)
-    (hooks : LeanIn.Runtime.Hooks)
+    (hooks : LeanIn.Runtime.Hooks) (pool : LeanIn.Runtime.BlockingPool)
     (handler : Http.Server.UpgradeHandler (ServerContext cap) (UpgradeChannel cap))
     (onRefusal : HandoverRefusal → IO Unit) (requestLimits : RequestLimits)
     (conn : LeanIn.Runtime.Conn) (pending : ByteArray) :
@@ -947,19 +966,19 @@ private partial def handleConnectionStreaming {cap : Nat} (context : ServerConte
   match ← readHead? conn hooks requestLimits pending with
   | .endOfConnection => pure ()
   | .limit => do
-      let _ ← writeResponseStreaming conn hooks .get false headLimitRefusal
+      let _ ← writeResponseStreaming conn hooks pool .get false headLimitRefusal
       pure ()
   | .ok head afterHead => do
       match framingRefusal? head with
       | some status => do
-          let _ ← writeResponseStreaming conn hooks head.method false
+          let _ ← writeResponseStreaming conn hooks pool head.method false
             (refusalResponse head status)
           pure ()
       | none => do
           if fixedBodyOverLimit requestLimits head then do
             -- A declared fixed length beyond the body cap is refused with 413 and a close
             -- before the handler runs.
-            let _ ← writeResponseStreaming conn hooks head.method false
+            let _ ← writeResponseStreaming conn hooks pool head.method false
               (refusalResponse head { code := 413 })
             pure ()
           else do
@@ -992,14 +1011,14 @@ private partial def handleConnectionStreaming {cap : Nat} (context : ServerConte
                   match rest? with
                   | some rest => do
                       let reusable ←
-                        writeResponseStreaming conn hooks head.method
+                        writeResponseStreaming conn hooks pool head.method
                           (reusableConnection head response) response
                       if reusable then
-                        handleConnectionStreaming context hooks handler onRefusal requestLimits
+                        handleConnectionStreaming context hooks pool handler onRefusal requestLimits
                           conn rest
                       else pure ()
                   | none => do
-                      let _ ← writeResponseStreaming conn hooks head.method false response
+                      let _ ← writeResponseStreaming conn hooks pool head.method false response
                       pure ()
             | .handover handover => do
                 -- The handover is validated before any response byte. A refused handover is
@@ -1056,10 +1075,11 @@ private def serveExecutorLocal {cap : Nat} (context : ServerContext cap)
     (handler : Http.Server.UpgradeHandler (ServerContext cap) (UpgradeChannel cap))
     (onRefusal : HandoverRefusal → IO Unit) (requestLimits : RequestLimits) :
     LeanIn.Task.EAsync IO.Error Unit := do
+  let pool ← liftIO (LeanIn.Runtime.BlockingPool.new streamingPoolWidth)
   let hooks : LeanIn.Runtime.Hooks ← liftIO LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live hooks
   let body := fun client =>
-    handleConnectionStreaming context hooks handler onRefusal requestLimits client
+    handleConnectionStreaming context hooks pool handler onRefusal requestLimits client
       ByteArray.empty
   let launch : LeanIn.Runtime.Conn → LeanIn.Task.EAsync IO.Error
       (LeanIn.Task.Task (Except IO.Error Unit)) :=
@@ -1067,8 +1087,17 @@ private def serveExecutorLocal {cap : Nat} (context : ServerContext cap)
       (LeanIn.Task.Async.spawn (LeanIn.Runtime.Conn.serveBody body client))
   let registry : LeanIn.Task.Registry (Except IO.Error Unit) ←
     liftIO LeanIn.Task.Registry.new
-  acceptLoop context hooks clock listener (Std.Time.Millisecond.Offset.ofNat 10)
-    launch registry
+  -- The pool's threads are the route's, and the route owns their lifetime: the accept loop drains
+  -- every connection it started before it returns, so a shutdown after the loop ends no job early.
+  -- A loop that fails still shuts the pool down before the failure leaves `serveExecutorLocal`, so
+  -- no worker thread outlives the route either way.
+  try
+    acceptLoop context hooks clock listener (Std.Time.Millisecond.Offset.ofNat 10)
+      launch registry
+  catch error => do
+    liftIO pool.shutdownAndWait
+    throw error
+  liftIO pool.shutdownAndWait
 
 /-- Serve ordinary HTTP responses on the executor-local route. This is the route's original
 call pattern: a `Http.Server.Handler` returns one response per request, the connection stays an
