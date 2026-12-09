@@ -1,15 +1,16 @@
 # sc-http-lean
 
-An HTTP/1.1 client library for Lean 4 with a runtime-agnostic core and separate transport
-backends.
+An HTTP/1.1 client and server library for Lean 4 with a runtime-agnostic core and separate
+transport and server packages.
 
-The core models requests and responses, encodes and decodes HTTP/1.1, drives one exchange as a
-pure state machine, and decides retry, redirect and connection-reuse policy. It imports no runtime
-adapter, invokes no `IO` action in its pure modules, reads no clock, and opens no socket. The
-effects belong to adapters that ship as their own packages: `packages/transport-std` carries an
-exchange over `Std.Async`, and `packages/transport-leanin` carries one over LeanIn's TCP carrier.
-RFC 6455 WebSocket clients for both native backends ship in `packages/websocket-std` and
-`packages/websocket-leanin`.
+The core models both sides of HTTP/1.1, encodes and decodes its wire syntax, drives one client
+exchange as a pure state machine, parses and frames server requests, and decides retry, redirect
+and connection-reuse policy. It imports no runtime adapter, invokes no `IO` action in its pure
+modules, reads no clock, and opens no socket. The effects belong to packages that ship separately:
+`packages/transport-std` carries a client exchange over `Std.Async`, `packages/transport-leanin`
+carries one over LeanIn's TCP carrier, and `packages/http-server-leanin` serves requests on
+LeanIn's listener and connections. RFC 6455 WebSocket clients for both native backends ship in
+`packages/websocket-std` and `packages/websocket-leanin`.
 
 The core types, codecs and engine are shared, so the same client behaviour is available on either
 runtime. Choosing a backend changes who owns the socket, the clock, cancellation and the TLS
@@ -19,16 +20,17 @@ The package is the home of `Http.Method`, `Http.Status`, `Http.Header`, `Http.Ur
 `Http.Response`, and the exchange stream types. `scidonia-cloud-lean` consumes this package for its
 client rather than defining a second model.
 
-## The core and its backends
+## The core and its packages
 
 The root `http` package is the runtime-agnostic core. Its dependency manifest is empty, and its
 import closure contains neither `LeanIn` nor `Std.Async`.
 
 | Package | Runtime | Role |
 | --- | --- | --- |
-| root `http` | none | HTTP values, wire codecs, exchange engine, policy, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors |
-| `packages/transport-std` | `Std.Async` | HTTP/1.1 adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
-| `packages/transport-leanin` | LeanIn | HTTP/1.1 adapter over a `LeanIn.Net.Tcp.Client`, with verified HTTPS |
+| root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors |
+| `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
+| `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.Client`, with verified HTTPS |
+| `packages/http-server-leanin` | LeanIn | HTTP/1.1 server over `LeanIn.Runtime.Listener` and `LeanIn.Runtime.Conn`, with streaming and `Std.Http`-compatibility routes |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
 
@@ -144,6 +146,46 @@ perform a close handshake.
   applies a per-receive stop token and relative deadline; the client holds no timer or clock of its
   own.
 
+## Server
+
+`packages/http-server-leanin` serves HTTP/1.1 over LeanIn's `Runtime.Listener` and
+`Runtime.Conn`. The protocol work stays in the core: `HttpServerLeanin.serve` and `serveShared`
+parse request heads and frame request bodies through the shared `Http.H1` and `Http.Wire` code,
+run a handler from `Http.Server`, and reuse the `Http.Value` types and wire syntax the client
+uses. `serve` is the executor-local default — each accepted connection is spawned on the
+accepting worker's route, and the handler pulls a live request `BodyReader` and returns a response
+whose optional body source is streamed head-first. `serveShared` injects each connection into the
+caller's executor, reads the whole request body before dispatch, and drains the response body
+before the head declares its size.
+
+`RequestLimits` bounds request-head bytes and fields, chunked-trailer fields, and, optionally,
+decoded request-body octets. An over-limit request head receives `431` before the handler runs;
+a declared fixed body over its cap receives `413`. A chunked body over its cap closes without a
+status. An over-limit trailer gets `431` before dispatch on `serveShared`; on streaming `serve`,
+the handler has already dispatched, so the connection closes without a status. Both core routes
+close the connection on a request-head refusal: malformed framing is `400`, and `501` applies
+only when a final `chunked` transfer coding follows a coding this server does not implement. A
+list without final `chunked` or with an earlier `chunked` receives `400`. Malformed chunked-body
+framing is a body-read error, not a `400` request-head refusal. A connection is reused only for
+two HTTP/1.1 messages that neither side marks `Connection: close`.
+
+The caller binds the listener and builds a `ServerContext` from the loop and executor created with
+`Runtime.withCarrierLoop`. The caller starts each route with `Runtime.runOn` on that loop and
+executor; `serve` and `serveShared` poll the listener on that executor, while `StdHandler` and
+`Compat` pass it to `Runtime.serveUntilStopped`. The loop, executor, listener, context and pool
+stay inside the `withCarrierLoop` continuation. `ServerContext` carries the client pool built for
+exactly that loop and executor, so a handler reaches an upstream through `context.pool` on the
+serving loop without opening a nested `Runtime.withCarrierLoop` or sharing a pool across loops.
+
+Two compatibility routes serve `Std.Http`-shaped handlers. `HttpServerLeanin.StdHandler` is the
+streaming route: its handler has the `Std.Http.Server` request and response shape, its
+`onContinue` decides `100-continue`, request head, framing, keep-alive and interim decisions stay
+with the pinned H1 compatibility route, and a `Date` is generated when the response carries none.
+`HttpServerLeanin.Compat` is the buffered route: it serves a stock `Std.Http.Server.Handler` after
+reading the whole request body, generates no `Date`, and does not consult the stock `onContinue`
+or `onFailure` hooks. The [package README](packages/http-server-leanin/README.md) documents all
+four routes, their limits and their configuration.
+
 ## Using the library
 
 Import the core modules you need from an ordinary Lean file. The library's sources are ordinary,
@@ -165,14 +207,16 @@ def renderedHead : Except Http.Wire.WireError ByteArray :=
   Http.Wire.renderRequestHead request
 ```
 
-To carry an exchange, use a backend package: `import TransportStd` and call
+To carry a client exchange, use a client package: `import TransportStd` and call
 `TransportStd.exchange`, or `import TransportLeanin` and call `TransportLeanin.openStream` or
-`TransportLeanin.openExchange`. The package READMEs document their configuration and event
-surfaces.
+`TransportLeanin.openExchange`. To serve, `import HttpServerLeanin`, bind a
+`LeanIn.Runtime.Listener`, build a `ServerContext` over the caller's loop and run
+`HttpServerLeanin.serve` or `serveShared` on it. The package READMEs document their configuration
+and event surfaces.
 
 ## Scope and limitations
 
-- The native adapters speak HTTP/1.1; gRPC is not implemented.
+- The client adapters and the server speak HTTP/1.1; gRPC is not implemented.
 - Proxy `CONNECT`, cookie jars and S3 request signing are out of scope.
 - The library does not negotiate content coding: it does not send `Accept-Encoding` or select a
   coding automatically. A caller that advertises gzip can decode a complete response body through
@@ -200,15 +244,22 @@ cases plus the `std` and `leanin` public routes and the WebSocket cases:
 nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
 ```
 
-Each adapter package documents its own build and check command, including the loopback peers and
-the `cc`/`openssl` requirements:
+The linked package READMEs describe their APIs and configuration; see [Further reading](#further-reading).
+`AGENTS.md` documents each package's build and check commands, including the `websocket-leanin`
+check.
 
+The root package has no dependencies. The client adapters pin the shared TLS session `sc_tls` at
+`v0.6.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin` and
+`http-server-leanin` pin LeanIn at `v0.9.2` (`10f532b`). No tracked source imports a
+`LeanIn.Net.WebSocket` module; the WebSocket clients and handshake encode through the core
+`Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP carrier,
+runtime, and the server package's pinned H1 compatibility route. The library is Apache-2.0; see
+`LICENSE` and `NOTICE`.
+
+## Further reading
+
+- [http-server-leanin](packages/http-server-leanin/README.md) — the four server routes, request
+  limits, the caller-owned loop and context, and the package's build and checks
 - [transport-std](packages/transport-std/README.md)
 - [transport-leanin](packages/transport-leanin/README.md)
 - [websocket-std](packages/websocket-std/README.md)
-
-The root package has no dependencies. The native adapters pin the shared TLS session `sc_tls` at
-`v0.6.0`; `transport-leanin` and `websocket-leanin` pin LeanIn at `v0.9.1` (`b365502`). No tracked
-source imports a `LeanIn.Net.WebSocket` module; the WebSocket clients and handshake encode through
-the core `Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP
-carrier and runtime. The library is Apache-2.0; see `LICENSE` and `NOTICE`.
