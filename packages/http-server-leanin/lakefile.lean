@@ -98,3 +98,11 @@ lean_exe «http-server-leanin-c10-check» where
   root := `C10StdHandlerContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The buffered stock-handler compatibility route check: loopback exchanges through the public
+`Compat.serve` route with a `Std.Http.Server.Handler` value. It is not a default target and links
+with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-c11-check» where
+  root := `C11CompatContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
