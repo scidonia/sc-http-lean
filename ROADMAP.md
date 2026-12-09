@@ -4,7 +4,7 @@ The HTTP/1.1 server (`Http.H1`, `Http.Server`, `packages/http-server-leanin`) is
 
 ## Scope
 
-- **LeanIn.Http independence**: the server package's `StdHandler`/`Compat` routes stop importing LeanIn's HTTP modules and become self-contained on the shared `Http` core and LeanIn's runtime/transport APIs (issue #78).
+- **LeanIn.Http independence**: the server package's `StdHandler`/`Compat` routes stop importing LeanIn's HTTP modules and carry their compatibility driver locally over LeanIn's runtime/transport APIs, with the shared `Http` core used only for the core routes (issue #78).
 - **Server-Sent Events**: the `Http.Sse` codec and client (issue #82) and the server's SSE response on the streaming route.
 - **WebSocket server**: the server frame codec and handshake (issue #79) and the handler 101 switch with the LeanIn adapter (issues #80/#81).
 - **curl cleanup**: the `transport-curl` remnant, the interop curl control, the flake entry and the docs.
@@ -286,7 +286,7 @@ The `http-server-leanin` package is one serialized lane: the LeanIn.Http indepen
     {
       "id": "L1",
       "title": "LeanIn.Http independence",
-      "outcome": "The http-server-leanin StdHandler/Compat routes build and behave with no LeanIn.Http imports, direct or transitive; the package carries its compatibility driver locally on the shared Http core and the LeanIn runtime/transport APIs, with the C10/C11 behavior and assertions preserved; the root README/AGENTS boundary reflects it.",
+      "outcome": "The http-server-leanin StdHandler/Compat routes build and behave with no LeanIn.Http imports, direct or transitive; the package carries its compatibility driver locally over the LeanIn runtime/transport APIs, with the shared Http used only for the core routes, and the C10/C11 behavior and assertions preserved; the root README/AGENTS boundary reflects it.",
       "dependsOn": [],
       "ownedPaths": [
         "packages/http-server-leanin",
