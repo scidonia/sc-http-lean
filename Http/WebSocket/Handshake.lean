@@ -1,21 +1,33 @@
 /-
-  The RFC 6455 client handshake: the upgrade request and the `101` response check.
+  The RFC 6455 handshake, both directions.
 
-  The request renderer takes the target URL and the caller's key, which is the nonce the peer
-  must acknowledge, and writes a complete upgrade head. It is separate from
+  The client direction renders the upgrade request and checks the `101` response. The request
+  renderer takes the target URL and the caller's key, which is the nonce the peer must
+  acknowledge, and writes a complete upgrade head. It is separate from
   `Http.Wire.renderRequestHead` because that renderer manages `Connection` and therefore cannot
   emit `Connection: Upgrade`; the handshake owns both upgrade fields here.
 
-  The response check is the security boundary. A `101` response is accepted only when it carries
-  exactly one `Upgrade: websocket`, exactly one `Connection` field with the `Upgrade` token, and
-  exactly one `Sec-WebSocket-Accept` whose value equals `base64(SHA-1(key ++ GUID))`. A selected
-  subprotocol must be echoed exactly once, and a peer-selected subprotocol the caller did not
-  request is refused. Missing, duplicated, or wrong-valued fields are typed refusals rather than
-  an accepted handshake, and every accept comparison trims only optional whitespace (SP and
-  HTAB) so a parser-produced value and a directly constructed one are judged identically.
+  The response check is the client's security boundary. A `101` response is accepted only when it
+  carries exactly one `Upgrade: websocket`, exactly one `Connection` field with the `Upgrade`
+  token, and exactly one `Sec-WebSocket-Accept` whose value equals `base64(SHA-1(key ++ GUID))`.
+  A selected subprotocol must be echoed exactly once, and a peer-selected subprotocol the caller
+  did not request is refused. Missing, duplicated, or wrong-valued fields are typed refusals
+  rather than an accepted handshake, and every accept comparison trims only optional whitespace
+  (SP and HTAB) so a parser-produced value and a directly constructed one are judged identically.
+
+  The server direction is `validateServerRequest`, the request-side security boundary. It takes
+  the `Http.H1.RequestHead` a server has read and the subprotocols that server supports, and
+  either refuses the upgrade with a typed `ServerHandshakeError` or returns the
+  `Sec-WebSocket-Accept` value and the selected subprotocol for the `101` response. `Host`,
+  `Sec-WebSocket-Key`, and `Sec-WebSocket-Version` are singletons; `Upgrade`, `Connection`, and
+  `Sec-WebSocket-Protocol` are list-valued, so repeated occurrences and comma-separated tokens
+  are combined as RFC 9110 defines them. The key is decoded strictly to exactly 16 octets, and
+  the selected subprotocol is the first supported one the client offered, in the server's
+  preference order.
 
   Both modules are pure: no `IO`, no `LeanIn`, and no `Std.Async`.
 -/
+import Http.H1
 import Http.Value
 import Http.Wire.Body
 import Http.WebSocket.Base64
@@ -211,5 +223,137 @@ def validateResponse (key : String) (requestedProtocol : Option String)
     pure ()
   else
     throw (.acceptMismatch expected actual)
+
+/-! ## Server-side preflight -/
+
+/-- Why a server cannot accept an upgrade request. Each refusal names the field or condition that
+failed, so an adapter answers or closes on the cause rather than on a guess. -/
+inductive ServerHandshakeError where
+  /-- The request method is not `GET`. -/
+  | wrongMethod (method : Method)
+  /-- The request HTTP version is lower than 1.1. RFC 6455 §4.2.1 requires an HTTP/1.1 or higher
+  `GET` request. -/
+  | unsupportedHttpVersion (version : Version)
+  /-- The request carries no `Host` field. -/
+  | missingHost
+  /-- The request carries more than one `Host` field. -/
+  | duplicateHost (count : Nat)
+  /-- The single `Host` value is empty. -/
+  | emptyHost
+  /-- The request carries no `Upgrade` field. -/
+  | missingUpgrade
+  /-- No `Upgrade` token is `websocket` (ASCII case-insensitive). The carried value is every
+  received occurrence joined with `, `. -/
+  | upgradeNotWebsocket (value : String)
+  /-- The request carries no `Connection` field. -/
+  | missingConnection
+  /-- No `Connection` token is `Upgrade` (ASCII case-insensitive). The carried value is every
+  received occurrence joined with `, `. -/
+  | connectionNotUpgrade (value : String)
+  /-- The request carries no `Sec-WebSocket-Key` field. -/
+  | missingKey
+  /-- The request carries more than one `Sec-WebSocket-Key` field. -/
+  | duplicateKey (count : Nat)
+  /-- The key is not strict RFC 4648 base64. -/
+  | invalidKey (error : Http.WebSocket.Base64.DecodeError)
+  /-- The key decodes to a byte count other than 16. -/
+  | wrongKeyLength (octets : Nat)
+  /-- The request carries no `Sec-WebSocket-Version` field. -/
+  | missingWebSocketVersion
+  /-- The request carries more than one `Sec-WebSocket-Version` field. -/
+  | duplicateWebSocketVersion (count : Nat)
+  /-- The single `Sec-WebSocket-Version` value is not `13`. -/
+  | unsupportedWebSocketVersion (value : String)
+  /-- An offered `Sec-WebSocket-Protocol` token is empty or not an RFC 9110 token. -/
+  | invalidProtocol (value : String)
+deriving Repr, BEq, DecidableEq
+
+/-- The values a server puts in its `101` response after accepting an upgrade request. -/
+structure ServerHandshake where
+  /-- The computed `Sec-WebSocket-Accept` field value. -/
+  acceptValue : String
+  /-- The subprotocol the server selected, or `none` when it selected none. -/
+  selectedProtocol : Option String
+deriving Repr, BEq, DecidableEq
+
+/-- Whether an HTTP version is 1.1 or higher: a greater major version, or major 1 with a minor
+of at least 1. An absent minor counts as 0. -/
+private def versionAtLeastHttp11 (version : Version) : Bool :=
+  version.major > 1 || (version.major == 1 && version.minor.getD 0 >= 1)
+
+/-- The tokens a list-valued field carries: every occurrence split on commas and trimmed of
+optional whitespace, in received order. -/
+private def fieldTokens (values : Array String) : List String :=
+  values.toList.flatMap fun value => (value.splitOn ",").map trimOws
+
+/-- Validate one request head as an RFC 6455 upgrade, returning the values for the `101`
+response.
+
+The request must be a `GET` at HTTP/1.1 or higher. `Host`, `Sec-WebSocket-Key`, and
+`Sec-WebSocket-Version` are singletons: an absent or repeated field is a typed refusal. The
+`Upgrade` field's combined tokens must contain `websocket` and the `Connection` field's combined
+tokens must contain `Upgrade`, both ASCII case-insensitively; repeated occurrences and
+comma-separated values are combined rather than refused. The key is trimmed of optional
+whitespace, decoded strictly as RFC 4648 base64, and must be exactly 16 octets; the returned
+`acceptValue` is computed from the trimmed key octets as field-value text, the same way
+`acceptKey` computes it for a caller-supplied key. The `Sec-WebSocket-Version` value must be
+`13`.
+
+`Sec-WebSocket-Protocol` is list-valued: every offered token must be a nonempty token, and the
+selected subprotocol is the first entry of `supportedProtocols` that appears exactly, with no
+case folding, among the offered tokens. The server's array order is therefore its preference
+order. A request whose offers are disjoint from `supportedProtocols`, or a server that supports
+no subprotocol, selects `none`; a server never selects a protocol the client did not offer. -/
+def validateServerRequest (head : Http.H1.RequestHead)
+    (supportedProtocols : Array String := #[]) :
+    Except ServerHandshakeError ServerHandshake := do
+  if head.method != .get then
+    throw (.wrongMethod head.method)
+  if !versionAtLeastHttp11 head.version then
+    throw (.unsupportedHttpVersion head.version)
+  let hosts := Http.Wire.headerValues head.headers "host"
+  if hosts.isEmpty then
+    throw .missingHost
+  if hosts.size > 1 then
+    throw (.duplicateHost hosts.size)
+  if (trimOws hosts[0]!).isEmpty then
+    throw .emptyHost
+  let upgrades := Http.Wire.headerValues head.headers "upgrade"
+  if upgrades.isEmpty then
+    throw .missingUpgrade
+  if !(fieldTokens upgrades).any (fun token => asciiLower token == "websocket") then
+    throw (.upgradeNotWebsocket (String.intercalate ", " upgrades.toList))
+  let connections := Http.Wire.headerValues head.headers "connection"
+  if connections.isEmpty then
+    throw .missingConnection
+  if !(fieldTokens connections).any (fun token => asciiLower token == "upgrade") then
+    throw (.connectionNotUpgrade (String.intercalate ", " connections.toList))
+  let keys := Http.Wire.headerValues head.headers "sec-websocket-key"
+  if keys.isEmpty then
+    throw .missingKey
+  if keys.size > 1 then
+    throw (.duplicateKey keys.size)
+  let key := trimOws keys[0]!
+  let keyOctets ←
+    match Http.WebSocket.Base64.decode key with
+    | .error error => throw (.invalidKey error)
+    | .ok octets => pure octets
+  if keyOctets.size != 16 then
+    throw (.wrongKeyLength keyOctets.size)
+  let versions := Http.Wire.headerValues head.headers "sec-websocket-version"
+  if versions.isEmpty then
+    throw .missingWebSocketVersion
+  if versions.size > 1 then
+    throw (.duplicateWebSocketVersion versions.size)
+  let versionField := trimOws versions[0]!
+  if versionField != "13" then
+    throw (.unsupportedWebSocketVersion versionField)
+  let offered := fieldTokens (Http.Wire.headerValues head.headers "sec-websocket-protocol")
+  for protocol in offered do
+    if protocol.isEmpty || !protocol.toList.all isTokenChar then
+      throw (.invalidProtocol protocol)
+  let selected := supportedProtocols.findSome? fun supported =>
+    if offered.contains supported then some supported else none
+  pure { acceptValue := acceptKey key, selectedProtocol := selected }
 
 end Http.WebSocket.Handshake

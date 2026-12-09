@@ -1,24 +1,39 @@
 /-
-  WebSocket handshake behavior checks through the public `Http.WebSocket.Handshake` and
-  `Http.WebSocket.Sha1` entry points only.
+  WebSocket handshake behavior checks through the public `Http.WebSocket.Handshake`,
+  `Http.WebSocket.Sha1`, and `Http.H1.parseRequestHead` entry points only.
 
-  Actor: an HTTP library consumer that renders one upgrade request and decides whether a peer's
-  response completes the handshake. The request checks bind the rendered head to the URL's
-  origin-form GET target and `Host` authority, to `Upgrade`, `Connection` and version 13, and to
-  the caller's key and selected protocol. The response checks bind acceptance to exactly one
-  `Upgrade: websocket`, exactly one `Connection` field carrying the `Upgrade` token, exactly one
-  `Sec-WebSocket-Accept` equal to `base64(SHA-1(key ++ GUID))`, and an exact echo of the
-  selected protocol. A missing, duplicated or wrong-valued field, a wrong status, and a peer
-  protocol the caller did not request are each the specific typed refusal. Every refusal runs
-  beside a response differing only by correction of the refused condition, which must be
-  accepted in the same invocation. The accept comparison trims only optional whitespace, so a
-  directly constructed value and a parser-produced one are judged identically; the parser case
-  reads a raw `101` head through `Http.Wire.parseResponseHead`, then validates its status and
-  fields through the same public validator. The SHA-1 checks use NIST's vectors.
+  Actor: an HTTP library consumer for the client checks and an RFC 6455 server for the
+  server-direction checks. The client renders one upgrade request and decides whether a peer's
+  response completes the handshake. The server reads one request head through
+  `Http.H1.parseRequestHead` and decides whether `validateServerRequest` accepts the upgrade,
+  and which accept value and subprotocol the `101` response must carry. The request checks bind
+  the rendered head to the URL's origin-form GET target and `Host` authority, to `Upgrade`,
+  `Connection` and version 13, and to the caller's key and selected protocol. The response
+  checks bind acceptance to exactly one `Upgrade: websocket`, exactly one `Connection` field
+  carrying the `Upgrade` token, exactly one `Sec-WebSocket-Accept` equal to
+  `base64(SHA-1(key ++ GUID))`, and an exact echo of the selected protocol. A missing,
+  duplicated or wrong-valued field, a wrong status, and a peer protocol the caller did not
+  request are each the specific typed refusal. Every refusal runs beside a response differing
+  only by correction of the refused condition, which must be accepted in the same invocation.
+  The accept comparison trims only optional whitespace, so a directly constructed value and a
+  parser-produced one are judged identically; the parser case reads a raw `101` head through
+  `Http.Wire.parseResponseHead`, then validates its status and fields through the same public
+  validator.
+
+  The server checks bind acceptance to a GET request at HTTP/1.1 whose `Host`,
+  `Sec-WebSocket-Key` (strict base64 of exactly 16 octets), and `Sec-WebSocket-Version: 13` are
+  singletons and whose list-valued `Upgrade`, `Connection`, and `Sec-WebSocket-Protocol` fields
+  carry the required tokens. They pin the RFC 6455 sample accept value, that the server's
+  supported-protocol order is its preference, that selection never invents a protocol the client
+  did not offer, and that no match selects `none`. Every server refusal is paired with the
+  canonical accepted request, which differs by correcting only the refused condition.
+
+  The SHA-1 checks use NIST's vectors.
 
   Run from the repository root:
     nix develop "path:$PWD" -c lake env lean --run tests/websocket/HandshakeCheck.lean
 -/
+import Http.H1
 import Http.Value
 import Http.Wire.Head
 import Http.WebSocket.Sha1
@@ -516,6 +531,298 @@ def checkHttp10ResponseRefused : IO (Bool × Bool) := do
     | none => pure false
   pure (refused, control)
 
+/-! ## Server-side request preflight -/
+
+/-- The request line a valid server-side upgrade request carries. -/
+def upgradeRequestLine : String := "GET /chat?room=7 HTTP/1.1"
+
+/-- One raw request head from its request line and field pairs, in received order. -/
+def rawRequest (requestLine : String) (fields : Array (String × String)) : ByteArray :=
+  let fieldLines := fields.foldl
+    (fun acc (name, value) => acc ++ s!"{name}: {value}\r\n") ""
+  utf8 (requestLine ++ "\r\n" ++ fieldLines ++ "\r\n")
+
+/-- The fields of a valid upgrade request: one `Host`, the two upgrade fields, the RFC 6455
+sample key, version 13, and an optional `Sec-WebSocket-Protocol` offer. -/
+def serverFields (protocol : Option String) : Array (String × String) :=
+  #[("Host", "api.example.com"), ("Upgrade", "websocket"),
+    ("Connection", "Upgrade"), ("Sec-WebSocket-Key", sampleKey),
+    ("Sec-WebSocket-Version", "13")]
+  ++ (match protocol with
+      | some offered => #[("Sec-WebSocket-Protocol", offered)]
+      | none => #[])
+
+/-- The canonical accepted request offers two subprotocols in one list-valued field. -/
+def acceptedServerFields : Array (String × String) := serverFields (some "chat, superchat")
+
+/-- The canonical accepted request head. -/
+def acceptedServerRequest : ByteArray := rawRequest upgradeRequestLine acceptedServerFields
+
+/-- The handshake a server returns for the canonical request with `chat` supported: RFC 6455's
+sample accept value for `sampleKey` and the offered protocol `chat`. -/
+def acceptedServerHandshake : ServerHandshake :=
+  { acceptValue := sampleAccept, selectedProtocol := some "chat" }
+
+/-- Parse one fixture request head through the server's public request-head parser. A fixture the
+parser refuses, or one with trailing bytes, is reported as a setup failure rather than as a
+preflight verdict. -/
+def parseRequest? (label : String) (bytes : ByteArray) : IO (Option Http.H1.RequestHead) := do
+  match Http.H1.parseRequestHead {} bytes with
+  | .error error => do
+    reportFailure label s!"the fixture request head was refused by the parser: {repr error}"
+    pure none
+  | .ok (head, rest) =>
+    if rest.isEmpty then
+      pure (some head)
+    else do
+      reportFailure label
+        s!"the fixture request head carries trailing bytes: {describeBytes rest}"
+      pure none
+
+/-- Require the exact server handshake value, distinguishing it from any refusal. -/
+def checkServerAccepted (label : String) (bytes : ByteArray) (supported : Array String)
+    (expected : ServerHandshake) : IO Bool := do
+  match (← parseRequest? label bytes) with
+  | some head =>
+    match validateServerRequest head supported with
+    | .ok actual => checkEq label expected actual
+    | .error error => do
+      reportFailure label s!"expected the handshake {repr expected}, got the refusal {repr error}"
+      pure false
+  | none => pure false
+
+/-- Require the exact typed server refusal, distinguishing it from acceptance and from any other
+refusal. -/
+def checkServerRefusal (label : String) (bytes : ByteArray) (supported : Array String)
+    (expected : ServerHandshakeError) : IO Bool := do
+  match (← parseRequest? label bytes) with
+  | some head =>
+    match validateServerRequest head supported with
+    | .error actual => checkEq label expected actual
+    | .ok handshake => do
+      reportFailure label
+        s!"expected the refusal {repr expected}, but the request was accepted as {repr handshake}"
+      pure false
+  | none => pure false
+
+/-- A refused request and the canonical accepted request: the control differs by correcting only
+the refused condition. -/
+def serverFieldCase (label : String) (fields : Array (String × String))
+    (expected : ServerHandshakeError) : IO (Bool × Bool) := do
+  let refused ←
+    checkServerRefusal label (rawRequest upgradeRequestLine fields) #["chat"] expected
+  let control ←
+    checkServerAccepted (label ++ " control")
+      acceptedServerRequest #["chat"] acceptedServerHandshake
+  pure (refused, control)
+
+/-- A valid upgrade request is accepted with the RFC 6455 sample accept value, and the offered
+protocol that the server supports is selected. -/
+def checkServerAcceptedHandshake : IO Bool :=
+  checkServerAccepted
+    "SH1: a valid upgrade request with supported chat is accepted with the RFC accept value and selects chat"
+    acceptedServerRequest #["chat"] acceptedServerHandshake
+
+/-- The server's supported-protocol order is its preference, not the client's offer order. -/
+def checkServerProtocolPreference : IO Bool :=
+  checkServerAccepted
+    "SH2: the first supported protocol in the server's order is selected"
+    acceptedServerRequest #["superchat", "chat"]
+    { acceptValue := sampleAccept, selectedProtocol := some "superchat" }
+
+/-- A server that supports no subprotocol selects none even when the client offers one. -/
+def checkServerNoSupportedProtocol : IO Bool :=
+  checkServerAccepted
+    "SH3: a server that supports no subprotocol selects none"
+    acceptedServerRequest #[] { acceptValue := sampleAccept, selectedProtocol := none }
+
+/-- A request that offers no subprotocol selects none even when the server supports one. -/
+def checkServerNoOfferedProtocol : IO Bool :=
+  checkServerAccepted
+    "SH4: a request that offers no subprotocol selects none"
+    (rawRequest upgradeRequestLine (serverFields none)) #["chat"]
+    { acceptValue := sampleAccept, selectedProtocol := none }
+
+/-- Repeated list-valued fields are combined: two `Upgrade` occurrences, two `Connection`
+occurrences, and a protocol offer split across two fields still form one offered list. -/
+def checkServerCombinedListFields : IO Bool :=
+  checkServerAccepted
+    "SH5: repeated Upgrade, Connection and Sec-WebSocket-Protocol fields are combined"
+    (rawRequest upgradeRequestLine
+      #[("Host", "api.example.com"), ("Upgrade", "h2c"), ("Upgrade", "websocket"),
+        ("Connection", "keep-alive"), ("Connection", "Upgrade"),
+        ("Sec-WebSocket-Key", sampleKey), ("Sec-WebSocket-Version", "13"),
+        ("Sec-WebSocket-Protocol", "chat"), ("Sec-WebSocket-Protocol", "superchat")])
+    #["superchat"] { acceptValue := sampleAccept, selectedProtocol := some "superchat" }
+
+/-- A `POST` request is refused at the method boundary; the same fields as a `GET` are accepted. -/
+def checkServerWrongMethod : IO (Bool × Bool) := do
+  let refused ←
+    checkServerRefusal
+      "SH6: a POST upgrade request is exactly wrongMethod .post"
+      (rawRequest "POST /chat?room=7 HTTP/1.1" acceptedServerFields)
+      #["chat"] (.wrongMethod .post)
+  let control ←
+    checkServerAccepted
+      "SH6 control: the same fields as a GET request are accepted"
+      acceptedServerRequest #["chat"] acceptedServerHandshake
+  pure (refused, control)
+
+/-- An HTTP/1.0 request is refused at the version boundary; the same fields at HTTP/1.1 are
+accepted. -/
+def checkServerUnsupportedHttpVersion : IO (Bool × Bool) := do
+  let refused ←
+    checkServerRefusal
+      "SH7: an HTTP/1.0 upgrade request is exactly unsupportedHttpVersion 1.0"
+      (rawRequest "GET /chat?room=7 HTTP/1.0" acceptedServerFields)
+      #["chat"] (.unsupportedHttpVersion { major := 1, minor := some 0 })
+  let control ←
+    checkServerAccepted
+      "SH7 control: the same fields at HTTP/1.1 are accepted"
+      acceptedServerRequest #["chat"] acceptedServerHandshake
+  pure (refused, control)
+
+def checkServerMissingHost : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH8: a request without Host is exactly missingHost"
+    #[("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", sampleKey), ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    .missingHost
+
+def checkServerDuplicateHost : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH9: two Host fields are exactly duplicateHost 2"
+    #[("Host", "api.example.com"), ("Host", "api.example.com"),
+      ("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", sampleKey), ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    (.duplicateHost 2)
+
+def checkServerEmptyHost : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH10: an empty Host value is exactly emptyHost"
+    #[("Host", ""), ("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", sampleKey), ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    .emptyHost
+
+def checkServerMissingUpgrade : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH11: a request without Upgrade is exactly missingUpgrade"
+    #[("Host", "api.example.com"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", sampleKey), ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    .missingUpgrade
+
+def checkServerUpgradeNotWebsocket : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH12: Upgrade: h2c without a websocket token is exactly upgradeNotWebsocket h2c"
+    #[("Host", "api.example.com"), ("Upgrade", "h2c"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", sampleKey), ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    (.upgradeNotWebsocket "h2c")
+
+def checkServerMissingConnection : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH13: a request without Connection is exactly missingConnection"
+    #[("Host", "api.example.com"), ("Upgrade", "websocket"),
+      ("Sec-WebSocket-Key", sampleKey), ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    .missingConnection
+
+def checkServerConnectionNotUpgrade : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH14: Connection: keep-alive without the Upgrade token is exactly connectionNotUpgrade"
+    #[("Host", "api.example.com"), ("Upgrade", "websocket"),
+      ("Connection", "keep-alive"), ("Sec-WebSocket-Key", sampleKey),
+      ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    (.connectionNotUpgrade "keep-alive")
+
+def checkServerMissingKey : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH15: a request without Sec-WebSocket-Key is exactly missingKey"
+    #[("Host", "api.example.com"), ("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    .missingKey
+
+def checkServerDuplicateKey : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH16: two Sec-WebSocket-Key fields are exactly duplicateKey 2"
+    #[("Host", "api.example.com"), ("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", sampleKey), ("Sec-WebSocket-Key", sampleKey),
+      ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    (.duplicateKey 2)
+
+def checkServerInvalidBase64Key : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH17: a key with a character outside the base64 alphabet is exactly invalidKey invalidCharacter"
+    #[("Host", "api.example.com"), ("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", "AAAA*AAA"), ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    (.invalidKey (.invalidCharacter 4 '*'))
+
+def checkServerKeyNotMultipleOfFour : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH18: a key whose length is not a multiple of four is exactly invalidKey invalidLength"
+    #[("Host", "api.example.com"), ("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", "AAAAA"), ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    (.invalidKey (.invalidLength 5))
+
+def checkServerWrongKeyLength : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH19: a canonical base64 key of eight octets is exactly wrongKeyLength 8"
+    #[("Host", "api.example.com"), ("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", "AAAAAAAAAAA="), ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    (.wrongKeyLength 8)
+
+def checkServerNonCanonicalKey : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH20: a key with a non-zero pad bit is exactly invalidKey nonZeroPadBits"
+    #[("Host", "api.example.com"), ("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZR=="),
+      ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    (.invalidKey .nonZeroPadBits)
+
+def checkServerMissingVersion : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH21: a request without Sec-WebSocket-Version is exactly missingWebSocketVersion"
+    #[("Host", "api.example.com"), ("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", sampleKey),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    .missingWebSocketVersion
+
+def checkServerDuplicateVersion : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH22: two Sec-WebSocket-Version fields are exactly duplicateWebSocketVersion 2"
+    #[("Host", "api.example.com"), ("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", sampleKey), ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    (.duplicateWebSocketVersion 2)
+
+def checkServerUnsupportedVersion : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH23: Sec-WebSocket-Version: 8 is exactly unsupportedWebSocketVersion 8"
+    #[("Host", "api.example.com"), ("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", sampleKey), ("Sec-WebSocket-Version", "8"),
+      ("Sec-WebSocket-Protocol", "chat, superchat")]
+    (.unsupportedWebSocketVersion "8")
+
+def checkServerInvalidProtocolToken : IO (Bool × Bool) :=
+  serverFieldCase
+    "SH24: an offered protocol carrying a space is exactly invalidProtocol"
+    #[("Host", "api.example.com"), ("Upgrade", "websocket"), ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Key", sampleKey), ("Sec-WebSocket-Version", "13"),
+      ("Sec-WebSocket-Protocol", "chat, super chat")]
+    (.invalidProtocol "super chat")
+
 end WebSocketCheck
 
 open WebSocketCheck
@@ -592,6 +899,38 @@ def main : IO Unit := do
   let wh20 ← checkHttp10ResponseRefused
   allOk := wh20.1 && allOk
   controlsOk := wh20.2 && controlsOk
+
+  allOk := (← checkServerAcceptedHandshake) && allOk
+  allOk := (← checkServerProtocolPreference) && allOk
+  allOk := (← checkServerNoSupportedProtocol) && allOk
+  allOk := (← checkServerNoOfferedProtocol) && allOk
+  allOk := (← checkServerCombinedListFields) && allOk
+
+  let mut serverControlsOk := true
+  let serverRefusalCases : List (IO (Bool × Bool)) :=
+    [checkServerWrongMethod, checkServerUnsupportedHttpVersion,
+     checkServerMissingHost, checkServerDuplicateHost, checkServerEmptyHost,
+     checkServerMissingUpgrade, checkServerUpgradeNotWebsocket,
+     checkServerMissingConnection, checkServerConnectionNotUpgrade,
+     checkServerMissingKey, checkServerDuplicateKey, checkServerInvalidBase64Key,
+     checkServerKeyNotMultipleOfFour, checkServerWrongKeyLength,
+     checkServerNonCanonicalKey, checkServerMissingVersion,
+     checkServerDuplicateVersion, checkServerUnsupportedVersion,
+     checkServerInvalidProtocolToken]
+  for run in serverRefusalCases do
+    let (refused, control) ← run
+    allOk := refused && allOk
+    serverControlsOk := control && serverControlsOk
+
+  let serverControls ←
+    if serverControlsOk then do
+      IO.println "PASS SH25: every server refusal has a valid accepted request beside it, using the same preflight"
+      pure true
+    else do
+      reportFailure "SH25: every server refusal has a valid accepted request beside it"
+        "at least one server refusal's accepted control was refused"
+      pure false
+  allOk := serverControls && allOk
 
   let controls ←
     if controlsOk then do
