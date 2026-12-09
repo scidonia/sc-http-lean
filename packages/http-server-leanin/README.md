@@ -51,10 +51,15 @@ its response.
 `RequestLimits`, the core routes' optional trailing argument, bounds `maxHeadBytes` and
 `maxHeaderFields` (both defaulting to the `Http.Wire.Limits` values) and `maxBodyBytes`
 (`none` by default, which leaves the body unbounded; `.some n` accepts exactly `n` decoded octets
-and refuses the first one over). A request over the head-byte or field-count cap is answered `431`,
-and a head declaring a fixed body longer than the cap is answered `413`; both are answered before
-the handler runs. A chunked body that crosses the cap is never answered with the handler's response:
-the connection closes without a status, and the streaming route's reader reports the cap error.
+and refuses the first one over).
+
+A request head over the head-byte or field-count cap is answered `431`; `serveShared` also answers
+`431` when a chunked trailer exceeds the field cap, before dispatch. On streaming `serve`, the
+trailer cap may be crossed after dispatch, so the handler's response is suppressed and the
+connection closes without a status. A head declaring a fixed body longer than the body cap is
+answered `413` before the handler runs. A chunked body that crosses its cap is never answered with
+the handler's response: the connection closes without a status, and the streaming route's reader
+reports the cap error.
 
 ## Context and loop
 
