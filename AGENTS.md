@@ -170,6 +170,19 @@ Run every command through the flake from the repository root.
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/websocket/HandshakeCheck.lean
   ```
+- WebSocket server frame codec:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/websocket/FrameCheck.lean
+  ```
+- WebSocket server contracts (one command; each file takes the same form):
+  ```bash
+  for f in ServerFrameDecodeContract ServerFrameEncodeContract ServerCloseInfoContract \
+           ServerHandshakeAcceptContract ServerHandshakeKeyLengthContract \
+           ServerHandshakeProtocolContract ServerHandshakeRequestValidationContract \
+           ServerHandshakeSingletonContract ServerHandshakeStrictKeyContract; do
+    nix develop "path:$PWD" -c lake env lean --run "tests/websocket/$f.lean" || exit 1
+  done
+  ```
 - Session driver over the caller's effect:
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/session/Check.lean

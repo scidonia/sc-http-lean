@@ -58,7 +58,7 @@ operations the caller supplies or overrides.
 | `Http.Session` | The session driver over an injected transport, including RFC 3986 `Location` resolution, an ordered trace, retry and redirect application, and a bounded whole-response route. |
 | `Http.Session.Pool` | An origin-keyed connection pool with a per-origin idle bound, a stream route, a bounded whole-response route, and an adapter veto that can only refuse reuse. |
 | `Http.Time` | Pure UTC formatting from epoch seconds as RFC 1123 IMF-fixdate, ISO 8601 basic date-time, or ISO 8601 basic date. It reads no clock. |
-| `Http.WebSocket` | The pure RFC 6455 pieces: the upgrade request and `101` response check, the SHA-1 accept value, client frames, and message reassembly with byte and fragment bounds and UTF-8 validation across fragments. |
+| `Http.WebSocket` | The pure RFC 6455 pieces: the upgrade request and `101` response check, the SHA-1 accept value, client frames, and message reassembly with byte and fragment bounds and UTF-8 validation across fragments; the server direction - `encodeServer`, `decodeClient`, `closeInfoFromClient`, and the `validateServerRequest`/`ServerHandshake` request-head preflight. |
 
 The package also supplies the primitives a signing caller needs, without implementing a signing
 scheme:
