@@ -7,10 +7,14 @@
   upgrade and, when it accepts, which subprotocol its `101` response selects.
 
   The fixture is one fixed request head whose list-valued fields are both repeated and
-  comma-separated: `Upgrade: h2c, WebSocket` and `Upgrade: websocket, h2c`;
-  `Connection: keep-alive, Upgrade` and `Connection: keep-alive, close`; and the offer carried as
-  `Sec-WebSocket-Protocol: chat, binary` and `Sec-WebSocket-Protocol: superchat, chat`. The host,
+  comma-separated: `Upgrade: h2c` then `Upgrade: WebSocket, h2c`; `Connection: keep-alive, close`
+  then `Connection: keep-alive, Upgrade`; and the offer carried as
+  `Sec-WebSocket-Protocol: chat, binary` then `Sec-WebSocket-Protocol: superchat, chat`. The host,
   key, and version fields are the canonical ones, so the request is accepted.
+
+  The required `WebSocket` upgrade token, `Upgrade` connection token, and `superchat` offer occur
+  only in the later occurrence of their field, so a validator that read a single occurrence would
+  refuse the request or select `chat` instead.
 
   Then every occurrence and every comma-separated value is combined into one token list, the
   request is accepted with the RFC 6455 sample accept value, and the selected subprotocol is
@@ -64,12 +68,13 @@ def sampleKey : String := "dGhlIHNhbXBsZSBub25jZQ=="
 def sampleAccept : String := "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
 
 /-- The fixed upgrade request head whose `Upgrade`, `Connection`, and
-`Sec-WebSocket-Protocol` fields each occur twice and each carry comma-separated values. -/
+`Sec-WebSocket-Protocol` fields each occur twice and each carry comma-separated values. The
+required `WebSocket`, `Upgrade`, and `superchat` tokens occur only in the second occurrence. -/
 def combinedListRequest : ByteArray :=
   rawRequest "GET /chat?room=7 HTTP/1.1"
-    #[("Host", "api.example.com"), ("Upgrade", "h2c, WebSocket"),
-      ("Upgrade", "websocket, h2c"), ("Connection", "keep-alive, Upgrade"),
-      ("Connection", "keep-alive, close"), ("Sec-WebSocket-Key", sampleKey),
+    #[("Host", "api.example.com"), ("Upgrade", "h2c"),
+      ("Upgrade", "WebSocket, h2c"), ("Connection", "keep-alive, close"),
+      ("Connection", "keep-alive, Upgrade"), ("Sec-WebSocket-Key", sampleKey),
       ("Sec-WebSocket-Version", "13"), ("Sec-WebSocket-Protocol", "chat, binary"),
       ("Sec-WebSocket-Protocol", "superchat, chat")]
 
