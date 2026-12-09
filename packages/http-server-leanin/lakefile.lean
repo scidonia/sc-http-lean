@@ -54,3 +54,11 @@ lean_exe «http-server-leanin-c6-check» where
   root := `C6StreamingContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The keep-alive check: sequential HTTP/1.1 exchanges on one connection through both core
+routes, with an explicit close request ending reuse. It is not a default target and links with
+the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-c7-check» where
+  root := `C7KeepAliveContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

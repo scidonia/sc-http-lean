@@ -1,0 +1,967 @@
+/-
+  C7: both core routes reuse one HTTP/1.1 connection for successive requests, the
+  shared-scheduled route refuses a malformed handler Content-Length before writing, and a handler
+  response that names HTTP/1.0 ends its connection instead of being kept alive.
+
+  Actor: a package consumer that owns the caller's loop, executor, `ServerContext`, and bound
+  `LeanIn.Runtime.Listener`, together with a repository-local loopback client.
+
+  Boundary: each public `HttpServerLeanin.serve`/`HttpServerLeanin.serveShared` route, invoked
+  with `LeanIn.Runtime.runOn` inside the same `Runtime.withCarrierLoop` continuation that created
+  the context and listener. Every observation is of a real TCP exchange on `127.0.0.1`; no
+  internal adapter call, external network, model, or file is used. A `HarnessClock` supplies the
+  pool controls with a fixed instant, so no assertion here observes elapsed time; each route
+  still polls for accept with its own production `LeanIn.Runtime.Clock.live`, which these
+  exchanges exercise but never measure.
+
+  Given: every scenario builds its own loop, executor, listener, context, and handler responses.
+  The first request of a reuse exchange is a fixed-length, non-empty `POST` whose body the
+  handler never pulls; the `serve` route must complete that body's framing and the `serveShared`
+  route must buffer it before dispatch, so the close of response 1 is never mistaken for the
+  framing end of the request. A distinct second request follows on the same socket only after
+  response 1 has been parsed to its framed end. The consumer owns every client it opens: it
+  closes the persistent client after response 2 and each control and framing client before the
+  executor stops, so server teardown cannot wait on a live peer.
+
+  When: the check-owned loopback client sends the two reuse requests on one connection and then
+  closes it; separately it sends an explicit request-close control and a handler-response-close
+  control, and after each close-marked response sends a distinct valid follow-up on that same
+  socket; the framing case sends one request per handler response on the shared-scheduled route,
+  for two valid controls and three malformed results; the HTTP/1.0 case on each route sends one
+  HTTP/1.1 request whose handler result names HTTP/1.0 and then a distinct follow-up on that same
+  socket after its response.
+
+  Then:
+    Reuse — the parsed status and body of each response equal the status of the exact handler
+            result built for that request target and the bytes its body source yields. Because
+            the first handler result advertises `Connection: keep-alive`, the reusable responses
+            carrying no `Connection` field is an absence the route itself produced.
+    Close controls — the same parsed-header detector that asserts that absence finds exactly one
+            `Connection: close` in both the request-close response and the response whose
+            handler asked to close, and a distinct valid follow-up sent on that same socket
+            afterward is not served: the connection is closed. The ordinary second response is
+            the same-detector control that a follow-up on a still-reusable connection is served.
+    Framing — a handler response carrying two identical `Content-Length` fields, a non-decimal
+            value, or a decimal value unequal to the bytes its source emits is refused before
+            any response byte, while two valid responses on the same route — one whose handler
+            result declares no length and one whose handler result declares exactly one decimal
+            length equal to its source's byte count — carry bytes through the same wire-presence
+            detector and bind to their own handler results' status and body.
+    HTTP/1.0 close — the parsed version, status, and body of the response equal the exact
+            handler result's version, status, and body bytes; the same detector finds exactly
+            one `Connection: close`; and a distinct follow-up sent on that same socket afterward
+            observes only end-of-stream, so no second response is served. Persistence is
+            supported only for HTTP/1.1 response versions.
+
+  Why: reuse is only safe when each request body is complete and each response is self-delimited,
+  and the buffered route must not commit a handler-declared length that disagrees with the bytes
+  it writes.
+
+  Run from the repository root:
+    nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-c7-check && lake exe http-server-leanin-c7-check'
+-/
+import Http.H1
+import Http.Server
+import Http.Session.Pool
+import Http.Wire
+import HttpServerLeanin
+import LeanIn.Net.Tcp
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Clock
+import LeanIn.Runtime.Net
+import LeanIn.Sched.Executor
+import TransportLeanin.Config
+import TransportLeanin.Pool
+
+open Http
+open Http.Server
+
+namespace C7KeepAliveContract
+
+/-! ## Reporting -/
+
+def reportFailure (label detail : String) : IO Unit :=
+  IO.println s!"FAIL {label}: {detail}"
+
+def checkEq (label : String) (expected actual : Nat) : IO Bool :=
+  if expected == actual then do
+    IO.println s!"PASS {label}"
+    pure true
+  else do
+    reportFailure label s!"expected {expected}, got {actual}"
+    pure false
+
+/-- A readable rendering of body bytes for failure messages. -/
+def describeBytes (bytes : ByteArray) : String :=
+  match String.fromUTF8? bytes with
+  | some text => reprStr text
+  | none =>
+    s!"<{bytes.size} octets: "
+      ++ String.intercalate " " (bytes.toList.map fun b => toString b.toNat) ++ ">"
+
+def checkEqBytes (label : String) (expected actual : ByteArray) : IO Bool :=
+  if expected == actual then do
+    IO.println s!"PASS {label}"
+    pure true
+  else do
+    reportFailure label s!"expected {describeBytes expected}, got {describeBytes actual}"
+    pure false
+
+/-! ## In-memory bodies -/
+
+/-- A finite, in-memory body source: its reader yields the one piece and then reports the end.
+Each `openReader` starts a fresh cursor, so opening the source does not consume the response. -/
+def onePieceReader (bytes : ByteArray) : IO BodyReader := do
+  let consumed ← IO.mkRef false
+  pure { next := do
+    let already ← consumed.modifyGet fun done => (done, true)
+    if already || bytes.isEmpty then pure .end
+    else pure (.piece bytes) }
+
+/-- A finite body source that knows its exact byte count. -/
+def finiteSource (bytes : ByteArray) : BodySource :=
+  { length := some bytes.size, openReader := onePieceReader bytes }
+
+/-- Drain a body source the way the adapter does, returning exactly the bytes its reader yields.
+A reader that reports an error fails here rather than yielding a partial body. -/
+partial def drainSource (source : BodySource) : IO ByteArray := do
+  let reader ← source.openReader
+  let rec go (acc : ByteArray) : IO ByteArray := do
+    match ← reader.next with
+    | .piece piece => go (acc ++ piece)
+    | .end => pure acc
+    | .error detail =>
+      throw (IO.userError s!"the handler's body source reported the error {detail}")
+  go ByteArray.empty
+
+/-! ## The wire response -/
+
+/-- The status, parsed fields, and body bytes one served response carries. -/
+structure ParsedResponse where
+  version : Version
+  statusCode : Nat
+  headers : Array Header
+  body : ByteArray
+
+/-- One complete response parsed from all of its wire bytes, with its framing ended exactly where
+the decoder says it ends. -/
+def parseWireResponse (wire : ByteArray) : Except String ParsedResponse := do
+  let start := Http.Wire.DecoderState.initialFor .get
+  match Http.Wire.Decoder.step {} start wire with
+  | .error error => throw s!"the served response does not parse: {repr error}"
+  | .needMore _ => throw s!"the served response is incomplete ({wire.size} bytes arrived)"
+  | .terminal _ => throw s!"the served response ended before a status line ({wire.size} bytes arrived)"
+  | .data body next =>
+    match next.head? with
+    | none => throw "the served response did not deliver a parsed head"
+    | some head =>
+      match Http.Wire.Decoder.endOfInput next with
+      | .terminal _ =>
+          pure { version := head.version, statusCode := head.status.code,
+                 headers := head.headers, body }
+      | .error error => throw s!"the served response body does not complete: {repr error}"
+      | _ => throw "the served response body did not reach its terminal state"
+
+/-! ## Reading one response from an open connection
+
+  A reusable connection has no read-to-close boundary: the client must stop at exactly the framed
+  end of response 1 before it sends request 2. The decoder transitions over each received piece
+  and reports completion through its `.complete` phase, so the next request is never written over
+  a half-parsed response. A peer's end-of-stream, or a transport failure, before the response
+  completes is returned as an explicit outcome rather than thrown during setup; only an observed
+  end-of-stream counts as a closed peer, so a transport failure cannot satisfy a closure
+  assertion. -/
+
+/-- What one read of a response from an open connection produced. -/
+inductive ReadOutcome where
+  /-- A complete response, parsed to its framed end. -/
+  | complete (response : ParsedResponse)
+  /-- A receive on this connection reported end-of-stream (`none`) before a complete response
+  arrived. This is the only observation that makes a connection closed. -/
+  | closed (detail : String)
+  /-- A transport error, or bytes that are not a response this framing accepts. -/
+  | failed (detail : String)
+
+partial def readResponseLoop (client : LeanIn.Net.Tcp.Client)
+    (state : Http.Wire.DecoderState) (body : ByteArray) (received : Nat) :
+    LeanIn.Task.EAsync IO.Error ReadOutcome := do
+  let incoming : Except IO.Error (Option ByteArray) ← try
+      let bytes? ← LeanIn.Net.Tcp.recv client 65536
+      pure (.ok bytes?)
+    catch error =>
+      pure (.error error)
+  match incoming with
+  | .error error =>
+      pure (.failed s!"the receive failed before a complete response: {error}")
+  | .ok none =>
+      pure (.closed s!"the peer closed before a complete response ({received} bytes arrived)")
+  | .ok (some bytes) =>
+    match Http.Wire.Decoder.step {} state bytes with
+    | .error error =>
+        pure (.failed s!"the served response does not parse: {repr error}")
+    | .terminal _ =>
+        pure (.failed "the decoder reached a terminal state before a response completed")
+    | .needMore next =>
+        readResponseLoop client next body (received + bytes.size)
+    | .data chunk next =>
+        let body := body ++ chunk
+        match next.phase with
+        | .complete =>
+            match next.head? with
+            | none => pure (.failed "the served response did not deliver a parsed head")
+            | some head =>
+                pure (.complete
+                  { version := head.version
+                    statusCode := head.status.code
+                    headers := head.headers
+                    body })
+        | _ =>
+            readResponseLoop client next body (received + bytes.size)
+
+/-- Read one response from an already-connected client, stopping at its framed end. -/
+def readOneResponse (client : LeanIn.Net.Tcp.Client) :
+    LeanIn.Task.EAsync IO.Error ReadOutcome := do
+  readResponseLoop client (Http.Wire.DecoderState.initialFor .get) ByteArray.empty 0
+
+/-- Read once to establish that the peer ended the stream: only a `Tcp.recv` that returns `none`
+is a closed connection. Bytes or an error on that read leave closure unestablished, so they are
+reported as a failure rather than as a close. -/
+def readClosedConfirmation (client : LeanIn.Net.Tcp.Client) (detail : String) :
+    LeanIn.Task.EAsync IO.Error ReadOutcome := do
+  let incoming : Except IO.Error (Option ByteArray) ← try
+      let bytes? ← LeanIn.Net.Tcp.recv client 65536
+      pure (.ok bytes?)
+    catch error =>
+      pure (.error error)
+  match incoming with
+  | .error error =>
+      pure (.failed s!"{detail}; the confirming receive failed instead of ending: {error}")
+  | .ok none => pure (.closed detail)
+  | .ok (some bytes) =>
+      pure (.failed
+        s!"{detail}; the confirming receive returned {bytes.size} bytes instead of ending")
+
+/-- Send one request and read exactly one response. A send the peer refuses does not by itself
+establish closure: a subsequent receive must report end-of-stream before the outcome is closed. -/
+def sendThenRead (client : LeanIn.Net.Tcp.Client) (request : ByteArray) :
+    LeanIn.Task.EAsync IO.Error ReadOutcome := do
+  let sent : Except IO.Error Unit ← try
+      LeanIn.Net.Tcp.send client request
+      pure (.ok ())
+    catch error =>
+      pure (.error error)
+  match sent with
+  | .error error =>
+      readClosedConfirmation client s!"the connection refused the request: {error}"
+  | .ok () => readOneResponse client
+
+/-! ## The connection fields, parsed once -/
+
+/-- The one detector both the reusable-response absence assertion and the close controls use: the
+`Connection` fields of a parsed response, matched case-insensitively by name. -/
+def connectionFields (headers : Array Header) : Array Header :=
+  headers.filter fun header => header.nameEq "connection"
+
+def describeConnectionFields (fields : Array Header) : String :=
+  if fields.isEmpty then "none"
+  else String.intercalate ", " (fields.toList.map fun field => reprStr field.value)
+
+/-- A reusable response carries no `Connection` field at all: the route removed whatever the
+handler supplied and kept the connection open. -/
+def checkNoConnectionField (label : String) (headers : Array Header) : IO Bool :=
+  let fields := connectionFields headers
+  if fields.isEmpty then do
+    IO.println s!"PASS {label}"
+    pure true
+  else do
+    reportFailure label
+      s!"{fields.size} Connection field(s) were served: {describeConnectionFields fields}"
+    pure false
+
+/-- A response that ends its connection carries exactly one `Connection: close`, found by the
+same detector. This is the affirmative control for the absence assertion above. -/
+def checkOneCloseField (label : String) (headers : Array Header) : IO Bool :=
+  let fields := connectionFields headers
+  if fields.size != 1 then do
+    reportFailure label
+      s!"expected exactly one Connection field, got {fields.size}: {describeConnectionFields fields}"
+    pure false
+  else
+    match fields[0]? with
+    | none => do
+      reportFailure label "no Connection field was served"
+      pure false
+    | some field =>
+      if field.value == "close" then do
+        IO.println s!"PASS {label}"
+        pure true
+      else do
+        reportFailure label s!"expected the close directive \"close\", got {reprStr field.value}"
+        pure false
+
+/-! ## The loopback client -/
+
+def netErrorText : LeanIn.Net.Error → String
+  | .connect message => s!"connect: {message}"
+  | .dns message => s!"dns: {message}"
+  | .deadline => "deadline"
+  | .cancelled => "cancelled"
+  | .busy => "busy"
+  | .closed => "closed"
+  | .io message => s!"io: {message}"
+
+/-- Put a transport-channel client operation on this check's `IO.Error` channel. -/
+def liftNet {α : Type} (action : LeanIn.Task.EAsync LeanIn.Net.Error α) :
+    LeanIn.Task.EAsync IO.Error α :=
+  ⟨fun k ctx => action.step (fun result ctx' =>
+    k (match result with
+      | .ok value => .ok value
+      | .error error => .error (.userError (netErrorText error))) ctx') ctx⟩
+
+/-- Read every byte the server sends until the connection ends. -/
+def readToEnd (client : LeanIn.Net.Tcp.Client) : LeanIn.Task.EAsync IO.Error ByteArray := do
+  let mut wire := ByteArray.empty
+  let mut reading := true
+  while reading do
+    match ← LeanIn.Net.Tcp.recv client 65536 with
+    | none => reading := false
+    | some bytes => wire := wire ++ bytes
+  pure wire
+
+/-- One fresh connection and one request, read until the server ends the connection. The consumer
+owns this client and closes it before returning, so the serving connection task is never left
+waiting on a live peer. -/
+def exchange (port : Nat) (request : ByteArray) : LeanIn.Task.EAsync IO.Error ByteArray := do
+  let client ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+  let result : Except IO.Error ByteArray ← try
+      LeanIn.Net.Tcp.send client request
+      let wire ← readToEnd client
+      pure (.ok wire)
+    catch error =>
+      pure (.error error)
+  let closed : Except IO.Error Unit ← try
+      LeanIn.Net.Tcp.close client
+      pure (.ok ())
+    catch error =>
+      pure (.error error)
+  match result with
+  | .error error => throw error
+  | .ok wire =>
+      match closed with
+      | .ok () => pure wire
+      | .error error => throw error
+
+/-! ## One served route on a caller-owned loop -/
+
+/-- Bind a listener on `127.0.0.1`, create the context for this loop and executor, and start the
+given public route with `Runtime.runOn`. The client program runs against that listener; then the
+executor is stopped and the route task drained. The listener, context, pool, and route task all
+live inside the `withCarrierLoop` continuation. -/
+def withServedRoute {α : Type}
+    (route : HttpServerLeanin.ServerContext 256 → LeanIn.Runtime.Listener →
+      LeanIn.Task.EAsync IO.Error Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  LeanIn.Runtime.withCarrierLoop fun loop => do
+    let listener ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
+    let address ← LeanIn.Runtime.Listener.sockName listener
+    let port :=
+      match address with
+      | .v4 bound => bound.port.toNat
+      | .v6 bound => bound.port.toNat
+    let hooks ← LeanIn.Runtime.Hooks.new
+    -- A `HarnessClock` gives the pool controls a fixed instant, so pool timing is deterministic;
+    -- no assertion in this scenario reads elapsed time. The route polls for accept with its own
+    -- production `Clock.live`, as it does outside this check.
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc
+      (LeanIn.Runtime.sharedPush executor)
+    let controls ← TransportLeanin.Controls.withoutStop hooks clock
+    let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
+      { maxIdlePerOrigin := 0, now := pure 0 }
+    let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
+    let program : LeanIn.Task.EAsync IO.Error α := do
+      let serveHandle ← LeanIn.Task.MonadAsync.spawn (route context listener)
+      let outcome : Except IO.Error α ← try
+          let value ← client port
+          pure (.ok value)
+        catch error =>
+          pure (.error error)
+      monadLift executor.stop
+      let _ ← (LeanIn.Task.MonadAwait.await serveHandle : LeanIn.Task.EAsync IO.Error Unit)
+      match outcome with
+      | .ok value => pure value
+      | .error error => throw error
+    LeanIn.Runtime.runOn loop executor program
+
+/-! ## The reuse exchange and its close controls
+
+  One run per route. The two reuse requests share one connection; the two close controls use
+  fresh connections and, after each close-marked response, send a distinct valid follow-up on
+  that same socket so the close is observed as connection behavior rather than only as a field.
+  Every client the run opens is closed by the consumer. -/
+
+/-- The four targets one route answers, one per exchange. -/
+structure RouteCases where
+  first : String
+  second : String
+  requestClose : String
+  handlerClose : String
+
+def c7aCases : RouteCases :=
+  { first := "/c7a/first"
+    second := "/c7a/second"
+    requestClose := "/c7a/request-close"
+    handlerClose := "/c7a/handler-close" }
+
+def c7bCases : RouteCases :=
+  { first := "/c7b/first"
+    second := "/c7b/second"
+    requestClose := "/c7b/request-close"
+    handlerClose := "/c7b/handler-close" }
+
+/-- The finite body a handler result carries for one request target: the target names the body,
+so the assertion binds the parsed bytes to the response built for that same request. -/
+def responseBody (target : String) : ByteArray :=
+  ("C7-response-body:" ++ target).toUTF8
+
+def buildResponse (statusCode : Nat) (headers : Array Header) (body : ByteArray) :
+    Http.Server.Response :=
+  { status := { code := statusCode }, headers, body := some (finiteSource body) }
+
+def connectionHeader (value : String) : IO Header := do
+  match Http.Header.of? "Connection" value with
+  | .ok header => pure header
+  | .error error =>
+      throw (IO.userError s!"the scenario's Connection field is invalid: {reprStr error}")
+
+/-- The four exact handler results for one route: the first advertises keep-alive, the last asks
+to close, and the two controls without a handler field rely on the request and the route. -/
+def buildRouteResponses (cases : RouteCases) : IO (List (String × Http.Server.Response)) := do
+  let keepAlive ← connectionHeader "keep-alive"
+  let close ← connectionHeader "close"
+  let first := buildResponse 201 #[keepAlive] (responseBody cases.first)
+  let second := buildResponse 202 #[] (responseBody cases.second)
+  let requestClose := buildResponse 203 #[] (responseBody cases.requestClose)
+  let handlerClose := buildResponse 206 #[close] (responseBody cases.handlerClose)
+  pure [
+    (cases.first, first),
+    (cases.second, second),
+    (cases.requestClose, requestClose),
+    (cases.handlerClose, handlerClose) ]
+
+def lookupResponse (responses : List (String × Http.Server.Response)) (target : String) :
+    Option Http.Server.Response :=
+  responses.findSome? fun entry => if entry.1 == target then some entry.2 else none
+
+/-- The first request carries a fixed-length non-empty body the handler never reads. -/
+def reuseFirstRequest (cases : RouteCases) : ByteArray :=
+  let body := ("C7-unread-first-request-body:" ++ cases.first).toUTF8
+  ("POST " ++ cases.first ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: "
+    ++ toString body.size ++ "\r\n\r\n").toUTF8 ++ body
+
+/-- A distinct second request on the same connection, with no body of its own. -/
+def reuseSecondRequest (cases : RouteCases) : ByteArray :=
+  ("GET " ++ cases.second ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").toUTF8
+
+/-- The request-close control's request. -/
+def requestCloseRequest (cases : RouteCases) : ByteArray :=
+  ("GET " ++ cases.requestClose
+    ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").toUTF8
+
+/-- The handler-response-close control's request, which carries no close directive itself. -/
+def handlerCloseRequest (cases : RouteCases) : ByteArray :=
+  ("GET " ++ cases.handlerClose ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").toUTF8
+
+/-- A distinct valid request naming another target: sent on a socket whose response already asked
+to close, it must not be served. -/
+def followUpRequest (target : String) : ByteArray :=
+  ("GET " ++ target ++ "-follow-up" ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").toUTF8
+
+/-- What one close control observed on its one fresh connection. -/
+structure CloseControlOutcome where
+  /-- The close-marked response, read to its framed end. -/
+  response : ReadOutcome
+  /-- The follow-up request sent afterward on the same socket. -/
+  followUp : ReadOutcome
+
+/-- One fresh connection for a close control: send the close-marked request, read its response to
+its framed end, then send a distinct valid follow-up on that same socket. The consumer owns this
+client and closes it before returning. -/
+def runCloseControl (port : Nat) (request : ByteArray)
+    (target : String) : LeanIn.Task.EAsync IO.Error CloseControlOutcome := do
+  let client ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+  let outcome : Except IO.Error CloseControlOutcome ← try
+      let response ← sendThenRead client request
+      let followUp ← sendThenRead client (followUpRequest target)
+      pure (.ok { response, followUp })
+    catch error =>
+      pure (.error error)
+  let closed : Except IO.Error Unit ← try
+      LeanIn.Net.Tcp.close client
+      pure (.ok ())
+    catch error =>
+      pure (.error error)
+  match outcome with
+  | .error error => throw error
+  | .ok value =>
+      match closed with
+      | .ok () => pure value
+      | .error error => throw error
+
+/-- The four outcomes of one route run, in exchange order. -/
+structure RouteOutcomes where
+  first : ReadOutcome
+  second : ReadOutcome
+  requestClose : CloseControlOutcome
+  handlerClose : CloseControlOutcome
+
+def runRouteClient (cases : RouteCases) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error RouteOutcomes := do
+  let client ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+  let first ← sendThenRead client (reuseFirstRequest cases)
+  let second ← sendThenRead client (reuseSecondRequest cases)
+  -- The consumer owns the reusable connection: close it after its last response, before the
+  -- executor stops, so the serving connection task does not wait for another request.
+  LeanIn.Net.Tcp.close client
+  let requestClose ←
+    runCloseControl port (requestCloseRequest cases) cases.requestClose
+  let handlerClose ←
+    runCloseControl port (handlerCloseRequest cases) cases.handlerClose
+  pure { first, second, requestClose, handlerClose }
+
+/-! ## Asserting one route's outcomes -/
+
+/-- A reusable response: the parsed status and body are the exact handler result's status and the
+bytes its source yields, and no `Connection` field reaches the wire. -/
+def checkReusableResponse (scenario : String)
+    (responses : List (String × Http.Server.Response))
+    (phase target : String) (outcome : ReadOutcome) : IO Bool := do
+  let parsedLabel :=
+    s!"{scenario}: the {phase} response on the reused connection is parsed to its framed end"
+  match outcome with
+  | .closed detail => do
+      reportFailure parsedLabel s!"no response arrived: {detail}"
+      pure false
+  | .failed detail => do
+      reportFailure parsedLabel detail
+      pure false
+  | .complete parsed => do
+      IO.println s!"PASS {parsedLabel}"
+      match lookupResponse responses target with
+      | none => do
+          reportFailure parsedLabel s!"the scenario has no handler result for {target}"
+          pure false
+      | some response => do
+          let expectedBody ←
+            match response.body with
+            | none => pure ByteArray.empty
+            | some source => drainSource source
+          let statusOk ← checkEq
+            s!"{scenario}: the {phase} response status is the status of the handler result for {target}"
+            response.status.code parsed.statusCode
+          let bodyOk ← checkEqBytes
+            s!"{scenario}: the {phase} response body is the bytes the handler result for {target} yields"
+            expectedBody parsed.body
+          let absenceOk ← checkNoConnectionField
+            s!"{scenario}: the {phase} reusable response carries no Connection field"
+            parsed.headers
+          pure (statusOk && bodyOk && absenceOk)
+
+/-- A control response that ends its connection: the same detector finds exactly one
+`Connection: close`, the status and body still bind to the exact handler result, and a distinct
+valid follow-up sent on that same socket afterward is not served. -/
+def checkCloseControl (scenario : String)
+    (responses : List (String × Http.Server.Response))
+    (kind target : String) (outcome : CloseControlOutcome) : IO Bool := do
+  let parsedLabel := s!"{scenario}: the {kind} control yields a parsed response"
+  match outcome.response with
+  | .closed detail => do
+      reportFailure parsedLabel s!"no response arrived: {detail}"
+      pure false
+  | .failed detail => do
+      reportFailure parsedLabel detail
+      pure false
+  | .complete parsed => do
+      IO.println s!"PASS {parsedLabel}"
+      let closeOk ← checkOneCloseField
+        s!"{scenario}: the {kind} control response carries exactly one Connection: close"
+        parsed.headers
+      let followUpLabel :=
+        s!"{scenario}: the {kind} control closes instead of serving a follow-up request on the same socket"
+      let closedOk ←
+        match outcome.followUp with
+        | .closed _ => do
+            IO.println s!"PASS {followUpLabel}"
+            pure true
+        | .failed detail => do
+            reportFailure followUpLabel
+              s!"the follow-up produced bytes that are not a response: {detail}"
+            pure false
+        | .complete second => do
+            reportFailure followUpLabel
+              s!"the follow-up was served a second response with status {second.statusCode}"
+            pure false
+      match lookupResponse responses target with
+      | none => do
+          reportFailure parsedLabel s!"the scenario has no handler result for {target}"
+          pure false
+      | some response => do
+          let expectedBody ←
+            match response.body with
+            | none => pure ByteArray.empty
+            | some source => drainSource source
+          let statusOk ← checkEq
+            s!"{scenario}: the {kind} control status is the status of the handler result for {target}"
+            response.status.code parsed.statusCode
+          let bodyOk ← checkEqBytes
+            s!"{scenario}: the {kind} control body is the bytes the handler result for {target} yields"
+            expectedBody parsed.body
+          pure (closeOk && closedOk && statusOk && bodyOk)
+
+def checkRouteOutcomes (scenario : String)
+    (responses : List (String × Http.Server.Response)) (cases : RouteCases)
+    (outcomes : RouteOutcomes) : IO Bool := do
+  let firstOk ← checkReusableResponse scenario responses "first" cases.first outcomes.first
+  let secondOk ← checkReusableResponse scenario responses "second" cases.second outcomes.second
+  let requestCloseOk ←
+    checkCloseControl scenario responses "request-close" cases.requestClose outcomes.requestClose
+  let handlerCloseOk ←
+    checkCloseControl scenario responses "handler-response-close" cases.handlerClose
+      outcomes.handlerClose
+  pure (firstOk && secondOk && requestCloseOk && handlerCloseOk)
+
+/-! ## C7a — the executor-local `serve` route reuses one connection -/
+
+def runC7a : IO Bool := do
+  let responses ← buildRouteResponses c7aCases
+  let handler : Http.Server.Handler (HttpServerLeanin.ServerContext 256) :=
+    fun _context request =>
+      match lookupResponse responses request.head.target with
+      | some response => pure response
+      | none => pure { status := { code := 404 } }
+  match ← withServedRoute
+      (fun context listener => HttpServerLeanin.serve context listener handler)
+      (fun port => runRouteClient c7aCases port) with
+  | .error error => do
+      reportFailure "C7a: the serve route completes its reuse and close exchanges"
+        s!"the route failed: {error}"
+      pure false
+  | .ok outcomes =>
+      checkRouteOutcomes "C7a" responses c7aCases outcomes
+
+/-! ## C7b — the shared-scheduled `serveShared` route reuses one connection -/
+
+def runC7b : IO Bool := do
+  let responses ← buildRouteResponses c7bCases
+  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+    fun _context request =>
+      match lookupResponse responses request.head.target with
+      | some response => pure response
+      | none => pure { status := { code := 404 } }
+  match ← withServedRoute
+      (fun context listener => HttpServerLeanin.serveShared context listener handler)
+      (fun port => runRouteClient c7bCases port) with
+  | .error error => do
+      reportFailure "C7b: the serveShared route completes its reuse and close exchanges"
+        s!"the route failed: {error}"
+      pure false
+  | .ok outcomes =>
+      checkRouteOutcomes "C7b" responses c7bCases outcomes
+
+/-! ## C7c — the buffered route refuses a malformed handler Content-Length
+
+  Each malformed handler result carries a finite source with a known byte count and is served
+  alone on its own connection. Two valid controls are served on the same route in the same run:
+  one whose handler result declares no `Content-Length`, so the route frames it from the drained
+  bytes, and one whose handler result declares exactly one decimal `Content-Length` equal to the
+  byte count its source emits. Each control's bytes are the affirmative control for the same
+  wire-presence detector the refusals use, and each binds to its own handler result's status and
+  body. -/
+
+def c7cControlTarget : String := "/c7c/valid-control"
+def c7cExactLengthTarget : String := "/c7c/exact-content-length-control"
+def c7cDuplicateTarget : String := "/c7c/duplicate-content-length"
+def c7cNonDecimalTarget : String := "/c7c/non-decimal-content-length"
+def c7cMismatchTarget : String := "/c7c/mismatched-content-length"
+
+def c7cBody (target : String) : ByteArray :=
+  ("C7c-body:" ++ target).toUTF8
+
+def contentLengthHeader (value : String) : IO Header := do
+  match Http.Header.of? "Content-Length" value with
+  | .ok header => pure header
+  | .error error =>
+      throw (IO.userError s!"the scenario's Content-Length field is invalid: {reprStr error}")
+
+/-- The two valid controls and the three malformed results. The no-length control leaves framing
+to the route; the exact-length control supplies the body's actual length as its one field. The
+duplicate value is the body's actual length supplied twice; the non-decimal value is not a count;
+the mismatched value is one more than the bytes the source emits. -/
+def buildC7cResponses : IO (List (String × Http.Server.Response)) := do
+  let controlBody := c7cBody c7cControlTarget
+  let exactLengthBody := c7cBody c7cExactLengthTarget
+  let duplicateBody := c7cBody c7cDuplicateTarget
+  let nonDecimalBody := c7cBody c7cNonDecimalTarget
+  let mismatchBody := c7cBody c7cMismatchTarget
+  let exactLengthHeader ← contentLengthHeader (toString exactLengthBody.size)
+  let duplicateHeader ← contentLengthHeader (toString duplicateBody.size)
+  let nonDecimalHeader ← contentLengthHeader "not-a-decimal"
+  let mismatchHeader ← contentLengthHeader (toString (mismatchBody.size + 1))
+  let control : Http.Server.Response :=
+    { status := { code := 200 }, body := some (finiteSource controlBody) }
+  let exactLength : Http.Server.Response :=
+    { status := { code := 207 }, headers := #[exactLengthHeader],
+      body := some (finiteSource exactLengthBody) }
+  let duplicate : Http.Server.Response :=
+    { status := { code := 200 }, headers := #[duplicateHeader, duplicateHeader],
+      body := some (finiteSource duplicateBody) }
+  let nonDecimal : Http.Server.Response :=
+    { status := { code := 200 }, headers := #[nonDecimalHeader],
+      body := some (finiteSource nonDecimalBody) }
+  let mismatch : Http.Server.Response :=
+    { status := { code := 200 }, headers := #[mismatchHeader],
+      body := some (finiteSource mismatchBody) }
+  pure [
+    (c7cControlTarget, control),
+    (c7cExactLengthTarget, exactLength),
+    (c7cDuplicateTarget, duplicate),
+    (c7cNonDecimalTarget, nonDecimal),
+    (c7cMismatchTarget, mismatch) ]
+
+def c7cRequest (target : String) : ByteArray :=
+  ("GET " ++ target ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").toUTF8
+
+/-- The five wire byte arrays from one run of the shared route. -/
+structure C7cOutcomes where
+  control : ByteArray
+  exactLength : ByteArray
+  duplicate : ByteArray
+  nonDecimal : ByteArray
+  mismatch : ByteArray
+
+def c7cClient (port : Nat) : LeanIn.Task.EAsync IO.Error C7cOutcomes := do
+  let control ← exchange port (c7cRequest c7cControlTarget)
+  let exactLength ← exchange port (c7cRequest c7cExactLengthTarget)
+  let duplicate ← exchange port (c7cRequest c7cDuplicateTarget)
+  let nonDecimal ← exchange port (c7cRequest c7cNonDecimalTarget)
+  let mismatch ← exchange port (c7cRequest c7cMismatchTarget)
+  pure { control, exactLength, duplicate, nonDecimal, mismatch }
+
+/-- Whether a target exchange produced response bytes at all. One detector judges both the
+affirmative control and the exchanges that must be refused before commitment. -/
+def wirePresent (wire : ByteArray) : Bool := wire.size > 0
+
+def checkWirePresent (label : String) (wire : ByteArray) : IO Bool :=
+  if wirePresent wire then do
+    IO.println s!"PASS {label}"
+    pure true
+  else do
+    reportFailure label "no response bytes arrived"
+    pure false
+
+def checkWireAbsent (label : String) (wire : ByteArray) : IO Bool :=
+  if wirePresent wire then do
+    reportFailure label
+      s!"{wire.size} response bytes arrived: {describeBytes (wire.extract 0 (min wire.size 160))}"
+    pure false
+  else do
+    IO.println s!"PASS {label}"
+    pure true
+
+/-- One valid control response on the shared route: its bytes are the affirmative control for the
+same wire-presence detector the refusals use, it parses to its framed end, and its parsed status
+and body bind to the exact handler result built for the control's target. -/
+def checkC7cValidControl (kind : String) (target : String)
+    (responses : List (String × Http.Server.Response)) (wire : ByteArray) : IO Bool := do
+  let presentOk ← checkWirePresent
+    s!"C7c: the {kind} valid control response on the shared route carries wire bytes" wire
+  let boundLabel := s!"C7c: the {kind} valid control response parses and binds to its handler result"
+  match parseWireResponse wire with
+  | .error detail => do
+      reportFailure boundLabel detail
+      pure false
+  | .ok parsed => do
+      match lookupResponse responses target with
+      | none => do
+          reportFailure boundLabel
+            "the scenario has no handler result for the control target"
+          pure false
+      | some response => do
+          let expectedBody ←
+            match response.body with
+            | none => pure ByteArray.empty
+            | some source => drainSource source
+          let statusOk ← checkEq
+            s!"C7c: the {kind} valid control response status is the status of its handler result"
+            response.status.code parsed.statusCode
+          let bodyOk ← checkEqBytes
+            s!"C7c: the {kind} valid control response body is the bytes its handler result's source yields"
+            expectedBody parsed.body
+          pure (presentOk && statusOk && bodyOk)
+
+def runC7c : IO Bool := do
+  let responses ← buildC7cResponses
+  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+    fun _context request =>
+      match lookupResponse responses request.head.target with
+      | some response => pure response
+      | none => pure { status := { code := 404 } }
+  match ← withServedRoute
+      (fun context listener => HttpServerLeanin.serveShared context listener handler)
+      c7cClient with
+  | .error error => do
+      reportFailure "C7c: the shared route completes its framing exchanges"
+        s!"the route failed: {error}"
+      pure false
+  | .ok outcomes => do
+      let controlOk ←
+        checkC7cValidControl "no-Content-Length" c7cControlTarget responses outcomes.control
+      let exactLengthOk ←
+        checkC7cValidControl "exact-Content-Length" c7cExactLengthTarget responses
+          outcomes.exactLength
+      let duplicateOk ← checkWireAbsent
+        "C7c: a duplicate Content-Length response is refused before any response byte"
+        outcomes.duplicate
+      let nonDecimalOk ← checkWireAbsent
+        "C7c: a non-decimal Content-Length response is refused before any response byte"
+        outcomes.nonDecimal
+      let mismatchOk ← checkWireAbsent
+        "C7c: a Content-Length unequal to the emitted body is refused before any response byte"
+        outcomes.mismatch
+      pure (controlOk && exactLengthOk && duplicateOk && nonDecimalOk && mismatchOk)
+
+/-! ## C7d — both core routes close a handler response that names HTTP/1.0
+
+  Persistence is supported only for HTTP/1.1 response versions: an HTTP/1.0 response carries no
+  keep-alive promise. Each route is driven on a fresh connection with one HTTP/1.1 request whose
+  handler result names HTTP/1.0, has a finite body of known length, and carries no `Connection`
+  field. The response must bind to that exact handler result and end the connection: the same
+  detector as the C7 close controls finds exactly one `Connection: close`, and a distinct valid
+  follow-up sent on the same socket observes only end-of-stream. The C7a/C7b reuse responses and
+  their close controls are the same-run controls for that detector and that end-of-stream
+  observation; this case asserts nothing about how any other response version would be encoded or
+  refused. -/
+
+def c7dServeTarget : String := "/c7d/serve/version-close"
+def c7dSharedTarget : String := "/c7d/shared/version-close"
+
+/-- The HTTP/1.0 version the C7d handler result names. -/
+def c7dResponseVersion : Version := { major := 1, minor := some 0 }
+
+/-- The one handler result a route serves for C7d: a finite body whose source knows its byte count,
+a status distinct from the reuse controls, and no `Connection` field of its own. -/
+def c7dResponse (target : String) : Http.Server.Response :=
+  { version := c7dResponseVersion
+    status := { code := 208 }
+    body := some (finiteSource (responseBody target)) }
+
+/-- The single HTTP/1.1 request a route receives for C7d. It carries no close directive, so the
+connection's end is the route's answer to the HTTP/1.0 response rather than the request's. -/
+def c7dRequest (target : String) : ByteArray :=
+  ("GET " ++ target ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").toUTF8
+
+/-- Compare the parsed response version with the handler result's version. -/
+def checkVersion (label : String) (expected actual : Version) : IO Bool :=
+  if expected == actual then do
+    IO.println s!"PASS {label}"
+    pure true
+  else do
+    reportFailure label s!"expected {reprStr expected}, got {reprStr actual}"
+    pure false
+
+/-- One route's HTTP/1.0 close exchange: the parsed version, status, and body are the exact
+handler result's; the same detector used by the close controls finds exactly one
+`Connection: close`; and the follow-up sent on that same socket observes only a receive that
+returns `none`. A transport error on the follow-up is a failure, never a close. -/
+def checkVersionCloseControl (scenario : String) (response : Http.Server.Response)
+    (outcome : CloseControlOutcome) : IO Bool := do
+  let parsedLabel := s!"{scenario}: the HTTP/1.0 handler response yields a parsed response"
+  match outcome.response with
+  | .closed detail => do
+      reportFailure parsedLabel s!"no response arrived: {detail}"
+      pure false
+  | .failed detail => do
+      reportFailure parsedLabel detail
+      pure false
+  | .complete parsed => do
+      IO.println s!"PASS {parsedLabel}"
+      let versionOk ← checkVersion
+        s!"{scenario}: the parsed response version is the HTTP/1.0 version of the handler result"
+        response.version parsed.version
+      let statusOk ← checkEq
+        s!"{scenario}: the response status is the status of the handler result"
+        response.status.code parsed.statusCode
+      let expectedBody ←
+        match response.body with
+        | none => pure ByteArray.empty
+        | some source => drainSource source
+      let bodyOk ← checkEqBytes
+        s!"{scenario}: the response body is the bytes the handler result's source yields"
+        expectedBody parsed.body
+      let closeOk ← checkOneCloseField
+        s!"{scenario}: the HTTP/1.0 response carries exactly one Connection: close"
+        parsed.headers
+      let followUpLabel :=
+        s!"{scenario}: the connection closes instead of serving a follow-up request on the same socket"
+      let closedOk ←
+        match outcome.followUp with
+        | .closed _ => do
+            IO.println s!"PASS {followUpLabel}"
+            pure true
+        | .failed detail => do
+            reportFailure followUpLabel
+              s!"the follow-up did not observe end-of-stream: {detail}"
+            pure false
+        | .complete second => do
+            reportFailure followUpLabel
+              s!"the follow-up was served a second response with status {second.statusCode}"
+            pure false
+      pure (versionOk && statusOk && bodyOk && closeOk && closedOk)
+
+def runC7dServe : IO Bool := do
+  let response := c7dResponse c7dServeTarget
+  let handler : Http.Server.Handler (HttpServerLeanin.ServerContext 256) :=
+    fun _context request =>
+      if request.head.target == c7dServeTarget then pure response
+      else pure { status := { code := 404 } }
+  match ← withServedRoute
+      (fun context listener => HttpServerLeanin.serve context listener handler)
+      (fun port => runCloseControl port (c7dRequest c7dServeTarget) c7dServeTarget) with
+  | .error error => do
+      reportFailure "C7d-serve: the serve route completes its HTTP/1.0 close exchange"
+        s!"the route failed: {error}"
+      pure false
+  | .ok outcome => checkVersionCloseControl "C7d-serve" response outcome
+
+def runC7dShared : IO Bool := do
+  let response := c7dResponse c7dSharedTarget
+  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+    fun _context request =>
+      if request.head.target == c7dSharedTarget then pure response
+      else pure { status := { code := 404 } }
+  match ← withServedRoute
+      (fun context listener => HttpServerLeanin.serveShared context listener handler)
+      (fun port => runCloseControl port (c7dRequest c7dSharedTarget) c7dSharedTarget) with
+  | .error error => do
+      reportFailure "C7d-serveShared: the serveShared route completes its HTTP/1.0 close exchange"
+        s!"the route failed: {error}"
+      pure false
+  | .ok outcome => checkVersionCloseControl "C7d-serveShared" response outcome
+
+end C7KeepAliveContract
+
+open C7KeepAliveContract
+
+def main : IO UInt32 := do
+  let a ← runC7a
+  let b ← runC7b
+  let c ← runC7c
+  let d ← runC7dServe
+  let e ← runC7dShared
+  if a && b && c && d && e then do
+    IO.println "C7 keep-alive contract: all assertions passed"
+    pure 0
+  else do
+    IO.println "C7 keep-alive contract: at least one assertion failed"
+    pure 1
