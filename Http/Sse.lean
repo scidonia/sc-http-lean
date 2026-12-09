@@ -32,8 +32,9 @@
   line before decoding or field processing, discards an event that lacks its blank line, and
   leaves the reconnection state that the terminated lines set alone.
 
-  `serialize` writes one event back as an `event:`, an `id:`, and one `data:` line per line of
-  the payload, followed by the blank line. Its precondition is a valid event: a type that is
+  `serialize` writes one event back as an optional `event:`, an `id:` that always carries the
+  event's last event ID — an empty value still resets the state — and one `data:` line per line
+  of the payload, followed by the blank line. Its precondition is a valid event: a type that is
   empty or `message` is the default and is not written, an id must be free of NUL, and neither a
   type nor an id may contain CR or LF. Data may contain LF, which becomes another `data:` line.
   A valid event serializes to bytes that parse back to the same event.
@@ -374,21 +375,18 @@ end Parser
 /-! ## Serialization -/
 
 /-- Serialize one valid event as a text/event-stream block: an `event:` line when the type is
-neither empty nor the `message` default, an `id:` line when the last event ID is nonempty, one
-`data:` line per LF-separated line of the payload, and the blank line that dispatches it. The
-precondition is a valid event: no CR or LF in the type or id, no NUL in the id, and LF only as
-the payload's line separator. Such a block parses back to the same event. -/
+neither empty nor the `message` default, an `id:` line that always carries the event's last event
+ID — an empty value still resets the parser's state — one `data:` line per LF-separated line of
+the payload, and the blank line that dispatches it. The precondition is a valid event: no CR or LF
+in the type or id, no NUL in the id, and LF only as the payload's line separator. Such a block
+parses back to the same event. -/
 def serialize (event : Event) : ByteArray :=
   let typeLine :=
     if event.eventType.isEmpty || event.eventType == "message" then
       ""
     else
       "event: " ++ event.eventType ++ "\n"
-  let idLine :=
-    if event.lastEventId.isEmpty then
-      ""
-    else
-      "id: " ++ event.lastEventId ++ "\n"
+  let idLine := "id: " ++ event.lastEventId ++ "\n"
   let dataLines := (event.data.splitOn "\n").map fun line => "data: " ++ line ++ "\n"
   String.toUTF8 (typeLine ++ idLine ++ String.join dataLines ++ "\n")
 

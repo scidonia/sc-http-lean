@@ -37,8 +37,11 @@
   line is dropped before decoding or field processing.
 
   The serialization cases assert the exact wire block for a representative message and for an
-  event with a type and an id, then round-trip events whose payloads carry internal, trailing,
-  and only-newline content, an empty payload, and a custom type with a colon-bearing payload.
+  event with a type and an id, including the always-written `id:` line that carries an empty
+  reset, then round-trip events whose payloads carry internal, trailing, and only-newline content,
+  an empty payload, and a custom type with a colon-bearing payload. A composed stream binds both
+  dispatched events' last event IDs and the parser state after an id-bearing event is followed by
+  an empty-id reset.
 
   Run from the repository root (the first part builds the library module this check imports):
     nix develop "path:$PWD" -c bash -c 'lake build Http && lake env lean --run tests/sse/Check.lean'
@@ -392,8 +395,8 @@ def checkSerialization : IO Bool := do
   let simple := message "hello"
   let a ← checkEq "C4: a serialized message parses back to the same event"
     #[simple] (feedAll (serialize simple))
-  let b ← checkEq "C4: a message block is its data line and the blank line"
-    (some "data: hello\n\n") (String.fromUTF8? (serialize simple))
+  let b ← checkEq "C4: a message block is its id, data, and blank lines"
+    (some "id: \ndata: hello\n\n") (String.fromUTF8? (serialize simple))
   let twoLines : Event := { eventType := "message", data := "line one\nline two" }
   let c ← checkEq "C4: a payload with an internal newline round-trips"
     #[twoLines] (feedAll (serialize twoLines))
@@ -411,7 +414,17 @@ def checkSerialization : IO Bool := do
     #[custom] (feedAll (serialize custom))
   let h ← checkEq "C4: a full block writes its event, id, and data lines then the blank line"
     (some "event: update\nid: 42\ndata: x:y\n\n") (String.fromUTF8? (serialize custom))
-  pure (a && b && c && d && e && f && g && h)
+  let prior : Event := { eventType := "message", data := "first", lastEventId := "7" }
+  let reset : Event := { eventType := "message", data := "second", lastEventId := "" }
+  let composed := serialize prior ++ serialize reset
+  let i ← checkEq "C4: an id-bearing event followed by an empty-id event writes both id lines"
+    (some "id: 7\ndata: first\n\nid: \ndata: second\n\n") (String.fromUTF8? composed)
+  let (composedParser, composedEvents) := Parser.feed Parser.initial composed
+  let j ← checkEq "C4: the composed stream dispatches both events with their exact last event IDs"
+    (#[prior, reset] : Array Event) composedEvents
+  let k ← checkEq "C4: the empty-id reset leaves the final parser state empty"
+    ({} : State) composedParser.state
+  pure (a && b && c && d && e && f && g && h && i && j && k)
 
 end SseCheck
 
