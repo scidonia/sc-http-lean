@@ -47,6 +47,16 @@ lean_exe «http-server-leanin-c4-check» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The same-loop pool check: one external request through the public `serve` route whose handler
+calls the context's own pool against the same served route's `/c5/upstream` target on the same
+caller-owned loop, with the downstream parsed status and body bound to the exact upstream handler
+response and its body source. It is not a default target and links with the same native arguments
+as the route checks. -/
+lean_exe «http-server-leanin-c5-check» where
+  root := `C5SameLoopPoolContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The streaming-body check: loopback exchanges through the executor-local `serve` route that
 observe live request and response bodies, response framing, and refusal before commitment. It
 is not a default target and links with the same native arguments as the route checks. -/
