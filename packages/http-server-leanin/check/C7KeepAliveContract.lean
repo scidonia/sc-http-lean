@@ -26,10 +26,12 @@
   When: the check-owned loopback client sends the two reuse requests on one connection and then
   closes it; separately it sends an explicit request-close control and a handler-response-close
   control, and after each close-marked response sends a distinct valid follow-up on that same
-  socket; the framing case sends one request per handler response on the shared-scheduled route,
+  framing case sends one request per handler response on the shared-scheduled route,
   for two valid controls and three malformed results; the HTTP/1.0 case on each route sends one
   HTTP/1.1 request whose handler result names HTTP/1.0 and then a distinct follow-up on that same
-  socket after its response.
+  socket after its response; the 204 case sends one close-requested request per handler result on
+  the shared-scheduled route: a 200 control, a 204 with no supplied framing, a 204 whose supplied
+  length is exactly zero, and a 204 supplying a transfer coding.
 
   Then:
     Reuse — the parsed status and body of each response equal the status of the exact handler
@@ -52,6 +54,13 @@
             one `Connection: close`; and a distinct follow-up sent on that same socket afterward
             observes only end-of-stream, so no second response is served. Persistence is
             supported only for HTTP/1.1 response versions.
+    204 framing — the 204 response with no supplied framing parses with its handler result's
+            status and an empty body, and its parsed head carries no `Content-Length` or
+            `Transfer-Encoding` field; the same combined detector finds the 200 control's
+            `Content-Length`, whose parsed body binds to the control source's bytes. A 204 whose
+            supplied `Content-Length` is zero and a 204 supplying `Transfer-Encoding: chunked`
+            are refused before any response byte, and the 200 control's wire bytes are the
+            same-run affirmative control for that presence detector.
 
   Why: reuse is only safe when each request body is complete and each response is self-delimited,
   and the buffered route must not commit a handler-declared length that disagrees with the bytes
@@ -949,6 +958,204 @@ def runC7dShared : IO Bool := do
       pure false
   | .ok outcome => checkVersionCloseControl "C7d-serveShared" response outcome
 
+/-! ## C7e — the buffered route frames a 204 without body framing
+
+  A 204 response carries no content. On the shared-scheduled route its head must therefore carry
+  neither `Content-Length` nor `Transfer-Encoding`, its parsed body must be empty whatever the
+  handler's source holds, and any handler-supplied framing field on a 204 must be refused before a
+  response byte. The route's own framing of a 200 response is the same-run control for the
+  wire-presence detector the refusals use and for the combined framing-field detector the 204
+  assertions use. Each case is one close-requested exchange on its own connection. -/
+
+def c7eControlTarget : String := "/c7e/control-200"
+def c7eNoFramingTarget : String := "/c7e/204-no-framing"
+def c7eDeclaredLengthTarget : String := "/c7e/204-declared-length"
+def c7eTransferEncodingTarget : String := "/c7e/204-transfer-encoding"
+
+def c7eBody (target : String) : ByteArray :=
+  ("C7e-body:" ++ target).toUTF8
+
+def transferEncodingHeader (value : String) : IO Header := do
+  match Http.Header.of? "Transfer-Encoding" value with
+  | .ok header => pure header
+  | .error error =>
+      throw (IO.userError s!"the scenario's Transfer-Encoding field is invalid: {reprStr error}")
+
+/-- The 200 control and the three 204 handler results. The no-framing 204 holds a marker body the
+route must not frame; the declared-length 204 supplies exactly zero over an empty source; the
+transfer-coding 204 supplies a coding the shared writer already refuses. -/
+def buildC7eResponses : IO (List (String × Http.Server.Response)) := do
+  let controlBody := c7eBody c7eControlTarget
+  let noFramingBody := c7eBody c7eNoFramingTarget
+  let zeroHeader ← contentLengthHeader "0"
+  let chunkedHeader ← transferEncodingHeader "chunked"
+  let control : Http.Server.Response :=
+    { status := { code := 200 }, body := some (finiteSource controlBody) }
+  let noFraming : Http.Server.Response :=
+    { status := { code := 204 }, body := some (finiteSource noFramingBody) }
+  let declaredLength : Http.Server.Response :=
+    { status := { code := 204 }, headers := #[zeroHeader],
+      body := some (finiteSource ByteArray.empty) }
+  let transferEncoding : Http.Server.Response :=
+    { status := { code := 204 }, headers := #[chunkedHeader],
+      body := some (finiteSource ByteArray.empty) }
+  pure [
+    (c7eControlTarget, control),
+    (c7eNoFramingTarget, noFraming),
+    (c7eDeclaredLengthTarget, declaredLength),
+    (c7eTransferEncodingTarget, transferEncoding) ]
+
+def c7eRequest (target : String) : ByteArray :=
+  ("GET " ++ target ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").toUTF8
+
+/-- The four wire byte arrays from one run of the shared route, in exchange order. -/
+structure C7eOutcomes where
+  control : ByteArray
+  noFraming : ByteArray
+  declaredLength : ByteArray
+  transferEncoding : ByteArray
+
+def c7eClient (port : Nat) : LeanIn.Task.EAsync IO.Error C7eOutcomes := do
+  let control ← exchange port (c7eRequest c7eControlTarget)
+  let noFraming ← exchange port (c7eRequest c7eNoFramingTarget)
+  let declaredLength ← exchange port (c7eRequest c7eDeclaredLengthTarget)
+  let transferEncoding ← exchange port (c7eRequest c7eTransferEncodingTarget)
+  pure { control, noFraming, declaredLength, transferEncoding }
+
+/-- The combined framing-field detector: the 204 cases assert its emptiness, and the 200 control
+affirmatively finds its route-added `Content-Length` through the same detector. -/
+def framingFields (headers : Array Header) : Array Header :=
+  headers.filter fun header =>
+    header.nameEq "content-length" || header.nameEq "transfer-encoding"
+
+def describeFramingFields (fields : Array Header) : String :=
+  if fields.isEmpty then "none"
+  else String.intercalate ", "
+    (fields.toList.map fun field => reprStr (field.name ++ ": " ++ field.value))
+
+def checkOneContentLength (label : String) (headers : Array Header) : IO Bool :=
+  let fields := framingFields headers
+  if fields.size != 1 then do
+    reportFailure label
+      s!"expected exactly one framing field, got {fields.size}: {describeFramingFields fields}"
+    pure false
+  else
+    match fields[0]? with
+    | none => do
+        reportFailure label "no framing field was served"
+        pure false
+    | some field =>
+        if field.nameEq "content-length" then do
+          IO.println s!"PASS {label}"
+          pure true
+        else do
+          reportFailure label
+            s!"expected a Content-Length field, got {reprStr (field.name ++ ": " ++ field.value)}"
+          pure false
+
+def checkNoFramingFields (label : String) (headers : Array Header) : IO Bool :=
+  let fields := framingFields headers
+  if fields.isEmpty then do
+    IO.println s!"PASS {label}"
+    pure true
+  else do
+    reportFailure label
+      s!"{fields.size} framing field(s) were served: {describeFramingFields fields}"
+    pure false
+
+/-- The 200 control: its wire bytes are the affirmative control for the refusal detector, it
+parses to its framed end, and its status, body, and sole `Content-Length` bind to its handler
+result and source. -/
+def checkC7eControl (responses : List (String × Http.Server.Response))
+    (wire : ByteArray) : IO Bool := do
+  let presentOk ← checkWirePresent
+    "C7e: the 200 control response on the shared route carries wire bytes" wire
+  let parsedLabel := "C7e: the 200 control response parses to its framed end"
+  match parseWireResponse wire with
+  | .error detail => do
+      reportFailure parsedLabel detail
+      pure false
+  | .ok parsed => do
+      IO.println s!"PASS {parsedLabel}"
+      match lookupResponse responses c7eControlTarget with
+      | none => do
+          reportFailure parsedLabel "the scenario has no handler result for the control target"
+          pure false
+      | some response => do
+          let expectedBody ←
+            match response.body with
+            | none => pure ByteArray.empty
+            | some source => drainSource source
+          let statusOk ← checkEq
+            "C7e: the 200 control status is the status of its handler result"
+            response.status.code parsed.statusCode
+          let bodyOk ← checkEqBytes
+            "C7e: the 200 control body is the bytes its handler result's source yields"
+            expectedBody parsed.body
+          let framingOk ← checkOneContentLength
+            "C7e: the combined framing-field detector finds the 200 control's Content-Length"
+            parsed.headers
+          pure (presentOk && statusOk && bodyOk && framingOk)
+
+/-- The 204 with no supplied framing: it parses with its handler result's status, carries the
+bodyless rule's empty body, and its parsed head carries no framing field at all. -/
+def checkC7eNoFraming (responses : List (String × Http.Server.Response))
+    (wire : ByteArray) : IO Bool := do
+  let parsedLabel := "C7e: the 204 without supplied framing parses to its framed end"
+  match parseWireResponse wire with
+  | .error detail => do
+      reportFailure parsedLabel detail
+      pure false
+  | .ok parsed => do
+      IO.println s!"PASS {parsedLabel}"
+      match lookupResponse responses c7eNoFramingTarget with
+      | none => do
+          reportFailure parsedLabel "the scenario has no handler result for the 204 target"
+          pure false
+      | some response => do
+          let statusOk ← checkEq
+            "C7e: the 204 status is the status of its handler result"
+            response.status.code parsed.statusCode
+          let sourceBody ←
+            match response.body with
+            | none => pure ByteArray.empty
+            | some source => drainSource source
+          -- The bodyless rule, not the handler's source bytes, decides how many body octets a
+          -- 204 response carries.
+          let expectedBody := if response.status.isNoBody then ByteArray.empty else sourceBody
+          let bodyOk ← checkEqBytes
+            "C7e: the 204 without supplied framing carries the bodyless rule's empty body"
+            expectedBody parsed.body
+          let framingOk ← checkNoFramingFields
+            "C7e: the 204 without supplied framing carries no Content-Length or Transfer-Encoding"
+            parsed.headers
+          pure (statusOk && bodyOk && framingOk)
+
+def runC7e : IO Bool := do
+  let responses ← buildC7eResponses
+  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+    fun _context request =>
+      match lookupResponse responses request.head.target with
+      | some response => pure response
+      | none => pure { status := { code := 404 } }
+  match ← withServedRoute
+      (fun context listener => HttpServerLeanin.serveShared context listener handler)
+      c7eClient with
+  | .error error => do
+      reportFailure "C7e: the shared route completes its 204 exchanges"
+        s!"the route failed: {error}"
+      pure false
+  | .ok outcomes => do
+      let controlOk ← checkC7eControl responses outcomes.control
+      let noFramingOk ← checkC7eNoFraming responses outcomes.noFraming
+      let declaredLengthOk ← checkWireAbsent
+        "C7e: a 204 with a supplied Content-Length is refused before any response byte"
+        outcomes.declaredLength
+      let transferEncodingOk ← checkWireAbsent
+        "C7e: a 204 with a supplied Transfer-Encoding is refused before any response byte"
+        outcomes.transferEncoding
+      pure (controlOk && noFramingOk && declaredLengthOk && transferEncodingOk)
+
 end C7KeepAliveContract
 
 open C7KeepAliveContract
@@ -959,7 +1166,8 @@ def main : IO UInt32 := do
   let c ← runC7c
   let d ← runC7dServe
   let e ← runC7dShared
-  if a && b && c && d && e then do
+  let f ← runC7e
+  if a && b && c && d && e && f then do
     IO.println "C7 keep-alive contract: all assertions passed"
     pure 0
   else do

@@ -339,13 +339,15 @@ private def noContentFramingHeader (declared : Option Nat) :
 
 /-- Write one final response for the buffered route. A handler's own `Transfer-Encoding` is
 refused before the head, and an informational status is refused before anything is written. A
-205 response is written bodyless and never opens its source; any other response drains its whole
-body and the head declares the drained size. On that path a handler-declared `Content-Length` is
-accepted only as one decimal field naming exactly the drained byte count; a duplicate,
-non-decimal, or unequal value is refused before the head. The head is encoded by the shared H1
-encoder and the route writes the connection field itself: a response that leaves the connection
-reusable carries none, and one that ends it carries exactly `Connection: close`. Returns whether
-the connection remains reusable after the response. -/
+204 response is written bodyless and never opens its source: because it carries no content, any
+supplied `Content-Length` is refused before the head rather than framing one. A 205 response is
+written bodyless with zero-length framing and never opens its source; any other response drains
+its whole body and the head declares the drained size. On that path a handler-declared
+`Content-Length` is accepted only as one decimal field naming exactly the drained byte count; a
+duplicate, non-decimal, or unequal value is refused before the head. The head is encoded by the
+shared H1 encoder and the route writes the connection field itself: a response that leaves the
+connection reusable carries none, and one that ends it carries exactly `Connection: close`.
+Returns whether the connection remains reusable after the response. -/
 private def writeResponseBuffered (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
     (method : Http.Method) (persist : Bool) (response : Http.Server.Response) :
     LeanIn.Task.EAsync IO.Error Bool := do
@@ -353,7 +355,24 @@ private def writeResponseBuffered (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.R
   if hasHeader response.headers "transfer-encoding" then
     throw (.userError
       "the response carries Transfer-Encoding, which this route does not write")
-  if statusForbidsContent response.status then do
+  if response.status.code == 204 then do
+    let declared ← declaredContentLength? response.headers
+    match declared with
+    | some length =>
+        throw (.userError
+          s!"a 204 response must not declare Content-Length {length}; it carries no content")
+    | none => pure ()
+    let mut headers := response.headers
+    headers := headers.filter fun header => !header.nameEq "connection"
+    if !persist then
+      headers := headers.push (← makeHeader "Connection" "close")
+    match Http.H1.encodeResponseHead response.status headers response.version "" with
+    | .error error =>
+        throw (.userError s!"cannot encode the response head: {reprStr error}")
+    | .ok head =>
+        LeanIn.Runtime.Conn.send conn hooks head
+        pure persist
+  else if statusForbidsContent response.status then do
     let declared ← declaredContentLength? response.headers
     checkNoContentLength? declared
     let mut headers := response.headers

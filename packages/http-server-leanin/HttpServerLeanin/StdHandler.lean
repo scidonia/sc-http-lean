@@ -133,6 +133,24 @@ private def responseHead (line : Std.Http.Response.Head) : H1.ResponseHead :=
 private def hasHeader (rh : H1.ResponseHead) (name : String) : Bool :=
   rh.headers.any fun (field, _) => field.toLower == name
 
+/-- The response's supplied `Content-Length` as one decimal field, or a loud failure for a
+repeated field or a value that is not a plain decimal count. -/
+private def suppliedContentLength? (rh : H1.ResponseHead) :
+    Except IO.Error (Option Nat) :=
+  let values := rh.headers.filterMap fun (name, value) =>
+    if name.toLower == "content-length" then some value else none
+  if values.size > 1 then
+    .error (.userError
+      s!"Http.StdHandler: the response carries {values.size} Content-Length fields")
+  else
+    match values[0]? with
+    | none => .ok none
+    | some text =>
+        match text.trimAscii.toString.toNat? with
+        | some length => .ok (some length)
+        | none => .error (.userError
+            s!"Http.StdHandler: the response declares an invalid Content-Length: {reprStr text}")
+
 /-- The `Extensions` a request starts with: the peer's address as
 `Std.Http.Server.RemoteAddr`, where `Std.Http.Server` puts it. -/
 private def extensionsOf (reader : Server.BodyReader VM) : Std.Http.Extensions :=
@@ -191,13 +209,25 @@ private def bodyForbidden (status : Nat) : Bool :=
   status < 200 || status == 204 || status == 304
 
 /-- Write a stock response through the driver's writer, adding a generated `Date` when the route
-has a clock and the handler gave none. A `HEAD` response or a status that forbids a body skips the
-producer; a known stream length is still declared. -/
+has a clock and the handler gave none. A supplied `Content-Length` the writer retains is parsed
+as one decimal field and validated against the body it would frame: it must equal a `.bytes`
+body's size or a `.stream (some n)` declared length, and with a `.stream none` source it is the
+only declaration, so the writer counts the pieces against it and requires the total to end
+exactly there. A non-decimal or repeated value fails before the head. A `HEAD` response or a
+status that forbids a body skips the producer; a known stream length is still declared, and a
+forbidden status's supplied length is suppressed unread, as the pinned writer does. -/
 private def writeResponse (w : Server.ResponseWriter VM)
     (response : Std.Http.Response ResponseBody) (date? : Option (IO Int))
     (headOnly : Bool := false) : VM Unit := do
   let rh ← withDate date? (responseHead response.line)
   let forbidden := bodyForbidden response.line.status.toCode.toNat
+  -- A forbidden status's supplied length is stripped rather than framing a body, so the pinned
+  -- suppression leaves it unread.
+  let declared ←
+    if forbidden then pure (none : Option Nat)
+    else match suppliedContentLength? rh with
+      | .error error => throw error
+      | .ok declared => pure declared
   let withoutLength (rh : H1.ResponseHead) : H1.ResponseHead :=
     { rh with headers := rh.headers.filter fun (name, _) => name.toLower != "content-length" }
   match response.body with
@@ -205,9 +235,24 @@ private def writeResponse (w : Server.ResponseWriter VM)
       if forbidden then
         w.start (withoutLength rh)
         w.finish
-      else
+      else do
+        match declared with
+        | some length =>
+            if length != data.size then
+              throw (.userError
+                s!"Http.StdHandler: the response declares Content-Length {length}, but its body supplies {data.size} bytes")
+        | none => pure ()
         Server.Stream.respond w rh data
   | .stream length? write =>
+      match declared with
+      | some supplied =>
+          match length? with
+          | some n =>
+              if supplied != n then
+                throw (.userError
+                  s!"Http.StdHandler: the response declares Content-Length {supplied}, but its body source supplies {n} bytes")
+          | none => pure ()
+      | none => pure ()
       let rh := match length? with
         | some n => if hasHeader rh "content-length" then rh
                     else { rh with headers := rh.headers.push ("Content-Length", toString n) }
@@ -219,8 +264,25 @@ private def writeResponse (w : Server.ResponseWriter VM)
       else
         match length? with
         | none =>
-            write w.write
-            w.finish
+            match declared with
+            | some supplied =>
+                let sent ← (monadLift (IO.mkRef 0) : VM (IO.Ref Nat))
+                let checked (bytes : ByteArray) : VM Unit := do
+                  let already ← (monadLift (sent.get : IO Nat) : VM Nat)
+                  if already + bytes.size > supplied then
+                    throw (.userError
+                      s!"Http.StdHandler: streamed body exceeds the supplied Content-Length {supplied}")
+                  w.write bytes
+                  (monadLift (sent.set (already + bytes.size) : IO Unit) : VM Unit)
+                write checked
+                let total ← (monadLift (sent.get : IO Nat) : VM Nat)
+                unless total == supplied do
+                  throw (.userError
+                    s!"Http.StdHandler: streamed body ended after {total} of the supplied {supplied} bytes")
+                w.finish
+            | none =>
+                write w.write
+                w.finish
         | some n =>
             let sent ← (monadLift (IO.mkRef 0) : VM (IO.Ref Nat))
             let checked (bytes : ByteArray) : VM Unit := do

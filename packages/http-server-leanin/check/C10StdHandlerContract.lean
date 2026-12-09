@@ -52,6 +52,18 @@
     C10f — an underlength known-length response is notified to `onFailure` at least once even
           though the callback itself raises, and a distinct request on a new connection is
           then served with status and body bound to its handler result.
+    C10g — a `.bytes` response whose explicitly supplied `Content-Length` is exactly its body's
+          byte count is served with its parsed declaration and body bound to the returned
+          response; a supplied decimal length unequal to a `.bytes` body's size, and one unequal
+          to a `.stream (some n)` declared length, each notify `onFailure`, and the driver
+          answers with a parsed 500 `Internal Server Error` whose body is empty.
+    C10h — a `.stream none` producer whose explicitly supplied `Content-Length` equals its two
+          recorded pieces is served with its parsed declaration and body bound to that producer
+          and the returned response; an overrun whose first piece exceeds the declared value
+          puts the head and the declared value on the wire with no bytes after the head, notifies
+          `onFailure`, and leaves the fixed-length response incomplete; an
+          underrun whose producer returns below the declared value puts exactly its short emitted
+          prefix after the head, notifies `onFailure`, and leaves the declared body incomplete.
 
   Why: the package route is the supported way to serve a `Std.Http`-shaped handler over
   LeanIn, and these assertions pin what a consumer observes about its request conversion,
@@ -149,6 +161,21 @@ def checkBytesAbsent (label : String) (needle haystack : ByteArray) : IO Bool :=
     IO.println s!"PASS {label}"
     pure true
 
+/-- Whether a response carried any wire byte at all. One detector judges both the affirmative
+control and the exchanges that must be refused before commitment. -/
+def checkWirePresent (label : String) (wire : ByteArray) : IO Bool :=
+  if wire.isEmpty then do
+    reportFailure label "no response bytes arrived"
+    pure false
+  else do
+    IO.println s!"PASS {label}"
+    pure true
+
+/-- The values a parsed response head carries for `name`, matched case-insensitively. -/
+def headerValuesOf (headers : Array Http.Header) (name : String) : Array String :=
+  headers.filterMap fun header =>
+    if header.nameEq name then some header.value else none
+
 /-! ## The wire response head
 
   The contract reads the first status line and head of a raw wire reply itself, because the
@@ -244,6 +271,18 @@ def parseWireResponse (wire : ByteArray) : Except String ParsedResponse := do
   | .terminal _ => pure decoded
   | .error error => throw s!"the served response body does not complete: {repr error}"
   | _ => throw "the served response body did not reach its terminal state"
+
+/-- Whether the shared response decoder refuses to complete the declared body. A complete
+response, or any decoder outcome other than an error, fails this check. -/
+def checkDecoderIncomplete (label : String) (wire : ByteArray) : IO Bool :=
+  match parseWireResponse wire with
+  | .error _ => do
+      IO.println s!"PASS {label}"
+      pure true
+  | .ok _ => do
+      reportFailure label
+        "the declared fixed-length body completed although it was not fully emitted"
+      pure false
 
 /-! ## The loopback client -/
 
@@ -1086,6 +1125,390 @@ def runC10f : IO Bool := do
         pure (codeOk && bodyOk && fieldOk)
     pure (notified && incompleteOk && followOk)
 
+/-! ## C10g — a supplied Content-Length is validated against the known body
+
+  The write of a body-bearing response validates a handler-supplied `Content-Length` as one
+  decimal field before the head is started: it must equal the `.bytes` body's size or the
+  `.stream (some n)` declared length. The exact-length `.bytes` control is served in the same run
+  as the two mismatches and binds its parsed declaration and body to the returned response; each
+  mismatch must notify `onFailure`, and the driver's established error path then sends a parsed
+  500 whose raw reason is `Internal Server Error` and whose body is empty before the connection
+  ends. -/
+
+def c10gExactTarget : String := "/c10g/exact-bytes"
+def c10gBytesMismatchTarget : String := "/c10g/bytes-mismatch"
+def c10gStreamMismatchTarget : String := "/c10g/stream-mismatch"
+
+def c10gExactBody : ByteArray := "C10g-exact-bytes".toUTF8
+def c10gBytesMismatchBody : ByteArray := "C10g-bytes-mismatch".toUTF8
+
+def c10gStreamPieces : Array ByteArray :=
+  #[ "C10g-stream-first-".toUTF8, "C10g-stream-second".toUTF8 ]
+
+def c10gStreamDeclared : Nat :=
+  c10gStreamPieces.foldl (fun acc piece => acc + piece.size) 0
+
+def c10gRequest (target : String) : ByteArray :=
+  ("GET " ++ target ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").toUTF8
+
+structure C10gResponses where
+  exact : Std.Http.Response ResponseBody
+  bytesMismatch : Std.Http.Response ResponseBody
+  streamMismatch : Std.Http.Response ResponseBody
+
+/-- The exact-length `.bytes` control, a supplied length one greater than the `.bytes` body's
+size, and a supplied length one greater than the stream's declared length. -/
+def buildC10gResponses : IO C10gResponses := do
+  let exactHeader ← stdHeader "Content-Length" (toString c10gExactBody.size)
+  let bytesHeader ← stdHeader "Content-Length" (toString (c10gBytesMismatchBody.size + 1))
+  let streamHeader ← stdHeader "Content-Length" (toString (c10gStreamDeclared + 1))
+  let streamProducer : (ByteArray → VM Unit) → VM Unit := fun write => do
+    for piece in c10gStreamPieces do
+      write piece
+  pure
+    { exact := responseBytes .ok
+        (Std.Http.Headers.empty.insert exactHeader.1 exactHeader.2) c10gExactBody
+      bytesMismatch := responseBytes .accepted
+        (Std.Http.Headers.empty.insert bytesHeader.1 bytesHeader.2) c10gBytesMismatchBody
+      streamMismatch := responseStream .accepted
+        (Std.Http.Headers.empty.insert streamHeader.1 streamHeader.2)
+        (some c10gStreamDeclared) streamProducer }
+
+def c10gHandler (responses : C10gResponses) (failures : IO.Ref Nat) : Handler :=
+  { onRequest := fun request => do
+      let target := toString request.line.uri
+      if target == c10gExactTarget then pure responses.exact
+      else if target == c10gBytesMismatchTarget then pure responses.bytesMismatch
+      else if target == c10gStreamMismatchTarget then pure responses.streamMismatch
+      else pure (responseBytes .notFound Std.Http.Headers.empty ByteArray.empty)
+    onFailure := fun _ => do
+      (monadLift (failures.modify (fun count => count + 1) : IO Unit) : VM Unit) }
+
+structure C10gOutcomes where
+  controlWire : ByteArray
+  controlFailures : Nat
+  bytesWire : ByteArray
+  bytesFailures : Nat
+  streamWire : ByteArray
+  streamFailures : Nat
+
+/-- The control and the two mismatches on separate close-requested connections, with the failure
+count read between them so each refused response is tied to its own notification. -/
+def c10gClient (failures : IO.Ref Nat) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error C10gOutcomes := do
+  let controlWire ← exchange port (c10gRequest c10gExactTarget)
+  let controlFailures ← (monadLift (failures.get : IO Nat) : LeanIn.Task.EAsync IO.Error Nat)
+  let bytesWire ← exchange port (c10gRequest c10gBytesMismatchTarget)
+  let bytesFailures ← (monadLift (failures.get : IO Nat) : LeanIn.Task.EAsync IO.Error Nat)
+  let streamWire ← exchange port (c10gRequest c10gStreamMismatchTarget)
+  let streamFailures ← (monadLift (failures.get : IO Nat) : LeanIn.Task.EAsync IO.Error Nat)
+  pure { controlWire, controlFailures, bytesWire, bytesFailures, streamWire, streamFailures }
+
+def checkC10gControl (responses : C10gResponses) (wire : ByteArray) : IO Bool := do
+  let presentOk ← checkWirePresent
+    "C10g [control]: the exact supplied-length .bytes response carries wire bytes" wire
+  let parsedLabel := "C10g [control]: the exact supplied-length response parses to its framed end"
+  match parseWireResponse wire with
+  | .error detail => do
+      reportFailure parsedLabel detail
+      pure false
+  | .ok decoded => do
+      IO.println s!"PASS {parsedLabel}"
+      let statusOk ← checkEq
+        "C10g [control]: the status is the status the handler returned"
+        responses.exact.line.status.toCode.toNat decoded.statusCode
+      let declarationOk ←
+        match returnedField? responses.exact "content-length" with
+        | some expected =>
+            checkEqString
+              "C10g [control]: the parsed declaration is the header on the returned response"
+              expected ((headerValuesOf decoded.headers "content-length")[0]? |>.getD "")
+        | none => do
+            reportFailure
+              "C10g [control]: the parsed declaration is the header on the returned response"
+              "the returned response carries no Content-Length field"
+            pure false
+      let bodyOk ← checkEqBytes
+        "C10g [control]: the parsed body is the bytes the returned .bytes body carries"
+        c10gExactBody decoded.body
+      pure (presentOk && statusOk && declarationOk && bodyOk)
+
+/-- The driver's refusal response: the first head on the wire is parsed as 500 `Internal Server
+Error` and no body bytes follow it, so the handler's own head and body never reached the public
+wire. -/
+def checkC10gRefusalResponse (label : String) (wire : ByteArray) : IO Bool := do
+  match takeHead wire with
+  | .error detail => do
+      reportFailure label detail
+      pure false
+  | .ok (head, afterHead) =>
+      if head.code == 500 && afterHead.isEmpty then do
+        IO.println s!"PASS {label}"
+        pure true
+      else do
+        reportFailure label
+          s!"expected 500 with an empty body, got status {head.code} with {afterHead.size} body byte(s): {describeBytes (afterHead.extract 0 (min afterHead.size 80))}"
+        pure false
+
+/-- The raw status-line reason the driver writes for its refusal response. -/
+def checkC10gRefusalReason (label : String) (wire : ByteArray) : IO Bool := do
+  match takeHead wire with
+  | .error detail => do
+      reportFailure label detail
+      pure false
+  | .ok (head, _) =>
+      if head.reason == "Internal Server Error" then do
+        IO.println s!"PASS {label}"
+        pure true
+      else do
+        reportFailure label
+          s!"expected the raw reason {reprStr "Internal Server Error"}, got {reprStr head.reason}"
+        pure false
+
+/-- A refused response: the driver answers with its parsed 500, the raw reason, and an empty body,
+and the failure count rose across this exchange. -/
+def checkC10gRefusal (label : String) (before after : Nat) (wire : ByteArray) : IO Bool := do
+  let responseOk ← checkC10gRefusalResponse
+    s!"{label}: the refusal response is a parsed 500 with an empty body" wire
+  let reasonOk ← checkC10gRefusalReason
+    s!"{label}: the raw status-line reason is Internal Server Error" wire
+  let notifiedOk ← checkTrue
+    s!"{label}: onFailure is notified for the refused response" (after > before)
+    s!"the failure count stayed at {before}"
+  pure (responseOk && reasonOk && notifiedOk)
+
+def runC10g : IO Bool := do
+  let responses ← buildC10gResponses
+  let failures ← IO.mkRef (0 : Nat)
+  let handler := c10gHandler responses failures
+  match ← withServedStdRoute handler { date? := none } (c10gClient failures) with
+  | .error error => do
+      reportFailure "C10g: the control and mismatch exchanges complete on the served route"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok outcomes => do
+      let controlOk ← checkC10gControl responses outcomes.controlWire
+      let bytesOk ← checkC10gRefusal "C10g [bytes mismatch]"
+        outcomes.controlFailures outcomes.bytesFailures outcomes.bytesWire
+      let streamOk ← checkC10gRefusal "C10g [stream mismatch]"
+        outcomes.bytesFailures outcomes.streamFailures outcomes.streamWire
+      pure (controlOk && bytesOk && streamOk)
+
+/-! ## C10h — an explicit length is enforced against an unknown-length stream
+
+  A `.stream none` producer supplies no declared length, so an explicitly supplied
+  `Content-Length` is the only declaration and must be enforced while writing: an offered piece
+  that would cross the declared value is refused before it is written, and the producer's total
+  must end exactly at that value. The exact-length control binds its parsed declaration and body
+  to the returned response and the producer's recorded pieces; it carries the overrun producer's
+  exact bytes, so it is the same-run affirmative control for the body-presence detector. The
+  overrun puts the head and declared value on the wire with no bytes after the head, so a partial
+  write cannot pass; the underrun puts exactly its short emitted prefix after the head. Both
+  notify `onFailure` and leave the fixed-length response incomplete. -/
+
+def c10hControlTarget : String := "/c10h/explicit-length-control"
+def c10hOverrunTarget : String := "/c10h/overrun"
+def c10hUnderrunTarget : String := "/c10h/underrun"
+
+/-- The single piece the overrun producer would emit. The exact-length control also carries these
+exact bytes, so the same-run presence detector is affirmed on the bytes the overrun case must not
+put on the wire. -/
+def c10hOverrunPiece : ByteArray := "C10h-overrun-offending-piece".toUTF8
+
+def c10hControlPieces : Array ByteArray :=
+  #[ "C10h-control-first-".toUTF8, c10hOverrunPiece ]
+
+def c10hControlDeclared : Nat :=
+  c10hControlPieces.foldl (fun acc piece => acc + piece.size) 0
+
+/-- A declared value smaller than the overrun producer's first piece. -/
+def c10hOverrunDeclared : Nat := 8
+
+def c10hUnderrunBody : ByteArray := "C10h-underrun-short".toUTF8
+
+/-- A declared value three octets beyond the underrun producer's emitted prefix. -/
+def c10hUnderrunDeclared : Nat := c10hUnderrunBody.size + 3
+
+def c10hRequest (target : String) : ByteArray :=
+  ("GET " ++ target ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").toUTF8
+
+structure C10hResponses where
+  control : Std.Http.Response ResponseBody
+  overrun : Std.Http.Response ResponseBody
+  underrun : Std.Http.Response ResponseBody
+
+/-- The two-piece exact-length control, the single-piece overrun, and the short underrun, each an
+unknown-length stream carrying an explicit `Content-Length`. -/
+def buildC10hResponses (recorded : IO.Ref (Array ByteArray)) :
+    IO C10hResponses := do
+  let controlHeader ← stdHeader "Content-Length" (toString c10hControlDeclared)
+  let overrunHeader ← stdHeader "Content-Length" (toString c10hOverrunDeclared)
+  let underrunHeader ← stdHeader "Content-Length" (toString c10hUnderrunDeclared)
+  let controlProducer : (ByteArray → VM Unit) → VM Unit := fun write => do
+    for piece in c10hControlPieces do
+      write piece
+      (monadLift (recorded.modify (fun seen => seen.push piece) : IO Unit) : VM Unit)
+  let overrunProducer : (ByteArray → VM Unit) → VM Unit := fun write => write c10hOverrunPiece
+  let underrunProducer : (ByteArray → VM Unit) → VM Unit := fun write => write c10hUnderrunBody
+  pure
+    { control := responseStream .ok
+        (Std.Http.Headers.empty.insert controlHeader.1 controlHeader.2)
+        none controlProducer
+      overrun := responseStream .accepted
+        (Std.Http.Headers.empty.insert overrunHeader.1 overrunHeader.2)
+        none overrunProducer
+      underrun := responseStream .accepted
+        (Std.Http.Headers.empty.insert underrunHeader.1 underrunHeader.2)
+        none underrunProducer }
+
+def c10hHandler (responses : C10hResponses) (failures : IO.Ref Nat) : Handler :=
+  { onRequest := fun request => do
+      let target := toString request.line.uri
+      if target == c10hControlTarget then pure responses.control
+      else if target == c10hOverrunTarget then pure responses.overrun
+      else if target == c10hUnderrunTarget then pure responses.underrun
+      else pure (responseBytes .notFound Std.Http.Headers.empty ByteArray.empty)
+    onFailure := fun _ => do
+      (monadLift (failures.modify (fun count => count + 1) : IO Unit) : VM Unit) }
+
+structure C10hOutcomes where
+  controlWire : ByteArray
+  controlFailures : Nat
+  overrunWire : ByteArray
+  overrunFailures : Nat
+  underrunWire : ByteArray
+  underrunFailures : Nat
+
+def c10hClient (failures : IO.Ref Nat) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error C10hOutcomes := do
+  let controlWire ← exchange port (c10hRequest c10hControlTarget)
+  let controlFailures ← (monadLift (failures.get : IO Nat) : LeanIn.Task.EAsync IO.Error Nat)
+  let overrunWire ← exchange port (c10hRequest c10hOverrunTarget)
+  let overrunFailures ← (monadLift (failures.get : IO Nat) : LeanIn.Task.EAsync IO.Error Nat)
+  let underrunWire ← exchange port (c10hRequest c10hUnderrunTarget)
+  let underrunFailures ← (monadLift (failures.get : IO Nat) : LeanIn.Task.EAsync IO.Error Nat)
+  pure { controlWire, controlFailures, overrunWire, overrunFailures, underrunWire,
+         underrunFailures }
+
+def checkC10hControl (responses : C10hResponses) (recorded : Array ByteArray)
+    (wire : ByteArray) : IO Bool := do
+  let presentOk ← checkWirePresent
+    "C10h [control]: the explicit-length unknown-stream response carries wire bytes" wire
+  let markerOk ← checkBytesPresent
+    "C10h [control]: the response wire carries the overrun piece's bytes"
+    c10hOverrunPiece wire
+  let parsedLabel := "C10h [control]: the explicit-length response parses to its framed end"
+  match parseWireResponse wire with
+  | .error detail => do
+      reportFailure parsedLabel detail
+      pure false
+  | .ok decoded => do
+      IO.println s!"PASS {parsedLabel}"
+      let statusOk ← checkEq
+        "C10h [control]: the status is the status the handler returned"
+        responses.control.line.status.toCode.toNat decoded.statusCode
+      let declarationOk ←
+        match returnedField? responses.control "content-length" with
+        | some expected =>
+            checkEqString
+              "C10h [control]: the parsed declaration is the header on the returned response"
+              expected ((headerValuesOf decoded.headers "content-length")[0]? |>.getD "")
+        | none => do
+            reportFailure
+              "C10h [control]: the parsed declaration is the header on the returned response"
+              "the returned response carries no Content-Length field"
+            pure false
+      let expectedBody := recorded.foldl (fun acc piece => acc ++ piece) ByteArray.empty
+      let bodyOk ← checkEqBytes
+        "C10h [control]: the parsed body is the pieces the producer recorded"
+        expectedBody decoded.body
+      pure (presentOk && markerOk && statusOk && declarationOk && bodyOk)
+
+/-- The overrun response: its head and declared value are on the wire, none of the offending
+piece's bytes are, `onFailure` rose across this exchange, and the declared fixed-length body does
+not complete. -/
+def checkC10hOverrun (response : Std.Http.Response ResponseBody) (before after : Nat)
+    (wire : ByteArray) : IO Bool := do
+  let headLabel := "C10h [overrun]: the response head parses"
+  match takeHead wire with
+  | .error detail => do
+      reportFailure headLabel detail
+      pure false
+  | .ok (head, afterHead) => do
+      IO.println s!"PASS {headLabel}"
+      let declarationOk ←
+        match returnedField? response "content-length" with
+        | some expected =>
+            checkEqString
+              "C10h [overrun]: the parsed head carries the declared Content-Length"
+              expected (fieldValue? head "content-length" |>.getD "")
+        | none => do
+            reportFailure
+              "C10h [overrun]: the parsed head carries the declared Content-Length"
+              "the returned response carries no Content-Length field"
+            pure false
+      let emptinessOk ← checkEqBytes
+        "C10h [overrun]: the bytes after the parsed head are empty"
+        ByteArray.empty afterHead
+      let notifiedOk ← checkTrue
+        "C10h [overrun]: onFailure is notified for the overrun" (after > before)
+        s!"the failure count stayed at {before}"
+      let incompleteOk ← checkDecoderIncomplete
+        "C10h [overrun]: the declared fixed-length response does not complete" wire
+      pure (declarationOk && emptinessOk && notifiedOk && incompleteOk)
+
+/-- The underrun response: its head carries the declared value, exactly the short body the
+producer emitted follows it, `onFailure` rose across this exchange, and the declared fixed-length
+body does not complete. -/
+def checkC10hUnderrun (response : Std.Http.Response ResponseBody) (before after : Nat)
+    (wire : ByteArray) : IO Bool := do
+  let headLabel := "C10h [underrun]: the response head parses"
+  match takeHead wire with
+  | .error detail => do
+      reportFailure headLabel detail
+      pure false
+  | .ok (head, afterHead) => do
+      IO.println s!"PASS {headLabel}"
+      let declarationOk ←
+        match returnedField? response "content-length" with
+        | some expected =>
+            checkEqString
+              "C10h [underrun]: the parsed head carries the declared Content-Length"
+              expected (fieldValue? head "content-length" |>.getD "")
+        | none => do
+            reportFailure
+              "C10h [underrun]: the parsed head carries the declared Content-Length"
+              "the returned response carries no Content-Length field"
+            pure false
+      let prefixOk ← checkEqBytes
+        "C10h [underrun]: the bytes after the head are exactly the short body the producer emitted"
+        c10hUnderrunBody afterHead
+      let notifiedOk ← checkTrue
+        "C10h [underrun]: onFailure is notified for the underrun" (after > before)
+        s!"the failure count stayed at {before}"
+      let incompleteOk ← checkDecoderIncomplete
+        "C10h [underrun]: the declared fixed-length response does not complete" wire
+      pure (declarationOk && prefixOk && notifiedOk && incompleteOk)
+
+def runC10h : IO Bool := do
+  let recorded ← IO.mkRef (#[] : Array ByteArray)
+  let responses ← buildC10hResponses recorded
+  let failures ← IO.mkRef (0 : Nat)
+  let handler := c10hHandler responses failures
+  match ← withServedStdRoute handler { date? := none } (c10hClient failures) with
+  | .error error => do
+      reportFailure "C10h: the control, overrun, and underrun exchanges complete on the served route"
+        s!"the route or client failed: {error}"
+      pure false
+  | .ok outcomes => do
+      let seen ← recorded.get
+      let controlOk ← checkC10hControl responses seen outcomes.controlWire
+      let overrunOk ← checkC10hOverrun responses.overrun
+        outcomes.controlFailures outcomes.overrunFailures outcomes.overrunWire
+      let underrunOk ← checkC10hUnderrun responses.underrun
+        outcomes.overrunFailures outcomes.underrunFailures outcomes.underrunWire
+      pure (controlOk && overrunOk && underrunOk)
+
 end C10StdHandlerContract
 
 open C10StdHandlerContract
@@ -1097,7 +1520,9 @@ def main : IO UInt32 := do
   let d ← runC10d
   let e ← runC10e
   let f ← runC10f
-  if a && b && c && d && e && f then do
+  let g ← runC10g
+  let h ← runC10h
+  if a && b && c && d && e && f && g && h then do
     IO.println "C10 StdHandler contract: all assertions passed"
     pure 0
   else do
