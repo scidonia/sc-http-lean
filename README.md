@@ -230,7 +230,7 @@ and event surfaces.
 ## Build and checks
 
 The toolchain is pinned by `lean-toolchain` to Lean 4.35.0, and the flake provides that official
-release together with a C compiler, curl, OpenSSL and libuv:
+release together with a C compiler, OpenSSL and libuv:
 
 ```bash
 nix develop "path:$PWD" -c lake build

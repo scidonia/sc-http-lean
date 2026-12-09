@@ -54,8 +54,11 @@ harness_init || fail 'harness_init could not create the per-run temporary root'
 printf 'interop harness static payload\n' >"$HARNESS_ROOT/static/index.txt"
 harness_generate_certificates "$HARNESS_ROOT/certs"
 
-# nghttpd over h2c, fetched with nghttp as an independent control and with curl as the body
-# reader. The server log records the bound loopback address and the frames it exchanged.
+# nghttpd over h2c, driven twice by nghttp as an independent control. The verbose run observes
+# the request path and the 200 response with downloaded data discarded, because nghttp writes its
+# frame log to the same stdout the body would use; a second run with neither verbose output nor
+# null-out writes only the response body to stdout. The server log records the bound loopback
+# address and the frames it exchanged.
 start_nghttpd "$HARNESS_ROOT/static" "$HARNESS_ROOT/logs" ||
   fail "nghttpd did not become ready; see $HARNESS_ROOT/logs"
 nghttpd_pid=$HARNESS_NGHTTPD_PID
@@ -70,34 +73,59 @@ grep -Fq ':status: 200' "$nghttp_log" || fail "nghttp did not observe :status: 2
 grep -Fq ':path: /index.txt' "$nghttp_log" || fail "nghttp did not request /index.txt"
 pass 'nghttp drove a 200 response for /index.txt from nghttpd'
 
-if ! timeout --kill-after=1s 10s curl --http2-prior-knowledge --fail --silent --show-error \
-  --max-time 10 "http://127.0.0.1:$nghttpd_port/index.txt" \
-  --output "$HARNESS_ROOT/logs/nghttpd-body"; then
-  fail "curl h2c fetch from nghttpd failed"
+nghttp_body="$HARNESS_ROOT/logs/nghttpd-body"
+if ! timeout --kill-after=1s 10s nghttp -t 10 \
+  "http://127.0.0.1:$nghttpd_port/index.txt" >"$nghttp_body"; then
+  fail "nghttp body fetch from nghttpd failed"
 fi
-assert_file_equals "$HARNESS_ROOT/static/index.txt" "$HARNESS_ROOT/logs/nghttpd-body" \
-  'curl fetched the nghttpd static file byte for byte'
+assert_file_equals "$HARNESS_ROOT/static/index.txt" "$nghttp_body" \
+  'nghttp fetched the nghttpd static file byte for byte'
 [[ -s $HARNESS_NGHTTPD_LOG ]] || fail "nghttpd log $HARNESS_NGHTTPD_LOG is empty"
 grep -Fq "listen 127.0.0.1:$nghttpd_port" "$HARNESS_NGHTTPD_LOG" ||
   fail "nghttpd log does not record the loopback bind"
 pass 'nghttpd captured its log to a file'
 
-# nginx over TLS with the generated certificate authority, fetched with curl.
+# nginx over TLS with the generated certificate authority, driven by OpenSSL's s_client as an
+# independent control. The request is HTTP/1.1 with no ALPN offer, the generated harness CA is
+# supplied as a trust anchor, and -verify 5 enables peer certificate-chain verification; the
+# leaf's hostname is validated against localhost, and -verify_return_error turns a
+# verification failure into a handshake failure and a nonzero exit.
 start_nginx "$HARNESS_ROOT/static" "$HARNESS_ROOT/certs" "$HARNESS_ROOT/logs" ||
   fail "nginx did not become ready; see $HARNESS_ROOT/logs"
 nginx_pid=$HARNESS_NGINX_PID
 nginx_port=$HARNESS_NGINX_PORT
 nginx_log=$HARNESS_NGINX_LOG
 
-if ! timeout --kill-after=1s 10s curl --fail --silent --show-error --max-time 10 \
-  --cacert "$HARNESS_ROOT/certs/ca.crt" \
-  --resolve "localhost:$nginx_port:127.0.0.1" \
-  "https://localhost:$nginx_port/index.txt" \
-  --output "$HARNESS_ROOT/logs/nginx-body"; then
-  fail "curl TLS fetch from nginx failed"
+nginx_tls_request="$HARNESS_ROOT/logs/nginx-tls.request"
+nginx_tls_raw="$HARNESS_ROOT/logs/nginx-tls.raw"
+nginx_tls_log="$HARNESS_ROOT/logs/nginx-tls.log"
+nginx_tls_body="$HARNESS_ROOT/logs/nginx-body"
+printf 'GET /index.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' \
+  >"$nginx_tls_request"
+if ! timeout --kill-after=1s 10s openssl s_client -quiet \
+  -connect "127.0.0.1:$nginx_port" -servername localhost \
+  -CAfile "$HARNESS_ROOT/certs/ca.crt" -verify_hostname localhost \
+  -verify 5 -verify_return_error <"$nginx_tls_request" >"$nginx_tls_raw" 2>"$nginx_tls_log"; then
+  fail "the OpenSSL TLS control did not complete a verified request; see $nginx_tls_log"
 fi
-assert_file_equals "$HARNESS_ROOT/static/index.txt" "$HARNESS_ROOT/logs/nginx-body" \
-  'curl fetched the nginx static file byte for byte over TLS'
+# The status line opens the response and the body starts after the blank line that ends the
+# headers; keep the body bytes untouched so the comparison is byte for byte.
+nginx_status_line=
+{
+  while IFS= read -r response_line; do
+    response_line=${response_line%$'\r'}
+    if [[ -z $nginx_status_line ]]; then
+      nginx_status_line=$response_line
+      continue
+    fi
+    [[ -z $response_line ]] && break
+  done
+  cat
+} <"$nginx_tls_raw" >"$nginx_tls_body"
+[[ $nginx_status_line == 'HTTP/1.1 200 OK' ]] ||
+  fail "the OpenSSL TLS control saw '$nginx_status_line' instead of a 200 status line"
+assert_file_equals "$HARNESS_ROOT/static/index.txt" "$nginx_tls_body" \
+  'the OpenSSL TLS control fetched the nginx static file byte for byte'
 [[ -s $nginx_log ]] || fail "nginx error log $nginx_log is empty"
 nginx_access_log=$(dirname "$nginx_log")/access.log
 grep -Fq 'GET /index.txt HTTP/1.1" 200' "$nginx_access_log" ||
