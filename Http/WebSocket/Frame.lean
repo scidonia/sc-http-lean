@@ -156,8 +156,8 @@ inductive FrameError where
   /-- A close payload is exactly one octet. RFC 6455 §5.5.1: a close payload is either empty or a
   two-octet status code followed by an optional reason. -/
   | closePayloadTooShort (length : Nat)
-  /-- A close status code is outside the accepted set: 1000–1003, 1007–1014, and 3000–4999 for a
-  client-sent close, and the same set less 1010 for a received close. -/
+  /-- A close status code is outside the accepted set: 1000–1003, 1007–1014, and 3000–4999 are
+  accepted for a client-sent close; a server-sent close uses that set without 1010. -/
   | invalidCloseCode (code : Nat)
   /-- A close reason is not valid UTF-8. RFC 6455 §5.5.1 requires a UTF-8 reason. -/
   | invalidCloseReason (reasonLength : Nat)
