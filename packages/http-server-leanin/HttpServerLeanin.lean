@@ -1,10 +1,11 @@
 /-
   The root module of the `http-server-leanin` package: it imports the context, server, the
-  server-sent-events response module, and the `Std.Http`-compatibility implementation modules —
-  both the streaming `StdHandler` route and the buffered `Compat` route for stock
-  `Std.Http.Server.Handler` values.
+  server-sent-events response module, the upgrade module, and the `Std.Http`-compatibility
+  implementation modules — both the streaming `StdHandler` route and the buffered `Compat` route
+  for stock `Std.Http.Server.Handler` values.
 -/
 import HttpServerLeanin.Context
+import HttpServerLeanin.Upgrade
 import HttpServerLeanin.Server
 import HttpServerLeanin.Sse
 import HttpServerLeanin.StdHandler

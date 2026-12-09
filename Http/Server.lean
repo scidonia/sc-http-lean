@@ -17,6 +17,13 @@
   A handler written for the earlier whole-body interface is expressed as a `BufferedHandler`,
   which an adapter selects explicitly: it receives the complete body bytes and returns a buffered
   `Http.Response`. `Handler` denotes the streaming interface and never the buffered one.
+
+  A `Handler` returns the response and leaves the connection in the adapter's HTTP request loop.
+  An `UpgradeHandler` returns a `HandlerResult`: either that same response, or a `Handover` that
+  writes the response head and then runs a scoped continuation over the bytes the adapter already
+  read past the request head. The continuation's channel type is the adapter's, so this module
+  still supplies no runtime; an adapter that admits handovers owns the channel and the scoped
+  execution.
 -/
 import Http.Value
 import Http.H1
@@ -83,6 +90,39 @@ The context type is the adapter's, so this library needs no runtime of its own; 
 effectful value the adapter selects and calls once per request. The request body is a live reader
 and the returned response body is a live source, so a handler streams in both directions. -/
 abbrev Handler (Context : Type) := Context → Request → IO Response
+
+/-- A handover: a handler returns the response head and asks the adapter to leave HTTP dispatch
+for this connection. The continuation receives the bytes the adapter had already read past the
+request head — the new protocol's first bytes, not an HTTP body — and the adapter's channel for
+the same connection. The channel type is the adapter's, so this library names no runtime. -/
+structure Handover (Channel : Type) where
+  /-- The response head the adapter writes before the continuation runs. A handover is an
+  upgrade, so an adapter admits it only as `101 Switching Protocols`. -/
+  response : Response
+  /-- The scoped continuation over the connection. The adapter calls it once, after writing the
+  response head, and the connection returns to the adapter only when it returns. -/
+  continuation : ByteArray → Channel → IO Unit
+
+/-- What a handler returns for one request: an ordinary response the adapter writes while the
+HTTP request loop continues, or a handover that takes the connection out of that loop. -/
+inductive HandlerResult (Channel : Type) where
+  /-- The response the adapter writes; the connection stays an HTTP connection. -/
+  | response (response : Response)
+  /-- The handover: the adapter writes the response head and runs the continuation, and parses
+  no further HTTP request on this connection. -/
+  | handover (handover : Handover Channel)
+
+/-- An upgrade-capable handler: like `Handler`, but it may hand its connection to a scoped
+continuation. The channel type is the adapter's, so the core still names no runtime, no socket,
+and no concurrency. -/
+abbrev UpgradeHandler (Context Channel : Type) := Context → Request → IO (HandlerResult Channel)
+
+/-- An ordinary handler's result, as an upgrade-capable one that never hands its connection
+over. An adapter selects this when it serves ordinary responses through a route that also
+accepts handovers. -/
+def Handler.asUpgrade {Context Channel : Type} (handler : Handler Context) :
+    UpgradeHandler Context Channel :=
+  fun context request => HandlerResult.response <$> handler context request
 
 /-- A request as the buffered compatibility handler receives it: the head as it arrived, and the
 request's complete body bytes, which the adapter accumulated before dispatch. -/

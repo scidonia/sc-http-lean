@@ -123,3 +123,21 @@ default target, imports no native library, and needs no additional link argument
 lean_exe «http-server-leanin-import-closure-check» where
   root := `ImportClosureCheck
   srcDir := "check"
+
+/-- The upgrade-handover route check: loopback exchanges through the public `serveUpgrade` route
+observe the post-head bytes a continuation receives, the typed refusal and listener survival for
+a non-101 handover, and the request-entity guard against protocol bytes. It is not a default
+target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-w2-upgrade-contract» where
+  root := `W2UpgradeContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The SSE/WebSocket interleaving route check: one `serveUpgrade` listener serves a gated SSE
+stream, a REST response, and a live WebSocket handover, and the check asserts the REST exchange
+completes and frames round-trip while the SSE producer is still held. It is not a default target
+and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-sse-websocket-interleaving-contract» where
+  root := `SseWebSocketInterleavingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
