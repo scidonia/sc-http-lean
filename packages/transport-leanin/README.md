@@ -10,14 +10,14 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.9.1"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.9.2"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.6.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.9.1` release (`b365502`), which contains
+check executable needs. LeanIn is the `v0.9.2` release (`10f532b`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`. `sc_tls` stays at `v0.6.0`, which LeanIn
-`v0.9.1` itself declares.
+`v0.9.2` itself declares.
 
 The `LeanIn` umbrella target builds the TLS bridge in this package graph under the `sc_tls v0.6.0`
 pin. Run this command from the repository root:
@@ -218,7 +218,6 @@ nix develop "path:$PWD" -c bash -c '
 
 The 60-second process-group timeout wraps only the executable after the compiler and Lake build
 steps; it prevents a stalled peer/alert readiness or check case from hanging the invocation.
-
 
 The committed fixtures under `peer/fixtures/` are the TLS material: `ca.crt` is the authority the
 verified-success case trusts, `server.crt` and `server.key` are a leaf for the DNS name

@@ -33,7 +33,20 @@ namespace Http
 
 /-! ## Methods -/
 
-/-- An HTTP request method. -/
+/-- A method token outside the six built-in methods. The constructor is private, so every token
+is built through `MethodToken.of?`, which admits a nonempty RFC 9110 token that is not one of the
+built-in method spellings. Method names are case-sensitive: `get` is an extension token, distinct
+from `GET`. -/
+structure MethodToken where
+  private mk ::
+  /-- The token exactly as it appears in a request line. -/
+  text : String
+deriving Repr, BEq, DecidableEq
+
+/-- An HTTP request method. The six built-in methods keep their own constructors, so an existing
+value expression keeps its meaning and its canonical spelling; any other valid method token is
+carried as a `MethodToken`. `Method.ofString?` is the parse boundary: it maps each exact built-in
+spelling to its constructor and admits every other token as `.extension`. -/
 inductive Method where
   | get
   | post
@@ -41,11 +54,14 @@ inductive Method where
   | patch
   | delete
   | head
+  /-- A method outside the six built-in methods, carried exactly as its token. -/
+  | extension (token : MethodToken)
 deriving Repr, BEq, DecidableEq
 
 namespace Method
 
-/-- The method as it appears in a request line. -/
+/-- The method as it appears in a request line. Total over valid method values: a built-in method
+writes its canonical spelling, and an extension method writes its token unchanged. -/
 def toString : Method → String
   | .get => "GET"
   | .post => "POST"
@@ -53,6 +69,7 @@ def toString : Method → String
   | .patch => "PATCH"
   | .delete => "DELETE"
   | .head => "HEAD"
+  | .extension token => token.text
 
 end Method
 
@@ -84,6 +101,45 @@ def isDecimalDigit (c : Char) : Bool :=
 whitespace, or a Unicode digit. -/
 def isDecimal (s : String) : Bool :=
   !s.isEmpty && s.toList.all isDecimalDigit
+
+/-! ## Method tokens -/
+
+namespace MethodToken
+
+/-- The six spellings that have their own `Method` constructors. -/
+private def isBuiltinSpelling (text : String) : Bool :=
+  text == "GET" || text == "POST" || text == "PUT" || text == "PATCH"
+    || text == "DELETE" || text == "HEAD"
+
+/-- Whether `text` can be an extension-method token: a nonempty RFC 9110 token that is not a
+built-in method spelling. Excluding the built-in spellings keeps one representation per method,
+because `Method.ofString?` maps those spellings to their constructors. -/
+private def valid (text : String) : Bool :=
+  !text.isEmpty && text.toList.all isTokenChar && !isBuiltinSpelling text
+
+/-- Build an extension-method token from its text, or refuse text that is empty, carries a
+character outside the token alphabet, or spells a built-in method. -/
+def of? (text : String) : Option MethodToken :=
+  if valid text then some ⟨text⟩ else none
+
+end MethodToken
+
+namespace Method
+
+/-- Parse a method from its request-line token: each exact built-in spelling maps to its
+constructor, and every other valid token becomes `.extension`. The empty text, a character
+outside the token alphabet, and any text that is not a whole token are refused. -/
+def ofString? (text : String) : Option Method :=
+  match text with
+  | "GET" => some .get
+  | "POST" => some .post
+  | "PUT" => some .put
+  | "PATCH" => some .patch
+  | "DELETE" => some .delete
+  | "HEAD" => some .head
+  | _ => (MethodToken.of? text).map (fun token => Method.extension token)
+
+end Method
 
 /-! ## Versions -/
 

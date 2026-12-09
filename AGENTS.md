@@ -128,6 +128,18 @@ zero.
   `Classical.choice`, `Quot.sound`, and `propext`. No axiom outside that set is admitted without
   a stated reason, and the check for those invariants rejects every other axiom, including
   `sorryAx`.
+- The caller binds the `LeanIn.Runtime.Listener`, builds a `ServerContext` from the loop and
+  executor created with `Runtime.withCarrierLoop`, and runs each route with `Runtime.runOn` on that
+  same loop and executor. The core `serve` and `serveShared` routes poll `Listener.tryAccept` on
+  that executor until it reports stopping, then drain in-flight connections. `StdHandler` and
+  `Compat` pass the same caller-bound listener to `Runtime.serveUntilStopped`; no package route
+  starts its own loop, executor, or listener.
+- The loop, executor, listener, context, and client pool stay inside the `withCarrierLoop`
+  continuation. `ServerContext.create` builds the one pool over exactly that loop and executor, so
+  a context cannot pair a loop with a pool built for a different one. A handler makes outbound
+  HTTP calls through `context.pool` on the serving loop, because every pool operation is submitted
+  with `Runtime.runOn` against that loop. A handler opens no nested `Runtime.withCarrierLoop`, and
+  no pool is shared across loops. `serve` is the executor-local default route.
 
 ## Checks
 
@@ -136,6 +148,11 @@ Run every command through the flake from the repository root.
 - Wire codecs:
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/wire/Check.lean
+  ```
+- Server request heads and response heads in the shared core (the LeanIn adapter's route checks
+  are separate):
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/server/Check.lean
   ```
 - Exchange engine:
   ```bash
@@ -161,6 +178,23 @@ Run every command through the flake from the repository root.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
   ```
+- `http-server-leanin` server routes. The build and the C3–C11 route checks run from the package
+  directory; each check binds `127.0.0.1` and drives the route with a check-owned TCP client, and
+  no external network, peer process, or fixture file is involved. `lake` may fetch the pinned
+  LeanIn and `sc_tls` dependencies on first use, so the build is not necessarily offline.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-server-leanin &&
+    lake build &&
+    for n in 3 4 5 6 7 8 9 10 11; do
+      lake build "http-server-leanin-c$n-check" &&
+      lake exe "http-server-leanin-c$n-check" || exit 1
+    done'
+  ```
+  `c3`–`c4` cover the two core routes over a caller-owned listener and loop, `c5` the same-loop
+  handler call through the context's pool, `c6` live request and response bodies, `c7` keep-alive
+  and explicit close, `c8` malformed request framing, `c9` the request limits, `c10` the
+  `StdHandler` route, and `c11` the buffered `Compat` route.
 - `transport-std` base and runtime checks. The runtime check compiles the pinned TLS peer on
   loopback and generates temporary localhost certificates, so `cc` and `openssl` must be on
   `PATH`; it uses no public network. It also drives TLS 1.3 post-handshake authentication
@@ -333,8 +367,8 @@ Run every command through the flake from the repository root.
 
 ## Dependencies
 
-The adapter packages pin their native dependencies, and the suite requires those packages by
-path, so it inherits the same pins:
+The adapter and server packages pin their native dependencies, and the suite requires the adapter
+packages by path, so it inherits the same pins:
 
 - `sc_tls` is pinned to the `v0.6.0` release tag (`de0adf1`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -355,12 +389,22 @@ path, so it inherits the same pins:
   requests the identity after it has received the request bytes: the write path feeds ciphertext
   without servicing the session's read, so a request arriving before those bytes is not supported,
   may surface the existing `Error.sendFailed` outcome, and no before-data result is claimed.
-- `transport-leanin` and `websocket-leanin` pin LeanIn to the `v0.9.1` release tag
-  (`b365502`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
-  `deadline`, and the size-aware cancelable read `recvSized?`; `LeanIn.Net.Tcp` and
-  `LeanIn.Net.Transport` are present. `sc_tls` stays at `v0.6.0`, which LeanIn `v0.9.1`
-  itself declares, and `lake build LeanIn` builds the umbrella in the transport package
-  graph, so `LeanIn.Net.Tls` covers all thirteen `sc_tls` `Tls.Error` constructors. No
-  tracked source imports a `LeanIn.Net.WebSocket` module; the WebSocket clients and
-  handshake encode through the core `Http.WebSocket.Base64.encode`. The `leanin` package
-  requirement remains for the TCP carrier and runtime.
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.9.2`
+  release tag (`10f532b`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
+  `deadline`; the carrier failure mapping keeps those two reasons distinct in the detail it
+  reports, though both surface as `TransportLeanin.Error.connectFailed`. `sc_tls` stays at
+  `v0.6.0`, which LeanIn `v0.9.2` itself declares, and `lake build LeanIn` builds the umbrella in
+  the transport package graph, so `LeanIn.Net.Tls` covers all thirteen `sc_tls` `Tls.Error`
+  constructors. No tracked source imports a `LeanIn.Net.WebSocket` module; the WebSocket clients
+  and handshake encode through the core `Http.WebSocket.Base64.encode`. The `leanin` package
+  requirement remains for the TCP carrier and runtime, and the server package's `Std.Http` routes
+  use the pinned H1 compatibility route.
+
+### LeanIn 0.10 follow-ups
+
+- #74: a write or close after its loop has been released now reports `.closed`; the fix landed in
+  `v0.9.2`, so the current pins carry it.
+- #75: an owner-affine outbound TCP client, so a handler's outbound connection can be bound to the
+  serving loop instead of opened on another.
+- #90: a deterministic clock seam for connect and accept, which the loopback server checks would
+  use instead of the live clock.

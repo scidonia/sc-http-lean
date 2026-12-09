@@ -159,6 +159,7 @@ import LeanIn.Sched.Executor
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Io
+import LeanIn.Net.Tcp
 import Std.Sync.Mutex
 
 open Http
@@ -3496,6 +3497,86 @@ def checkCloseNoteAfterRetry (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExec
               (observed == some note)) && ok
             pure ok
 
+/-! ## Released runtime -/
+
+/-- Render a carrier failure by its constructor, so a case that expected one typed result reports
+the one it observed. -/
+def describeNetError : LeanIn.Net.Error → String
+  | .connect message => s!".connect {message}"
+  | .dns message => s!".dns {message}"
+  | .deadline => ".deadline"
+  | .cancelled => ".cancelled"
+  | .busy => ".busy"
+  | .closed => ".closed"
+  | .io message => s!".io {message}"
+
+/-- A write on a client whose owning runtime was released is exactly `LeanIn.Net.Error.closed`.
+The standalone caller connects to the package's loopback peer in `request-head` mode and sends one
+valid request inside `Runtime.runFresh`; that call returns the client and releases the runtime it
+created, so the following single nonempty write on that same client has no loop to submit on and
+must be classified as closed. The peer's port line is read before the connect, so its listener is
+bound first. `.io`, success, and every other typed result fail the assertion. -/
+def checkReleasedWriteClosed (e : CheckExecutor) (executable : String) : IO Bool :=
+  withPeer executable "request-head" none fun peer => do
+    let address : Std.Net.SocketAddress :=
+      .v4 { addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := UInt16.ofNat peer.port }
+    let request : ByteArray :=
+      "GET /released-write HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".toUTF8
+    let program : LeanIn.Task.EAsync LeanIn.Net.Error LeanIn.Net.Tcp.Client := do
+      let client ← LeanIn.Net.Tcp.connectAddr address
+      LeanIn.Net.Tcp.transport.sendAll client #[request]
+      pure client
+    let connected? ←
+      try
+        pure (some (← LeanIn.Runtime.runFresh e program))
+      catch error => do
+        reportFailure
+          "released write: the caller connects and sends one request inside its own runtime"
+          (toString error)
+        pure none
+    match connected? with
+    | none => pure false
+    | some (.error error) => do
+        reportFailure
+          "released write: the caller connects and sends one request inside its own runtime"
+          s!"the typed result was {describeNetError error}"
+        pure false
+    | some (.ok client) => do
+        let outcome ← LeanIn.Runtime.run e
+          (LeanIn.Net.Tcp.transport.sendAll client #[ByteArray.mk #[0x41]])
+        match outcome with
+        | .error .closed => do
+            IO.println
+              "PASS released write: a write on a client whose owning runtime was released is exactly the closed typed result"
+            pure true
+        | .ok () => do
+            reportFailure
+              "released write: a write on a client whose owning runtime was released is exactly the closed typed result"
+              "the write reported success"
+            pure false
+        | .error error => do
+            reportFailure
+              "released write: a write on a client whose owning runtime was released is exactly the closed typed result"
+              s!"the write reported {describeNetError error}"
+            pure false
+
+/-- Run only the released-write case against the package-local loopback peer, so the focused mode
+measures that case and nothing else. -/
+def runFreshClosed (executable : String) : IO UInt32 := do
+  let result ←
+    try
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      pure (if (← checkReleasedWriteClosed e executable) then 0 else 1)
+    catch error => do
+      IO.println s!"FAIL released write: {error}"
+      pure 1
+  LeanIn.Runtime.Io.stop
+  IO.println (if result == 0 then
+    "PASS transport-leanin: the released-write case passed"
+  else
+    "FAIL transport-leanin: the released-write case failed")
+  pure result
+
 /-! ## Entry point -/
 
 def credentialsPresent (certsDir : String) : IO Bool := do
@@ -3851,6 +3932,11 @@ def runArtifacts (args : List String) : IO UInt32 := do
 def run (args : List String) : IO UInt32 := do
   match args with
   | ["--bounded-body"] => runBoundedBody
+  | ["--run-fresh-closed", executable] => runFreshClosed executable
+  | ["--run-fresh-closed"] => do
+    IO.println
+      "FAIL released write: pass the loopback peer executable after --run-fresh-closed"
+    pure 1
   | _ => runArtifacts args
 
 end TransportLeaninCheck

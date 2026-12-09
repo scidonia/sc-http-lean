@@ -1,42 +1,25 @@
-# LeanIn 0.8.1: loop-scoped client and executor upgrade
+# HTTP/1.1 server in sc-http-lean
 
-Move the LeanIn adapters from `v0.6.1` to `v0.8.1` and make the pooled client own a
-carrier loop that outlives one operation. LeanIn 0.8.1 added `Runtime.withCarrierLoop`
-and `Runtime.runOn`, mapped a dead carrier loop to `LeanIn.Net.Error.closed`, and moved
-its own pin to `sc_tls v0.3.0`; this repository already pins `sc_tls v0.6.0`, whose
-`ShutdownOutcome` has the same four constructors, so the root pin stays and L1 verifies
-the umbrella still builds.
+This roadmap moves the HTTP/1.1 server into sc-http-lean, so the repository is the home of both the client and the server while LeanIn keeps only the runtime, executor and network primitives.
 
-## Decisions
+The pure H1 request/response codec and the handler interface live in the runtime-free `Http` library and are shared with the client. The LeanIn-aware server driver lives in a new server package and uses LeanIn's `Listener`/`Conn`/`serve` primitives. All four items are sc-http-lean work. LeanIn's bundled `LeanIn.Http` and its removal are outside this roadmap; the leanin agent retires that separately once the server package exists, and the sc-http-lean documentation records the boundary.
 
-- **Base and collector.** Work branches from `origin/main` (`d58f3c4`); the collector is
-  `dag/leanin-0.8.1`. Delivery is `branch`; no pull request is opened by this DAG.
-- **One pin owner.** L1 owns every LeanIn manifest and the `sc_tls` pin stays at `v0.6.0`.
-  No other item edits a lakefile or manifest.
-- **Loop lifetime, not pinned clients.** L2 uses `withCarrierLoop`/`runOn`; it does not
-  wait for the P4 route atomic or the P5 pinned client, and it does not change the shared
-  `Tcp.Client` type. A pool belongs to the loop and thread that created it.
-- **Behavior evidence.** L2's pooled cross-call exchange is a behavior contract with an
-  assertion-level red reconstructed against the L1-only tree. L1 and L3 are build and
-  documentation evidence.
-- **Profiles.** L1 and L2 are Standard; L3 is Focused.
+## Handler-side outbound calls
+
+A server handler runs on the serving carrier loop, so it can make outbound HTTP client calls on that same loop. The handler context carries the `CarrierLoop` and a client pool created once per loop; the handler uses it without opening a nested `Runtime.withCarrierLoop` and without sharing a pool across loops. The executor-local serve is the default route. The server adapter must make this the easy path from the start, not an afterthought: S2 requires a loopback microservice case in which a server handler calls an upstream through the same-loop client and returns the result.
+
+S1 -> S2 -> S3 is serial by design: the server adapter consumes the shared core, and the documentation follows the adapter; H0 runs alongside S2 once the core and the hotfix exist.
+
+## External wait
+
+The LeanIn runtime hotfix release is the entry condition for **H0** and **S2**. It carries the wheel-retirement fix, the write-after-release `.closed` classification, the explicit listener-driver mode, and the WebSocket module removal. Neither item is dispatched before the release publishes; its tag is the evidence. **S1** has no wait and starts immediately. The LeanIn server removal is not an item here.
 
 ## Items
 
-| Id | Title | Profile | Workflow | Depends on |
-| --- | --- | --- | --- | --- |
-| L1 | Pin LeanIn 0.8.1 and compile the adapters | Standard | build-first | - |
-| L2 | Run pooled exchanges on a caller-owned carrier loop | Standard | build-first | L1 |
-| L3 | Document the pin and loop-scoped use | Focused | build-first | L1, L2 |
-
-## Sequencing
-
-L1 lands first because every other item builds on the new pin. L2 ports the pool and every
-LeanIn call site that opens a connection; its contract is red until the pool runs on a
-loop that outlives the operation. L3 follows once the API and its commands are settled.
-The chain is intentionally serial: nothing compiles before the pin lands, and the pool
-signature must exist before its call sites and documentation change. No two items are
-independent, so a wider frontier would only schedule the same files concurrently.
+- **S1** - the runtime-neutral H1 server core and handler interface in `Http`, with an adapter-supplied handler context.
+- **H0** - the client adapters adopt the LeanIn hotfix: no local timer workaround, `.closed` on write-after-release, explicit listener-driver mode.
+- **S2** - the LeanIn HTTP server adapter over the shared core and the hotfix runtime, including same-loop handler-side client calls.
+- **S3** - the sc-http-lean documentation of the server package, the common core, the handler-side client pattern and the LeanIn runtime-only boundary.
 
 ```json
 {
@@ -44,303 +27,238 @@ independent, so a wider frontier would only schedule the same files concurrently
   "amendments": [
     {
       "revision": 2,
-      "source": "#steering",
-      "reason": "LeanIn v0.9.1 supersedes v0.8.1: it pins sc_tls v0.6.0 and covers the four client-identity Tls.Error constructors, so the umbrella build is green and C4's original evidence is restored. L3 retargets to v0.9.1 and the loop-scoped documentation; the earlier adapters-only and v0.8.1/v0.9.0 states are superseded.",
+      "source": "#user",
+      "reason": "The user chose arbitrary extension methods and the raw origin-form server RequestHead; S1 expands to the client policy consumers and the arbitrary-method representation.",
       "changes": [
         {
-          "item": "L1",
-          "field": "evidence",
-          "kind": "criterion",
+          "item": "S1",
+          "field": "ownedPaths",
+          "kind": "scope",
           "from": [
-            "`lake build transport-leanin-check` and `lake build websocket-leanin-check` succeed with the v0.8.1 pin",
-            "`lake build` in tests/suite resolves the inherited v0.8.1 and compiles",
-            "`lake build LeanIn` under the root sc_tls v0.6.0 pin builds the umbrella, so LeanIn.Net.Tls tracks the same ShutdownOutcome shape",
-            "the adapter's exhaustive LeanIn.Net.Error match includes cancelled"
+            "Http/H1.lean",
+            "Http/Server.lean",
+            "Http/Server",
+            "Http/Value.lean",
+            "Http/Wire.lean",
+            "tests/server",
+            "tests/wire"
           ],
           "to": [
-            "`lake build transport-leanin-check` succeeds on LeanIn v0.9.1 (123 jobs)",
-            "`lake build websocket-leanin-check` succeeds on LeanIn v0.9.1 (102 jobs)",
-            "`lake build` in tests/suite resolves the inherited v0.9.1 and sc_tls v0.6.0 and compiles (192 jobs)",
-            "`lake build LeanIn` under the root sc_tls v0.6.0 pin exits 0 (53 jobs), including LeanIn.Net.Tls",
-            "Exchange.netMessage and netFailure carry an explicit .cancelled arm distinct from .deadline"
+            "Http/H1.lean",
+            "Http/Server.lean",
+            "Http/Server",
+            "Http/Value.lean",
+            "Http/Wire.lean",
+            "Http/Policy",
+            "tests/server",
+            "tests/wire"
           ]
         },
         {
-          "item": "L1",
-          "field": "outcome",
-          "kind": "criterion",
-          "from": "transport-leanin, websocket-leanin and the suite build against LeanIn v0.8.1 with sc_tls v0.6.0, and the adapter's transport error mapping covers LeanIn.Net.Error.cancelled.",
-          "to": "transport-leanin, websocket-leanin and the suite build against LeanIn v0.9.1 with sc_tls v0.6.0, the adapter's transport error mapping covers LeanIn.Net.Error.cancelled distinctly from deadline, and the LeanIn umbrella builds in the transport package graph."
-        },
-        {
-          "item": "L2",
+          "item": "S1",
           "field": "evidence",
           "kind": "criterion",
           "from": [
-            "a pooled exchange completes across sequential runOn calls under one withCarrierLoop, with its assertion-level red observed against the L1-only tree",
-            "the transport-leanin and websocket-leanin checks pass with the loop-scoped shape",
-            "the full http-suite passes, including the pooled LeanIn lanes"
+            "the client wire conformance still passes",
+            "server H1 request/response vectors including limits and malformed input",
+            "the handler interface contract, including an adapter-supplied context type",
+            "the library import closure contains no LeanIn or Std.Async"
           ],
           "to": [
-            "a pooled exchange completes across sequential runOn calls under one withCarrierLoop, with its assertion-level red observed against the L1-only tree",
-            "the transport-leanin and websocket-leanin checks pass with the loop-scoped shape on v0.9.1",
-            "the full http-suite passes, including the pooled LeanIn lanes"
+            "the client wire conformance still passes",
+            "server H1 request/response vectors including limits and malformed input",
+            "the handler interface contract, including an adapter-supplied context type",
+            "arbitrary method tokens round-trip through the shared Method representation, and the client retry/idempotence policy handles them exhaustively",
+            "the raw origin-form target is preserved by the server RequestHead and composed by the adapter",
+            "the library import closure contains no LeanIn or Std.Async"
           ]
         },
         {
-          "item": "L2",
+          "item": "S1",
           "field": "outcome",
           "kind": "criterion",
-          "from": "TransportLeanin.Pool drives every carrier operation with Runtime.runOn on a caller-supplied CarrierLoop, so one connected client serves sequential exchanges across calls under one Runtime.withCarrierLoop, and the LeanIn checks and suite cases pass on 0.8.1.",
-          "to": "TransportLeanin.Pool drives every carrier operation with Runtime.runOn on a caller-supplied CarrierLoop, so one connected client serves sequential exchanges across calls under one Runtime.withCarrierLoop, and the LeanIn checks and suite cases pass on v0.9.1."
-        },
-        {
-          "item": "L3",
-          "field": "evidence",
-          "kind": "criterion",
-          "from": [
-            "every dependency statement names v0.8.1 and sc_tls v0.6.0",
-            "the pool and check instructions describe the carrier-loop lifetime",
-            "no tracked page still claims the v0.6.1 pin or a per-operation Runtime.run"
-          ],
-          "to": [
-            "every dependency statement names v0.9.1 (b365502) and sc_tls v0.6.0",
-            "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
-            "the pool and check instructions describe the carrier-loop lifetime",
-            "the umbrella build command is recorded with the observed result cited from J009, not re-claimed"
-          ]
-        },
-        {
-          "item": "L3",
-          "field": "outcome",
-          "kind": "criterion",
-          "from": "The README, AGENTS dependency notes and the transport-leanin README state the v0.8.1 pin, sc_tls v0.6.0, and the withCarrierLoop/runOn lifetime requirement with no stale v0.6.1 claims.",
-          "to": "The README, AGENTS dependency notes and the transport-leanin README state the v0.9.1 pin (b365502), sc_tls v0.6.0, the green umbrella build, and the withCarrierLoop/runOn lifetime requirement, with no stale v0.6.1 or v0.8.1 claims and no obsolete LeanIn main/ENOBUFS instruction."
+          "from": "The Http library carries the server-side H1 parse and encode, request/response streaming and the handler interface, sharing Http.Value and the H1 message syntax with the client, with no LeanIn or Std.Async import; the handler interface's context is supplied by the adapter, so a LeanIn handler can carry the serving carrier loop and a client bound to it.",
+          "to": "The Http library carries the server-side H1 parse and encode, a raw origin-form server RequestHead, the handler interface with an adapter-supplied context, and an arbitrary extension-method representation shared with the client; the client policy handles extension methods, with no LeanIn or Std.Async import."
         }
       ]
     },
     {
       "revision": 3,
-      "source": "#proposal",
-      "reason": "L2 moves the pool to a caller-owned CarrierLoop and runOn; the pooledCarrier executor-capture sentence in Http/Session.lean becomes stale and is documentation, so it belongs to L3's scope, not L2's implementation.",
+      "source": "#user",
+      "reason": "The user chose core streaming and, for the serving loop, a caller-owned withCarrierLoop + runOn build with package-local serve wrappers, with the public serving-loop API filed as a LeanIn backfill issue.",
       "changes": [
         {
-          "item": "L3",
-          "field": "ownedPaths",
-          "kind": "scope",
-          "from": [
-            "README.md",
-            "AGENTS.md",
-            "packages/transport-leanin/README.md"
-          ],
-          "to": [
-            "README.md",
-            "AGENTS.md",
-            "packages/transport-leanin/README.md",
-            "Http/Session.lean"
-          ]
-        }
-      ]
-    },
-    {
-      "revision": 4,
-      "source": "#steering",
-      "reason": "User-directed cleanup: the shared RFC 4648 encoder removes the last LeanIn WebSocket dependency; L2 owns the granted PoolStreamCheck and Base64/Handshake/client paths for this wave, and L3 documents the dependency boundary.",
-      "changes": [
-        {
-          "item": "L2",
-          "field": "ownedPaths",
-          "kind": "scope",
-          "from": [
-            "packages/transport-leanin/TransportLeanin/Pool.lean",
-            "packages/transport-leanin/check",
-            "packages/websocket-leanin/check",
-            "tests/suite/LeaninCases.lean",
-            "tests/suite/Main.lean",
-            "tests/suite/PoolCases.lean",
-            "tests/suite/WebSocketCases.lean"
-          ],
-          "to": [
-            "packages/transport-leanin/TransportLeanin/Pool.lean",
-            "packages/transport-leanin/check",
-            "packages/websocket-leanin/check",
-            "tests/suite/LeaninCases.lean",
-            "tests/suite/Main.lean",
-            "tests/suite/PoolCases.lean",
-            "tests/suite/WebSocketCases.lean",
-            "tests/suite/PoolStreamCheck.lean",
-            "Http/WebSocket/Base64.lean",
-            "Http/WebSocket/Handshake.lean",
-            "packages/websocket-leanin/WebSocketLeanin/Client.lean",
-            "packages/websocket-std/WebSocketStd/Client.lean"
-          ]
-        },
-        {
-          "item": "L2",
+          "item": "S2",
           "field": "evidence",
           "kind": "criterion",
           "from": [
-            "a pooled exchange completes across sequential runOn calls under one withCarrierLoop, with its assertion-level red observed against the L1-only tree",
-            "the transport-leanin and websocket-leanin checks pass with the loop-scoped shape on v0.9.1",
-            "the full http-suite passes, including the pooled LeanIn lanes"
+            "the LeanIn hotfix release tag and the server package's pin",
+            "loopback client/server conformance including keep-alive, streaming bodies, malformed requests and limits",
+            "the handler and Std.Async compatibility cases",
+            "pinned and shared serving under the explicit listener-driver mode",
+            "a loopback microservice case: a server handler calls an upstream through the same-loop client and returns the result",
+            "the full http-suite and the server package check"
           ],
           "to": [
-            "a pooled exchange completes across sequential runOn calls under one withCarrierLoop, with its assertion-level red observed against the L1-only tree",
-            "the transport-leanin and websocket-leanin checks pass with the loop-scoped shape on v0.9.1",
-            "the full http-suite passes, including the pooled LeanIn lanes",
-            "the shared RFC 4648 encoder extraction passes the root build, HandshakeCheck, the websocket-leanin check and the suite build, and git grep 'LeanIn.Net.WebSocket' over tracked code returns nothing"
+            "the LeanIn hotfix release tag and the server package's pin",
+            "the Http core streaming handler contract (live request body reader, response body source, buffered compatibility)",
+            "request CL/TE validation and body consumption tests",
+            "the wire framing tests",
+            "the server package loopback conformance including keep-alive, streaming, malformed requests and limits",
+            "a loopback microservice case: a server handler calls an upstream through the same-loop client and returns the result",
+            "the full http-suite and the server package check"
           ]
         },
         {
-          "item": "L3",
-          "field": "evidence",
-          "kind": "criterion",
-          "from": [
-            "every dependency statement names v0.9.1 (b365502) and sc_tls v0.6.0",
-            "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
-            "the pool and check instructions describe the carrier-loop lifetime",
-            "the umbrella build command is recorded with the observed result cited from J009, not re-claimed"
-          ],
-          "to": [
-            "every dependency statement names v0.9.1 (b365502) and sc_tls v0.6.0",
-            "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
-            "the pool and check instructions describe the carrier-loop lifetime",
-            "the umbrella build command is recorded with the observed result cited from J009, not re-claimed",
-            "the docs state that the repository depends on LeanIn for its runtime and TCP surface, not for any WebSocket module, after the shared base64 extraction"
-          ]
-        }
-      ]
-    },
-    {
-      "revision": 5,
-      "source": "#steering",
-      "reason": "L2 landed with the user-directed shared base64 and the caller-loop pool; L3 must document the precise no-tracked-LeanIn-WebSocket-import boundary and correct the pooledCarrier executor-capture sentence.",
-      "changes": [
-        {
-          "item": "L3",
-          "field": "evidence",
-          "kind": "criterion",
-          "from": [
-            "every dependency statement names v0.9.1 (b365502) and sc_tls v0.6.0",
-            "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
-            "the pool and check instructions describe the carrier-loop lifetime",
-            "the umbrella build command is recorded with the observed result cited from J009, not re-claimed",
-            "the docs state that the repository depends on LeanIn for its runtime and TCP surface, not for any WebSocket module, after the shared base64 extraction"
-          ],
-          "to": [
-            "every dependency statement names v0.9.1 (b365502) and sc_tls v0.6.0",
-            "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
-            "the pool and check instructions describe the carrier-loop lifetime",
-            "the umbrella build command is recorded with the observed result cited from J009, not re-claimed",
-            "the dependency notes state that no tracked source imports a `LeanIn.Net.WebSocket` module and that the WebSocket clients and handshake use `Http.WebSocket.Base64.encode`; the `leanin` package requirement remains for the TCP carrier/runtime",
-            "`Http/Session.lean`'s pooledCarrier description states the caller-supplied CarrierLoop and runOn shape, not an executor capture"
-          ]
-        },
-        {
-          "item": "L3",
+          "item": "S2",
           "field": "outcome",
           "kind": "criterion",
-          "from": "The README, AGENTS dependency notes and the transport-leanin README state the v0.9.1 pin (b365502), sc_tls v0.6.0, the green umbrella build, and the withCarrierLoop/runOn lifetime requirement, with no stale v0.6.1 or v0.8.1 claims and no obsolete LeanIn main/ENOBUFS instruction.",
-          "to": "The README, AGENTS dependency notes and the transport-leanin README state the v0.9.1 pin (b365502), sc_tls v0.6.0, the green umbrella build, the withCarrierLoop/runOn lifetime requirement, and that no tracked source imports a `LeanIn.Net.WebSocket` module (the clients and handshake use `Http.WebSocket.Base64.encode`; LeanIn remains for TCP/runtime), with no stale v0.6.1 or v0.8.1 claims and no obsolete LeanIn main/ENOBUFS instruction."
+          "from": "After the LeanIn hotfix release publishes, sc-http-lean serves HTTP/1.1 over LeanIn's runtime: a new server package drives Listener and Conn with serve/serveShared under the explicit listener-driver mode, runs handlers from the shared core, preserves the Std.Async compatibility shim, and passes the server conformance tests; the handler context carries the serving carrier loop and a per-loop HTTP client pool, so a handler can call an upstream service on the same loop, with the executor-local serve as the default route.",
+          "to": "After the LeanIn hotfix release publishes, sc-http-lean serves HTTP/1.1 over LeanIn's runtime: the Http core's handler receives a live request body reader and returns a live response body source, with request CL/TE validation and body consumption, while the buffered compatibility handler remains; the server package drives Listener/Conn on a caller-owned withCarrierLoop loop with package-local serve/serveShared wrappers and runOn, the handler context carries that serving loop and a per-loop HTTP client pool, and the server passes keep-alive, streaming, malformed/limits and loopback microservice conformance."
         }
       ]
     }
   ],
-  "collector": "dag/leanin-0.8.1",
-  "base": "origin/main",
+  "collector": "dag/leanin-http-server",
+  "base": "c108a87e7beb913f2cb2da4ac68b949c2b25ebea",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && cd tests/suite && lake build && lake exe http-suite'",
-  "interfaces": [],
+  "interfaces": [
+    {
+      "id": "H1CORE",
+      "name": "runtime-neutral HTTP/1.1 and handler core",
+      "owner": "S1",
+      "surface": [
+        "Http/H1.lean",
+        "Http/Server.lean",
+        "Http/Server/",
+        "Http/Value.lean",
+        "Http/Wire.lean"
+      ]
+    },
+    {
+      "id": "SRVAPI",
+      "name": "LeanIn HTTP server adapter public API",
+      "owner": "S2",
+      "surface": [
+        "packages/http-server-leanin/"
+      ]
+    }
+  ],
   "settlements": [],
   "items": [
     {
-      "id": "L1",
-      "title": "Pin LeanIn 0.8.1 and compile the adapters",
-      "outcome": "transport-leanin, websocket-leanin and the suite build against LeanIn v0.9.1 with sc_tls v0.6.0, the adapter's transport error mapping covers LeanIn.Net.Error.cancelled distinctly from deadline, and the LeanIn umbrella builds in the transport package graph.",
+      "id": "S1",
+      "title": "Runtime-neutral HTTP/1.1 server core",
+      "outcome": "The Http library carries the server-side H1 parse and encode, a raw origin-form server RequestHead, the handler interface with an adapter-supplied context, and an arbitrary extension-method representation shared with the client; the client policy handles extension methods, with no LeanIn or Std.Async import.",
       "dependsOn": [],
       "ownedPaths": [
-        "packages/transport-leanin/lakefile.lean",
-        "packages/transport-leanin/lake-manifest.json",
-        "packages/transport-leanin/TransportLeanin/Exchange.lean",
-        "packages/websocket-leanin/lakefile.lean",
-        "packages/websocket-leanin/lake-manifest.json",
-        "tests/suite/lake-manifest.json"
+        "Http/H1.lean",
+        "Http/Server.lean",
+        "Http/Server",
+        "Http/Value.lean",
+        "Http/Wire.lean",
+        "Http/Policy",
+        "tests/server",
+        "tests/wire"
       ],
       "overlap": "advisory",
       "order": 1,
-      "profile": "Standard",
+      "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
-        "`lake build transport-leanin-check` succeeds on LeanIn v0.9.1 (123 jobs)",
-        "`lake build websocket-leanin-check` succeeds on LeanIn v0.9.1 (102 jobs)",
-        "`lake build` in tests/suite resolves the inherited v0.9.1 and sc_tls v0.6.0 and compiles (192 jobs)",
-        "`lake build LeanIn` under the root sc_tls v0.6.0 pin exits 0 (53 jobs), including LeanIn.Net.Tls",
-        "Exchange.netMessage and netFailure carry an explicit .cancelled arm distinct from .deadline"
+        "the client wire conformance still passes",
+        "server H1 request/response vectors including limits and malformed input",
+        "the handler interface contract, including an adapter-supplied context type",
+        "arbitrary method tokens round-trip through the shared Method representation, and the client retry/idempotence policy handles them exhaustively",
+        "the raw origin-form target is preserved by the server RequestHead and composed by the adapter",
+        "the library import closure contains no LeanIn or Std.Async"
       ],
-      "commit": "deps: pin LeanIn 0.8.1"
+      "commit": "http: add the runtime-neutral server core"
     },
     {
-      "id": "L2",
-      "title": "Run pooled exchanges on a caller-owned carrier loop",
-      "outcome": "TransportLeanin.Pool drives every carrier operation with Runtime.runOn on a caller-supplied CarrierLoop, so one connected client serves sequential exchanges across calls under one Runtime.withCarrierLoop, and the LeanIn checks and suite cases pass on v0.9.1.",
+      "id": "H0",
+      "title": "Adopt the LeanIn runtime hotfix release in the client adapters",
+      "outcome": "After the LeanIn hotfix release publishes, the adapters pin it, the local connect-timer retirement workaround is gone, a write after a released carrier loop reports .closed, the suite and checks use the explicit listener-driver mode, and the full suite passes.",
       "dependsOn": [
-        "L1"
+        "S1"
+      ],
+      "consumes": [
+        "H1CORE"
       ],
       "ownedPaths": [
-        "packages/transport-leanin/TransportLeanin/Pool.lean",
-        "packages/transport-leanin/check",
-        "packages/websocket-leanin/check",
-        "tests/suite/LeaninCases.lean",
-        "tests/suite/Main.lean",
-        "tests/suite/PoolCases.lean",
-        "tests/suite/WebSocketCases.lean",
-        "tests/suite/PoolStreamCheck.lean",
-        "Http/WebSocket/Base64.lean",
-        "Http/WebSocket/Handshake.lean",
-        "packages/websocket-leanin/WebSocketLeanin/Client.lean",
-        "packages/websocket-std/WebSocketStd/Client.lean"
+        "packages/transport-leanin/lakefile.lean",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/check/",
+        "tests/suite/Main.lean"
       ],
       "overlap": "advisory",
       "order": 2,
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "a pooled exchange completes across sequential runOn calls under one withCarrierLoop, with its assertion-level red observed against the L1-only tree",
-        "the transport-leanin and websocket-leanin checks pass with the loop-scoped shape on v0.9.1",
-        "the full http-suite passes, including the pooled LeanIn lanes",
-        "the shared RFC 4648 encoder extraction passes the root build, HandshakeCheck, the websocket-leanin check and the suite build, and git grep 'LeanIn.Net.WebSocket' over tracked code returns nothing"
+        "the LeanIn hotfix release tag and its adoption pin",
+        "a write-after-release test asserting .closed",
+        "the explicit listener-driver mode in the suite and check setup",
+        "the full http-suite green"
       ],
-      "commit": "transport-leanin: run pooled exchanges on a caller-owned carrier loop"
+      "commit": "transport: adopt the LeanIn runtime hotfix"
     },
     {
-      "id": "L3",
-      "title": "Document the pin and loop-scoped use",
-      "outcome": "The README, AGENTS dependency notes and the transport-leanin README state the v0.9.1 pin (b365502), sc_tls v0.6.0, the green umbrella build, the withCarrierLoop/runOn lifetime requirement, and that no tracked source imports a `LeanIn.Net.WebSocket` module (the clients and handshake use `Http.WebSocket.Base64.encode`; LeanIn remains for TCP/runtime), with no stale v0.6.1 or v0.8.1 claims and no obsolete LeanIn main/ENOBUFS instruction.",
+      "id": "S2",
+      "title": "LeanIn HTTP server adapter",
+      "outcome": "After the LeanIn hotfix release publishes, sc-http-lean serves HTTP/1.1 over LeanIn's runtime: the Http core's handler receives a live request body reader and returns a live response body source, with request CL/TE validation and body consumption, while the buffered compatibility handler remains; the server package drives Listener/Conn on a caller-owned withCarrierLoop loop with package-local serve/serveShared wrappers and runOn, the handler context carries that serving loop and a per-loop HTTP client pool, and the server passes keep-alive, streaming, malformed/limits and loopback microservice conformance.",
       "dependsOn": [
-        "L1",
-        "L2"
+        "S1"
+      ],
+      "consumes": [
+        "H1CORE"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/"
+      ],
+      "overlap": "advisory",
+      "order": 2,
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "the LeanIn hotfix release tag and the server package's pin",
+        "the Http core streaming handler contract (live request body reader, response body source, buffered compatibility)",
+        "request CL/TE validation and body consumption tests",
+        "the wire framing tests",
+        "the server package loopback conformance including keep-alive, streaming, malformed requests and limits",
+        "a loopback microservice case: a server handler calls an upstream through the same-loop client and returns the result",
+        "the full http-suite and the server package check"
+      ],
+      "commit": "server: serve HTTP/1.1 over LeanIn"
+    },
+    {
+      "id": "S3",
+      "title": "Document the server home and the LeanIn runtime boundary",
+      "outcome": "README and AGENTS describe the server package, the client/server common core, the hotfix's listener-driver and loop-lifetime rules, the handler-side outbound-call pattern (same loop, per-loop client, no nested loop), and the fact that LeanIn supplies only the runtime and network primitives; the sc-http-lean documents no longer point at LeanIn.Http.",
+      "dependsOn": [
+        "S2"
+      ],
+      "consumes": [
+        "SRVAPI"
       ],
       "ownedPaths": [
         "README.md",
-        "AGENTS.md",
-        "packages/transport-leanin/README.md",
-        "Http/Session.lean"
+        "AGENTS.md"
       ],
       "overlap": "advisory",
-      "order": 3,
+      "order": 4,
       "profile": "Focused",
       "workflow": "build-first",
       "evidence": [
-        "every dependency statement names v0.9.1 (b365502) and sc_tls v0.6.0",
-        "the obsolete v0.6.1 pin, LeanIn main, ENOBUFS and v0.8.1 claims are removed; recvSized? is documented as present in v0.9.1",
-        "the pool and check instructions describe the carrier-loop lifetime",
-        "the umbrella build command is recorded with the observed result cited from J009, not re-claimed",
-        "the dependency notes state that no tracked source imports a `LeanIn.Net.WebSocket` module and that the WebSocket clients and handshake use `Http.WebSocket.Base64.encode`; the `leanin` package requirement remains for the TCP carrier/runtime",
-        "`Http/Session.lean`'s pooledCarrier description states the caller-supplied CarrierLoop and runOn shape, not an executor capture"
+        "the server package and its check are documented",
+        "the sc-http-lean LeanIn.Http references are gone",
+        "the client/server common core, the handler-side client pattern and the loop-lifetime rules are stated"
       ],
-      "commit": "docs: record the LeanIn 0.8.1 pin and loop-scoped client"
+      "commit": "docs: record the server in sc-http-lean"
     }
   ]
 }
