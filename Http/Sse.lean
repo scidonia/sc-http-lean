@@ -38,9 +38,19 @@
   type nor an id may contain CR or LF. Data may contain LF, which becomes another `data:` line.
   A valid event serializes to bytes that parse back to the same event.
 
-  Nothing here reads a clock, sleeps, reconnects, or retains the whole body: `retry` is state,
-  and acting on it is the caller's decision.
+  `Client.connect` builds a pull client over `Http.Session.Pool.sendStream`, so the exchange goes
+  through the adapter's incremental `Carrier.exchangeStream` operation when it supplies one.
+  `Client.next?` pulls the next dispatched event, ignores trailer pieces, and reports completion
+  once the stream ends; a typed stream failure is returned unchanged and later pulls report
+  completion. `Client.head` is the response head and `Client.state` the committed reconnection
+  state. The client pulls until the response completes and exposes no early-close or cancellation
+  operation, so an open-ended response can leave a consumer waiting indefinitely. It never reads a
+  clock, sleeps, buffers the whole body, or reconnects: `retry` is state, and acting on it is the
+  caller's decision.
 -/
+import Http.Session.Pool
+
+open Http
 
 namespace Http.Sse
 
@@ -381,5 +391,114 @@ def serialize (event : Event) : ByteArray :=
       "id: " ++ event.lastEventId ++ "\n"
   let dataLines := (event.data.splitOn "\n").map fun line => "data: " ++ line ++ "\n"
   String.toUTF8 (typeLine ++ idLine ++ String.join dataLines ++ "\n")
+
+/-! ## Incremental client -/
+
+/-- A pull-based reader of one `text/event-stream` response. `next?` delivers the dispatched
+events in stream order as they complete, whatever pieces the carrier delivers them in; the
+client's own `data`, `event`, and reconnection buffers span piece boundaries. A pull feeds the
+parser only through the line that dispatches the event it returns, so the state a delivered event
+leaves behind is that event's dispatch state even when one carrier piece holds several events.
+Trailer pieces are ignored, and the response head is available before any body byte. Reading the
+stream to completion returns the pool's carrier to the pool under its usual reuse decision. The
+client holds no pool, connection, or timer, and it exposes no early-close or cancellation
+operation: `next?` and `state` are its whole surface, and a consumer reads until the response
+completes. -/
+structure Client (Error : Type) where
+  /-- The response head, delivered before any body byte. -/
+  head : StreamResponse
+  /-- Pull the next event: `some event` is the next dispatched event in stream order. `none` means
+  the stream completed or an earlier pull already reported a failure. A typed stream failure is
+  reported once and later pulls report `none`; an exception thrown by the stream propagates
+  unchanged. -/
+  next? : IO (Except Error (Option Event))
+  /-- The reconnection state the parser has committed. A pull that delivers an event leaves the
+  state at that event's dispatch: only the lines through its dispatching blank line have been fed.
+  A pull that reports completion leaves the state after the final complete lines, and a failed pull
+  leaves the state after the lines it fed before the failure. Reading it pulls no stream byte. -/
+  state : IO State
+
+/-- The index just past the first CR or LF octet in `bytes` from `i`, or `bytes.size` when no
+terminator follows. A CRLF pair is split after its CR, so the parser observes the two octets in
+order and swallows the LF as the second half of the same terminator. -/
+private partial def firstLineEnd (bytes : ByteArray) (i : Nat) : Nat :=
+  if i < bytes.size then
+    let byte := bytes.get! i
+    if byte == 0x0D || byte == 0x0A then i + 1 else firstLineEnd bytes (i + 1)
+  else
+    bytes.size
+
+/-- Pull one event from a pooled stream, feeding the parser one line at a time. Each line is fed
+only when a pull needs it, so a carrier piece that holds several events does not advance the state
+past the event being returned. The current piece is kept whole and `position` marks the first octet
+that has not been fed, so a pull copies only the line it feeds rather than the unread rest of the
+piece; a pull that reaches the end of the piece drops it, and the next pull reads another piece.
+A line chunk is everything through its terminating CR or LF; the final unterminated chunk is fed as
+it is, and the parser keeps it pending until the octets that complete it arrive. A chunk carries at
+most one line terminator, so `feed` completes at most one event per call and the pull returns that
+event directly. Trailer pieces carry no event and are skipped. Completion finishes the parser, which
+drops a final unterminated line and an event that lacks its blank line. -/
+private partial def pullEvent (stream : Http.Session.Pool.Stream Error)
+    (parser : IO.Ref Parser) (buffered : IO.Ref ByteArray) (position : IO.Ref Nat)
+    (finished : IO.Ref Bool) : IO (Except Error (Option Event)) := do
+  let done ← finished.get
+  if done then
+    pure (.ok none)
+  else
+    let piece ← buffered.get
+    let start ← position.get
+    if start < piece.size then
+      let stop := firstLineEnd piece start
+      let line := piece.extract start stop
+      if stop < piece.size then
+        position.set stop
+      else
+        -- The piece's last line is fed; drop the octets instead of copying an empty tail.
+        buffered.set .empty
+        position.set 0
+      let (next, events) := (← parser.get).feed line
+      parser.set next
+      match events[0]? with
+      | none => pullEvent stream parser buffered position finished
+      | some event => pure (.ok (some event))
+    else
+      match ← stream.read? with
+      | .error error => do
+          finished.set true
+          pure (.error error)
+      | .ok none => do
+          finished.set true
+          parser.modify (fun current => current.finish)
+          pure (.ok none)
+      | .ok (some (.trailers _)) =>
+          pullEvent stream parser buffered position finished
+      | .ok (some (.data bytes)) => do
+          buffered.set bytes
+          position.set 0
+          pullEvent stream parser buffered position finished
+
+namespace Client
+
+/-- Open one `text/event-stream` exchange through the pool's incremental stream route. The pool
+acquires a carrier for the request's origin and uses the adapter's `Carrier.exchangeStream` when it
+supplies one, so the returned client pulls body pieces rather than a buffered response. A start
+failure is the pool's typed error and no client is returned; a `sendStream` exception propagates
+unchanged. The caller owns the returned client and must read it to `none`, because dropping a
+live client is not detected. -/
+def connect (pool : Http.Session.Pool Connection Error) (request : Request) :
+    IO (Except Error (Client Error)) := do
+  match ← Http.Session.Pool.sendStream pool request with
+  | .error error => pure (.error error)
+  | .ok stream => do
+      let parser ← IO.mkRef Parser.initial
+      let buffered ← IO.mkRef (.empty : ByteArray)
+      let position ← IO.mkRef (0 : Nat)
+      let finished ← IO.mkRef false
+      pure (.ok {
+        head := stream.head
+        next? := pullEvent stream parser buffered position finished
+        state := do pure (← parser.get).state })
+
+end Client
 
 end Http.Sse
