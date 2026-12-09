@@ -178,10 +178,12 @@ Run every command through the flake from the repository root.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
   ```
-- `http-server-leanin` server routes. The build and the C3–C11 route checks run from the package
-  directory; each check binds `127.0.0.1` and drives the route with a check-owned TCP client, and
-  no external network, peer process, or fixture file is involved. `lake` may fetch the pinned
-  LeanIn and `sc_tls` dependencies on first use, so the build is not necessarily offline.
+- `http-server-leanin` server routes. The build, the C3–C11 route checks, and the import-closure
+  check run from the package directory; each route check binds `127.0.0.1` and drives the route
+  with a check-owned TCP client, while the import-closure check binds nothing and resolves every
+  package library and check module with `Lean.importModules`. No external network, peer process, or
+  fixture file is involved. `lake` may fetch the pinned LeanIn and `sc_tls` dependencies on first
+  use, so the build is not necessarily offline.
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/http-server-leanin &&
@@ -189,12 +191,15 @@ Run every command through the flake from the repository root.
     for n in 3 4 5 6 7 8 9 10 11; do
       lake build "http-server-leanin-c$n-check" &&
       lake exe "http-server-leanin-c$n-check" || exit 1
-    done'
+    done &&
+    lake build http-server-leanin-import-closure-check &&
+    lake exe http-server-leanin-import-closure-check'
   ```
   `c3`–`c4` cover the two core routes over a caller-owned listener and loop, `c5` the same-loop
   handler call through the context's pool, `c6` live request and response bodies, `c7` keep-alive
   and explicit close, `c8` malformed request framing, `c9` the request limits, `c10` the
-  `StdHandler` route, and `c11` the buffered `Compat` route.
+  `StdHandler` route, and `c11` the buffered `Compat` route. The import-closure check verifies that
+  no package library or check module reaches a `LeanIn.Http` module.
 - `transport-std` base and runtime checks. The runtime check compiles the pinned TLS peer on
   loopback and generates temporary localhost certificates, so `cc` and `openssl` must be on
   `PATH`; it uses no public network. It also drives TLS 1.3 post-handshake authentication
@@ -397,8 +402,11 @@ packages by path, so it inherits the same pins:
   the transport package graph, so `LeanIn.Net.Tls` covers all thirteen `sc_tls` `Tls.Error`
   constructors. No tracked source imports a `LeanIn.Net.WebSocket` module; the WebSocket clients
   and handshake encode through the core `Http.WebSocket.Base64.encode`. The `leanin` package
-  requirement remains for the TCP carrier and runtime, and the server package's `Std.Http` routes
-  use the pinned H1 compatibility route.
+  requirement remains for the TCP carrier and runtime. The server package's `Std.Http`
+  compatibility routes carry a package-local compatibility driver on those runtime and transport
+  APIs with the pinned v0.9.2 request parsing, framing, and raw response encoding, and import no
+  `LeanIn.Http` module; the package's two core routes keep using the shared `Http` parser,
+  framing, and encoder.
 
 ### LeanIn 0.10 follow-ups
 

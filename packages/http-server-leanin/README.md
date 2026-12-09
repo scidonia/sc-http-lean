@@ -4,8 +4,14 @@ The HTTP/1.1 server adapter over LeanIn's runtime. It drives `LeanIn.Runtime.Lis
 `LeanIn.Runtime.Conn` on a caller-owned `Runtime.withCarrierLoop` loop, serves the shared `Http`
 core's streaming handler interface through two package-local routes, and ships two `Std.Http`-shaped
 compatibility routes. The two core routes parse request heads and frame request bodies through the
-shared `Http.H1` and `Http.Wire` code; the compatibility routes run LeanIn's pinned H1 machine with
-the request and response types `Std.Http` defines.
+shared `Http.H1` and `Http.Wire` code. The compatibility routes run a package-local compatibility
+driver over LeanIn's runtime and transport APIs with the request and response types `Std.Http`
+defines; that driver keeps the pinned v0.9.2 request parsing, body framing, trailer consumption, and
+raw response-head encoding, and no module in the package imports `LeanIn.Http`. The shared `Http`
+core therefore remains the protocol implementation of the two core routes only: the compatibility
+driver cannot reuse its parser, framing, or response encoder, because that code validates targets,
+fields, and framing and caps head bytes while the pinned compatibility behavior accepts them. This
+is a qualified boundary, and a deviation from the literal "driver on the shared Http core" wording.
 
 ## Requirements
 
@@ -31,7 +37,7 @@ pinned toolchain, `libuv`, and OpenSSL the linked check executables need.
 | --- | --- |
 | `HttpServerLeanin.serve` | Executor-local route. Each accepted connection is started with `Task.Async.spawn` on the accepting worker's route; the handler is an `Http.Server.Handler (ServerContext cap)` that pulls a live request `BodyReader` and returns a response whose optional `BodySource` the route streams head-first. |
 | `HttpServerLeanin.serveShared` | Shared-scheduled route. Each accepted connection is injected into the caller's executor with `Runtime.spawnShared`; the handler is a `HttpServerLeanin.SharedHandler`, the complete request body is read before dispatch and handed over as a `BodyReader`, and the handler's response body is drained before the head declares its size. |
-| `HttpServerLeanin.StdHandler.serve` | `Std.Http`-shaped streaming route. The handler has the `Std.Http.Server` request and response shape, and its `onContinue` decides `100-continue`; request head, framing, keep-alive, and interim decisions stay with the pinned H1 streaming driver, and a generated `Date` is added when the response carries none. |
+| `HttpServerLeanin.StdHandler.serve` | `Std.Http`-shaped streaming route. The handler has the `Std.Http.Server` request and response shape, and its `onContinue` decides `100-continue`; request head, framing, keep-alive, and interim decisions stay with the package-local streaming driver on the pinned v0.9.2 behavior, and a generated `Date` is added when the response carries none. |
 | `HttpServerLeanin.Compat.serve` | Buffered stock-handler route. It serves a `Std.Http.Server.Handler σ` value after the whole request body has been read, generates no `Date`, and never consults the stock `onContinue` or `onFailure` hooks. |
 
 Every route serves the `LeanIn.Runtime.Listener` the caller binds, accepts until the caller's
@@ -78,26 +84,42 @@ loop; see `../transport-leanin/README.md` for that rule.
 
 ## Std compatibility options
 
-`StdHandler.Config` carries the pinned `H1.Limits`, a per-read `stallTimeout` (12 seconds by
-default), and `date?`, the route's only `Date` source: a provider is the default and `none`
-disables generation. A response body is `.bytes` or `.stream (length?) write`. A request head the
-conversion cannot represent is answered `400` after `onFailure` is told, and a refused
-`Expect: 100-continue` is answered `417` without running the handler. The pinned writer's response
-policy is preserved: a supplied `Content-Length` is validated against the body it frames, a returned
-informational status is written as the handler's answered head, and a 205 still carries its body.
+`StdHandler.Config` carries `HttpServerLeanin.H1.Limits`, the package-local compatibility limits,
+a per-read `stallTimeout` (12 seconds by default), and `date?`, the route's only `Date` source: a
+provider is the default and `none` disables generation. A response body is `.bytes` or
+`.stream (length?) write`. A request head the conversion cannot represent is answered `400` after
+`onFailure` is told, and a refused `Expect: 100-continue` is answered `417` without running the
+handler. The route preserves the pinned writer's response policy: a supplied `Content-Length` is
+validated against the body it frames, a returned informational status is written as the handler's
+answered head, and a 205 still carries its body. The head itself is written by the package-local
+raw encoder, which interpolates the status, reason phrase, and field strings verbatim; the legacy
+risk that a crafted reason or field value injects head lines therefore remains, and this route is
+not hardened against it.
 
-`Compat.Config` carries the same `H1.Limits` and `stallTimeout` and nothing else. The machine writes
-its own interim `100 Continue` while `limits.autoContinue` is true, which it is by default, so
-`autoContinue := false` suppresses it. Because the body is complete before the handler runs, this
-route cannot honour a refused continue, which is why the stock hooks are not consulted.
+`Compat.Config` carries the same `HttpServerLeanin.H1.Limits` and `stallTimeout` and nothing else.
+The machine writes its own interim `100 Continue` while `limits.autoContinue` is true, which it is
+by default, so `autoContinue := false` suppresses it. Because the body is complete before the
+handler runs, this route cannot honour a refused continue, which is why the stock hooks are not
+consulted.
+
+`HttpServerLeanin.H1.Limits` is the type both `Config.limits` fields take, for `StdHandler` and
+`Compat` alike. Its fields and defaults are those of the pinned v0.9.2 `H1.Limits`:
+`maxHeaders = 100`, `maxMessages = 100`, `maxBody = 1048576`, and `autoContinue = true`.
+`maxHeaders` bounds the field lines of a request head only; the compatibility routes add no
+head-byte cap, so a head within that field count is not refused for its size. The package
+re-exports no `LeanIn.Http` type, so a consumer that constructs or annotates
+`LeanIn.Http.H1.Limits` must migrate to this local type; type identity with the pinned one is not
+claimed.
 
 ## Build and check
 
-Run the build and the package checks from the repository root through the root dev shell. The check
-executables are not default targets and take no arguments; each binds a listener on `127.0.0.1`,
-drives it with a check-owned TCP client, and exits nonzero after printing its pass or fail summary
-line. No external network, external peer process, or fixture file is involved; `lake` may fetch the
-pinned LeanIn and `sc_tls` dependencies on first use, so the build is not necessarily offline.
+Run the build and the package checks from the repository root through the root dev shell. No check
+target is a default target and none takes arguments. The C3–C11 route checks each bind a listener
+on `127.0.0.1`, drive it with a check-owned TCP client, and exit nonzero after printing their pass
+or fail summary line; the import-closure check binds no listener and instead resolves every
+package library and check module with `Lean.importModules`. No external network, external peer
+process, or fixture file is involved; `lake` may fetch the pinned LeanIn and `sc_tls` dependencies
+on first use, so the build is not necessarily offline.
 
 ```bash
 nix develop "path:$PWD" -c bash -c '
@@ -106,7 +128,9 @@ nix develop "path:$PWD" -c bash -c '
   for n in 3 4 5 6 7 8 9 10 11; do
     lake build "http-server-leanin-c$n-check" &&
     lake exe "http-server-leanin-c$n-check" || exit 1
-  done'
+  done &&
+  lake build http-server-leanin-import-closure-check &&
+  lake exe http-server-leanin-import-closure-check'
 ```
 
 | Target | What it checks |
@@ -120,6 +144,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-c9-check` | Both core routes apply the caller's head-byte, field-count, fixed-body, chunked-body, and trailer-field caps. |
 | `http-server-leanin-c10-check` | The `Std.Http`-shaped route: request and peer conversion, `Expect` handling, response status and body policy, known-length enforcement, failure notification. |
 | `http-server-leanin-c11-check` | The buffered stock-handler route with a `Std.Http.Server.Handler` value. |
+| `http-server-leanin-import-closure-check` | Every package library and check module resolves without any `LeanIn.Http` module in its compiler-resolved import closure. |
 
 The package keeps its checks; the repository conformance suite does not collect them. The core
 `Http.Server` handler and wire framing checks sit in the root workspace at `tests/server/Check.lean`
