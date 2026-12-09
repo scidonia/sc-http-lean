@@ -16,6 +16,13 @@
   field line that is not a field line — so an adapter answers or closes on the reason rather than
   on a guess.
 
+  A request head's framing fields, not the connection's close, delimit its body.
+  `requestBodyFraming` validates `Content-Length` and `Transfer-Encoding`, `RequestBody.step`
+  consumes the body incrementally, and `readRequestBody` reads one body whole. A body is exactly
+  its declared count or ends at its terminal chunk, while contradictory or unsupported framing is a
+  typed refusal before any body byte is consumed. Bytes beyond the body belong to the next request
+  on the connection, so they are returned rather than refused.
+
   This module opens nothing: no socket, no runtime, no clock. Bytes go in and come out.
 -/
 import Http.Value
@@ -296,6 +303,69 @@ def parseRequestHead (limits : Http.Wire.Limits) (input : ByteArray) :
   let head : RequestHead :=
     { method := method, target := target, version := version, headers := headers }
   pure (head, rest)
+
+/-! ## Request body framing and consumption -/
+
+/-- The body framing a parsed request head announces, or why it is ambiguous or unsupported. A
+head that parses is not thereby a message whose body can be read: the framing fields are checked
+against RFC 9112 §6.3 before any body byte is consumed. -/
+def requestBodyFraming (head : RequestHead) : Except WireError RequestFraming :=
+  Http.Wire.requestFramingFor head.headers
+
+/-- A body decoder positioned at the start of the body of `head`. The bytes `parseRequestHead`
+returns as its remainder are the first input to `RequestBody.step`. A head whose framing is
+refused yields no decoder, so a contradictory request never reaches a body reader. -/
+def requestBodyDecoder (head : RequestHead) : Except WireError RequestBody.State := do
+  let framing ← requestBodyFraming head
+  pure (RequestBody.initial framing)
+
+/-- Read one request body completely: validate the head's framing, consume the body through the
+incremental decoder, and return the body bytes, the trailer fields, and the input beyond the
+body. `input` is the bytes the connection delivered after the head, which `parseRequestHead`
+returns as its remainder; a body that ends before the input does is not an error, because the
+remaining bytes belong to the next request on the connection.
+
+This is the whole-body convenience for a buffered route. A streaming route drives
+`RequestBody.step` directly and never holds the body as one array. -/
+def readRequestBody (limits : Http.Wire.Limits) (head : RequestHead) (input : ByteArray) :
+    Except WireError (ByteArray × Array Header × ByteArray) :=
+  match requestBodyDecoder head with
+  | .error error => .error error
+  | .ok initial =>
+    Id.run do
+      let mut state := initial
+      let mut buf := input
+      let mut pieces : Array ByteArray := #[]
+      let mut trailers : Array Header := #[]
+      let mut rest := ByteArray.empty
+      let mut finished := false
+      while !finished do
+        match RequestBody.step limits state buf with
+        | .error error => return .error error
+        | .data bytes next =>
+          pieces := pieces.push bytes
+          state := next
+          buf := ByteArray.empty
+        | .completed bytes trailers' rest' =>
+          pieces := pieces.push bytes
+          trailers := trailers'
+          rest := rest'
+          finished := true
+        | .needMore next =>
+          match RequestBody.endOfInput next with
+          | .error error => return .error error
+          | .completed bytes trailers' rest' =>
+            pieces := pieces.push bytes
+            trailers := trailers'
+            rest := rest'
+            finished := true
+          | .data _ _ =>
+            return .error (.malformedFraming
+              "the request body decoder reported data at end of input")
+          | .needMore _ =>
+            return .error (.malformedFraming
+              "the request body decoder did not complete at end of input")
+      return .ok (concatBytes pieces, trailers, rest)
 
 /-! ## Response-head encoding -/
 

@@ -1,0 +1,108 @@
+import Lake
+open Lake DSL
+
+/-
+The `http-server-leanin` package. `HttpServerLeanin` is the library and the default target.
+
+The package requires the root `http` package, the `transport-leanin` path dependency, and LeanIn
+directly at the v0.9.2 release tag. The path dependency's workspace and pin are not edited here.
+-/
+
+package «http-server-leanin» where
+  version := v!"0.1.0"
+  description := "The LeanIn server adapter package."
+  keywords := #["http", "server", "leanin"]
+  license := "Apache-2.0"
+  fixedToolchain := true
+
+/-- The shared HTTP package. -/
+require http from "../.."
+
+/-- The existing LeanIn HTTP adapter. -/
+require «transport-leanin» from "../transport-leanin"
+
+/-- LeanIn, pinned to the v0.9.2 release tag. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.9.2"
+
+/-- The library. The root module is `HttpServerLeanin`, and the submodule glob adds every module
+under `HttpServerLeanin/`. -/
+@[default_target]
+lean_lib HttpServerLeanin where
+  globs := #[.one `HttpServerLeanin, .submodules `HttpServerLeanin]
+
+/-- The `serve` route check: one loopback exchange through the package's public route on a
+caller-owned listener and loop. It is not a default target, so a plain build does not require the
+check source. `-luv` is the libuv LeanIn's socket shim wraps; `-lssl -lcrypto` are the OpenSSL the
+package's TLS dependency wraps. -/
+lean_exe «http-server-leanin-c3-check» where
+  root := `C3ServeContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The `serveShared` route check: one loopback exchange through the package's public
+shared-scheduled route on a caller-owned listener and loop. It is likewise not a default target
+and links with the same native arguments as the `serve` route check. -/
+lean_exe «http-server-leanin-c4-check» where
+  root := `C4ServeSharedContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The same-loop pool check: one external request through the public `serve` route whose handler
+calls the context's own pool against the same served route's `/c5/upstream` target on the same
+caller-owned loop, with the downstream parsed status and body bound to the exact upstream handler
+response and its body source. It is not a default target and links with the same native arguments
+as the route checks. -/
+lean_exe «http-server-leanin-c5-check» where
+  root := `C5SameLoopPoolContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The streaming-body check: loopback exchanges through the executor-local `serve` route that
+observe live request and response bodies, response framing, and refusal before commitment. It
+is not a default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-c6-check» where
+  root := `C6StreamingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The keep-alive check: sequential HTTP/1.1 exchanges on one connection through both core
+routes, with an explicit close request ending reuse. It is not a default target and links with
+the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-c7-check» where
+  root := `C7KeepAliveContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The request-framing check: both core routes refuse malformed request framing before dispatch
+and end the connection after the refusal. It is not a default target and links with the same
+native arguments as the route checks. -/
+lean_exe «http-server-leanin-c8-check» where
+  root := `C8RequestFramingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The configured request-limits check: both core routes apply the caller's head-byte,
+field-count, fixed-body, chunked-body, and trailer-field caps and refuse a request over each
+cap at the boundary the cap governs. It is not a default target and links with the same native
+arguments as the route checks. -/
+lean_exe «http-server-leanin-c9-check» where
+  root := `C9RequestLimitsContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The `Std.Http`-shaped route check: loopback exchanges through the public
+`StdHandler.serve` route observe request and peer conversion, `Expect` handling, response
+status and body policy, known-length enforcement, and failure notification. It is not a
+default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-c10-check» where
+  root := `C10StdHandlerContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The buffered stock-handler compatibility route check: loopback exchanges through the public
+`Compat.serve` route with a `Std.Http.Server.Handler` value. It is not a default target and links
+with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-c11-check» where
+  root := `C11CompatContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
