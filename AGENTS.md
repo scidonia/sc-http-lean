@@ -259,8 +259,9 @@ Run every command through the flake from the repository root.
 - Loopback interop harness smoke. This is a developer validation harness for the interop
   suites under `tests/interop/`, not a supported client route. It starts nghttpd (h2c) and
   nginx (TLS) on dynamically allocated `127.0.0.1` ports with a temporary document root,
-  certificates and logs, fetches the same static file with `nghttp` and `curl`, and exercises
-  readiness failure and bounded termination. No public network is used.
+  certificates and logs, fetches the same static file with `nghttp` over h2c and with OpenSSL's
+  `s_client` over TLS, and exercises readiness failure and bounded termination. No public network
+  is used.
   ```bash
   nix develop "path:$PWD" -c bash tests/interop/smoke.sh
   ```
