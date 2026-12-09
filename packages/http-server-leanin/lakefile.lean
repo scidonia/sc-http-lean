@@ -80,3 +80,12 @@ lean_exe «http-server-leanin-c8-check» where
   root := `C8RequestFramingContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The configured request-limits check: both core routes apply the caller's head-byte,
+field-count, fixed-body, chunked-body, and trailer-field caps and refuse a request over each
+cap at the boundary the cap governs. It is not a default target and links with the same native
+arguments as the route checks. -/
+lean_exe «http-server-leanin-c9-check» where
+  root := `C9RequestLimitsContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
