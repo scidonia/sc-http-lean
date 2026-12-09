@@ -1,13 +1,16 @@
 /-
-  Frame behavior checks for the RFC 6455 client codec, through the public
-  `Http.WebSocket.encode`, `Http.WebSocket.decode`, `Http.WebSocket.closeFrame` and
-  `Http.WebSocket.closeInfo` entry points only.
+  Frame behavior checks for the RFC 6455 frame codec, through the public
+  `Http.WebSocket.encode`, `Http.WebSocket.encodeServer`, `Http.WebSocket.decode`,
+  `Http.WebSocket.decodeClient`, `Http.WebSocket.closeFrame`, `Http.WebSocket.closeInfo` and
+  `Http.WebSocket.closeInfoFromClient` entry points only.
 
-  Actor: an RFC 6455 client that writes frames with a caller-supplied mask key and reads
-  server frames. These are pure value checks over `ByteArray`: no socket, clock, random
-  source, or other external system is involved. RFC 6455 §5.3 requires a fresh,
-  unpredictable key for every client frame; a production caller supplies it, and the fixed
-  four-octet keys here only make the encoded bytes deterministic.
+  Actor: an RFC 6455 client for the client checks and an RFC 6455 server for the
+  server-direction checks. The client writes frames with a caller-supplied mask key and reads
+  server frames; the server writes unmasked frames and reads masked client frames. These are
+  pure value checks over `ByteArray`: no socket, clock, random source, or other external system
+  is involved. RFC 6455 §5.3 requires a fresh, unpredictable key for every client frame; a
+  production caller supplies it, and the fixed four-octet keys here only make the encoded bytes
+  deterministic.
 
   The checks pin exact masked wire vectors, the 7-bit, 16-bit and 64-bit length forms, and a
   round trip through the encoder and the decoder for payloads of 0, 1, 125, 126, 65535 and
@@ -28,6 +31,12 @@
   client-sent code: a client close accepts 1000-1003, 1007-1014 and 3000-4999 (1010
   included), while a server close accepts that set less 1010. RFC 6455 §5.5.1 makes a close
   payload either empty or a two-octet big-endian code followed by a UTF-8 reason.
+  Client frames are checked against exact masked wire vectors; the server direction is checked
+  against the RFC 6455 §5.7 masked vector, hand-computed masked fixtures, and unmasked server
+  vectors, so the mask bit and the payload-relative key offset are pinned by bytes rather than
+  only by a round trip. Every unmasked or masked refusal is paired, in this same run, with a
+  frame of the opposite mask state that the same detector accepts.
+
   Fragmentation state, message reassembly, and text-payload UTF-8 validation belong to the
   message layer and are not checked here.
 
@@ -721,6 +730,314 @@ def checkNoPayloadCap : IO Bool := do
     (decode (rawBytes ([0x82, 0x7F] ++ bigEndianOctets 65536 8)))
   pure (a && b)
 
+/-! ## Server direction: unmasked encoding and masked decoding -/
+
+/-- The public server encoder's bytes for one frame, checked against an exact unmasked wire
+vector. -/
+def checkServerEncodedBytes (label : String) (frame : Frame)
+    (expected : ByteArray) : IO Bool :=
+  match encodeServer frame with
+  | .ok actual => checkEqBytes label expected actual
+  | .error error => do
+    reportFailure label s!"expected {describeBytes expected}, got the error {repr error}"
+    pure false
+
+def checkServerEncodedPrefix (label : String) (frame : Frame) (count : Nat)
+    (expected : ByteArray) : IO Bool :=
+  match encodeServer frame with
+  | .ok actual => checkEqBytes label expected (actual.extract 0 count)
+  | .error error => do
+    reportFailure label
+      s!"expected the prefix {describeBytes expected}, got the error {repr error}"
+    pure false
+
+def checkServerEncodeError (label : String) (frame : Frame)
+    (expected : FrameError) : IO Bool :=
+  match encodeServer frame with
+  | .error actual => checkEq label expected actual
+  | .ok actual => do
+    reportFailure label s!"expected the error {repr expected}, got {describeBytes actual}"
+    pure false
+
+/-- One masked client frame in the canonical length form, for the decoder checks. The mask key
+is written after the length field and every payload octet is XORed with the key octet at the
+same payload-relative position. -/
+def maskedClientFrame (frame : Frame) (key : ByteArray) : ByteArray :=
+  let count := frame.payload.size
+  let first :=
+    (if frame.fin then (0x80 : UInt8) else 0x00) ||| Opcode.toCode frame.opcode
+  let header :=
+    if count ≤ 125 then
+      rawBytes [first, 0x80 ||| UInt8.ofNat count]
+    else if count ≤ 65535 then
+      rawBytes ([first, 0x80 ||| 0x7E] ++ bigEndianOctets count 2)
+    else
+      rawBytes ([first, 0x80 ||| 0x7F] ++ bigEndianOctets count 8)
+  header ++ key ++ xorPayload key frame.payload
+
+def checkClientToServerRoundTrip (label : String) (key : ByteArray)
+    (frame : Frame) : IO Bool :=
+  match encode key frame with
+  | .error error => do
+    reportFailure label s!"the client encoder refused a valid frame: {repr error}"
+    pure false
+  | .ok encoded => checkDecoded label (decodeClient encoded) frame ByteArray.empty
+
+def checkServerFrameDecodedByClient (label : String) (frame : Frame) : IO Bool :=
+  match encodeServer frame with
+  | .error error => do
+    reportFailure label s!"the server encoder refused a valid frame: {repr error}"
+    pure false
+  | .ok encoded => checkDecoded label (decode encoded) frame ByteArray.empty
+
+def checkCloseInfoFromClient (label : String) (frame : Frame)
+    (expected : CloseInfo) : IO Bool :=
+  match closeInfoFromClient frame with
+  | .ok actual => checkEq label expected actual
+  | .error error => do
+    reportFailure label s!"expected {repr expected}, got the error {repr error}"
+    pure false
+
+def checkCloseInfoFromClientError (label : String) (frame : Frame)
+    (expected : FrameError) : IO Bool :=
+  match closeInfoFromClient frame with
+  | .error actual => checkEq label expected actual
+  | .ok actual => do
+    reportFailure label s!"expected the error {repr expected}, got {repr actual}"
+    pure false
+
+def checkAllPrefixesServer (label : String) (full : ByteArray) : IO Bool := do
+  let mut allOk := true
+  for cut in [0:full.size] do
+    allOk := (← checkIncomplete
+      s!"decodeClient: {label} cut at {cut} of {full.size} is incomplete"
+      (decodeClient (full.extract 0 cut))) && allOk
+  pure allOk
+
+/-! ### Server encoder vectors -/
+
+def checkServerEncodeVectors : IO Bool := do
+  let a ← checkServerEncodedBytes
+    "encodeServer: text `Hello` is the unmasked §5.7 frame"
+    textHello (octets [0x81, 0x05, 0x48, 0x65, 0x6C, 0x6C, 0x6F])
+  let b ← checkServerEncodedBytes
+    "encodeServer: an empty ping clears the mask bit and writes no key"
+    { fin := true, opcode := .ping, payload := ByteArray.empty }
+    (octets [0x89, 0x00])
+  let c ← checkServerEncodedBytes
+    "encodeServer: a pong writes its payload unmasked directly after the header"
+    { fin := true, opcode := .pong, payload := utf8 "Hi" }
+    (octets [0x8A, 0x02, 0x48, 0x69])
+  let d ← checkServerEncodedPrefix
+    "encodeServer: a 125-octet payload uses the 7-bit form with the mask bit clear"
+    { fin := true, opcode := .binary, payload := rampPayload 125 } 2 (octets [0x82, 0x7D])
+  let e ← checkServerEncodedPrefix
+    "encodeServer: a 126-octet payload uses the 16-bit form with the mask bit clear"
+    { fin := true, opcode := .binary, payload := rampPayload 126 } 4
+    (octets [0x82, 0x7E, 0x00, 0x7E])
+  let f ← checkServerEncodedPrefix
+    "encodeServer: a 65536-octet payload uses the 64-bit form with the mask bit clear"
+    { fin := true, opcode := .binary, payload := rampPayload 65536 } 10
+    (octets [0x82, 0x7F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00])
+  let g ← checkServerEncodedBytes
+    "encodeServer: the 126-octet bytes equal the check's canonical unmasked peer frame"
+    { fin := true, opcode := .binary, payload := rampPayload 126 }
+    (peerFrame { fin := true, opcode := .binary, payload := rampPayload 126 })
+  pure (a && b && c && d && e && f && g)
+
+def checkServerEncodeRefusals : IO Bool := do
+  let a ← checkServerEncodeError
+    "encodeServer: a fragmented ping is fragmentedControl ping"
+    { fin := false, opcode := .ping, payload := ByteArray.empty } (.fragmentedControl .ping)
+  let b ← checkServerEncodeError
+    "encodeServer: a fragmented close is fragmentedControl close"
+    { fin := false, opcode := .close, payload := ByteArray.empty } (.fragmentedControl .close)
+  let c ← checkServerEncodeError
+    "encodeServer: a 126-octet ping payload is controlPayloadTooLarge ping 126"
+    { fin := true, opcode := .ping, payload := repeatedOctet 126 0x61 }
+    (.controlPayloadTooLarge .ping 126)
+  let d ← checkServerEncodedBytes
+    "encodeServer: an unfragmented empty ping is the control for the control refusals"
+    { fin := true, opcode := .ping, payload := ByteArray.empty } (octets [0x89, 0x00])
+  let e ← checkServerEncodeError
+    "encodeServer: a close with the client-sent code 1010 is invalidCloseCode 1010"
+    (closeFrameOf 1010 "") (.invalidCloseCode 1010)
+  let f ← checkServerEncodedBytes
+    "encodeServer: a close with code 1000 and a UTF-8 reason is the control for 1010"
+    (closeFrameOf 1000 "bye") (octets [0x88, 0x05, 0x03, 0xE8] ++ utf8 "bye")
+  let g ← checkServerEncodeError
+    "encodeServer: a one-octet close payload is closePayloadTooShort 1"
+    { fin := true, opcode := .close, payload := octets [0x03] } (.closePayloadTooShort 1)
+  let h ← checkServerEncodeError
+    "encodeServer: a hand-built close with code 1005 is invalidCloseCode 1005"
+    { fin := true, opcode := .close, payload := closePayloadBytes 1005 }
+    (.invalidCloseCode 1005)
+  let i ← checkServerEncodeError
+    "encodeServer: a hand-built close with a non-UTF-8 reason is invalidCloseReason 1"
+    { fin := true, opcode := .close, payload := closePayloadBytes 1000 ++ rawBytes [0xFF] }
+    (.invalidCloseReason 1)
+  pure (a && b && c && d && e && f && g && h && i)
+
+/-! ### Server decoder vectors -/
+
+def checkServerDecodeVectors : IO Bool := do
+  let a ← checkDecoded
+    "decodeClient: the §5.7 masked text `Hello` unmasks to the complete frame"
+    (decodeClient
+      (octets [0x81, 0x85, 0x37, 0xFA, 0x21, 0x3D, 0x7F, 0x9F, 0x4D, 0x51, 0x58]))
+    textHello ByteArray.empty
+  let b ← checkDecoded
+    "decodeClient: a masked empty ping unmasks to an empty payload"
+    (decodeClient (octets [0x89, 0x80, 0x01, 0x02, 0x03, 0x04]))
+    { fin := true, opcode := .ping, payload := ByteArray.empty } ByteArray.empty
+  let c ← checkDecoded
+    "decodeClient: a masked pong unmasks from the first payload octet, not the frame start"
+    (decodeClient (octets [0x8A, 0x82, 0x01, 0x02, 0x03, 0x04, 0x49, 0x6B]))
+    { fin := true, opcode := .pong, payload := utf8 "Hi" } ByteArray.empty
+  let d ← checkDecoded
+    "decodeClient: a six-octet payload cycles the key again at payload offset four"
+    (decodeClient
+      (octets [0x82, 0x86, 0x01, 0x02, 0x03, 0x04, 0x01, 0x03, 0x01, 0x07, 0x05, 0x07]))
+    { fin := true, opcode := .binary, payload := octets [0x00, 0x01, 0x02, 0x03, 0x04, 0x05] }
+    ByteArray.empty
+  let e ← checkDecoded
+    "decodeClient: a masked 16-bit length places the key after the extended length"
+    (decodeClient (maskedClientFrame
+      { fin := true, opcode := .binary, payload := rampPayload 126 } keyFixed))
+    { fin := true, opcode := .binary, payload := rampPayload 126 } ByteArray.empty
+  let f ← checkDecoded
+    "decodeClient: a masked 64-bit length places the key after the extended length"
+    (decodeClient (maskedClientFrame
+      { fin := true, opcode := .binary, payload := rampPayload 65536 } keyFixed))
+    { fin := true, opcode := .binary, payload := rampPayload 65536 } ByteArray.empty
+  pure (a && b && c && d && e && f)
+
+def checkServerMaskHandling : IO Bool := do
+  let helloMasked :=
+    octets [0x81, 0x85, 0x37, 0xFA, 0x21, 0x3D, 0x7F, 0x9F, 0x4D, 0x51, 0x58]
+  let a ← checkDecoded
+    "decodeClient: a masked text frame is the control for the unmasked refusal"
+    (decodeClient helloMasked) textHello ByteArray.empty
+  let b ← checkDecodeError
+    "decodeClient: the same frame with the mask bit clear is unmaskedFrame"
+    (decodeClient (octets [0x81, 0x05, 0x48, 0x65, 0x6C, 0x6C, 0x6F])) .unmaskedFrame
+  let c ← checkDecodeError
+    "decodeClient: an unmasked empty text frame is unmaskedFrame"
+    (decodeClient (octets [0x81, 0x00])) .unmaskedFrame
+  let d ← checkIncomplete
+    "decodeClient: an empty input is incomplete"
+    (decodeClient ByteArray.empty)
+  let e ← checkDecoded
+    "decodeClient: a masked frame followed by bytes leaves them as rest"
+    (decodeClient (helloMasked ++ octets [0xDE, 0xAD]))
+    textHello (octets [0xDE, 0xAD])
+  let f ← checkDecoded
+    "decodeClient: two masked frames in one input stay two frames"
+    (decodeClient (helloMasked ++ maskedClientFrame textHello keyFixed))
+    textHello (maskedClientFrame textHello keyFixed)
+  pure (a && b && c && d && e && f)
+
+def checkServerPrefixes : IO Bool := do
+  let helloMasked :=
+    octets [0x81, 0x85, 0x37, 0xFA, 0x21, 0x3D, 0x7F, 0x9F, 0x4D, 0x51, 0x58]
+  let sixteenMasked := maskedClientFrame
+    { fin := true, opcode := .binary, payload := rampPayload 126 } keyFixed
+  let a ← checkAllPrefixesServer "the masked short text frame" helloMasked
+  let b ← checkAllPrefixesServer "the masked 16-bit length frame" sixteenMasked
+  pure (a && b)
+
+/-! ### Server decoder refusals -/
+
+def checkServerDecodeRefusals : IO Bool := do
+  let a ← checkDecodeError
+    "decodeClient: a masked reserved data opcode 0x3 is reservedOpcode 3"
+    (decodeClient (octets [0x83, 0x80])) (.reservedOpcode 0x03)
+  let b ← checkDecodeError
+    "decodeClient: a masked frame with RSV1 set is reservedBits 0x40"
+    (decodeClient (octets [0xC1, 0x80])) (.reservedBits 0x40)
+  let c ← checkDecodeError
+    "decodeClient: a masked fragmented ping is fragmentedControl ping"
+    (decodeClient (octets [0x09, 0x80])) (.fragmentedControl .ping)
+  let d ← checkDecodeError
+    "decodeClient: a masked ping using the 16-bit length form is controlLengthForm ping"
+    (decodeClient (octets [0x89, 0xFE, 0x00, 0x7E])) (.controlLengthForm .ping)
+  let e ← checkDecodeError
+    "decodeClient: a masked 16-bit form announcing 125 is nonCanonicalLength extended16 125"
+    (decodeClient (rawBytes ([0x82, 0xFE] ++ bigEndianOctets 125 2)))
+    (.nonCanonicalLength .extended16 125)
+  let f ← checkDecodeError
+    "decodeClient: a masked 64-bit length with its top bit set is lengthHighBitSet"
+    (decodeClient (rawBytes ([0x82, 0xFF] ++ bigEndianOctets 0x8000000000000000 8)))
+    (.lengthHighBitSet 0x8000000000000000)
+  pure (a && b && c && d && e && f)
+
+def checkServerCloseHandling : IO Bool := do
+  let a ← checkDecoded
+    "decodeClient: a masked close with the client-sent code 1010 is accepted"
+    (decodeClient (maskedClientFrame (closeFrameOf 1010 "") keyFixed))
+    (closeFrameOf 1010 "") ByteArray.empty
+  let b ← checkCloseInfoFromClient
+    "closeInfoFromClient: the received 1010 code is accepted and interpreted"
+    (closeFrameOf 1010 "") { code := some 1010, reason := "" }
+  let c ← checkDecodeError
+    "decodeClient: a masked close with code 1005 is invalidCloseCode 1005"
+    (decodeClient (maskedClientFrame (closeFrameOf 1005 "") keyFixed))
+    (.invalidCloseCode 1005)
+  let d ← checkDecodeError
+    "decodeClient: a masked close with a non-UTF-8 reason is invalidCloseReason 1"
+    (decodeClient (maskedClientFrame
+      { fin := true, opcode := .close,
+        payload := closePayloadBytes 1000 ++ rawBytes [0xFF] } keyFixed))
+    (.invalidCloseReason 1)
+  let e ← checkDecodeError
+    "decodeClient: a masked one-octet close payload is closePayloadTooShort 1"
+    (decodeClient (maskedClientFrame
+      { fin := true, opcode := .close, payload := octets [0x03] } keyFixed))
+    (.closePayloadTooShort 1)
+  let f ← checkDecoded
+    "decodeClient: a masked close with code 1000 and a UTF-8 reason is the control"
+    (decodeClient (maskedClientFrame (closeFrameOf 1000 "ok") keyFixed))
+    (closeFrameOf 1000 "ok") ByteArray.empty
+  let g ← checkCloseInfoFromClient
+    "closeInfoFromClient: a close with code 1000 and a UTF-8 reason is interpreted"
+    (closeFrameOf 1000 "ok") { code := some 1000, reason := "ok" }
+  let h ← checkCloseInfoFromClientError
+    "closeInfoFromClient: a frame with a non-close opcode is notCloseFrame"
+    { fin := true, opcode := .text, payload := utf8 "x" } (.notCloseFrame .text)
+  let i ← checkCloseInfoFromClientError
+    "closeInfoFromClient: a hand-built 1005 close is invalidCloseCode 1005"
+    (closeFrameOf 1005 "") (.invalidCloseCode 1005)
+  pure (a && b && c && d && e && f && g && h && i)
+
+/-! ### Cross-direction round trips -/
+
+def serverRoundTripFrames : List (String × Frame) :=
+  [ ("an empty text payload",
+      { fin := true, opcode := .text, payload := ByteArray.empty }),
+    ("a 125-octet text payload",
+      { fin := true, opcode := .text, payload := rampPayload 125 }),
+    ("a 126-octet binary payload",
+      { fin := true, opcode := .binary, payload := rampPayload 126 }),
+    ("a 65536-octet binary payload",
+      { fin := true, opcode := .binary, payload := rampPayload 65536 }),
+    ("a first text fragment",
+      { fin := false, opcode := .text, payload := utf8 "Hel" }),
+    ("a last continuation fragment",
+      { fin := true, opcode := .continuation, payload := utf8 "!" }),
+    ("an empty ping",
+      { fin := true, opcode := .ping, payload := ByteArray.empty }),
+    ("a pong with a payload",
+      { fin := true, opcode := .pong, payload := utf8 "Hi" }) ]
+
+def checkServerRoundTrips : IO Bool := do
+  let mut allOk := true
+  for entry in serverRoundTripFrames do
+    allOk := (← checkClientToServerRoundTrip
+      ("encode/decodeClient: " ++ entry.1) keyFixed entry.2) && allOk
+    allOk := (← checkServerFrameDecodedByClient
+      ("encodeServer/decode: " ++ entry.1) entry.2) && allOk
+  pure allOk
+
 end FrameCheck
 
 open FrameCheck
@@ -739,6 +1056,14 @@ def main : IO Unit := do
   allOk := (← checkCloseReasonBoundaries) && allOk
   allOk := (← checkPrefixes) && allOk
   allOk := (← checkNoPayloadCap) && allOk
+  allOk := (← checkServerEncodeVectors) && allOk
+  allOk := (← checkServerEncodeRefusals) && allOk
+  allOk := (← checkServerDecodeVectors) && allOk
+  allOk := (← checkServerMaskHandling) && allOk
+  allOk := (← checkServerPrefixes) && allOk
+  allOk := (← checkServerDecodeRefusals) && allOk
+  allOk := (← checkServerCloseHandling) && allOk
+  allOk := (← checkServerRoundTrips) && allOk
   if allOk then
     IO.println "websocket frame check: all assertions passed"
   else
