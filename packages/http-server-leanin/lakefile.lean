@@ -106,3 +106,13 @@ lean_exe «http-server-leanin-c11-check» where
   root := `C11CompatContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The event-stream check: one loopback exchange through the executor-local `serve` route reads
+an unknown-length event stream up to its first chunk, then a second connection on the same
+listener must complete while the producer is still blocked, before the stream is released and
+its terminal chunk is observed. It is not a default target and links with the same native
+arguments as the route checks. -/
+lean_exe «http-server-leanin-c12-check» where
+  root := `C12SseContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
