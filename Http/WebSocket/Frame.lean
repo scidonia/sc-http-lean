@@ -1,16 +1,19 @@
 /-
-  RFC 6455 frames, client side.
+  RFC 6455 frames, both directions.
 
   A frame is a pure value: the FIN bit, an opcode, and the payload octets. The mask is not part
-  of the value. A client masks every frame it sends, so `encode` takes the caller's key and always
-  sets the mask bit; the key must be four octets, and RFC 6455 §5.3 requires it to be fresh and
-  unpredictable for every frame. This module generates nothing: drawing the key is the caller's
-  job, and the encoder uses exactly the four octets it is given.
+  of the value: it is a property of the direction, not of a frame. A client masks every frame it
+  sends, so `encode` takes the caller's key and always sets the mask bit; the key must be four
+  octets, and RFC 6455 §5.3 requires it to be fresh and unpredictable for every frame. This
+  module generates nothing: drawing the key is the caller's job, and the encoder uses exactly the
+  four octets it is given. A server must not mask the frames it sends (RFC 6455 §5.1), so
+  `encodeServer` takes no key and clears the mask bit.
 
-  Decoding is the client's receive direction only. A server must not mask the frames it sends
-  (RFC 6455 §5.1), so `decode` refuses any masked input with `FrameError.maskedFrame`; there is no
-  path here that unmasks a received frame. A caller that wants to check its own encoder unmasks
-  the bytes itself.
+  Decoding is directional. `decode` is the client's receive direction: a server must not mask, so
+  it refuses any masked input with `FrameError.maskedFrame`. `decodeClient` is the server's
+  receive direction: a client must mask, so it requires the mask bit, reads the four-octet key,
+  and unmasks each payload octet with the key octet at the same payload-relative position modulo
+  four before returning the frame; an unmasked input is `FrameError.unmaskedFrame`.
 
   Fragmentation is represented exactly as the wire represents it: a first fragment has FIN clear
   and the data opcode, a middle fragment has FIN clear and the continuation opcode, and the last
@@ -32,8 +35,11 @@
   a status code outside the accepted set, and a reason that is not valid UTF-8 are all refused.
   A client-sent close may carry 1000 through 1003, 1007 through 1014, or 3000 through 4999;
   reserved 1004, 1005, 1006, and 1015, the unassigned 1016 through 2999, and values outside
-  1000–4999 are refused. A received close accepts that set less 1010, which RFC 6455 §7.4.1
-  defines for a client and not for a server. A text message's payload is not UTF-8 validated at
+  1000–4999 are refused. A server-sent close accepts that set less 1010, which RFC 6455 §7.4.1
+  defines for a client and not for a server. The set belongs to the sending direction: `closeFrame`
+  and `encode`, which write a client frame, and `decodeClient` and `closeInfoFromClient`, which
+  read one, accept 1010; `encodeServer`, which writes a server frame, and `decode` and
+  `closeInfo`, which read one, refuse it. A text message's payload is not UTF-8 validated at
   this level, because a fragment boundary may fall inside a code point; the message layer checks
   the joined text.
 
@@ -99,8 +105,9 @@ structure Frame where
   fin : Bool
   /-- The frame opcode. -/
   opcode : Opcode
-  /-- The unmasked payload octets. For a close frame, `encode` and `decode` hold these to the
-  close payload rules, and `closeInfo` interprets them. -/
+  /-- The unmasked payload octets. For a close frame, `encode`, `encodeServer`, `decode` and
+  `decodeClient` hold these to the close payload rules, and `closeInfo` and `closeInfoFromClient`
+  interpret them. -/
   payload : ByteArray
 deriving BEq, DecidableEq
 
@@ -130,6 +137,10 @@ inductive FrameError where
   /-- A frame received from the server has the mask bit set. RFC 6455 §5.1: a server must not
   mask, and a client must fail the connection when it detects a masked frame. -/
   | maskedFrame
+  /-- A frame received from the client has the mask bit clear. RFC 6455 §5.1: a client must mask
+  every frame it sends, and a server must fail the connection when it receives an unmasked
+  frame. -/
+  | unmaskedFrame
   /-- A control frame has FIN clear. RFC 6455 §5.5: control frames must not be fragmented. -/
   | fragmentedControl (opcode : Opcode)
   /-- A control frame used a 16- or 64-bit length form. RFC 6455 §5.5: a control payload is at
@@ -211,6 +222,15 @@ def closeInfo (frame : Frame) : Except FrameError CloseInfo :=
   else
     closePayloadInfo false frame.payload
 
+/-- Interpret a close frame received from a client. The frame must carry the `close` opcode; its
+payload is validated again under the client-sent rules, so 1010 — which a client may send and a
+server may receive — is accepted. -/
+def closeInfoFromClient (frame : Frame) : Except FrameError CloseInfo :=
+  if frame.opcode != .close then
+    throw (.notCloseFrame frame.opcode)
+  else
+    closePayloadInfo true frame.payload
+
 /-- Build an unfragmented close frame: an empty payload for `none`, otherwise the big-endian
 status code followed by the UTF-8 reason. A reason without a status code, a status code outside
 the accepted set, and a payload over 125 octets are refused. -/
@@ -253,7 +273,31 @@ private def pushBigEndian (out : ByteArray) (value count : Nat) : ByteArray := I
     out := out.push (UInt8.ofNat (value / (256 ^ index)))
   return out
 
-/-! ## Encoding a client frame -/
+/-- XOR each payload octet with the key octet at the same payload-relative position modulo four.
+Masking and unmasking are the same operation, so this also turns a plain payload into a masked
+one. The position is counted from the first payload octet, not from the start of the frame. -/
+private def xorPayload (key payload : ByteArray) : ByteArray := Id.run do
+  let mut out := ByteArray.emptyWithCapacity payload.size
+  for i in [0:payload.size] do
+    out := out.push (payload.get! i ^^^ key.get! (i % 4))
+  return out
+
+/-! ## Encoding a frame -/
+
+/-- The first frame octet: FIN in the high bit, the opcode in the low four. -/
+private def firstOctet (frame : Frame) : UInt8 :=
+  (if frame.fin then (0x80 : UInt8) else 0x00) ||| Opcode.toCode frame.opcode
+
+/-- Write the minimal length form for `length`. `secondMask` is ORed into the second octet:
+`0x80` for a masked frame and `0x00` for an unmasked one. -/
+private def pushLengthField (out : ByteArray) (length : Nat) (secondMask : UInt8) :
+    ByteArray :=
+  if length ≤ 125 then
+    out.push (secondMask ||| UInt8.ofNat length)
+  else if length ≤ 65535 then
+    pushBigEndian (out.push (secondMask ||| UInt8.ofNat 126)) length 2
+  else
+    pushBigEndian (out.push (secondMask ||| UInt8.ofNat 127)) length 8
 
 /-- Write a masked client frame. The mask key must be exactly four octets; the mask bit is always
 set, the key is written in full, and every payload octet is XORed with the key octet at the same
@@ -261,22 +305,25 @@ position modulo four. The length form is the minimal one for the payload. -/
 private def encodeMasked (maskKey : ByteArray) (frame : Frame) : ByteArray := Id.run do
   let length := frame.payload.size
   let mut out := ByteArray.emptyWithCapacity (2 + 8 + 4 + length)
-  out := out.push (((if frame.fin then (0x80 : UInt8) else 0x00))
-    ||| Opcode.toCode frame.opcode)
-  if length ≤ 125 then
-    out := out.push (0x80 ||| UInt8.ofNat length)
-  else if length ≤ 65535 then
-    out := out.push (0x80 ||| UInt8.ofNat 126)
-    out := pushBigEndian out length 2
-  else
-    out := out.push (0x80 ||| UInt8.ofNat 127)
-    out := pushBigEndian out length 8
+  out := out.push (firstOctet frame)
+  out := pushLengthField out length 0x80
   out := out.push (maskKey.get! 0)
   out := out.push (maskKey.get! 1)
   out := out.push (maskKey.get! 2)
   out := out.push (maskKey.get! 3)
   for i in [0:length] do
     out := out.push (frame.payload.get! i ^^^ maskKey.get! (i % 4))
+  return out
+
+/-- Write an unmasked server frame. The mask bit is always clear, no key is written, and the
+payload follows the header unchanged. The length form is the minimal one for the payload. -/
+private def encodePlain (frame : Frame) : ByteArray := Id.run do
+  let length := frame.payload.size
+  let mut out := ByteArray.emptyWithCapacity (2 + 8 + length)
+  out := out.push (firstOctet frame)
+  out := pushLengthField out length 0x00
+  for i in [0:length] do
+    out := out.push (frame.payload.get! i)
   return out
 
 /-- Read the payload length and header size from the octets after the first two, or report that
@@ -309,15 +356,11 @@ private def readLength (bytes : ByteArray) (length7 : UInt8) :
       else
         pure (some (announced, 10))
 
-/-- Encode one client frame, always masked.
-
-`maskKey` is the caller's four-octet key. RFC 6455 §5.3 requires a fresh, unpredictable key for
-every frame; this pure function neither draws nor reuses one. A key of any other size is
-`FrameError.invalidMaskKey`. A control frame with FIN clear or a payload over 125 octets is
-refused, and a close frame's payload is held to the close rules before any byte is written. -/
-def encode (maskKey : ByteArray) (frame : Frame) : Except FrameError ByteArray := do
-  if maskKey.size != 4 then
-    throw (.invalidMaskKey maskKey.size)
+/-- The frame-level rules both encoding directions share: the 64-bit payload bound, a control
+frame's FIN and payload bound, and a close payload's validity under the code set of the sending
+direction. `clientSends` selects that direction: `true` for a client frame, whose set includes
+1010, and `false` for a server frame, whose set excludes it. -/
+private def checkEncodable (clientSends : Bool) (frame : Frame) : Except FrameError Unit := do
   let length := frame.payload.size
   if length > 0x7FFFFFFFFFFFFFFF then
     throw (.payloadTooLarge 0x7FFFFFFFFFFFFFFF)
@@ -327,8 +370,29 @@ def encode (maskKey : ByteArray) (frame : Frame) : Except FrameError ByteArray :
     if length > 125 then
       throw (.controlPayloadTooLarge frame.opcode length)
   if frame.opcode == .close then
-    let _ ← closePayloadInfo true frame.payload
+    let _ ← closePayloadInfo clientSends frame.payload
+
+/-- Encode one client frame, always masked.
+
+`maskKey` is the caller's four-octet key. RFC 6455 §5.3 requires a fresh, unpredictable key for
+every frame; this pure function neither draws nor reuses one. A key of any other size is
+`FrameError.invalidMaskKey`. A control frame with FIN clear or a payload over 125 octets is
+refused, and a close frame's payload is held to the close rules before any byte is written. -/
+def encode (maskKey : ByteArray) (frame : Frame) : Except FrameError ByteArray := do
+  if maskKey.size != 4 then
+    throw (.invalidMaskKey maskKey.size)
+  checkEncodable true frame
   pure (encodeMasked maskKey frame)
+
+/-- Encode one server frame, always unmasked.
+
+RFC 6455 §5.1 forbids a server from masking, so no key is taken and the mask bit is clear. The
+frame-level rules are `encode`'s — a control frame must not be fragmented and carries at most 125
+octets, and a close payload is held to the close rules — but the close code set is the
+server-sent one, so 1010 is refused. -/
+def encodeServer (frame : Frame) : Except FrameError ByteArray := do
+  checkEncodable false frame
+  pure (encodePlain frame)
 
 /-! ## Decoding a server frame -/
 
@@ -391,6 +455,59 @@ def decode (bytes : ByteArray) : Except FrameError DecodeResult := do
   let rest := bytes.extract (headerLength + length) bytes.size
   if opcode == .close then
     let _ ← closePayloadInfo false payload
+  return .complete { fin := fin, opcode := opcode, payload := payload } rest
+
+/-! ## Decoding a client frame -/
+
+/-- Decode one frame sent by a client.
+
+The input is the server's receive direction, so the frame must be masked: RFC 6455 §5.1 requires
+a client to mask every frame, and a frame with the mask bit clear is `FrameError.unmaskedFrame`.
+The four-octet key follows the length field, and every payload octet is unmasked with the key
+octet at the same payload-relative position modulo four, so the key's offset within the frame
+never shifts which key octet a payload position uses. The header, length-form and close payload
+checks are `decode`'s, except that a close payload is held to the client-sent code set, which
+includes 1010. -/
+def decodeClient (bytes : ByteArray) : Except FrameError DecodeResult := do
+  if bytes.size == 0 then
+    return .incomplete
+  let first := bytes.get! 0
+  let rsv := first &&& 0x70
+  if rsv != 0 then
+    throw (.reservedBits rsv)
+  let code := first &&& 0x0F
+  let opcode ← match Opcode.ofCode? code with
+    | some opcode => pure opcode
+    | none => throw (.reservedOpcode code)
+  let fin := (first &&& 0x80) != 0
+  if bytes.size < 2 then
+    if Opcode.isControl opcode && !fin then
+      throw (.fragmentedControl opcode)
+    return .incomplete
+  let second := bytes.get! 1
+  let masked := (second &&& 0x80) != 0
+  if !masked then
+    throw .unmaskedFrame
+  let length7 := second &&& 0x7F
+  if Opcode.isControl opcode then
+    if !fin then
+      throw (.fragmentedControl opcode)
+    if length7.toNat >= 126 then
+      throw (.controlLengthForm opcode)
+  let maybeLength ← readLength bytes length7
+  let some pair := maybeLength | return .incomplete
+  let length := pair.1
+  let headerLength := pair.2
+  -- The key is part of the frame, so an input that ends inside it is incomplete, exactly like
+  -- one that ends inside the payload.
+  if bytes.size < headerLength + 4 + length then
+    return .incomplete
+  let key := bytes.extract headerLength (headerLength + 4)
+  let maskedPayload := bytes.extract (headerLength + 4) (headerLength + 4 + length)
+  let payload := xorPayload key maskedPayload
+  let rest := bytes.extract (headerLength + 4 + length) bytes.size
+  if opcode == .close then
+    let _ ← closePayloadInfo true payload
   return .complete { fin := fin, opcode := opcode, payload := payload } rest
 
 end Http.WebSocket
