@@ -1,8 +1,9 @@
 # v0.16.0: LeanIn 0.10 adoption (pinned runtime and transport)
 
-The 0.10.0 release makes LeanIn runtime/transport-only: the HTTP server, TLS and WebSocket leave
-LeanIn; accepted connections are `PinnedConn`, outbound connections are the owner-only
-`PinnedClient`, with `Task.Sync.Channel`/`Join`/`Promise` and the cancellation model. This wave
+The 0.10.0 release makes LeanIn runtime/transport-centred: the `LeanIn.Net.WebSocket*` modules
+leave in 0.10, while the HTTP server and TLS removals are the stated 0.11 direction (0.10 keeps
+them for the 0.9.x line). Accepted connections are `PinnedConn`, outbound connections are the
+owner-only `PinnedClient`, with `Task.Sync.Channel`/`Join`/`Promise` and the cancellation model. This wave
 adopts it across the client and server adapters, making the server as lock-free as possible and
 the client lock-free by default with an explicit shared/lockful option. No foreign close/cancel
 or per-write abort exists in 0.10 (deferred to 0.11): teardown is owner-lane only and the shared
