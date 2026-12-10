@@ -9,7 +9,7 @@ directly at the v0.10.1 release tag. The path dependency's workspace and pin are
 -/
 
 package «http-server-leanin» where
-  version := v!"0.15.1"
+  version := v!"0.16.0"
   description := "The LeanIn server adapter package."
   keywords := #["http", "server", "leanin"]
   license := "Apache-2.0"

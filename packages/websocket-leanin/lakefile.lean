@@ -15,7 +15,7 @@ wraps; `-lssl -lcrypto` are the OpenSSL libraries the shared TLS bridge and the 
 -/
 
 package «websocket-leanin» where
-  version := v!"0.15.1"
+  version := v!"0.16.0"
   description := "An RFC 6455 client over the TransportLeanin HTTP carrier."
   keywords := #["http", "websocket", "leanin"]
   license := "Apache-2.0"
