@@ -13,8 +13,9 @@ wrapper is the documented escape hatch.
 
 ### A - pins and build (Standard)
 Bump the three adapter packages to `@"v0.10.0"`, regenerate the manifests, and compile. Fix the
-API deltas the 0.10 runtime/transport exposes (`Runtime.Net`, `Net.Tcp`, the removed HTTP/TLS/WS
-modules where imported). No behavior change beyond compiling against the new line.
+API deltas the 0.10 runtime/transport exposes (`Runtime.Net`, `Net.Tcp`, the removed
+`LeanIn.Net.WebSocket*` modules where imported). No behavior change beyond compiling against the
+new line.
 
 ### B - pinned transport client (Assurance)
 Move `TransportLeanin` onto `PinnedClient`: the connection handle, `connectPinned`, owner-only
