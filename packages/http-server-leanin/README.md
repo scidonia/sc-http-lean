@@ -183,9 +183,12 @@ nix develop "path:$PWD" -c bash -c '
     lake build "http-server-leanin-c$n-check" &&
     lake exe "http-server-leanin-c$n-check" || exit 1
   done &&
-<<<<<<< HEAD
   lake build http-server-leanin-import-closure-check &&
-  lake exe http-server-leanin-import-closure-check'
+  lake exe http-server-leanin-import-closure-check &&
+  for n in w2-upgrade-contract sse-websocket-interleaving-contract; do
+    lake build "http-server-leanin-$n" &&
+    lake exe "http-server-leanin-$n" || exit 1
+  done'
 ```
 
 The `c12` event-stream check runs on its own under an outer `timeout`: the check's own 10-second
@@ -197,12 +200,6 @@ nix develop "path:$PWD" -c bash -c '
   cd packages/http-server-leanin &&
   lake build http-server-leanin-c12-check &&
   timeout --kill-after=1s 40s lake exe http-server-leanin-c12-check'
-=======
-  for n in w2-upgrade-contract sse-websocket-interleaving-contract; do
-    lake build "http-server-leanin-$n" &&
-    lake exe "http-server-leanin-$n" || exit 1
-  done'
->>>>>>> wi/w2
 ```
 
 | Target | What it checks |
@@ -216,13 +213,10 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-c9-check` | `serve` and `serveShared` apply the caller's head-byte, field-count, fixed-body, chunked-body, and trailer-field caps. |
 | `http-server-leanin-c10-check` | The `Std.Http`-shaped route: request and peer conversion, `Expect` handling, response status and body policy, known-length enforcement, failure notification. |
 | `http-server-leanin-c11-check` | The buffered stock-handler route with a `Std.Http.Server.Handler` value. |
-<<<<<<< HEAD
 | `http-server-leanin-c12-check` | `serve` writes an event stream: the head fields, chunked framing, one complete chunk per piece and the terminal chunk, and a REST response on another connection while the event producer is still blocked. |
 | `http-server-leanin-import-closure-check` | Every package library and check module resolves without any `LeanIn.Http` module in its compiler-resolved import closure. |
-=======
 | `http-server-leanin-w2-upgrade-contract` | Check-owned contract for executor-local handover bytes, refusal paths, and bare-101 behavior. |
 | `http-server-leanin-sse-websocket-interleaving-contract` | Check-owned integration contract for the W2 SSE/REST/WebSocket interleaving assertions. |
->>>>>>> wi/w2
 
 The package keeps its checks; the repository conformance suite does not collect them. The core
 `Http.Server` handler and wire framing checks sit in the root workspace at `tests/server/Check.lean`
