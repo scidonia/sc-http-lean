@@ -22,6 +22,10 @@
  *   reuse     one carrier carries two sequential requests, each answered with a fixed-length
  *             response carrying no Connection field; report both actual heads on accept 1 and
  *             count every received byte through EOF
+ *   reuse-distinct-response  one carrier carries two sequential requests; a request for `/caller-a`
+ *             is answered with the body `first` and one for `/caller-b` with `other`, both
+ *             fixed-length responses carrying no Connection field; report both actual heads on
+ *             accept 1 and count every received byte through EOF
  *   reuse-close-header  accept two carriers; answer the first with a fixed-length response
  *             carrying `Connection: close`, then serve the second; report each request with its
  *             accept id and count each carrier through EOF
@@ -81,7 +85,7 @@
  * must be `localhost`; the peer still listens on 127.0.0.1.
  *
  * Usage:
- *   peer normal|chunked|close|hold|stall|trickle|request-head|reuse|reuse-close-header|reuse-close-delimited|guard|hold-count|declared-body [--accept-log <path>]
+ *   peer normal|chunked|close|hold|stall|trickle|request-head|reuse|reuse-distinct-response|reuse-close-header|reuse-close-delimited|guard|hold-count|declared-body [--accept-log <path>]
  *   peer declared-body-client <port>
  *   peer tls-prefix-client <port> --ca <pem> --host <name>
  *   peer tls|tls-close|tls-truncated|tls-stall|tls-alpn-h1|tls-alpn-h2|tls-alpn-first|tls-prefix-response
@@ -724,6 +728,50 @@ static int send_reusable_response(int fd) {
   return send_all(fd, fixed_body, sizeof fixed_body);
 }
 
+/* Whether the first request line of one head requests `target` with HTTP/1.0 or HTTP/1.1. The head
+ * buffer is not NUL-terminated, so every comparison is bounded by the bytes the peer actually
+ * read. */
+static int request_target_is(const unsigned char *head, size_t length, const char *target) {
+  static const char method[] = "GET ";
+  static const char version[] = " HTTP/1.";
+  size_t method_length = sizeof method - 1;
+  size_t version_length = sizeof version - 1;
+  size_t target_length = strlen(target);
+  if (length < method_length + target_length + version_length + 3)
+    return 0;
+  if (memcmp(head, method, method_length) != 0)
+    return 0;
+  if (memcmp(head + method_length, target, target_length) != 0)
+    return 0;
+  size_t line = method_length + target_length;
+  if (memcmp(head + line, version, version_length) != 0)
+    return 0;
+  return (head[line + version_length] == '0' || head[line + version_length] == '1') &&
+         head[line + version_length + 1] == '\r' &&
+         head[line + version_length + 2] == '\n';
+}
+
+/* A fixed-length response whose five-byte body is selected by the request's path, so a caller's
+ * result body names the request row it answers: `/caller-a` gets `first` and `/caller-b` gets
+ * `other`. Any other target fails the peer rather than guessing a body. */
+static int send_path_selected_response(int fd, const unsigned char *head, size_t length) {
+  static const char reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n";
+  static const char first_body[] = "first";
+  static const char other_body[] = "other";
+  const char *body;
+  if (request_target_is(head, length, "/caller-a"))
+    body = first_body;
+  else if (request_target_is(head, length, "/caller-b"))
+    body = other_body;
+  else {
+    fprintf(stderr, "peer: the request target has no path-selected body\n");
+    return -1;
+  }
+  if (send_all(fd, reply, sizeof(reply) - 1) != 0)
+    return -1;
+  return send_all(fd, body, sizeof first_body - 1);
+}
+
 /* Report one declared-body request: its declared `Content-Length`, every body byte the carrier
  * supplied through EOF, and the bytes beyond the declaration. A body shorter than its declaration
  * has already reached EOF; one that fills it is answered with the reusable response first, so a
@@ -1046,6 +1094,36 @@ static int serve_report(int listener, const char *mode, const char *path) {
     if (report_request(1, 2, head, second) != 0)
       return -1;
     if (send_reusable_response(client) != 0)
+      return -1;
+    drained = drain_count(client);
+    if (drained < 0) {
+      fprintf(stderr, "peer: the carrier ended with %s\n", strerror(errno));
+      return -1;
+    }
+    if (report_bytes(1, (long)first + (long)second + drained) != 0)
+      return -1;
+    return report_done();
+  }
+  if (strcmp(mode, "reuse-distinct-response") == 0) {
+    size_t first = 0;
+    size_t second = 0;
+    if (accept_report(listener, 1, path, &client) != 0)
+      return -1;
+    if (read_head_count(client, head, sizeof head, &first) != 0) {
+      fprintf(stderr, "peer: the first request head did not arrive\n");
+      return -1;
+    }
+    if (report_request(1, 1, head, first) != 0)
+      return -1;
+    if (send_path_selected_response(client, head, first) != 0)
+      return -1;
+    if (read_head_count(client, head, sizeof head, &second) != 0) {
+      fprintf(stderr, "peer: the second request head did not arrive\n");
+      return -1;
+    }
+    if (report_request(1, 2, head, second) != 0)
+      return -1;
+    if (send_path_selected_response(client, head, second) != 0)
       return -1;
     drained = drain_count(client);
     if (drained < 0) {
@@ -1547,6 +1625,7 @@ int main(int argc, char **argv) {
   fflush(stdout);
 
   if (strcmp(mode, "request-head") == 0 || strcmp(mode, "reuse") == 0 ||
+      strcmp(mode, "reuse-distinct-response") == 0 ||
       strcmp(mode, "reuse-close-header") == 0 ||
       strcmp(mode, "reuse-close-delimited") == 0 || strcmp(mode, "guard") == 0 ||
       strcmp(mode, "hold-count") == 0 || strcmp(mode, "stream-upload") == 0 ||

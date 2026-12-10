@@ -96,7 +96,16 @@
     `Stream.read?` without retrying the close for the same generation, while a later explicit
     `Connection.close` retries the release and advances the same counter;
   * a fresh carrier whose first `Connection.close` fails reports the typed carrier failure, and the
-    retried close that succeeds exposes exactly that pending notice.
+    retried close that succeeds exposes exactly that pending notice;
+  * an owner-local control sends the same two path-distinct requests through `sharedPooledPool` on
+    the thread that owns the loop and passes the same result, body and peer-row detector, and then
+    two non-carrier OS-thread callers, which record distinct thread ids and stay alive on a release
+    gate, send `/caller-a` and `/caller-b` one after the other through that same public boundary
+    while the owner drives worker `0` and worker `1` of the registered two-worker executor is
+    observed running: the peer selects a distinct five-byte body for each request path, so each
+    caller's typed result body must be the one its own path selects and its request row must arrive
+    on the one shared accepted carrier, at ordinals 1 and 2, and the owner lane closes that
+    carrier.
 
   Every case uses the caller's injected `LeanIn.Runtime.Clock`: the check composes
   `HarnessClock.clockWithWake` with the executor's wake, so no case reads wall time and no carrier
@@ -1960,6 +1969,11 @@ def BoundGate.finish (gate : BoundGate) : IO Unit :=
 def BoundGate.isDone (gate : BoundGate) : IO Bool :=
   gate.state.atomically do return (← get).done
 
+/-- The number of bounds armed so far. A driver reads it once the response head has been returned,
+so the head read's own arm cannot stand in for the body read's. -/
+def BoundGate.armCount (gate : BoundGate) : IO Nat :=
+  gate.state.atomically do return (← get).arms
+
 /-- Block until the arm counter moves past `seen` or the exchange finishes. -/
 def BoundGate.waitChange (gate : BoundGate) (seen : Nat) : IO (Nat × Bool) :=
   gate.state.atomicallyOnce gate.cv
@@ -2497,30 +2511,34 @@ def arrivalsWithin (bound : Nat) (instants : Array Nat) : Bool :=
 /-- Release one `trickle` body byte per scripted virtual instant. Each release is scheduled as a
 harness timer at its instant and the clock is advanced until that release's fire has run, so the
 inert timers a completed read left behind are passed over without changing when the next byte
-arrives. The next scripted instant is scheduled only after the carrier has armed a further read,
-so a release cannot overtake the read it is meant to satisfy. With `awaitReadBound`, the last
-release is followed by no further peer input: the driver waits for the next read's bound and then
-advances only the timers already armed, so the clock stops at the instant that bound fires and
+arrives. The initial `seen` is the gate's arm count once the response head has been returned, so the
+first wait is for a further arm rather than for the head read's own, and the next scripted instant is
+scheduled only after the carrier has armed a further read: a release cannot overtake the read it is
+meant to satisfy. The returned count is the arm the first release waited for, which the caller
+asserts as the first body read arming before the first scripted release. With `awaitReadBound`, the
+last release is followed by no further peer input: the driver waits for the next read's bound and
+then advances only the timers already armed, so the clock stops at the instant that bound fires and
 cannot move past the failure it reports. -/
 private partial def driveTrickle (peer : Peer) (gate : BoundGate)
     (hc : LeanIn.Runtime.HarnessClock) (seen : Nat)
-    (releases : List (Nat × String)) (awaitReadBound : Bool := false) : IO Unit := do
+    (releases : List (Nat × String)) (awaitReadBound : Bool := false) : IO Nat := do
   match releases with
   | [] =>
       if awaitReadBound then do
         let (_, done) ← gate.waitChange seen
         if done then
-          pure ()
+          pure seen
         else do
           let mut advancing := true
           while advancing do
             advancing ← LeanIn.Runtime.HarnessClock.advance hc
+          pure seen
       else
-        pure ()
+        pure seen
   | (instant, command) :: rest => do
       let (arms, done) ← gate.waitChange seen
       if done then
-        pure ()
+        pure arms
       else do
         let fired ← IO.mkRef false
         LeanIn.Runtime.HarnessClock.schedule hc (instant * 1000000) (do
@@ -2530,7 +2548,8 @@ private partial def driveTrickle (peer : Peer) (gate : BoundGate)
         while advanced do
           let more ← LeanIn.Runtime.HarnessClock.advance hc
           advanced := more && !(← fired.get)
-        driveTrickle peer gate hc arms rest awaitReadBound
+        let _ ← driveTrickle peer gate hc arms rest awaitReadBound
+        pure arms
 
 /-- The caller's absolute exchange deadline bounds a response body whose bytes each arrive inside
 the retained per-read bound. The peer releases `a`, `b`, `c`, and `d` at 250, 500, 750, and 950
@@ -2557,13 +2576,15 @@ def checkAbsoluteDeadlineBody (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExe
         pure false
     | .ok stream => do
         -- The head is already delivered, so a released body byte cannot be consumed by the head
-        -- read. The clock driver starts only now, and each release is scheduled after a further
-        -- response read has armed.
+        -- read. The arm count is read after that delivery, so the head read's own arm cannot pass
+        -- for the body read's: the driver starts only now, and each release is scheduled after a
+        -- further response read has armed.
+        let headArms ← gate.armCount
         let orchestrator ← IO.asTask (do
             try peer.ready
             catch error => do
               if ← gate.isDone then pure () else throw error
-            driveTrickle peer gate hc 0 releases) _root_.Task.Priority.dedicated
+            driveTrickle peer gate hc headArms releases) _root_.Task.Priority.dedicated
         let mut pieces : Array Http.StreamPiece := #[]
         let mut instants : Array Nat := #[]
         let mut outcome : Except Error Unit := .ok ()
@@ -2586,12 +2607,17 @@ def checkAbsoluteDeadlineBody (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExe
         let orchestratorResult ← IO.wait orchestrator
         peer.stop
         let mut ok := true
+        let mut firstReleaseArms := headArms
         match orchestratorResult with
         | .error error => do
             reportFailure "absolute deadline: the harness clock driver completes"
               (toString error)
             ok := false
-        | .ok () => pure ()
+        | .ok arms => firstReleaseArms := arms
+        ok := (← checkThat
+          "absolute deadline: the first body read arms before the first scripted release"
+          s!"the head was returned with {headArms} armed bound(s); the first release waited for {firstReleaseArms}"
+          (headArms < firstReleaseArms)) && ok
         let typed ←
           match outcome with
           | .error error =>
@@ -2648,14 +2674,16 @@ def checkSubMillisecondDeadlineBody (lp : LeanIn.Runtime.Io.CarrierLoop) (e : Ch
         pure false
     | .ok stream => do
         -- The head is already delivered, so a released body byte cannot be consumed by the head
-        -- read. The clock driver starts only now, and each release is scheduled after a further
-        -- response read has armed. Nothing follows `d`, so the driver's last advance is the fifth
-        -- read's own bound and the clock stops there.
+        -- read. The arm count is read after that delivery, so the head read's own arm cannot pass
+        -- for the body read's: the driver starts only now, and each release is scheduled after a
+        -- further response read has armed. Nothing follows `d`, so the driver's last advance is the
+        -- fifth read's own bound and the clock stops there.
+        let headArms ← gate.armCount
         let orchestrator ← IO.asTask (do
             try peer.ready
             catch error => do
               if ← gate.isDone then pure () else throw error
-            driveTrickle peer gate hc 0 releases true) _root_.Task.Priority.dedicated
+            driveTrickle peer gate hc headArms releases true) _root_.Task.Priority.dedicated
         let mut pieces : Array Http.StreamPiece := #[]
         let mut outcome : Except Error Unit := .ok ()
         let mut failureNow : Option Nat := none
@@ -2673,12 +2701,17 @@ def checkSubMillisecondDeadlineBody (lp : LeanIn.Runtime.Io.CarrierLoop) (e : Ch
         let orchestratorResult ← IO.wait orchestrator
         peer.stop
         let mut ok := true
+        let mut firstReleaseArms := headArms
         match orchestratorResult with
         | .error error => do
             reportFailure "sub-millisecond deadline: the harness clock driver completes"
               (toString error)
             ok := false
-        | .ok () => pure ()
+        | .ok arms => firstReleaseArms := arms
+        ok := (← checkThat
+          "sub-millisecond deadline: the first body read arms before the first scripted release"
+          s!"the head was returned with {headArms} armed bound(s); the first release waited for {firstReleaseArms}"
+          (headArms < firstReleaseArms)) && ok
         let typed ←
           match outcome with
           | .error error =>
@@ -2969,6 +3002,560 @@ def checkReusableSecondExchange (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckE
         ok := (← checkEq "reusable carrier: the byte count equals the request head byte total"
           #[(1, reportedHeadBytes)] report.bytes) && ok
         pure ok
+
+/-- Two independently constructed carriers are open at the same time on one owner loop: both are
+connected before either exchange starts, each carries its own path, and the peer's two accepts
+prove that each handle's response belongs to its own request. The first accepted carrier answers
+with `Connection: close` and ends, so the second exchange runs on the second accept. Each parsed
+response is bound to the peer row for its path, and both handles are closed on the owning lane. -/
+def checkTwoLiveConnections (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool :=
+  withReportPeer executable "reuse-close-header" fun peer => do
+    let controls ← unscriptedControls e
+    let first : Url := { plainUrl peer.port with path := "/first" }
+    let second : Url := { plainUrl peer.port with path := "/second" }
+    match ← runEA lp e (connect (exchangeConfig none) (getRequest first) controls) with
+    | .error error => do
+        reportFailure "two live carriers: the first carrier opens" (toString error)
+        abandonCarrierCase
+    | .ok firstConnection => do
+        match ← runEA lp e (connect (exchangeConfig none) (getRequest second) controls) with
+        | .error error => do
+            reportFailure "two live carriers: the second carrier opens" (toString error)
+            let _ ← runEA lp e (Connection.close firstConnection)
+            abandonCarrierCase
+        | .ok secondConnection => do
+            let mut ok := true
+            match ← runEA lp e
+                (Connection.start firstConnection (getRequest first) controls) with
+            | .error error => do
+                reportFailure "two live carriers: the first exchange starts" (toString error)
+                ok := false
+            | .ok (.error error) => do
+                reportFailure "two live carriers: the first exchange starts" (reprStr error)
+                ok := false
+            | .ok (.ok stream) => do
+                ok := (← checkFixedExchange lp e "first carrier" stream) && ok
+                ok := (← checkEq
+                  "two live carriers: the /first response is the peer's closing reply"
+                  #["close"] (headerValues stream.response.headers "connection")) && ok
+            match ← runEA lp e
+                (Connection.start secondConnection (getRequest second) controls) with
+            | .error error => do
+                reportFailure "two live carriers: the second exchange starts" (toString error)
+                ok := false
+            | .ok (.error error) => do
+                reportFailure "two live carriers: the second exchange starts" (reprStr error)
+                ok := false
+            | .ok (.ok stream) => do
+                ok := (← checkFixedExchange lp e "second carrier" stream) && ok
+                ok := (← checkEq
+                  "two live carriers: the /second response is the peer's reusable reply"
+                  #[] (headerValues stream.response.headers "connection")) && ok
+            match ← runEA lp e (Connection.close firstConnection) with
+            | .ok (.ok ()) =>
+                ok := (← checkTrue
+                  "two live carriers: the /first carrier closes on the owner lane" true) && ok
+            | other => do
+                reportFailure "two live carriers: the /first carrier closes on the owner lane"
+                  (reprStr other)
+                ok := false
+            match ← runEA lp e (Connection.close secondConnection) with
+            | .ok (.ok ()) =>
+                ok := (← checkTrue
+                  "two live carriers: the /second carrier closes on the owner lane" true) && ok
+            | other => do
+                reportFailure "two live carriers: the /second carrier closes on the owner lane"
+                  (reprStr other)
+                ok := false
+            let (report, malformed, exitCode) ← finishReportPeer peer
+            ok := (← checkPeerReport "two live carriers" report malformed exitCode
+              #[1, 2] #[(1, 1), (2, 1)]) && ok
+            ok := (← checkEq
+              "two live carriers: the peer received the two named requests in order"
+              #["GET /first HTTP/1.1", "GET /second HTTP/1.1"]
+              (report.requests.map reportedRequestLine)) && ok
+            match report.requests.find? (fun request =>
+                reportedRequestLine request == "GET /first HTTP/1.1"),
+              report.requests.find? (fun request =>
+                reportedRequestLine request == "GET /second HTTP/1.1") with
+            | some firstRow, some secondRow => do
+                ok := (← checkEq
+                  "two live carriers: the /first response belongs to accept 1"
+                  1 firstRow.accept) && ok
+                ok := (← checkEq
+                  "two live carriers: the /first exchange is accept 1's first request"
+                  1 firstRow.ordinal) && ok
+                ok := (← checkEq
+                  "two live carriers: the /second response belongs to accept 2"
+                  2 secondRow.accept) && ok
+                ok := (← checkEq
+                  "two live carriers: the /second exchange is accept 2's first request"
+                  1 secondRow.ordinal) && ok
+            | _, _ => do
+                reportFailure
+                  "two live carriers: each response is bound to its path's peer row"
+                  "the peer did not report both request lines"
+                ok := false
+            pure ok
+
+/-- A second ordinary caller, registered to its own carrier loop and executor on its own OS thread,
+calls the public `Connection.close` on a handle the first caller owns. The handle was opened and
+carried its first exchange on the first caller's lane, so the second caller's step is valid for its
+own lane but foreign to the handle. The refusal is captured as the foreign result, and after it the
+same handle must still serve a second request on the peer's first accepted carrier before the owner
+lane closes it: a refusal that had already torn the socket down fails that second exchange. -/
+def checkForeignCloseRefused (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool :=
+  withReportPeer executable "reuse" fun peer => do
+    let controls ← unscriptedControls e
+    let first : Url := { plainUrl peer.port with path := "/first" }
+    let second : Url := { first with path := "/second" }
+    match ← runEA lp e (connect (exchangeConfig none) (getRequest first) controls) with
+    | .error error => do
+        reportFailure "owner close: the carrier opens on the first caller's lane" (toString error)
+        abandonCarrierCase
+    | .ok connection => do
+        let mut ok := true
+        match ← runEA lp e (Connection.start connection (getRequest first) controls) with
+        | .ok (.ok stream) =>
+            ok := (← checkFixedExchange lp e "owner close: the first exchange" stream) && ok
+        | .ok (.error error) => do
+            reportFailure "owner close: the first exchange starts on the owner lane"
+              (toString error)
+            ok := false
+        | .error error => do
+            reportFailure "owner close: the first exchange starts on the owner lane"
+              (toString error)
+            ok := false
+        -- The second caller closes from worker 0 of its own registered loop and executor. Its
+        -- outcome reaches the first caller as a value through a promise, so the awaiting step
+        -- keeps driving the first caller's loop instead of parking a carrier thread.
+        let hooks ← LeanIn.Runtime.Hooks.new
+        let callerDone ←
+          (IO.Promise.new : IO (IO.Promise (Except IO.Error (Except Error (Except ConnectionError Unit)))))
+        let callerThread ← IO.asTask (do
+          let outcome : Except IO.Error (Except Error (Except ConnectionError Unit)) ← try
+              let eB ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+              let value ← LeanIn.Runtime.withCarrierLoop fun lpB =>
+                LeanIn.Runtime.runOn lpB eB (Connection.close connection)
+              eB.stop
+              pure (.ok value)
+            catch error => pure (.error error)
+          callerDone.resolve outcome) _root_.Task.Priority.dedicated
+        let foreign : Except IO.Error (Except Error (Except ConnectionError Unit)) ←
+          try
+            LeanIn.Runtime.runOn lp e (LeanIn.Runtime.awaitPromiseE hooks callerDone)
+          catch error => pure (.error error)
+        let callerJoin ← (IO.wait callerThread : IO (Except IO.Error Unit))
+        let secondStart ← runEA lp e (Connection.start connection (getRequest second) controls)
+        let secondOk ←
+          match secondStart with
+          | .ok (.ok stream) =>
+              checkFixedExchange lp e "owner close: the second exchange after the refusal" stream
+          | .ok (.error error) => do
+              reportFailure
+                "owner close: the same handle serves a second exchange after the refusal"
+                (toString error)
+              pure false
+          | .error error => do
+              reportFailure
+                "owner close: the same handle serves a second exchange after the refusal"
+                (toString error)
+              pure false
+        let ownerClose ← runEA lp e (Connection.close connection)
+        let (report, malformed, exitCode) ← finishReportPeer peer
+        let joined ←
+          match callerJoin with
+          | .ok () => pure true
+          | .error error => do
+              reportFailure "owner close: the second caller's loop and executor shut down"
+                (toString error)
+              pure false
+        let refused ←
+          match foreign with
+          | .ok (.ok (.error _)) => do
+              checkTrue
+                "foreign close: a direct close from a second registered caller is refused" true
+          | .ok (.ok (.ok ())) => do
+              reportFailure
+                "foreign close: a direct close from a second registered caller is refused"
+                "the foreign close reported success"
+              pure false
+          | .ok (.error error) => do
+              reportFailure "owner close: the second caller's close step reached the carrier"
+                (toString error)
+              pure false
+          | .error error => do
+              reportFailure "owner close: the second caller closed on its own registered lane"
+                (toString error)
+              pure false
+        let closed ←
+          match ownerClose with
+          | .ok (.ok ()) => do
+              checkTrue "owner close: the owner lane closes the carrier" true
+          | other => do
+              reportFailure "owner close: the owner lane closes the carrier" (reprStr other)
+              pure false
+        ok := (← checkPeerReport "owner close" report malformed exitCode
+          #[1] #[(1, 1), (1, 2)]) && ok
+        ok := (← checkEq "owner close: the peer received the two named requests in order"
+          #["GET /first HTTP/1.1", "GET /second HTTP/1.1"]
+          (report.requests.map reportedRequestLine)) && ok
+        pure (ok && refused && secondOk && closed && joined)
+
+/-! ## The shared pool route -/
+
+/-- What one `sharedPooledPool` caller observes: the pool's typed send outcome, or the `IO` failure
+a call that could not reach a carrier raises. -/
+abbrev SharedSendResult := Except IO.Error (Except Error Response)
+
+/-- One caller's send through the shared boundary, with the pool's typed failure or a raised `IO`
+failure kept as the caller's result. -/
+def sharedSendOutcome (pool : Http.Session.Pool Connection Error) (url : Url) :
+    IO SharedSendResult := do
+  try pure (.ok (← Http.Session.Pool.send pool (getRequest url)))
+  catch error => pure (.error error)
+
+/-- One non-carrier caller's send. The call runs on a plain OS thread with no carrier loop of its
+own: it records the OS thread it ran on, resolves its typed result into `done` so the owner lane can
+await it, and then stays parked on `release`, so the two callers are distinct live threads while
+their sends remain sequential. -/
+def sharedGatedForeignSend (pool : Http.Session.Pool Connection Error) (url : Url)
+    (tid : IO.Promise Nat) (done : IO.Promise SharedSendResult) (release : IO.Promise Unit) :
+    IO Unit := do
+  tid.resolve (← IO.getTID).toNat
+  done.resolve (← sharedSendOutcome pool url)
+  let _ ← IO.wait (IO.Promise.result? release)
+
+/-- Whether a caller's result is a successful response. -/
+def sharedSucceeded : SharedSendResult → Bool
+  | .ok (.ok _) => true
+  | _ => false
+
+/-- A caller's result for a failure message: the response's status, the pool's typed failure, or the
+raised `IO` failure. -/
+def describeSharedResult : SharedSendResult → String
+  | .ok (.ok response) => s!"a response with status {response.status.code}"
+  | .ok (.error error) => s!"the pool's {reprStr error}"
+  | .error error => s!"the raised error {toString error}"
+
+/-- A finished caller thread's outcome for a failure message. -/
+def describeSharedJoin : Except IO.Error Unit → String
+  | .ok () => "ok"
+  | .error error => toString error
+
+/-- The peer's path-selected body for one request target, both five bytes: `/caller-a` selects
+`first` and `/caller-b` selects `other`, so a caller's result body identifies the request row it
+answers. A target the fixture does not select has no body. -/
+def sharedPathBody? : String → Option ByteArray
+  | "/caller-a" => some (utf8 "first")
+  | "/caller-b" => some (utf8 "other")
+  | _ => none
+
+/-- The peer's accepted 200 with the body its response mode selects for the caller's path. -/
+def checkSharedResponse (label : String) (expected : ByteArray) (result : SharedSendResult) :
+    IO Bool :=
+  match result with
+  | .ok (.ok response) => do
+      let status ← checkEq s!"{label}: the status is 200" 200 response.status.code
+      let body ← checkEqBytes s!"{label}: the body is the one the peer returns for that path"
+        expected response.body
+      pure (status && body)
+  | .ok (.error error) => do
+      reportFailure s!"{label}: the send returns the peer's response"
+        s!"the pool reported {reprStr error}"
+      pure false
+  | .error error => do
+      reportFailure s!"{label}: the send returns the peer's response"
+        s!"the call raised {toString error}"
+      pure false
+
+/-- The carrier and ordinal the fixture binds to one caller's path: the two callers arrive
+sequentially on one carrier, so `/caller-a` is accept 1's first request and `/caller-b` its second,
+and a path the fixture does not script has no binding. -/
+def sharedPathRow? : String → Option (Nat × Nat)
+  | "/caller-a" => some (1, 1)
+  | "/caller-b" => some (1, 2)
+  | _ => none
+
+/-- The request target of one actual request head the peer reported. -/
+def reportedTarget? (request : PeerRequest) : Option String :=
+  match (reportedRequestLine request).splitOn " " with
+  | ["GET", target, "HTTP/1.1"] => some target
+  | _ => none
+
+/-- The result-and-row detector both routes run: each caller's typed result answers the peer row
+the fixture binds to that caller's own path — that row's exact accept and ordinal, and the body
+that row's own request line selects — so a body belonging to the other caller, a row on the other
+ordinal, or a path's duplicate or missing row cannot pass as two independently true sets. -/
+def checkSharedPathResults (label : String) (paths : Array String)
+    (results : Array SharedSendResult) (report : PeerReport) : IO Bool := do
+  let mut ok ← checkEq s!"{label}: the peer reported one request head per named path"
+    paths.size report.requests.size
+  for (path, result) in paths.toList.zip results.toList do
+    match sharedPathRow? path with
+    | none => do
+        reportFailure s!"{label}: the {path} caller has a bound peer row"
+          "the fixture binds no carrier and ordinal to that path"
+        ok := false
+    | some (accept, ordinal) =>
+        match (report.requests.filter fun request =>
+            reportedRequestLine request == s!"GET {path} HTTP/1.1").toList with
+        | [row] => do
+            let carrier ← checkEq s!"{label}: the {path} request belongs to accept {accept}"
+              accept row.accept
+            let slot ← checkEq
+              s!"{label}: the {path} request is accept {accept}'s request {ordinal}"
+              ordinal row.ordinal
+            let answered ←
+              match (reportedTarget? row).bind sharedPathBody? with
+              | some body => checkSharedResponse s!"{label} {path}" body result
+              | none => do
+                  reportFailure s!"{label}: the {path} peer row selects a body"
+                    "the request row's target names no path-selected body"
+                  pure false
+            ok := (carrier && slot && answered) && ok
+        | [] => do
+            reportFailure s!"{label}: the peer reported the {path} request row"
+              "no such request row in the peer's report"
+            ok := false
+        | rows => do
+            reportFailure s!"{label}: the peer reported one {path} request row"
+              s!"got {rows.length} rows for that path"
+            ok := false
+  pure ok
+
+/-- A pool over the public `sharedPooledPool` boundary, with the caller's own loop, executor and
+controls factory. -/
+def sharedPool (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (config : Http.Session.Pool.Config Error) :
+    IO (Http.Session.Pool Connection Error) :=
+  sharedPooledPool config (exchangeConfig none) e lp (unscriptedControls e)
+
+/-- One read of the carrier capability's own record for worker `1`: whether a loop observation names
+that worker with an owner TID, and whether no carrier has finished. -/
+def sharedWorkerOne (carriers : LeanIn.Runtime.Carriers 256) : IO (Bool × Bool) := do
+  let observations ← LeanIn.Runtime.Carriers.loopObservations carriers
+  let registered := observations.any fun observation =>
+    observation.workerIndex == 1 && observation.ownerTid.isSome
+  let finished ← LeanIn.Runtime.Carriers.anyFinished carriers
+  pure (registered, !finished)
+
+/-- Assert worker `1`'s register-and-run record in two parts: an observation names that worker with
+an owner TID, and no carrier has finished. -/
+def checkSharedWorkerOne (label : String) (carriers : LeanIn.Runtime.Carriers 256) : IO Bool := do
+  let (registered, running) ← sharedWorkerOne carriers
+  let owner ← checkThat s!"{label}: worker 1's loop record names that worker with an owner"
+    "no loop observation names worker 1 with an owner thread" registered
+  let alive ← checkThat s!"{label}: no carrier has finished"
+    "a carrier left, so the second worker is not running" running
+  pure (owner && alive)
+
+/-- Wait for worker `1`'s own record. A no-op item enqueued on worker `1`'s pinned lane is taken
+only by that worker's carrier, so the promise it resolves is that carrier's own word that its
+shift has begun — the loop's owner is recorded before the shift — and the record read after the
+wait says the second worker exists and is running. -/
+def awaitSharedWorkerOne (e : CheckExecutor) (carriers : LeanIn.Runtime.Carriers 256) : IO Bool := do
+  let started ← (IO.Promise.new : IO (IO.Promise Unit))
+  BaseIO.toIO (LeanIn.Sched.Executor.pushPinnedRaw e 1
+    (LeanIn.Task.Item.sendable
+      (LeanIn.Task.Item.ofAction (BaseIO.toIO (IO.Promise.resolve () started)))).val)
+  let _ ← IO.wait (IO.Promise.result? started)
+  let (registered, running) ← sharedWorkerOne carriers
+  pure (registered && running)
+
+/-- The `sharedPooledPool` contract. The owner-local control sends the same two path-distinct
+requests through the public boundary on the thread that owns the carrier loop and runs the same
+result and peer-row detector, so a detector that cannot bind an ordinary success is not evidence
+about the foreign callers. The shared half then runs the public boundary through two dedicated
+non-carrier OS threads, one caller at a time while the owner drives worker `0`: the first caller's
+`/caller-a` request returns before the second caller starts its `/caller-b` request, and each caller
+records the OS thread it ran on and stays alive on a release gate until both have returned, so the
+two sends are sequential through one pool and the callers are distinct live threads rather than one
+thread reused. Worker `1` of the executor is started only after that control, and the check reads
+the carrier capability's own observation — worker `1`'s loop with an owner, no carrier finished —
+before the sends and again after both, so a competing worker is observed rather than assumed. The
+peer selects a distinct five-byte body per request path, so each caller's typed result must answer
+that path's own peer row — the exact accept and ordinal the fixture binds to the path, and the body
+that row's request line selects — and the owner lane must close the carrier. -/
+def checkSharedPooledPool (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool := do
+  let control ← withReportPeer executable "reuse-distinct-response" fun peer => do
+    let idleSince ← IO.mkRef (0 : Nat)
+    let pool ← sharedPool lp e
+      { maxIdlePerOrigin := 1, idleTtlMs := 1000, now := idleSince.get }
+    let firstUrl : Url := { plainUrl peer.port with path := "/caller-a" }
+    let secondUrl : Url := { plainUrl peer.port with path := "/caller-b" }
+    let firstResult ← sharedSendOutcome pool firstUrl
+    let secondResult ← sharedSendOutcome pool secondUrl
+    let responded ← checkThat
+      "owner-local control: both owner-lane callers receive a response through sharedPooledPool"
+      s!"the /caller-a caller observed {describeSharedResult firstResult}; the /caller-b caller observed {describeSharedResult secondResult}"
+      (sharedSucceeded firstResult && sharedSucceeded secondResult)
+    if !responded then do
+      try peer.child.kill catch _ => pure ()
+      pure false
+    else do
+      idleSince.set 2000
+      let closed ←
+        try
+          Http.Session.Pool.sweep pool
+          checkTrue "owner-local control: the owner lane closes the reused carrier" true
+        catch error => do
+          reportFailure "owner-local control: the owner lane closes the reused carrier"
+            (toString error)
+          pure false
+      let (report, malformed, exitCode) ← finishReportPeer peer
+      let settled ← checkPeerReport "owner-local control" report malformed exitCode
+        #[1] #[(1, 1), (1, 2)]
+      let bound ← checkSharedPathResults "owner-local control caller"
+        #["/caller-a", "/caller-b"] #[firstResult, secondResult] report
+      pure (closed && settled && bound)
+  -- Worker `1` starts only after the control above, whose root only worker `0` can take while no
+  -- second carrier exists, and the capability's own record is what the shared half rests on.
+  let carriers ← LeanIn.Runtime.startCarriersFrom e 1 1
+  let registered ← awaitSharedWorkerOne e carriers
+  let topology ←
+    if registered then
+      checkSharedWorkerOne "shared pool: before the shared sends" carriers
+    else do
+      reportFailure
+        "shared pool: before the shared sends, worker 1's loop record names that worker with an owner"
+        "no loop observation named worker 1 with an owner after the pinned readiness signal"
+      pure false
+  let mut body := false
+  let mut bodyError : Option IO.Error := none
+  try
+    body ←
+      if !topology then pure false
+      else withReportPeer executable "reuse-distinct-response" fun peer => do
+        -- The clock is the caller's, so reuse and expiry are decisions of this check and not of
+        -- wall time: both sends read the same instant, and the owner's sweep reads a later one.
+        let idleSince ← IO.mkRef (0 : Nat)
+        let pool ← sharedPool lp e
+          { maxIdlePerOrigin := 1, idleTtlMs := 1000, now := idleSince.get }
+        let firstUrl : Url := { plainUrl peer.port with path := "/caller-a" }
+        let secondUrl : Url := { plainUrl peer.port with path := "/caller-b" }
+        let hooks ← LeanIn.Runtime.Hooks.new
+        let firstDone ← (IO.Promise.new : IO (IO.Promise SharedSendResult))
+        let secondDone ← (IO.Promise.new : IO (IO.Promise SharedSendResult))
+        let firstTid ← (IO.Promise.new : IO (IO.Promise Nat))
+        let secondTid ← (IO.Promise.new : IO (IO.Promise Nat))
+        let release ← (IO.Promise.new : IO (IO.Promise Unit))
+        let window? ←
+          try
+            let firstThread ← IO.asTask
+              (sharedGatedForeignSend pool firstUrl firstTid firstDone release)
+              _root_.Task.Priority.dedicated
+            -- The first caller's send has returned before the second caller starts, and the first
+            -- caller waits on the release gate, so the two sends reach the pool one at a time
+            -- through one reused carrier while both callers stay live.
+            let firstOutcome : Except IO.Error SharedSendResult ←
+              try pure (.ok (← LeanIn.Runtime.runOn lp e (LeanIn.Runtime.awaitPromiseE hooks firstDone)))
+              catch error => pure (.error error)
+            let secondThread ← IO.asTask
+              (sharedGatedForeignSend pool secondUrl secondTid secondDone release)
+              _root_.Task.Priority.dedicated
+            let secondOutcome : Except IO.Error SharedSendResult ←
+              try pure (.ok (← LeanIn.Runtime.runOn lp e (LeanIn.Runtime.awaitPromiseE hooks secondDone)))
+              catch error => pure (.error error)
+            -- Both shared calls were made with worker `1` registered and running.
+            let stillRunning ← checkSharedWorkerOne "shared pool: after the shared sends" carriers
+            -- Both sends have returned, so the gate is released before either caller is joined,
+            -- and the `finally` releases it on a setup error too: no caller can be stranded behind
+            -- a gate that is never released.
+            release.resolve ()
+            let firstJoin ← IO.wait firstThread
+            let secondJoin ← IO.wait secondThread
+            let firstTid? ← IO.wait (IO.Promise.result? firstTid)
+            let secondTid? ← IO.wait (IO.Promise.result? secondTid)
+            pure (some (firstOutcome, secondOutcome, stillRunning, firstJoin, secondJoin,
+              firstTid?, secondTid?))
+          finally
+            release.resolve ()
+        match window? with
+        | some (firstOutcome, secondOutcome, stillRunning, firstJoin, secondJoin, firstTid?,
+            secondTid?) => do
+            let tids ←
+              match firstTid?, secondTid? with
+              | some first, some second =>
+                  checkThat "shared pool: the two callers run on distinct OS threads"
+                    s!"the /caller-a caller ran on thread {first} and the /caller-b caller on thread {second}"
+                    (first != second)
+              | _, _ => do
+                  reportFailure "shared pool: the two callers run on distinct OS threads"
+                    "a caller did not record the OS thread it ran on"
+                  pure false
+            let laneOk ←
+              match firstOutcome, secondOutcome with
+              | .ok _, .ok _ =>
+                  checkTrue "shared pool: the owner lane awaits both callers on worker 0" true
+              | .error error, _ => do
+                  reportFailure "shared pool: the owner lane awaits both callers on worker 0"
+                    s!"the /caller-a wait raised {toString error}"
+                  pure false
+              | _, .error error => do
+                  reportFailure "shared pool: the owner lane awaits both callers on worker 0"
+                    s!"the /caller-b wait raised {toString error}"
+                  pure false
+            match firstOutcome, secondOutcome with
+            | .ok firstResult, .ok secondResult => do
+                let responded ← checkThat
+                  "shared pool: both non-carrier callers receive a response through sharedPooledPool"
+                  s!"the /caller-a caller observed {describeSharedResult firstResult}; the /caller-b caller observed {describeSharedResult secondResult}"
+                  (sharedSucceeded firstResult && sharedSucceeded secondResult)
+                if !responded then do
+                  -- The peer is waiting for requests these calls did not send, and its report
+                  -- would wait for them; release it instead of reading a report that cannot
+                  -- arrive.
+                  try peer.child.kill catch _ => pure ()
+                  pure false
+                else do
+                  let joins ←
+                    match firstJoin, secondJoin with
+                    | .ok (), .ok () => checkTrue "shared pool: both caller threads end" true
+                    | _, _ => do
+                        reportFailure "shared pool: both caller threads end"
+                          s!"the first returned {describeSharedJoin firstJoin}; the second returned {describeSharedJoin secondJoin}"
+                        pure false
+                  idleSince.set 2000
+                  let closed ←
+                    try
+                      Http.Session.Pool.sweep pool
+                      checkTrue "shared pool: the owner lane closes the reused carrier" true
+                    catch error => do
+                      reportFailure "shared pool: the owner lane closes the reused carrier"
+                        (toString error)
+                      pure false
+                  let (report, malformed, exitCode) ← finishReportPeer peer
+                  let settled ← checkPeerReport "shared pool" report malformed exitCode
+                    #[1] #[(1, 1), (1, 2)]
+                  let bound ← checkSharedPathResults "shared pool caller"
+                    #["/caller-a", "/caller-b"] #[firstResult, secondResult] report
+                  pure (tids && stillRunning && laneOk && joins && closed && settled && bound)
+            | _, _ => do
+                reportFailure "shared pool: each caller resolves its typed result"
+                  "a caller's waiter returned no typed result"
+                try peer.child.kill catch _ => pure ()
+                pure false
+        | none => do
+            reportFailure "shared pool: both callers' sends complete"
+              "a send path raised before both caller results were observed"
+            pure false
+  catch error => bodyError := some error
+  LeanIn.Runtime.Carriers.stop carriers
+  let joined ←
+    try
+      LeanIn.Runtime.Carriers.join carriers
+      checkTrue "shared pool: worker 1 stops and joins before the owner loop ends" true
+    catch error => do
+      reportFailure "shared pool: worker 1 stops and joins before the owner loop ends"
+        (toString error)
+      pure false
+  match bodyError with
+  | some error => throw error
+  | none => pure (control && topology && joined && body)
 
 /-- A fixed-length response carrying `Connection: close` ends the carrier: the caller sees the
 field on the first response, the old carrier is not reusable, its next start is refused, and
@@ -3577,6 +4164,44 @@ def runFreshClosed (executable : String) : IO UInt32 := do
     "FAIL transport-leanin: the released-write case failed")
   pure result
 
+/-- Run only the foreign-close case against the package-local loopback peer, so the focused mode
+measures that case and nothing else. -/
+def runForeignClose (executable : String) : IO UInt32 := do
+  let result ←
+    try
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      pure (if (← LeanIn.Runtime.withCarrierLoop fun lp =>
+          checkForeignCloseRefused lp e executable) then 0 else 1)
+    catch error => do
+      IO.println s!"FAIL owner close: {error}"
+      pure 1
+  LeanIn.Runtime.Io.stop
+  IO.println (if result == 0 then
+    "PASS transport-leanin: the owner-close case passed"
+  else
+    "FAIL transport-leanin: the owner-close case failed")
+  pure result
+
+/-- Run only the shared-pool case against the package-local loopback peer, so the focused mode
+measures that case and nothing else. The case's topology is two workers, and the scenario starts
+worker `1` itself after the owner-local control, so the executor is allocated inside the owner
+loop's scope. -/
+def runSharedPool (executable : String) : IO UInt32 := do
+  let result ←
+    try
+      pure (if (← LeanIn.Runtime.withCarrierLoop fun lp => do
+          let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+          checkSharedPooledPool lp e executable) then 0 else 1)
+    catch error => do
+      IO.println s!"FAIL shared pool: {error}"
+      pure 1
+  LeanIn.Runtime.Io.stop
+  IO.println (if result == 0 then
+    "PASS transport-leanin: the shared-pool case passed"
+  else
+    "FAIL transport-leanin: the shared-pool case failed")
+  pure result
+
 /-! ## Entry point -/
 
 def credentialsPresent (certsDir : String) : IO Bool := do
@@ -3615,6 +4240,7 @@ def runCases (executable certsDir : String) (strictPeer? : Option String) : IO U
     let mut ok := true
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkOneShotClosingDefault lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkReusableSecondExchange lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTwoLiveConnections lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkCloseHeaderRefusesReuse lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkFixedLength lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkStreamingUpload lp e executable) && ok
@@ -3640,6 +4266,12 @@ def runCases (executable certsDir : String) (strictPeer? : Option String) : IO U
       ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsVerified lp e executable certsDir) && ok
       ok := (← checkTlsPrefixDrainControl executable certsDir) && ok
       ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsPrefixResponseWhileSending lp e executable certsDir) && ok
+      -- The same case again on an executor that has two carrier workers, so the response, body tail,
+      -- and close results are measured with more than one worker in the executor rather than only
+      -- with the single-worker executor the other cases share.
+      let twoWorkerExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp =>
+        checkTlsPrefixResponseWhileSending lp twoWorkerExecutor executable certsDir) && ok
       ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsAbsoluteDeadline lp e executable certsDir) && ok
       ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsClose lp e executable certsDir) && ok
       ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsTruncation lp e executable certsDir) && ok
@@ -3936,6 +4568,16 @@ def run (args : List String) : IO UInt32 := do
   | ["--run-fresh-closed"] => do
     IO.println
       "FAIL released write: pass the loopback peer executable after --run-fresh-closed"
+    pure 1
+  | ["--run-foreign-close", executable] => runForeignClose executable
+  | ["--run-foreign-close"] => do
+    IO.println
+      "FAIL owner close: pass the loopback peer executable after --run-foreign-close"
+    pure 1
+  | ["--run-shared-pool", executable] => runSharedPool executable
+  | ["--run-shared-pool"] => do
+    IO.println
+      "FAIL shared pool: pass the loopback peer executable after --run-shared-pool"
     pure 1
   | _ => runArtifacts args
 
