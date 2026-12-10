@@ -251,10 +251,13 @@ Run every command through the flake from the repository root.
   only. `lake` may materialize pinned dependencies on first use, so the whole command is not
   necessarily offline. The check executable runs under a 60-second process-group timeout because a
   stalled peer/alert readiness or case must not hang the check; compiler and build steps are un-timed.
-  A check that exercises `TransportLeanin.Pool` must create its loop with
+  A check of the owner-lane `pooledCarrier`/`pooledPool` route must create its loop with
   `Runtime.withCarrierLoop` on the calling thread, issue every carrier operation through
-  `Runtime.runOn` against that caller's loop, and keep the pool and its carriers on that thread
-  inside the continuation; neither may outlive it.
+  `Runtime.runOn` against that loop, and keep the pool and carriers inside the continuation. A
+  `sharedPooledPool` check must use a caller with no carrier loop, keep worker 0 and its owner loop
+  actively driven until calls finish, and avoid LeanIn carrier-task or nonzero-worker callers; the
+  wrapper starts no driver. Finish calls and close carriers on the owner lane before loop/executor
+  shutdown.
   ```bash
   artifacts=$(mktemp -d /tmp/transport-leanin-check.XXXXXX)
   trap 'rm -rf "$artifacts"' EXIT
@@ -397,8 +400,8 @@ Run every command through the flake from the repository root.
 
 ## Dependencies
 
-The adapter and server packages pin their native dependencies, and the suite requires the adapter
-packages by path, so it inherits the same pins:
+The adapter and server packages pin their native dependencies. The suite requires them by path, but
+its own manifest resolves LeanIn at v0.9.2 rather than inheriting the package pins.
 
 - `sc_tls` is pinned to the `v0.6.0` release tag (`de0adf1`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -419,11 +422,11 @@ packages by path, so it inherits the same pins:
   requests the identity after it has received the request bytes: the write path feeds ciphertext
   without servicing the session's read, so a request arriving before those bytes is not supported,
   may surface the existing `Error.sendFailed` outcome, and no before-data result is claimed.
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.10.0`
-  release tag (`2279576`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.10.1`
+  release tag (`ec6b1f40`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
   `deadline`; the carrier failure mapping keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. `sc_tls` stays at
-  `v0.6.0`, which LeanIn `v0.9.2` itself declares, and `lake build LeanIn` builds the umbrella in
+  `v0.6.0`, which LeanIn `v0.10.1` itself declares, and `lake build LeanIn` builds the umbrella in
   the transport package graph, so `LeanIn.Net.Tls` covers all thirteen `sc_tls` `Tls.Error`
   constructors. No tracked source imports a `LeanIn.Net.WebSocket` module; the WebSocket clients
   and handshake encode through the core `Http.WebSocket.Base64.encode`. The `leanin` package

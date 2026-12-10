@@ -29,7 +29,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | --- | --- | --- |
 | root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
-| `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.Client`, with verified HTTPS |
+| `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS |
 | `packages/http-server-leanin` | LeanIn | HTTP/1.1 server over `LeanIn.Runtime.Listener` and `LeanIn.Runtime.Conn`, with streaming and `Std.Http`-compatibility routes |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
@@ -106,8 +106,8 @@ TLS session.
 
 ### `packages/transport-leanin`
 
-The adapter over LeanIn's TCP carrier. One exchange runs over one `LeanIn.Net.Tcp.Client`, and an
-`https` exchange drives a `Tls.Session` over the same carrier.
+The HTTP/1.1 adapter over LeanIn's owner-only TCP `PinnedClient`. One exchange runs on its owning
+carrier loop, and an `https` exchange drives a `Tls.Session` over that same carrier.
 
 - `openStream` resolves and connects, writes the request, and returns a `Stream` once the final
   response head has arrived. `Stream.read?` delivers body pieces and the trailer section.
@@ -120,10 +120,10 @@ The adapter over LeanIn's TCP carrier. One exchange runs over one `LeanIn.Net.Tc
   or `http/1.1` is accepted.
 - `TransportLeanin.ReadSignal`, in `TransportLeanin/Refinement.lean`, is the refinement seam between
   carrier observations and engine inputs and imports only the pure HTTP package.
-- The module `TransportLeanin.Pool` exposes `pooledCarrier` and `pooledPool` for the shared pool.
-  Both take a caller-supplied `LeanIn.Runtime.Io.CarrierLoop` and submit every carrier operation
-  with `Runtime.runOn` on that loop; the loop must come from `Runtime.withCarrierLoop` on the
-  calling thread, and the pool and its carriers must not outlive that continuation.
+- The module `TransportLeanin.Pool` exposes `pooledCarrier`, owner-lane default `pooledPool`, and opt-in `sharedPooledPool` for callers without a carrier loop.
+  The owner route uses a caller-owned `Runtime.withCarrierLoop` and `Runtime.runOn`; the shared route dispatches on worker 0.
+  The shared route needs an actively driven owner loop; it starts no driver and has no nonzero-worker route.
+  Pools/carriers cannot outlive the loop; finish calls and perform teardown on the owner lane before shutdown.
 
 ### WebSocket clients
 
@@ -260,7 +260,7 @@ check.
 
 The root package has no dependencies. The client adapters pin the shared TLS session `sc_tls` at
 `v0.6.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin` and
-`http-server-leanin` pin LeanIn at `v0.10.0` (`2279576`). No tracked source imports a
+`http-server-leanin` pin LeanIn at `v0.10.1` (`ec6b1f40`). No tracked source imports a
 `LeanIn.Net.WebSocket` module; the WebSocket clients and handshake encode through the core
 `Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP carrier,
 runtime, and the server package's compatibility routes, whose package-local driver runs on those
