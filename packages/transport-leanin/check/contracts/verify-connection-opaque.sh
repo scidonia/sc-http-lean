@@ -3,15 +3,19 @@
 #
 # The handle is a token: the pinned carrier, its origin, and the carrier's mutable exchange
 # disposition live behind a private spec, so no generated eliminator may be reachable from outside
-# the package. The contract has two consumers, each compiled on its own as an ordinary source
+# the package. The contract has three consumers, each compiled on its own as an ordinary source
 # module:
 #
-#   * `ConnectionRecAbsent.lean` resolves `TransportLeanin.Connection.rec` and requires that the
-#     generated recursor be unavailable. A representation that exposes `Connection` as a public
-#     structure resolves the name and the compiler accepts the module, which fails this check.
+#   * `ConnectionRecPresent.lean` resolves `TransportLeanin.Config.rec`, the generated recursor of a
+#     public structure, and must compile and print that name. The absence probe below is evidence
+#     only beside this control: a broken import, a mistyped namespace, or a `#check` that resolves
+#     no name at all would be refused just as well, and the control rules that out.
 #   * `PublicObservers.lean` uses the documented read-only observations `Stream.response` and
 #     `Takeover.prefetched` at their current result types; it must compile, because opacity removes
 #     eliminators and nothing else.
+#   * `ConnectionRecAbsent.lean` resolves `TransportLeanin.Connection.rec` and requires that the
+#     generated recursor be unavailable. A representation that exposes `Connection` as a public
+#     structure resolves the name and the compiler accepts the module, which fails this check.
 #
 # This script accepts neither an arbitrary nonzero status nor a bare mention of the handle as the
 # expected error. It requires the negative consumer to fail with exactly one located error whose
@@ -34,6 +38,10 @@ failures=0
 
 # The one refusal the opaque representation must produce for the negative consumer.
 pinned_refusal='error(lean.unknownIdentifier): Unknown constant `TransportLeanin.Connection.rec`'
+
+# The generated recursor of the public `Config` structure, which must resolve. If this control's
+# resolution fails, the negative consumer's failure says nothing about the connection handle.
+pinned_control='TransportLeanin.Config.rec'
 
 # Strip only the compiler's `<path>:line:col: ` location prefix from each diagnostic's first line.
 # Continuation lines are compared byte for byte.
@@ -74,6 +82,21 @@ compile_consumer() {
   consumer_output=$(lake env lean "$file" 2>&1)
   consumer_status=$?
 }
+
+# The affirmative control: the same resolution mechanism must succeed for a known public recursor.
+compile_consumer "$contract_dir/ConnectionRecPresent.lean"
+if [[ $consumer_status -ne 0 ]]; then
+  printf 'FAIL opaque connection: the affirmative recursor control does not compile, so the absence probe proves nothing (exit %d):\n%s\n' \
+    "$consumer_status" "$consumer_output"
+  failures=$((failures + 1))
+elif ! printf '%s\n' "$consumer_output" | grep -qF -- "$pinned_control"; then
+  printf 'FAIL opaque connection: the affirmative recursor control compiled without printing %s (exit %d):\n%s\n' \
+    "$pinned_control" "$consumer_status" "$consumer_output"
+  failures=$((failures + 1))
+else
+  printf 'PASS opaque connection: the affirmative recursor control resolved and printed %s (exit 0)\n' \
+    "$pinned_control"
+fi
 
 # The positive consumer: the public observations must still elaborate.
 compile_consumer "$contract_dir/PublicObservers.lean"
