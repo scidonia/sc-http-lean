@@ -26,7 +26,7 @@ wrapper/pool option for cross-thread reuse. TLS remains ours via sc-tls-lean.
 ### C - server on PinnedConn (Assurance)
 `serve`/`serveUpgrade` accept `PinnedConn` and run the handler, body, SSE and handover on the
 owner lane; `serveShared`/`StdHandler`/`Compat` remain the documented shared/lockful surface.
-`Context.pool` defaults to the pinned client on the serving lane. C3-C12 preserve.
+C3/C4 (the per-serving-lane `Context.pool`) remain prerequisite-blocked; the pinned `serve`/`serveUpgrade` routes expose no `ServerContext` and no pool. C3-C12 preserve.
 
 ### D - WebSocket carrier (Assurance)
 Rebase `websocket-leanin` on the pinned transport; keep the v0.15.0 client behavior; the
