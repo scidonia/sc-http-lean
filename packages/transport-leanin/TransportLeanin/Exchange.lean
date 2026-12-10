@@ -27,6 +27,9 @@
   while a bound is pending is resolved as that pending boundary rather than as a read failure: the
   wait is measured from the read's own start and re-capped by the exact instant on every arm, so it
   neither restarts the relative bound nor outlasts the instant.
+  An unbounded read, with neither a relative bound nor an absolute deadline, has no boundary to wait
+  through: an already-set stop is the cancellation, and an unset stop makes the closed carrier the
+  end of input, so the engine still validates the framing it received.
 
   The exchange is pulled: `openStream` returns after the response head, and `Stream.read?` delivers
   body chunks and the trailer section in engine order. Completion yields `none`; a typed failure

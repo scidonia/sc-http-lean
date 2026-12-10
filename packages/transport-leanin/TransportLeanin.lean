@@ -32,6 +32,9 @@ reached, because buffered readiness can win the carrier's race. The same check p
 buffered pieces, so a late byte is not returned. The stop token, an expired
 relative bound, and the absolute deadline are fed to the engine as its `.cancel` and `.deadline`
 inputs, so a cancellation, an expired bound, and a peer close remain distinct typed outcomes.
+A carrier that reports itself closed during a read is resolved as that read's pending
+boundary instead of as a read failure, and an unbounded read with no stop set treats the close
+as the end of input.
 `deadlineAt` also reduces the connect timeout and bounds TLS protocol-input waits; the pinned
 connect API measures that timeout on the live clock, so under `Clock.live` the reduced timeout
 bounds the connect, while an injected clock cannot interrupt an in-flight TCP/DNS connect at the
