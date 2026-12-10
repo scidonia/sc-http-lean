@@ -120,9 +120,11 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   or `http/1.1` is accepted.
 - `TransportLeanin.ReadSignal`, in `TransportLeanin/Refinement.lean`, is the refinement seam between
   carrier observations and engine inputs and imports only the pure HTTP package.
-- The module `TransportLeanin.Pool` exposes `pooledCarrier`, owner-lane default `pooledPool`, and opt-in `sharedPooledPool` for callers without a carrier loop.
-  The owner route uses a caller-owned `Runtime.withCarrierLoop` and `Runtime.runOn`; the shared route dispatches on worker 0.
-  The shared route needs an actively driven owner loop; it starts no driver and has no nonzero-worker route.
+- The `TransportLeanin.Pool` module exposes `pooledCarrier`, owner-lane default `pooledPool`, and
+  opt-in `sharedPooledPool` for the supplied-loop owner or a loopless non-carrier caller; a caller
+  owning a different loop is refused. On the supplied-loop owner thread, `Runtime.runOn` drives
+  worker 0 and the loop until completion. A loopless caller dispatches on worker 0 and must keep
+  its owner loop actively driven; the wrapper starts no driver and has no nonzero-worker route.
   Pools/carriers cannot outlive the loop; finish calls and perform teardown on the owner lane before shutdown.
 
 ### WebSocket clients

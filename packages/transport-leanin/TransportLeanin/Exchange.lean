@@ -486,8 +486,10 @@ error is rethrown from this computation's step instead of escaping the worker th
 The resolved addresses are then tried in resolver order, each with what is left of that same budget,
 and the address's own connect timer is the pinned connect's: a per-attempt expiry is a deadline,
 a refused attempt moves to the next address, and the last failure is what is reported when none
-connects. The handle's owner is the carrier step that ran this connect, so every later read, write
-and close must come back to that same owner. -/
+connects. That budget and the resolver-order attempts are the adapter's intended implementation
+policy. The end-to-end outcome, including DNS-inclusive timing and fallback across addresses, has
+not been verified. The handle's owner is the carrier step that ran this connect, so every later
+read, write and close must come back to that same owner. -/
 private def connectPinnedHost (host : String) (port : UInt16)
     (timeout : Std.Time.Millisecond.Offset) :
     LeanIn.Task.EAsync LeanIn.Net.Error (LeanIn.Net.Tcp.PinnedClient × Option OwnerIdentity) := do
@@ -538,7 +540,9 @@ addresses in the resolver's order under one live total budget measured from befo
 lookup's own race retires that budget's timer when it settles, so a caller-owned carrier loop
 carries no live wheel entry into a later harness-clock arm. A deadline already reached refuses
 the connect before it starts, and is checked once more after the carrier is open because the
-connect itself cannot be preempted. -/
+connect itself cannot be preempted. That arrangement is the adapter's intended implementation
+policy. The end-to-end outcome, including DNS-inclusive timing and fallback across addresses, has
+not been verified. -/
 private def connectClient (config : Config) (url : Url) (port : UInt16)
     (controls : Controls) : EA (LeanIn.Net.Tcp.PinnedClient × Option OwnerIdentity) := do
   match ← deadlineState controls with

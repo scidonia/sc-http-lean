@@ -24,17 +24,28 @@
   response has no HTTP body: its carrier is released through `Stream.takeover?` and
   `Takeover.close` before the head is returned.
 
-  Every carrier operation is submitted with `Runtime.runOn` on the caller's `CarrierLoop` and the
-  matching executor. The loop is caller-owned: it must be the loop the calling thread created with
-  `Runtime.withCarrierLoop`, and every operation must be issued from that same thread while the loop
-  is alive. An open `Connection` keeps submitting its reads, writes and close to that loop, so the
-  pool and its carriers must not outlive the `withCarrierLoop` continuation. Every exchange still
-  gets its own `Controls`, so a later exchange is not bound to the stop token, read bound, or
-  absolute deadline of an earlier one.
+  The owner route — `pooledCarrier`, and the `pooledPool` that installs it — submits every carrier
+  operation with `Runtime.runOn` on the caller's `CarrierLoop` and the matching executor. The loop
+  is caller-owned: it must be the loop the calling thread created with `Runtime.withCarrierLoop`,
+  and every operation, including every later use of a carrier the pool hands out, must be issued
+  from that same owner thread while the loop is alive. An open `Connection` keeps submitting its
+  reads, writes and close to that loop, so the pool and its carriers must not outlive the
+  `withCarrierLoop` continuation. `sharedPooledPool` is the explicit exception: it pins every
+  program on the caller's behalf to worker 0 of the executor, as described at that definition, and
+  never runs the program from the caller's own root, so no caller self-services its own call. On
+  the loop's owner thread `Runtime.runOn` drives worker 0 and the loop only until the completion
+  is delivered, so that caller needs no separate driver. A caller that owns no carrier loop — and
+  must not be a LeanIn carrier task — hands the call to that lane and blocks for the reply, so the
+  application must keep actively driving worker 0 and the loop while the call is outstanding.
+  Every exchange still gets its own `Controls`, so a later exchange is not bound to the stop
+  token, read bound, or absolute deadline of an earlier one.
 
-  The module is imported directly by a caller that wants pooling; it is not re-exported from the
-  package root, so the one-shot `openStream` route and its documented behaviour stay the
-  package's advertised surface.
+  The module is imported directly by a caller that wants pooling; the package root does not
+  re-export it. `openStream` is the package-root route: it is one-shot, and its documented
+  behaviour stays that route's contract. This module adds the pooled routes alongside that
+  package-root surface. `pooledPool` is for a caller that owns the carrier loop.
+  `sharedPooledPool` is for the owner of the supplied loop or a non-carrier caller with no carrier
+  loop; a caller that owns a different loop is refused.
 -/
 import Http.Session.Pool
 import Http.Wire.BodyAccumulator
@@ -162,9 +173,11 @@ private def exchangeStreamOn {cap : Nat} (lp : LeanIn.Runtime.Io.CarrierLoop)
     (fun {α : Type} (program : EA α) => LeanIn.Runtime.runOn lp executor program)
     controls connection request
 
-/-- The adapter operations the generic pool drives. Every operation is a `Runtime.runOn` call
-against the caller's loop and the matching executor, so it must run on the loop's thread while the
-loop is alive. `reusable?` lifts the carrier's query and returns a `Runtime.runOn` failure as
+/-- The adapter operations the generic pool drives. Every operation is submitted with
+`Runtime.runOn` on the supplied loop and matching executor, and must be issued from the loop's
+thread while the loop is alive. The owner lane is the intended behaviour, but worker affinity is
+not promised while another worker is active, and a `PinnedClient` step that runs on a foreign
+worker is refused. `reusable?` lifts the carrier's query and returns a `Runtime.runOn` failure as
 `.error error`, never as a false answer, so the pool vetoes, closes and reports the diagnostic
 rather than merely closing. A close failure is a carrier-teardown diagnostic, not an exchange
 outcome: a pooled exchange has already returned its response or failure before the pool closes the

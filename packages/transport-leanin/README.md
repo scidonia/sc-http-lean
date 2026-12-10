@@ -61,14 +61,18 @@ call `Http.Session.Pool.sweep`.
 | `pooledPool` | `{cap : Nat} (poolConfig : Http.Session.Pool.Config Error) (config : Config) (executor : LeanIn.Runtime.Executor cap) (lp : LeanIn.Runtime.Io.CarrierLoop) (controls : IO Controls) : IO (Http.Session.Pool Connection Error)` |
 | `sharedPooledPool` | Same signature and result as `pooledPool`; explicit shared-call route. |
 
-`pooledPool` is the owner-lane default. It and `pooledCarrier` issue every carrier operation with
-`Runtime.runOn` against the caller's loop and matching executor. Create the loop with
-`Runtime.withCarrierLoop` on its owning thread; create and use the pool and every carrier it hands
-out inside that same continuation. Neither the pool nor its carriers may outlive the loop.
+`pooledPool` is the owner-lane default. It and `pooledCarrier` submit every carrier operation with
+`Runtime.runOn` against the caller's loop and matching executor, and they intend the owner lane:
+worker affinity is not promised while a competing worker is active, and a `PinnedClient` step that
+lands on a foreign worker is refused. Create the loop with `Runtime.withCarrierLoop` on its owning
+thread; create and use the pool and every carrier it hands out inside that same continuation.
+Neither the pool nor its carriers may outlive the loop.
 
-`sharedPooledPool` is the opt-in route for callers without a carrier loop; a LeanIn carrier-task
-caller is unsupported. It dispatches owner-sensitive work on worker 0 and waits for the reply. The
-application must keep worker 0 and its owner loop actively driven while calls are outstanding; this
+`sharedPooledPool` supports the supplied-loop owner and a loopless non-carrier caller. A caller
+owning a different loop is refused, and a LeanIn carrier-task caller is unsupported. On the supplied-
+loop owner thread, `Runtime.runOn` drives worker 0 and the loop until the reply arrives. A loopless
+caller dispatches owner-sensitive work on worker 0 and waits; it must keep worker 0 and its owner
+loop actively driven while calls are outstanding; this
 wrapper starts no driver and has no nonzero-worker route. Complete every call and close carriers on
 the owner lane before shutting down the loop and executor.
 
@@ -162,15 +166,15 @@ carrier with the caller's stop token, clock, and relative `readDeadline`, and cl
 `deadlineAt`, so the absolute HTTP deadline does not extend into raw switched-protocol traffic.
 
 The TCP connect is not raced against the stop token or either bound. A deadline that has already
-passed refuses the connect as `.connectFailed` before it starts; otherwise the connect timeout
-handed to `LeanIn.Net.Tcp.PinnedClient.connect` is capped at the time left. That API measures its timeout
-on the live clock, so under `Clock.live` the reduced timeout bounds the connect to the remaining
-budget (at whole-millisecond resolution), while an injected clock does not interrupt an in-flight
-TCP/DNS connect at the injected instant: such a connect can only end at its live-clock timeout,
-after which the adapter reads the injected clock again and reports `.connectFailed` if the instant
-has passed. Neither a plain request write nor the transport write of TLS ciphertext is preempted
-at the instant. A TLS request write can still need more protocol input; that carrier read uses the
-caller's `Controls`, so a stop or expired bound can end it while the write is in progress.
+passed refuses the connect as `.connectFailed` before it starts. The adapter's intended policy is
+to cap the `LeanIn.Net.Tcp.PinnedClient.connect` timeout by the remaining absolute budget; under
+`Clock.live` this is intended to bound the live-clock connect at whole-millisecond resolution.
+In the current implementation, an injected clock does not interrupt an in-flight TCP/DNS connect.
+A post-connect clock check runs only after a successful connection. The end-to-end DNS-inclusive
+timing and fallback across addresses have not been verified. Neither a plain request write nor the
+transport write of TLS ciphertext is preempted at the instant. A TLS request write can still need
+more protocol input; that carrier read uses the caller's `Controls`, so a stop or expired bound
+can end it while the write is in progress.
 
 During response pumping, these signals pass through `ReadSignal.toEngineInput` as engine `.cancel`
 or `.deadline`. During the TLS handshake or a TLS write's protocol-input read, the same signal is
@@ -200,8 +204,10 @@ directory holds both peer binaries and copies of the tracked server certificate 
 check generates client identity and malformed-load inputs beneath it. A check of the owner-lane
 `pooledCarrier`/`pooledPool` route must create its loop with `Runtime.withCarrierLoop`, issue every
 carrier operation through `Runtime.runOn` on that loop, and keep the pool and carriers on that
-thread inside the continuation. A `sharedPooledPool` check must use a caller with no carrier loop
-and keep worker 0 and its owner loop actively driven until calls finish; the wrapper starts no
+thread inside the continuation. A `sharedPooledPool` owner-thread check runs on the thread owning
+its supplied loop; `Runtime.runOn` drives worker 0 and the loop until completion. A caller owning a
+different loop is refused. A loopless non-carrier check must keep worker 0 and the owner loop
+actively driven until calls finish; the wrapper starts no
 driver and supports no nonzero worker. Close carriers on the owner lane before loop/executor
 shutdown. Build artifacts stay outside the package tree:
 
