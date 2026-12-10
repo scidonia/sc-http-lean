@@ -263,7 +263,7 @@ see `LICENSE` and `NOTICE`.
 ## Further reading
 
 - [http-server-leanin](packages/http-server-leanin/README.md) — the five server routes, request
-  limits, the caller-owned loop and context, and the package's build and checks
+  loop and context only for `serveShared`/`StdHandler`/`Compat`), request limits, and the build/checks
 - [transport-std](packages/transport-std/README.md)
 - [transport-leanin](packages/transport-leanin/README.md)
 - [websocket-std](packages/websocket-std/README.md)
