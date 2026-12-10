@@ -9,7 +9,7 @@ directly at the v0.9.2 release tag. The path dependency's workspace and pin are 
 -/
 
 package «http-server-leanin» where
-  version := v!"0.1.0"
+  version := v!"0.15.0"
   description := "The LeanIn server adapter package."
   keywords := #["http", "server", "leanin"]
   license := "Apache-2.0"
@@ -104,5 +104,40 @@ lean_exe «http-server-leanin-c10-check» where
 with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-c11-check» where
   root := `C11CompatContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The event-stream check: one loopback exchange through the executor-local `serve` route reads
+an unknown-length event stream up to its first chunk, then a second connection on the same
+listener must complete while the producer is still blocked, before the stream is released and
+its terminal chunk is observed. It is not a default target and links with the same native
+arguments as the route checks. -/
+lean_exe «http-server-leanin-c12-check» where
+  root := `C12SseContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The compiler-resolved import-closure check: it resolves every package library and check module
+with `Lean.importModules` and rejects a closure containing any `LeanIn.Http` module. It is not a
+default target, imports no native library, and needs no additional link arguments. -/
+lean_exe «http-server-leanin-import-closure-check» where
+  root := `ImportClosureCheck
+  srcDir := "check"
+
+/-- The upgrade-handover route check: loopback exchanges through the public `serveUpgrade` route
+observe the post-head bytes a continuation receives, the typed refusal and listener survival for
+a non-101 handover, and the request-entity guard against protocol bytes. It is not a default
+target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-w2-upgrade-contract» where
+  root := `W2UpgradeContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The SSE/WebSocket interleaving route check: one `serveUpgrade` listener serves a gated SSE
+stream, a REST response, and a live WebSocket handover, and the check asserts the REST exchange
+completes and frames round-trip while the SSE producer is still held. It is not a default target
+and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-sse-websocket-interleaving-contract» where
+  root := `SseWebSocketInterleavingContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

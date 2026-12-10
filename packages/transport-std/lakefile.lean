@@ -17,7 +17,7 @@ so the delivered tree builds without a sibling checkout.
 -/
 
 package «transport-std» where
-  version := v!"0.1.0"
+  version := v!"0.15.0"
   description := "The Std.Async HTTP transport adapter: HTTP/1.1 exchanges, plain or verified TLS."
   keywords := #["http", "transport", "std", "async"]
   license := "Apache-2.0"

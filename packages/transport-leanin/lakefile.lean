@@ -19,7 +19,7 @@ executable names only the system libraries those archives wrap.
 -/
 
 package «transport-leanin» where
-  version := v!"0.1.0"
+  version := v!"0.15.0"
   description := "The HTTP/1.1 adapter over LeanIn's carrier and the shared TLS session."
   keywords := #["http", "transport", "leanin", "tls"]
   license := "Apache-2.0"

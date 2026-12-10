@@ -2,10 +2,19 @@
 
 The HTTP/1.1 server adapter over LeanIn's runtime. It drives `LeanIn.Runtime.Listener` and
 `LeanIn.Runtime.Conn` on a caller-owned `Runtime.withCarrierLoop` loop, serves the shared `Http`
-core's streaming handler interface through two package-local routes, and ships two `Std.Http`-shaped
-compatibility routes. The two core routes parse request heads and frame request bodies through the
-shared `Http.H1` and `Http.Wire` code; the compatibility routes run LeanIn's pinned H1 machine with
-the request and response types `Std.Http` defines.
+core's streaming handler interface through three package-local routes, and ships two `Std.Http`-shaped
+compatibility routes. The three core routes parse request heads and frame request bodies through the
+shared `Http.H1` and `Http.Wire` code. The compatibility routes run a package-local compatibility
+driver over LeanIn's runtime and transport APIs with the request and response types `Std.Http`
+defines; that driver keeps the pinned v0.9.2 request parsing, body framing, trailer consumption, and
+raw response-head encoding, and no module in the package imports `LeanIn.Http`. The shared `Http`
+core therefore remains the protocol implementation of the core routes only: the compatibility
+driver cannot reuse its parser, framing, or response encoder, because that code validates targets,
+fields, and framing and caps head bytes while the pinned compatibility behavior accepts them. This
+is a qualified boundary, and a deviation from the literal "driver on the shared Http core" wording.
+`HttpServerLeanin.Sse` supplies the response fields and the body source an event stream is written
+with on the executor-local route; `HttpServerLeanin.Upgrade` supplies the scoped handover
+continuation.
 
 ## Requirements
 
@@ -25,28 +34,57 @@ pinned toolchain, `libuv`, and OpenSSL the linked check executables need.
 
 ## Routes
 
-`import HttpServerLeanin` brings in the context and all four routes.
+`import HttpServerLeanin` brings in the context, all five routes, and the server-sent-events
+response module.
 
 | Entry point | Route |
 | --- | --- |
 | `HttpServerLeanin.serve` | Executor-local route. Each accepted connection is started with `Task.Async.spawn` on the accepting worker's route; the handler is an `Http.Server.Handler (ServerContext cap)` that pulls a live request `BodyReader` and returns a response whose optional `BodySource` the route streams head-first. |
+| `HttpServerLeanin.serveUpgrade` | Executor-local route that may hand a connection over. It runs the same accepted-connection path as `serve`, with the handler an `Http.Server.UpgradeHandler (ServerContext cap) (UpgradeChannel cap)` whose result is an ordinary response or a `Handover`. An ordinary response is written exactly as `serve` writes it; a valid handover leaves the HTTP request loop for that connection. The required `onRefusal : HandoverRefusal → IO Unit` receives every refused handover. |
 | `HttpServerLeanin.serveShared` | Shared-scheduled route. Each accepted connection is injected into the caller's executor with `Runtime.spawnShared`; the handler is a `HttpServerLeanin.SharedHandler`, the complete request body is read before dispatch and handed over as a `BodyReader`, and the handler's response body is drained before the head declares its size. |
-| `HttpServerLeanin.StdHandler.serve` | `Std.Http`-shaped streaming route. The handler has the `Std.Http.Server` request and response shape, and its `onContinue` decides `100-continue`; request head, framing, keep-alive, and interim decisions stay with the pinned H1 streaming driver, and a generated `Date` is added when the response carries none. |
+| `HttpServerLeanin.StdHandler.serve` | `Std.Http`-shaped streaming route. The handler has the `Std.Http.Server` request and response shape, and its `onContinue` decides `100-continue`; request head, framing, keep-alive, and interim decisions stay with the package-local streaming driver on the pinned v0.9.2 behavior, and a generated `Date` is added when the response carries none. |
 | `HttpServerLeanin.Compat.serve` | Buffered stock-handler route. It serves a `Std.Http.Server.Handler σ` value after the whole request body has been read, generates no `Date`, and never consults the stock `onContinue` or `onFailure` hooks. |
 
 Every route serves the `LeanIn.Runtime.Listener` the caller binds, accepts until the caller's
 executor reports stopping, and then drains the connections already in flight.
 
-The two core routes answer a request whose framing fields they cannot process before the handler
+The three core routes answer a request whose framing fields they cannot process before the handler
 runs. A malformed, non-decimal, or duplicated `Content-Length`, a `Content-Length` together with
 `Transfer-Encoding`, a transfer-coding list that does not end in `chunked`, or a `chunked` coding
 before the final one is `400`; a final `chunked` behind a coding this server does not decode is
-`501`; and each refusal closes the connection. A response the handler returns with an informational
-status is refused before any response byte is written.
+`501`; and each refusal closes the connection. The core routes refuse an informational status
+returned as an ordinary response before any response byte is written; the only switching-protocols
+head they write is a `serveUpgrade` handover.
 
-The two core routes reuse the connection for the next request when the request and the response are
-both HTTP/1.1 and neither names `Connection: close`; any other exchange ends the connection after
-its response.
+The three core routes reuse the connection for the next request when the request and the response
+are both HTTP/1.1 and neither names `Connection: close`; any other ordinary exchange ends the
+connection after its response. A connection a `serveUpgrade` handover took over never returns to
+the HTTP request loop.
+
+`serve` keeps its `Http.Server.Handler` signature and runs this same executor-local path through
+`Http.Server.Handler.asUpgrade`, so it never hands a connection over: an ordinary `101` response it
+returns is refused before any response byte rather than becoming an implicit upgrade.
+
+A `serveUpgrade` handover is refused before any response byte when its status is not `101`, when a
+`101` declares a body source or contains a case-insensitive `Content-Length` or `Transfer-Encoding`
+field, or when the request's framing is anything but absent or a zero-length fixed count. The
+route passes the typed `HandoverRefusal` — `statusNotSwitching`, `responseCarriesBody`,
+`responseCarriesForbiddenFraming`, or `requestCarriesEntity` — to the required `onRefusal`, closes
+only that connection without a response, and keeps serving other connections. Such response fields
+are refused, not removed or rewritten. A handover is admitted only over a request that announces no
+entity octets: unframed, or `Content-Length: 0`. A nonzero fixed length and every chunked framing
+are refused — including a chunked request whose whole wire body is only the zero-length chunk
+terminator — because the route forwards raw bytes after the request head without reading HTTP body
+framing.
+
+An admitted handover writes the handler's `101` head and nothing else: the status line and every
+field line, `Connection: Upgrade` included, are the handler's, and the route adds or rewrites no
+field. The continuation receives the exact bytes the route had already read past the request head —
+the new protocol's first bytes, not an HTTP body remainder — and an `UpgradeChannel` the route
+builds over the same accepted connection; the channel's `recv` and `send` re-enter the caller's
+serving loop and executor, the bridge the live request body uses. The continuation runs inside the
+accepted connection's serving body, the connection closes when it returns, and no further request
+head is parsed on that connection.
 
 `RequestLimits`, the core routes' optional trailing argument, bounds `maxHeadBytes` and
 `maxHeaderFields` (both defaulting to the `Http.Wire.Limits` values) and `maxBodyBytes`
@@ -60,6 +98,28 @@ connection closes without a status. A head declaring a fixed body longer than th
 answered `413` before the handler runs. A chunked body that crosses its cap is never answered with
 the handler's response: the connection closes without a status, and the streaming route's reader
 reports the cap error.
+
+## Server-sent events
+
+`HttpServerLeanin.Sse` supplies the transport-facing half of an event stream and serialises
+nothing: the producer supplies the bytes of one event at a time. `Sse.headers` is the response's
+`Content-Type: text/event-stream` and `Cache-Control: no-cache` fields, and `Sse.bodySource next`
+wraps a producer's successive `IO (Option ByteArray)` observations as a response `BodySource` —
+each `some piece` is one body piece, and `none` ends the stream.
+
+The source declares no length. On HTTP/1.1 the streaming `serve` route frames such a body with
+`Transfer-Encoding: chunked`: the head is written before the source is opened, and each nonempty
+piece is written as one complete chunk before the next is pulled. A chunked body's `openReader`
+and every pull run on a bounded blocking pool the route owns, so a producer that waits between
+events does not occupy the carrier and other connections on the same listener are served
+meanwhile; an exact-length body, and an unknown-length body that is close-delimited because the
+response is not HTTP/1.1, keep the inline pull. The route shuts the pool down before `serve`
+returns. `serveShared` drains the whole response body before the head declares its size, so a
+stream that stays open until the producer ends it is written on `serve`.
+
+An exception the producer raises reaches the route as that connection's failure and ends the
+stream without a terminal chunk. `openReader` repeats the producer action, so a producer that may
+be opened more than once has to be restartable; a live event stream opens it once.
 
 ## Context and loop
 
@@ -78,26 +138,42 @@ loop; see `../transport-leanin/README.md` for that rule.
 
 ## Std compatibility options
 
-`StdHandler.Config` carries the pinned `H1.Limits`, a per-read `stallTimeout` (12 seconds by
-default), and `date?`, the route's only `Date` source: a provider is the default and `none`
-disables generation. A response body is `.bytes` or `.stream (length?) write`. A request head the
-conversion cannot represent is answered `400` after `onFailure` is told, and a refused
-`Expect: 100-continue` is answered `417` without running the handler. The pinned writer's response
-policy is preserved: a supplied `Content-Length` is validated against the body it frames, a returned
-informational status is written as the handler's answered head, and a 205 still carries its body.
+`StdHandler.Config` carries `HttpServerLeanin.H1.Limits`, the package-local compatibility limits,
+a per-read `stallTimeout` (12 seconds by default), and `date?`, the route's only `Date` source: a
+provider is the default and `none` disables generation. A response body is `.bytes` or
+`.stream (length?) write`. A request head the conversion cannot represent is answered `400` after
+`onFailure` is told, and a refused `Expect: 100-continue` is answered `417` without running the
+handler. The route preserves the pinned writer's response policy: a supplied `Content-Length` is
+validated against the body it frames, a returned informational status is written as the handler's
+answered head, and a 205 still carries its body. The head itself is written by the package-local
+raw encoder, which interpolates the status, reason phrase, and field strings verbatim; the legacy
+risk that a crafted reason or field value injects head lines therefore remains, and this route is
+not hardened against it.
 
-`Compat.Config` carries the same `H1.Limits` and `stallTimeout` and nothing else. The machine writes
-its own interim `100 Continue` while `limits.autoContinue` is true, which it is by default, so
-`autoContinue := false` suppresses it. Because the body is complete before the handler runs, this
-route cannot honour a refused continue, which is why the stock hooks are not consulted.
+`Compat.Config` carries the same `HttpServerLeanin.H1.Limits` and `stallTimeout` and nothing else.
+The machine writes its own interim `100 Continue` while `limits.autoContinue` is true, which it is
+by default, so `autoContinue := false` suppresses it. Because the body is complete before the
+handler runs, this route cannot honour a refused continue, which is why the stock hooks are not
+consulted.
+
+`HttpServerLeanin.H1.Limits` is the type both `Config.limits` fields take, for `StdHandler` and
+`Compat` alike. Its fields and defaults are those of the pinned v0.9.2 `H1.Limits`:
+`maxHeaders = 100`, `maxMessages = 100`, `maxBody = 1048576`, and `autoContinue = true`.
+`maxHeaders` bounds the field lines of a request head only; the compatibility routes add no
+head-byte cap, so a head within that field count is not refused for its size. The package
+re-exports no `LeanIn.Http` type, so a consumer that constructs or annotates
+`LeanIn.Http.H1.Limits` must migrate to this local type; type identity with the pinned one is not
+claimed.
 
 ## Build and check
 
-Run the build and the package checks from the repository root through the root dev shell. The check
-executables are not default targets and take no arguments; each binds a listener on `127.0.0.1`,
-drives it with a check-owned TCP client, and exits nonzero after printing its pass or fail summary
-line. No external network, external peer process, or fixture file is involved; `lake` may fetch the
-pinned LeanIn and `sc_tls` dependencies on first use, so the build is not necessarily offline.
+Run the build and the package checks from the repository root through the root dev shell. No check
+target is a default target and none takes arguments. The C3–C11 route checks each bind a listener
+on `127.0.0.1`, drive it with a check-owned TCP client, and exit nonzero after printing their pass
+or fail summary line; the import-closure check binds no listener and instead resolves every
+package library and check module with `Lean.importModules`. No external network, external peer
+process, or fixture file is involved; `lake` may fetch the pinned LeanIn and `sc_tls` dependencies
+on first use, so the build is not necessarily offline.
 
 ```bash
 nix develop "path:$PWD" -c bash -c '
@@ -106,7 +182,27 @@ nix develop "path:$PWD" -c bash -c '
   for n in 3 4 5 6 7 8 9 10 11; do
     lake build "http-server-leanin-c$n-check" &&
     lake exe "http-server-leanin-c$n-check" || exit 1
+  done &&
+<<<<<<< HEAD
+  lake build http-server-leanin-import-closure-check &&
+  lake exe http-server-leanin-import-closure-check'
+```
+
+The `c12` event-stream check runs on its own under an outer `timeout`: the check's own 10-second
+watchdog releases the gated event producer, so a route that parks its carrier fails its
+independence assertion instead of hanging, and the guard ends the process if anything else stalls.
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/http-server-leanin &&
+  lake build http-server-leanin-c12-check &&
+  timeout --kill-after=1s 40s lake exe http-server-leanin-c12-check'
+=======
+  for n in w2-upgrade-contract sse-websocket-interleaving-contract; do
+    lake build "http-server-leanin-$n" &&
+    lake exe "http-server-leanin-$n" || exit 1
   done'
+>>>>>>> wi/w2
 ```
 
 | Target | What it checks |
@@ -115,11 +211,18 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-c4-check` | `serveShared` does the same on the shared-scheduled route, including its status and informational-refusal policy. |
 | `http-server-leanin-c5-check` | A served handler calls the context's own pool against a route on the same loop and returns the upstream response. |
 | `http-server-leanin-c6-check` | Live request and response bodies, response framing, and refusal before commitment on the executor-local route. |
-| `http-server-leanin-c7-check` | Sequential HTTP/1.1 exchanges on one connection through both core routes, with an explicit close ending reuse. |
-| `http-server-leanin-c8-check` | Both core routes refuse malformed request framing before dispatch and end the connection after the refusal. |
-| `http-server-leanin-c9-check` | Both core routes apply the caller's head-byte, field-count, fixed-body, chunked-body, and trailer-field caps. |
+| `http-server-leanin-c7-check` | Sequential HTTP/1.1 exchanges on one connection through `serve` and `serveShared`, with an explicit close ending reuse. |
+| `http-server-leanin-c8-check` | `serve` and `serveShared` refuse malformed request framing before dispatch and end the connection after the refusal. |
+| `http-server-leanin-c9-check` | `serve` and `serveShared` apply the caller's head-byte, field-count, fixed-body, chunked-body, and trailer-field caps. |
 | `http-server-leanin-c10-check` | The `Std.Http`-shaped route: request and peer conversion, `Expect` handling, response status and body policy, known-length enforcement, failure notification. |
 | `http-server-leanin-c11-check` | The buffered stock-handler route with a `Std.Http.Server.Handler` value. |
+<<<<<<< HEAD
+| `http-server-leanin-c12-check` | `serve` writes an event stream: the head fields, chunked framing, one complete chunk per piece and the terminal chunk, and a REST response on another connection while the event producer is still blocked. |
+| `http-server-leanin-import-closure-check` | Every package library and check module resolves without any `LeanIn.Http` module in its compiler-resolved import closure. |
+=======
+| `http-server-leanin-w2-upgrade-contract` | Check-owned contract for executor-local handover bytes, refusal paths, and bare-101 behavior. |
+| `http-server-leanin-sse-websocket-interleaving-contract` | Check-owned integration contract for the W2 SSE/REST/WebSocket interleaving assertions. |
+>>>>>>> wi/w2
 
 The package keeps its checks; the repository conformance suite does not collect them. The core
 `Http.Server` handler and wire framing checks sit in the root workspace at `tests/server/Check.lean`

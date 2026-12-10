@@ -93,8 +93,9 @@
           # TLS session, and libnghttp2's headers, library and pkg-config metadata for the
           # independent HTTP/2 conformance peer. Lake compiles no C source for this package
           # today, so no store path appears in a build flag. The loopback interop harness
-          # additionally needs the nghttpd/nghttp binaries, nginx, curl and a shell runner;
-          # nginx and curl are named explicitly rather than inherited from the host profile.
+          # additionally needs the nghttpd/nghttp binaries, nginx, the OpenSSL command-line
+          # client and a shell runner; nginx is named explicitly rather than inherited from the
+          # host profile. The OpenSSL CLI comes with the pkgs.openssl build input below.
           # The WebSocket interop suite needs websocat and a Python interpreter with the
           # websockets package, both named explicitly for the same reason.
           devShells.default = pkgs.mkShell {
@@ -106,7 +107,6 @@
               pkgs.git
               pkgs.bash
               pkgs.coreutils
-              pkgs.curl
               pkgs.nginx
               pkgs.websocat
               pythonWithWebsockets

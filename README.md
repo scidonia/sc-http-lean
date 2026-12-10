@@ -58,7 +58,7 @@ operations the caller supplies or overrides.
 | `Http.Session` | The session driver over an injected transport, including RFC 3986 `Location` resolution, an ordered trace, retry and redirect application, and a bounded whole-response route. |
 | `Http.Session.Pool` | An origin-keyed connection pool with a per-origin idle bound, a stream route, a bounded whole-response route, and an adapter veto that can only refuse reuse. |
 | `Http.Time` | Pure UTC formatting from epoch seconds as RFC 1123 IMF-fixdate, ISO 8601 basic date-time, or ISO 8601 basic date. It reads no clock. |
-| `Http.WebSocket` | The pure RFC 6455 pieces: the upgrade request and `101` response check, the SHA-1 accept value, client frames, and message reassembly with byte and fragment bounds and UTF-8 validation across fragments. |
+| `Http.WebSocket` | The pure RFC 6455 pieces: the upgrade request and `101` response check, the SHA-1 accept value, client frames, and message reassembly with byte and fragment bounds and UTF-8 validation across fragments; the server direction - `encodeServer`, `decodeClient`, `closeInfoFromClient`, and the `validateServerRequest`/`ServerHandshake` request-head preflight. |
 
 The package also supplies the primitives a signing caller needs, without implementing a signing
 scheme:
@@ -180,11 +180,14 @@ serving loop without opening a nested `Runtime.withCarrierLoop` or sharing a poo
 Two compatibility routes serve `Std.Http`-shaped handlers. `HttpServerLeanin.StdHandler` is the
 streaming route: its handler has the `Std.Http.Server` request and response shape, its
 `onContinue` decides `100-continue`, request head, framing, keep-alive and interim decisions stay
-with the pinned H1 compatibility route, and a `Date` is generated when the response carries none.
-`HttpServerLeanin.Compat` is the buffered route: it serves a stock `Std.Http.Server.Handler` after
-reading the whole request body, generates no `Date`, and does not consult the stock `onContinue`
-or `onFailure` hooks. The [package README](packages/http-server-leanin/README.md) documents all
-four routes, their limits and their configuration.
+with the package-local compatibility driver on the pinned v0.9.2 behavior, and a `Date` is
+generated when the response carries none. `HttpServerLeanin.Compat` is the buffered route: it
+serves a stock `Std.Http.Server.Handler` after reading the whole request body, generates no `Date`,
+and does not consult the stock `onContinue` or `onFailure` hooks. Both compatibility routes run
+that driver over LeanIn's runtime and transport APIs and import no `LeanIn.Http` module; only the
+two core routes above use the shared `Http` parser, framing, and encoder. The
+[package README](packages/http-server-leanin/README.md) documents all four routes, their limits and
+their configuration.
 
 ## Using the library
 
@@ -230,7 +233,7 @@ and event surfaces.
 ## Build and checks
 
 The toolchain is pinned by `lean-toolchain` to Lean 4.35.0, and the flake provides that official
-release together with a C compiler, curl, OpenSSL and libuv:
+release together with a C compiler, OpenSSL and libuv:
 
 ```bash
 nix develop "path:$PWD" -c lake build
@@ -253,12 +256,13 @@ The root package has no dependencies. The client adapters pin the shared TLS ses
 `http-server-leanin` pin LeanIn at `v0.9.2` (`10f532b`). No tracked source imports a
 `LeanIn.Net.WebSocket` module; the WebSocket clients and handshake encode through the core
 `Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP carrier,
-runtime, and the server package's pinned H1 compatibility route. The library is Apache-2.0; see
-`LICENSE` and `NOTICE`.
+runtime, and the server package's compatibility routes, whose package-local driver runs on those
+runtime and transport APIs while preserving the pinned v0.9.2 behavior. The library is Apache-2.0;
+see `LICENSE` and `NOTICE`.
 
 ## Further reading
 
-- [http-server-leanin](packages/http-server-leanin/README.md) — the four server routes, request
+- [http-server-leanin](packages/http-server-leanin/README.md) — the five server routes, request
   limits, the caller-owned loop and context, and the package's build and checks
 - [transport-std](packages/transport-std/README.md)
 - [transport-leanin](packages/transport-leanin/README.md)

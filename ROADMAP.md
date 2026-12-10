@@ -1,25 +1,23 @@
-# HTTP/1.1 server in sc-http-lean
+# Server wave: SSE, WebSocket server, LeanIn.Http independence, curl cleanup
 
-This roadmap moves the HTTP/1.1 server into sc-http-lean, so the repository is the home of both the client and the server while LeanIn keeps only the runtime, executor and network primitives.
+The HTTP/1.1 server (`Http.H1`, `Http.Server`, `packages/http-server-leanin`) is delivered. This roadmap carries the next wave of server and client work.
 
-The pure H1 request/response codec and the handler interface live in the runtime-free `Http` library and are shared with the client. The LeanIn-aware server driver lives in a new server package and uses LeanIn's `Listener`/`Conn`/`serve` primitives. All four items are sc-http-lean work. LeanIn's bundled `LeanIn.Http` and its removal are outside this roadmap; the leanin agent retires that separately once the server package exists, and the sc-http-lean documentation records the boundary.
+## Scope
 
-## Handler-side outbound calls
+- **LeanIn.Http independence**: the server package's `StdHandler`/`Compat` routes stop importing LeanIn's HTTP modules and carry their compatibility driver locally over LeanIn's runtime/transport APIs, with the shared `Http` core used only for the core routes (issue #78).
+- **Server-Sent Events**: the `Http.Sse` codec and client (issue #82) and the server's SSE response on the streaming route.
+- **WebSocket server**: the server frame codec and handshake (issue #79) and the handler 101 switch with the LeanIn adapter (issues #80/#81).
+- **curl cleanup**: the `transport-curl` remnant, the interop curl control, the flake entry and the docs.
 
-A server handler runs on the serving carrier loop, so it can make outbound HTTP client calls on that same loop. The handler context carries the `CarrierLoop` and a client pool created once per loop; the handler uses it without opening a nested `Runtime.withCarrierLoop` and without sharing a pool across loops. The executor-local serve is the default route. The server adapter must make this the easy path from the start, not an afterthought: S2 requires a loopback microservice case in which a server handler calls an upstream through the same-loop client and returns the result.
+Excluded for this wave: all HTTP/2 (#57/#58/#83), the LeanIn 0.10 adoption (#74/#97/#76, which waits on the 0.10 release), and the strict clock (#75/#90).
 
-S1 -> S2 -> S3 is serial by design: the server adapter consumes the shared core, and the documentation follows the adapter; H0 runs alongside S2 once the core and the hotfix exist.
+## Server shape
 
-## External wait
+One server hosts every route on one bind point: the ordinary REST routes, the SSE responses and the WebSocket upgrade. The handler dispatches by path; the SSE response is a streaming body on the same server; the WebSocket is a 101 switch on a WebSocket path of the same server. No separate listener or bind point is introduced for SSE or WebSocket, and the combined server is the evidence for the SSE and WebSocket items.
 
-The LeanIn runtime hotfix release is the entry condition for **H0** and **S2**. It carries the wheel-retirement fix, the write-after-release `.closed` classification, the explicit listener-driver mode, and the WebSocket module removal. Neither item is dispatched before the release publishes; its tag is the evidence. **S1** has no wait and starts immediately. The LeanIn server removal is not an item here.
+## Ordering
 
-## Items
-
-- **S1** - the runtime-neutral H1 server core and handler interface in `Http`, with an adapter-supplied handler context.
-- **H0** - the client adapters adopt the LeanIn hotfix: no local timer workaround, `.closed` on write-after-release, explicit listener-driver mode.
-- **S2** - the LeanIn HTTP server adapter over the shared core and the hotfix runtime, including same-loop handler-side client calls.
-- **S3** - the sc-http-lean documentation of the server package, the common core, the handler-side client pattern and the LeanIn runtime-only boundary.
+The `http-server-leanin` package is one serialized lane: the LeanIn.Http independence first, then the SSE server, then the WebSocket adapter. The SSE client, the WebSocket frames and the curl cleanup run in parallel.
 
 ```json
 {
@@ -28,237 +26,392 @@ The LeanIn runtime hotfix release is the entry condition for **H0** and **S2**. 
     {
       "revision": 2,
       "source": "#user",
-      "reason": "The user chose arbitrary extension methods and the raw origin-form server RequestHead; S1 expands to the client policy consumers and the arbitrary-method representation.",
+      "reason": "One server must host REST, SSE and WebSocket on the same bind point, not separate listeners",
       "changes": [
         {
-          "item": "S1",
-          "field": "ownedPaths",
-          "kind": "scope",
-          "from": [
-            "Http/H1.lean",
-            "Http/Server.lean",
-            "Http/Server",
-            "Http/Value.lean",
-            "Http/Wire.lean",
-            "tests/server",
-            "tests/wire"
-          ],
-          "to": [
-            "Http/H1.lean",
-            "Http/Server.lean",
-            "Http/Server",
-            "Http/Value.lean",
-            "Http/Wire.lean",
-            "Http/Policy",
-            "tests/server",
-            "tests/wire"
-          ]
-        },
-        {
-          "item": "S1",
+          "item": "S2",
           "field": "evidence",
           "kind": "criterion",
           "from": [
-            "the client wire conformance still passes",
-            "server H1 request/response vectors including limits and malformed input",
-            "the handler interface contract, including an adapter-supplied context type",
-            "the library import closure contains no LeanIn or Std.Async"
+            "the server check writing the scripted stream",
+            "the content type and cache headers",
+            "the flush/streaming behavior",
+            "the C3-C11 controls unchanged"
           ],
           "to": [
-            "the client wire conformance still passes",
-            "server H1 request/response vectors including limits and malformed input",
-            "the handler interface contract, including an adapter-supplied context type",
-            "arbitrary method tokens round-trip through the shared Method representation, and the client retry/idempotence policy handles them exhaustively",
-            "the raw origin-form target is preserved by the server RequestHead and composed by the adapter",
-            "the library import closure contains no LeanIn or Std.Async"
+            "a combined loopback: an ordinary REST route and the SSE route on one server/listener",
+            "the SSE stream flushed and the event headers present",
+            "the REST route unaffected on the same server",
+            "the C3-C11 controls unchanged"
           ]
         },
         {
-          "item": "S1",
+          "item": "S2",
           "field": "outcome",
           "kind": "criterion",
-          "from": "The Http library carries the server-side H1 parse and encode, request/response streaming and the handler interface, sharing Http.Value and the H1 message syntax with the client, with no LeanIn or Std.Async import; the handler interface's context is supplied by the adapter, so a LeanIn handler can carry the serving carrier loop and a client bound to it.",
-          "to": "The Http library carries the server-side H1 parse and encode, a raw origin-form server RequestHead, the handler interface with an adapter-supplied context, and an arbitrary extension-method representation shared with the client; the client policy handles extension methods, with no LeanIn or Std.Async import."
+          "from": "The http-server-leanin serve route writes an SSE response whose BodySource is flushed piece by piece, with the event-stream headers, over the loopback.",
+          "to": "The http-server-leanin serve route writes an SSE response whose BodySource is flushed piece by piece, with the event-stream headers, on the same server and bind point as the ordinary routes."
+        },
+        {
+          "item": "W2",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the 101 switch contract red/green",
+            "the loopback WebSocket exchange",
+            "the C3-C11 controls unchanged",
+            "the limits and framing"
+          ],
+          "to": [
+            "a combined loopback: REST + SSE + WebSocket on one server/listener",
+            "the 101 upgrade and bidirectional stream",
+            "the REST and SSE routes unaffected on the same server",
+            "the C3-C11 controls unchanged",
+            "the limits and framing"
+          ]
+        },
+        {
+          "item": "W2",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The http-server-leanin handler can switch the connection to a WebSocket on a 101, and the LeanIn server adapter carries the bidirectional stream.",
+          "to": "The same server's handler switches the connection to a WebSocket on a 101 for a WebSocket path, alongside the REST and SSE routes on the same bind point."
         }
       ]
     },
     {
       "revision": 3,
-      "source": "#user",
-      "reason": "The user chose core streaming and, for the serving loop, a caller-owned withCarrierLoop + runOn build with package-local serve wrappers, with the public serving-loop API filed as a LeanIn backfill issue.",
+      "source": "#steering",
+      "reason": "Fold the second opinion into the item briefs before dispatch",
       "changes": [
+        {
+          "item": "L1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/http-server-leanin"
+          ],
+          "to": [
+            "packages/http-server-leanin",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "L1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the package build with no LeanIn.Http import in source",
+            "the C3-C11 package checks unchanged",
+            "the StdHandler/Compat route behavior",
+            "the AGENTS/README boundary corrected"
+          ],
+          "to": [
+            "the package build with no LeanIn.Http import in source or the package/check import closure",
+            "the C3-C11 package checks unchanged in outcome, with C10/C11 migrated imports and the assertions intact",
+            "the package-local compatibility behavior (100-continue, 1xx/205, raw reason, peer, failure) preserved",
+            "the root README/AGENTS boundary corrected"
+          ]
+        },
+        {
+          "item": "L1",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The http-server-leanin StdHandler/Compat routes build and behave with no LeanIn.Http imports; the package is self-contained on the shared Http core and the LeanIn runtime/transport APIs; the docs and checks reflect it.",
+          "to": "The http-server-leanin StdHandler/Compat routes build and behave with no LeanIn.Http imports, direct or transitive; the package carries its compatibility driver locally on the shared Http core and the LeanIn runtime/transport APIs, with the C10/C11 behavior and assertions preserved; the root README/AGENTS boundary reflects it."
+        },
+        {
+          "item": "S1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the parser/serializer checks (one event, multiple data lines, comments, CRLF/LF/CR, BOM, split event, multi-byte UTF-8, id NUL, non-numeric retry, EOF)",
+            "the serializer round-trip",
+            "the client loopback SSE check",
+            "no real clock in the scenarios"
+          ],
+          "to": [
+            "the parser/serializer checks for the WHATWG edge cases (one event, multiple data lines, comments, CRLF/LF/CR and split CRLF, BOM, split event, multi-byte UTF-8, invalid UTF-8 replacement, id NUL and empty-id reset, non-numeric retry, id/retry state without dispatch, incomplete EOF not dispatched)",
+            "the serializer round-trip including a payload with newlines",
+            "the client delivering events over Carrier.exchangeStream on a loopback, with no timers or reconnect loop",
+            "no real clock in the scenarios"
+          ]
+        },
         {
           "item": "S2",
           "field": "evidence",
           "kind": "criterion",
           "from": [
-            "the LeanIn hotfix release tag and the server package's pin",
-            "loopback client/server conformance including keep-alive, streaming bodies, malformed requests and limits",
-            "the handler and Std.Async compatibility cases",
-            "pinned and shared serving under the explicit listener-driver mode",
-            "a loopback microservice case: a server handler calls an upstream through the same-loop client and returns the result",
-            "the full http-suite and the server package check"
+            "a combined loopback: an ordinary REST route and the SSE route on one server/listener",
+            "the SSE stream flushed and the event headers present",
+            "the REST route unaffected on the same server",
+            "the C3-C11 controls unchanged"
           ],
           "to": [
-            "the LeanIn hotfix release tag and the server package's pin",
-            "the Http core streaming handler contract (live request body reader, response body source, buffered compatibility)",
-            "request CL/TE validation and body consumption tests",
-            "the wire framing tests",
-            "the server package loopback conformance including keep-alive, streaming, malformed requests and limits",
-            "a loopback microservice case: a server handler calls an upstream through the same-loop client and returns the result",
-            "the full http-suite and the server package check"
+            "a combined same-server loopback: an ordinary REST route and the bodyless SSE GET on one listener",
+            "the first event parsed and a REST request completed on another connection before the producer may finish, with bounded failure and no timing assertion",
+            "the SSE head written before the source and each unknown-length piece sent as a complete chunk before the next",
+            "the C3-C11 controls unchanged"
           ]
         },
         {
-          "item": "S2",
+          "item": "W1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the server frame codec checks",
+            "the server handshake cases",
+            "the client checks unchanged"
+          ],
+          "to": [
+            "the server frame codec checks and the server-direction header preflight (mask rejected, unmasked offsets, strict 16-octet keys, singleton checks, subprotocol selection)",
+            "the server handshake cases",
+            "the client checks unchanged",
+            "the #57/#58 h2 paths are not prerequisites"
+          ]
+        },
+        {
+          "item": "W2",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "packages/http-server-leanin"
+          ],
+          "to": [
+            "packages/http-server-leanin",
+            "Http/Server.lean",
+            "tests/server"
+          ]
+        },
+        {
+          "item": "W2",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "a combined loopback: REST + SSE + WebSocket on one server/listener",
+            "the 101 upgrade and bidirectional stream",
+            "the REST and SSE routes unaffected on the same server",
+            "the C3-C11 controls unchanged",
+            "the limits and framing"
+          ],
+          "to": [
+            "the 101 handover contract red/green on the executor-local serve path, with the ordinary API preserved and serveShared/StdHandler/Compat out of the upgrade path",
+            "a distinct typed refusal for a handover that is not 101, and the C6 control that a bare 101 commits no bytes",
+            "the combined live test: a REST response and an SSE event arrive while the WebSocket is open, and WebSocket traffic flows while the SSE is live, with no serial connect-and-close shortcut",
+            "the C3-C11 controls unchanged"
+          ]
+        },
+        {
+          "item": "W2",
           "field": "outcome",
           "kind": "criterion",
-          "from": "After the LeanIn hotfix release publishes, sc-http-lean serves HTTP/1.1 over LeanIn's runtime: a new server package drives Listener and Conn with serve/serveShared under the explicit listener-driver mode, runs handlers from the shared core, preserves the Std.Async compatibility shim, and passes the server conformance tests; the handler context carries the serving carrier loop and a per-loop HTTP client pool, so a handler can call an upstream service on the same loop, with the executor-local serve as the default route.",
-          "to": "After the LeanIn hotfix release publishes, sc-http-lean serves HTTP/1.1 over LeanIn's runtime: the Http core's handler receives a live request body reader and returns a live response body source, with request CL/TE validation and body consumption, while the buffered compatibility handler remains; the server package drives Listener/Conn on a caller-owned withCarrierLoop loop with package-local serve/serveShared wrappers and runOn, the handler context carries that serving loop and a per-loop HTTP client pool, and the server passes keep-alive, streaming, malformed/limits and loopback microservice conformance."
+          "from": "The same server's handler switches the connection to a WebSocket on a 101 for a WebSocket path, alongside the REST and SSE routes on the same bind point.",
+          "to": "The http-server-leanin serve path supports an upgrade-capable handler result that writes the 101 head and passes the exact post-head bytes to a scoped continuation that never re-enters the HTTP loop, so one server/listener hosts ordinary REST routes, SSE responses and WebSocket connections."
+        },
+        {
+          "item": "C1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "packages/transport-curl",
+            "tests/interop",
+            "flake.nix",
+            "AGENTS.md"
+          ],
+          "to": [
+            "packages/transport-curl",
+            "tests/interop",
+            "flake.nix",
+            "AGENTS.md",
+            "README.md"
+          ]
+        },
+        {
+          "item": "C1",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "the empty package removed",
+            "the interop smoke green without curl",
+            "the no-curl scan",
+            "the AGENTS updated"
+          ],
+          "to": [
+            "the h2c smoke using nghttp for status and exact body bytes",
+            "the nginx TLS smoke either h2-only for that listener with a verified CA check, or a verified HTTP/1.1 control without curl; the shared WS/mTLS listeners unchanged",
+            "the no-curl scan",
+            "the README/AGENTS updated"
+          ]
+        },
+        {
+          "item": "C1",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The transport-curl remnant, the interop curl control and the flake curl entry are gone; the interop smoke uses the nghttp control and the docs say so.",
+          "to": "The interop curl control, the flake curl entry and the docs are gone, with a verified non-curl control on the same harness listeners; the tracked transport-curl package was already removed, so the work is the interop and docs, not a package deletion."
         }
       ]
     }
   ],
-  "collector": "dag/leanin-http-server",
-  "base": "c108a87e7beb913f2cb2da4ac68b949c2b25ebea",
+  "collector": "dag/sse-ws",
+  "base": "origin/main",
   "merge": "merge",
   "delivery": "branch",
   "ci": "advisory",
   "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && cd tests/suite && lake build && lake exe http-suite'",
   "interfaces": [
     {
-      "id": "H1CORE",
-      "name": "runtime-neutral HTTP/1.1 and handler core",
+      "id": "SSE",
+      "name": "the text/event-stream codec and client",
       "owner": "S1",
       "surface": [
-        "Http/H1.lean",
-        "Http/Server.lean",
-        "Http/Server/",
-        "Http/Value.lean",
-        "Http/Wire.lean"
+        "Http/Sse.lean",
+        "tests/sse/"
       ]
     },
     {
-      "id": "SRVAPI",
-      "name": "LeanIn HTTP server adapter public API",
-      "owner": "S2",
+      "id": "WSSERVER",
+      "name": "the WebSocket server frames and handshake",
+      "owner": "W1",
       "surface": [
-        "packages/http-server-leanin/"
+        "Http/WebSocket/",
+        "tests/websocket/"
       ]
     }
   ],
   "settlements": [],
   "items": [
     {
-      "id": "S1",
-      "title": "Runtime-neutral HTTP/1.1 server core",
-      "outcome": "The Http library carries the server-side H1 parse and encode, a raw origin-form server RequestHead, the handler interface with an adapter-supplied context, and an arbitrary extension-method representation shared with the client; the client policy handles extension methods, with no LeanIn or Std.Async import.",
+      "id": "L1",
+      "title": "LeanIn.Http independence",
+      "outcome": "The http-server-leanin StdHandler/Compat routes build and behave with no LeanIn.Http imports, direct or transitive; the package carries its compatibility driver locally over the LeanIn runtime/transport APIs, with the shared Http used only for the core routes, and the C10/C11 behavior and assertions preserved; the root README/AGENTS boundary reflects it.",
       "dependsOn": [],
       "ownedPaths": [
-        "Http/H1.lean",
-        "Http/Server.lean",
-        "Http/Server",
-        "Http/Value.lean",
-        "Http/Wire.lean",
-        "Http/Policy",
-        "tests/server",
-        "tests/wire"
+        "packages/http-server-leanin",
+        "README.md",
+        "AGENTS.md"
       ],
-      "overlap": "advisory",
-      "order": 1,
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
-        "the client wire conformance still passes",
-        "server H1 request/response vectors including limits and malformed input",
-        "the handler interface contract, including an adapter-supplied context type",
-        "arbitrary method tokens round-trip through the shared Method representation, and the client retry/idempotence policy handles them exhaustively",
-        "the raw origin-form target is preserved by the server RequestHead and composed by the adapter",
-        "the library import closure contains no LeanIn or Std.Async"
+        "the package build with no LeanIn.Http import in source or the package/check import closure",
+        "the C3-C11 package checks unchanged in outcome, with C10/C11 migrated imports and the assertions intact",
+        "the package-local compatibility behavior (100-continue, 1xx/205, raw reason, peer, failure) preserved",
+        "the root README/AGENTS boundary corrected"
       ],
-      "commit": "http: add the runtime-neutral server core"
+      "commit": "server: make the StdHandler and Compat routes self-contained"
     },
     {
-      "id": "H0",
-      "title": "Adopt the LeanIn runtime hotfix release in the client adapters",
-      "outcome": "After the LeanIn hotfix release publishes, the adapters pin it, the local connect-timer retirement workaround is gone, a write after a released carrier loop reports .closed, the suite and checks use the explicit listener-driver mode, and the full suite passes.",
-      "dependsOn": [
-        "S1"
-      ],
-      "consumes": [
-        "H1CORE"
-      ],
+      "id": "S1",
+      "title": "SSE codec and client",
+      "outcome": "Http.Sse parses and serializes text/event-stream per WHATWG with the reconnection state (lastEventId, retry), and the client delivers events over an incremental loopback response.",
+      "dependsOn": [],
       "ownedPaths": [
-        "packages/transport-leanin/lakefile.lean",
-        "packages/websocket-leanin/lakefile.lean",
-        "packages/transport-leanin/TransportLeanin/Exchange.lean",
-        "packages/transport-leanin/check/",
-        "tests/suite/Main.lean"
+        "Http/Sse.lean",
+        "tests/sse/"
       ],
-      "overlap": "advisory",
-      "order": 2,
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "the LeanIn hotfix release tag and its adoption pin",
-        "a write-after-release test asserting .closed",
-        "the explicit listener-driver mode in the suite and check setup",
-        "the full http-suite green"
+        "the parser/serializer checks for the WHATWG edge cases (one event, multiple data lines, comments, CRLF/LF/CR and split CRLF, BOM, split event, multi-byte UTF-8, invalid UTF-8 replacement, id NUL and empty-id reset, non-numeric retry, id/retry state without dispatch, incomplete EOF not dispatched)",
+        "the serializer round-trip including a payload with newlines",
+        "the client delivering events over Carrier.exchangeStream on a loopback, with no timers or reconnect loop",
+        "no real clock in the scenarios"
       ],
-      "commit": "transport: adopt the LeanIn runtime hotfix"
+      "commit": "http: add the SSE codec and client"
     },
     {
       "id": "S2",
-      "title": "LeanIn HTTP server adapter",
-      "outcome": "After the LeanIn hotfix release publishes, sc-http-lean serves HTTP/1.1 over LeanIn's runtime: the Http core's handler receives a live request body reader and returns a live response body source, with request CL/TE validation and body consumption, while the buffered compatibility handler remains; the server package drives Listener/Conn on a caller-owned withCarrierLoop loop with package-local serve/serveShared wrappers and runOn, the handler context carries that serving loop and a per-loop HTTP client pool, and the server passes keep-alive, streaming, malformed/limits and loopback microservice conformance.",
+      "title": "SSE server route",
+      "outcome": "The http-server-leanin serve route writes an SSE response whose BodySource is flushed piece by piece, with the event-stream headers, on the same server and bind point as the ordinary routes.",
       "dependsOn": [
+        "L1",
         "S1"
       ],
       "consumes": [
-        "H1CORE"
+        "SSE"
       ],
       "ownedPaths": [
         "packages/http-server-leanin/"
       ],
-      "overlap": "advisory",
-      "order": 2,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a combined same-server loopback: an ordinary REST route and the bodyless SSE GET on one listener",
+        "the first event parsed and a REST request completed on another connection before the producer may finish, with bounded failure and no timing assertion",
+        "the SSE head written before the source and each unknown-length piece sent as a complete chunk before the next",
+        "the C3-C11 controls unchanged"
+      ],
+      "commit": "server: write the SSE response"
+    },
+    {
+      "id": "W1",
+      "title": "WebSocket server frames and handshake",
+      "outcome": "Http.WebSocket carries the server direction: the frame codec and the server handshake validation, transport-neutral and checked.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/WebSocket/",
+        "tests/websocket/"
+      ],
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
-        "the LeanIn hotfix release tag and the server package's pin",
-        "the Http core streaming handler contract (live request body reader, response body source, buffered compatibility)",
-        "request CL/TE validation and body consumption tests",
-        "the wire framing tests",
-        "the server package loopback conformance including keep-alive, streaming, malformed requests and limits",
-        "a loopback microservice case: a server handler calls an upstream through the same-loop client and returns the result",
-        "the full http-suite and the server package check"
+        "the server frame codec checks and the server-direction header preflight (mask rejected, unmasked offsets, strict 16-octet keys, singleton checks, subprotocol selection)",
+        "the server handshake cases",
+        "the client checks unchanged",
+        "the #57/#58 h2 paths are not prerequisites"
       ],
-      "commit": "server: serve HTTP/1.1 over LeanIn"
+      "commit": "websocket: add the server frame codec and handshake"
     },
     {
-      "id": "S3",
-      "title": "Document the server home and the LeanIn runtime boundary",
-      "outcome": "README and AGENTS describe the server package, the client/server common core, the hotfix's listener-driver and loop-lifetime rules, the handler-side outbound-call pattern (same loop, per-loop client, no nested loop), and the fact that LeanIn supplies only the runtime and network primitives; the sc-http-lean documents no longer point at LeanIn.Http.",
+      "id": "W2",
+      "title": "WebSocket server adapter",
+      "outcome": "The http-server-leanin serve path supports an upgrade-capable handler result that writes the 101 head and passes the exact post-head bytes to a scoped continuation that never re-enters the HTTP loop, so one server/listener hosts ordinary REST routes, SSE responses and WebSocket connections.",
       "dependsOn": [
-        "S2"
+        "S2",
+        "W1"
       ],
       "consumes": [
-        "SRVAPI"
+        "WSSERVER"
       ],
       "ownedPaths": [
-        "README.md",
-        "AGENTS.md"
+        "packages/http-server-leanin",
+        "Http/Server.lean",
+        "tests/server"
       ],
-      "overlap": "advisory",
-      "order": 4,
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "the 101 handover contract red/green on the executor-local serve path, with the ordinary API preserved and serveShared/StdHandler/Compat out of the upgrade path",
+        "a distinct typed refusal for a handover that is not 101, and the C6 control that a bare 101 commits no bytes",
+        "the combined live test: a REST response and an SSE event arrive while the WebSocket is open, and WebSocket traffic flows while the SSE is live, with no serial connect-and-close shortcut",
+        "the C3-C11 controls unchanged"
+      ],
+      "commit": "server: switch connections to WebSocket on 101"
+    },
+    {
+      "id": "C1",
+      "title": "Remove the curl remnant",
+      "outcome": "The interop curl control, the flake curl entry and the docs are gone, with a verified non-curl control on the same harness listeners; the tracked transport-curl package was already removed, so the work is the interop and docs, not a package deletion.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/transport-curl",
+        "tests/interop",
+        "flake.nix",
+        "AGENTS.md",
+        "README.md"
+      ],
       "profile": "Focused",
       "workflow": "build-first",
       "evidence": [
-        "the server package and its check are documented",
-        "the sc-http-lean LeanIn.Http references are gone",
-        "the client/server common core, the handler-side client pattern and the loop-lifetime rules are stated"
+        "the h2c smoke using nghttp for status and exact body bytes",
+        "the nginx TLS smoke either h2-only for that listener with a verified CA check, or a verified HTTP/1.1 control without curl; the shared WS/mTLS listeners unchanged",
+        "the no-curl scan",
+        "the README/AGENTS updated"
       ],
-      "commit": "docs: record the server in sc-http-lean"
+      "commit": "chore: remove the curl remnant and the interop curl"
     }
   ]
 }
