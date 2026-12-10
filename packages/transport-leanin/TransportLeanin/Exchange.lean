@@ -13,17 +13,20 @@
   failure rather than an HTTP end of input.
 
   Every carrier read runs on the caller's `Controls.hooks` and `Controls.clock`, and its bound is
-  the caller's relative `Controls.readDeadline`, reduced by the absolute deadline's remainder and
-  passed to `LeanIn.Net.Tcp.recv?`, which reads at most 65536 bytes per call. The adapter reads no
-  clock of its own: `Controls.deadlineAt`, when set, is an absolute instant on the caller's clock
-  that caps each read by the time left before it, so a peer that stays inside every per-read bound
-  still fails when the exchange passes that instant. The carrier's own relative wait is measured
-  again on that clock when the carrier starts it, because the read may be dispatched some time
-  after the adapter computed its bound: the wait is floored to whole milliseconds and capped by
-  what is left of the absolute budget, and an instant already reached makes it immediate. A
-  successful carrier read is measured against the same instant again before its bytes are
-  returned: data whose read began before the instant but returned at or after it is reported as
-  the typed deadline instead of being delivered.
+  the caller's relative `Controls.readDeadline`, reduced by the absolute deadline's remainder at
+  that read's start and passed to `LeanIn.Net.Tcp.recv?`, which reads at most 65536 bytes per call.
+  The adapter reads no clock of its own: `Controls.deadlineAt`, when set, is an absolute instant on
+  the caller's clock that caps each read by the time left before it, so a peer that stays inside
+  every per-read bound still fails when the exchange passes that instant. The carrier's own relative
+  wait is measured again on that clock when the carrier starts it, because the read may be
+  dispatched some time after the adapter computed its bound: the wait is floored to whole
+  milliseconds and capped by what is left of the absolute budget, and an instant already reached
+  makes it immediate. A successful carrier read is measured against the same instant again before
+  its bytes are returned: data whose read began before the instant but returned at or after it is
+  reported as the typed deadline instead of being delivered. A carrier that reports itself closed
+  while a bound is pending is resolved as that pending boundary rather than as a read failure: the
+  wait is measured from the read's own start and re-capped by the exact instant on every arm, so it
+  neither restarts the relative bound nor outlasts the instant.
 
   The exchange is pulled: `openStream` returns after the response head, and `Stream.read?` delivers
   body chunks and the trailer section in engine order. Completion yields `none`; a typed failure
@@ -48,6 +51,7 @@
 -/
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Blocking
+import LeanIn.Runtime.Time
 import LeanIn.Task.Error
 import Std.Sync.Mutex
 import Tls
@@ -252,16 +256,91 @@ private def requireBeforeSource (controls : Controls) : EA Unit := do
 
 /-! ## TCP operations -/
 
-/-- One cancelable TCP read under an explicit relative bound. A stop reports `.stopped`; an expired
-bound reports `.deadline`; a raw end reports `.eof`. The carrier consumes nothing when the stop or
-the bound wins. The pinned `recv?` takes only a relative bound and reads at most 65536 bytes, and
-already-buffered data can win its race even when the bound has expired, so a successful read that
-returns bytes re-reads the caller's clock: once the absolute instant is reached the caller receives
-the typed deadline, not the late bytes. The carrier's own wait is measured against that instant
-again when it arms, through `deadlineClock`, so a bound computed before a delayed dispatch cannot
-extend the expiry past the instant. -/
+/-- The whole milliseconds still left of one read's bound, measured from that read's own start on
+the caller's clock. The caller's relative `readDeadline` is measured from the read's start, and the
+absolute `deadlineAt`, when set, caps it at that exact instant, so an earlier sample of the
+deadline can never extend the wait past the instant. The remainder is floored to the carrier's
+whole-millisecond granularity, so the wait is never longer than either boundary; a reading at or
+past a boundary leaves zero. -/
+private def remainingReadBound (controls : Controls)
+    (relative : Option Std.Time.Millisecond.Offset) (start : Nat) : EA Nat := do
+  let now ← liftIO controls.clock.now
+  let elapsed : Int := if start ≤ now then Int.ofNat (now - start) else 0
+  let relativeLeft : Option Int :=
+    relative.map fun configured => configured.toInt * 1000000 - elapsed
+  let deadlineLeft : Option Int :=
+    match controls.deadlineAt with
+    | none => none
+    | some instant => some (if now < instant then Int.ofNat (instant - now) else 0)
+  let left : Int :=
+    match relativeLeft, deadlineLeft with
+    | some bounded, some remaining => if bounded ≤ remaining then bounded else remaining
+    | some bounded, none => bounded
+    | none, some remaining => remaining
+    | none, none => 0
+  pure (if left ≤ 0 then 0 else (left / 1000000).toNat)
+
+/-- Wait out what is left of one read's bound after the carrier closed, and report a stop that
+arrives first. The wait is measured again from the read's start on every arm, so the caller's
+relative bound and the exact absolute instant both keep holding however often a wake re-arms it. A
+wake with no stop set is the typed deadline once no boundary is left, and an unset stop that
+remains gives the closed carrier no outcome of its own to report. -/
+private partial def awaitClosedBound (controls : Controls)
+    (relative : Option Std.Time.Millisecond.Offset) (start : Nat) : EA RawRead := do
+  let remaining ← remainingReadBound controls relative start
+  if remaining = 0 then
+    if ← stopSet controls then pure .stopped else pure .deadline
+  else
+    match ← LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Runtime.withTimeout controls.clock
+          (Std.Time.Millisecond.Offset.ofNat remaining)
+          (LeanIn.Task.Async.await controls.stop)) with
+    | some () => pure .stopped
+    | none =>
+        if ← stopSet controls then pure .stopped
+        else awaitClosedBound controls relative start
+
+/-- Resolve a read whose carrier reported itself closed as the caller's own pending boundary
+instead of a read failure. A read with a bound stays pending until that bound expires, and a stop
+that is already set, or that arrives before the bound, is the cancellation; an absolute deadline
+already reached is the deadline. The bound is measured from the read's start, and a configured
+absolute deadline caps it at that exact instant on every arm, so the early close neither restarts
+the relative bound nor outlasts the instant. An unbounded read has no configured boundary to wait
+through: a stop already set is the cancellation, and an unset stop makes the closed carrier the end
+of input, so the parser validates whatever framing already arrived. -/
+private def awaitClosedRead (controls : Controls) (start : Option Nat) : EA RawRead := do
+  if ← stopSet controls then
+    pure .stopped
+  else
+    match ← deadlineState controls with
+    | .reached => pure .deadline
+    | _ =>
+        match start with
+        | some start => awaitClosedBound controls controls.readDeadline start
+        | none =>
+            -- No bound is configured, so the read has no boundary to wait through: an unset stop
+            -- is not waited on (a carrier loop released between operations leaves a stop that may
+            -- never fire), and the closed carrier ends the input so framing is still validated.
+            pure .eof
+
+/-- One cancelable TCP read under the bound already derived from this read's start, or with no
+bound at all. A stop reports `.stopped`; an expired bound reports `.deadline`; a raw end reports
+`.eof`. The carrier consumes nothing when the stop or the bound wins. The pinned `recv?` takes only
+a relative bound and reads at most 65536 bytes, and already-buffered data can win its race even
+when the bound has expired, so a successful read that returns bytes re-reads the caller's clock:
+once the absolute instant is reached the caller receives the typed deadline, not the late bytes.
+The carrier's own wait is measured against that instant again when it arms, through
+`deadlineClock`, so a bound derived before a delayed dispatch cannot extend the expiry past the
+instant. A carrier that reports itself closed before that bound is not the read's outcome: a
+bounded read stays pending to the bound, and a stop already set or arriving before it is the
+cancellation, so a locally closed carrier cannot cut a bounded read short. `start` is the reading
+the bound was derived from, and the bound a closed read waits through is the caller's relative
+`readDeadline` measured from it and capped by the exact absolute instant again on every arm, so the
+early close neither restarts the relative bound nor outlasts the instant. An unbounded read carries
+no start and has no boundary to wait through: an already-set stop is the cancellation, and an unset
+stop ends the input so the engine still validates the framing it received. -/
 private def readTcpBound (client : LeanIn.Net.Tcp.Client) (controls : Controls)
-    (deadline : Option Std.Time.Millisecond.Offset) : EA RawRead := do
+    (deadline : Option Std.Time.Millisecond.Offset) (start : Option Nat) : EA RawRead := do
   match ← captureNet
       (LeanIn.Net.Tcp.recv? client controls.hooks (deadlineClock controls) controls.stop
         deadline) with
@@ -273,22 +352,30 @@ private def readTcpBound (client : LeanIn.Net.Tcp.Client) (controls : Controls)
   | .ok (some none) => pure .eof
   | .ok none => pure .stopped
   | .error .deadline => pure .deadline
+  | .error .closed => awaitClosedRead controls start
   | .error error => throw (.receiveFailed (netMessage error))
 
 /-- One cancelable TCP read on the caller's hooks and clock. A stop reports `.stopped`; an expired
 read bound or a reached absolute exchange deadline reports `.deadline`; a raw end reports `.eof`.
-The bound is relative and applies to this read alone: it is the caller's `readDeadline` and the
-floored whole-millisecond remainder of the time left before `deadlineAt`, whichever ends sooner. A
-deadline already reached is refused without a carrier read, and a successful read is measured again
-after it returns, so a byte already buffered when the instant passes is reported as the deadline
-rather than delivered. -/
+The read's start is read once, before its carrier bound is derived from it: the relative bound the
+carrier arms and the start a closed carrier measures from are then the same instant, so no earlier
+or later sample can shift the read's own bound against either boundary. That bound is the caller's
+`readDeadline` and the floored whole-millisecond time left before `deadlineAt` at that start,
+whichever ends sooner; an instant already at or before the start is refused without a carrier read.
+A successful read is measured again after it returns, so a byte already buffered when the instant
+passes is reported as the deadline rather than delivered. -/
 private def readTcp (client : LeanIn.Net.Tcp.Client) (controls : Controls) : EA RawRead := do
-  match ← deadlineState controls with
-  | .reached =>
-      if ← stopSet controls then pure .stopped else pure .deadline
-  | .absent => readTcpBound client controls controls.readDeadline
-  | .pending milliseconds =>
-      readTcpBound client controls (some (boundedReadDeadline controls milliseconds))
+  match controls.readDeadline, controls.deadlineAt with
+  | none, none => readTcpBound client controls none none
+  | _, some instant =>
+      let start ← liftIO controls.clock.now
+      if start < instant then
+        readTcpBound client controls
+          (some (boundedReadDeadline controls ((instant - start) / 1000000))) (some start)
+      else if ← stopSet controls then pure .stopped else pure .deadline
+  | some relative, none =>
+      let start ← liftIO controls.clock.now
+      readTcpBound client controls (some relative) (some start)
 
 /-- Send one buffer over the TCP client. -/
 private def writeTcp (client : LeanIn.Net.Tcp.Client) (bytes : ByteArray) :
@@ -300,10 +387,13 @@ private def writeTcp (client : LeanIn.Net.Tcp.Client) (bytes : ByteArray) :
     | .ok () => pure ()
     | .error error => throw (.sendFailed (netMessage error))
 
-/-- Release the TCP client. -/
+/-- Release the TCP client. A carrier that reports itself already closed has nothing left to
+release, so a repeated or racing close is success; every other close failure stays a typed cleanup
+failure. -/
 private def closeTcp (client : LeanIn.Net.Tcp.Client) : EA Unit := do
   match ← captureNet (LeanIn.Net.Tcp.transport.close client) with
   | .ok () => pure ()
+  | .error .closed => pure ()
   | .error error => throw (.cleanupFailed (netMessage error))
 
 /-- A release failure's own text, without its class prefix, so it is reported beside the failure
