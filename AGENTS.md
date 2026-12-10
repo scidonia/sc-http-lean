@@ -410,8 +410,8 @@ packages by path, so it inherits the same pins:
   requests the identity after it has received the request bytes: the write path feeds ciphertext
   without servicing the session's read, so a request arriving before those bytes is not supported,
   may surface the existing `Error.sendFailed` outcome, and no before-data result is claimed.
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.9.2`
-  release tag (`10f532b`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.10.0`
+  release tag (`2279576`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
   `deadline`; the carrier failure mapping keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. `sc_tls` stays at
   `v0.6.0`, which LeanIn `v0.9.2` itself declares, and `lake build LeanIn` builds the umbrella in

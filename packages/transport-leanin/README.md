@@ -10,12 +10,12 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.9.2"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.10.0"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.6.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.9.2` release (`10f532b`), which contains
+check executable needs. LeanIn is the `v0.10.0` release (`2279576`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`. `sc_tls` stays at `v0.6.0`, which LeanIn
 `v0.9.2` itself declares.
 
