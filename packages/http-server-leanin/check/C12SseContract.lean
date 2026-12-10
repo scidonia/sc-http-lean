@@ -1,31 +1,30 @@
 /-
-  C12: the executor-local `serve` route serves an event stream while another connection is
-  served.
+  C12: the pinned `serve` route serves an event stream while another connection is served.
 
-  Actor: a consumer of `http-server-leanin` that owns an executor, a `ServerContext`, and a
-  `LeanIn.Runtime.Listener` bound on `127.0.0.1` inside the caller's `Runtime.withCarrierLoop`
-  continuation, and that runs its client exchanges from a second thread with a carrier loop and
-  an executor of its own.
+  Actor: a consumer of `http-server-leanin` that supplies its own handler context and a
+  `PinnedHandler`, and a repository-local loopback client with a carrier loop and executor of its
+  own.
 
-  Boundary: the public `HttpServerLeanin.serve` route, started with `LeanIn.Runtime.runOn` on the
-  caller-owned loop and executor and serving the caller's already-bound listener. Every exchange
-  is a real loopback TCP exchange; the only doubles are the handler's in-memory bodies and the
-  producer's gate. The client's loop and executor are its own, so the server's single carrier is
-  the only carrier the scenario constrains. No external network, model, or file is used, and the
-  only real-time use is the watchdog's bounded release, which asserts no elapsed-time value.
+  Boundary: the public group-carrier `HttpServerLeanin.serve` route, bound on `127.0.0.1` and
+  running its own carriers. Every exchange is a real loopback TCP exchange; the only doubles are
+  the handler's in-memory bodies and the producer's gate. The client's loop and executor are its
+  own, so the server's single carrier is the only carrier the scenario constrains. No external
+  network, model, or file is used, and the only real-time use is the watchdog's bounded release,
+  which asserts no elapsed-time value.
 
-  Given: one server executor whose carrier capacity is exactly one item, so a route that parks
-  its carrier inside a body-source pull has no second carrier to serve the other connection
-  from. The handler answers `/events` with an unknown-length `Sse.bodySource` that yields the
-  first event immediately, then blocks on a gate until it is released, then yields the second
-  event and ends. It answers `/rest` with a finite body whose status and bytes the assertions
-  name. The client thread has its own one-worker executor, so a request it sends reaches the
-  listener while the server's carrier is parked.
+  Given: one server executor running the route on a single carrier, so a route that parks that
+  carrier inside a body-source pull has no second carrier to serve the other connection from; the
+  route's blocking pool is where the producer's pull may wait instead. The handler answers
+  `/events` with an unknown-length `Sse.bodySource` that yields the first event immediately, then
+  blocks on a gate until it is released, then yields the second event and ends. It answers
+  `/rest` with a finite body whose status and bytes the assertions name. The client has its own
+  one-worker executor and carrier loop, so a request it sends reaches the listener while the
+  event producer is still gated.
 
   When: the client thread opens connection A and sends the event-stream request; it reads with the
   shared incremental response decoder until the head and the first chunk's body have arrived. It
-  confirms the gate is still closed, then opens connection B on the same listener and sends the
-  REST request while the producer is still gated.
+  confirms the gate is still closed, then opens connection B on the same listener, sends the REST
+  request while the producer is still gated, and reads its response to its framed end.
 
   Then:
     Head — the parsed head carries exactly `Content-Type: text/event-stream`,
@@ -65,26 +64,21 @@
   `openReader` returns immediately and its failure is in `BodyReader.next`, so what `C6b` pins is
   the order of the head and a piece
   against that later failure. The clause therefore rests on that limited reading together with
-  the route's own sequential order: `writeResponseStreaming` (`Server.lean:569-649`) writes the
-  encoded head before it opens the body source and pulls it.
+  the route's own sequential order: `writeResponsePinned` (`Server.lean:1055`) sends the encoded
+  head before it opens the body source and pulls it.
 
   Run from the package directory:
     lake build http-server-leanin-c12-check && timeout --kill-after=1s 40s lake exe http-server-leanin-c12-check
 -/
 import Http.H1
 import Http.Server
-import Http.Session.Pool
 import Http.Wire
 import HttpServerLeanin
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Basic
-import LeanIn.Runtime.Clock
-import LeanIn.Runtime.Leaf
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
 import Std.Sync.Mutex
-import TransportLeanin.Config
-import TransportLeanin.Pool
 
 open Http
 open Http.Server
@@ -271,6 +265,14 @@ def parseEvent (bytes : ByteArray) : Except String (String × String × String) 
 
 /-! ## The event source and the served handler -/
 
+/-- Run one plain `IO` action from a pinned step and resume the pinned computation on the
+connection's carrier with its result. The handler builds its producer with ordinary `IO`, so it
+crosses to the shared side and back through the public crossings. -/
+def pinnedIO {α : Type} (action : IO α) : LeanIn.Runtime.Pinned α :=
+  LeanIn.Runtime.Pinned.awaitShared
+    (LeanIn.Runtime.Shared.ofEAsync
+      (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)))
+
 /-- The first event, serialised by the check. The source yields these exact bytes as its first
 piece, so the first-chunk assertion binds to the value the producer was built with, and the
 parsed-event assertion reads the three fields back out of them. -/
@@ -311,10 +313,10 @@ def eventProducer (gate : EventGate) : IO (IO (Option ByteArray)) := do
 source's own reader. The marker is a plain reference written once before the first pull, so it
 neither waits for nor blocks the route. -/
 def handler (gate : EventGate) (opened : IO.Ref Bool) :
-    Http.Server.Handler (HttpServerLeanin.ServerContext 256) :=
+    HttpServerLeanin.PinnedHandler Unit :=
   fun _context request => do
     if request.head.target == "/events" then do
-      let producer ← eventProducer gate
+      let producer ← pinnedIO (eventProducer gate)
       let source := HttpServerLeanin.Sse.bodySource producer
       pure { status := { code := 200 },
              headers := HttpServerLeanin.Sse.headers,
@@ -332,25 +334,6 @@ def eventsRequest : ByteArray :=
 
 def restRequest : ByteArray :=
   "GET /rest HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".toUTF8
-
-/-! ## The wire response -/
-
-/-- The response parsed and completed: the wire body ended exactly where its framing says. -/
-def parseWireResponse (wire : ByteArray) :
-    Except String (Http.Wire.ResponseHead × ByteArray) :=
-  let start := Http.Wire.DecoderState.initialFor .get
-  match Http.Wire.Decoder.step {} start wire with
-  | .error error => .error s!"the served response does not parse: {reprStr error}"
-  | .needMore _ => .error "the served response did not deliver a complete response"
-  | .terminal _ => .error "the served response ended before a status line"
-  | .data body next =>
-    match next.head? with
-    | none => .error "the served response did not deliver a parsed head"
-    | some head =>
-      match Http.Wire.Decoder.endOfInput next with
-      | .terminal _ => .ok (head, body)
-      | .error error => .error s!"the served response body does not complete: {reprStr error}"
-      | _ => .error "the served response body did not reach its terminal state"
 
 /-! ## The loopback client -/
 
@@ -374,16 +357,6 @@ def liftNet {α : Type} (action : LeanIn.Task.EAsync LeanIn.Net.Error α) :
 /-- Run one of this check's `IO` helpers inside the carrier program. -/
 def liftCheck {α : Type} (action : IO α) : LeanIn.Task.EAsync IO.Error α :=
   monadLift action
-
-/-- Read every byte the server sends until the connection ends. -/
-def readToEnd (client : LeanIn.Net.Tcp.Client) : LeanIn.Task.EAsync IO.Error ByteArray := do
-  let mut wire := ByteArray.empty
-  let mut reading := true
-  while reading do
-    match ← LeanIn.Net.Tcp.recv client 65536 with
-    | none => reading := false
-    | some bytes => wire := wire ++ bytes
-  pure wire
 
 /-! ## Incremental response reads
 
@@ -429,74 +402,228 @@ partial def readResponse (client : LeanIn.Net.Tcp.Client) (read : WireRead)
         | .error error =>
             throw (.userError s!"the served response does not parse: {reprStr error}")
 
-/-! ## One served route on a caller-owned loop, and a client on its own thread -/
+/-! ## The pinned route and the client -/
 
-/-- Bind a listener on `127.0.0.1` and serve `handler` through the public `serve` route on the
-caller-owned loop and executor, run the client program on a thread of its own, release the event
-gate on every outcome, then stop the executor and drain the serve task.
+/-- The route's published address, or the outcome of the task that was starting it. The state is
+written once under this lock, so a waiter sees either the address or the terminal outcome. -/
+structure Announce where
+  state : Std.Mutex (Option (Except IO.Error Std.Net.SocketAddress))
+  cv : Std.Condvar
 
-The server side stays where the route contract puts it: the caller's `withCarrierLoop`
-continuation, its one-worker executor, the `ServerContext`, the listener, and `serve`. The client
-program runs on a separate thread with a one-worker executor and a carrier loop of its own, so a
-request it sends reaches the listener while the server's sole carrier is parked inside the
-producer. The two sides meet at one `IO.Promise`: the client thread resolves it with the client
-program's outcome on every path, so a failed run still ends, and the carrier program parks on it
-without blocking, which leaves the server's loop driven while it waits. -/
-def withServedRoute {α : Type} (gate : EventGate)
-    (handler : Http.Server.Handler (HttpServerLeanin.ServerContext 256))
+def Announce.new : IO Announce := do
+  let state ← Std.Mutex.new none
+  let cv ← Std.Condvar.new
+  pure { state := state, cv := cv }
+
+def Announce.publish (announce : Announce) (address : Std.Net.SocketAddress) : IO Unit := do
+  announce.state.atomically do
+    if (← get).isNone then
+      set (some (Except.ok address) : Option (Except IO.Error Std.Net.SocketAddress))
+    announce.cv.notifyAll
+
+/-- Record the route task's terminal outcome when it ends before publishing an address, so a
+waiter cannot block on a route that has already stopped. A published address wins; later outcomes
+leave it untouched. -/
+def Announce.fail (announce : Announce) (error : IO.Error) : IO Unit := do
+  announce.state.atomically do
+    if (← get).isNone then
+      set (some (Except.error error) : Option (Except IO.Error Std.Net.SocketAddress))
+    announce.cv.notifyAll
+
+/-- The message the startup handshake reports when the route task completes successfully without
+publishing an address. -/
+def Announce.earlyCompletionMessage : String :=
+  "the route terminated before publishing its bound address"
+
+def Announce.earlyCompletionError : IO.Error := .userError Announce.earlyCompletionMessage
+
+/-- Observe the route task's own completion and settle the announcement when it stops before
+publishing an address, so the startup wait wakes instead of blocking on a route that has already
+stopped. A published address wins, so a late completion changes nothing. -/
+def Announce.watch (announce : Announce)
+    (server : _root_.Task (Except IO.Error Unit)) : IO Unit := do
+  let _ ← IO.asTask (do
+      match ← IO.wait server with
+      | .ok () =>
+          Announce.fail announce
+            Announce.earlyCompletionError
+      | .error error => Announce.fail announce error)
+    _root_.Task.Priority.dedicated
+  pure ()
+
+/-- Wait for the route's bound address or the exact failure of a route that stopped first. -/
+def Announce.wait (announce : Announce) : IO (Except IO.Error Std.Net.SocketAddress) :=
+  announce.state.atomicallyOnce announce.cv
+    (pred := do return (← get).isSome)
+    (k := do
+      match ← get with
+      | some outcome => return outcome
+      | none =>
+        return (Except.error (.userError "the route startup wait woke without a state")))
+
+
+/-- Serve `handler` through the public group-carrier `serve` route on a fresh single-carrier
+executor, run the client program on a carrier loop and executor of its own against the published
+address, release the event gate on every outcome, and return the client's result once the route
+and the client have both finished. `connections` bounds the route's accepts: the event stream and
+the REST request are its two connections.
+
+The route's carrier is the only server-side carrier, so a route that parks it inside the
+producer cannot serve the REST request. The gate release before waiting for the route is what
+lets a failed client run still drain the parked producer on the failure path. -/
+def withPinnedRoute {α : Type} (gate : EventGate) (connections : Nat)
+    (handler : HttpServerLeanin.PinnedHandler Unit)
     (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  LeanIn.Runtime.withCarrierLoop fun loop => do
-    let listener ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
-    let address ← LeanIn.Runtime.Listener.sockName listener
+  let announce ← Announce.new
+  let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+      let (_carriers, outcome) ←
+        HttpServerLeanin.serve executor () 1 (LeanIn.Runtime.loopback 0) handler
+          (count? := some connections)
+          (announce := fun address _ => Announce.publish announce address)
+      match outcome with
+      | .ok () => pure ()
+      | .error error => throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => pure (Except.error error)
+  | .ok address => do
     let port :=
       match address with
       | .v4 bound => bound.port.toNat
       | .v6 bound => bound.port.toNat
-    let hooks ← LeanIn.Runtime.Hooks.new
-    -- A harness clock reads no wall clock; with the fixed pool instant below and no deadline in
-    -- these exchanges, the pool observes only its own inputs.
-    let hc ← LeanIn.Runtime.HarnessClock.new
-    let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc
-      (LeanIn.Runtime.sharedPush executor)
-    let controls ← TransportLeanin.Controls.withoutStop hooks clock
-    let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
-      { maxIdlePerOrigin := 0, now := pure 0 }
-    let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
-    -- The client program's result, resolved by the client thread on every path.
-    let clientDone ← (IO.Promise.new : IO (IO.Promise (Except IO.Error α)))
-    let clientThread ← IO.asTask (do
-      let outcome ← try
-          let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-          let value ← LeanIn.Runtime.withCarrierLoop fun clientLoop =>
-            LeanIn.Runtime.runOn clientLoop clientExecutor (client port)
-          clientExecutor.stop
-          pure value
+    let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+      let result : Except IO.Error α ← try
+          LeanIn.Runtime.runOn loop clientExecutor (client port)
         catch error =>
           pure (.error error)
-      clientDone.resolve outcome) _root_.Task.Priority.dedicated
-    let program : LeanIn.Task.EAsync IO.Error α := do
-      let serveHandle ← LeanIn.Task.MonadAsync.spawn
-        (HttpServerLeanin.serve context listener handler)
-      let outcome : Except IO.Error α ← try
-          let value ← LeanIn.Runtime.awaitPromiseE hooks clientDone
-          pure (.ok value)
-        catch error =>
+      clientExecutor.stop
+      pure result
+    gate.release
+    match outcome with
+    | .error error =>
+        -- A client-side failure ends the run: the pinned route's own executor is the only thing
+        -- that retires its listener, so stop it and await the route task before returning. The
+        -- route's shutdown outcome is expected here and must not replace the client's error.
+        executor.stop
+        let _ ← IO.wait server
+        let finished ← IO.hasFinished server
+        if finished then do
+          LeanIn.Runtime.Io.stop
           pure (.error error)
-      -- A route that observed a failure may still have a body pull parked on the gate; releasing
-      -- it here is what lets the serve task's drains finish on the failure path too.
-      liftCheck gate.release
-      monadLift executor.stop
-      let _ ← (LeanIn.Task.MonadAwait.await serveHandle : LeanIn.Task.EAsync IO.Error Unit)
-      match outcome with
-      | .ok value => pure value
-      | .error error => throw error
-    let outcome ← LeanIn.Runtime.runOn loop executor program
-    -- The client thread has resolved its promise before the program resumed; joining it surfaces
-    -- its loop and executor teardown rather than leaving it to process exit.
-    match ← (IO.wait clientThread : IO (Except IO.Error Unit)) with
-    | .error error => throw error
-    | .ok () => pure outcome
+        else
+          pure (.error
+            (.userError "the pinned route task had not finished after the client error"))
+    | .ok value =>
+        let served : Except IO.Error Unit ← match ← IO.wait server with
+          | .ok () => pure (.ok ())
+          | .error error => pure (.error error)
+        LeanIn.Runtime.Io.stop
+        match served with
+        | .ok () => pure (.ok value)
+        | .error error => pure (.error error)
+
+/-! ## A client error retires the published route -/
+
+/-- The exact message the sentinel client's error carries. -/
+def clientErrorSentinelMessage : String :=
+  "the client failed before sending a request"
+
+/-- The sentinel is a `userError`; this binds the constructor and its exact message, so a route
+shutdown error or any other client failure is not mistaken for it. -/
+def isClientErrorSentinel (error : IO.Error) : Bool :=
+  match error with
+  | .userError message => message == clientErrorSentinelMessage
+  | _ => false
+
+/-- The response the sentinel check's handler would serve if a request reached it. -/
+def sentinelHandler : HttpServerLeanin.PinnedHandler Unit :=
+  fun _ _ => pure { status := { code := 200 } }
+
+/-- A valid request used only to complete a probe connection the route unexpectedly accepted. -/
+def sentinelDrainRequest : ByteArray :=
+  "GET /cleanup-drain HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".toUTF8
+
+/-- Read a probe connection to its end. -/
+def sentinelReadToEnd (client : LeanIn.Net.Tcp.Client) :
+    LeanIn.Task.EAsync IO.Error ByteArray := do
+  let mut wire := ByteArray.empty
+  let mut reading := true
+  while reading do
+    match ← LeanIn.Net.Tcp.recv client 65536 with
+    | none => reading := false
+    | some bytes => wire := wire ++ bytes
+  pure wire
+
+/-- Complete one valid exchange on a connection that should not have been accepted, so a bounded
+route can finish its remaining accept before the check reports the refusal failure. -/
+def drainSentinelProbe (client : LeanIn.Net.Tcp.Client) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  LeanIn.Net.Tcp.send client sentinelDrainRequest
+  let _ ← sentinelReadToEnd client
+  LeanIn.Net.Tcp.close client
+
+/-- Whether a fresh connection to the announced port is refused with the transport's
+`ECONNREFUSED` cause after the helper returned. A connection that is unexpectedly accepted is
+drained with one valid exchange before the refusal is reported false. -/
+def probeRetired (port : Nat) : IO Bool := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let refused ← LeanIn.Runtime.withCarrierLoop fun loop => do
+    let connected ← LeanIn.Runtime.runOn loop executor
+      (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+    match connected with
+    | .error (.connect message) => pure (message.contains "ECONNREFUSED")
+    | .error _ => pure false
+    | .ok client => do
+        let _ ← LeanIn.Runtime.runOn loop executor (drainSentinelProbe client)
+        pure false
+  executor.stop
+  pure refused
+
+/-- A client error must retire the published route before it reaches the caller: the helper
+releases the event gate first, stops the route's exact executor, awaits its task and asserts the
+task is finished, then returns the sentinel unchanged, and no fresh connection to the announced
+port succeeds afterwards. -/
+def runClientErrorCleanup : IO Bool := do
+  let sentinelLabel :=
+    "cleanup: a client error is returned unchanged after the published route is retired"
+  let refusalLabel :=
+    "cleanup: the published route refuses a new connection after the client error"
+  let gate ← EventGate.new
+  let portRef ← IO.mkRef (none : Option Nat)
+  let client : Nat → LeanIn.Task.EAsync IO.Error Unit := fun port => do
+    monadLift (portRef.set (some port) : IO Unit)
+    -- The announced route accepts this control connection before the client's error, so the
+    -- refusal probe cannot pass merely because the route never became reachable.
+    let control ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+    LeanIn.Net.Tcp.close control
+    throw (.userError clientErrorSentinelMessage)
+  let outcome ← withPinnedRoute gate 2 sentinelHandler client
+  let sentinelOk :=
+    match outcome with
+    | .error error => isClientErrorSentinel error
+    | .ok _ => false
+  if sentinelOk then
+    IO.println s!"PASS {sentinelLabel}"
+  else do
+    reportFailure sentinelLabel
+      (match outcome with
+       | .error error => s!"the helper returned {error}"
+       | .ok _ => "the helper returned a value instead of the client's error")
+  let port? ← portRef.get
+  let refusedOk ← match port? with
+    | some port => probeRetired port
+    | none => pure false
+  if refusedOk then
+    IO.println s!"PASS {refusalLabel}"
+  else do
+    reportFailure refusalLabel
+      (match port? with
+       | some _ => "the announced port still accepted a connection after the helper returned"
+       | none => "the client never observed a published address")
+  pure (sentinelOk && refusedOk)
 
 /-! ## The check's assertions -/
 
@@ -516,12 +643,9 @@ def checkEventStreamHead (read : WireRead) : IO Bool := do
       let cacheOk ← checkSingleHeader
         "C12: the event stream declares Cache-Control: no-cache"
         "cache-control" "no-cache" head.headers
-      let lengthOk ← checkEq
-        "C12: the event stream carries no Content-Length" 0
-        (Http.Wire.headerValues head.headers "content-length").size
       let encodingOk ← checkSingleHeader
         "C12: the event stream is chunked" "transfer-encoding" "chunked" head.headers
-      pure (statusOk && contentTypeOk && cacheOk && lengthOk && encodingOk)
+      pure (statusOk && contentTypeOk && cacheOk && encodingOk)
 
 /-- The bytes the route sent for the first event: exactly one complete chunk frame after the
 head, so the piece left the route as a single chunk and nothing had been written after it. -/
@@ -553,10 +677,7 @@ def checkRestResponse (parsed : Http.Wire.ResponseHead × ByteArray) : IO Bool :
     "C12: the REST response status is the handler's" restResponse.status.code head.status.code
   let bodyOk ← checkEqBytes
     "C12: the REST response body is the handler's" restBody body
-  let lengthOk ← checkSingleHeader
-    "C12: the REST response Content-Length binds to the byte count of the body the handler yields"
-    "content-length" (toString restBody.size) head.headers
-  pure (statusOk && bodyOk && lengthOk)
+  pure (statusOk && bodyOk)
 
 /-! ## The client program -/
 
@@ -620,17 +741,47 @@ def client (gate : EventGate) (opened : IO.Ref Bool) (port : Nat) :
       liftCheck (reportPass
         "C12: the event producer is still blocked when the REST request is sent")
       pure true
-  -- Connection B: a REST request on the same listener while the producer is still gated.
+  -- Connection B: a REST request on the same listener while the producer is still gated. The
+  -- response is read to its framed end: the pinned route may defer a connection's close behind a
+  -- suspended body pull, so completion is the decoded response, not end-of-stream.
   let rest ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
   LeanIn.Net.Tcp.send rest restRequest
-  let restWire ← readToEnd rest
-  let restOk ←
-    match parseWireResponse restWire with
-    | .error detail => do
-        liftCheck (reportFailure "C12: the REST response completes while the event producer is blocked"
-          detail)
+  let restRead ← readResponse rest WireRead.initial
+    (fun read => read.ended || read.state.phase == .complete)
+  let restOk ← liftCheck do
+    match restRead.state.head? with
+    | none => do
+        reportFailure "C12: the REST response completes while the event producer is blocked"
+          "the REST response head was not delivered"
         pure false
-    | .ok parsed => liftCheck (checkRestResponse parsed)
+    | some head => checkRestResponse (head, restRead.body)
+  -- The REST response's Content-Length is the affirmative control for the same field detector
+  -- the event-stream absence assertion uses. It runs first, and the absence is judged only when
+  -- the positive detector found the field it was built to find.
+  let restLengthOk ← liftCheck do
+    match restRead.state.head? with
+    | none => do
+        reportFailure
+          "C12: the REST response Content-Length binds to the byte count of the body the handler yields"
+          "the REST response head was not delivered"
+        pure false
+    | some head =>
+        checkSingleHeader
+          "C12: the REST response Content-Length binds to the byte count of the body the handler yields"
+          "content-length" (toString restBody.size) head.headers
+  let eventLengthOk ← liftCheck do
+    if restLengthOk then
+      match first.state.head? with
+      | none => do
+          reportFailure "C12: the event stream carries no Content-Length"
+            "no response head was decoded"
+          pure false
+      | some head =>
+          checkEq
+            "C12: the event stream carries no Content-Length" 0
+            (Http.Wire.headerValues head.headers "content-length").size
+    else
+      pure false
   let released ← liftCheck gate.isReleased
   let orderingOk ←
     if released then do
@@ -663,7 +814,83 @@ def client (gate : EventGate) (opened : IO.Ref Bool) (port : Nat) :
   LeanIn.Net.Tcp.close sse
   LeanIn.Net.Tcp.close rest
   pure (headOk && firstChunkOk && eventFieldsOk && firstWireOk && openedOk && stillOpenOk
-    && preSendOk && restOk && orderingOk && secondChunkOk && finalWireOk && terminalOk)
+    && preSendOk && restOk && restLengthOk && eventLengthOk && orderingOk && secondChunkOk
+    && finalWireOk && terminalOk)
+
+/-- Deterministic, socket-free checks of the startup handshake: a published address wins over a
+later terminal outcome; a completed route task's failure reaches the waiter exactly; and a
+completed success without an address reports the explicit early-completion failure. -/
+def runStartupHandshake : IO Bool := do
+  let address := LeanIn.Runtime.loopback 12345
+  let publishedAnnounce ← Announce.new
+  Announce.publish publishedAnnounce address
+  Announce.fail publishedAnnounce (.userError "a later terminal outcome")
+  let published ← Announce.wait publishedAnnounce
+  let publishedOk ←
+    match published with
+    | .ok actual =>
+        if actual == address then do
+          IO.println "PASS startup handshake: a published address wins over a later failure"
+          pure true
+        else do
+          reportFailure "startup handshake: a published address wins over a later failure"
+            "wait returned a different address"
+          pure false
+    | .error error => do
+        reportFailure "startup handshake: a published address wins over a later failure"
+          s!"wait returned the error {error}"
+        pure false
+  let routeTask ← IO.asTask (do
+      (throw (.userError "route startup failure") : IO Unit))
+  let _ ← IO.wait routeTask
+  let routeAnnounce ← Announce.new
+  Announce.watch routeAnnounce routeTask
+  let route ← Announce.wait routeAnnounce
+  let routeOk ←
+    match route with
+    | .error (.userError message) =>
+        if message == "route startup failure" then do
+          IO.println "PASS startup handshake: a route task failure reaches the waiter exactly"
+          pure true
+        else do
+          reportFailure "startup handshake: a route task failure reaches the waiter exactly"
+            s!"wait returned the message {reprStr message}"
+          pure false
+    | .error error => do
+        reportFailure "startup handshake: a route task failure reaches the waiter exactly"
+          s!"wait returned {error}"
+        pure false
+    | .ok _ => do
+        reportFailure "startup handshake: a route task failure reaches the waiter exactly"
+          "wait returned an address"
+        pure false
+  let successTask ← IO.asTask (do (pure () : IO Unit))
+  let _ ← IO.wait successTask
+  let successAnnounce ← Announce.new
+  Announce.watch successAnnounce successTask
+  let completed ← Announce.wait successAnnounce
+  let earlyOk ←
+    match completed with
+    | .error (.userError message) =>
+        if message == Announce.earlyCompletionMessage then do
+          IO.println "PASS startup handshake: a completed success without an address reports early completion"
+          pure true
+        else do
+          reportFailure
+            "startup handshake: a completed success without an address reports early completion"
+            s!"wait returned the message {reprStr message}"
+          pure false
+    | .error error => do
+        reportFailure
+          "startup handshake: a completed success without an address reports early completion"
+          s!"wait returned {error}"
+        pure false
+    | .ok _ => do
+        reportFailure
+          "startup handshake: a completed success without an address reports early completion"
+          "wait returned an address"
+        pure false
+  pure (publishedOk && routeOk && earlyOk)
 
 end C12SseContract
 
@@ -674,17 +901,20 @@ def main : IO UInt32 := do
   let opened ← IO.mkRef false
   let _watchdog ← startWatchdog gate
   let ok ←
-    match ← withServedRoute gate (handler gate opened) (client gate opened) with
+    match ← withPinnedRoute gate 2 (handler gate opened) (client gate opened) with
     | .error error => do
         reportFailure "C12: the SSE and REST exchanges complete on the served route"
           s!"the route failed: {error}"
         pure false
     | .ok ok => pure ok
-  if ok then
+  let handshake ← runStartupHandshake
+  let cleanup ← runClientErrorCleanup
+  let passed := ok && handshake && cleanup
+  if passed then
     IO.println "C12 SSE server contract: all assertions passed"
   else
     IO.println "C12 SSE server contract: at least one assertion failed"
   -- The watchdog is still sleeping out its ceiling. It exists to bound a route that parks its
   -- carrier, not to delay a finished run, so the process ends here instead of waiting for it.
   (← IO.getStdout).flush
-  IO.Process.exit (if ok then 0 else 1)
+  IO.Process.exit (if passed then 0 else 1)

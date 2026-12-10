@@ -30,7 +30,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
 | `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS |
-| `packages/http-server-leanin` | LeanIn | HTTP/1.1 server over `LeanIn.Runtime.Listener` and `LeanIn.Runtime.Conn`, with streaming and `Std.Http`-compatibility routes |
+| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`; listener-bound `serveShared`; listener-bound `Std.Http`-compatible `StdHandler`/`Compat` |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
 
@@ -167,7 +167,7 @@ before the head declares its size.
 decoded request-body octets. An over-limit request head receives `431` before the handler runs;
 a declared fixed body over its cap receives `413`. A chunked body over its cap closes without a
 status. An over-limit trailer gets `431` before dispatch on `serveShared`; on streaming `serve`,
-the handler has already dispatched, so the connection closes without a status. Both core routes
+the handler has already dispatched, so the connection closes without a status. The core routes
 close the connection on a request-head refusal: malformed framing is `400`, and `501` applies
 only when a final `chunked` transfer coding follows a coding this server does not implement. A
 list without final `chunked` or with an earlier `chunked` receives `400`. Malformed chunked-body
@@ -193,8 +193,8 @@ generated when the response carries none. `HttpServerLeanin.Compat` is the buffe
 serves a stock `Std.Http.Server.Handler` after reading the whole request body, generates no `Date`,
 and does not consult the stock `onContinue` or `onFailure` hooks. Both compatibility routes run
 that driver over LeanIn's runtime and transport APIs and import no `LeanIn.Http` module; only the
-two core routes above use the shared `Http` parser, framing, and encoder. The
-[package README](packages/http-server-leanin/README.md) documents all four routes, their limits and
+three core routes above use the shared `Http` parser, framing, and encoder. The
+[package README](packages/http-server-leanin/README.md) documents all five routes, their limits and
 their configuration.
 
 ## Using the library
@@ -272,7 +272,8 @@ see `LICENSE` and `NOTICE`.
 ## Further reading
 
 - [http-server-leanin](packages/http-server-leanin/README.md) — the five server routes, request
-  loop and context only for `serveShared`/`StdHandler`/`Compat`), request limits, and the build/checks
+  limits, the caller-owned loop and context only for `serveShared`/`StdHandler`/`Compat`, and
+  the build and checks
 - [transport-std](packages/transport-std/README.md)
 - [transport-leanin](packages/transport-leanin/README.md)
 - [websocket-std](packages/websocket-std/README.md)

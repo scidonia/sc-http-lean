@@ -1,27 +1,26 @@
 /-
-  W2: the executor-local `serveUpgrade` route hands a connection over or refuses it with a typed
-  value.
+  W2: the pinned `serveUpgrade` route hands a connection over or refuses it with a typed value.
 
-  Actor: a consumer of `http-server-leanin` that owns an executor, a `ServerContext`, and a
-  `LeanIn.Runtime.Listener` bound on `127.0.0.1` inside the caller's `Runtime.withCarrierLoop`
-  continuation, and that drives the route with its own loopback clients.
+  Actor: a consumer of `http-server-leanin` that supplies its own handler context and a
+  `PinnedUpgradeHandler`, and a repository-local loopback client with a carrier loop and executor
+  of its own.
 
-  Boundary: the public `HttpServerLeanin.serveUpgrade` route, started with
-  `LeanIn.Runtime.runOn` on the caller-owned loop and executor and serving the caller's
-  already-bound listener. Every exchange is a real loopback TCP exchange; the only doubles are
-  the handlers' fixed in-process responses, their in-memory body sources, and the in-process
+  Boundary: the public group-carrier `HttpServerLeanin.serveUpgrade` route, bound on `127.0.0.1`
+  and running its own carriers. Every exchange is a real loopback TCP exchange; the only doubles
+  are the handlers' fixed in-process responses, their in-memory body sources, and the in-process
   refusal recorder. No internal adapter call is asserted and no external network, model, clock,
   or file is used.
 
-  Given: every scenario builds its own executor, loop, listener, context, handler, and recorder;
-  no scenario depends on another's side effects. The handler's responses are fixed values built
-  where the scenario is built, and the expected refusal and body bytes are derived from those
-  values rather than retyped.
+  Given: every scenario builds its own executor, handler, and recorder; no scenario depends on
+  another's side effects. The handler's responses are fixed values built where the scenario is
+  built, and the expected refusal and body bytes are derived from those values rather than
+  retyped.
 
-  When: each scenario starts `serveUpgrade` on the bound listener and its check-owned loopback
+  When: each scenario starts `serveUpgrade` on the bound address and its check-owned loopback
   client submits its requests to that listener. C1 sends one request whose single write carries
   its head plus an HTTP-like tail; C2 sends a refused handover request and then an ordinary one
-  on the same listener; the entity scenario sends four handover requests on the same listener: one
+  on the same listener, and after its completion probes one final harness connection releases the
+  count-bounded route; the entity scenario sends four handover requests on the same listener: one
   whose fixed framing announces four entity octets and supplies them, an unframed control, one
   whose fixed framing announces zero octets, and one whose chunked framing's raw post-head bytes
   are only the zero-length terminator; the response-framing scenario sends a bodyless 101 handover
@@ -66,16 +65,13 @@
 -/
 import Http.H1
 import Http.Server
-import Http.Session.Pool
 import Http.Wire
 import HttpServerLeanin
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Basic
-import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
-import TransportLeanin.Config
-import TransportLeanin.Pool
+import Std.Sync.Mutex
 
 open Http
 open Http.Server
@@ -84,12 +80,12 @@ namespace W2UpgradeContract
 
 /-! ## C6 — alternate route interface pins
 
-  Only the executor-local route admits a handover. `serveShared`, `StdHandler.serve`, and
+  Only the pinned group-carrier route admits a handover. `serveShared`, `StdHandler.serve`, and
   `Compat.serve` take handler forms that cannot construct a `Handover`, so the exclusion is a
   property of the public signatures rather than of a wire exchange: no request an alternate route
   serves can ask it to leave HTTP dispatch. Each ascription spells out the route's complete public
-  telescope — the implicit `cap`, `Compat`'s state type and its typeclass, the caller's context and
-  listener, the handler form, the options parameter with its default, and the returned effect —
+  telescope — the implicit `cap`, the executor, the caller's context, the carrier count and the
+  address, the handler form, the startup options with their defaults, and the returned effect —
   and fails to elaborate if a parameter is widened to an upgrade-capable handler or the telescope
   is reordered. The anonymous handler forms are expanded in the ascription rather than named
   through an abbreviation — the request handler function types of `serveUpgrade`, `serve`, and
@@ -102,22 +98,34 @@ namespace W2UpgradeContract
   and telescope establishes the same for its expanded form. This is a compile-time interface check;
   it asserts no served behavior and observes no wire exchange.
 
-  Each pin names the route with `@` and spells the defaulted options binder as the definition
-  elaborates it, `optParam … {}`: a bare route ascription has its defaulted options argument filled
-  in by the elaborator, which would silently leave that binder out of the pinned type, while `@`
-  keeps the route's own telescope and the `optParam` binder carries the definition's default. -/
+  Each pin names the route with `@` and spells every defaulted option binder as the definition
+  elaborates it, `optParam … <default>`: a bare route ascription has its defaulted arguments filled
+  in by the elaborator, which would silently leave those binders out of the pinned type, while `@`
+  keeps the route's own telescope and every `optParam` binder carries the definition's default. -/
 
 #check (@HttpServerLeanin.serveUpgrade :
-  {cap : Nat} → HttpServerLeanin.ServerContext cap → LeanIn.Runtime.Listener →
-    (HttpServerLeanin.ServerContext cap → Http.Server.Request →
-      IO (Http.Server.HandlerResult (HttpServerLeanin.UpgradeChannel cap))) →
+  {cap : Nat} → {Context : Type} → LeanIn.Runtime.Executor cap → Context → Nat →
+    Std.Net.SocketAddress →
+    (Context → HttpServerLeanin.PinnedRequest →
+      LeanIn.Runtime.Pinned
+        (HttpServerLeanin.PinnedHandlerResult (HttpServerLeanin.UpgradeChannel cap))) →
     (HttpServerLeanin.HandoverRefusal → IO Unit) →
-    optParam HttpServerLeanin.RequestLimits {} → LeanIn.Task.EAsync IO.Error Unit)
+    optParam HttpServerLeanin.RequestLimits {} →
+    optParam (Option Nat) none → optParam Bool false →
+    optParam (Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
+      (fun _ _ => pure ()) →
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
 
 #check (@HttpServerLeanin.serve :
-  {cap : Nat} → HttpServerLeanin.ServerContext cap → LeanIn.Runtime.Listener →
-    (HttpServerLeanin.ServerContext cap → Http.Server.Request → IO Http.Server.Response) →
-    optParam HttpServerLeanin.RequestLimits {} → LeanIn.Task.EAsync IO.Error Unit)
+  {cap : Nat} → {Context : Type} → LeanIn.Runtime.Executor cap → Context → Nat →
+    Std.Net.SocketAddress →
+    (Context → HttpServerLeanin.PinnedRequest →
+      LeanIn.Runtime.Pinned Http.Server.Response) →
+    optParam HttpServerLeanin.RequestLimits {} →
+    optParam (Option Nat) none → optParam Bool false →
+    optParam (Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
+      (fun _ _ => pure ()) →
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
 
 #check (@HttpServerLeanin.serveShared :
   {cap : Nat} → HttpServerLeanin.ServerContext cap → LeanIn.Runtime.Listener →
@@ -282,64 +290,246 @@ def exchange (port : Nat) (request : ByteArray) : LeanIn.Task.EAsync IO.Error By
 
 /-! ## One served upgrade route on a caller-owned loop -/
 
-/-- The handle this check's `serveUpgrade` task is started with: the public task handle whose
-`cell` the C2 scenario probes for the route's survival. -/
-abbrev ServeHandle := LeanIn.Task.Task (Except IO.Error Unit)
+/-- The route's published address, or the outcome of the task that was starting it. The state is
+written once under this lock, so a waiter sees either the address or the terminal outcome. -/
+structure Announce where
+  state : Std.Mutex (Option (Except IO.Error Std.Net.SocketAddress))
+  cv : Std.Condvar
 
-/-- Whether the serve task is still unresolved. `Join.value?` reads the public cell without
-awaiting it, so the probe neither parks the client nor changes the route. -/
-def checkServeStillRunning (label : String) (value : Option (Except IO.Error Unit)) : IO Bool :=
-  match value with
-  | none => do
-    IO.println s!"PASS {label}"
-    pure true
-  | some _ => do
+def Announce.new : IO Announce := do
+  let state ← Std.Mutex.new none
+  let cv ← Std.Condvar.new
+  pure { state := state, cv := cv }
+
+def Announce.publish (announce : Announce) (address : Std.Net.SocketAddress) : IO Unit := do
+  announce.state.atomically do
+    if (← get).isNone then
+      set (some (Except.ok address) : Option (Except IO.Error Std.Net.SocketAddress))
+    announce.cv.notifyAll
+
+/-- Record the route task's terminal outcome when it ends before publishing an address, so a
+waiter cannot block on a route that has already stopped. A published address wins; later outcomes
+leave it untouched. -/
+def Announce.fail (announce : Announce) (error : IO.Error) : IO Unit := do
+  announce.state.atomically do
+    if (← get).isNone then
+      set (some (Except.error error) : Option (Except IO.Error Std.Net.SocketAddress))
+    announce.cv.notifyAll
+
+/-- The message the startup handshake reports when the route task completes successfully without
+publishing an address. -/
+def Announce.earlyCompletionMessage : String :=
+  "the route terminated before publishing its bound address"
+
+def Announce.earlyCompletionError : IO.Error := .userError Announce.earlyCompletionMessage
+
+/-- Observe the route task's own completion and settle the announcement when it stops before
+publishing an address, so the startup wait wakes instead of blocking on a route that has already
+stopped. A published address wins, so a late completion changes nothing. -/
+def Announce.watch (announce : Announce)
+    (server : _root_.Task (Except IO.Error Unit)) : IO Unit := do
+  let _ ← IO.asTask (do
+      match ← IO.wait server with
+      | .ok () =>
+          Announce.fail announce
+            Announce.earlyCompletionError
+      | .error error => Announce.fail announce error)
+    _root_.Task.Priority.dedicated
+  pure ()
+
+/-- Wait for the route's bound address or the exact failure of a route that stopped first. -/
+def Announce.wait (announce : Announce) : IO (Except IO.Error Std.Net.SocketAddress) :=
+  announce.state.atomicallyOnce announce.cv
+    (pred := do return (← get).isSome)
+    (k := do
+      match ← get with
+      | some outcome => return outcome
+      | none =>
+        return (Except.error (.userError "the route startup wait woke without a state")))
+
+
+/-- The serving task's public type: the completion probe reads this task's own state with
+`IO.hasFinished`, so it observes the route rather than a side channel the wrapper writes. -/
+abbrev RunProbe := _root_.Task (Except IO.Error Unit)
+
+/-- Whether the serve task is still unresolved. -/
+def checkServeStillRunning (label : String) (completed : Bool) : IO Bool :=
+  if completed then do
     reportFailure label "the serve task had already completed"
     pure false
+  else do
+    IO.println s!"PASS {label}"
+    pure true
 
-/-- Bind a listener on `127.0.0.1` and serve `handler` through the public `serveUpgrade` route on
-the caller-owned loop and executor, run the client program against that listener, then stop the
-executor and drain the serve task. The listener, context, pool, and serve task all live inside
-the `withCarrierLoop` continuation. The client program receives the bound port and the public
-serve task handle, and is the boundary action. -/
-def withServedUpgradeRoute {α : Type}
-    (handler : Http.Server.UpgradeHandler (HttpServerLeanin.ServerContext 256)
+/-- Whether the serve task has completed after the count-bounded route drained its accepts. -/
+def checkServeCompleted (label : String) (completed : Bool) : IO Bool :=
+  if completed then do
+    IO.println s!"PASS {label}"
+    pure true
+  else do
+    reportFailure label "the serve task had not completed after the count-bounded drain"
+    pure false
+
+/-- Serve `handler` through the public group-carrier `serveUpgrade` route on a fresh executor, run
+the client program on a carrier loop and executor of its own against the published address, and
+return the client's result once the route and the client have both finished. `connections` bounds
+the route's accepts, so every check-owned connection counts once; the client receives the serving
+task itself, which is what the completion probes read. -/
+def withPinnedUpgradeRoute {α : Type} (connections : Nat)
+    (handler : HttpServerLeanin.PinnedUpgradeHandler Unit
       (HttpServerLeanin.UpgradeChannel 256))
     (onRefusal : HttpServerLeanin.HandoverRefusal → IO Unit)
-    (client : Nat → ServeHandle → LeanIn.Task.EAsync IO.Error α) :
+    (client : Nat → RunProbe → LeanIn.Task.EAsync IO.Error α) :
     IO (Except IO.Error α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  LeanIn.Runtime.withCarrierLoop fun loop => do
-    let listener ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
-    let address ← LeanIn.Runtime.Listener.sockName listener
+  let announce ← Announce.new
+  let server : RunProbe ← IO.asTask (do
+      let (_carriers, outcome) ←
+        HttpServerLeanin.serveUpgrade executor () 1 (LeanIn.Runtime.loopback 0) handler
+          onRefusal (count? := some connections)
+          (announce := fun address _ => Announce.publish announce address)
+      match outcome with
+      | .ok () => pure ()
+      | .error error => throw error)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => pure (Except.error error)
+  | .ok address => do
     let port :=
       match address with
       | .v4 bound => bound.port.toNat
       | .v6 bound => bound.port.toNat
-    let hooks ← LeanIn.Runtime.Hooks.new
-    -- A harness clock reads no wall clock; with the fixed pool instant below and no deadline in
-    -- these exchanges, every run observes only its own inputs.
-    let hc ← LeanIn.Runtime.HarnessClock.new
-    let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc
-      (LeanIn.Runtime.sharedPush executor)
-    let controls ← TransportLeanin.Controls.withoutStop hooks clock
-    let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
-      { maxIdlePerOrigin := 0, now := pure 0 }
-    let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
-    let program : LeanIn.Task.EAsync IO.Error α := do
-      let serveHandle ← LeanIn.Task.MonadAsync.spawn
-        (HttpServerLeanin.serveUpgrade context listener handler onRefusal)
-      let outcome : Except IO.Error α ← try
-          let value ← client port serveHandle
-          pure (.ok value)
+    let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+      let result : Except IO.Error α ← try
+          LeanIn.Runtime.runOn loop clientExecutor (client port server)
         catch error =>
           pure (.error error)
-      monadLift executor.stop
-      let _ ← (LeanIn.Task.MonadAwait.await serveHandle : LeanIn.Task.EAsync IO.Error Unit)
-      match outcome with
-      | .ok value => pure value
-      | .error error => throw error
-    LeanIn.Runtime.runOn loop executor program
+      clientExecutor.stop
+      pure result
+    match outcome with
+    | .error error =>
+        -- A client-side failure ends the run: the pinned route's own executor is the only thing
+        -- that retires its listener, so stop it and await the route task before returning. The
+        -- route's shutdown outcome is expected here and must not replace the client's error.
+        executor.stop
+        let _ ← IO.wait server
+        let finished ← IO.hasFinished server
+        if finished then do
+          LeanIn.Runtime.Io.stop
+          pure (Except.error error)
+        else
+          pure (Except.error
+            (.userError "the pinned route task had not finished after the client error"))
+    | .ok value =>
+        let served : Except IO.Error Unit ← match ← IO.wait server with
+          | .ok () => pure (.ok ())
+          | .error error => pure (.error error)
+        LeanIn.Runtime.Io.stop
+        match served with
+        | .ok () => pure (Except.ok value)
+        | .error error => pure (Except.error error)
+
+/-! ## A client error retires the published route -/
+
+/-- The exact message the sentinel client's error carries. -/
+def clientErrorSentinelMessage : String :=
+  "the client failed before sending a request"
+
+/-- The sentinel is a `userError`; this binds the constructor and its exact message, so a route
+shutdown error or any other client failure is not mistaken for it. -/
+def isClientErrorSentinel (error : IO.Error) : Bool :=
+  match error with
+  | .userError message => message == clientErrorSentinelMessage
+  | _ => false
+
+/-- The ordinary response the sentinel check's handler would serve if a request reached it. -/
+def sentinelHandler : HttpServerLeanin.PinnedUpgradeHandler Unit
+    (HttpServerLeanin.UpgradeChannel 256) :=
+  fun _ _ => pure (.response { status := { code := 200 } })
+
+/-- A valid request used only to complete a probe connection the route unexpectedly accepted. -/
+def sentinelDrainRequest : ByteArray :=
+  "GET /cleanup-drain HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".toUTF8
+
+/-- Read a probe connection to its end. -/
+def sentinelReadToEnd (client : LeanIn.Net.Tcp.Client) :
+    LeanIn.Task.EAsync IO.Error ByteArray := do
+  let mut wire := ByteArray.empty
+  let mut reading := true
+  while reading do
+    match ← LeanIn.Net.Tcp.recv client 65536 with
+    | none => reading := false
+    | some bytes => wire := wire ++ bytes
+  pure wire
+
+/-- Complete one valid exchange on a connection that should not have been accepted, so a bounded
+route can finish its remaining accept before the check reports the refusal failure. -/
+def drainSentinelProbe (client : LeanIn.Net.Tcp.Client) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  LeanIn.Net.Tcp.send client sentinelDrainRequest
+  let _ ← sentinelReadToEnd client
+  LeanIn.Net.Tcp.close client
+
+/-- Whether a fresh connection to the announced port is refused with the transport's
+`ECONNREFUSED` cause after the helper returned. A connection that is unexpectedly accepted is
+drained with one valid exchange before the refusal is reported false. -/
+def probeRetired (port : Nat) : IO Bool := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let refused ← LeanIn.Runtime.withCarrierLoop fun loop => do
+    let connected ← LeanIn.Runtime.runOn loop executor
+      (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+    match connected with
+    | .error (.connect message) => pure (message.contains "ECONNREFUSED")
+    | .error _ => pure false
+    | .ok client => do
+        let _ ← LeanIn.Runtime.runOn loop executor (drainSentinelProbe client)
+        pure false
+  executor.stop
+  pure refused
+
+/-- A client error must retire the published route before it reaches the caller: the helper stops
+the route's exact executor, awaits its task and asserts the task is finished, then returns the
+sentinel unchanged, and no fresh connection to the announced port succeeds afterwards. -/
+def runClientErrorCleanup : IO Bool := do
+  let sentinelLabel :=
+    "cleanup: a client error is returned unchanged after the published route is retired"
+  let refusalLabel :=
+    "cleanup: the published route refuses a new connection after the client error"
+  let portRef ← IO.mkRef (none : Option Nat)
+  let client : Nat → RunProbe → LeanIn.Task.EAsync IO.Error Unit := fun port _ => do
+    monadLift (portRef.set (some port) : IO Unit)
+    -- The announced route accepts this control connection before the client's error, so the
+    -- refusal probe cannot pass merely because the route never became reachable.
+    let control ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+    LeanIn.Net.Tcp.close control
+    throw (.userError clientErrorSentinelMessage)
+  let outcome ←
+    withPinnedUpgradeRoute 2 sentinelHandler (fun _ => pure ()) client
+  let sentinelOk :=
+    match outcome with
+    | .error error => isClientErrorSentinel error
+    | .ok _ => false
+  if sentinelOk then
+    IO.println s!"PASS {sentinelLabel}"
+  else do
+    reportFailure sentinelLabel
+      (match outcome with
+       | .error error => s!"the helper returned {error}"
+       | .ok _ => "the helper returned a value instead of the client's error")
+  let port? ← portRef.get
+  let refusedOk ← match port? with
+    | some port => probeRetired port
+    | none => pure false
+  if refusedOk then
+    IO.println s!"PASS {refusalLabel}"
+  else do
+    reportFailure refusalLabel
+      (match port? with
+       | some _ => "the announced port still accepted a connection after the helper returned"
+       | none => "the client never observed a published address")
+  pure (sentinelOk && refusedOk)
 
 /-! ## C1 — the continuation owns the exact bytes already read past the request head -/
 
@@ -355,19 +545,19 @@ def c1Request : ByteArray :=
 
 /-- The handler's handover: a bodyless 101 whose continuation sends only the initials it is
 given, so the bytes on the wire after the 101 head are exactly the bytes the route handed over. -/
-def c1Handler : Http.Server.UpgradeHandler (HttpServerLeanin.ServerContext 256)
+def c1Handler : HttpServerLeanin.PinnedUpgradeHandler Unit
     (HttpServerLeanin.UpgradeChannel 256) :=
   fun _context _request =>
     pure (.handover
       { response := { status := { code := 101 } }
         continuation := fun initial channel => channel.send initial })
 
-def c1Client (port : Nat) (_serveHandle : ServeHandle) :
+def c1Client (port : Nat) (_server : RunProbe) :
     LeanIn.Task.EAsync IO.Error ByteArray :=
   exchange port c1Request
 
 def runC1 : IO Bool := do
-  match ← withServedUpgradeRoute c1Handler (fun _ => pure ()) c1Client with
+  match ← withPinnedUpgradeRoute 1 c1Handler (fun _ => pure ()) c1Client with
   | .error error => do
     reportFailure "C1: the handover exchange completes on the served route"
       s!"the route failed: {error}"
@@ -404,7 +594,7 @@ def c2Request (target : String) : ByteArray :=
 
 /-- `/refuse` asks to hand over under a non-101 status; `/ordinary` is the ordinary response on
 the same listener that proves the route is still serving. -/
-def c2Handler : Http.Server.UpgradeHandler (HttpServerLeanin.ServerContext 256)
+def c2Handler : HttpServerLeanin.PinnedUpgradeHandler Unit
     (HttpServerLeanin.UpgradeChannel 256) :=
   fun _context request =>
     if request.head.target == c2RefuseTarget then
@@ -417,35 +607,50 @@ def c2Handler : Http.Server.UpgradeHandler (HttpServerLeanin.ServerContext 256)
     else
       pure (.response { status := { code := 404 } })
 
-/-- What the two exchanges and the two public task probes observed. `followUpSent` is false when
-the first probe found the serve task already complete: the second exchange is then deliberately
-not attempted, because no task is left accepting on the listener. -/
+/-- A final harness connection that consumes the count-bounded route's last accept after the
+completion probes. It is not one of the scenario's asserted exchanges; it exists so the bounded
+route can return once the C2 assertions have been observed. -/
+def c2DrainTarget : String := "/drain"
+
+def c2DrainRequest : ByteArray :=
+  ("GET " ++ c2DrainTarget
+    ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").toUTF8
+
+/-- The two asserted exchanges, the three route-completion probes, and the final harness
+connection that releases the route once probing is done. -/
 structure C2Run where
   refuseWire : ByteArray
   ordinaryWire : ByteArray
-  taskAtEof : Option (Except IO.Error Unit)
-  taskAfterOrdinary : Option (Except IO.Error Unit)
+  completedAtEof : Bool
+  completedAfterOrdinary : Bool
+  /-- The direct probe's observation after the count-bounded drain: the same serve task has
+  completed once the route's accepts are exhausted. -/
+  completedAfterDrain : Bool
   followUpSent : Bool
 
-def c2Client (port : Nat) (serveHandle : ServeHandle) :
+def c2Client (port : Nat) (server : RunProbe) :
     LeanIn.Task.EAsync IO.Error C2Run := do
   let refuseWire ← exchange port (c2Request c2RefuseTarget)
-  let taskAtEof ← monadLift (LeanIn.Task.Join.value? serveHandle.cell)
-  if taskAtEof.isSome then
+  let completedAtEof ← monadLift (IO.hasFinished server : IO Bool)
+  if completedAtEof then
     pure { refuseWire := refuseWire, ordinaryWire := ByteArray.empty
-           taskAtEof := taskAtEof, taskAfterOrdinary := taskAtEof, followUpSent := false }
+           completedAtEof := completedAtEof, completedAfterOrdinary := completedAtEof
+           completedAfterDrain := false, followUpSent := false }
   else do
     let ordinaryWire ← exchange port (c2Request c2OrdinaryTarget)
-    let taskAfterOrdinary ← monadLift (LeanIn.Task.Join.value? serveHandle.cell)
+    let completedAfterOrdinary ← monadLift (IO.hasFinished server : IO Bool)
+    let _ ← exchange port c2DrainRequest
+    let _ ← monadLift (IO.wait server : IO (Except IO.Error Unit))
+    let completedAfterDrain ← monadLift (IO.hasFinished server : IO Bool)
     pure { refuseWire := refuseWire, ordinaryWire := ordinaryWire
-           taskAtEof := taskAtEof, taskAfterOrdinary := taskAfterOrdinary
-           followUpSent := true }
+           completedAtEof := completedAtEof, completedAfterOrdinary := completedAfterOrdinary
+           completedAfterDrain := completedAfterDrain, followUpSent := true }
 
 def runC2 : IO Bool := do
   let recorded ← IO.mkRef (#[] : Array HttpServerLeanin.HandoverRefusal)
   let onRefusal : HttpServerLeanin.HandoverRefusal → IO Unit :=
     fun refusal => recorded.modify fun seen => seen.push refusal
-  match ← withServedUpgradeRoute c2Handler onRefusal c2Client with
+  match ← withPinnedUpgradeRoute 3 c2Handler onRefusal c2Client with
   | .error error => do
     reportFailure "C2: the refusal and the ordinary follow-up complete on the served route"
       s!"the route failed: {error}"
@@ -467,7 +672,7 @@ def runC2 : IO Bool := do
     if !run.followUpSent then do
       let atEofOk ← checkServeStillRunning
         "C2: the serving task is still running after the refusal closed its connection"
-        run.taskAtEof
+        run.completedAtEof
       reportFailure "C2: the ordinary follow-up runs on the still-serving listener"
         "the serve task had already completed after the refusal; the follow-up was not sent"
       -- No ordinary wire was sent, so the detector has nothing to affirm and the refused wire is
@@ -499,11 +704,15 @@ def runC2 : IO Bool := do
           c2OrdinaryBody parsed.body
         let atEofOk ← checkServeStillRunning
           "C2: the serving task is still running after the refusal closed its connection"
-          run.taskAtEof
+          run.completedAtEof
         let afterOk ← checkServeStillRunning
           "C2: the serving task is still running after the parsed ordinary response"
-          run.taskAfterOrdinary
-        pure (callbackOk && presentOk && absentOk && statusOk && bodyOk && atEofOk && afterOk)
+          run.completedAfterOrdinary
+        let drainOk ← checkServeCompleted
+          "C2: the serving task completes after the count-bounded drain"
+          run.completedAfterDrain
+        pure (callbackOk && presentOk && absentOk && statusOk && bodyOk && atEofOk && afterOk
+          && drainOk)
 
 /-! ## Entity framing — no HTTP entity octets become protocol input -/
 
@@ -543,7 +752,7 @@ def entityChunkedRequest : ByteArray :=
 
 /-- Every target asks to hand over under a bodyless 101; the request's framing alone must decide
 whether the route admits the handover. -/
-def entityHandler : Http.Server.UpgradeHandler (HttpServerLeanin.ServerContext 256)
+def entityHandler : HttpServerLeanin.PinnedUpgradeHandler Unit
     (HttpServerLeanin.UpgradeChannel 256) :=
   fun _context request =>
     if request.head.target == entityTarget
@@ -570,7 +779,7 @@ structure EntityRun where
   chunkedRefusals : Array HttpServerLeanin.HandoverRefusal
 
 def entityClient (recorded : IO.Ref (Array HttpServerLeanin.HandoverRefusal))
-    (port : Nat) (_serveHandle : ServeHandle) :
+    (port : Nat) (_server : RunProbe) :
     LeanIn.Task.EAsync IO.Error EntityRun := do
   let fixedWire ← exchange port entityRequest
   let fixedRefusals ← monadLift (recorded.get : IO (Array HttpServerLeanin.HandoverRefusal))
@@ -621,7 +830,7 @@ def runEntity : IO Bool := do
   let recorded ← IO.mkRef (#[] : Array HttpServerLeanin.HandoverRefusal)
   let onRefusal : HttpServerLeanin.HandoverRefusal → IO Unit :=
     fun refusal => recorded.modify fun seen => seen.push refusal
-  match ← withServedUpgradeRoute entityHandler onRefusal (entityClient recorded) with
+  match ← withPinnedUpgradeRoute 4 entityHandler onRefusal (entityClient recorded) with
   | .error error => do
     reportFailure "entity: the four handover exchanges complete on the served route"
       s!"the route failed: {error}"
@@ -706,7 +915,7 @@ def c8OrdinaryRequest : ByteArray :=
 
 /-- Every handover target asks for a bodyless 101 whose fields are that target's own; the ordinary
 target answers with the finite body the final exchange parses. -/
-def c8Handler : Http.Server.UpgradeHandler (HttpServerLeanin.ServerContext 256)
+def c8Handler : HttpServerLeanin.PinnedUpgradeHandler Unit
     (HttpServerLeanin.UpgradeChannel 256) :=
   fun _context request =>
     let target := request.head.target
@@ -787,7 +996,7 @@ structure C8Run where
   ordinaryRefusals : Array HttpServerLeanin.HandoverRefusal
 
 def c8Client (recorded : IO.Ref (Array HttpServerLeanin.HandoverRefusal))
-    (port : Nat) (_serveHandle : ServeHandle) :
+    (port : Nat) (_server : RunProbe) :
     LeanIn.Task.EAsync IO.Error C8Run := do
   let validWire ← exchange port (c8UpgradeRequest c8ValidTarget)
   let validRefusals ← monadLift (recorded.get : IO (Array HttpServerLeanin.HandoverRefusal))
@@ -811,7 +1020,7 @@ def runC8 : IO Bool := do
   let recorded ← IO.mkRef (#[] : Array HttpServerLeanin.HandoverRefusal)
   let onRefusal : HttpServerLeanin.HandoverRefusal → IO Unit :=
     fun refusal => recorded.modify fun seen => seen.push refusal
-  match ← withServedUpgradeRoute c8Handler onRefusal (c8Client recorded) with
+  match ← withPinnedUpgradeRoute 4 c8Handler onRefusal (c8Client recorded) with
   | .error error => do
     reportFailure "C8: the four exchanges complete on the served route"
       s!"the route failed: {error}"
@@ -863,6 +1072,81 @@ def runC8 : IO Bool := do
         && mixedAbsentOk && mixedRefusalOk
         && ordinaryPresentOk && ordinaryOk && ordinaryRefusalOk)
 
+/-- Deterministic, socket-free checks of the startup handshake: a published address wins over a
+later terminal outcome; a completed route task's failure reaches the waiter exactly; and a
+completed success without an address reports the explicit early-completion failure. -/
+def runStartupHandshake : IO Bool := do
+  let address := LeanIn.Runtime.loopback 12345
+  let publishedAnnounce ← Announce.new
+  Announce.publish publishedAnnounce address
+  Announce.fail publishedAnnounce (.userError "a later terminal outcome")
+  let published ← Announce.wait publishedAnnounce
+  let publishedOk ←
+    match published with
+    | .ok actual =>
+        if actual == address then do
+          IO.println "PASS startup handshake: a published address wins over a later failure"
+          pure true
+        else do
+          reportFailure "startup handshake: a published address wins over a later failure"
+            "wait returned a different address"
+          pure false
+    | .error error => do
+        reportFailure "startup handshake: a published address wins over a later failure"
+          s!"wait returned the error {error}"
+        pure false
+  let routeTask ← IO.asTask (do
+      (throw (.userError "route startup failure") : IO Unit))
+  let _ ← IO.wait routeTask
+  let routeAnnounce ← Announce.new
+  Announce.watch routeAnnounce routeTask
+  let route ← Announce.wait routeAnnounce
+  let routeOk ←
+    match route with
+    | .error (.userError message) =>
+        if message == "route startup failure" then do
+          IO.println "PASS startup handshake: a route task failure reaches the waiter exactly"
+          pure true
+        else do
+          reportFailure "startup handshake: a route task failure reaches the waiter exactly"
+            s!"wait returned the message {reprStr message}"
+          pure false
+    | .error error => do
+        reportFailure "startup handshake: a route task failure reaches the waiter exactly"
+          s!"wait returned {error}"
+        pure false
+    | .ok _ => do
+        reportFailure "startup handshake: a route task failure reaches the waiter exactly"
+          "wait returned an address"
+        pure false
+  let successTask ← IO.asTask (do (pure () : IO Unit))
+  let _ ← IO.wait successTask
+  let successAnnounce ← Announce.new
+  Announce.watch successAnnounce successTask
+  let completed ← Announce.wait successAnnounce
+  let earlyOk ←
+    match completed with
+    | .error (.userError message) =>
+        if message == Announce.earlyCompletionMessage then do
+          IO.println "PASS startup handshake: a completed success without an address reports early completion"
+          pure true
+        else do
+          reportFailure
+            "startup handshake: a completed success without an address reports early completion"
+            s!"wait returned the message {reprStr message}"
+          pure false
+    | .error error => do
+        reportFailure
+          "startup handshake: a completed success without an address reports early completion"
+          s!"wait returned {error}"
+        pure false
+    | .ok _ => do
+        reportFailure
+          "startup handshake: a completed success without an address reports early completion"
+          "wait returned an address"
+        pure false
+  pure (publishedOk && routeOk && earlyOk)
+
 end W2UpgradeContract
 
 open W2UpgradeContract
@@ -872,7 +1156,9 @@ def main : IO UInt32 := do
   let c2 ← runC2
   let entity ← runEntity
   let c8 ← runC8
-  if c1 && c2 && entity && c8 then do
+  let handshake ← runStartupHandshake
+  let cleanup ← runClientErrorCleanup
+  if c1 && c2 && entity && c8 && handshake && cleanup then do
     IO.println "W2 upgrade contract: all assertions passed"
     pure 0
   else do

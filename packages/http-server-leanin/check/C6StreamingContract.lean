@@ -1,21 +1,22 @@
 /-
-  C6: the executor-local `serve` route streams live request and response bodies.
+  C6: the pinned `serve` route streams live request and response bodies.
 
-  Actor: a consumer of `http-server-leanin` that owns an executor, a `ServerContext`, and a
-  `LeanIn.Runtime.Listener` bound on `127.0.0.1` inside the caller's `Runtime.withCarrierLoop`
-  continuation.
+  Actor: a consumer of `http-server-leanin` that supplies its own handler context and a
+  `PinnedHandler`, and a repository-local loopback client.
 
-  Boundary: the public `HttpServerLeanin.serve` route, started with `LeanIn.Runtime.runOn` on the
-  caller-owned loop and executor and serving the caller's already-bound listener. Every exchange
-  is a real loopback TCP exchange; no internal adapter call is asserted and no external network,
-  model, clock, or file is used.
+  Boundary: the public group-carrier `HttpServerLeanin.serve` route bound on `127.0.0.1`, with
+  the route's own carriers serving every accepted connection. Every exchange is a real loopback
+  TCP exchange; no internal adapter call is asserted and no external network, model, clock, or
+  file is used.
 
-  Given: every scenario builds its own executor, loop, listener, context, and pool; the handler's
-  in-memory readers and sources are the only doubles. A scenario that expects its connection to
-  end carries an explicit request that requires or forces that end: C6c sends the close directive
-  the response must repeat, and the remaining cases end on a truncated request, a failed
-  response source, or invalid response framing. Successful connection reuse is not this
-  contract's subject.
+  Given: every route run starts on a fresh executor and binds its own listener, with the
+  handler's in-memory readers and sources as the only doubles. An exchange the route refuses ends
+  that bounded run, so a run that carries such an exchange serves its valid controls first and
+  places the refused exchange last; the two informational statuses are refused in separate runs,
+  each with its own 200 control. A scenario that expects its connection to end carries an
+  explicit request that requires or forces that end: C6c sends the close directive the response
+  must repeat, and the remaining cases end on a truncated request, a failed response source, or
+  invalid response framing. Successful connection reuse is not this contract's subject.
 
   When: the check-owned loopback client sends its request and reads the response until the
   connection ends; C6a additionally shuts down only the client's write side after sending a
@@ -49,16 +50,13 @@
 -/
 import Http.H1
 import Http.Server
-import Http.Session.Pool
 import Http.Wire
 import HttpServerLeanin
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Basic
-import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
-import TransportLeanin.Config
-import TransportLeanin.Pool
+import Std.Sync.Mutex
 
 open Http
 open Http.Server
@@ -252,46 +250,226 @@ def exchange (port : Nat) (request : ByteArray) : LeanIn.Task.EAsync IO.Error By
   LeanIn.Net.Tcp.send client request
   readToEnd client
 
-/-! ## One served route on a caller-owned loop -/
+/-! ## The pinned group-carrier route -/
 
-/-- Bind a listener on `127.0.0.1` and serve `handler` through the public `serve` route on the
-caller-owned loop and executor, run the client program against that listener, then stop the
-executor and drain the serve task. The listener, context, pool, and serve task all live inside
-the `withCarrierLoop` continuation. The client program is the boundary action. -/
-def withServedRoute {α : Type} (handler : Http.Server.Handler (HttpServerLeanin.ServerContext 256))
-    (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
+/-- The route's published address, or the outcome of the task that was starting it. The state is
+written once under this lock, so a waiter sees either the address or the terminal outcome. -/
+structure Announce where
+  state : Std.Mutex (Option (Except IO.Error Std.Net.SocketAddress))
+  cv : Std.Condvar
+
+def Announce.new : IO Announce := do
+  let state ← Std.Mutex.new none
+  let cv ← Std.Condvar.new
+  pure { state := state, cv := cv }
+
+def Announce.publish (announce : Announce) (address : Std.Net.SocketAddress) : IO Unit := do
+  announce.state.atomically do
+    if (← get).isNone then
+      set (some (Except.ok address) : Option (Except IO.Error Std.Net.SocketAddress))
+    announce.cv.notifyAll
+
+/-- Record the route task's terminal outcome when it ends before publishing an address, so a
+waiter cannot block on a route that has already stopped. A published address wins; later outcomes
+leave it untouched. -/
+def Announce.fail (announce : Announce) (error : IO.Error) : IO Unit := do
+  announce.state.atomically do
+    if (← get).isNone then
+      set (some (Except.error error) : Option (Except IO.Error Std.Net.SocketAddress))
+    announce.cv.notifyAll
+
+/-- The message the startup handshake reports when the route task completes successfully without
+publishing an address. -/
+def Announce.earlyCompletionMessage : String :=
+  "the route terminated before publishing its bound address"
+
+def Announce.earlyCompletionError : IO.Error := .userError Announce.earlyCompletionMessage
+
+/-- Observe the route task's own completion and settle the announcement when it stops before
+publishing an address, so the startup wait wakes instead of blocking on a route that has already
+stopped. The outer error is the route's own failure, the inner error is the outcome it returned,
+and a successful completion without an address is the explicit early-completion error. A published
+address wins, so a late completion changes nothing. -/
+def Announce.watch (announce : Announce)
+    (server : _root_.Task (Except IO.Error (Except IO.Error Unit))) : IO Unit := do
+  let _ ← IO.asTask (do
+      match ← IO.wait server with
+      | .ok (.ok ()) =>
+          Announce.fail announce
+            Announce.earlyCompletionError
+      | .ok (.error routeError) => Announce.fail announce routeError
+      | .error error => Announce.fail announce error)
+    _root_.Task.Priority.dedicated
+  pure ()
+
+/-- Wait for the route's bound address or the exact failure of a route that stopped first. -/
+def Announce.wait (announce : Announce) : IO (Except IO.Error Std.Net.SocketAddress) :=
+  announce.state.atomicallyOnce announce.cv
+    (pred := do return (← get).isSome)
+    (k := do
+      match ← get with
+      | some outcome => return outcome
+      | none =>
+        return (Except.error (.userError "the route startup wait woke without a state")))
+
+
+/-- Serve `handler` through the public group-carrier `serve` route on a fresh executor, run the
+client program on a carrier loop and executor of its own against the published address, and
+return the client's result together with the route's own outcome once both have finished.
+`connections` bounds the route's accepts, so every check-owned connection counts once.
+
+The route's inner outcome is returned as a value rather than turned into a helper failure: a
+scenario whose final exchange deliberately makes the route refuse still judges the bytes its
+client observed, and the scenario checks the route outcome its design expects. -/
+def withPinnedRoute {α : Type} (connections : Nat)
+    (handler : HttpServerLeanin.PinnedHandler Unit)
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) :
+    IO (Except IO.Error (α × Except IO.Error Unit)) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  LeanIn.Runtime.withCarrierLoop fun loop => do
-    let listener ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
-    let address ← LeanIn.Runtime.Listener.sockName listener
+  let announce ← Announce.new
+  let server ← IO.asTask (do
+      let (_carriers, outcome) ←
+        HttpServerLeanin.serve executor () 1 (LeanIn.Runtime.loopback 0) handler
+          (count? := some connections)
+          (announce := fun address _ => Announce.publish announce address)
+      pure outcome)
+    _root_.Task.Priority.dedicated
+  Announce.watch announce server
+  match ← Announce.wait announce with
+  | .error error => pure (Except.error error)
+  | .ok address => do
     let port :=
       match address with
       | .v4 bound => bound.port.toNat
       | .v6 bound => bound.port.toNat
-    let hooks ← LeanIn.Runtime.Hooks.new
-    -- A harness clock reads no wall clock; with the fixed pool instant below and no deadline in
-    -- these exchanges, every run observes only its own inputs.
-    let hc ← LeanIn.Runtime.HarnessClock.new
-    let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc
-      (LeanIn.Runtime.sharedPush executor)
-    let controls ← TransportLeanin.Controls.withoutStop hooks clock
-    let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
-      { maxIdlePerOrigin := 0, now := pure 0 }
-    let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
-    let program : LeanIn.Task.EAsync IO.Error α := do
-      let serveHandle ← LeanIn.Task.MonadAsync.spawn
-        (HttpServerLeanin.serve context listener handler)
-      let outcome : Except IO.Error α ← try
-          let value ← client port
-          pure (.ok value)
+    let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let outcome : Except IO.Error α ← LeanIn.Runtime.withCarrierLoop fun loop => do
+      let result : Except IO.Error α ← try
+          LeanIn.Runtime.runOn loop clientExecutor (client port)
         catch error =>
           pure (.error error)
-      monadLift executor.stop
-      let _ ← (LeanIn.Task.MonadAwait.await serveHandle : LeanIn.Task.EAsync IO.Error Unit)
-      match outcome with
-      | .ok value => pure value
-      | .error error => throw error
-    LeanIn.Runtime.runOn loop executor program
+      clientExecutor.stop
+      pure result
+    match outcome with
+    | .error error =>
+        -- A client-side failure ends the run: the pinned route's own executor is the only thing
+        -- that retires its listener, so stop it and await the route task before returning. The
+        -- route's shutdown outcome is expected here and must not replace the client's error.
+        executor.stop
+        let _ ← IO.wait server
+        let finished ← IO.hasFinished server
+        if finished then do
+          LeanIn.Runtime.Io.stop
+          pure (Except.error error)
+        else
+          pure (Except.error
+            (.userError "the pinned route task had not finished after the client error"))
+    | .ok value =>
+        let served : Except IO.Error (Except IO.Error Unit) ← match ← IO.wait server with
+          | .ok outcome => pure (.ok outcome)
+          | .error error => pure (.error error)
+        LeanIn.Runtime.Io.stop
+        match served with
+        | .ok outcome => pure (Except.ok (value, outcome))
+        | .error error => pure (Except.error error)
+
+/-! ## A client error retires the published route -/
+
+/-- The exact message the sentinel client's error carries. -/
+def clientErrorSentinelMessage : String :=
+  "the client failed before sending a request"
+
+/-- The sentinel is a `userError`; this binds the constructor and its exact message, so a route
+shutdown error or any other client failure is not mistaken for it. -/
+def isClientErrorSentinel (error : IO.Error) : Bool :=
+  match error with
+  | .userError message => message == clientErrorSentinelMessage
+  | _ => false
+
+/-- The response the sentinel check's handler would serve if a request reached it. -/
+def sentinelHandler : HttpServerLeanin.PinnedHandler Unit :=
+  fun _ _ => pure { status := { code := 200 } }
+
+/-- A valid request used only to complete a probe connection the route unexpectedly accepted. -/
+def sentinelDrainRequest : ByteArray :=
+  "GET /cleanup-drain HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".toUTF8
+
+/-- Read a probe connection to its end. -/
+def sentinelReadToEnd (client : LeanIn.Net.Tcp.Client) :
+    LeanIn.Task.EAsync IO.Error ByteArray := do
+  let mut wire := ByteArray.empty
+  let mut reading := true
+  while reading do
+    match ← LeanIn.Net.Tcp.recv client 65536 with
+    | none => reading := false
+    | some bytes => wire := wire ++ bytes
+  pure wire
+
+/-- Complete one valid exchange on a connection that should not have been accepted, so a bounded
+route can finish its remaining accept before the check reports the refusal failure. -/
+def drainSentinelProbe (client : LeanIn.Net.Tcp.Client) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  LeanIn.Net.Tcp.send client sentinelDrainRequest
+  let _ ← sentinelReadToEnd client
+  LeanIn.Net.Tcp.close client
+
+/-- Whether a fresh connection to the announced port is refused with the transport's
+`ECONNREFUSED` cause after the helper returned. A connection that is unexpectedly accepted is
+drained with one valid exchange before the refusal is reported false. -/
+def probeRetired (port : Nat) : IO Bool := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let refused ← LeanIn.Runtime.withCarrierLoop fun loop => do
+    let connected ← LeanIn.Runtime.runOn loop executor
+      (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+    match connected with
+    | .error (.connect message) => pure (message.contains "ECONNREFUSED")
+    | .error _ => pure false
+    | .ok client => do
+        let _ ← LeanIn.Runtime.runOn loop executor (drainSentinelProbe client)
+        pure false
+  executor.stop
+  pure refused
+
+/-- A client error must retire the published route before it reaches the caller: the helper stops
+the route's exact executor, awaits its task and asserts the task is finished, then returns the
+sentinel unchanged, and no fresh connection to the announced port succeeds afterwards. -/
+def runClientErrorCleanup : IO Bool := do
+  let sentinelLabel :=
+    "cleanup: a client error is returned unchanged after the published route is retired"
+  let refusalLabel :=
+    "cleanup: the published route refuses a new connection after the client error"
+  let portRef ← IO.mkRef (none : Option Nat)
+  let client : Nat → LeanIn.Task.EAsync IO.Error Unit := fun port => do
+    monadLift (portRef.set (some port) : IO Unit)
+    -- The announced route accepts this control connection before the client's error, so the
+    -- refusal probe cannot pass merely because the route never became reachable.
+    let control ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+    LeanIn.Net.Tcp.close control
+    throw (.userError clientErrorSentinelMessage)
+  let outcome ← withPinnedRoute 2 sentinelHandler client
+  let sentinelOk :=
+    match outcome with
+    | .error error => isClientErrorSentinel error
+    | .ok _ => false
+  if sentinelOk then
+    IO.println s!"PASS {sentinelLabel}"
+  else do
+    reportFailure sentinelLabel
+      (match outcome with
+       | .error error => s!"the helper returned {error}"
+       | .ok _ => "the helper returned a value instead of the client's error")
+  let port? ← portRef.get
+  let refusedOk ← match port? with
+    | some port => probeRetired port
+    | none => pure false
+  if refusedOk then
+    IO.println s!"PASS {refusalLabel}"
+  else do
+    reportFailure refusalLabel
+      (match port? with
+       | some _ => "the announced port still accepted a connection after the helper returned"
+       | none => "the client never observed a published address")
+  pure (sentinelOk && refusedOk)
 
 /-! ## C6a — the live request reader exposes available bytes before a truncated-body error -/
 
@@ -314,7 +492,7 @@ def c6aRequest : ByteArray :=
 
 /-- Pull the live request body, accumulating the pieces the connection actually supplied. Only a
 typed body error selects the 422 branch; a completed body must not. -/
-def c6aHandler : Http.Server.Handler (HttpServerLeanin.ServerContext 256) :=
+def c6aHandler : HttpServerLeanin.PinnedHandler Unit :=
   fun _context request => do
     let mut received := ByteArray.empty
     let mut truncated := false
@@ -339,12 +517,16 @@ def c6aClient (port : Nat) : LeanIn.Task.EAsync IO.Error ByteArray := do
   readToEnd client
 
 def runC6a : IO Bool := do
-  match ← withServedRoute c6aHandler c6aClient with
+  match ← withPinnedRoute 1 c6aHandler c6aClient with
   | .error error => do
     reportFailure "C6a: the truncated request body is answered with status 422"
       s!"the route failed: {error}"
     pure false
-  | .ok wire =>
+  | .ok (_wire, .error error) => do
+    reportFailure "C6a: the truncated request body is answered with status 422"
+      s!"the route failed: {error}"
+    pure false
+  | .ok (wire, .ok ()) =>
     match parseWireResponse wire with
     | .error detail => do
       reportFailure "C6a: the truncated request body is answered with status 422" detail
@@ -395,7 +577,7 @@ def c6bControlResponse : Http.Server.Response :=
   { status := { code := 200 }, body := some (finiteSource c6bControlBody) }
 
 /-- Both named responses are handler results on the same route and run. -/
-def c6bHandler : Http.Server.Handler (HttpServerLeanin.ServerContext 256) :=
+def c6bHandler : HttpServerLeanin.PinnedHandler Unit :=
   fun _context request =>
     if request.head.target == "/c6b-stream" then
       pure c6bStreamResponse
@@ -405,8 +587,10 @@ def c6bHandler : Http.Server.Handler (HttpServerLeanin.ServerContext 256) :=
       pure { status := { code := 404 } }
 
 def c6bClient (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
-  let streamed ← exchange port c6bStreamRequest
+  -- The complete control is served before the stream, because the stream's deliberate source
+  -- failure stops this group from accepting further connections.
   let complete ← exchange port c6bControlRequest
+  let streamed ← exchange port c6bStreamRequest
   pure (streamed, complete)
 
 def checkStreamedBeforeSourceError (wire : ByteArray) : IO Bool := do
@@ -477,15 +661,22 @@ def checkCompleteControl (wire : ByteArray) : IO Bool := do
     pure (statusOk && bodyOk && terminalOk)
 
 def runC6b : IO Bool := do
-  match ← withServedRoute c6bHandler c6bClient with
+  match ← withPinnedRoute 2 c6bHandler c6bClient with
   | .error error => do
     reportFailure "C6b: the source failure follows a served head and piece"
       s!"the route failed: {error}"
     pure false
-  | .ok (streamedWire, controlWire) => do
-    let streamedOk ← checkStreamedBeforeSourceError streamedWire
+  | .ok ((streamedWire, controlWire), route) => do
     let controlOk ← checkCompleteControl controlWire
-    pure (streamedOk && controlOk)
+    let streamedOk ← checkStreamedBeforeSourceError streamedWire
+    let routeOk ←
+      match route with
+      | .error _ => pure true
+      | .ok () => do
+        reportFailure "C6b: the source failure follows a served head and piece"
+          "the route completed without reporting the response source's failure"
+        pure false
+    pure (controlOk && streamedOk && routeOk)
 
 /-! ## C6c — an explicit client close request governs the response close field -/
 
@@ -507,7 +698,7 @@ def c6cResponse : IO Http.Server.Response := do
 
 /-- The handler returns exactly the response the scenario builds for it. -/
 def c6cHandler (response : Http.Server.Response) :
-    Http.Server.Handler (HttpServerLeanin.ServerContext 256) :=
+    HttpServerLeanin.PinnedHandler Unit :=
   fun _context _request => pure response
 
 /-- The one close directive this scenario sends and expects: it constructs the request and is the
@@ -524,12 +715,16 @@ def c6cClient (port : Nat) : LeanIn.Task.EAsync IO.Error ByteArray :=
 def runC6c : IO Bool := do
   let expectedBody ← drainSource c6cBodySource
   let handlerResponse ← c6cResponse
-  match ← withServedRoute (c6cHandler handlerResponse) c6cClient with
+  match ← withPinnedRoute 1 (c6cHandler handlerResponse) c6cClient with
   | .error error => do
     reportFailure "C6c: the close exchange yields one parsed response"
       s!"the route failed: {error}"
     pure false
-  | .ok wire =>
+  | .ok (_wire, .error error) => do
+    reportFailure "C6c: the close exchange yields one parsed response"
+      s!"the route failed: {error}"
+    pure false
+  | .ok (wire, .ok ()) =>
     match parseWireResponse wire with
     | .error detail => do
       reportFailure "C6c: the close exchange yields one parsed response" detail
@@ -570,17 +765,13 @@ def c6dDuplicateRequest : ByteArray :=
   "GET /c6d-duplicate HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".toUTF8
 
 /-- The control handler result, and a result carrying two identical `Content-Length` fields whose
-value matches the finite source's byte count. -/
-def c6dHandler : Http.Server.Handler (HttpServerLeanin.ServerContext 256) :=
+value matches the finite source's byte count. The duplicate field is built before the route
+starts, because a pinned step runs no plain `IO`. -/
+def c6dHandler (duplicate : Http.Header) : HttpServerLeanin.PinnedHandler Unit :=
   fun _context request => do
     if request.head.target == "/c6d-control" then
       pure { status := { code := 200 }, body := some (finiteSource c6dControlBody) }
-    else if request.head.target == "/c6d-duplicate" then do
-      let duplicate ←
-        match Http.Header.of? "Content-Length" (toString c6dDuplicateBody.size) with
-        | .ok header => pure header
-        | .error error =>
-          throw (IO.userError s!"the scenario's Content-Length field is invalid: {reprStr error}")
+    else if request.head.target == "/c6d-duplicate" then
       pure {
         status := { code := 200 },
         headers := #[duplicate, duplicate],
@@ -594,17 +785,29 @@ def c6dClient (port : Nat) : LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray
   pure (control, duplicate)
 
 def runC6d : IO Bool := do
-  match ← withServedRoute c6dHandler c6dClient with
+  let duplicate ←
+    match Http.Header.of? "Content-Length" (toString c6dDuplicateBody.size) with
+    | .ok header => pure header
+    | .error error =>
+      throw (IO.userError s!"the scenario's Content-Length field is invalid: {reprStr error}")
+  match ← withPinnedRoute 2 (c6dHandler duplicate) c6dClient with
   | .error error => do
     reportFailure "C6d: the duplicate Content-Length response is refused before commitment"
       s!"the route failed: {error}"
     pure false
-  | .ok (controlWire, duplicateWire) => do
+  | .ok ((controlWire, duplicateWire), route) => do
     let controlOk ← checkWirePresent
       "C6d: the valid control exchange carries response bytes" controlWire
     let duplicateOk ← checkWireAbsent
       "C6d: the duplicate Content-Length exchange is refused before commitment" duplicateWire
-    pure (controlOk && duplicateOk)
+    let routeOk ←
+      match route with
+      | .error _ => pure true
+      | .ok () => do
+        reportFailure "C6d: the duplicate Content-Length response is refused before commitment"
+          "the route completed without reporting the duplicate Content-Length refusal"
+        pure false
+    pure (controlOk && duplicateOk && routeOk)
 
 /-! ## A 205 response emits no handler content -/
 
@@ -632,21 +835,20 @@ def declaredLengthHeader (length : Nat) : IO Http.Header := do
       throw (IO.userError s!"the scenario's Content-Length field is invalid: {reprStr error}")
 
 /-- The control result carries the marker with its computed length; the 205 results carry the
-same marker source under an absent, zero, and nonzero declared length. -/
-def bodylessHandler : Http.Server.Handler (HttpServerLeanin.ServerContext 256) :=
+same marker source under an absent, zero, and nonzero declared length. The two declared-length
+fields are built before the route starts, because a pinned step runs no plain `IO`. -/
+def bodylessHandler (zero nonzero : Http.Header) : HttpServerLeanin.PinnedHandler Unit :=
   fun _context request => do
     if request.head.target == bodylessControlTarget then
       pure { status := { code := 200 }, body := some (finiteSource bodylessMarker) }
     else if request.head.target == bodylessAbsentTarget then
       pure { status := { code := 205 }, body := some (finiteSource bodylessMarker) }
-    else if request.head.target == bodylessZeroTarget then do
-      let zero ← declaredLengthHeader 0
+    else if request.head.target == bodylessZeroTarget then
       pure {
         status := { code := 205 },
         headers := #[zero],
         body := some (finiteSource bodylessMarker) }
-    else if request.head.target == bodylessNonzeroTarget then do
-      let nonzero ← declaredLengthHeader bodylessMarker.size
+    else if request.head.target == bodylessNonzeroTarget then
       pure {
         status := { code := 205 },
         headers := #[nonzero],
@@ -725,18 +927,27 @@ def checkBodylessResponse (scenario : String) (wire : ByteArray) : IO Bool := do
     pure (statusOk && countOk && valueOk && bodyOk && markerOk)
 
 def runBodylessStatus : IO Bool := do
-  match ← withServedRoute bodylessHandler bodylessClient with
+  let zero ← declaredLengthHeader 0
+  let nonzero ← declaredLengthHeader bodylessMarker.size
+  match ← withPinnedRoute 4 (bodylessHandler zero nonzero) bodylessClient with
   | .error error => do
     reportFailure "205: the four status exchanges complete on the served route"
       s!"the route failed: {error}"
     pure false
-  | .ok (controlWire, absentWire, zeroWire, nonzeroWire) => do
+  | .ok ((controlWire, absentWire, zeroWire, nonzeroWire), route) => do
     let controlOk ← checkBodylessControl controlWire
     let absentOk ← checkBodylessResponse "205 with an absent length" absentWire
     let zeroOk ← checkBodylessResponse "205 with an explicit zero length" zeroWire
     let nonzeroOk ← checkWireAbsent
       "205: a nonzero Content-Length is refused before the response is committed" nonzeroWire
-    pure (controlOk && absentOk && zeroOk && nonzeroOk)
+    let routeOk ←
+      match route with
+      | .error _ => pure true
+      | .ok () => do
+        reportFailure "205: the four status exchanges complete on the served route"
+          "the route completed without reporting the nonzero Content-Length refusal"
+        pure false
+    pure (controlOk && absentOk && zeroOk && nonzeroOk && routeOk)
 
 /-! ## Informational handler results are refused before commitment -/
 
@@ -750,7 +961,7 @@ def informationalControlBody : ByteArray := "informational-control-body".toUTF8
 
 /-- The core handler returns one final response: the control is a normal 200, and the two
 informational results are the statuses whose heads the route must never commit. -/
-def informationalHandler : Http.Server.Handler (HttpServerLeanin.ServerContext 256) :=
+def informationalHandler : HttpServerLeanin.PinnedHandler Unit :=
   fun _context request =>
     if request.head.target == informationalControlTarget then
       pure { status := { code := 200 }, body := some (finiteSource informationalControlBody) }
@@ -761,12 +972,14 @@ def informationalHandler : Http.Server.Handler (HttpServerLeanin.ServerContext 2
     else
       pure { status := { code := 404 } }
 
-def informationalClient (port : Nat) : LeanIn.Task.EAsync IO.Error
-    (ByteArray × ByteArray × ByteArray) := do
+/-- The control and one informational refusal. The informational result stops the group, so the
+control is served first and the refusal is the final exchange; each informational status needs a
+route of its own. -/
+def informationalClient (refusedTarget : String) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
   let control ← exchange port (statusRequest informationalControlTarget)
-  let hundred ← exchange port (statusRequest informationalHundredTarget)
-  let switching ← exchange port (statusRequest informationalSwitchingTarget)
-  pure (control, hundred, switching)
+  let refused ← exchange port (statusRequest refusedTarget)
+  pure (control, refused)
 
 /-- The 200 control confirms the route commits an ordinary response in the same run and through
 the same detector the two informational exchanges are judged by. -/
@@ -783,19 +996,132 @@ def checkInformationalControl (wire : ByteArray) : IO Bool := do
       parsed.statusCode
     pure (presentOk && statusOk)
 
-def runInformationalRefusal : IO Bool := do
-  match ← withServedRoute informationalHandler informationalClient with
+def runInformationalCase (label target : String) : IO Bool := do
+  match ← withPinnedRoute 2 informationalHandler (informationalClient target) with
   | .error error => do
-    reportFailure "informational: the control and refusal exchanges complete on the served route"
-      s!"the route failed: {error}"
+    reportFailure label s!"the control and refusal exchanges did not complete: {error}"
     pure false
-  | .ok (controlWire, hundredWire, switchingWire) => do
+  | .ok ((controlWire, refusedWire), route) => do
     let controlOk ← checkInformationalControl controlWire
-    let hundredOk ← checkWireAbsent
-      "informational: a 100 result commits no response head or bytes" hundredWire
-    let switchingOk ← checkWireAbsent
-      "informational: a 101 result commits no response head or bytes" switchingWire
-    pure (controlOk && hundredOk && switchingOk)
+    let refusedOk ← checkWireAbsent label refusedWire
+    let routeOk ←
+      match route with
+      | .error _ => pure true
+      | .ok () => do
+        reportFailure label
+          "the route completed without reporting the informational status's refusal"
+        pure false
+    pure (controlOk && refusedOk && routeOk)
+
+def runInformationalRefusal : IO Bool := do
+  let hundred ← runInformationalCase
+    "informational: a 100 result commits no response head or bytes"
+    informationalHundredTarget
+  let switching ← runInformationalCase
+    "informational: a 101 result commits no response head or bytes"
+    informationalSwitchingTarget
+  pure (hundred && switching)
+
+/-- Deterministic, socket-free checks of the startup handshake: a published address wins over a
+later terminal outcome; a completed task's outer thrown failure and inner returned route failure
+each reach the waiter exactly; and a completed success without an address reports the explicit
+early-completion failure. -/
+def runStartupHandshake : IO Bool := do
+  let address := LeanIn.Runtime.loopback 12345
+  let publishedAnnounce ← Announce.new
+  Announce.publish publishedAnnounce address
+  Announce.fail publishedAnnounce (.userError "a later terminal outcome")
+  let published ← Announce.wait publishedAnnounce
+  let publishedOk ←
+    match published with
+    | .ok actual =>
+        if actual == address then do
+          IO.println "PASS startup handshake: a published address wins over a later failure"
+          pure true
+        else do
+          reportFailure "startup handshake: a published address wins over a later failure"
+            "wait returned a different address"
+          pure false
+    | .error error => do
+        reportFailure "startup handshake: a published address wins over a later failure"
+          s!"wait returned the error {error}"
+        pure false
+  let outerTask ← IO.asTask (do
+      (throw (.userError "outer startup failure") : IO (Except IO.Error Unit)))
+  let _ ← IO.wait outerTask
+  let outerAnnounce ← Announce.new
+  Announce.watch outerAnnounce outerTask
+  let outer ← Announce.wait outerAnnounce
+  let outerOk ←
+    match outer with
+    | .error (.userError message) =>
+        if message == "outer startup failure" then do
+          IO.println "PASS startup handshake: an outer task failure reaches the waiter exactly"
+          pure true
+        else do
+          reportFailure "startup handshake: an outer task failure reaches the waiter exactly"
+            s!"wait returned the message {reprStr message}"
+          pure false
+    | .error error => do
+        reportFailure "startup handshake: an outer task failure reaches the waiter exactly"
+          s!"wait returned {error}"
+        pure false
+    | .ok _ => do
+        reportFailure "startup handshake: an outer task failure reaches the waiter exactly"
+          "wait returned an address"
+        pure false
+  let innerTask ← IO.asTask (do
+      (pure (.error (.userError "inner route failure")) : IO (Except IO.Error Unit)))
+  let _ ← IO.wait innerTask
+  let innerAnnounce ← Announce.new
+  Announce.watch innerAnnounce innerTask
+  let inner ← Announce.wait innerAnnounce
+  let innerOk ←
+    match inner with
+    | .error (.userError message) =>
+        if message == "inner route failure" then do
+          IO.println "PASS startup handshake: an inner route failure reaches the waiter exactly"
+          pure true
+        else do
+          reportFailure "startup handshake: an inner route failure reaches the waiter exactly"
+            s!"wait returned the message {reprStr message}"
+          pure false
+    | .error error => do
+        reportFailure "startup handshake: an inner route failure reaches the waiter exactly"
+          s!"wait returned {error}"
+        pure false
+    | .ok _ => do
+        reportFailure "startup handshake: an inner route failure reaches the waiter exactly"
+          "wait returned an address"
+        pure false
+  let successTask ← IO.asTask (do
+      (pure (.ok ()) : IO (Except IO.Error Unit)))
+  let _ ← IO.wait successTask
+  let successAnnounce ← Announce.new
+  Announce.watch successAnnounce successTask
+  let completed ← Announce.wait successAnnounce
+  let earlyOk ←
+    match completed with
+    | .error (.userError message) =>
+        if message == Announce.earlyCompletionMessage then do
+          IO.println "PASS startup handshake: a completed success without an address reports early completion"
+          pure true
+        else do
+          reportFailure
+            "startup handshake: a completed success without an address reports early completion"
+            s!"wait returned the message {reprStr message}"
+          pure false
+    | .error error => do
+        reportFailure
+          "startup handshake: a completed success without an address reports early completion"
+          s!"wait returned {error}"
+        pure false
+    | .ok _ => do
+        reportFailure
+          "startup handshake: a completed success without an address reports early completion"
+          "wait returned an address"
+        pure false
+  pure (publishedOk && outerOk && innerOk && earlyOk)
 
 end C6StreamingContract
 
@@ -808,7 +1134,9 @@ def main : IO UInt32 := do
   let d ← runC6d
   let e ← runBodylessStatus
   let f ← runInformationalRefusal
-  if a && b && c && d && e && f then do
+  let handshake ← runStartupHandshake
+  let cleanup ← runClientErrorCleanup
+  if a && b && c && d && e && f && handshake && cleanup then do
     IO.println "C6 streaming contract: all assertions passed"
     pure 0
   else do

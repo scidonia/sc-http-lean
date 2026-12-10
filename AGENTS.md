@@ -200,13 +200,13 @@ Run every command through the flake from the repository root.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
   ```
-- `http-server-leanin` server routes. The build, the C3–C12 route checks, the W2 upgrade and
-  SSE/WebSocket interleaving checks, and the import-closure
-  check run from the package directory; each route check binds `127.0.0.1` and drives the route
-  with a check-owned TCP client, while the import-closure check binds nothing and resolves every
-  package library and check module with `Lean.importModules`. No external network, peer process, or
-  fixture file is involved. `lake` may fetch the pinned LeanIn and `sc_tls` dependencies on first
-  use, so the build is not necessarily offline.
+- `http-server-leanin` server routes. The build, the C3–C12 route checks, the C2 pinned-upgrade
+  contract, the W2 upgrade contract, the SSE/WebSocket interleaving contract, and the
+  import-closure check run from the package directory; each route check binds `127.0.0.1` and
+  drives the route with a check-owned TCP client, while the import-closure check binds nothing and
+  resolves every package library and check module with `Lean.importModules`. No external network,
+  peer process, or fixture file is involved. `lake` may fetch the pinned LeanIn and `sc_tls`
+  dependencies on first use, so the build is not necessarily offline.
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/http-server-leanin &&
@@ -215,15 +215,33 @@ Run every command through the flake from the repository root.
       lake build "http-server-leanin-c$n-check" &&
       lake exe "http-server-leanin-c$n-check" || exit 1
     done &&
+    lake build http-server-leanin-c2-pinned-upgrade-contract &&
+    lake exe http-server-leanin-c2-pinned-upgrade-contract &&
     lake build http-server-leanin-import-closure-check &&
-    lake exe http-server-leanin-import-closure-check'
+    lake exe http-server-leanin-import-closure-check &&
+    for n in w2-upgrade-contract sse-websocket-interleaving-contract; do
+      lake build "http-server-leanin-$n" &&
+      lake exe "http-server-leanin-$n" || exit 1
+    done'
+  ```
+  The `c12` event-stream check runs on its own under an outer `timeout`, because its own
+  ten-second watchdog releases the gated producer and the guard ends a route that stalls outside
+  that watchdog:
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-server-leanin &&
+    lake build http-server-leanin-c12-check &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-c12-check'
   ```
   `c3` covers the pinned `serve` route over the group carriers, `c4` the shared-scheduled
   `serveShared` route over a caller-owned listener and loop, `c5` the same-loop handler call
   through the context's pool, `c6` live request and response bodies, `c7` keep-alive
   and explicit close, `c8` malformed request framing, `c9` the request limits, `c10` the
-  `StdHandler` route, and `c11` the buffered `Compat` route. The import-closure check verifies that
-  no package library or check module reaches a `LeanIn.Http` module.
+  `StdHandler` route, `c11` the buffered `Compat` route, and `c12` the event stream. The C2
+  pinned-upgrade contract covers the pinned `serveUpgrade` handover, and the W2 and
+  SSE/WebSocket interleaving contracts cover its refusal and interleaving behavior. The
+  import-closure check verifies that no package library or check module reaches a `LeanIn.Http`
+  module.
 - `transport-std` base and runtime checks. The runtime check compiles the pinned TLS peer on
   loopback and generates temporary localhost certificates, so `cc` and `openssl` must be on
   `PATH`; it uses no public network. It also drives TLS 1.3 post-handshake authentication
@@ -433,7 +451,7 @@ its own manifest resolves LeanIn at v0.9.2 rather than inheriting the package pi
   requirement remains for the TCP carrier and runtime. The server package's `Std.Http`
   compatibility routes carry a package-local compatibility driver on those runtime and transport
   APIs with the pinned v0.9.2 request parsing, framing, and raw response encoding, and import no
-  `LeanIn.Http` module; the package's two core routes keep using the shared `Http` parser,
+  `LeanIn.Http` module; the package's three core routes keep using the shared `Http` parser,
   framing, and encoder.
 
 ### LeanIn 0.10 follow-ups

@@ -25,12 +25,12 @@ continuation.
 ## Requirements
 
 The package is its own Lake workspace. It requires the root `http` package, the existing LeanIn
-client adapter for its pool and carrier types, and LeanIn directly at the `v0.10.0` release tag:
+client adapter for its pool and carrier types, and LeanIn directly at the `v0.10.1` release tag:
 
 ```lean
 require http from "../.."
 require «transport-leanin» from "../transport-leanin"
-require leanin from git "https://github.com/scidonia/leanin"@"v0.10.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.10.1"
 ```
 
 The manifest records LeanIn at revision `ec6b1f40544c9cc85df16b66decbe06ea97eab35` for the
@@ -195,12 +195,17 @@ claimed.
 ## Build and check
 
 Run the build and the package checks from the repository root through the root dev shell. No check
-target is a default target and none takes arguments. The C3–C11 route checks each bind a listener
-on `127.0.0.1`, drive it with a check-owned TCP client, and exit nonzero after printing their pass
-or fail summary line; the import-closure check binds no listener and instead resolves every
-package library and check module with `Lean.importModules`. No external network, external peer
-process, or fixture file is involved; `lake` may fetch the pinned LeanIn and `sc_tls` dependencies
-on first use, so the build is not necessarily offline.
+target is a default target and none takes arguments. The C3–C12 route checks, the W2 upgrade
+contract, and the C2 pinned-upgrade contract each bind a listener on `127.0.0.1`, drive it with a
+check-owned TCP client, and exit nonzero after printing their pass or fail summary line; the
+SSE/WebSocket interleaving contract binds one `serveUpgrade` listener and drives it the same way;
+the import-closure check binds no listener and instead resolves every package library and check
+module with `Lean.importModules`. No external network, external peer process, or fixture file is
+involved; `lake` may fetch the pinned LeanIn and `sc_tls` dependencies on first use, so the build
+is not necessarily offline.
+
+The C2 pinned-upgrade contract is its own target (`http-server-leanin-c2-pinned-upgrade-contract`),
+not a `c$n-check`, so it gets its own build-and-run line.
 
 ```bash
 nix develop "path:$PWD" -c bash -c '
@@ -210,6 +215,8 @@ nix develop "path:$PWD" -c bash -c '
     lake build "http-server-leanin-c$n-check" &&
     lake exe "http-server-leanin-c$n-check" || exit 1
   done &&
+  lake build http-server-leanin-c2-pinned-upgrade-contract &&
+  lake exe http-server-leanin-c2-pinned-upgrade-contract &&
   lake build http-server-leanin-import-closure-check &&
   lake exe http-server-leanin-import-closure-check &&
   for n in w2-upgrade-contract sse-websocket-interleaving-contract; do
@@ -231,10 +238,11 @@ nix develop "path:$PWD" -c bash -c '
 
 | Target | What it checks |
 | --- | --- |
-| `http-server-leanin-c3-check` | `serve` forwards its handler's status and body source over a caller-owned listener and loop. |
+| `http-server-leanin-c2-pinned-upgrade-contract` | Check-owned contract for the pinned `serveUpgrade` handover: the raw bytes after the parsed head equal the shared tail the client sent, the channel response equals the continuation's sent bytes, a typed refusal emits no wire byte, and the route keeps serving after it. |
+| `http-server-leanin-c3-check` | `serve` forwards its handler's status and body source over the pinned group-carrier route with a caller-owned handler context. |
 | `http-server-leanin-c4-check` | `serveShared` does the same on the shared-scheduled route, including its status and informational-refusal policy. |
-| `http-server-leanin-c5-check` | A served handler calls the context's own pool against a route on the same loop and returns the upstream response. |
-| `http-server-leanin-c6-check` | Live request and response bodies, response framing, and refusal before commitment on the executor-local route. |
+| `http-server-leanin-c5-check` | A `serveShared` handler calls the context's own pool against a route on the same loop and returns the upstream response. |
+| `http-server-leanin-c6-check` | Live request and response bodies, response framing, and refusal before commitment on the pinned `serve` route. |
 | `http-server-leanin-c7-check` | Sequential HTTP/1.1 exchanges on one connection through `serve` and `serveShared`, with an explicit close ending reuse. |
 | `http-server-leanin-c8-check` | `serve` and `serveShared` refuse malformed request framing before dispatch and end the connection after the refusal. |
 | `http-server-leanin-c9-check` | `serve` and `serveShared` apply the caller's head-byte, field-count, fixed-body, chunked-body, and trailer-field caps. |
@@ -242,7 +250,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-c11-check` | The buffered stock-handler route with a `Std.Http.Server.Handler` value. |
 | `http-server-leanin-c12-check` | `serve` writes an event stream: the head fields, chunked framing, one complete chunk per piece and the terminal chunk, and a REST response on another connection while the event producer is still blocked. |
 | `http-server-leanin-import-closure-check` | Every package library and check module resolves without any `LeanIn.Http` module in its compiler-resolved import closure. |
-| `http-server-leanin-w2-upgrade-contract` | Check-owned contract for executor-local handover bytes, refusal paths, and bare-101 behavior. |
+| `http-server-leanin-w2-upgrade-contract` | Check-owned contract for pinned handover bytes, refusal paths, and bare-101 behavior. |
 | `http-server-leanin-sse-websocket-interleaving-contract` | Check-owned integration contract for the W2 SSE/REST/WebSocket interleaving assertions. |
 
 The package keeps its checks; the repository conformance suite does not collect them. The core
