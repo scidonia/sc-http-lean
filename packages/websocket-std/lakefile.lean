@@ -18,7 +18,7 @@ the OpenSSL libraries the pinned TLS bridge and that peer use.
 -/
 
 package «websocket-std» where
-  version := v!"0.15.0"
+  version := v!"0.15.1"
   description := "An RFC 6455 client over the TransportStd HTTP carrier."
   keywords := #["http", "websocket", "std"]
   license := "Apache-2.0"
