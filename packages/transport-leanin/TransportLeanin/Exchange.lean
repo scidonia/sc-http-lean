@@ -6,6 +6,15 @@
   `Engine.start` emits, feed received plaintext bytes to `Engine.step`, and translate the carrier's
   stop and read-bound outcomes into the engine's own `.cancel` and `.deadline` inputs.
 
+  The carrier is a `LeanIn.Net.Tcp.PinnedClient`: its connect pins the handle to the carrier step
+  that ran it, and every read, write and close must run on that owner, because a foreign step is
+  refused before any socket work. This adapter issues every carrier operation on the lane that
+  connected the handle — the exchange's own pump — and callers issue their exchanges through
+  `Runtime.runOn` on the loop and executor they own. One definition, `closePinned`, is the
+  package's only teardown; on LeanIn 0.10 it is the handle's owner-lane close, which is the only
+  teardown the pinned surface offers, so a runtime that later gains a foreign close or cancel
+  changes that definition alone.
+
   The carrier seam is one `Link`: a read reports data, a clean end, a stop, or an expiry; a write
   sends bytes; a close releases the carrier. Plain HTTP reports the TCP client's end as `.eof`.
   TLS reports `.eof` only for `Tls.Session`'s `close_notify` outcome; a raw transport end is
@@ -13,23 +22,17 @@
   failure rather than an HTTP end of input.
 
   Every carrier read runs on the caller's `Controls.hooks` and `Controls.clock`, and its bound is
-  the caller's relative `Controls.readDeadline`, reduced by the absolute deadline's remainder at
-  that read's start and passed to `LeanIn.Net.Tcp.recv?`, which reads at most 65536 bytes per call.
-  The adapter reads no clock of its own: `Controls.deadlineAt`, when set, is an absolute instant on
+  the caller's relative `Controls.readDeadline`, reduced by the absolute deadline's remainder and
+  passed to `LeanIn.Net.Tcp.PinnedClient.recv?`, which reads at most 65536 bytes per call. The
+  adapter reads no clock of its own: `Controls.deadlineAt`, when set, is an absolute instant on
   the caller's clock that caps each read by the time left before it, so a peer that stays inside
-  every per-read bound still fails when the exchange passes that instant. The carrier's own relative
-  wait is measured again on that clock when the carrier starts it, because the read may be
-  dispatched some time after the adapter computed its bound: the wait is floored to whole
+  every per-read bound still fails when the exchange passes that instant. The carrier's own
+  relative wait is measured again on that clock when the carrier starts it, because the read may
+  be dispatched some time after the adapter computed its bound: the wait is floored to whole
   milliseconds and capped by what is left of the absolute budget, and an instant already reached
   makes it immediate. A successful carrier read is measured against the same instant again before
   its bytes are returned: data whose read began before the instant but returned at or after it is
-  reported as the typed deadline instead of being delivered. A carrier that reports itself closed
-  while a bound is pending is resolved as that pending boundary rather than as a read failure: the
-  wait is measured from the read's own start and re-capped by the exact instant on every arm, so it
-  neither restarts the relative bound nor outlasts the instant.
-  An unbounded read, with neither a relative bound nor an absolute deadline, has no boundary to wait
-  through: an already-set stop is the cancellation, and an unset stop makes the closed carrier the
-  end of input, so the engine still validates the framing it received.
+  reported as the typed deadline instead of being delivered.
 
   The exchange is pulled: `openStream` returns after the response head, and `Stream.read?` delivers
   body chunks and the trailer section in engine order. Completion yields `none`; a typed failure
@@ -54,7 +57,6 @@
 -/
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Blocking
-import LeanIn.Runtime.Time
 import LeanIn.Task.Error
 import Std.Sync.Mutex
 import Tls
@@ -259,93 +261,18 @@ private def requireBeforeSource (controls : Controls) : EA Unit := do
 
 /-! ## TCP operations -/
 
-/-- The whole milliseconds still left of one read's bound, measured from that read's own start on
-the caller's clock. The caller's relative `readDeadline` is measured from the read's start, and the
-absolute `deadlineAt`, when set, caps it at that exact instant, so an earlier sample of the
-deadline can never extend the wait past the instant. The remainder is floored to the carrier's
-whole-millisecond granularity, so the wait is never longer than either boundary; a reading at or
-past a boundary leaves zero. -/
-private def remainingReadBound (controls : Controls)
-    (relative : Option Std.Time.Millisecond.Offset) (start : Nat) : EA Nat := do
-  let now ← liftIO controls.clock.now
-  let elapsed : Int := if start ≤ now then Int.ofNat (now - start) else 0
-  let relativeLeft : Option Int :=
-    relative.map fun configured => configured.toInt * 1000000 - elapsed
-  let deadlineLeft : Option Int :=
-    match controls.deadlineAt with
-    | none => none
-    | some instant => some (if now < instant then Int.ofNat (instant - now) else 0)
-  let left : Int :=
-    match relativeLeft, deadlineLeft with
-    | some bounded, some remaining => if bounded ≤ remaining then bounded else remaining
-    | some bounded, none => bounded
-    | none, some remaining => remaining
-    | none, none => 0
-  pure (if left ≤ 0 then 0 else (left / 1000000).toNat)
-
-/-- Wait out what is left of one read's bound after the carrier closed, and report a stop that
-arrives first. The wait is measured again from the read's start on every arm, so the caller's
-relative bound and the exact absolute instant both keep holding however often a wake re-arms it. A
-wake with no stop set is the typed deadline once no boundary is left, and an unset stop that
-remains gives the closed carrier no outcome of its own to report. -/
-private partial def awaitClosedBound (controls : Controls)
-    (relative : Option Std.Time.Millisecond.Offset) (start : Nat) : EA RawRead := do
-  let remaining ← remainingReadBound controls relative start
-  if remaining = 0 then
-    if ← stopSet controls then pure .stopped else pure .deadline
-  else
-    match ← LeanIn.Task.EAsync.ofAsync
-        (LeanIn.Runtime.withTimeout controls.clock
-          (Std.Time.Millisecond.Offset.ofNat remaining)
-          (LeanIn.Task.Async.await controls.stop)) with
-    | some () => pure .stopped
-    | none =>
-        if ← stopSet controls then pure .stopped
-        else awaitClosedBound controls relative start
-
-/-- Resolve a read whose carrier reported itself closed as the caller's own pending boundary
-instead of a read failure. A read with a bound stays pending until that bound expires, and a stop
-that is already set, or that arrives before the bound, is the cancellation; an absolute deadline
-already reached is the deadline. The bound is measured from the read's start, and a configured
-absolute deadline caps it at that exact instant on every arm, so the early close neither restarts
-the relative bound nor outlasts the instant. An unbounded read has no configured boundary to wait
-through: a stop already set is the cancellation, and an unset stop makes the closed carrier the end
-of input, so the parser validates whatever framing already arrived. -/
-private def awaitClosedRead (controls : Controls) (start : Option Nat) : EA RawRead := do
-  if ← stopSet controls then
-    pure .stopped
-  else
-    match ← deadlineState controls with
-    | .reached => pure .deadline
-    | _ =>
-        match start with
-        | some start => awaitClosedBound controls controls.readDeadline start
-        | none =>
-            -- No bound is configured, so the read has no boundary to wait through: an unset stop
-            -- is not waited on (a carrier loop released between operations leaves a stop that may
-            -- never fire), and the closed carrier ends the input so framing is still validated.
-            pure .eof
-
-/-- One cancelable TCP read under the bound already derived from this read's start, or with no
-bound at all. A stop reports `.stopped`; an expired bound reports `.deadline`; a raw end reports
-`.eof`. The carrier consumes nothing when the stop or the bound wins. The pinned `recv?` takes only
-a relative bound and reads at most 65536 bytes, and already-buffered data can win its race even
-when the bound has expired, so a successful read that returns bytes re-reads the caller's clock:
-once the absolute instant is reached the caller receives the typed deadline, not the late bytes.
-The carrier's own wait is measured against that instant again when it arms, through
-`deadlineClock`, so a bound derived before a delayed dispatch cannot extend the expiry past the
-instant. A carrier that reports itself closed before that bound is not the read's outcome: a
-bounded read stays pending to the bound, and a stop already set or arriving before it is the
-cancellation, so a locally closed carrier cannot cut a bounded read short. `start` is the reading
-the bound was derived from, and the bound a closed read waits through is the caller's relative
-`readDeadline` measured from it and capped by the exact absolute instant again on every arm, so the
-early close neither restarts the relative bound nor outlasts the instant. An unbounded read carries
-no start and has no boundary to wait through: an already-set stop is the cancellation, and an unset
-stop ends the input so the engine still validates the framing it received. -/
-private def readTcpBound (client : LeanIn.Net.Tcp.Client) (controls : Controls)
-    (deadline : Option Std.Time.Millisecond.Offset) (start : Option Nat) : EA RawRead := do
+/-- One cancelable TCP read under an explicit relative bound. A stop reports `.stopped`; an expired
+bound reports `.deadline`; a raw end reports `.eof`. The carrier consumes nothing when the stop or
+the bound wins. The pinned `recv?` takes only a relative bound and reads at most 65536 bytes, and
+already-buffered data can win its race even when the bound has expired, so a successful read that
+returns bytes re-reads the caller's clock: once the absolute instant is reached the caller receives
+the typed deadline, not the late bytes. The carrier's own wait is measured against that instant
+again when it arms, through `deadlineClock`, so a bound computed before a delayed dispatch cannot
+extend the expiry past the instant. -/
+private def readTcpBound (client : LeanIn.Net.Tcp.PinnedClient) (controls : Controls)
+    (deadline : Option Std.Time.Millisecond.Offset) : EA RawRead := do
   match ← captureNet
-      (LeanIn.Net.Tcp.recv? client controls.hooks (deadlineClock controls) controls.stop
+      (LeanIn.Net.Tcp.PinnedClient.recv? client controls.hooks (deadlineClock controls) controls.stop
         deadline) with
   | .ok (some (some bytes)) =>
       match ← deadlineState controls with
@@ -355,48 +282,44 @@ private def readTcpBound (client : LeanIn.Net.Tcp.Client) (controls : Controls)
   | .ok (some none) => pure .eof
   | .ok none => pure .stopped
   | .error .deadline => pure .deadline
-  | .error .closed => awaitClosedRead controls start
   | .error error => throw (.receiveFailed (netMessage error))
 
 /-- One cancelable TCP read on the caller's hooks and clock. A stop reports `.stopped`; an expired
 read bound or a reached absolute exchange deadline reports `.deadline`; a raw end reports `.eof`.
-The read's start is read once, before its carrier bound is derived from it: the relative bound the
-carrier arms and the start a closed carrier measures from are then the same instant, so no earlier
-or later sample can shift the read's own bound against either boundary. That bound is the caller's
-`readDeadline` and the floored whole-millisecond time left before `deadlineAt` at that start,
-whichever ends sooner; an instant already at or before the start is refused without a carrier read.
-A successful read is measured again after it returns, so a byte already buffered when the instant
-passes is reported as the deadline rather than delivered. -/
-private def readTcp (client : LeanIn.Net.Tcp.Client) (controls : Controls) : EA RawRead := do
-  match controls.readDeadline, controls.deadlineAt with
-  | none, none => readTcpBound client controls none none
-  | _, some instant =>
-      let start ← liftIO controls.clock.now
-      if start < instant then
-        readTcpBound client controls
-          (some (boundedReadDeadline controls ((instant - start) / 1000000))) (some start)
-      else if ← stopSet controls then pure .stopped else pure .deadline
-  | some relative, none =>
-      let start ← liftIO controls.clock.now
-      readTcpBound client controls (some relative) (some start)
+The bound is relative and applies to this read alone: it is the caller's `readDeadline` and the
+floored whole-millisecond remainder of the time left before `deadlineAt`, whichever ends sooner. A
+deadline already reached is refused without a carrier read, and a successful read is measured again
+after it returns, so a byte already buffered when the instant passes is reported as the deadline
+rather than delivered. -/
+private def readTcp (client : LeanIn.Net.Tcp.PinnedClient) (controls : Controls) : EA RawRead := do
+  match ← deadlineState controls with
+  | .reached =>
+      if ← stopSet controls then pure .stopped else pure .deadline
+  | .absent => readTcpBound client controls controls.readDeadline
+  | .pending milliseconds =>
+      readTcpBound client controls (some (boundedReadDeadline controls milliseconds))
 
-/-- Send one buffer over the TCP client. -/
-private def writeTcp (client : LeanIn.Net.Tcp.Client) (bytes : ByteArray) :
+/-- Send one buffer over the pinned client. -/
+private def writeTcp (client : LeanIn.Net.Tcp.PinnedClient) (bytes : ByteArray) :
     EA Unit := do
   if bytes.isEmpty then
     pure ()
   else
-    match ← captureNet (LeanIn.Net.Tcp.transport.sendAll client #[bytes]) with
+    match ← captureNet (LeanIn.Net.Tcp.PinnedClient.sendAll client #[bytes]) with
     | .ok () => pure ()
     | .error error => throw (.sendFailed (netMessage error))
 
-/-- Release the TCP client. A carrier that reports itself already closed has nothing left to
-release, so a repeated or racing close is success; every other close failure stays a typed cleanup
-failure. -/
-private def closeTcp (client : LeanIn.Net.Tcp.Client) : EA Unit := do
-  match ← captureNet (LeanIn.Net.Tcp.transport.close client) with
+/-- The package's one PinnedClient teardown seam.
+
+LeanIn 0.10's pinned surface has no foreign close and no cancel: its close is owner-only and no
+write is abortable, so the supported teardown is this owner-lane close, and it must be issued on
+the carrier that connected the handle. Every release in this package — a connect that failed or
+missed the absolute deadline, an exchange or stream failure, a takeover, and a pooled carrier's
+close — reaches the handle through this definition, so a runtime that later offers a foreign close
+or cancel changes here and nowhere else. -/
+private def closePinned (client : LeanIn.Net.Tcp.PinnedClient) : EA Unit := do
+  match ← captureNet (LeanIn.Net.Tcp.PinnedClient.close client) with
   | .ok () => pure ()
-  | .error .closed => pure ()
   | .error error => throw (.cleanupFailed (netMessage error))
 
 /-- A release failure's own text, without its class prefix, so it is reported beside the failure
@@ -405,11 +328,11 @@ private def cleanupDetail : Error → String
   | .cleanupFailed detail => detail
   | error => toString error
 
-/-- Release the TCP client, returning the failure as a value instead of raising it, so a caller
+/-- Release the pinned client, returning the failure as a value instead of raising it, so a caller
 that has already failed can report both that failure and this release. -/
-private def tryCloseTcp (client : LeanIn.Net.Tcp.Client) : EA (Option Error) := do
+private def tryClosePinned (client : LeanIn.Net.Tcp.PinnedClient) : EA (Option Error) := do
   try
-    closeTcp client
+    closePinned client
     pure none
   catch error => pure (some error)
 
@@ -418,16 +341,206 @@ reported: the original failure and the release failure are both named. -/
 private def releaseFailure (primary cleanup : Error) : Error :=
   .cleanupFailed s!"{toString primary}; releasing the carrier failed: {cleanupDetail cleanup}"
 
+/-! ## The host connect on the pinned client -/
+
+/-- What one host resolution reported to the connect that started it. -/
+private inductive HostResolution where
+  /-- The resolver answered with these addresses, in the order they should be tried. -/
+  | addresses (records : Array Std.Net.SocketAddress)
+  /-- The resolver refused the lookup; the message is the resolver's own. -/
+  | failed (message : String)
+  /-- This runtime's loop could not run the lookup. -/
+  | local (message : String)
+  /-- The connect's total budget expired before the lookup answered. -/
+  | expired
+
+/-- Resolve the host once through the default resolver. The lookup runs under this computation's
+own cancellation token, so the connect's budget can withdraw it, and the completion is delivered
+on the route the connect's carrier owns. -/
+private def resolveHostStep (host : String) (port : UInt16) :
+    LeanIn.Task.Async HostResolution := do
+  match ← LeanIn.Net.Resolver.default.resolve host port.toNat with
+  | .ok records => pure (.addresses (records.map fun record => record.address))
+  | .error (.failed message) => pure (.failed message)
+  | .error (.local message) => pure (.local message)
+
+/-- Run one participant of the resolution race, keeping an `IO.Error` thrown while its step runs as the
+child's value.
+
+A spawned child settles its handle from its own completion, and a throw that escapes any of its steps skips
+that completion: its `Join` cell is never resolved, so the race's select cannot return and the loser is never
+cancelled. The failure boundary is therefore the item, not the child's first step. Every item the program
+enqueues through its context is guarded: the local `resume`, every `routeAt i` (which `Ctx.rebind` reads at
+the firing worker), the shared `resumeShared`, and each owner-wake route. The guard preserves the item's own
+cancellation field and the context's executor token, worker identity, ambient local state, and routes, so the
+runtime's cancellation and delivery decisions are unchanged.
+
+A throw from the first step calls the EAsync continuation with the original context; a throw from a resumed
+item calls it with the context re-bound at the worker that fired the item. Either way the stock
+`Task.Async.spawn` continuation settles the handle through `Task.settleCompleted`, which keeps completion
+first-wins without setting the child's cancellation flag. The typed resolver outcomes are untouched: they stay
+in the `ok` value, which is the existing channel. -/
+private def settleAsData {α : Type} (program : LeanIn.Task.Async α) :
+    LeanIn.Task.EAsync IO.Error α :=
+  ⟨fun k ctx => do
+    let guardItem (item : LeanIn.Task.Item) : LeanIn.Task.Item :=
+      { item with
+        act := fun worker => do
+          try
+            item.act worker
+          catch error =>
+            k (.error error) (ctx.rebind worker) }
+    let guarded : LeanIn.Task.Ctx :=
+      { ctx with
+        resume := fun item => ctx.resume (guardItem item)
+        routeAt := fun i item => ctx.routeAt i (guardItem item)
+        resumeShared := fun item => ctx.resumeShared (guardItem item)
+        ownerWake := ctx.ownerWake.map fun route => fun i item => route i (guardItem item) }
+    try
+      program.step (fun value ctx' => k (.ok value) ctx') guarded
+    catch error =>
+      k (.error error) ctx⟩
+
+/-- Spawn both participants of the resolution race, race them, and wait for the cancelled loser's handle
+before returning, together with both handles.
+
+The race runs over `Except IO.Error α`, so a child's thrown `IO.Error` is its value and its handle settles:
+`Runtime.race` then cancels the loser through `Runtime.cancel`/`Task.cancelCore`, and only after that
+cancellation is the loser awaited, so the caller returns with both cells settled. The children are
+parameters, so the race can be driven with injected computations; `connectPinnedHost` passes the lookup and
+the live sleep. -/
+private def raceChildren {α : Type} (hooks : LeanIn.Runtime.Hooks) (cancelled : α)
+    (resolution deadline : LeanIn.Task.Async α) :
+    LeanIn.Task.Async (LeanIn.Task.Task (Except IO.Error α) ×
+      LeanIn.Task.Task (Except IO.Error α) × (Nat × Except IO.Error α)) := do
+  let resolutionHandle ← LeanIn.Task.Async.spawn (settleAsData resolution)
+  let deadlineHandle ← LeanIn.Task.Async.spawn (settleAsData deadline)
+  let (winner, outcome) ←
+    LeanIn.Runtime.race hooks (.ok cancelled) resolutionHandle [deadlineHandle]
+  let loser := if winner == 0 then deadlineHandle else resolutionHandle
+  let _ ← LeanIn.Task.Async.await loser
+  pure (resolutionHandle, deadlineHandle, (winner, outcome))
+
+/-- Race the lookup against the connect's deadline and return the winner's outcome.
+
+The winner's outcome is the race's value; the loser's cancellation and settlement are completed by
+`raceChildren` before this returns. -/
+private def raceResolution (hooks : LeanIn.Runtime.Hooks)
+    (resolution deadline : LeanIn.Task.Async HostResolution) :
+    LeanIn.Task.Async (Nat × Except IO.Error HostResolution) := do
+  let (_, _, result) ← raceChildren hooks HostResolution.expired resolution deadline
+  pure result
+
+/-- An `IO` action on the carrier's error channel. The task layer's own lift is for
+`EAsync IO.Error`, so this channel spells it out. -/
+private def liftNetIO {α : Type} (action : IO α) : LeanIn.Task.EAsync LeanIn.Net.Error α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
+
+/-- End a computation with a raw `IO.Error` rather than a typed constructor.
+
+The carrier channel carries `LeanIn.Net.Error`, so a failure from one of the resolution children cannot
+ride it as itself. This throws the error from the step instead: the shared bridge wraps every item of the
+program it drives and publishes the original error to the calling thread, while the owner route raises it on
+the thread that drove the step. -/
+private def throwIO {ε α : Type} (error : IO.Error) : LeanIn.Task.EAsync ε α :=
+  ⟨fun _ _ => throw error⟩
+
+/-- The connect's whole-millisecond total budget, clamped the way the pinned connect clamps the
+per-attempt bound it receives. -/
+private def budgetMilliseconds (timeout : Std.Time.Millisecond.Offset) : Nat :=
+  let requested := timeout.toInt
+  if requested <= 0 then 0 else requested.toNat.min 0xFFFFFFFF
+
+/-- The identity the pinned carrier compares: the executing executor's opaque token and the worker
+index it runs on. Both are read from one context, so neither can be paired with the other's origin,
+and `none` is a step that owns no carrier, which the pinned surface refuses. The token cannot be
+derived from the index, though a caller can write the worker fields, so the pair is scheduling
+metadata rather than a capability and is only ever compared with the identity a step itself
+recorded. -/
+private structure OwnerIdentity where
+  token : LeanIn.Sched.Executor.OwnerToken
+  worker : Nat
+
+/-- The executing step's owner identity, read at that step. -/
+private def stepOwner? : LeanIn.Task.Async (Option OwnerIdentity) :=
+  ⟨fun k ctx =>
+    k (match ctx.executorToken, ctx.worker? with
+      | some token, some worker => some ⟨token, worker⟩
+      | _, _ => none) ctx⟩
+
+/-- Whether `running` is `stored`: the same executor identity and the same worker index. A foreign
+executor's worker `0` and an unbound step both count as foreign. -/
+private def ownerMatches (stored running : Option OwnerIdentity) : Bool :=
+  match stored, running with
+  | some stored, some running =>
+      LeanIn.Sched.Executor.OwnerToken.same stored.token running.token &&
+        stored.worker == running.worker
+  | _, _ => false
+
+/-- Connect to the URL's authority on a `PinnedClient`, preserving the established host connect.
+
+The lookup runs once through the default resolver and is raced against one live total-budget timer
+started before it; a lookup the budget cancels is a deadline, not a caller cancellation. A raw
+`IO.Error` from either racer settles as that child's value, so the race cancels the loser and the
+error is rethrown from this computation's step instead of escaping the worker that ran the child.
+The resolved addresses are then tried in resolver order, each with what is left of that same budget,
+and the address's own connect timer is the pinned connect's: a per-attempt expiry is a deadline,
+a refused attempt moves to the next address, and the last failure is what is reported when none
+connects. The handle's owner is the carrier step that ran this connect, so every later read, write
+and close must come back to that same owner. -/
+private def connectPinnedHost (host : String) (port : UInt16)
+    (timeout : Std.Time.Millisecond.Offset) :
+    LeanIn.Task.EAsync LeanIn.Net.Error (LeanIn.Net.Tcp.PinnedClient × Option OwnerIdentity) := do
+  let hooks ← liftNetIO LeanIn.Runtime.Hooks.new
+  let started ← liftNetIO IO.monoNanosNow
+  let requested := budgetMilliseconds timeout
+  let total := requested * 1000000
+  let lookup := resolveHostStep host port
+  let limit : LeanIn.Task.Async HostResolution := do
+    let _ ← (LeanIn.Runtime.Clock.live hooks).sleep
+      (Std.Time.Millisecond.Offset.ofNat requested)
+    pure HostResolution.expired
+  let (winner, outcome) ←
+    LeanIn.Task.EAsync.ofAsync (raceResolution hooks lookup limit)
+  let addresses ←
+    match winner, outcome with
+    | 0, .ok (.addresses addresses) => pure addresses
+    | 0, .ok (.failed message) => throw (.dns message)
+    | 0, .ok (.local message) => throw (.io message)
+    | _, .error error => throwIO error
+    | _, _ => throw .deadline
+  if addresses.isEmpty then
+    throw (.dns s!"the resolver returned no addresses for {host}")
+  let mut last : Option LeanIn.Net.Error := none
+  for address in addresses.toList do
+    let now ← liftNetIO IO.monoNanosNow
+    let spent := now - started
+    if spent >= total then throw .deadline
+    let remaining := total - spent
+    let milliseconds := (remaining / 1000000).max 1
+    let attempt : Except LeanIn.Net.Error (LeanIn.Net.Tcp.PinnedClient × Option OwnerIdentity) ←
+      try
+        let owner ← LeanIn.Task.EAsync.ofAsync stepOwner?
+        let client ← LeanIn.Net.Tcp.PinnedClient.connect address
+          (Std.Time.Millisecond.Offset.ofNat milliseconds)
+        pure (.ok (client, owner))
+      catch error => pure (.error error)
+    match attempt with
+    | .ok (client, owner) => return (client, owner)
+    | .error .deadline => throw .deadline
+    | .error error => last := some error
+  throw (last.getD (.connect s!"no address of {host} connected"))
+
 /-- Connect the URL's authority under the configured connect timeout, further bounded by the time
 left before the caller's absolute exchange deadline. The connect is not raced against the caller's
 stop token or read bound. It resolves once through the default resolver and tries the returned
 addresses in the resolver's order under one live total budget measured from before the lookup; the
-release's connect path retires that budget's timer when the race settles, so a caller-owned carrier
-loop carries no live wheel entry into a later harness-clock arm. A deadline already reached refuses
+lookup's own race retires that budget's timer when it settles, so a caller-owned carrier loop
+carries no live wheel entry into a later harness-clock arm. A deadline already reached refuses
 the connect before it starts, and is checked once more after the carrier is open because the
 connect itself cannot be preempted. -/
 private def connectClient (config : Config) (url : Url) (port : UInt16)
-    (controls : Controls) : EA LeanIn.Net.Tcp.Client := do
+    (controls : Controls) : EA (LeanIn.Net.Tcp.PinnedClient × Option OwnerIdentity) := do
   match ← deadlineState controls with
   | .reached => throw (.connectFailed "connect: the deadline expired")
   | state =>
@@ -436,29 +549,29 @@ private def connectClient (config : Config) (url : Url) (port : UInt16)
         | .absent => config.connectTimeout
         | .pending milliseconds => boundedTimeout config.connectTimeout milliseconds
         | .reached => config.connectTimeout -- refused by the branch above
-      match ← captureNet (LeanIn.Net.Tcp.connectHost url.host port timeout) with
+      match ← captureNet (connectPinnedHost url.host port timeout) with
       | .error error => throw (netFailure "connect" error)
-      | .ok client =>
+      | .ok (client, owner) =>
           match ← deadlineState controls with
           | .reached =>
-              match ← tryCloseTcp client with
+              match ← tryClosePinned client with
               | none => throw (.connectFailed "connect: the deadline expired")
               | some cleanup =>
                   throw (releaseFailure (.connectFailed "connect: the deadline expired") cleanup)
-          | _ => pure client
+          | _ => pure (client, owner)
 
 /-! ## The plain carrier -/
 
 /-- A plain HTTP carrier over the connected TCP client. The close is idempotent here, because both
 an explicit `Stream.close` and the release after a typed failure can reach it. -/
-private def plainLink (client : LeanIn.Net.Tcp.Client) : IO Link := do
+private def plainLink (client : LeanIn.Net.Tcp.PinnedClient) : IO Link := do
   let closed ← IO.mkRef false
   let link : Link :=
     { read := fun controls () => readTcp client controls
       write := fun _ bytes => writeTcp client bytes
       close := fun () => do
         unless ← liftIO closed.get do
-          closeTcp client
+          closePinned client
           liftIO (closed.set true)
         pure none }
   return link
@@ -471,7 +584,7 @@ private def tlsReadBound (config : Config) : Nat :=
   config.recvChunkSize.toNat
 
 /-- Drain every ciphertext array the session wants sent, in order. -/
-private partial def drainOutput (session : Tls.Session) (client : LeanIn.Net.Tcp.Client)
+private partial def drainOutput (session : Tls.Session) (client : LeanIn.Net.Tcp.PinnedClient)
     (fuel : Nat) : EA Unit := do
   if fuel = 0 then
     throw (.sendFailed "the TLS session kept producing ciphertext")
@@ -492,7 +605,7 @@ private def notifyInputEof (session : Tls.Session) (ended : IO.Ref Bool) : IO Un
 /-- One non-blocking handshake step, with its queued output drained after every call. A raw end
 is reported to the session and the step is retried, so the session classifies a truncation
 instead of this adapter inventing an end of input. -/
-private partial def handshakeLoop (session : Tls.Session) (client : LeanIn.Net.Tcp.Client)
+private partial def handshakeLoop (session : Tls.Session) (client : LeanIn.Net.Tcp.PinnedClient)
     (controls : Controls) (ended : IO.Ref Bool) (fuel : Nat) : EA Unit := do
   if fuel = 0 then
     throw (.tlsFailed .handshake)
@@ -522,7 +635,7 @@ to `inputEof` and the session's answer is what this reports, so `.truncated` nev
 end of input. The session may answer from plaintext it already decrypted, so the absolute exchange
 deadline is checked before each session read as well as inside the carrier read: data that the
 session buffered before the instant is not delivered past it. -/
-private partial def tlsRead (session : Tls.Session) (client : LeanIn.Net.Tcp.Client)
+private partial def tlsRead (session : Tls.Session) (client : LeanIn.Net.Tcp.PinnedClient)
     (config : Config) (controls : Controls) (ended : IO.Ref Bool)
     (fuel : Nat) : EA RawRead := do
   if fuel = 0 then
@@ -554,7 +667,7 @@ The `.wantRead` branch is defensive with the pinned session: renegotiation is di
 KeyUpdate is processed on a read, and the bridge maps a terminal write failure to a session error,
 so no peer input reaches a `.wantRead` write today and no fixture exercises the branch. It stays
 so that a session which does ask for input during a write is still classified correctly. -/
-private partial def tlsWrite (session : Tls.Session) (client : LeanIn.Net.Tcp.Client)
+private partial def tlsWrite (session : Tls.Session) (client : LeanIn.Net.Tcp.PinnedClient)
     (controls : Controls) (ended : IO.Ref Bool) (plaintext : ByteArray)
     (offset : Nat) (fuel : Nat) : EA Unit := do
   if offset >= plaintext.size then
@@ -598,7 +711,7 @@ both the session refusing further output after a failed exchange and the queued 
 reaching the peer. Releasing the session is separate from closing the socket: once
 `Tls.Session.free` has run, a retried close skips the shutdown and the output drain, because a
 freed session cannot accept another of either. -/
-private def releaseTls (session : Tls.Session) (client : LeanIn.Net.Tcp.Client)
+private def releaseTls (session : Tls.Session) (client : LeanIn.Net.Tcp.PinnedClient)
     (fuel : Nat) : EA (Option Error) := do
   let started : Except Error (Option Tls.ShutdownOutcome) ←
     try
@@ -625,7 +738,7 @@ refused chain or name, an unsupported protocol, a truncation, and every other ty
 the session is established are reported as they occurred; no field in this adapter can disable
 verification. Every failure path here releases the connected client, and a release that itself
 fails is reported as `cleanupFailed` naming both failures. -/
-private def tlsLink (client : LeanIn.Net.Tcp.Client) (config : Config) (url : Url)
+private def tlsLink (client : LeanIn.Net.Tcp.PinnedClient) (config : Config) (url : Url)
     (controls : Controls) : EA Link := do
   let ended ← liftIO (IO.mkRef false)
   let session ←
@@ -636,7 +749,7 @@ private def tlsLink (client : LeanIn.Net.Tcp.Client) (config : Config) (url : Ur
         clientKeyFile := config.tlsClientKeyFile
         alpn := config.tlsAlpn }) with
     | .error error =>
-        match ← tryCloseTcp client with
+        match ← tryClosePinned client with
         | none => throw (.tlsFailed error)
         | some cleanup => throw (releaseFailure (.tlsFailed error) cleanup)
     | .ok session => pure session
@@ -660,13 +773,13 @@ private def tlsLink (client : LeanIn.Net.Tcp.Client) (config : Config) (url : Ur
             unless ← liftIO sessionReleased.get do
               liftIO (note.set (← releaseTls session client 1048576))
               liftIO (sessionReleased.set true)
-            closeTcp client
+            closePinned client
             liftIO (closed.set true)
           liftIO (note.get) }
     pure link
   catch error =>
     liftIO (Tls.Session.free session)
-    match ← tryCloseTcp client with
+    match ← tryClosePinned client with
     | none => throw error
     | some cleanup => throw (releaseFailure error cleanup)
 
@@ -715,24 +828,75 @@ private structure CarrierState where
   /-- The exchange that currently holds, or most recently held, the claim. -/
   generation : Nat := 0
 
-/-- One open carrier: the connected TCP client and, for `https`, its verified TLS session. It
-carries one exchange at a time, and only while the previous response leaves it reusable. The reuse
-disposition is recorded as the response is decoded, so a caller never reconstructs it from framing
-the engine has already cleared. -/
-structure Connection where
-  private mk ::
-  private link : Link
-  private config : Config
+/-- The representation of one open carrier: the `Link` over the pinned client and, for `https`, its
+verified TLS session; the configuration and origin it was opened for; and the guarded disposition
+every start, stream transition and close consults. -/
+private structure ConnectionImpl where
+  link : Link
+  config : Config
   /-- The origin the carrier was opened for. -/
-  private origin : Origin
-  /-- The carrier's closed, close-reservation, reuse, and in-flight disposition. Every start,
-  stream transition, and close consults this one guarded value rather than reading separate fields
-  across an asynchronous carrier step. -/
-  private state : Std.Mutex CarrierState
+  origin : Origin
+  /-- The step that opened the carrier, exactly as the pinned handle records it. `Connection.close`
+  admits only this step, and a foreign or unbound caller is refused before the disposition changes. -/
+  owner : Option OwnerIdentity
+  /-- The carrier's closed, close-reservation, reuse, and in-flight disposition. -/
+  state : Std.Mutex CarrierState
   /-- The note the carrier's release reported once it succeeded: the TLS `close_notify` or drain
   failure the close did not turn into a result. Only a successful release publishes it, so a
   failed close leaves the carrier's pending note unobservable. -/
-  private closeNoteState : IO.Ref (Option Error)
+  closeNoteState : IO.Ref (Option Error)
+
+namespace Connection
+
+/-- The operations behind a connection, kept in a private spec so the public type has no public
+eliminator: no `casesOn` can reach the pinned carrier, its origin, or its mutable disposition. -/
+private structure Spec where
+  /-- The value's own type. -/
+  ty : Type
+  /-- Wrap the implementation the constructor produced. -/
+  ofImpl : ConnectionImpl → ty
+  /-- Unwrap a value for an operation in this file. -/
+  toImpl : ty → ConnectionImpl
+
+private def specImpl : Spec where
+  ty := ConnectionImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end Connection
+
+/-- **One open carrier bound to a single origin.** A token rather than a record: the pinned client,
+the origin, and the exchange disposition behind it are the private spec's, so only this module's
+connect and test-only link seam build one, and a caller holds it and issues `start`, `reusable?`,
+`closeNote?`, and `close`. It carries one exchange at a time, and only while the previous response
+leaves it reusable. The reuse disposition is recorded as the response is decoded, so a caller never
+reconstructs it from framing the engine has already cleared. -/
+def Connection : Type := (Connection.spec).ty
+
+namespace Connection
+
+private def ofImpl (impl : ConnectionImpl) : Connection := (Connection.spec).ofImpl impl
+
+private def toImpl (connection : Connection) : ConnectionImpl :=
+  (Connection.spec).toImpl connection
+
+private def link (connection : Connection) : Link := (toImpl connection).link
+
+private def config (connection : Connection) : Config := (toImpl connection).config
+
+private def origin (connection : Connection) : Origin := (toImpl connection).origin
+
+private def owner (connection : Connection) : Option OwnerIdentity := (toImpl connection).owner
+
+private def state (connection : Connection) : Std.Mutex CarrierState :=
+  (toImpl connection).state
+
+private def closeNoteState (connection : Connection) : IO.Ref (Option Error) :=
+  (toImpl connection).closeNoteState
+
+end Connection
 
 /-- Why a carrier could not start an exchange. -/
 inductive ConnectionError where
@@ -889,26 +1053,79 @@ private def Connection.claimClose (connection : Connection) :
 
 /-! ## The stream -/
 
-/-- A live response stream. `response` is the final head, available before any body byte;
-`Stream.read?` delivers body chunks and the trailer section in engine order, then `none`. The
-stream runs one exchange of the connection it was started on, under that exchange's `Controls`. -/
-structure Stream where
-  private mk ::
+/-- The representation of one live response stream: the final head, the carrier claim it holds,
+the engine state and queued actions of the exchange, and the terminal and takeover flags. -/
+private structure StreamImpl where
   /-- The final response head. -/
   response : Http.StreamResponse
-  private connection : Connection
+  connection : Connection
   /-- The connection mode the request head was rendered with. -/
-  private connectionMode : Http.Wire.ConnectionMode
+  connectionMode : Http.Wire.ConnectionMode
   /-- The controls this exchange's carrier reads and writes run under. -/
-  private controls : Controls
-  private engine : IO.Ref Http.Engine.State
-  private pending : IO.Ref (Array Http.Engine.Action)
-  private terminal : IO.Ref Bool
+  controls : Controls
+  engine : IO.Ref Http.Engine.State
+  pending : IO.Ref (Array Http.Engine.Action)
+  terminal : IO.Ref Bool
   /-- Whether a `Takeover` now owns the carrier. A taken-over stream never closes it. -/
-  private takenOver : IO.Ref Bool
+  takenOver : IO.Ref Bool
   /-- The carrier claim this stream holds. A stream whose generation was superseded never affects a
   later exchange's carrier. -/
-  private generation : Nat
+  generation : Nat
+
+namespace Stream
+
+/-- The operations behind a stream, kept in a private spec so the public type has no public
+eliminator: no `casesOn` can reach the carrier, the engine state, or the claim behind one. -/
+private structure Spec where
+  ty : Type
+  ofImpl : StreamImpl → ty
+  toImpl : ty → StreamImpl
+
+private def specImpl : Spec where
+  ty := StreamImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end Stream
+
+/-- **A live response stream.** A token rather than a record: the carrier claim, the engine state,
+and the exchange's flags are the private spec's, so a caller observes the final head through
+`Stream.response` and advances the exchange through `read?`, `takeover?`, and `close`. `response`
+is the final head, available before any body byte; `read?` delivers body chunks and the trailer
+section in engine order, then `none`. The stream runs one exchange of the connection it was
+started on, under that exchange's `Controls`. -/
+def Stream : Type := (Stream.spec).ty
+
+namespace Stream
+
+private def ofImpl (impl : StreamImpl) : Stream := (Stream.spec).ofImpl impl
+
+private def toImpl (stream : Stream) : StreamImpl := (Stream.spec).toImpl stream
+
+/-- The final response head, available before any body byte. -/
+def response (stream : Stream) : Http.StreamResponse := (toImpl stream).response
+
+private def connection (stream : Stream) : Connection := (toImpl stream).connection
+
+private def connectionMode (stream : Stream) : Http.Wire.ConnectionMode :=
+  (toImpl stream).connectionMode
+
+private def controls (stream : Stream) : Controls := (toImpl stream).controls
+
+private def engine (stream : Stream) : IO.Ref Http.Engine.State := (toImpl stream).engine
+
+private def pending (stream : Stream) : IO.Ref (Array Http.Engine.Action) :=
+  (toImpl stream).pending
+
+private def terminal (stream : Stream) : IO.Ref Bool := (toImpl stream).terminal
+
+private def takenOver (stream : Stream) : IO.Ref Bool := (toImpl stream).takenOver
+
+private def generation (stream : Stream) : Nat := (toImpl stream).generation
+
+end Stream
 
 /-- Remember one engine transition for one exchange: its successor state and the actions the
 carrier must perform in order. Close-delimited framing is recorded here, while the decoder still
@@ -1035,20 +1252,62 @@ def Stream.read? (stream : Stream) : EA (Option Http.StreamPiece) := do
 
 /-! ## Taking over an upgraded carrier -/
 
-/-- A carrier taken over after a switching response. The carrier is still open, and `prefetched` is
-every byte already read after the response head terminator, so it is the caller's first payload
-input. The carrier is transferred once: no further HTTP exchange may start on it, and the caller
-drives it with `read?`, `write`, and `close`. The transferred controls keep the caller's stop token,
-clock, and relative read bound but clear the HTTP exchange deadline, because raw switched-protocol
-traffic is not an HTTP response read. -/
-structure Takeover where
-  private mk ::
+/-- The representation of a taken-over carrier: the prefetched bytes, the claim it retains, the
+`Link`, and the controls the raw traffic runs under. -/
+private structure TakeoverImpl where
   /-- The exact bytes read after the response head, the caller's first payload input. -/
   prefetched : ByteArray
-  private connection : Connection
-  private link : Link
-  private controls : Controls
-  private generation : Nat
+  connection : Connection
+  link : Link
+  controls : Controls
+  generation : Nat
+
+namespace Takeover
+
+/-- The operations behind a takeover, kept in a private spec so the public type has no public
+eliminator: no `casesOn` can reach the carrier or the claim behind one. -/
+private structure Spec where
+  ty : Type
+  ofImpl : TakeoverImpl → ty
+  toImpl : ty → TakeoverImpl
+
+private def specImpl : Spec where
+  ty := TakeoverImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end Takeover
+
+/-- **A carrier taken over after a switching response.** A token rather than a record: the carrier
+and the claim behind it are the private spec's, so a caller observes `prefetched` and drives the
+carrier with `read?`, `readWith?`, `readOrigin?`, `write`, and `close`. The carrier is still open,
+and `prefetched` is every byte already read after the response head terminator, so it is the
+caller's first payload input. The carrier is transferred once: no further HTTP exchange may start
+on it. The transferred controls keep the caller's stop token, clock, and relative read bound but
+clear the HTTP exchange deadline, because raw switched-protocol traffic is not an HTTP response
+read. -/
+def Takeover : Type := (Takeover.spec).ty
+
+namespace Takeover
+
+private def ofImpl (impl : TakeoverImpl) : Takeover := (Takeover.spec).ofImpl impl
+
+private def toImpl (takeover : Takeover) : TakeoverImpl := (Takeover.spec).toImpl takeover
+
+/-- The exact bytes read after the response head, the caller's first payload input. -/
+def prefetched (takeover : Takeover) : ByteArray := (toImpl takeover).prefetched
+
+private def connection (takeover : Takeover) : Connection := (toImpl takeover).connection
+
+private def link (takeover : Takeover) : Link := (toImpl takeover).link
+
+private def controls (takeover : Takeover) : Controls := (toImpl takeover).controls
+
+private def generation (takeover : Takeover) : Nat := (toImpl takeover).generation
+
+end Takeover
 
 /-- Read raw bytes from a taken-over carrier. `none` is the peer's clean end of input; a stopped
 read is `Error.protocolFailed .cancelled` and an expired read bound is
@@ -1136,12 +1395,12 @@ def Stream.takeover? (stream : Stream) : EA (Option Takeover) := do
         liftIO (stream.pending.set #[])
         liftIO (stream.terminal.set true)
         liftIO (stream.takenOver.set true)
-        pure (some {
+        pure (some (Takeover.ofImpl {
           prefetched
           connection := stream.connection
           link := stream.connection.link
           controls := { stream.controls with deadlineAt := none }
-          generation := stream.generation })
+          generation := stream.generation }))
     | _ => pure none
 
 /-! ## Opening the exchange -/
@@ -1272,8 +1531,8 @@ private partial def takeResponseHead (stream : Stream) : EA Stream := do
       match action with
       | .responseHead head =>
           liftIO (stream.noteResponseHead head)
-          pure { stream with response := {
-            version := head.version, status := head.status, headers := head.headers } }
+          pure (Stream.ofImpl { Stream.toImpl stream with response := {
+            version := head.version, status := head.status, headers := head.headers } })
       | .fail failure =>
           throw (.protocolFailed failure)
       | .writeRequestHead bytes | .writeRequestBody bytes =>
@@ -1368,7 +1627,7 @@ def Connection.start (connection : Connection) (request : Request) (controls : C
               let takenOver ← liftIO (IO.mkRef false)
               let placeholder : Http.StreamResponse :=
                 { version := Version.http11, status := { code := 0 }, headers := #[] }
-              let initial : Stream :=
+              let initial : Stream := Stream.ofImpl
                 { response := placeholder, connection, connectionMode, controls, engine, pending,
                   terminal, takenOver, generation }
               let head : Except Error Stream ← try
@@ -1397,14 +1656,18 @@ must not be closed, because that exchange's next read would use a freed session.
 marked closed only after the release succeeds, so a failed close is reported and stays retryable; a
 successful close publishes the carrier's note for `Connection.closeNote?`. -/
 def Connection.close (connection : Connection) : EA (Except ConnectionError Unit) := do
-  match ← liftIO connection.claimClose with
-  | .error error => pure (.error error)
-  | .ok false => pure (.ok ())
-  | .ok true =>
-      try
-        connection.runClose
-        pure (.ok ())
-      catch error => pure (.error (.exchange error))
+  let running ← LeanIn.Task.EAsync.ofAsync stepOwner?
+  if !ownerMatches connection.owner running then
+    pure (.error (.exchange (.cleanupFailed "the carrier close must run on the step that opened it")))
+  else
+    match ← liftIO connection.claimClose with
+    | .error error => pure (.error error)
+    | .ok false => pure (.ok ())
+    | .ok true =>
+        try
+          connection.runClose
+          pure (.ok ())
+        catch error => pure (.error (.exchange error))
 
 /-- The note this carrier's TLS release reported, after a successful close.
 
@@ -1445,7 +1708,7 @@ def connect (config : Config) (request : Request) (controls : Controls) : EA Con
       (requestHeadMode request .keepAlive)) with
   | .error error => throw error
   | .ok _ => pure ()
-  let client ← connectClient config request.url port controls
+  let (client, owner) ← connectClient config request.url port controls
   let link ←
     if secure then
       tlsLink client config request.url controls
@@ -1453,9 +1716,9 @@ def connect (config : Config) (request : Request) (controls : Controls) : EA Con
       liftIO (plainLink client)
   let state ← liftIO (Std.Mutex.new ({} : CarrierState))
   let closeNoteState ← liftIO (IO.mkRef (none : Option Error))
-  pure {
+  pure (Connection.ofImpl {
     link, config, origin := Origin.ofRequest scheme request port
-    state, closeNoteState }
+    owner, state, closeNoteState })
 
 /-! ## The injection seam -/
 
@@ -1470,6 +1733,7 @@ transition still runs through the ordinary `Connection` methods. This constructs
 the supplied link is the carrier. -/
 def connectionWithLink (config : Config) (request : Request) (link : Link) :
     EA Connection := do
+  let owner ← LeanIn.Task.EAsync.ofAsync stepOwner?
   let scheme := request.url.scheme.toLower
   let (port, secure) ←
     match scheme with
@@ -1490,16 +1754,33 @@ def connectionWithLink (config : Config) (request : Request) (link : Link) :
   | .ok _ => pure ()
   let state ← liftIO (Std.Mutex.new ({} : CarrierState))
   let closeNoteState ← liftIO (IO.mkRef (none : Option Error))
-  pure {
+  pure (Connection.ofImpl {
     link, config, origin := Origin.ofRequest scheme request port
-    state, closeNoteState }
+    owner, state, closeNoteState })
+
+/-- Drive the production resolution race over injected child computations and return both child handles
+with its result.
+
+This is a test-only seam: it exists so a check can observe that an `IO.Error` thrown by a child stays that
+child's value, that both cells settle, that the loser's token is set and the winner's is not, and that the
+error is the race's outcome. It is not supported public API and no production path calls it. The injected
+children replace only the lookup and the deadline timer; the spawn, the race, the loser cancellation and
+the loser wait are the production helper's. -/
+def raceResolution {α : Type} (hooks : LeanIn.Runtime.Hooks) (cancelled : α)
+    (resolution deadline : LeanIn.Task.Async α) :
+    LeanIn.Task.Async (LeanIn.Task.Task (Except IO.Error α) ×
+      LeanIn.Task.Task (Except IO.Error α) × (Nat × Except IO.Error α)) :=
+  raceChildren hooks cancelled resolution deadline
 
 end InternalTesting
 
 /-- Carry one request and return the live stream positioned after the response head.
 
-`http` runs over `LeanIn.Net.Tcp.Client`; `https` runs the same carrier through a
-`Tls.Session`, whose chain and peer-name verification cannot be disabled. The caller's hooks,
+`http` runs over `LeanIn.Net.Tcp.PinnedClient`; `https` runs the same carrier through a
+`Tls.Session`, whose chain and peer-name verification cannot be disabled. The handle is pinned to
+the carrier step that ran the connect, so the caller must run this and every later `Stream`,
+`Takeover`, `Exchange`, and `Connection` operation through `Runtime.runOn` on the same loop and
+executor; a foreign step is refused before any socket work. The caller's hooks,
 clock, stop token, relative read bound, and absolute exchange deadline reach every carrier read
 through `Controls`. `Controls.deadlineAt`, when set, caps the connect timeout by the time left
 before it and bounds every response read and TLS plaintext boundary; the pinned connect API measures
@@ -1687,43 +1968,104 @@ private def retireStopWatcher (session : SendSession) : EA Unit := do
       liftIO (session.stopWatcher.set none)
       resolveStop watcher
 
-/-- A pull handle for one exchange started by `openExchange`. The rendered request head has been
-written and the handle is returned before the response head is read and before a source-backed
-request body is pulled. `Exchange.nextEvent` delivers the final head first, then body pieces and
-trailers in engine order, then `none`. The pull after the head writes the deferred request body, so
-the head is observable while the source is still unpulled and a write failure ends the exchange
-with the typed error. `Exchange.nextEventWhileSending` instead advances that body beside the
-response read, so a final head that arrives mid-body is returned without waiting for the source to
-finish; the response still streams in engine order, and one typed refusal follows an abandoned
-source. `Exchange.close` ends the handle early without pulling that source. The handle runs one
-closing-mode exchange: completion, a terminal failure, or `close` releases the carrier. -/
-structure Exchange where
-  private mk ::
-  private connection : Connection
+/-- The representation of one early exchange handle: the carrier and the claim it holds, the
+exchange's controls, the engine state and queued actions, the deferred request body and its
+concurrent-send state, and the flags the two pull routes share. -/
+private structure ExchangeImpl where
+  connection : Connection
   /-- The controls this exchange's carrier reads and writes run under. -/
-  private controls : Controls
+  controls : Controls
   /-- The carrier claim this exchange holds. -/
-  private generation : Nat
-  private engine : IO.Ref Http.Engine.State
-  private pending : IO.Ref (Array Http.Engine.Action)
-  private terminal : IO.Ref Bool
+  generation : Nat
+  engine : IO.Ref Http.Engine.State
+  pending : IO.Ref (Array Http.Engine.Action)
+  terminal : IO.Ref Bool
   /-- The request body source this exchange still has to write, `none` once the whole request is on
   the wire. -/
-  private deferredBody : IO.Ref (Option Http.BodySource)
+  deferredBody : IO.Ref (Option Http.BodySource)
   /-- Whether the final response head has been delivered. The deferred body is written only after
   this, so the head always precedes the first source pull. -/
-  private headSeen : IO.Ref Bool
+  headSeen : IO.Ref Bool
   /-- The concurrent-send state, once `Exchange.nextEventWhileSending` has adopted the deferred
   source. While it is present, both pull routes drive the response through it; after a final head is
   observed, no further source step is admitted. -/
-  private send : IO.Ref (Option SendSession)
+  send : IO.Ref (Option SendSession)
   /-- The deferred source was abandoned before it reported its end, because the final response
   arrived first. No further source step is admitted and no later request-body write is started; any
   already-admitted result is discarded. -/
-  private sourceAbandoned : IO.Ref Bool
+  sourceAbandoned : IO.Ref Bool
   /-- The response completed after an abandoned source; exactly one later pull reports the typed
   `Error.sendFailed`. -/
-  private refusalPending : IO.Ref Bool
+  refusalPending : IO.Ref Bool
+
+namespace Exchange
+
+/-- The operations behind an early exchange, kept in a private spec so the public type has no public
+eliminator: no `casesOn` can reach the carrier, the engine state, or the deferred body behind one. -/
+private structure Spec where
+  ty : Type
+  ofImpl : ExchangeImpl → ty
+  toImpl : ty → ExchangeImpl
+
+private def specImpl : Spec where
+  ty := ExchangeImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end Exchange
+
+/-- **A pull handle for one exchange started by `openExchange`.** A token rather than a record: the
+carrier claim, the engine state, and the deferred source are the private spec's, so a caller drives
+the exchange through `nextEvent`, `nextEventWhileSending`, and `close`, and never reaches the
+carrier directly.
+
+The rendered request head has been written and the handle is returned before the response head is
+read and before a source-backed request body is pulled. `Exchange.nextEvent` delivers the final head
+first, then body pieces and trailers in engine order, then `none`. The pull after the head writes
+the deferred request body, so the head is observable while the source is still unpulled and a write
+failure ends the exchange with the typed error. `Exchange.nextEventWhileSending` instead advances
+that body beside the response read, so a final head that arrives mid-body is returned without
+waiting for the source to finish; the response still streams in engine order, and one typed refusal
+follows an abandoned source. `Exchange.close` ends the handle early without pulling that source. The
+handle runs one closing-mode exchange: completion, a terminal failure, or `close` releases the
+carrier. -/
+def Exchange : Type := (Exchange.spec).ty
+
+namespace Exchange
+
+private def ofImpl (impl : ExchangeImpl) : Exchange := (Exchange.spec).ofImpl impl
+
+private def toImpl (exchange : Exchange) : ExchangeImpl := (Exchange.spec).toImpl exchange
+
+private def connection (exchange : Exchange) : Connection := (toImpl exchange).connection
+
+private def controls (exchange : Exchange) : Controls := (toImpl exchange).controls
+
+private def generation (exchange : Exchange) : Nat := (toImpl exchange).generation
+
+private def engine (exchange : Exchange) : IO.Ref Http.Engine.State := (toImpl exchange).engine
+
+private def pending (exchange : Exchange) : IO.Ref (Array Http.Engine.Action) :=
+  (toImpl exchange).pending
+
+private def terminal (exchange : Exchange) : IO.Ref Bool := (toImpl exchange).terminal
+
+private def deferredBody (exchange : Exchange) : IO.Ref (Option Http.BodySource) :=
+  (toImpl exchange).deferredBody
+
+private def headSeen (exchange : Exchange) : IO.Ref Bool := (toImpl exchange).headSeen
+
+private def send (exchange : Exchange) : IO.Ref (Option SendSession) := (toImpl exchange).send
+
+private def sourceAbandoned (exchange : Exchange) : IO.Ref Bool :=
+  (toImpl exchange).sourceAbandoned
+
+private def refusalPending (exchange : Exchange) : IO.Ref Bool :=
+  (toImpl exchange).refusalPending
+
+end Exchange
 
 /-- Adopt one engine transition for the exchange through the shared carrier rule. -/
 private def Exchange.adopt (exchange : Exchange) (transition : Http.Engine.Transition) :
@@ -2238,9 +2580,9 @@ private def Connection.startDeferred (connection : Connection) (request : Reques
               let send ← liftIO (IO.mkRef (none : Option SendSession))
               let sourceAbandoned ← liftIO (IO.mkRef false)
               let refusalPending ← liftIO (IO.mkRef false)
-              pure (.ok {
+              pure (.ok (Exchange.ofImpl {
                 connection, controls, generation, engine, pending, terminal,
-                deferredBody, headSeen, send, sourceAbandoned, refusalPending })
+                deferredBody, headSeen, send, sourceAbandoned, refusalPending }))
 
 /-- Open one exchange and return its pull handle before the response head is read and before the
 request body source is first pulled. The rendered request head is written before this returns; a

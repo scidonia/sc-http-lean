@@ -2,8 +2,12 @@
 # `TransportLeanin`
 
 The HTTP/1.1 adapter over LeanIn's carrier and the shared TLS session: one exchange runs over one
-`LeanIn.Net.Tcp.Client` while the pure `Http.Engine` decides every wire outcome. An `https`
-exchange drives a `Tls.Session` over that same carrier.
+`LeanIn.Net.Tcp.PinnedClient` while the pure `Http.Engine` decides every wire outcome. An `https`
+exchange drives a `Tls.Session` over that same carrier. The pinned handle belongs to the carrier
+step that connected it, so every operation on it — an exchange, a stream pull, a takeover, and the
+close — runs through `Runtime.runOn` on the loop and executor the caller owns. Pooled use keeps the
+`pooledPool` carrier on its caller's loop, and `Http.Session.Pool` callers issue pool operations the
+same way.
 
 `TransportLeanin.openStream` resolves and connects the request's authority, writes the request
 head and body, and returns a live `Stream` once the final response head has arrived. The head is
@@ -65,23 +69,35 @@ def main : IO Unit := do
   let hooks ← LeanIn.Runtime.Hooks.new
   let clock := LeanIn.Runtime.Clock.live hooks
   let controls ← Controls.withoutStop hooks clock
-  match ← openStream {} { method := .get, url } controls with
-  | .error error => IO.eprintln toString error
-  | .ok stream => do
-      IO.println s!"status {stream.response.status.code}"
-      let rec drain : IO Unit := do
-        match ← Stream.read? stream with
-        | .error error => IO.eprintln toString error
-        | .ok none =>
-            let _ ← Stream.close stream
-            pure ()
-        | .ok (some (.data bytes)) =>
-            IO.println s!"body {bytes.size} bytes"
-            drain
-        | .ok (some (.trailers fields)) =>
-            IO.println s!"{fields.size} trailer fields"
-            drain
-      drain
+  -- The executor and the carrier loop belong to the caller, and the one loop spans every
+  -- operation on the streams it opened: each `Task.EAsync` step is dispatched through
+  -- `Runtime.runOn` on that same loop and executor.
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  LeanIn.Runtime.withCarrierLoop fun lp => do
+    let stream ←
+      match ← LeanIn.Runtime.runOn lp e (openStream {} { method := .get, url } controls) with
+      | .error error => throw (IO.userError s!"{error}")
+      | .ok stream => pure stream
+    IO.println s!"status {stream.response.status.code}"
+    let mut pulling := true
+    let mut readError : Option TransportLeanin.Error := none
+    while pulling do
+      match ← LeanIn.Runtime.runOn lp e (Stream.read? stream) with
+      | .error error =>
+          readError := some error
+          pulling := false
+      | .ok none => pulling := false
+      | .ok (some (.data bytes)) =>
+          IO.println s!"body {bytes.size} bytes"
+      | .ok (some (.trailers fields)) =>
+          IO.println s!"{fields.size} trailer fields"
+    -- If both fail, discard the close error as secondary so the read error remains primary.
+    let closeResult ← LeanIn.Runtime.runOn lp e (Stream.close stream)
+    match readError, closeResult with
+    | some error, _ => throw (IO.userError s!"{error}")
+    | none, .error error => throw (IO.userError s!"{error}")
+    | none, .ok () => pure ()
+  LeanIn.Runtime.Io.stop
 ```
 -/
 import TransportLeanin.Config

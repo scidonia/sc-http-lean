@@ -6,10 +6,10 @@ The `transport-leanin` package: the HTTP/1.1 adapter over LeanIn's TCP carrier a
 `sc-tls-lean` session.
 
 `TransportLeanin` is the library and a default target. It carries one exchange over
-`LeanIn.Net.Tcp.Client` while `Http.Engine` decides every wire outcome, and the `https` path
-drives a `Tls.Session` over the same carrier. The formal seam between the carrier's observations
-and the engine's inputs lives in `TransportLeanin/Refinement.lean`, which imports only the pure
-HTTP package.
+`LeanIn.Net.Tcp.PinnedClient` on the carrier loop that connected it, while `Http.Engine` decides
+every wire outcome, and the `https` path drives a `Tls.Session` over the same carrier. The formal
+seam between the carrier's observations and the engine's inputs lives in
+`TransportLeanin/Refinement.lean`, which imports only the pure HTTP package.
 
 The peer-driven check is a non-default target: its root module is `check/Main.lean`, and a plain
 `lake build` must not require a check driver to exist. Build it by name once its source is

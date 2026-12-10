@@ -40,6 +40,7 @@ import Http.Session.Pool
 import Http.Wire.BodyAccumulator
 import LeanIn.Runtime.Basic
 import LeanIn.Sched.Executor
+import Std.Sync.Mutex
 import TransportLeanin.Config
 import TransportLeanin.Error
 import TransportLeanin.Exchange
@@ -111,29 +112,30 @@ keep-alive rendering, so a completed response leaves the carrier for the pool's 
 switching response has no HTTP body: its carrier is released through `Stream.takeover?` and
 `Takeover.close` before the head is returned, and the source then reports completion. A release
 failure is the stream-start failure: the carrier is left to the pool, which closes it and reports a
-close failure of its own through the pool's `onCloseFailure` hook. -/
-private def exchangeStreamOn {cap : Nat} (lp : LeanIn.Runtime.Io.CarrierLoop)
-    (executor : LeanIn.Runtime.Executor cap)
+close failure of its own through the pool's `onCloseFailure` hook.
+
+Every carrier operation, including each later pull and the final close, goes through `run`; the owner
+lane and the shared bridge differ only in that function, so one body defines both. -/
+private def exchangeStreamVia (run : {α : Type} → EA α → IO (Except Error α))
     (controls : IO Controls) (connection : Connection) (request : Request) :
     IO (Except Error (Http.Session.Pool.CarrierStream Error)) := do
   let exchangeControls ← controls
-  match ← LeanIn.Runtime.runOn lp executor
-      (Connection.start connection request exchangeControls .keepAlive) with
+  match ← run (Connection.start connection request exchangeControls .keepAlive) with
   | .error error => pure (.error error)
   | .ok (.error connectionError) => pure (.error (connectionErrorToError connectionError))
   | .ok (.ok stream) => do
       let head := stream.response
       if head.status.code == 101 then do
-        match ← LeanIn.Runtime.runOn lp executor (Stream.takeover? stream) with
+        match ← run (Stream.takeover? stream) with
         | .error error => do
-            let _ ← LeanIn.Runtime.runOn lp executor (Stream.close stream)
+            let _ ← run (Stream.close stream)
             pure (.error error)
         | .ok none => do
-            let _ ← LeanIn.Runtime.runOn lp executor (Stream.close stream)
+            let _ ← run (Stream.close stream)
             pure (.error (.receiveFailed
               "the switching response head had no takeover handle"))
         | .ok (some takeover) =>
-            match ← LeanIn.Runtime.runOn lp executor (Takeover.close takeover) with
+            match ← run (Takeover.close takeover) with
             | .error error => pure (.error error)
             | .ok (some error) => pure (.error error)
             | .ok none => pure (.ok {
@@ -141,15 +143,24 @@ private def exchangeStreamOn {cap : Nat} (lp : LeanIn.Runtime.Io.CarrierLoop)
                 read? := pure (.ok none)
                 close := pure () })
       else do
-        let pull := LeanIn.Runtime.runOn lp executor (Stream.read? stream)
         let stop := do
-          match ← LeanIn.Runtime.runOn lp executor (Stream.close stream) with
+          match ← run (Stream.close stream) with
           | .ok () => pure ()
           | .error error => throw (IO.userError error.toString)
         pure (.ok {
           head := head
-          read? := pull
+          read? := run (Stream.read? stream)
           close := stop })
+
+/-- The owner lane's stream route: each operation is a `Runtime.runOn` call against the caller's loop
+and the matching executor. -/
+private def exchangeStreamOn {cap : Nat} (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
+    (controls : IO Controls) (connection : Connection) (request : Request) :
+    IO (Except Error (Http.Session.Pool.CarrierStream Error)) :=
+  exchangeStreamVia
+    (fun {α : Type} (program : EA α) => LeanIn.Runtime.runOn lp executor program)
+    controls connection request
 
 /-- The adapter operations the generic pool drives. Every operation is a `Runtime.runOn` call
 against the caller's loop and the matching executor, so it must run on the loop's thread while the
@@ -200,5 +211,255 @@ def pooledPool {cap : Nat} (poolConfig : Http.Session.Pool.Config Error) (config
     (controls : IO Controls) :
     IO (Http.Session.Pool Connection Error) :=
   Http.Session.Pool.new poolConfig (pooledCarrier config executor lp controls)
+
+/-! ## The shared bridge
+
+`sharedPooledPool` is the additive opt-in route for a caller that is not the carrier loop's owner. Such a
+caller must not drive `lp` itself, so each pool operation is handed to worker 0 of the supplied executor on
+its pinned lane and the calling thread waits for the reply. A caller that does own `lp` gets the same pinned
+lane for the program and drives worker 0 with `Runtime.runOn` only until the completion is delivered: the
+owner-sensitive program never runs from a root a thief could take.
+
+The failure boundary is the item, not the root step. A `Task.Item` action is the only execution boundary the
+runtime offers, and a later step of a computation can throw from `Item.fireWith` without ever reaching the
+completion continuation, so every pushed step is wrapped here: a root's first step, a resumed step, a
+continuation delivered from another thread, and one delivered through an owner wake. The local route,
+`resumeShared`, and owner-wake route all send guarded items through `pushPinnedRaw` to worker 0; a thief
+cannot run one of this call's steps on another worker. A thrown `IO.Error` that wins the first-outcome
+publication sets the call's token as it is published; every guarded step reads that token at fire time, so the
+call's remaining queued steps are skipped, including a spawned child's step whose own token the runtime leaves
+alone. A failure that loses to an already-published outcome changes nothing, so a late error cannot cancel work
+whose success has won. The caller rethrows the winning error on its own channel. A typed `TransportLeanin.Error`
+is untouched: it travels as the program's value, which is the existing channel. Setting the token stops queued
+steps only: an operation already running on a native or blocking thread is not aborted, and no shutdown
+admission is claimed either. -/
+
+/-- One dispatched call: the token that skips its queued steps, and the first-wins reply a carrier
+publishes to the thread waiting for it. The reply has two readers — a caller that owns the carrier loop
+awaits the join cell from the computation it drives, and a caller that owns none blocks on the mutex — and a
+carrier publishes to both, so each shape sees the same first outcome. -/
+private structure SharedCall (β : Type) where
+  cancel : LeanIn.Task.Cancel
+  cell : LeanIn.Task.Join (Except IO.Error β)
+  push : LeanIn.Task.Item → BaseIO Unit
+  reply : Std.Mutex (Option (Except IO.Error β))
+  ready : Std.Condvar
+
+namespace SharedCall
+
+variable {β : Type}
+
+/-- A call with no outcome published yet. `push` is worker 0's foreign-safe pinned lane, so the driving
+caller's wait is resolved where the owner drives, never from a shared-list delivery. -/
+private def new {cap : Nat} (executor : LeanIn.Runtime.Executor cap) : IO (SharedCall β) := do
+  return { cancel := ← LeanIn.Task.Cancel.new
+           cell := ← LeanIn.Task.Join.new
+           push := fun item => LeanIn.Sched.Executor.pushPinnedRaw executor 0 item
+           reply := ← Std.Mutex.new none
+           ready := ← Std.Condvar.new }
+
+/-- Publish the call's first outcome to both readers.
+
+The reply lock reserves the outcome first, so a racing completion cannot win after a failure has been observed
+and `complete`/`fail` leave the cell alone when they lose. Only the winning branch sets the call's token, and
+only for an uncaught `IO.Error`: a losing failure must not cancel work after a success has won. The winner
+alone resolves the cell, which is therefore resolved exactly once, and only then is the blocking waiter
+notified. The token is set under the same lock before the outcome is stored, so the queued steps are already
+skippable when either waiter is released. -/
+private def publish (call : SharedCall β) (outcome : Except IO.Error β) (cancel : Bool) : IO Unit := do
+  let published ← call.reply.atomically do
+    match ← get with
+    | some _ => pure false
+    | none =>
+        if cancel then BaseIO.toIO call.cancel.set
+        set (some outcome)
+        pure true
+  if published then
+    let _ ← LeanIn.Task.Join.resolveFirst? call.cell call.push outcome
+    call.ready.notifyAll
+
+/-- Publish the call's value. -/
+private def complete (call : SharedCall β) (value : β) : IO Unit :=
+  call.publish (.ok value) false
+
+/-- Publish an uncaught `IO.Error` and cancel this call. -/
+private def fail (call : SharedCall β) (error : IO.Error) : IO Unit :=
+  call.publish (.error error) true
+
+/-- Block the calling thread until the call publishes, then return its value or rethrow its uncaught
+`IO.Error` unchanged. Only a thread that drives no carrier loop may wait here. -/
+private def await (call : SharedCall β) : IO β := do
+  match ← call.reply.atomicallyOnce call.ready
+      (pred := do
+        let reply ← get
+        pure reply.isSome)
+      (k := do
+        let reply ← get
+        pure reply) with
+  | some (.ok value) => pure value
+  | some (.error error) => throw error
+  | none => throw (IO.userError
+      "TransportLeanin.Pool.sharedPooledPool: the reply wait ended with no outcome published")
+
+/-- Wait for the call's outcome as a computation, for a caller that does drive the carrier loop. The
+completion resolves this cell through the pinned lane, so the caller's thread drives worker 0 and the loop
+until it arrives; the carrier program itself is never this driver's root. The failure is rethrown
+unchanged on the caller's channel. -/
+private def wait (call : SharedCall β) : LeanIn.Task.Async β :=
+  ⟨fun k ctx =>
+    (LeanIn.Task.Async.await (⟨call.cell, call.cancel⟩ : LeanIn.Task.Task (Except IO.Error β))).step
+      (fun outcome ctx' =>
+        match outcome with
+        | .ok value => k value ctx'
+        | .error error => throw error) ctx⟩
+
+/-- A step with this call's failure boundary around its action.
+
+The cancellation check is an outer one, read at fire time, and the item keeps the token the runtime gave
+it: an item a computation stamped itself keeps its own token, and the bare `ofAction` items the leaf
+completions push keep none. `Item.fireWith`'s own skip therefore stays the runtime's decision, and this
+call's token is consulted beside it, so a queued step stops once the call has failed even when it belongs
+to a spawned child whose token has not been set. -/
+private def guard (call : SharedCall β) (item : LeanIn.Task.Item) : LeanIn.Task.Item :=
+  { item with
+    act := fun worker => do
+      unless ← BaseIO.toIO (LeanIn.Task.Cancel.isSet call.cancel) do
+        try item.act worker catch error => call.fail error }
+
+/- The context a dispatched call's steps run under. Every scheduling route ignores its supplied firing index
+and pins guarded items to worker 0, including local resumes, shared deliveries and owner wakes. No item can
+be stolen onto another executor worker. -/
+private def context {cap : Nat} (call : SharedCall β) (executor : LeanIn.Runtime.Executor cap) :
+    LeanIn.Task.Ctx :=
+  LeanIn.Task.Ctx.at call.cancel
+    (fun _ item => LeanIn.Sched.Executor.pushPinnedRaw executor 0
+      (LeanIn.Task.Item.sendable (call.guard item)).val)
+    (fun item => LeanIn.Sched.Executor.pushPinnedRaw executor 0
+      (LeanIn.Task.Item.sendable (call.guard item)).val)
+    (fun _ item => LeanIn.Sched.Executor.pushPinnedRaw executor 0
+      (LeanIn.Task.Item.sendable (call.guard item)).val)
+    (LeanIn.Sched.Executor.ownerToken executor) {} 0
+/-- The root item of a dispatched call: run the program's first step under the worker-0 context, publish its
+value when the program finishes, and carry the call's token so `fireWith` skips it after a failure. -/
+private def root {cap : Nat} (call : SharedCall β) (executor : LeanIn.Runtime.Executor cap)
+    (program : LeanIn.Task.Async β) : LeanIn.Task.Item :=
+  call.guard (LeanIn.Task.Item.ofIndexed (some call.cancel) (fun _ =>
+    program.step (fun value _ => call.complete value) (call.context executor)))
+
+/-- Enqueue one carrier program's root on worker 0's pinned lane and return the call that publishes its
+outcome.
+
+The root goes through the foreign-safe push: the pool's owner drives that worker, and a delivery from a
+thread that owns no queue may not use the owner-only verb. Only worker 0 is named. -/
+private def dispatch {cap : Nat} {β : Type} (executor : LeanIn.Runtime.Executor cap)
+    (program : LeanIn.Task.Async β) : IO (SharedCall β) := do
+  let call ← new (β := β) executor
+  BaseIO.toIO (LeanIn.Sched.Executor.pushPinnedRaw executor 0
+    (LeanIn.Task.Item.sendable (call.root executor program)).val)
+  pure call
+
+/-- Hand one carrier program to worker 0 and block the calling thread for its value. -/
+private def dispatchToWorker {cap : Nat} {β : Type} (executor : LeanIn.Runtime.Executor cap)
+    (program : LeanIn.Task.Async β) : IO β := do
+  (← dispatch executor program).await
+
+/-- Hand one carrier program to worker 0 and drive the calling thread's own loop until its outcome is
+delivered.
+
+The program is enqueued first, on the same pinned lane, and `Runtime.runOn` then drives worker 0 and `lp`
+only for the completion: the wait computation is the only thing that reaches the driver's stealable root.
+The loop is checked before the enqueue, because a refusal after the root is queued would leave an
+owner-sensitive step on the lane with nothing to fire it. The check requires the loop's exact recorded owner,
+so both a different thread and a loop that recorded no owner are refused before anything is queued. -/
+private def dispatchOnOwner {cap : Nat} {β : Type} (executor : LeanIn.Runtime.Executor cap)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (program : LeanIn.Task.Async β) : IO β := do
+  let here := (← IO.getTID).toNat
+  match ← lp.ownerTid? with
+  | some owner =>
+      unless here == owner do
+        throw (.userError
+          s!"Io.CarrierLoop: a loop is driven only by its owning carrier thread ({owner}), not {here}")
+  | none =>
+      throw (.userError
+        "Io.CarrierLoop: the loop has no owning carrier thread, so only a registered caller-owned loop can be driven here")
+  let call ← dispatch executor program
+  LeanIn.Runtime.runOn lp executor call.wait
+
+
+end SharedCall
+
+/-- Run one carrier program for the shared pool.
+
+Both caller shapes enqueue the program's root on worker 0's pinned lane; only the wait differs. On the
+thread that owns `lp`, `Runtime.runOn` drives worker 0 and `lp` until the completion is delivered, so the
+owner-sensitive program never runs from the driver's stealable root. On a thread that owns no carrier loop
+the program is dispatched the same way and this thread blocks for the reply. A thread that owns a
+*different* loop is refused before anything is queued. A LeanIn carrier worker is not a supported caller
+either way: it would re-enter its own lane's driver, or wait on a lane it has to run itself. -/
+private def sharedRun {cap : Nat} {β : Type} (executor : LeanIn.Runtime.Executor cap)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (program : LeanIn.Task.Async β) : IO β := do
+  if ← LeanIn.Runtime.Io.ownsCarrierLoop then
+    SharedCall.dispatchOnOwner executor lp program
+  else
+    SharedCall.dispatchToWorker executor program
+
+/-- The pool's carrier operations for a caller that may not drive the owner lane. Each entry point is one
+program handed to `sharedRun`: the typed results keep their shape, and an `IO.Error` thrown by any step
+reaches this caller's channel through the bridge instead of the carrier loop that fired the step. -/
+private def sharedCarrier {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor cap)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (controls : IO Controls) :
+    Http.Session.Pool.Carrier Connection Error where
+  acquire := fun request => do
+    let exchangeControls ← controls
+    sharedRun executor lp (connect config request exchangeControls)
+  exchange := fun connection request => do
+    let exchangeControls ← controls
+    sharedRun executor lp (exchangeProgram none exchangeControls connection request)
+  exchangeBounded? := some fun limit connection request => do
+    let exchangeControls ← controls
+    match ← sharedRun executor lp
+        (exchangeProgram (some limit) exchangeControls connection request) with
+    | .error error => pure (.error (.error error))
+    | .ok response => pure (.ok response)
+  exchangeStream := some (exchangeStreamVia
+    (fun {α : Type} (program : EA α) => sharedRun executor lp program) controls)
+  reusable? := fun connection => do
+    match ← sharedRun executor lp (Connection.reusable? connection) with
+    | .ok eligible => pure (.ok eligible)
+    | .error error => pure (.error error)
+  close := fun connection => do
+    let program : EA (Option Error) := do
+      match ← Connection.close connection with
+      | .error error => pure (some (connectionErrorToError error))
+      | .ok () => Connection.closeNote? connection
+    match ← sharedRun executor lp program with
+    | .ok note => pure note
+    | .error error => pure (some error)
+
+/-- The pooled LeanIn adapter for a caller that is not the carrier loop's owner.
+
+Same inputs and result as `pooledPool`, which stays the owner-local default; this route is additive and
+opt-in. A caller on the thread that owns `lp` gets the owner-lane behaviour of `pooledPool` unchanged. A
+thread that owns no carrier loop must not drive `lp` itself, so every pool operation it issues is handed to
+worker 0 of `executor` and that thread waits for the reply. That wait is the route's precondition:
+
+* the application that owns the pool must keep actively driving worker 0 and `lp` for as long as any call is
+  outstanding; nothing in this module drives them, so a call issued with no active driver cannot complete;
+* only the thread that owns `lp` and callers that own no carrier loop are supported. A LeanIn carrier task
+  is not a supported caller and must not invoke this API;
+* only worker 0 is addressed. There is no nonzero-worker selection, no self-servicing, and no server-group
+  or per-worker capability at this pin (LeanIn 0.10);
+* every in-flight call must finish before the loop and the executor are shut down, because the runtime
+  exposes no timed wait and no shutdown admission that a reply wait could observe.
+
+A dispatched call's steps are guarded one item at a time, so an `IO.Error` thrown by any of them is rethrown
+unchanged on the caller's IO channel and the call's remaining queued steps are skipped. A typed
+`TransportLeanin.Error` is unaffected: it stays the program's value, as it does for `pooledPool`. Carrier
+teardown remains owner-lane only, so carriers the pool closes are closed on worker 0. -/
+def sharedPooledPool {cap : Nat} (poolConfig : Http.Session.Pool.Config Error) (config : Config)
+    (executor : LeanIn.Runtime.Executor cap) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (controls : IO Controls) :
+    IO (Http.Session.Pool Connection Error) :=
+  Http.Session.Pool.new poolConfig (sharedCarrier config executor lp controls)
 
 end TransportLeanin
