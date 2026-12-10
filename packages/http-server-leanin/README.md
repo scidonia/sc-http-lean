@@ -1,19 +1,25 @@
 # http-server-leanin
 
-The HTTP/1.1 server adapter over LeanIn's runtime. It drives `LeanIn.Runtime.Listener` and
-`LeanIn.Runtime.Conn` on a caller-owned `Runtime.withCarrierLoop` loop, serves the shared `Http`
-core's streaming handler interface through three package-local routes, and ships two `Std.Http`-shaped
-compatibility routes. The three core routes parse request heads and frame request bodies through the
-shared `Http.H1` and `Http.Wire` code. The compatibility routes run a package-local compatibility
-driver over LeanIn's runtime and transport APIs with the request and response types `Std.Http`
-defines; that driver keeps the pinned v0.9.2 request parsing, body framing, trailer consumption, and
-raw response-head encoding, and no module in the package imports `LeanIn.Http`. The shared `Http`
-core therefore remains the protocol implementation of the core routes only: the compatibility
-driver cannot reuse its parser, framing, or response encoder, because that code validates targets,
-fields, and framing and caps head bytes while the pinned compatibility behavior accepts them. This
-is a qualified boundary, and a deviation from the literal "driver on the shared Http core" wording.
+The HTTP/1.1 server adapter over LeanIn's runtime. `HttpServerLeanin.serve` and `serveUpgrade` run
+on LeanIn's pinned group-carrier entrypoint: the caller supplies an executor, its own handler
+context, the carrier count and the address, the group starts one dedicated worker per carrier, and
+the package starts no loop, executor, or listener. Every accepted connection is a `PinnedConn`, so
+the request reads, the `PinnedHandler`/`PinnedUpgradeHandler` work and every socket write — and, on
+`serveUpgrade`, a handover continuation — stay on that connection's owner lane; a response body
+source's `openReader` and `next` run on the route-owned blocking pool. `serveShared` remains the
+shared-scheduled route over a caller-bound `LeanIn.Runtime.Listener` and `ServerContext`, and the
+package also ships `Std.Http`-shaped `StdHandler` and `Compat` compatibility routes. The three
+core routes parse request heads and frame request bodies through the shared `Http.H1` and
+`Http.Wire` code. The compatibility routes run a package-local compatibility driver over LeanIn's
+runtime and transport APIs with the request and response types `Std.Http` defines; that driver
+keeps the pinned v0.9.2 request parsing, body framing, trailer consumption, and raw response-head
+encoding, and no module in the package imports `LeanIn.Http`. The shared `Http` core therefore
+remains the protocol implementation of the core routes only: the compatibility driver cannot reuse
+its parser, framing, or response encoder, because that code validates targets, fields, and framing
+and caps head bytes while the pinned compatibility behavior accepts them. This is a qualified
+boundary, and a deviation from the literal "driver on the shared Http core" wording.
 `HttpServerLeanin.Sse` supplies the response fields and the body source an event stream is written
-with on the executor-local route; `HttpServerLeanin.Upgrade` supplies the scoped handover
+with on the pinned routes; `HttpServerLeanin.Upgrade` supplies the scoped, pinned handover
 continuation.
 
 ## Requirements
@@ -27,10 +33,11 @@ require «transport-leanin» from "../transport-leanin"
 require leanin from git "https://github.com/scidonia/leanin"@"v0.10.0"
 ```
 
-The manifest records that tag as `2279576`; the workspace's `sc_tls` entry stays at `v0.6.0`,
-inherited through `transport-leanin`. The root `http` package has no dependencies and does not
-require this package, so the build runs from the package directory. The root dev shell provides the
-pinned toolchain, `libuv`, and OpenSSL the linked check executables need.
+The manifest records LeanIn at revision `ec6b1f40544c9cc85df16b66decbe06ea97eab35` for the
+`v0.10.1` tag; the workspace's `sc_tls` entry stays at `v0.6.0`, inherited through
+`transport-leanin`. The root `http` package has no dependencies and does not require this package,
+so the build runs from the package directory. The root dev shell provides the pinned toolchain,
+`libuv`, and OpenSSL the linked check executables need.
 
 ## Routes
 
@@ -39,14 +46,20 @@ response module.
 
 | Entry point | Route |
 | --- | --- |
-| `HttpServerLeanin.serve` | Executor-local route. Each accepted connection is started with `Task.Async.spawn` on the accepting worker's route; the handler is an `Http.Server.Handler (ServerContext cap)` that pulls a live request `BodyReader` and returns a response whose optional `BodySource` the route streams head-first. |
-| `HttpServerLeanin.serveUpgrade` | Executor-local route that may hand a connection over. It runs the same accepted-connection path as `serve`, with the handler an `Http.Server.UpgradeHandler (ServerContext cap) (UpgradeChannel cap)` whose result is an ordinary response or a `Handover`. An ordinary response is written exactly as `serve` writes it; a valid handover leaves the HTTP request loop for that connection. The required `onRefusal : HandoverRefusal → IO Unit` receives every refused handover. |
-| `HttpServerLeanin.serveShared` | Shared-scheduled route. Each accepted connection is injected into the caller's executor with `Runtime.spawnShared`; the handler is a `HttpServerLeanin.SharedHandler`, the complete request body is read before dispatch and handed over as a `BodyReader`, and the handler's response body is drained before the head declares its size. |
+| `HttpServerLeanin.serve` | Pinned group-carrier route. The group binds the caller's address on the executor's carriers and delivers each accepted connection as a `PinnedConn`; the handler is a `PinnedHandler Context` whose request body pulls and later work are pinned operations on that connection's owner lane, and whose optional response body source the route streams with every `openReader`/`next` on its blocking pool. |
+| `HttpServerLeanin.serveUpgrade` | Pinned group-carrier route that may hand a connection over. It runs the same accepted-connection path as `serve`, with the handler a `PinnedUpgradeHandler Context (UpgradeChannel cap)` whose `PinnedHandlerResult` is an ordinary response or a `PinnedHandover`; a handover's pinned continuation receives the bytes already read past the request head and an `UpgradeChannel` over the same accepted `PinnedConn`. An ordinary response is written exactly as `serve` writes it; a valid handover leaves the HTTP request loop for that connection. The required `onRefusal : HandoverRefusal → IO Unit` receives every refused handover. |
+| `HttpServerLeanin.serveShared` | Shared-scheduled route. It serves the caller-bound `LeanIn.Runtime.Listener` on the context's executor; each accepted connection is injected with `Runtime.spawnShared`, the handler is a `HttpServerLeanin.SharedHandler (ServerContext cap)`, the complete request body is read before dispatch and handed over as a `BodyReader`, and the handler's response body is drained before the head declares its size. |
 | `HttpServerLeanin.StdHandler.serve` | `Std.Http`-shaped streaming route. The handler has the `Std.Http.Server` request and response shape, and its `onContinue` decides `100-continue`; request head, framing, keep-alive, and interim decisions stay with the package-local streaming driver on the pinned v0.9.2 behavior, and a generated `Date` is added when the response carries none. |
 | `HttpServerLeanin.Compat.serve` | Buffered stock-handler route. It serves a `Std.Http.Server.Handler σ` value after the whole request body has been read, generates no `Date`, and never consults the stock `onContinue` or `onFailure` hooks. |
 
-Every route serves the `LeanIn.Runtime.Listener` the caller binds, accepts until the caller's
-executor reports stopping, and then drains the connections already in flight.
+The group binds the caller's address on its carriers for the pinned `serve` and `serveUpgrade`
+routes. LeanIn stops accepting after the first handler error, and neither route promises whether
+already-accepted sibling bodies complete or are cancelled relative to route return; each accepted
+connection closes on its own owner when its body or handover returns. After the group result the
+route shuts its blocking pool down with `shutdownAndWait`, which waits for every worker and is
+unbounded if a job never returns. `serveShared`, `StdHandler` and `Compat` serve the caller-bound
+listener, accept until the caller's executor reports stopping, and then drain the connections
+already in flight.
 
 The three core routes answer a request whose framing fields they cannot process before the handler
 runs. A malformed, non-decimal, or duplicated `Content-Length`, a `Content-Length` together with
@@ -61,9 +74,17 @@ are both HTTP/1.1 and neither names `Connection: close`; any other ordinary exch
 connection after its response. A connection a `serveUpgrade` handover took over never returns to
 the HTTP request loop.
 
-`serve` keeps its `Http.Server.Handler` signature and runs this same executor-local path through
-`Http.Server.Handler.asUpgrade`, so it never hands a connection over: an ordinary `101` response it
-returns is refused before any response byte rather than becoming an implicit upgrade.
+`serve` takes a `PinnedHandler` and writes its ordinary response; it never hands a connection
+over, so an informational status it returns — `101 Switching Protocols` included — is refused
+before any response byte and ends that connection. `serveUpgrade` is the only route that executes
+a handover.
+
+A `serve` handler that raises before returning sends no response byte and closes that connection.
+The route's outer `IO` task still completes normally, carrying the handler's exact typed `IO.Error`
+in the inner `Except`, so a caller reads the handler's own failure from the route result. This is
+how a handler failure surfaces on the public `serve` route, not a coded refusal. `serveUpgrade`
+runs the same accepted-connection path; its public check covers handover and refusal, not a
+separate handler-error outcome.
 
 A `serveUpgrade` handover is refused before any response byte when its status is not `101`, when a
 `101` declares a body source or contains a case-insensitive `Content-Length` or `Transfer-Encoding`
@@ -81,22 +102,23 @@ An admitted handover writes the handler's `101` head and nothing else: the statu
 field line, `Connection: Upgrade` included, are the handler's, and the route adds or rewrites no
 field. The continuation receives the exact bytes the route had already read past the request head —
 the new protocol's first bytes, not an HTTP body remainder — and an `UpgradeChannel` the route
-builds over the same accepted connection; the channel's `recv` and `send` re-enter the caller's
-serving loop and executor, the bridge the live request body uses. The continuation runs inside the
-accepted connection's serving body, the connection closes when it returns, and no further request
-head is parsed on that connection.
+builds over the same accepted `PinnedConn`; the channel's `recv` and `send` are pinned operations
+on that connection's owner lane, the same lane the live request body uses, with no caller-loop
+`Runtime.runOn` bridge. The continuation runs inside the accepted connection's pinned body, the
+group closes the connection when it returns, and no further request head is parsed on that
+connection.
 
-`RequestLimits`, the core routes' optional trailing argument, bounds `maxHeadBytes` and
+`RequestLimits`, an optional argument to every core route, bounds `maxHeadBytes` and
 `maxHeaderFields` (both defaulting to the `Http.Wire.Limits` values) and `maxBodyBytes`
 (`none` by default, which leaves the body unbounded; `.some n` accepts exactly `n` decoded octets
 and refuses the first one over).
 
 A request head over the head-byte or field-count cap is answered `431`; `serveShared` also answers
-`431` when a chunked trailer exceeds the field cap, before dispatch. On streaming `serve`, the
-trailer cap may be crossed after dispatch, so the handler's response is suppressed and the
-connection closes without a status. A head declaring a fixed body longer than the body cap is
+`431` when a chunked trailer exceeds the field cap, before dispatch. On the streaming pinned
+routes, the trailer cap may be crossed after dispatch, so the handler's response is suppressed and
+the connection closes without a status. A head declaring a fixed body longer than the body cap is
 answered `413` before the handler runs. A chunked body that crosses its cap is never answered with
-the handler's response: the connection closes without a status, and the streaming route's reader
+the handler's response: the connection closes without a status, and the pinned route's body reader
 reports the cap error.
 
 ## Server-sent events
@@ -107,15 +129,16 @@ nothing: the producer supplies the bytes of one event at a time. `Sse.headers` i
 wraps a producer's successive `IO (Option ByteArray)` observations as a response `BodySource` —
 each `some piece` is one body piece, and `none` ends the stream.
 
-The source declares no length. On HTTP/1.1 the streaming `serve` route frames such a body with
+The source declares no length. On HTTP/1.1 the pinned routes frame such a body with
 `Transfer-Encoding: chunked`: the head is written before the source is opened, and each nonempty
-piece is written as one complete chunk before the next is pulled. A chunked body's `openReader`
-and every pull run on a bounded blocking pool the route owns, so a producer that waits between
-events does not occupy the carrier and other connections on the same listener are served
-meanwhile; an exact-length body, and an unknown-length body that is close-delimited because the
-response is not HTTP/1.1, keep the inline pull. The route shuts the pool down before `serve`
-returns. `serveShared` drains the whole response body before the head declares its size, so a
-stream that stays open until the producer ends it is written on `serve`.
+piece is written as one complete chunk before the next is pulled. On the pinned routes, every
+response body source's `openReader` and every pull run on the route-owned blocking pool, whatever
+the framing, while the HTTP framing and socket writes stay on the connection's owner lane; a
+producer that waits between events therefore does not occupy the carrier, and other connections on
+the same group are served meanwhile. The route shuts the pool down after the group result, and
+that shutdown waits for every pool worker — unbounded if a job never returns. `serveShared` drains
+the whole response body before the head declares its size, so a stream that stays open until the
+producer ends it is written on `serve` or `serveUpgrade`.
 
 An exception the producer raises reaches the route as that connection's failure and ends the
 stream without a terminal chunk. `openReader` repeats the producer action, so a producer that may
@@ -123,18 +146,22 @@ be opened more than once has to be restartable; a live event stream opens it onc
 
 ## Context and loop
 
-`ServerContext.create loop executor poolConfig config controls` builds the context a serving loop
-carries: the caller's `Runtime.withCarrierLoop` loop, the executor that drives it, and the client
-pool `TransportLeanin.pooledPool` builds over exactly that pair. The constructor is private, so a
-context cannot pair a loop and executor with a pool built for another one.
+`ServerContext.create loop executor poolConfig config controls` builds the context `serveShared`,
+`StdHandler.serve` and `Compat.serve` carry: the caller's `Runtime.withCarrierLoop` loop, the
+executor that drives it, and the client pool `TransportLeanin.pooledPool` builds over exactly that
+pair. The constructor is private, so a context cannot pair a loop and executor with a pool built
+for another one.
 
-The caller binds the listener, builds the context, and runs a route with `LeanIn.Runtime.runOn` on
-that same loop and executor, keeping the loop, executor, listener, context, and pool inside the
-`withCarrierLoop` continuation. A handler reaches an upstream through `context.pool` — the
-`Http.Session.Pool` over `TransportLeanin.Connection` and `TransportLeanin.Error`, with
-`Http.Session.Pool.sendBounded` as the bounded whole-response route and `send` as the unbounded
-one — because the pool's carriers submit every operation with `Runtime.runOn` against the serving
-loop; see `../transport-leanin/README.md` for that rule.
+The caller binds the listener, builds the context, and runs `serveShared`, `StdHandler.serve` or
+`Compat.serve` with `LeanIn.Runtime.runOn` on that same loop and executor, keeping the loop,
+executor, listener, context, and pool inside the `withCarrierLoop` continuation. A `serveShared`
+handler reaches an upstream through `context.pool` — the `Http.Session.Pool` over
+`TransportLeanin.Connection` and `TransportLeanin.Error`, with `Http.Session.Pool.sendBounded` as
+the bounded whole-response route and `send` as the unbounded one — because the pool's carriers
+submit every operation with `Runtime.runOn` against the serving loop; see
+`../transport-leanin/README.md` for that rule. The pinned `serve` and `serveUpgrade` routes take no
+`ServerContext`: their handler receives the caller's own context value, and the route owns the
+connection's owner lane and its blocking pool.
 
 ## Std compatibility options
 

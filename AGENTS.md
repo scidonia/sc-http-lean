@@ -128,19 +128,27 @@ zero.
   `Classical.choice`, `Quot.sound`, and `propext`. No axiom outside that set is admitted without
   a stated reason, and the check for those invariants rejects every other axiom, including
   `sorryAx`.
-- The caller binds the `LeanIn.Runtime.Listener`, builds a `ServerContext` from the loop and
-  executor created with `Runtime.withCarrierLoop`, and runs each route with `Runtime.runOn` on that
-  same loop and executor. The core `serve`, `serveUpgrade`, and `serveShared` routes poll
-  `Listener.tryAccept` on
-  that executor until it reports stopping, then drain in-flight connections. `StdHandler` and
+- The caller supplies the executor, its own handler context, the carrier count, and the address to
+  `serve` and `serveUpgrade`. LeanIn's group binds the listener, starts one dedicated worker per
+  carrier, and delivers every accepted connection as a `PinnedConn`. Connection teardown stays on
+  that owner lane: the routes issue no foreign close or cancel and no per-write abort, and each
+  Pinned connection closes on its own owner when its body or handover returns. LeanIn stops
+  accepting after the first handler error and makes no promise whether already-accepted sibling
+  bodies complete or are cancelled relative to route return; after the group result the route
+  shuts its blocking pool down with `shutdownAndWait`, which waits for every worker and is
+  unbounded if a job never returns. `serveShared` polls the caller-bound `Listener` on the caller's
+  executor until it reports stopping, then drains in-flight connections. `StdHandler` and
   `Compat` pass the same caller-bound listener to `Runtime.serveUntilStopped`; no package route
   starts its own loop, executor, or listener.
 - The loop, executor, listener, context, and client pool stay inside the `withCarrierLoop`
-  continuation. `ServerContext.create` builds the one pool over exactly that loop and executor, so
-  a context cannot pair a loop with a pool built for a different one. A handler makes outbound
-  HTTP calls through `context.pool` on the serving loop, because every pool operation is submitted
-  with `Runtime.runOn` against that loop. A handler opens no nested `Runtime.withCarrierLoop`, and
-  no pool is shared across loops. `serve` is the executor-local default route.
+  continuation that `serveShared`, `StdHandler` and `Compat` use. `ServerContext.create` builds
+  the one pool over exactly that loop and executor, so a context cannot pair a loop with a pool
+  built for a different one. A `serveShared` handler makes outbound HTTP calls through
+  `context.pool` on the serving loop, because every pool operation is submitted with
+  `Runtime.runOn` against that loop. A `serveShared` handler opens no nested
+  `Runtime.withCarrierLoop`, and no pool is shared across loops. The pinned `serve` and
+  `serveUpgrade` routes take the caller's own handler context rather than `ServerContext`, so no
+  owner-pinned client pool is exposed to a pinned handler.
 
 ## Checks
 
@@ -210,8 +218,9 @@ Run every command through the flake from the repository root.
     lake build http-server-leanin-import-closure-check &&
     lake exe http-server-leanin-import-closure-check'
   ```
-  `c3`–`c4` cover the two core routes over a caller-owned listener and loop, `c5` the same-loop
-  handler call through the context's pool, `c6` live request and response bodies, `c7` keep-alive
+  `c3` covers the pinned `serve` route over the group carriers, `c4` the shared-scheduled
+  `serveShared` route over a caller-owned listener and loop, `c5` the same-loop handler call
+  through the context's pool, `c6` live request and response bodies, `c7` keep-alive
   and explicit close, `c8` malformed request framing, `c9` the request limits, `c10` the
   `StdHandler` route, and `c11` the buffered `Compat` route. The import-closure check verifies that
   no package library or check module reaches a `LeanIn.Http` module.

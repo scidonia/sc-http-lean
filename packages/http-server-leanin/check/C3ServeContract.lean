@@ -1,51 +1,48 @@
 /-
-  C3: the package-local `serve` route forwards its handler's response to a real client.
+  C1: the pinned `serve` route delivers the request body to a consumer-owned `PinnedHandler`
+  on the accepting carrier's owner lane, and the handler can answer from exactly the bytes it
+  pulled.
 
-  Actor: a consumer of `http-server-leanin` that owns a `ServerContext`, a bound
-  `LeanIn.Runtime.Listener`, and the caller thread's runtime loop.
+  Actor: a package consumer that supplies its own application context and a `PinnedHandler`, and
+  a local loopback HTTP client.
 
-  Boundary: the public `HttpServerLeanin.serve` route, started with `LeanIn.Runtime.runOn` on the
-  caller's `Runtime.withCarrierLoop` continuation and serving the consumer's already-bound
-  listener; one ordinary exchange crosses that listener over `127.0.0.1`.
+  Boundary: the public group-carrier `HttpServerLeanin.serve` route plus the parsed TCP response
+  the client reads.
 
-  Given: one caller-owned loop, one executor, a listener bound on `127.0.0.1` at an ephemeral
-  port, and a `ServerContext` whose loop and executor are that same pair. The context's client
-  pool is constructed for the same pair because the public context carries it; the handler never
-  uses it. The handler returns a response with status 202 whose body source is a finite,
-  in-memory, one-piece source carrying the exact bytes `C3-handler-result`. The consumer runs
-  `HttpServerLeanin.serve context listener handler` with `LeanIn.Runtime.runOn`.
+  Given: one executor and the route's own carrier group bound on `127.0.0.1` at an ephemeral
+  port. The handler context is a value of the consumer's own type, not a `ServerContext`. The
+  handler pulls the live request body through `.end` and answers 202 with a finite, in-memory
+  response source carrying exactly the bytes it pulled.
 
-  When: the consumer's deterministic loopback client sends one `GET /c3` request to the bound
-  listener and reads the single response through connection close.
+  When: the check-owned loopback client sends one fixed-length `POST /c1-owner-lane` whose body
+  is a distinctive nonempty payload, and reads the single response through connection close.
 
-  Then: the actual wire response is parsed, and the parsed status code and parsed body bytes are
-  bound to the status of the exact response the handler returned and to the bytes its body source
-  yields. Presence of expected text in the raw bytes is not the assertion.
+  Then: the parsed response status is the status of the response the handler returned; the
+  parsed wire body is the bytes the returned response's body source yields; and those source
+  bytes are the exact request payload the client sent. Presence of expected text in the raw
+  bytes is not the assertion.
 
-  Why: C3 pins the executor-local route forwarding the handler's result through the
-  caller-owned listener and loop. It is not C5 pool evidence: the pool is context data and is
-  never used, and no keep-alive, streaming, malformed-status or limit behavior is covered.
+  Why: C1 pins that a pinned handler receives the accepted connection's live request body on the
+  owner lane and can answer from exactly the bytes it pulled. It covers no keep-alive, limit,
+  upgrade, or streaming behavior.
 
   Run from the package directory:
     lake build http-server-leanin-c3-check && lake exe http-server-leanin-c3-check
 -/
 import Http.H1
 import Http.Server
-import Http.Session.Pool
 import Http.Wire
 import HttpServerLeanin
-import LeanIn.Net.Tcp
 import LeanIn.Runtime.Basic
-import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
-import TransportLeanin.Config
-import TransportLeanin.Pool
+import Std.Async.TCP
+import Std.Sync.Mutex
 
 open Http
 open Http.Server
 
-namespace C3ServeContract
+namespace C1ServeContract
 
 /-! ## Reporting -/
 
@@ -76,7 +73,7 @@ def checkEqBytes (label : String) (expected actual : ByteArray) : IO Bool :=
     reportFailure label s!"expected {describeBytes expected}, got {describeBytes actual}"
     pure false
 
-/-! ## The handler's response -/
+/-! ## In-memory bodies -/
 
 /-- A finite, in-memory body source: its reader yields the one piece and then reports the end.
 Each `openReader` starts a fresh cursor, so opening the source does not consume the response. -/
@@ -87,7 +84,7 @@ def onePieceReader (bytes : ByteArray) : IO BodyReader := do
     if already || bytes.isEmpty then pure .end
     else pure (.piece bytes) }
 
-/-- Drain a body source the way the adapter does, returning exactly the bytes its reader yields.
+/-- Drain a body source the way the route does, returning exactly the bytes its reader yields.
 A reader that reports an error fails here rather than yielding a partial body. -/
 partial def drainSource (source : BodySource) : IO ByteArray := do
   let reader ← source.openReader
@@ -96,8 +93,50 @@ partial def drainSource (source : BodySource) : IO ByteArray := do
     | .piece piece => go (acc ++ piece)
     | .end => pure acc
     | .error detail =>
-      throw (IO.userError s!"the handler's body source reported the error {detail}")
+      throw (IO.userError s!"the response body source reported the error {detail}")
   go ByteArray.empty
+
+/-! ## The pinned handler
+
+A `Pinned` step runs no plain `IO`. Recording the exact response the handler returns is ordinary
+`IO`, so it crosses to the shared side and back through the public crossings. -/
+
+/-- Run one plain `IO` action from a pinned step and resume the pinned computation on the
+connection's carrier with its result. -/
+def pinnedIO {α : Type} (action : IO α) : LeanIn.Runtime.Pinned α :=
+  LeanIn.Runtime.Pinned.awaitShared
+    (LeanIn.Runtime.Shared.ofEAsync
+      (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)))
+
+/-- The consumer's own handler context: a value the route carries to the handler instead of a
+`ServerContext`. Its type is the application's, so the route's context parameter is exercised
+with a separate value. -/
+structure AppContext where
+  /-- A value that identifies this consumer's context. -/
+  owner : String
+
+/-- Pull the live request body through its end, returning exactly the bytes its reader yielded. -/
+partial def drainRequest (request : HttpServerLeanin.PinnedRequest)
+    (acc : ByteArray := ByteArray.empty) : LeanIn.Runtime.Pinned ByteArray := do
+  match ← request.body.next with
+  | .piece piece => drainRequest request (acc ++ piece)
+  | .end => pure acc
+  | .error detail =>
+    throw (.userError s!"the request body reported the error {detail}")
+
+/-- The status the pinned handler returns and the scenario asserts: one value used by both. -/
+def expectedStatus : Http.Status := { code := 202 }
+
+/-- The pinned handler: pull the request body through `.end`, build a finite in-memory status-202
+source from exactly those bytes, and record the exact source it returns. -/
+def pinnedHandler (returnedSource : IO.Ref (Option BodySource)) :
+    HttpServerLeanin.PinnedHandler AppContext :=
+  fun _context request => do
+    let body ← drainRequest request
+    let source : BodySource :=
+      { length := some body.size, openReader := onePieceReader body }
+    pinnedIO (returnedSource.set (some source))
+    pure { status := expectedStatus, body := some source }
 
 /-! ## The wire response -/
 
@@ -108,7 +147,7 @@ structure ParsedResponse where
   body : ByteArray
 
 def parseWireResponse (wire : ByteArray) : Except String ParsedResponse := do
-  let start := Http.Wire.DecoderState.initialFor .get
+  let start := Http.Wire.DecoderState.initialFor .post
   match Http.Wire.Decoder.step {} start wire with
   | .error error => throw s!"the served response does not parse: {repr error}"
   | .needMore _ => throw "the served response ended inside its head or body framing"
@@ -125,109 +164,229 @@ def parseWireResponse (wire : ByteArray) : Except String ParsedResponse := do
 
 /-! ## The loopback client -/
 
-def netErrorText : LeanIn.Net.Error → String
-  | .connect message => s!"connect: {message}"
-  | .dns message => s!"dns: {message}"
-  | .deadline => "deadline"
-  | .cancelled => "cancelled"
-  | .busy => "busy"
-  | .closed => "closed"
-  | .io message => s!"io: {message}"
+/-- The distinctive request payload the handler must pull. -/
+def requestPayload : ByteArray := "C1-owner-lane-payload-0123456789".toUTF8
 
-/-- Put a transport-channel client operation on this check's `IO.Error` channel. -/
-def liftNet {α : Type} (action : LeanIn.Task.EAsync LeanIn.Net.Error α) :
-    LeanIn.Task.EAsync IO.Error α :=
-  ⟨fun k ctx => action.step (fun result ctx' =>
-    k (match result with
-      | .ok value => .ok value
-      | .error error => .error (.userError (netErrorText error))) ctx') ctx⟩
+/-- One ordinary request: a fixed target and a fixed nonempty body, with a request-side close so
+the connection's end marks the response's end. -/
+def serveRequest : ByteArray :=
+  ("POST /c1-owner-lane HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: "
+      ++ toString requestPayload.size ++ "\r\nConnection: close\r\n\r\n").toUTF8
+    ++ requestPayload
 
-/-- One ordinary request: a fixed target and a request-side close so the connection's end marks
-the response's end. -/
-def c3Request : ByteArray :=
-  "GET /c3 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".toUTF8
+/-- The bound address the route publishes, handed to the check's client once the group listens. -/
+structure Announce where
+  state : Std.Mutex (Option Std.Net.SocketAddress)
+  cv : Std.Condvar
 
-/-- The `Runtime.runOn` program: it starts the documented route on the caller's loop and executor
-and keeps the serve task active on that loop. That start is the program's setup, not a boundary
-action. The sole boundary action is then the check-owned loopback client sending one `GET /c3` to
-the bound listener and reading every response byte until the connection closes. Teardown stops the
-serving loop, whose accept loop drains and returns, and the wire bytes are returned as a value. -/
-def serveAndExchange (context : HttpServerLeanin.ServerContext 256)
-    (listener : LeanIn.Runtime.Listener) (handler : Http.Server.Handler (HttpServerLeanin.ServerContext 256))
-    (executor : LeanIn.Runtime.Executor 256) (port : Nat) :
-    LeanIn.Task.EAsync IO.Error ByteArray := do
-  let serveHandle ← LeanIn.Task.MonadAsync.spawn
-    (HttpServerLeanin.serve context listener handler)
-  let client ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
-  LeanIn.Net.Tcp.send client c3Request
+def Announce.new : IO Announce := do
+  let state ← Std.Mutex.new none
+  let cv ← Std.Condvar.new
+  pure { state := state, cv := cv }
+
+def Announce.publish (announce : Announce) (address : Std.Net.SocketAddress) : IO Unit :=
+  announce.state.atomically do
+    set (some address)
+    announce.cv.notifyAll
+
+def Announce.wait (announce : Announce) : IO Std.Net.SocketAddress :=
+  announce.state.atomicallyOnce announce.cv
+    (pred := do return (← get).isSome)
+    (k := do
+      match ← get with
+      | some address => return address
+      | none =>
+        throw (IO.userError "C1: the route woke without publishing its bound address"))
+
+/-- Send the fixed request and read every response byte through the connection's end. -/
+def exchange (address : Std.Net.SocketAddress) : IO ByteArray := do
+  let client ← Std.Async.TCP.Socket.Client.mk
+  Std.Async.Async.block (Std.Async.TCP.Socket.Client.connect client address)
+  Std.Async.Async.block (Std.Async.TCP.Socket.Client.send client serveRequest)
   let mut wire := ByteArray.empty
   let mut reading := true
   while reading do
-    match ← LeanIn.Net.Tcp.recv client 65536 with
+    match ← Std.Async.Async.block (Std.Async.TCP.Socket.Client.recv? client 65536) with
     | none => reading := false
     | some bytes => wire := wire ++ bytes
-  monadLift executor.stop
-  let _ ← (LeanIn.Task.MonadAwait.await serveHandle : LeanIn.Task.EAsync IO.Error Unit)
   pure wire
 
 /-! ## The scenario -/
 
 def runCheck : IO Bool := do
-  -- One executor; the listener is bound inside the loop continuation below, so its accept and
-  -- every connection operation belong to the loop the context names.
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  LeanIn.Runtime.withCarrierLoop fun loop => do
-    let listener ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
-    let address ← LeanIn.Runtime.Listener.sockName listener
-    let port :=
-      match address with
-      | .v4 bound => bound.port.toNat
-      | .v6 bound => bound.port.toNat
-    let hooks ← LeanIn.Runtime.Hooks.new
-    let clock := LeanIn.Runtime.Clock.live hooks
-    let controls ← TransportLeanin.Controls.withoutStop hooks clock
-    let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
-      { maxIdlePerOrigin := 0, now := pure 0 }
-    let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
-    let handlerBody : ByteArray := "C3-handler-result".toUTF8
-    let bodySource : BodySource :=
-      { length := some handlerBody.size, openReader := onePieceReader handlerBody }
-    let handlerResponse : Http.Server.Response :=
-      { status := { code := 202 }, body := some bodySource }
-    let handler : Http.Server.Handler (HttpServerLeanin.ServerContext 256) :=
-      fun _context _request => pure handlerResponse
-    -- The bytes the handler's own body source yields, not a retyped literal.
-    let expectedBody ← drainSource bodySource
-    let exchange ← LeanIn.Runtime.runOn loop executor
-      (serveAndExchange context listener handler executor port)
-    match exchange with
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let _ := hooks
+  let announce ← Announce.new
+  let returnedSource ← IO.mkRef (none : Option BodySource)
+  let context : AppContext := { owner := "c1-owner-lane" }
+  -- The public group-carrier route starts its own carriers and binds the caller's address; it
+  -- runs to completion when its one accepted connection has drained.
+  let server ← IO.asTask (do
+      let (_carriers, outcome) ←
+        HttpServerLeanin.serve executor context 1 (LeanIn.Runtime.loopback 0)
+          (pinnedHandler returnedSource) (forceHandoff := true) (count? := some 1)
+          (announce := fun address _ => Announce.publish announce address)
+      match outcome with
+      | .ok () => pure ()
+      | .error error => throw error)
+    _root_.Task.Priority.dedicated
+  let address ← Announce.wait announce
+  let wire ← exchange address
+  let served ← match ← IO.wait server with
+    | .ok () => pure true
     | .error error => do
-      reportFailure "C3: the consumer's one exchange completes" s!"the route failed: {error}"
+      reportFailure "C1: the group-carrier route completes its one exchange"
+        s!"the route failed: {error}"
       pure false
-    | .ok wire => do
-      IO.println "PASS C3: the serve route returns after its one exchange"
-      match parseWireResponse wire with
-      | .error detail => do
-        reportFailure "C3: the served response parses" detail
+  LeanIn.Runtime.Io.stop
+  if !served then
+    pure false
+  else
+    match parseWireResponse wire with
+    | .error detail => do
+      reportFailure "C1: the served response parses" detail
+      pure false
+    | .ok parsed => do
+      match ← returnedSource.get with
+      | none => do
+        reportFailure "C1: the handler builds its response source"
+          "the handler recorded no response source"
         pure false
-      | .ok parsed => do
+      | some source => do
         let statusOk ← checkEq
-          "C3: the promised status is the status code of the response the handler returned"
-          handlerResponse.status.code parsed.statusCode
+          "C1: the parsed status is the status the handler returned"
+          expectedStatus.code parsed.statusCode
+        -- The bytes the returned response's own source yields, opened after the exchange.
+        let sourceBody ← drainSource source
         let bodyOk ← checkEqBytes
-          "C3: the promised body is the bytes the handler's body source yields"
-          expectedBody parsed.body
-        pure (statusOk && bodyOk)
+          "C1: the parsed body is the bytes the handler's response source yields"
+          sourceBody parsed.body
+        let payloadOk ← checkEqBytes
+          "C1: the parsed body is the exact request payload the client sent"
+          parsed.body requestPayload
+        pure (statusOk && bodyOk && payloadOk)
 
-end C3ServeContract
+/-! ## Handler error on the pinned route
 
-open C3ServeContract
+A handler that raises before returning a response writes no response byte and ends its connection.
+The serving route's outer `IO` task still completes normally, and its inner result is exactly the
+`IO.Error` the handler raised, so a caller reads the handler's typed failure rather than an outer
+task failure. The normal 204 control on the same route runs first, so the raw-wire detector is
+known to observe response bytes before the raising handler's connection is measured as empty. -/
+
+/-- The fixed message the raising handler supplies and the scenario asserts: one value used by
+both, so the supplied error and the asserted error cannot disagree. -/
+def handlerErrorMessage : String := "the supplied handler raises before returning a response"
+
+/-- The normal-response control target on the same pinned route. -/
+def controlTarget : String := "/c1-handler-error-control"
+
+/-- The target whose handler raises before returning a response. -/
+def handlerErrorTarget : String := "/c1-handler-error"
+
+/-- The supplied handler: the control target answers a normal 204 with no body, the error target
+raises the fixed message before returning, and any other target is unexpected. -/
+def characterizationHandler : HttpServerLeanin.PinnedHandler AppContext :=
+  fun _context request => do
+    if request.head.target == controlTarget then
+      pure { status := { code := 204 }, body := none }
+    else if request.head.target == handlerErrorTarget then
+      throw (.userError handlerErrorMessage)
+    else
+      pure { status := { code := 404 }, body := none }
+
+/-- A bodyless request with a request-side close, so the connection's end marks the response's. -/
+def bodylessRequest (target : String) : ByteArray :=
+  ("GET " ++ target ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").toUTF8
+
+/-- Send one request and read every response byte through the connection's end. -/
+def exchangeBodyless (address : Std.Net.SocketAddress) (request : ByteArray) : IO ByteArray := do
+  let client ← Std.Async.TCP.Socket.Client.mk
+  Std.Async.Async.block (Std.Async.TCP.Socket.Client.connect client address)
+  Std.Async.Async.block (Std.Async.TCP.Socket.Client.send client request)
+  let mut wire := ByteArray.empty
+  let mut reading := true
+  while reading do
+    match ← Std.Async.Async.block (Std.Async.TCP.Socket.Client.recv? client 65536) with
+    | none => reading := false
+    | some bytes => wire := wire ++ bytes
+  pure wire
+
+/-- The observation beside the C1 scenario: on the public pinned route the normal 204 control
+delivers response bytes, the raising handler delivers none, the route's inner result is exactly
+the handler's `.userError`, and the route's outer task completes. -/
+def runHandlerErrorCharacterization : IO Bool := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let context : AppContext := { owner := "c1-handler-error" }
+  -- The task body returns the route's inner result unchanged, so an outer `.error` from `IO.wait`
+  -- is a task failure distinct from the handler error the route reports in its own result.
+  let server ← IO.asTask (do
+      let (_carriers, outcome) ←
+        HttpServerLeanin.serve executor context 1 (LeanIn.Runtime.loopback 0)
+          characterizationHandler (forceHandoff := true) (count? := some 2)
+          (announce := fun address _ => Announce.publish announce address)
+      pure outcome)
+    _root_.Task.Priority.dedicated
+  let address ← Announce.wait announce
+  -- The control exchange runs first, so the detector is known to observe response bytes before
+  -- the raising handler's connection is measured as empty.
+  let controlWire ← exchangeBodyless address (bodylessRequest controlTarget)
+  let controlOk ←
+    if !controlWire.isEmpty then do
+      IO.println "PASS handler error: the normal 204 control delivers response bytes"
+      pure true
+    else do
+      reportFailure "handler error: the normal 204 control delivers response bytes"
+        "the control connection ended with no response byte"
+      pure false
+  let errorWire ← exchangeBodyless address (bodylessRequest handlerErrorTarget)
+  let errorWireOk ←
+    if errorWire.isEmpty then do
+      IO.println "PASS handler error: the raising handler delivers no response bytes"
+      pure true
+    else do
+      reportFailure "handler error: the raising handler delivers no response bytes"
+        s!"{errorWire.size} response octets arrived: {describeBytes errorWire}"
+      pure false
+  let servedOk ← match ← IO.wait server with
+    | .error error => do
+      reportFailure "handler error: the serving route task completes"
+        s!"the route task failed: {error}"
+      pure false
+    | .ok outcome => do
+      IO.println "PASS handler error: the serving route task completes"
+      match outcome with
+      | .ok () => do
+        reportFailure "handler error: the inner route result is the handler's typed error"
+          "the route returned the inner .ok () instead of the handler's error"
+        pure false
+      | .error (.userError message) =>
+        if message == handlerErrorMessage then do
+          IO.println "PASS handler error: the inner route result is the handler's typed error"
+          pure true
+        else do
+          reportFailure "handler error: the inner route result is the handler's typed error"
+            s!"the route returned a userError whose message is {reprStr message}"
+          pure false
+      | .error other => do
+        reportFailure "handler error: the inner route result is the handler's typed error"
+          s!"the route returned another error constructor: {other}"
+        pure false
+  LeanIn.Runtime.Io.stop
+  pure (controlOk && errorWireOk && servedOk)
+
+end C1ServeContract
+
+open C1ServeContract
 
 def main : IO UInt32 := do
-  let ok ← runCheck
-  if ok then do
-    IO.println "C3 serve contract: all assertions passed"
+  let c1 ← runCheck
+  let handlerError ← runHandlerErrorCharacterization
+  if c1 && handlerError then do
+    IO.println "C1 pinned serve contract: all assertions passed"
     pure 0
   else do
-    IO.println "C3 serve contract: at least one assertion failed"
+    IO.println "C1 pinned serve contract: at least one assertion failed"
     pure 1

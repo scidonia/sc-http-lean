@@ -5,7 +5,7 @@ open Lake DSL
 The `http-server-leanin` package. `HttpServerLeanin` is the library and the default target.
 
 The package requires the root `http` package, the `transport-leanin` path dependency, and LeanIn
-directly at the v0.10.0 release tag. The path dependency's workspace and pin are not edited here.
+directly at the v0.10.1 release tag. The path dependency's workspace and pin are not edited here.
 -/
 
 package «http-server-leanin» where
@@ -21,7 +21,7 @@ require http from "../.."
 /-- The existing LeanIn HTTP adapter. -/
 require «transport-leanin» from "../transport-leanin"
 
-/-- LeanIn, pinned to the v0.10.0 release tag. -/
+/-- LeanIn, pinned to the v0.10.1 release tag. -/
 require leanin from git "https://github.com/scidonia/leanin"@"v0.10.1"
 
 /-- The library. The root module is `HttpServerLeanin`, and the submodule glob adds every module
@@ -123,6 +123,15 @@ default target, imports no native library, and needs no additional link argument
 lean_exe «http-server-leanin-import-closure-check» where
   root := `ImportClosureCheck
   srcDir := "check"
+
+/-- The C2 pinned upgrade-route check: loopback exchanges through the group-carrier `serveUpgrade`
+route bind a valid 101 handover's raw post-head bytes and its channel response to the actions of
+the Pinned continuation, and cover the typed refusal and route-keeps-serving outcomes. It is not a
+default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-c2-pinned-upgrade-contract» where
+  root := `C2PinnedUpgradeContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The upgrade-handover route check: loopback exchanges through the public `serveUpgrade` route
 observe the post-head bytes a continuation receives, the typed refusal and listener survival for

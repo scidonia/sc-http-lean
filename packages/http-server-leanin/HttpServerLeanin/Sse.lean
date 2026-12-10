@@ -3,7 +3,7 @@
 
   An event stream is a response whose body never has a known length: the server sends one event,
   waits for the producer to have the next one, and keeps the connection open in between. The
-  executor-local `serve` route already knows how to write such a body — a `BodySource` with no
+  pinned `serve` route already knows how to write such a body — a `BodySource` with no
   length is chunked on HTTP/1.1 and its head is written before the first piece is pulled — so an
   event stream needs only the two response fields that announce it and a source that turns the
   producer's observations into body pieces.

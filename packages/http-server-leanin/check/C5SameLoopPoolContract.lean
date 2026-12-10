@@ -5,10 +5,10 @@
   and its executor, creates `ServerContext` with the public `ServerContext.create`, and binds its
   local loopback listener inside that continuation.
 
-  Boundary: one external loopback client request through the public `HttpServerLeanin.serve`
+  Boundary: one external loopback client request through the public `HttpServerLeanin.serveShared`
   route on the listener's `/c5` target. That served handler calls the public
-  `Http.Session.Pool.sendBounded context.pool` against the same public `serve` route on the same
-  loop at the `/c5/upstream` target, then returns the pool response. The scenario never calls
+  `Http.Session.Pool.sendBounded context.pool` against the same public `serveShared` route on the
+  same loop at the `/c5/upstream` target, then returns the pool response. The scenario never calls
   factory internals and never supplies a pool of its own: the context's pool is the one
   `ServerContext.create` built for that loop and executor.
 
@@ -29,7 +29,7 @@
 
   Clocks: the context's `Controls` are backed by a `HarnessClock` and the pool configuration's
   `now` is the fixed function `pure 0`, so no assertion here reads elapsed time and no test
-  advances a clock. The production `TransportLeanin` connect timeout and the public `serve`
+  advances a clock. The production `TransportLeanin` connect timeout and the public `serveShared`
   route's accept polling run on their own production clocks, as they do outside this check.
 
   Why: the handler's client pool must reach the loop and executor the caller gave the context, and
@@ -168,17 +168,17 @@ def listenerPort (listener : LeanIn.Runtime.Listener) : IO Nat := do
   | .v4 bound => pure bound.port.toNat
   | .v6 bound => pure bound.port.toNat
 
-/-- The `Runtime.runOn` program: start the documented route on the caller's loop and executor,
-run the one external exchange, then stop the executor and drain the serve task. The route start
-is the program's setup, not the boundary action; the client's request to the listener's `/c5`
-target is the sole boundary action. -/
+/-- The `Runtime.runOn` program: start the documented `serveShared` route on the caller's loop and
+executor, run the one external exchange, then stop the executor and drain the serve task. The
+route start is the program's setup, not the boundary action; the client's request to the
+listener's `/c5` target is the sole boundary action. -/
 def serveAndExchange (context : HttpServerLeanin.ServerContext 256)
     (listener : LeanIn.Runtime.Listener)
-    (handler : Http.Server.Handler (HttpServerLeanin.ServerContext 256))
+    (handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256))
     (executor : LeanIn.Runtime.Executor 256) (port : Nat) :
     LeanIn.Task.EAsync IO.Error ByteArray := do
   let serveHandle ← LeanIn.Task.MonadAsync.spawn
-    (HttpServerLeanin.serve context listener handler)
+    (HttpServerLeanin.serveShared context listener handler)
   let client ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
   LeanIn.Net.Tcp.send client c5Request
   let mut wire := ByteArray.empty
@@ -241,13 +241,22 @@ def runCheck : IO Bool := do
                  path := c5UpstreamTarget } }
     -- One served handler carries both targets: `/c5/upstream` is the upstream response, and
     -- `/c5` calls the context's own pool and re-serves the pool's response to the external
-    -- client — status, fields, and the bytes the pool assembled.
-    let handler : Http.Server.Handler (HttpServerLeanin.ServerContext 256) :=
+    -- client — status, fields, and the bytes the pool assembled. The pool call is an `IO` action,
+    -- lifted onto the served handler's `LeanIn.Task.EAsync` channel.
+    let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
       fun innerContext request => do
         if request.head.target == c5UpstreamTarget then
           pure upstreamResponse
         else if request.head.target == c5DownstreamTarget then
-          match ← Http.Session.Pool.sendBounded innerContext.pool poolRequest with
+          let outcome ←
+            (monadLift
+              (Http.Session.Pool.sendBounded innerContext.pool poolRequest :
+                IO (Except (Http.Session.BoundedFailure TransportLeanin.Error)
+                  Http.Response)) :
+              LeanIn.Task.EAsync IO.Error
+                (Except (Http.Session.BoundedFailure TransportLeanin.Error)
+                  Http.Response))
+          match outcome with
           | .ok response =>
               pure { status := response.status, headers := response.headers,
                      body := some (finiteSource response.body) }

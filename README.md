@@ -148,13 +148,16 @@ perform a close handshake.
 
 ## Server
 
-`packages/http-server-leanin` serves HTTP/1.1 over LeanIn's `Runtime.Listener` and
-`Runtime.Conn`. The protocol work stays in the core: `HttpServerLeanin.serve` and `serveShared`
-parse request heads and frame request bodies through the shared `Http.H1` and `Http.Wire` code,
-run a handler from `Http.Server`, and reuse the `Http.Value` types and wire syntax the client
-uses. `serve` is the executor-local default — each accepted connection is spawned on the
-accepting worker's route, and the handler pulls a live request `BodyReader` and returns a response
-whose optional body source is streamed head-first. `serveShared` injects each connection into the
+`packages/http-server-leanin` serves HTTP/1.1 over LeanIn's runtime. The protocol work stays in
+the core: `HttpServerLeanin.serve`, `serveUpgrade` and `serveShared` parse request heads and frame
+request bodies through the shared `Http.H1` and `Http.Wire` code, dispatch a handler, and reuse
+the `Http.Value` and `Http.Server.Response` types and the wire syntax the client uses. `serve` and
+`serveUpgrade` run on LeanIn's pinned group-carrier entrypoint: the caller supplies the executor,
+its own handler context, the carrier count and the address, and each accepted connection is a
+`PinnedConn` whose request pulls, handler work and socket writes — and, on `serveUpgrade`, a
+handover continuation — stay on that connection's owner lane. A response body source's `openReader`
+and `next` instead run on the route-owned blocking pool, while HTTP framing and socket writes stay
+pinned. `serveShared` remains the shared-scheduled route: it injects each connection into the
 caller's executor, reads the whole request body before dispatch, and drains the response body
 before the head declares its size.
 
@@ -169,13 +172,16 @@ list without final `chunked` or with an earlier `chunked` receives `400`. Malfor
 framing is a body-read error, not a `400` request-head refusal. A connection is reused only for
 two HTTP/1.1 messages that neither side marks `Connection: close`.
 
-The caller binds the listener and builds a `ServerContext` from the loop and executor created with
-`Runtime.withCarrierLoop`. The caller starts each route with `Runtime.runOn` on that loop and
-executor; `serve` and `serveShared` poll the listener on that executor, while `StdHandler` and
-`Compat` pass it to `Runtime.serveUntilStopped`. The loop, executor, listener, context and pool
-stay inside the `withCarrierLoop` continuation. `ServerContext` carries the client pool built for
-exactly that loop and executor, so a handler reaches an upstream through `context.pool` on the
-serving loop without opening a nested `Runtime.withCarrierLoop` or sharing a pool across loops.
+`serveShared`, `StdHandler` and `Compat` take the listener the caller binds and a `ServerContext`
+built from the loop and executor created with `Runtime.withCarrierLoop`; the caller starts them
+with `Runtime.runOn` on that same pair. `serveShared` polls the listener on that executor, while
+`StdHandler` and `Compat` pass it to `Runtime.serveUntilStopped`. The loop, executor, listener,
+context and pool stay inside the `withCarrierLoop` continuation, and `ServerContext` carries the
+client pool built for exactly that loop and executor, so a `serveShared` handler reaches an
+upstream through `context.pool` on the serving loop without a nested
+`Runtime.withCarrierLoop` or a pool shared across loops. The pinned routes take no
+`ServerContext`; their handler receives the caller's own context value, and no owner-pinned
+`Context.pool` is exposed.
 
 Two compatibility routes serve `Std.Http`-shaped handlers. `HttpServerLeanin.StdHandler` is the
 streaming route: its handler has the `Std.Http.Server` request and response shape, its
@@ -212,9 +218,10 @@ def renderedHead : Except Http.Wire.WireError ByteArray :=
 
 To carry a client exchange, use a client package: `import TransportStd` and call
 `TransportStd.exchange`, or `import TransportLeanin` and call `TransportLeanin.openStream` or
-`TransportLeanin.openExchange`. To serve, `import HttpServerLeanin`, bind a
-`LeanIn.Runtime.Listener`, build a `ServerContext` over the caller's loop and run
-`HttpServerLeanin.serve` or `serveShared` on it. The package READMEs document their configuration
+`TransportLeanin.openExchange`. To serve, `import HttpServerLeanin`: call
+`HttpServerLeanin.serve` or `serveUpgrade` with the executor, your own handler context, the carrier
+count and the address, or run `serveShared` on a caller-bound listener with a built
+`ServerContext`. The package READMEs document their configuration
 and event surfaces.
 
 ## Scope and limitations

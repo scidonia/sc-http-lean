@@ -17,6 +17,54 @@ open Http
 abbrev SharedHandler (Context : Type) :=
   Context → Http.Server.Request → LeanIn.Task.EAsync IO.Error Http.Server.Response
 
+/-- A request body on a pinned route: each pull is a `Pinned` computation over the accepted
+connection, so the handler issues the read on the connection's own worker lane and waits there for
+the peer's bytes. -/
+structure PinnedBodyReader where
+  /-- The next observation from the request body. -/
+  next : LeanIn.Runtime.Pinned Http.BodyRead
+
+/-- A request as a pinned route delivers it to a `PinnedHandler`: the head as it arrived, and a
+live cursor over the body bytes on the connection's owner lane. -/
+structure PinnedRequest where
+  /-- The parsed head. -/
+  head : Http.H1.RequestHead
+  /-- A live cursor over the request body. -/
+  body : PinnedBodyReader
+
+/-- A handler on a pinned route: the caller's own handler context and the request, in the pinned
+effect. The request body's pulls and the handler's later work are the accepted connection's
+owner-lane operations, and the context is the caller's value rather than `ServerContext`, so the
+caller-loop pool is not exposed to a pinned route. -/
+abbrev PinnedHandler (Context : Type) :=
+  Context → PinnedRequest → LeanIn.Runtime.Pinned Http.Server.Response
+
+/-- A handover on a pinned route: the response head the route writes, and the pinned continuation
+that takes the connection out of HTTP dispatch. The continuation receives the bytes the route had
+already read past the request head and a channel over the same accepted connection, and runs on
+that connection's owner lane, so it must not parse HTTP: those bytes belong to the new protocol. -/
+structure PinnedHandover (Channel : Type) where
+  /-- The response head the route writes before the continuation runs. A handover is an upgrade,
+  so the route admits it only as `101 Switching Protocols`. -/
+  response : Http.Server.Response
+  /-- The scoped continuation over the connection, run once after the head is written. -/
+  continuation : ByteArray → Channel → LeanIn.Runtime.Pinned Unit
+
+/-- What a pinned upgrade-capable handler returns for one request: an ordinary response the route
+writes while the HTTP request loop continues, or a handover that takes the connection out of that
+loop. -/
+inductive PinnedHandlerResult (Channel : Type) where
+  /-- The response the route writes; the connection stays an HTTP connection. -/
+  | response (response : Http.Server.Response)
+  /-- The handover: the route writes the response head and runs the continuation, and parses no
+  further HTTP request on this connection. -/
+  | handover (handover : PinnedHandover Channel)
+
+/-- A pinned upgrade-capable handler: like `PinnedHandler`, but it may hand its connection to a
+scoped pinned continuation. -/
+abbrev PinnedUpgradeHandler (Context Channel : Type) :=
+  Context → PinnedRequest → LeanIn.Runtime.Pinned (PinnedHandlerResult Channel)
+
 /-- The bounds one serving route applies to each request's head, field lines, and body. The head
 and field caps default to the wire codec's own defaults; the body cap defaults to `none`, which
 leaves the request body unbounded as these routes have always left it. A caller opts into a
@@ -52,14 +100,16 @@ private def liftIO {α : Type} (action : IO α) : LeanIn.Task.EAsync IO.Error α
         (pure (Except.error error) : BaseIO (Except IO.Error α)))
     k result ctx⟩
 
-/-- The width of the route's blocking pool, which serves an unknown-length response body: such a
+/-- The width of a route's blocking pool, which serves an unknown-length response body: such a
 producer may wait indefinitely between pieces — a kept-open event stream is the ordinary case — so
 its `openReader` and every `next` pull run on a pool thread and the carrier that would otherwise be
-parked inside the producer stays free for the next connection. A known-length body is finite and
-keeps its inline pull, which is also what keeps its close timing the route's. Several unknown-length
-streams may be waiting on their producers at the same time, so the width is more than one: one
-blocked provider must not hold up another streaming body. The pool is the route's, created with the
-route and shut down when the route has drained. -/
+parked inside the producer stays free for the next connection. Several unknown-length streams may
+be waiting on their producers at the same time, so the width is more than one: one blocked provider
+must not hold up another streaming body. The pool is the route's, created with the route and shut
+down after the group call finishes; `shutdownAndWait` waits for every pool worker to exit and drain
+its queue, so a job that never returns makes this wait unbounded. Both pinned routes send every
+response body source's IO work through the pool whatever its framing, so no producer's blocking IO
+parks its connection's owner lane. -/
 private def streamingPoolWidth : Nat := 4
 
 /-- Whether a header with this name is already present, matched case-insensitively. -/
@@ -84,13 +134,19 @@ private def reusableConnection (head : Http.H1.RequestHead) (response : Http.Ser
     && !connectionHasClose head.headers
     && !connectionHasClose response.headers
 
+/-- Build one response header, or report loudly on a name or value this wire cannot carry. -/
+private def makeHeaderValue (name value : String) : Except IO.Error Http.Header :=
+  match Http.Header.of? name value with
+  | .ok header => .ok header
+  | .error error =>
+      .error (.userError s!"invalid response header {name}: {reprStr error}")
+
 /-- Build one response header, or fail loudly on a name or value this wire cannot carry. -/
 private def makeHeader (name value : String) :
     LeanIn.Task.EAsync IO.Error Http.Header :=
-  match Http.Header.of? name value with
+  match makeHeaderValue name value with
   | .ok header => pure header
-  | .error error =>
-      throw (.userError s!"invalid response header {name}: {reprStr error}")
+  | .error error => throw error
 
 /-! ## Reading the request head -/
 
@@ -194,8 +250,8 @@ private def headLimitRefusal : Http.Server.Response :=
 /-! ## The buffered route's request and response bodies
 
   The shared-scheduled route keeps the whole request body in memory and drains the handler's
-  whole response body before writing. These helpers are that route's; the executor-local route
-  streams both bodies instead. -/
+  whole response body before writing. These helpers are that route's; the pinned route streams
+  both bodies instead. -/
 
 /-- Refuse a decoded request-body piece that would carry the request past its configured byte
 cap, naming the cap. Exactly the cap is accepted; the first octet over it is refused. -/
@@ -304,21 +360,30 @@ private def drainBodySource (source : Http.BodySource) :
 /-- The handler's declared `Content-Length`, or a loud failure for more than one field or a value
 that is not a decimal count. A response carries at most one `Content-Length`, so even two identical
 fields are refused rather than folded into one. -/
-private def declaredContentLength? (headers : Array Http.Header) :
-    LeanIn.Task.EAsync IO.Error (Option Nat) := do
+private def declaredContentLengthValue (headers : Array Http.Header) :
+    Except IO.Error (Option Nat) :=
   let values := headers.filterMap fun header =>
     if header.nameEq "content-length" then some header.value else none
   if values.size > 1 then
-    throw (.userError
+    .error (.userError
       s!"the response carries {values.size} Content-Length fields; a response must carry at most one")
-  match values[0]? with
-  | none => pure none
-  | some text =>
-      match text.trimAscii.toString.toNat? with
-      | some length => pure (some length)
-      | none =>
-          throw (.userError
-            s!"the response declares an invalid Content-Length: {reprStr text}")
+  else
+    match values[0]? with
+    | none => .ok none
+    | some text =>
+        match text.trimAscii.toString.toNat? with
+        | some length => .ok (some length)
+        | none =>
+            .error (.userError
+              s!"the response declares an invalid Content-Length: {reprStr text}")
+
+/-- The handler's declared `Content-Length`, or a loud failure for more than one field or a value
+that is not a decimal count. -/
+private def declaredContentLength? (headers : Array Http.Header) :
+    LeanIn.Task.EAsync IO.Error (Option Nat) :=
+  match declaredContentLengthValue headers with
+  | .ok value => pure value
+  | .error error => throw error
 
 /-- Refuse a handler-returned informational status before the route writes any response byte. -/
 private def refuseInformational (status : Http.Status) :
@@ -428,17 +493,17 @@ private def writeResponseBuffered (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.R
           LeanIn.Runtime.Conn.send conn hooks body
         pure persist
 
-/-! ## The executor-local route's streaming response
+/-! ## The response body framing
 
   The head is written before the body source is opened, and each piece is written as it is
   pulled. The source's `length` selects the framing: an exact length is written (and checked) as
   `Content-Length`, an unknown length is chunked on HTTP/1.1 and close-delimited otherwise. A
   HEAD request and a status that forbids a body write no body bytes and never open the source.
 
-  An unknown-length body may wait indefinitely between pieces, so a chunked body's reader is
-  opened and pulled on the route's blocking pool and the carrier stays free. A known-length body
-  is finite: its reader is opened and pulled inline, which keeps the connection's close timing
-  the route's. -/
+  Every source pull, known-length or not, is the source's `IO` work, so the pinned route runs it
+  on its blocking pool: a producer that waits between pieces must not park the connection's owner
+  lane, which keeps a gated event stream from holding the carrier. The chunk framing written here
+  and every socket send stay the owner's. -/
 
 /-- One lowercase hexadecimal digit. -/
 private def chunkHexDigit (n : Nat) : Char :=
@@ -471,60 +536,6 @@ private inductive ResponseFraming where
   | chunked
   /-- Body bytes run until the connection closes. -/
   | closeDelimited
-
-/-- Write a fixed-length response body, checking every piece against the declared count and the
-final count against it exactly. An over-long piece is refused before it is written; a short body
-is an error after the declared bytes that were written, so the connection closes without a second
-response. -/
-private partial def streamFixed (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
-    (reader : Http.BodyReader) (declared written : Nat) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  match ← liftIO reader.next with
-  | .piece piece =>
-      if written + piece.size > declared then
-        throw (.userError
-          s!"the response body exceeds its declared Content-Length {declared}: {written + piece.size} bytes were supplied")
-      if !piece.isEmpty then
-        LeanIn.Runtime.Conn.send conn hooks piece
-      streamFixed conn hooks reader declared (written + piece.size)
-  | .end =>
-      if written != declared then
-        throw (.userError
-          s!"the response body ended after {written} of {declared} declared bytes")
-  | .error detail =>
-      throw (.userError
-        s!"the response body source failed after {written} of {declared} bytes: {detail}")
-
-/-- Write a chunked response body. Each nonempty piece is its own chunk, and the terminal zero
-chunk is written only after the source reports its end; a source error after the head was written
-closes the connection without a terminal chunk or a second response. The producer may wait
-indefinitely between pieces, so every pull runs on the route's blocking pool. -/
-private partial def streamChunked (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
-    (pool : LeanIn.Runtime.BlockingPool) (reader : Http.BodyReader) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  match ← LeanIn.Runtime.spawnBlockingE pool hooks reader.next with
-  | .piece piece =>
-      if !piece.isEmpty then do
-        LeanIn.Runtime.Conn.send conn hooks (chunkSizeLine piece.size)
-        LeanIn.Runtime.Conn.send conn hooks piece
-        LeanIn.Runtime.Conn.send conn hooks chunkDataEnd
-      streamChunked conn hooks pool reader
-  | .end => LeanIn.Runtime.Conn.send conn hooks lastChunk
-  | .error detail =>
-      throw (.userError
-        s!"the response body source failed before the terminal chunk: {detail}")
-
-/-- Write a close-delimited response body: the pieces as they arrive, with the connection's close
-as the body's end. A source error closes the connection without a second response. -/
-private partial def streamUntilClose (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
-    (reader : Http.BodyReader) : LeanIn.Task.EAsync IO.Error Unit := do
-  match ← liftIO reader.next with
-  | .piece piece =>
-      if !piece.isEmpty then LeanIn.Runtime.Conn.send conn hooks piece
-      streamUntilClose conn hooks reader
-  | .end => pure ()
-  | .error detail =>
-      throw (.userError s!"the response body source failed: {detail}")
 
 /-- The response body framing this route writes, together with the framing header it must add
 when the handler did not supply one. A HEAD request and a status that forbids a body never pull
@@ -559,254 +570,7 @@ private def chooseFraming (headOnly forbidsContentLength : Bool) (declared : Opt
               (ResponseFraming.chunked, some ("Transfer-Encoding", "chunked"))
             else (ResponseFraming.closeDelimited, none)
 
-/-- Write one response head-first and stream its body piece by piece. An informational status is
-refused before the head, and a 205 response is written bodyless with zero-length framing without
-opening its source. The handler's own `Transfer-Encoding` is refused; a declared
-`Content-Length` is validated against the source's known length rather than trusted; a status
-that forbids `Content-Length` refuses one. The route writes the connection field itself: a
-response that leaves the connection reusable carries none, and one that ends it carries exactly
-`Connection: close` — because the request or the handler's response asked for the close, because
-the response's version is not HTTP/1.1, or because a close-delimited body ends only when the
-connection does. Returns whether the connection remains reusable after the response. -/
-private def writeResponseStreaming (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
-    (pool : LeanIn.Runtime.BlockingPool) (method : Http.Method) (persist : Bool)
-    (response : Http.Server.Response) :
-    LeanIn.Task.EAsync IO.Error Bool := do
-  refuseInformational response.status
-  if hasHeader response.headers "transfer-encoding" then
-    throw (.userError
-      "the response carries Transfer-Encoding, which this route does not write")
-  let declared ← declaredContentLength? response.headers
-  let (framing, framingHeader?) ←
-    if statusForbidsContent response.status then do
-      checkNoContentLength? declared
-      pure (ResponseFraming.noBody, noContentFramingHeader declared)
-    else do
-      let headOnly := method == .head || response.status.isNoBody
-      let forbidsContentLength := response.status.code == 204
-      if forbidsContentLength && declared.isSome then
-        throw (.userError
-          s!"the response status {response.status.code} must not carry Content-Length")
-      let suppliedLength? : Option Nat :=
-        match response.body with
-        | none => if headOnly then none else some 0
-        | some source => source.length
-      match declared with
-      | some declaredLength =>
-          match suppliedLength? with
-          | some length =>
-              if declaredLength != length then
-                throw (.userError
-                  s!"the response declares Content-Length {declaredLength}, but its body source supplies {length} bytes")
-          | none =>
-              if !headOnly then
-                throw (.userError
-                  "the response declares Content-Length, but its body source does not know its length")
-      | none => pure ()
-      pure (chooseFraming headOnly forbidsContentLength declared response)
-  let keepAlive :=
-    match framing with
-    | .closeDelimited => false
-    | _ => persist
-  let mut headers := response.headers
-  match framingHeader? with
-  | some (name, value) =>
-      let header ← makeHeader name value
-      headers := headers.push header
-  | none => pure ()
-  -- The connection's semantics are the route's, not the handler's: every handler-supplied
-  -- Connection field is removed, and a connection that ends carries exactly one `Connection:
-  -- close`. A response that leaves the connection reusable carries no Connection field at all.
-  headers := headers.filter fun header => !header.nameEq "connection"
-  if !keepAlive then
-    headers := headers.push (← makeHeader "Connection" "close")
-  match Http.H1.encodeResponseHead response.status headers response.version "" with
-  | .error error =>
-      throw (.userError s!"cannot encode the response head: {reprStr error}")
-  | .ok head =>
-      LeanIn.Runtime.Conn.send conn hooks head
-  match framing with
-  | .noBody => pure ()
-  | .fixed length =>
-      match response.body with
-      | none => pure ()
-      | some source =>
-          let reader ← liftIO source.openReader
-          streamFixed conn hooks reader length 0
-  | .chunked =>
-      match response.body with
-      | none => pure ()
-      | some source =>
-          let reader ← LeanIn.Runtime.spawnBlockingE pool hooks source.openReader
-          streamChunked conn hooks pool reader
-  | .closeDelimited =>
-      match response.body with
-      | none => pure ()
-      | some source =>
-          let reader ← liftIO source.openReader
-          streamUntilClose conn hooks reader
-  pure keepAlive
-
-/-! ## The executor-local route's live request body
-
-  The cursor drives the shared incremental decoder directly and never holds the body as one
-  array. When the decoder needs more bytes, the cursor re-enters the caller-owned loop with
-  `Runtime.runOn` on the same loop and executor that serve the connection, so the handler's pull
-  parks on that loop and resumes on its owning thread. A nested `withCarrierLoop` is not used:
-  the runtime refuses it, and the connection already has the one loop it needs. -/
-
-/-- A live cursor over one request body: the incremental decoder, the bytes the connection has
-delivered but the decoder has not consumed, and the bytes the decoder returned beyond the
-completed body. -/
-private structure RequestCursor (cap : Nat) where
-  /-- The serving loop and executor the cursor re-enters for more bytes. -/
-  context : ServerContext cap
-  /-- The connection the body is read from. -/
-  conn : LeanIn.Runtime.Conn
-  /-- The connection's hooks. -/
-  hooks : LeanIn.Runtime.Hooks
-  /-- The wire bounds the decoder applies: the head-line and trailer-field caps. -/
-  limits : Http.Wire.Limits
-  /-- The decoded request-entity byte cap, or `none` for an unbounded body. -/
-  maxBodyBytes : Option Nat
-  /-- The decoder's continuation state. -/
-  state : IO.Ref Http.Wire.RequestBody.State
-  /-- Bytes delivered by the connection and not yet handed to the decoder. -/
-  pending : IO.Ref ByteArray
-  /-- Whether the body has ended. -/
-  finished : IO.Ref Bool
-  /-- The first failure this cursor reported, so later pulls report the same one. -/
-  failure : IO.Ref (Option String)
-  /-- The bytes beyond the completed body, belonging to the next request on the connection. The
-  connection route parses them as that request's head only after the body has completed. -/
-  rest : IO.Ref ByteArray
-  /-- The decoded entity octets already exposed to the handler. -/
-  received : IO.Ref Nat
-  /-- Whether the body crossed its configured byte cap. The route closes the connection without
-  writing the handler's response for such a failure, which distinguishes it from an ordinary
-  framing or truncation failure. -/
-  overflowed : IO.Ref Bool
-  /-- Whether the chunked trailer section crossed the configured field cap. The route suppresses
-  the handler's response for that failure, as it does for a body-cap overflow. -/
-  trailerLimited : IO.Ref Bool
-
-/-- A cursor at the start of a request body whose first input is the head's remainder. -/
-private def RequestCursor.new {cap : Nat} (context : ServerContext cap)
-    (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
-    (limits : Http.Wire.Limits) (maxBodyBytes : Option Nat)
-    (state : Http.Wire.RequestBody.State) (pending : ByteArray) :
-    IO (RequestCursor cap) := do
-  let state ← IO.mkRef state
-  let pending ← IO.mkRef pending
-  let finished ← IO.mkRef false
-  let failure ← IO.mkRef (none : Option String)
-  let rest ← IO.mkRef ByteArray.empty
-  let received ← IO.mkRef 0
-  let overflowed ← IO.mkRef false
-  let trailerLimited ← IO.mkRef false
-  pure (RequestCursor.mk context conn hooks limits maxBodyBytes state pending finished
-    failure rest received overflowed trailerLimited)
-
-/-- Finish the body with its final bytes and the input beyond it. -/
-private def RequestCursor.finishWith (cursor : RequestCursor cap)
-    (bytes rest : ByteArray) : IO Http.BodyRead := do
-  cursor.rest.set rest
-  cursor.finished.set true
-  if bytes.isEmpty then pure .end else pure (.piece bytes)
-
-/-- Report one failure, and remember it so a later pull reports the same detail. -/
-private def RequestCursor.fail (cursor : RequestCursor cap) (detail : String) :
-    IO Http.BodyRead := do
-  cursor.failure.set (some detail)
-  pure (.error detail)
-
-/-- Admit decoded request-entity octets under the configured body cap. Octets up to the cap are
-returned for exposure; the first octet over it is refused, and the overflow is recorded so the
-route can suppress the handler's response. A piece that crosses the cap yields its admitted
-prefix, which the caller exposes before the refusal is reported on the next pull. -/
-private def RequestCursor.admit (cursor : RequestCursor cap) (bytes : ByteArray) :
-    IO (ByteArray × Option Nat) := do
-  match cursor.maxBodyBytes with
-  | none => pure (bytes, none)
-  | some maxBytes =>
-      let received ← cursor.received.get
-      if received + bytes.size <= maxBytes then
-        cursor.received.set (received + bytes.size)
-        pure (bytes, none)
-      else
-        cursor.overflowed.set true
-        pure (bytes.extract 0 (maxBytes - received), some maxBytes)
-
-/-- Report a body that crossed its configured cap: expose the admitted prefix, if any, and report
-the refusal on the next pull. -/
-private def RequestCursor.overflowRead (cursor : RequestCursor cap)
-    (piece : ByteArray) (maxBytes : Nat) : IO Http.BodyRead := do
-  let detail := s!"the request body exceeds the configured limit of {maxBytes} bytes"
-  cursor.failure.set (some detail)
-  if piece.isEmpty then pure (.error detail) else pure (.piece piece)
-
-/-- The next observation from the request body. The decoder's data and completion outcomes are
-returned to the handler; a connection that needs more bytes is read with a nested
-`Runtime.runOn` on the serving loop; end of input is completed through `RequestBody.endOfInput`
-only when the framing is complete, and a malformed or truncated body is a typed error. -/
-private partial def RequestCursor.next (cursor : RequestCursor cap) : IO Http.BodyRead := do
-  if ← cursor.finished.get then
-    pure .end
-  else
-    match ← cursor.failure.get with
-    | some detail => pure (.error detail)
-    | none =>
-        let input ← cursor.pending.get
-        cursor.pending.set ByteArray.empty
-        let state ← cursor.state.get
-        match Http.Wire.RequestBody.step cursor.limits state input with
-        | .data bytes nextState =>
-            cursor.state.set nextState
-            match ← cursor.admit bytes with
-            | (piece, some maxBytes) => cursor.overflowRead piece maxBytes
-            | (_, none) => pure (.piece bytes)
-        | .completed bytes _trailers rest =>
-            match ← cursor.admit bytes with
-            | (piece, some maxBytes) => cursor.overflowRead piece maxBytes
-            | (_, none) => cursor.finishWith bytes rest
-        | .error (.tooManyHeaderFields _) =>
-            cursor.trailerLimited.set true
-            cursor.fail "the request trailer section exceeds the configured field limit"
-        | .error error =>
-            cursor.fail s!"request body framing refused: {reprStr error}"
-        | .needMore nextState =>
-            cursor.state.set nextState
-            match ← LeanIn.Runtime.runOn cursor.context.loop cursor.context.executor
-                (LeanIn.Runtime.Conn.recv cursor.conn cursor.hooks (65536 : UInt64)) with
-            | .error error =>
-                cursor.fail
-                  s!"the connection failed while reading the request body: {error}"
-            | .ok none =>
-                match Http.Wire.RequestBody.endOfInput nextState with
-                | .completed bytes _trailers rest =>
-                    match ← cursor.admit bytes with
-                    | (piece, some maxBytes) => cursor.overflowRead piece maxBytes
-                    | (_, none) => cursor.finishWith bytes rest
-                | .error error =>
-                    cursor.fail s!"request body framing refused: {reprStr error}"
-                | _ =>
-                    cursor.fail
-                      "the request body decoder did not complete at end of input"
-            | .ok (some bytes) =>
-                cursor.pending.set bytes
-                cursor.next
-
 /-! ## Connection handling -/
-
-/-- Pull the request body cursor to its completion after the response, so the bytes beyond the
-body are the next request's rather than this one's. `none` means the body did not complete: its
-framing failed or the peer truncated it, so the connection cannot be reused. -/
-private partial def drainRequestBody {cap : Nat} (cursor : RequestCursor cap) :
-    LeanIn.Task.EAsync IO.Error (Option ByteArray) := do
-  match ← liftIO cursor.next with
-  | .piece _ => drainRequestBody cursor
-  | .end => pure (some (← liftIO cursor.rest.get))
-  | .error _ => pure none
 
 /-- Serve one accepted connection on the shared-scheduled route: read one request, invoke the
 handler, write the response after draining its body, and reuse the connection for the next
@@ -856,36 +620,31 @@ private partial def handleConnectionBuffered {cap : Nat} (context : ServerContex
 /-! ## The upgrade handover channel
 
   A continuation that takes over an accepted connection reaches it only through this channel. The
-  representation — the serving loop and executor, the accepted connection, and the connection's
-  hooks — stays private to the route that accepted it: an opaque spec keeps a public eliminator
-  off the type, so no caller can assemble a channel from parts it supplied, inspect one, or reach
-  the connection except through the channel's operations. Only the handover site below builds a
-  channel, over the connection this route is serving. -/
+  representation — the accepted `PinnedConn` — stays private to the route that accepted it: an
+  opaque spec keeps a public eliminator off the type, so no caller can assemble a channel from
+  parts it supplied, inspect one, or reach the connection except through the channel's operations.
+  Only the pinned handover site below builds a channel, over the connection it is serving. -/
 
-/-- The representation of an upgrade channel: the serving loop and executor every operation runs
-on, the accepted connection, and that connection's hooks. -/
-private structure UpgradeChannelImpl (cap : Nat) where
-  /-- The serving loop and executor the channel's operations run on. -/
-  context : ServerContext cap
+/-- The representation of an upgrade channel: the accepted pinned connection the continuation
+owns. Every channel operation is a pinned effect on that connection's owner lane. -/
+private structure UpgradeChannelImpl where
   /-- The accepted connection the continuation owns. -/
-  conn : LeanIn.Runtime.Conn
-  /-- The connection's hooks. -/
-  hooks : LeanIn.Runtime.Hooks
+  pc : LeanIn.Runtime.PinnedConn
 
 namespace UpgradeChannel
 
 /-- The operations behind an upgrade channel, kept in a private spec so the public type has no
-public eliminator: no `casesOn` can reach the connection or the serving context behind one. -/
+public eliminator: no `casesOn` can reach the connection behind one. -/
 private structure Spec (cap : Nat) where
   /-- The value's own type. -/
   ty : Type
   /-- Wrap the implementation the route constructed. -/
-  ofImpl : UpgradeChannelImpl cap → ty
+  ofImpl : UpgradeChannelImpl → ty
   /-- Unwrap a value for an operation in this module. -/
-  toImpl : ty → UpgradeChannelImpl cap
+  toImpl : ty → UpgradeChannelImpl
 
 private def specImpl (cap : Nat) : Spec cap where
-  ty := UpgradeChannelImpl cap
+  ty := UpgradeChannelImpl
   ofImpl := id
   toImpl := id
 
@@ -894,152 +653,48 @@ private opaque spec (cap : Nat) : Spec cap := specImpl cap
 end UpgradeChannel
 
 /-- **A connection an upgrade continuation owns.** A token rather than the connection itself: the
-serving context, connection, and hooks behind it are the private spec's, so only this route builds
-one, and a continuation holds it and issues every connection operation through `recv` and `send`.
--/
+accepted `PinnedConn` behind it is the private spec's, so only this route builds one, and a
+continuation holds it and issues every connection operation through `recv` and `send`. -/
 def UpgradeChannel (cap : Nat) : Type := (UpgradeChannel.spec cap).ty
 
 namespace UpgradeChannel
 
 /-- Build the channel over the connection this route has just accepted, for its continuation.
 Private: only the handover site in this module constructs one. -/
-private def ofConn {cap : Nat} (context : ServerContext cap) (conn : LeanIn.Runtime.Conn)
-    (hooks : LeanIn.Runtime.Hooks) : UpgradeChannel cap :=
-  (UpgradeChannel.spec cap).ofImpl ⟨context, conn, hooks⟩
+private def ofConn {cap : Nat} (pc : LeanIn.Runtime.PinnedConn) : UpgradeChannel cap :=
+  (UpgradeChannel.spec cap).ofImpl ⟨pc⟩
 
 /-- The representation behind a channel, for this module's operations. -/
-private def toImpl {cap : Nat} (channel : UpgradeChannel cap) : UpgradeChannelImpl cap :=
+private def toImpl {cap : Nat} (channel : UpgradeChannel cap) : UpgradeChannelImpl :=
   (UpgradeChannel.spec cap).toImpl channel
 
-/-- Receive up to `size` bytes from the connection, re-entering the serving loop for the read.
-`none` is the peer's end of stream, which is not a failure. -/
+/-- Receive up to `size` bytes on the connection, a pinned operation on its owner lane. `none` is
+the peer's end of stream, which is not a failure. -/
 def recv {cap : Nat} (channel : UpgradeChannel cap) (size : UInt64 := 65536) :
-    IO (Option ByteArray) := do
-  let impl := UpgradeChannel.toImpl channel
-  match ← LeanIn.Runtime.runOn impl.context.loop impl.context.executor
-      (LeanIn.Runtime.Conn.recv impl.conn impl.hooks size) with
-  | .ok bytes => pure bytes
-  | .error error => throw error
+    LeanIn.Runtime.Pinned (Option ByteArray) :=
+  LeanIn.Runtime.PinnedConn.recv (UpgradeChannel.toImpl channel).pc size
 
-/-- Send one buffer on the connection, re-entering the serving loop for the write. -/
-def send {cap : Nat} (channel : UpgradeChannel cap) (bytes : ByteArray) : IO Unit := do
-  let impl := UpgradeChannel.toImpl channel
-  match ← LeanIn.Runtime.runOn impl.context.loop impl.context.executor
-      (LeanIn.Runtime.Conn.send impl.conn impl.hooks bytes) with
-  | .ok () => pure ()
-  | .error error => throw error
+/-- Send one buffer on the connection, a pinned operation on its owner lane. -/
+def send {cap : Nat} (channel : UpgradeChannel cap) (bytes : ByteArray) :
+    LeanIn.Runtime.Pinned Unit :=
+  LeanIn.Runtime.PinnedConn.send (UpgradeChannel.toImpl channel).pc bytes
 
 end UpgradeChannel
 
 /-- The typed refusal that stops this handover before its head is written, or `none` when the
 head may be committed and the continuation run. -/
-def handoverRefusal? {cap : Nat} (framing : Http.Wire.RequestFraming)
-    (handover : Http.Server.Handover (UpgradeChannel cap)) : Option HandoverRefusal :=
-  if handover.response.status.code != 101 then
-    some (.statusNotSwitching handover.response.status)
-  else if handover.response.body.isSome then
+def handoverRefusal? (framing : Http.Wire.RequestFraming)
+    (response : Http.Server.Response) : Option HandoverRefusal :=
+  if response.status.code != 101 then
+    some (.statusNotSwitching response.status)
+  else if response.body.isSome then
     some .responseCarriesBody
-  else if !(Http.Wire.headerValues handover.response.headers "content-length").isEmpty
-      || !(Http.Wire.headerValues handover.response.headers "transfer-encoding").isEmpty then
+  else if !(Http.Wire.headerValues response.headers "content-length").isEmpty
+      || !(Http.Wire.headerValues response.headers "transfer-encoding").isEmpty then
     some .responseCarriesForbiddenFraming
   else if requestFramingCarriesNoEntity framing then
     none
   else some (.requestCarriesEntity framing)
-
-/-- Serve one accepted connection on the executor-local route: read one request head, hand the
-handler a live body cursor, and write its response head-first while streaming the body source
-piece by piece. The request body's framing is validated before the handler runs, so a
-contradictory request never reaches it. An ordinary response drains the body cursor to its
-completion before the response's connection field is decided, so buffered body bytes are never
-parsed as the next request and a body that does not complete is answered with a close. A
-handover instead leaves HTTP dispatch here: the retained bytes after the request head are the
-continuation's first bytes, so the cursor is never drained, the 101 head is written, the
-continuation runs inside this accepted connection's body, and no further request head is parsed
-on this connection. A refused handover is delivered to `onRefusal` as its typed value before any
-response byte, and only this connection then closes without a response. -/
-private partial def handleConnectionStreaming {cap : Nat} (context : ServerContext cap)
-    (hooks : LeanIn.Runtime.Hooks) (pool : LeanIn.Runtime.BlockingPool)
-    (handler : Http.Server.UpgradeHandler (ServerContext cap) (UpgradeChannel cap))
-    (onRefusal : HandoverRefusal → IO Unit) (requestLimits : RequestLimits)
-    (conn : LeanIn.Runtime.Conn) (pending : ByteArray) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  match ← readHead? conn hooks requestLimits pending with
-  | .endOfConnection => pure ()
-  | .limit => do
-      let _ ← writeResponseStreaming conn hooks pool .get false headLimitRefusal
-      pure ()
-  | .ok head afterHead => do
-      match framingRefusal? head with
-      | some status => do
-          let _ ← writeResponseStreaming conn hooks pool head.method false
-            (refusalResponse head status)
-          pure ()
-      | none => do
-          if fixedBodyOverLimit requestLimits head then do
-            -- A declared fixed length beyond the body cap is refused with 413 and a close
-            -- before the handler runs.
-            let _ ← writeResponseStreaming conn hooks pool head.method false
-              (refusalResponse head { code := 413 })
-            pure ()
-          else do
-            let decoder ←
-              match Http.H1.requestBodyDecoder head with
-              | .ok state => pure state
-              | .error error =>
-                  throw (.userError s!"request body framing refused: {reprStr error}")
-            let cursor ← liftIO
-              (RequestCursor.new context conn hooks requestLimits.wire
-                requestLimits.maxBodyBytes decoder afterHead)
-            let reader : Http.BodyReader := { next := cursor.next }
-            let result ← liftIO (handler context { head := head, body := reader })
-            match result with
-            | .response response => do
-                -- The body must complete before the response's connection field is decided: a
-                -- response that leaves the connection reusable carries no close field, so a body
-                -- that turns out incomplete has to be answered with a close instead.
-                let rest? ← drainRequestBody cursor
-                if ← liftIO cursor.overflowed.get then
-                  -- The body crossed its configured byte cap. The handler's response must not be
-                  -- written, and the connection ends here.
-                  pure ()
-                else if ← liftIO cursor.trailerLimited.get then
-                  -- The chunked trailer section crossed the configured field cap. No trailer
-                  -- field is exposed, the handler's response is suppressed, and the connection
-                  -- ends here without a numeric status.
-                  pure ()
-                else
-                  match rest? with
-                  | some rest => do
-                      let reusable ←
-                        writeResponseStreaming conn hooks pool head.method
-                          (reusableConnection head response) response
-                      if reusable then
-                        handleConnectionStreaming context hooks pool handler onRefusal requestLimits
-                          conn rest
-                      else pure ()
-                  | none => do
-                      let _ ← writeResponseStreaming conn hooks pool head.method false response
-                      pure ()
-            | .handover handover => do
-                -- The handover is validated before any response byte. A refused handover is
-                -- delivered to the caller's observer as its typed value, and only this
-                -- connection closes: the route keeps serving and no response head is committed.
-                -- Response Content-Length and Transfer-Encoding fields are refused
-                -- case-insensitively; supplied fields are never rewritten.
-                -- The request's own framing verdict decides whether it carries an entity: only
-                -- an absent or a zero-length framing continues, because every other framing
-                -- would put HTTP body octets in the continuation's first bytes.
-                match Http.H1.requestBodyFraming head with
-                | .error error =>
-                    throw (.userError s!"request body framing refused: {reprStr error}")
-                | .ok framing =>
-                    match handoverRefusal? framing handover with
-                    | some refusal => liftIO (onRefusal refusal)
-                    | none => do
-                        writeHandoverHead conn hooks handover.response
-                        let channel := UpgradeChannel.ofConn context conn hooks
-                        liftIO (handover.continuation afterHead channel)
-                pure ()
 
 /-- Accept until the executor is stopping, starting each accepted connection through
 `launch` and draining the bodies already started before returning. The poll interval is the
@@ -1066,65 +721,619 @@ private partial def acceptLoop {cap : Nat} (context : ServerContext cap)
           LeanIn.Task.EAsync IO.Error Unit)
         acceptLoop context hooks clock listener interval launch registry
 
-/-- Serve accepted connections on the executor-local route: one connection body per accepted
-client, launched on the executor and drained when the route stops. Both `serve` and
-`serveUpgrade` are this route; the handler result decides whether a connection ever leaves HTTP
-dispatch, and `onRefusal` is the route's channel for a handover it refused. -/
-private def serveExecutorLocal {cap : Nat} (context : ServerContext cap)
-    (listener : LeanIn.Runtime.Listener)
-    (handler : Http.Server.UpgradeHandler (ServerContext cap) (UpgradeChannel cap))
-    (onRefusal : HandoverRefusal → IO Unit) (requestLimits : RequestLimits) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  let pool ← liftIO (LeanIn.Runtime.BlockingPool.new streamingPoolWidth)
-  let hooks : LeanIn.Runtime.Hooks ← liftIO LeanIn.Runtime.Hooks.new
-  let clock := LeanIn.Runtime.Clock.live hooks
-  let body := fun client =>
-    handleConnectionStreaming context hooks pool handler onRefusal requestLimits client
-      ByteArray.empty
-  let launch : LeanIn.Runtime.Conn → LeanIn.Task.EAsync IO.Error
-      (LeanIn.Task.Task (Except IO.Error Unit)) :=
-    fun client => LeanIn.Task.EAsync.ofAsync
-      (LeanIn.Task.Async.spawn (LeanIn.Runtime.Conn.serveBody body client))
-  let registry : LeanIn.Task.Registry (Except IO.Error Unit) ←
-    liftIO LeanIn.Task.Registry.new
-  -- The pool's threads are the route's, and the route owns their lifetime: the accept loop drains
-  -- every connection it started before it returns, so a shutdown after the loop ends no job early.
-  -- A loop that fails still shuts the pool down before the failure leaves `serveExecutorLocal`, so
-  -- no worker thread outlives the route either way.
+/-! ## The pinned group-carrier route
+
+  `serve` and `serveUpgrade` run on LeanIn's pinned group-carrier entrypoint: the caller supplies
+  the executor the group starts its carriers on, its own handler context, and the address the group
+  binds, and LeanIn starts one dedicated worker per carrier. Each accepted connection is delivered
+  as a `PinnedConn` body, so the route's reads, writes and handler dispatch stay on the loop that
+  accepted the connection. The package starts no loop, executor, or listener of its own: the group
+  does, and the routes never receive a `ServerContext` or a caller-loop pool.
+
+  A pinned body cannot lift `IO` directly (`Pinned` has no `MonadLift IO`), and the accepted
+  connection is not a `Conn`. The published operations are used instead: `PinnedConn.recv`/`send`
+  read and write the connection on its owner lane, and `PinnedConn.awaitLeaf` runs one `IO` action
+  and resumes the pinned step on that owner. The routes' handlers are `PinnedHandler` and
+  `PinnedUpgradeHandler`, so their request-body pulls and their own work are pinned computations on
+  the same owner lane: there is no IO handler thread and no body handover queue.
+
+  The request body stays lazy: `PinnedRequest.body.next` decodes the bytes already available and
+  calls `PinnedConn.recv` only when the decoder needs more, so the peer's bytes are read by the
+  handler's own pull rather than ahead of it. After the handler returns, the route drains the
+  remainder on the owner lane before deciding reuse, so the next request starts at the decoder's
+  exact rest bytes and a body-cap or trailer-field crossing is still observed and suppresses the
+  response. A body that fails or is truncated hands the handler the received prefix followed by
+  the typed error. Response framing, chunking and every socket write stay on the owner lane; only
+  the IO response body source's `openReader`/`next` work runs on the route's blocking pool, which
+  keeps a gated SSE producer from occupying the carrier. -/
+
+/-- Map one completed leaf registration back into the pinned effect. -/
+private def pinnedLeafResult {α : Type} (result : LeanIn.Runtime.PinnedConn.LeafResult α) :
+    LeanIn.Runtime.Pinned α :=
+  match result with
+  | .value value => LeanIn.Runtime.Pinned.ret value
+  | .error error => LeanIn.Runtime.Pinned.fail error
+  | .abort error => LeanIn.Runtime.Pinned.fail error
+
+/-- A `partial` definition needs an inhabitant for its nonterminating fallback, and the pinned
+effect is opaque to `Nonempty` synthesis. A failed pinned computation inhabits every pinned type;
+the fallback is reached only when the recursion it guards does not terminate, which these
+definitions' transitions never do for a conforming peer. -/
+private instance : Inhabited (LeanIn.Runtime.Pinned α) :=
+  ⟨LeanIn.Runtime.Pinned.fail default⟩
+
+/-- Run one `IO` action on the connection's owner lane and resume the pinned step there. The
+action runs in this step, under one leaf registration; its failure becomes the pinned effect's
+failure, and the continuation is delivered through the connection's owner route. Only the route's
+own non-blocking bookkeeping runs here — the request-body cursor's state, and the observations it
+records. Anything that may block, and every response body source's `openReader`/`next`, is the
+route's blocking-pool work and goes through `pinnedBlocking` instead. -/
+private def pinnedLiftIO {α : Type} (pc : LeanIn.Runtime.PinnedConn) (action : IO α) :
+    LeanIn.Runtime.Pinned α := do
+  let result ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
+    let outcome : Except IO.Error α ←
+      try
+        pure (.ok (← action))
+      catch error =>
+        pure (.error error)
+    resume (match outcome with
+      | .ok value => .value value
+      | .error error => .error error)
+  pinnedLeafResult result
+
+/-- Run one blocking `IO` action on the route's blocking pool and resume the pinned step on the
+connection's owner lane. This is where a response body source's `IO` work runs: its `openReader`
+and every `next` pull, whatever framing is written, submit to the pool and the carrier that would
+otherwise be parked inside the producer stays free for the next connection. A gated event stream
+is the ordinary case, and a finite body takes the same route so no producer's blocking IO ever
+occupies the connection's owner lane. -/
+private def pinnedBlocking {α : Type} (pc : LeanIn.Runtime.PinnedConn)
+    (pool : LeanIn.Runtime.BlockingPool) (action : IO α) : LeanIn.Runtime.Pinned α := do
+  let result ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
+    let job : IO Unit := do
+      let outcome : Except IO.Error α ←
+        try
+          pure (.ok (← action))
+        catch error =>
+          pure (.error error)
+      resume (match outcome with
+        | .ok value => .value value
+        | .error error => .error error)
+    try
+      pool.submit job
+    catch error =>
+      resume (.error error)
+  pinnedLeafResult result
+
+/-- Read one request head on the accepted connection's owner lane. The semantics are the
+buffered route's: a clean end between requests, a head over the configured head-byte or
+field-count bound, or a parsed head with the bytes after it. -/
+private partial def readHeadPinned (pc : LeanIn.Runtime.PinnedConn)
+    (requestLimits : RequestLimits) (input : ByteArray) :
+    LeanIn.Runtime.Pinned HeadRead := do
+  match Http.H1.parseRequestHead requestLimits.wire input with
+  | .ok (head, rest) => pure (.ok head rest)
+  | .error error =>
+      match error with
+      | .headTooLarge _ => pure .limit
+      | .tooManyHeaderFields _ => pure .limit
+      | .headIncomplete =>
+          match ← LeanIn.Runtime.PinnedConn.recv pc (65536 : UInt64) with
+          | none =>
+              if input.isEmpty then pure .endOfConnection
+              else throw (.userError "the peer closed before a complete request head arrived")
+          | some bytes => readHeadPinned pc requestLimits (input ++ bytes)
+      | _ => throw (.userError s!"malformed request head: {reprStr error}")
+
+/-- The cap error the handler's reader reports after the admitted octets. -/
+private def bodyCapDetail (maxBytes : Nat) : String :=
+  s!"the request body exceeds the configured limit of {maxBytes} bytes"
+
+/-- A live request body on the accepted connection's owner lane: the incremental decoder, the
+bytes the connection has delivered but the decoder has not consumed, the bytes beyond the
+completed body, and the caps and observations the route reports after the handler returns. -/
+private structure PinnedBodyCursor where
+  /-- The accepted connection the body is read from. -/
+  pc : LeanIn.Runtime.PinnedConn
+  /-- The wire bounds the decoder applies: the head-line and trailer-field caps. -/
+  limits : Http.Wire.Limits
+  /-- The decoded request-entity byte cap, or `none` for an unbounded body. -/
+  maxBodyBytes : Option Nat
+  /-- The decoder's continuation state. -/
+  decoder : IO.Ref Http.Wire.RequestBody.State
+  /-- Bytes delivered by the connection and not yet handed to the decoder. -/
+  pending : IO.Ref ByteArray
+  /-- Whether the body has ended. -/
+  finished : IO.Ref Bool
+  /-- The first failure this cursor reported, so later pulls report the same one. -/
+  failure : IO.Ref (Option String)
+  /-- The bytes beyond the completed body, belonging to the next request on the connection. -/
+  rest : IO.Ref ByteArray
+  /-- The decoded entity octets already exposed to the handler. -/
+  received : IO.Ref Nat
+  /-- Whether the body crossed its configured byte cap. The route closes the connection without
+  writing the handler's response for such a failure. -/
+  overflowed : IO.Ref Bool
+  /-- Whether the chunked trailer section crossed the configured field cap. The route suppresses
+  the handler's response for that failure, as it does for a body-cap overflow. -/
+  trailerLimited : IO.Ref Bool
+
+/-- A cursor at the start of a request body whose first input is the head's remainder. -/
+private def PinnedBodyCursor.new (pc : LeanIn.Runtime.PinnedConn) (limits : Http.Wire.Limits)
+    (maxBodyBytes : Option Nat) (state : Http.Wire.RequestBody.State) (pending : ByteArray) :
+    IO PinnedBodyCursor := do
+  let decoder ← IO.mkRef state
+  let pendingRef ← IO.mkRef pending
+  let finished ← IO.mkRef false
+  let failure ← IO.mkRef (none : Option String)
+  let rest ← IO.mkRef ByteArray.empty
+  let received ← IO.mkRef 0
+  let overflowed ← IO.mkRef false
+  let trailerLimited ← IO.mkRef false
+  pure { pc := pc, limits := limits, maxBodyBytes := maxBodyBytes, decoder := decoder
+         pending := pendingRef, finished := finished, failure := failure, rest := rest
+         received := received, overflowed := overflowed, trailerLimited := trailerLimited }
+
+/-- Finish the body with its final bytes and the input beyond it. -/
+private def PinnedBodyCursor.finishWith (cursor : PinnedBodyCursor) (bytes rest : ByteArray) :
+    IO Http.BodyRead := do
+  cursor.rest.set rest
+  cursor.finished.set true
+  if bytes.isEmpty then pure .end else pure (.piece bytes)
+
+/-- Report one failure, and remember it so a later pull reports the same detail. -/
+private def PinnedBodyCursor.fail (cursor : PinnedBodyCursor) (detail : String) :
+    IO Http.BodyRead := do
+  cursor.failure.set (some detail)
+  pure (.error detail)
+
+/-- Admit decoded request-entity octets under the configured body cap. Octets up to the cap are
+returned for exposure; the first octet over it is refused, and the overflow is recorded so the
+route can suppress the handler's response. A piece that crosses the cap yields its admitted
+prefix, which the caller exposes before the refusal is reported on the next pull. -/
+private def PinnedBodyCursor.admit (cursor : PinnedBodyCursor) (bytes : ByteArray) :
+    IO (ByteArray × Option Nat) := do
+  match cursor.maxBodyBytes with
+  | none => pure (bytes, none)
+  | some maxBytes =>
+      let received ← cursor.received.get
+      if received + bytes.size <= maxBytes then
+        cursor.received.set (received + bytes.size)
+        pure (bytes, none)
+      else
+        cursor.overflowed.set true
+        pure (bytes.extract 0 (maxBytes - received), some maxBytes)
+
+/-- Report a body that crossed its configured cap: expose the admitted prefix, if any, and report
+the refusal on the next pull. -/
+private def PinnedBodyCursor.overflowRead (cursor : PinnedBodyCursor) (piece : ByteArray)
+    (maxBytes : Nat) : IO Http.BodyRead := do
+  let detail := bodyCapDetail maxBytes
+  cursor.failure.set (some detail)
+  if piece.isEmpty then pure (.error detail) else pure (.piece piece)
+
+/-- What one decoder transition asks the cursor to do next. -/
+private inductive PinnedBodyStep where
+  /-- The pull is answered without reading the connection. -/
+  | answer (read : Http.BodyRead)
+  /-- The decoder needs more bytes, from the state it continued in. -/
+  | needMore (state : Http.Wire.RequestBody.State)
+
+/-- One pull's decoder transition over the bytes already available, recording the caps and the
+terminal outcome in the cursor. This runs as one `IO` action on the connection's owner lane. -/
+private def PinnedBodyCursor.step (cursor : PinnedBodyCursor) : IO PinnedBodyStep := do
+  if ← cursor.finished.get then pure (.answer .end)
+  else
+    match ← cursor.failure.get with
+    | some detail => pure (.answer (.error detail))
+    | none =>
+        let input ← cursor.pending.get
+        cursor.pending.set ByteArray.empty
+        let state ← cursor.decoder.get
+        match Http.Wire.RequestBody.step cursor.limits state input with
+        | .data bytes nextState =>
+            cursor.decoder.set nextState
+            match ← cursor.admit bytes with
+            | (piece, some maxBytes) => pure (.answer (← cursor.overflowRead piece maxBytes))
+            | (_, none) => pure (.answer (.piece bytes))
+        | .completed bytes _trailers rest =>
+            match ← cursor.admit bytes with
+            | (piece, some maxBytes) => pure (.answer (← cursor.overflowRead piece maxBytes))
+            | (_, none) => pure (.answer (← cursor.finishWith bytes rest))
+        | .error (.tooManyHeaderFields _) =>
+            cursor.trailerLimited.set true
+            pure (.answer (← cursor.fail
+              "the request trailer section exceeds the configured field limit"))
+        | .error error =>
+            pure (.answer (← cursor.fail s!"request body framing refused: {reprStr error}"))
+        | .needMore nextState =>
+            cursor.decoder.set nextState
+            pure (.needMore nextState)
+
+/-- The next observation from the live request body, on the accepted connection's owner lane. The
+decoder's data and completion outcomes are returned to the handler; when the decoder needs more
+bytes, this pull reads the connection with `PinnedConn.recv` and continues. End of input is
+completed through `RequestBody.endOfInput` only when the framing is complete, and a malformed or
+truncated body is a typed error. -/
+private partial def PinnedBodyCursor.next (cursor : PinnedBodyCursor) :
+    LeanIn.Runtime.Pinned Http.BodyRead := do
+  match ← pinnedLiftIO cursor.pc cursor.step with
+  | .answer read => pure read
+  | .needMore nextState =>
+      let read : Except IO.Error (Option ByteArray) ←
+        try
+          pure (.ok (← LeanIn.Runtime.PinnedConn.recv cursor.pc (65536 : UInt64)))
+        catch error =>
+          pure (.error error)
+      match read with
+      | .error error =>
+          pinnedLiftIO cursor.pc
+            (cursor.fail s!"the connection failed while reading the request body: {error}")
+      | .ok none =>
+          pinnedLiftIO cursor.pc (do
+            match Http.Wire.RequestBody.endOfInput nextState with
+            | .completed bytes _trailers rest =>
+                match ← cursor.admit bytes with
+                | (piece, some maxBytes) => cursor.overflowRead piece maxBytes
+                | (_, none) => cursor.finishWith bytes rest
+            | .error error =>
+                cursor.fail s!"request body framing refused: {reprStr error}"
+            | _ =>
+                cursor.fail "the request body decoder did not complete at end of input")
+      | .ok (some bytes) =>
+          pinnedLiftIO cursor.pc (cursor.pending.set bytes)
+          cursor.next
+
+/-- Pull the request body cursor to its completion after the response, so the bytes beyond the
+body are the next request's rather than this one's. `none` means the body did not complete: its
+framing failed or the peer truncated it, so the connection cannot be reused. -/
+private partial def drainRequestBodyPinned (cursor : PinnedBodyCursor) :
+    LeanIn.Runtime.Pinned (Option ByteArray) := do
+  match ← cursor.next with
+  | .piece _ => drainRequestBodyPinned cursor
+  | .end => pure (some (← pinnedLiftIO cursor.pc cursor.rest.get))
+  | .error _ => pure none
+
+/-- Write a fixed-length response body on the pinned connection, checking every piece against the
+declared count and the final count against it exactly. Every pull is the source's `IO` work, so it
+runs on the route's blocking pool; only the count check and the sends are the owner's. -/
+private partial def streamFixedPinned (pc : LeanIn.Runtime.PinnedConn)
+    (pool : LeanIn.Runtime.BlockingPool) (reader : Http.BodyReader) (declared written : Nat) :
+    LeanIn.Runtime.Pinned Unit := do
+  match ← pinnedBlocking pc pool reader.next with
+  | .piece piece =>
+      if written + piece.size > declared then
+        throw (.userError
+          s!"the response body exceeds its declared Content-Length {declared}: {written + piece.size} bytes were supplied")
+      if !piece.isEmpty then
+        LeanIn.Runtime.PinnedConn.send pc piece
+      streamFixedPinned pc pool reader declared (written + piece.size)
+  | .end =>
+      if written != declared then
+        throw (.userError
+          s!"the response body ended after {written} of {declared} declared bytes")
+  | .error detail =>
+      throw (.userError
+        s!"the response body source failed after {written} of {declared} bytes: {detail}")
+
+/-- Write a chunked response body on the pinned connection. Each nonempty piece is its own chunk,
+and the terminal zero chunk is written only after the source reports its end. Every pull runs on
+the route's blocking pool, so a producer that waits between pieces does not occupy the carrier. -/
+private partial def streamChunkedPinned (pc : LeanIn.Runtime.PinnedConn)
+    (pool : LeanIn.Runtime.BlockingPool) (reader : Http.BodyReader) :
+    LeanIn.Runtime.Pinned Unit := do
+  match ← pinnedBlocking pc pool reader.next with
+  | .piece piece =>
+      if !piece.isEmpty then do
+        LeanIn.Runtime.PinnedConn.send pc (chunkSizeLine piece.size)
+        LeanIn.Runtime.PinnedConn.send pc piece
+        LeanIn.Runtime.PinnedConn.send pc chunkDataEnd
+      streamChunkedPinned pc pool reader
+  | .end => LeanIn.Runtime.PinnedConn.send pc lastChunk
+  | .error detail =>
+      throw (.userError
+        s!"the response body source failed before the terminal chunk: {detail}")
+
+/-- Write a close-delimited response body on the pinned connection: the pieces as they arrive,
+with the connection's close as the body's end. Every pull is the source's `IO` work, so it runs on
+the route's blocking pool; only the sends are the owner's. -/
+private partial def streamUntilClosePinned (pc : LeanIn.Runtime.PinnedConn)
+    (pool : LeanIn.Runtime.BlockingPool) (reader : Http.BodyReader) :
+    LeanIn.Runtime.Pinned Unit := do
+  match ← pinnedBlocking pc pool reader.next with
+  | .piece piece =>
+      if !piece.isEmpty then LeanIn.Runtime.PinnedConn.send pc piece
+      streamUntilClosePinned pc pool reader
+  | .end => pure ()
+  | .error detail =>
+      throw (.userError s!"the response body source failed: {detail}")
+
+/-- Write one response head-first on the pinned connection and stream its body piece by piece.
+The status, framing, connection-field and length policies are the buffered writer's; the
+difference is the transport: the head and pieces are the connection's owner-lane sends, and every
+source pull is the route's blocking-pool work. -/
+private def writeResponsePinned (pc : LeanIn.Runtime.PinnedConn)
+    (pool : LeanIn.Runtime.BlockingPool) (method : Http.Method) (persist : Bool)
+    (response : Http.Server.Response) : LeanIn.Runtime.Pinned Bool := do
+  if response.status.isInformational then
+    throw (.userError
+      s!"the response status {response.status.code} is informational; this route writes one final response")
+  if hasHeader response.headers "transfer-encoding" then
+    throw (.userError
+      "the response carries Transfer-Encoding, which this route does not write")
+  let declared ←
+    match declaredContentLengthValue response.headers with
+    | .ok value => pure value
+    | .error error => throw error
+  let (framing, framingHeader?) ←
+    if statusForbidsContent response.status then do
+      match declared with
+      | some length =>
+          if length == 0 then pure ()
+          else
+            throw (.userError
+              s!"a 205 response must not declare Content-Length {length}; it carries no content")
+      | none => pure ()
+      pure (ResponseFraming.noBody, noContentFramingHeader declared)
+    else do
+      let headOnly := method == .head || response.status.isNoBody
+      let forbidsContentLength := response.status.code == 204
+      if forbidsContentLength && declared.isSome then
+        throw (.userError
+          s!"the response status {response.status.code} must not carry Content-Length")
+      let suppliedLength? : Option Nat :=
+        match response.body with
+        | none => if headOnly then none else some 0
+        | some source => source.length
+      match declared with
+      | some declaredLength =>
+          match suppliedLength? with
+          | some length =>
+              if declaredLength != length then
+                throw (.userError
+                  s!"the response declares Content-Length {declaredLength}, but its body source supplies {length} bytes")
+          | none =>
+              if !headOnly then
+                throw (.userError
+                  "the response declares Content-Length, but its body source does not know its length")
+      | none => pure ()
+      pure (chooseFraming headOnly forbidsContentLength declared response)
+  let keepAlive :=
+    match framing with
+    | .closeDelimited => false
+    | _ => persist
+  let mut headers := response.headers
+  match framingHeader? with
+  | some (name, value) =>
+      let header ←
+        match makeHeaderValue name value with
+        | .ok header => pure header
+        | .error error => throw error
+      headers := headers.push header
+  | none => pure ()
+  -- The connection's semantics are the route's, not the handler's: every handler-supplied
+  -- Connection field is removed, and a connection that ends carries exactly one `Connection:
+  -- close`. A response that leaves the connection reusable carries no Connection field at all.
+  headers := headers.filter fun header => !header.nameEq "connection"
+  if !keepAlive then do
+    let closeHeader ←
+      match makeHeaderValue "Connection" "close" with
+      | .ok header => pure header
+      | .error error => throw error
+    headers := headers.push closeHeader
+  match Http.H1.encodeResponseHead response.status headers response.version "" with
+  | .error error =>
+      throw (.userError s!"cannot encode the response head: {reprStr error}")
+  | .ok head => LeanIn.Runtime.PinnedConn.send pc head
+  match framing with
+  | .noBody => pure ()
+  | .fixed length =>
+      match response.body with
+      | none => pure ()
+      | some source =>
+          let reader ← pinnedBlocking pc pool source.openReader
+          streamFixedPinned pc pool reader length 0
+  | .chunked =>
+      match response.body with
+      | none => pure ()
+      | some source =>
+          let reader ← pinnedBlocking pc pool source.openReader
+          streamChunkedPinned pc pool reader
+  | .closeDelimited =>
+      match response.body with
+      | none => pure ()
+      | some source =>
+          let reader ← pinnedBlocking pc pool source.openReader
+          streamUntilClosePinned pc pool reader
+  pure keepAlive
+
+/-- Finish one ordinary response on the pinned connection: drain the request body so the bytes
+beyond it are the next request's, suppress the handler's response when the body crossed its cap or
+its trailer section crossed the field cap, and write the response with the route's reuse policy.
+Returns the next request's already-read bytes when the connection stays in HTTP dispatch. -/
+private def finishResponsePinned (pc : LeanIn.Runtime.PinnedConn)
+    (pool : LeanIn.Runtime.BlockingPool) (head : Http.H1.RequestHead) (_afterHead : ByteArray)
+    (cursor : PinnedBodyCursor) (response : Http.Server.Response) :
+    LeanIn.Runtime.Pinned (Option ByteArray) := do
+  -- The body must complete before the response's connection field is decided: a response that
+  -- leaves the connection reusable carries no close field, so a body that turns out incomplete
+  -- has to be answered with a close instead.
+  let rest? ← drainRequestBodyPinned cursor
+  if ← pinnedLiftIO pc cursor.overflowed.get then
+    -- The body crossed its configured byte cap. The handler's response must not be written, and
+    -- the connection ends here.
+    pure none
+  else if ← pinnedLiftIO pc cursor.trailerLimited.get then
+    -- The chunked trailer section crossed the configured field cap. No trailer field is exposed,
+    -- the handler's response is suppressed, and the connection ends here without a numeric
+    -- status.
+    pure none
+  else
+    match rest? with
+    | some rest => do
+        let reusable ←
+          writeResponsePinned pc pool head.method
+            (reusableConnection head response) response
+        if reusable then pure (some rest) else pure none
+    | none => do
+        let _ ← writeResponsePinned pc pool head.method false response
+        pure none
+
+/-- Run one valid handover on the pinned connection: validate the request's framing and the
+handler's response head, write only the handler's head, and run the pinned continuation over the
+same accepted connection. A refused handover is delivered to `onRefusal` as its typed value before
+any response byte; the connection then closes without a response and the route keeps serving. The
+continuation receives the bytes read past the request head, never a drained HTTP body. -/
+private def handOverPinned {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
+    (pool : LeanIn.Runtime.BlockingPool) (onRefusal : HandoverRefusal → IO Unit)
+    (head : Http.H1.RequestHead)
+    (afterHead : ByteArray) (handover : PinnedHandover (UpgradeChannel cap)) :
+    LeanIn.Runtime.Pinned Unit := do
+  match Http.H1.requestBodyFraming head with
+  | .error error =>
+      throw (.userError s!"request body framing refused: {reprStr error}")
+  | .ok framing =>
+      match handoverRefusal? framing handover.response with
+      | some refusal => pinnedBlocking pc pool (onRefusal refusal)
+      | none => do
+          writeHandoverHead pc handover.response
+          handover.continuation afterHead (UpgradeChannel.ofConn pc)
+
+/-- Finish one result of a pinned upgrade handler: an ordinary response follows the ordinary
+response policy, while a handover writes its head and runs its pinned continuation. A connection a
+handover took over parses no further HTTP request. -/
+private def finishUpgradePinned {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
+    (pool : LeanIn.Runtime.BlockingPool) (onRefusal : HandoverRefusal → IO Unit)
+    (head : Http.H1.RequestHead) (afterHead : ByteArray) (cursor : PinnedBodyCursor)
+    (result : PinnedHandlerResult (UpgradeChannel cap)) :
+    LeanIn.Runtime.Pinned (Option ByteArray) :=
+  match result with
+  | .response response => finishResponsePinned pc pool head afterHead cursor response
+  | .handover handover => do
+      handOverPinned pc pool onRefusal head afterHead handover
+      pure none
+
+/-- Serve one accepted connection on a pinned route: read one request head, hand the handler a live
+body cursor on the connection's owner lane, and let `finish` write the handler's result. `finish`
+returns the next request's already-read bytes when the connection stays in HTTP dispatch, and
+`none` when this connection is finished. The request body's framing is validated before the
+handler runs, so a contradictory request never reaches it. A handler that raises writes no
+response byte and ends the connection, which is both routes' unchanged handler-error behavior. -/
+private partial def handleConnectionPinned {Context Result : Type}
+    (handlerContext : Context) (pool : LeanIn.Runtime.BlockingPool)
+    (handler : Context → PinnedRequest → LeanIn.Runtime.Pinned Result)
+    (finish : Http.H1.RequestHead → ByteArray → PinnedBodyCursor → Result →
+      LeanIn.Runtime.Pinned (Option ByteArray))
+    (requestLimits : RequestLimits)
+    (pc : LeanIn.Runtime.PinnedConn) (pending : ByteArray) :
+    LeanIn.Runtime.Pinned Unit := do
+  match ← readHeadPinned pc requestLimits pending with
+  | .endOfConnection => pure ()
+  | .limit => do
+      let _ ← writeResponsePinned pc pool .get false headLimitRefusal
+      pure ()
+  | .ok head afterHead => do
+      match framingRefusal? head with
+      | some status => do
+          let _ ← writeResponsePinned pc pool head.method false
+            (refusalResponse head status)
+          pure ()
+      | none => do
+          if fixedBodyOverLimit requestLimits head then do
+            -- A declared fixed length beyond the body cap is refused with 413 and a close
+            -- before the body is read and before the handler runs.
+            let _ ← writeResponsePinned pc pool head.method false
+              (refusalResponse head { code := 413 })
+            pure ()
+          else do
+            let decoder ←
+              match Http.H1.requestBodyDecoder head with
+              | .ok state => pure state
+              | .error error =>
+                  throw (.userError s!"request body framing refused: {reprStr error}")
+            let cursor ← pinnedLiftIO pc
+              (PinnedBodyCursor.new pc requestLimits.wire requestLimits.maxBodyBytes decoder
+                afterHead)
+            let result ←
+              handler handlerContext { head := head, body := { next := cursor.next } }
+            match ← finish head afterHead cursor result with
+            | some rest =>
+                handleConnectionPinned handlerContext pool handler finish requestLimits pc rest
+            | none => pure ()
+
+/-- Run a pinned route on LeanIn's group-carrier entrypoint: create the route's hooks and
+blocking pool, start the group, and shut the pool down once the group returns. LeanIn stops
+accepting after the first handler error and v0.10.1 reports it as a typed error in the inner
+`Except`; it makes no promise whether bodies already accepted finish or are cancelled before the
+group result returns. Each pinned connection closes on its own owner when its body or handover
+returns, with no foreign close or cancel. The route then waits for the pool: `shutdownAndWait`
+waits for every worker, unbounded if a job never returns. A failing group start also shuts the
+pool down before the failure leaves the route. -/
+private def servePinned {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (p : Nat)
+    (address : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
+    (body : LeanIn.Runtime.BlockingPool → LeanIn.Runtime.PinnedConn →
+      LeanIn.Runtime.Pinned Unit) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let pool ← LeanIn.Runtime.BlockingPool.new streamingPoolWidth
   try
-    acceptLoop context hooks clock listener (Std.Time.Millisecond.Offset.ofNat 10)
-      launch registry
+    let result ← LeanIn.Runtime.serveGroupCarriers executor hooks p address
+      count? forceHandoff announce (body pool)
+    pool.shutdownAndWait
+    pure result
   catch error => do
-    liftIO pool.shutdownAndWait
+    pool.shutdownAndWait
     throw error
-  liftIO pool.shutdownAndWait
 
-/-- Serve ordinary HTTP responses on the executor-local route. This is the route's original
-call pattern: a `Http.Server.Handler` returns one response per request, the connection stays an
-HTTP connection, and no handover is possible, so the route installs a refusal channel nothing can
-reach. An adapter that also accepts handovers selects `serveUpgrade` instead; both routes share
-this executor-local connection path. -/
-def serve {cap : Nat} (context : ServerContext cap) (listener : LeanIn.Runtime.Listener)
-    (handler : Http.Server.Handler (ServerContext cap))
-    (requestLimits : RequestLimits := {}) :
-    LeanIn.Task.EAsync IO.Error Unit :=
-  serveExecutorLocal context listener
-    (Http.Server.Handler.asUpgrade handler) (fun _ => pure ()) requestLimits
+/-- Serve ordinary HTTP responses on LeanIn's pinned group-carrier route. The group binds
+`address` on `p` carriers of `executor`, and every accepted connection is a `PinnedConn` body
+whose request reads, handler execution and response writes stay on the loop that accepted it. The
+package starts no loop, executor, or listener: the group does. `handlerContext` is the caller's
+own value for the handler; the route does not take or pass `ServerContext`, so the caller-loop
+pool is not exposed while the pinned Context work is blocked. `count?` bounds the group's accepts
+and `forceHandoff` selects its single-acceptor fallback, both LeanIn startup controls; `announce`
+reports the bound address and the listener route that bound it. The handler is a
+`PinnedHandler Context` invoked once per parsed request, whose body pulls are the accepted
+connection's owner-lane operations and whose optional response body source the route streams. -/
+def serve {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress) (handler : PinnedHandler Context)
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ()) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  servePinned executor p address count? forceHandoff announce (fun pool pc =>
+    handleConnectionPinned handlerContext pool handler
+      (finishResponsePinned pc pool) requestLimits pc ByteArray.empty)
 
-/-- Serve upgrade-capable results on the executor-local route. A handler result that is an
-ordinary response is written exactly as `serve` writes it; a handover writes its 101 head and
-runs its continuation over the same accepted connection, which then parses no further HTTP
-request. A handover the route refuses is delivered to `onRefusal` as its typed `HandoverRefusal`
-before any response byte; only that connection then closes without a response, and the route
-keeps serving. `onRefusal` is required, so a refusal is never dropped. This is the only route
-that executes a handover: `serveShared`, `StdHandler`, and `Compat` keep their own response
-policies and no upgrade path. -/
-def serveUpgrade {cap : Nat} (context : ServerContext cap) (listener : LeanIn.Runtime.Listener)
-    (handler : Http.Server.UpgradeHandler (ServerContext cap) (UpgradeChannel cap))
+/-- Serve upgrade-capable results on LeanIn's pinned group-carrier route. An ordinary response is
+written exactly as `serve` writes it, with the response body source's IO work on the route's
+blocking pool and every framing decision and socket send on the connection's owner lane. A
+handover writes its 101 head and runs its pinned continuation over the same accepted connection,
+which then parses no further HTTP request. A handover the route refuses is delivered to
+`onRefusal` as its typed `HandoverRefusal` before any response byte; only that connection then
+closes without a response, and the route keeps serving. `onRefusal` is required, so a refusal is
+never dropped. This is the only route that executes a handover: `serveShared`, `StdHandler`, and
+`Compat` keep their own response policies and no upgrade path. The handler is a
+`PinnedUpgradeHandler Context (UpgradeChannel cap)` invoked once per parsed request. The group
+binds `address` on `p` carriers of `executor`; `handlerContext` is the caller's own value, never
+`ServerContext`, and `count?`, `forceHandoff` and `announce` are the same LeanIn startup controls
+`serve` exposes. -/
+def serveUpgrade {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress)
+    (handler : PinnedUpgradeHandler Context (UpgradeChannel cap))
     (onRefusal : HandoverRefusal → IO Unit)
-    (requestLimits : RequestLimits := {}) :
-    LeanIn.Task.EAsync IO.Error Unit :=
-  serveExecutorLocal context listener handler onRefusal requestLimits
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ()) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  servePinned executor p address count? forceHandoff announce (fun pool pc =>
+    handleConnectionPinned handlerContext pool handler
+      (finishUpgradePinned pc pool onRefusal) requestLimits pc ByteArray.empty)
 
 def serveShared {cap : Nat} (context : ServerContext cap)
     (listener : LeanIn.Runtime.Listener) (handler : SharedHandler (ServerContext cap))
