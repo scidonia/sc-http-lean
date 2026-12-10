@@ -29,7 +29,7 @@ require «transport-leanin» from "../transport-leanin"
 
 /-- The LeanIn TCP carrier/runtime, pinned to its release tag alongside the transport package's
 pin. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.10.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.10.1"
 
 /-- The shared TLS session, pinned to `v0.6.0` exactly as the transport package pins it. This client
 opens no session of its own, but the workspace holds a single `sc_tls` instance: LeanIn `v0.10.0`

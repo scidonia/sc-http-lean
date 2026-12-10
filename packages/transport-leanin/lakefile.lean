@@ -31,7 +31,7 @@ require http from "../.."
 /-- LeanIn is the concurrency runtime this adapter carries its exchange over, pinned to its release
 tag. The carrier failure mapping keeps a cancellation and a deadline distinct in the detail it
 reports, though both surface as `TransportLeanin.Error.connectFailed`. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.10.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.10.1"
 
 /-- The shared TLS session, pinned to its release tag. It performs no transport I/O; this package
 keeps the socket and feeds the session. -/

@@ -22,7 +22,7 @@ require http from "../.."
 require «transport-leanin» from "../transport-leanin"
 
 /-- LeanIn, pinned to the v0.10.0 release tag. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.10.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.10.1"
 
 /-- The library. The root module is `HttpServerLeanin`, and the submodule glob adds every module
 under `HttpServerLeanin/`. -/
