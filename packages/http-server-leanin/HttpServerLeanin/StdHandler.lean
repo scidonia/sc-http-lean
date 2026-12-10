@@ -17,6 +17,13 @@
   handler's answered response and a 205 that still carries its body. A generated `Date` comes
   only from the clock in `Config.date?`, whose default reads the host clock; the writer reads no
   clock of its own.
+
+  Adapted from the LeanIn `v0.10.1` release (`ec6b1f40`), Apache-2.0, copyright 2026 Scidonia
+  Limited: `LeanIn/Http/StdHandler.lean` (blob
+  `4aa03948f8778f7801acc9c4498a027359f12da2`), whose `Std.Http` conversions, `Date` and response
+  policy, and streaming handler were adapted to this package's driver rather than copied
+  verbatim. That source blob is byte-identical in `v0.9.2`. `THIRD_PARTY.md` records the mapping
+  and the changes.
 -/
 import HttpServerLeanin.Context
 import HttpServerLeanin.H1

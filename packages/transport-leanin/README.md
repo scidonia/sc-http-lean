@@ -10,23 +10,16 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.10.1"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.11.0"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.6.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.10.1` release (`ec6b1f40`), which contains
-`LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`. `sc_tls` stays at `v0.6.0`, which LeanIn
-`v0.10.1` itself declares.
-
-The `LeanIn` umbrella target builds the TLS bridge in this package graph under the `sc_tls v0.6.0`
-pin. Run this command from the repository root:
-
-```bash
-nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build LeanIn'
-```
-
-`LeanIn.Net.Tls` covers all thirteen `sc_tls` `Tls.Error` constructors.
+check executable needs. LeanIn is the `v0.11.0` release (`df6b7c5d`), which contains
+`LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`. It supplies the concurrency runtime and
+the TCP carrier only: it declares no `sc_tls` requirement and ships no TLS module, so the
+`sc_tls` `v0.6.0` session above is this package's own direct dependency. The adapter keeps the
+socket and feeds the session, which performs no transport I/O of its own.
 
 ## API
 

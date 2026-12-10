@@ -95,3 +95,54 @@ records that the file was copied from the pin above and what changed. The change
 No copied file imports `Std.Async` at the pinned commit, so no `Std.Async` import was
 stripped. Upstream's `H2/Connection.lean` and `H2/Transport.lean` do import it, and those
 modules are outside the copied set.
+
+## leanin (HTTP/1.1 compatibility driver)
+
+- Project: `leanin`
+- Copyright: © 2026, Scidonia Limited
+- Upstream: <https://github.com/scidonia/leanin>
+- Pinned tag: `v0.10.1`, annotated tag object `e3a1837f6f9935dd16f1a1fe0b1e46c2a0f64969`,
+  resolving to commit `ec6b1f40544c9cc85df16b66decbe06ea97eab35`
+- License: Apache License 2.0 (see `LICENSE`)
+
+The `HttpServerLeanin` compatibility driver adapts the HTTP/1.1 handling of the `LeanIn.Http` tree
+that LeanIn `v0.11.0` removes. The local code is an adaptation, not a byte-for-byte copy: its
+declarations are re-expressed over this package's own runtime and connection types, and the
+upstream connection machine, middleware, contract, and stock-host modules are not carried.
+`leanin` is a Lake dependency for its concurrency runtime and TCP carrier; no local module imports
+or uses `LeanIn.Http`.
+
+### Adapted files
+
+| Upstream file at `v0.10.1` | Upstream blob | Repository file |
+| --- | --- | --- |
+| `LeanIn/Http/Core.lean` | `3f9930715bad460ef9406da8eb90542e14ed259f` | `packages/http-server-leanin/HttpServerLeanin/H1.lean` |
+| `LeanIn/Http/Server.lean` | `f9a87c3c2feaafc1c124e3d18b9f93c32fa30f0d` | `packages/http-server-leanin/HttpServerLeanin/H1.lean` |
+| `LeanIn/Http/StdHandler.lean` | `4aa03948f8778f7801acc9c4498a027359f12da2` | `packages/http-server-leanin/HttpServerLeanin/StdHandler.lean` |
+| `LeanIn/Http/Compat.lean` | `a56f1776742c52e4b51c2c4cb77795e5c704d008` | `packages/http-server-leanin/HttpServerLeanin/Compat.lean` |
+
+Those four blobs are byte-identical at the `v0.9.2` tag, commit
+`10f532be87525381cd681fff1012ebaab7b8757b`, which the source comments named before the pins moved
+to `v0.10.1`. `LeanIn/Http/H1.lean` (`dbf38a4818bd254ac39ab0e2950a9cae98d3f4a0`) is an
+eleven-line re-export, not implementation source, and `LeanIn/Http.lean`, `Contract.lean`, and
+`Stock.lean` are not copied. `packages/http-server-leanin/HttpServerLeanin/Server.lean` is
+original to this repository: it imports and uses `Http.H1` and `Http.Server` from the local `Http`
+package, and no part of it is adapted from `LeanIn/Http/Server.lean`.
+
+### Changes
+
+The upstream HTTP files carry no per-file copyright or license header, so each adapted repository
+file states the upstream project, release, license, and blob it came from, and points here.
+
+- **`H1.lean` from `Core.lean`**: the request-head parser, the slice helpers, and the framing
+  rules are carried over; the upstream `Http.H1.Machine` and its `feed` step are replaced by this
+  package's own connection loop over `LeanIn.Runtime.Net` carriers.
+- **`H1.lean` from `Server.lean`**: the body-reader and response-writer types are carried over,
+  with `bodyReaderFor` and `responseWriter` as their local constructors (upstream `vmBodyReader`
+  and `responseWriterCore`); the streaming handler is `StreamHandler` (upstream `VmStreamHandler`)
+  and the driver loop is `exchange` (upstream `serveExchange`). `BodyState`, `recvSomeWith`, and
+  `respond` are carried over.
+- **`StdHandler.lean`**: the `Std.Http` request and response conversions, the generated `Date`, and
+  the streaming handler are adapted to this package's driver and body types.
+- **`Compat.lean`**: the buffered stock-handler and body conversion is adapted to the package's
+  `VM` driver and H1 route.

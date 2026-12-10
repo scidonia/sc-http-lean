@@ -13,9 +13,9 @@ seam between the carrier's observations and the engine's inputs lives in
 
 The peer-driven check is a non-default target: its root module is `check/Main.lean`, and a plain
 `lake build` must not require a check driver to exist. Build it by name once its source is
-present. LeanIn builds its `netuv` and `leanintls` extern archives and the shared TLS package
-builds its OpenSSL bridge; Lake links a dependency's archives into an executable, so the
-executable names only the system libraries those archives wrap.
+present. LeanIn builds its `netuv` extern archive and `sc_tls` builds its `openssl` bridge
+archive; Lake links a dependency's archives into an executable, so the executable names only the
+system libraries those archives wrap.
 -/
 
 package «transport-leanin» where
@@ -31,7 +31,7 @@ require http from "../.."
 /-- LeanIn is the concurrency runtime this adapter carries its exchange over, pinned to its release
 tag. The carrier failure mapping keeps a cancellation and a deadline distinct in the detail it
 reports, though both surface as `TransportLeanin.Error.connectFailed`. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.10.1"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.11.0"
 
 /-- The shared TLS session, pinned to its release tag. It performs no transport I/O; this package
 keeps the socket and feeds the session. -/

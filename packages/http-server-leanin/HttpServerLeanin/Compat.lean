@@ -14,6 +14,12 @@
   handler runs and a refusal could not be honoured here; code that needs `Std`'s continue and
   failure contract uses `HttpServerLeanin.StdHandler` and its streaming route. No `Date` is
   generated: the stock handler's response head is written as the handler returned it.
+
+  Adapted from the LeanIn `v0.10.1` release (`ec6b1f40`), Apache-2.0, copyright 2026 Scidonia
+  Limited: `LeanIn/Http/Compat.lean` (blob
+  `a56f1776742c52e4b51c2c4cb77795e5c704d008`), whose buffered stock-handler and body conversion
+  were adapted to this package's `VM` and H1 route rather than copied verbatim. That source blob
+  is byte-identical in `v0.9.2`. `THIRD_PARTY.md` records the mapping and the changes.
 -/
 import HttpServerLeanin.Context
 import HttpServerLeanin.H1

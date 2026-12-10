@@ -418,8 +418,8 @@ Run every command through the flake from the repository root.
 
 ## Dependencies
 
-The adapter and server packages pin their native dependencies. The suite requires them by path, but
-its own manifest resolves LeanIn at v0.9.2 rather than inheriting the package pins.
+The adapter and server packages pin their native dependencies. The suite requires them by path, so
+its own manifest inherits the adapters' resolved pins.
 
 - `sc_tls` is pinned to the `v0.6.0` release tag (`de0adf1`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -440,19 +440,19 @@ its own manifest resolves LeanIn at v0.9.2 rather than inheriting the package pi
   requests the identity after it has received the request bytes: the write path feeds ciphertext
   without servicing the session's read, so a request arriving before those bytes is not supported,
   may surface the existing `Error.sendFailed` outcome, and no before-data result is claimed.
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.10.1`
-  release tag (`ec6b1f40`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.11.0`
+  release tag (`df6b7c5d`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
   `deadline`; the carrier failure mapping keeps those two reasons distinct in the detail it
-  reports, though both surface as `TransportLeanin.Error.connectFailed`. `sc_tls` stays at
-  `v0.6.0`, which LeanIn `v0.10.1` itself declares, and `lake build LeanIn` builds the umbrella in
-  the transport package graph, so `LeanIn.Net.Tls` covers all thirteen `sc_tls` `Tls.Error`
-  constructors. No tracked source imports a `LeanIn.Net.WebSocket` module; the WebSocket clients
-  and handshake encode through the core `Http.WebSocket.Base64.encode`. The `leanin` package
-  requirement remains for the TCP carrier and runtime. The server package's `Std.Http`
-  compatibility routes carry a package-local compatibility driver on those runtime and transport
-  APIs with the pinned v0.9.2 request parsing, framing, and raw response encoding, and import no
-  `LeanIn.Http` module; the package's three core routes keep using the shared `Http` parser,
-  framing, and encoder.
+  reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
+  concurrency runtime and the TCP carrier only: `v0.11.0` declares no `sc_tls` requirement and
+  ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.6.0`
+  requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
+  module; the WebSocket clients and handshake encode through the core
+  `Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP carrier and
+  runtime. The server package's `Std.Http` compatibility routes carry a package-local
+  compatibility driver on those runtime and transport APIs with the pinned v0.9.2 request
+  parsing, framing, and raw response encoding, and import no `LeanIn.Http` module; the package's
+  three core routes keep using the shared `Http` parser, framing, and encoder.
 
 ### LeanIn 0.10 follow-ups
 
