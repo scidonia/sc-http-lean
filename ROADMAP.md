@@ -12,7 +12,7 @@ wrapper is the documented escape hatch.
 ## Items
 
 ### A - pins and build (Standard)
-Bump the three adapter packages to `@"v0.10.0"`, regenerate the manifests, and compile. Fix the
+Bump the three adapter packages to `@"v0.10.1"`, regenerate the manifests, and compile. Fix the
 API deltas the 0.10 runtime/transport exposes (`Runtime.Net`, `Net.Tcp`, the removed
 `LeanIn.Net.WebSocket*` modules where imported). No behavior change beyond compiling against the
 new line.
