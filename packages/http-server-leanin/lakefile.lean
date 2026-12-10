@@ -5,7 +5,7 @@ open Lake DSL
 The `http-server-leanin` package. `HttpServerLeanin` is the library and the default target.
 
 The package requires the root `http` package, the `transport-leanin` path dependency, and LeanIn
-directly at the v0.10.1 release tag. The path dependency's workspace and pin are not edited here.
+directly at the v0.11.0 release tag. The path dependency's workspace and pin are not edited here.
 -/
 
 package «http-server-leanin» where
@@ -21,8 +21,8 @@ require http from "../.."
 /-- The existing LeanIn HTTP adapter. -/
 require «transport-leanin» from "../transport-leanin"
 
-/-- LeanIn, pinned to the v0.10.1 release tag. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.10.1"
+/-- LeanIn, pinned to the v0.11.0 release tag. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.11.0"
 
 /-- The library. The root module is `HttpServerLeanin`, and the submodule glob adds every module
 under `HttpServerLeanin/`. -/

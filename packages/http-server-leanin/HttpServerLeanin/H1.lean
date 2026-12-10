@@ -18,6 +18,14 @@
   v0.9.2 `H1.Limits`; the shared `RequestLimits` is not a substitute, because it has no message
   cap and no continue switch, and its body bound has a different default. No type from
   `LeanIn.Http` is re-exported here.
+
+  Adapted from the LeanIn `v0.10.1` release (`ec6b1f40`), Apache-2.0, copyright 2026 Scidonia
+  Limited: the request-line and field-line codec and the framing helpers follow
+  `LeanIn/Http/Core.lean` (blob `3f9930715bad460ef9406da8eb90542e14ed259f`), and the body reader,
+  response writer and exchange driver follow `LeanIn/Http/Server.lean` (blob
+  `f9a87c3c2feaafc1c124e3d18b9f93c32fa30f0d`), adapted to this package's own runtime rather than
+  copied verbatim. Those source blobs are byte-identical in `v0.9.2`. `THIRD_PARTY.md` records
+  the mapping and the changes.
 -/
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
