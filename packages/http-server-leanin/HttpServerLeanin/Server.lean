@@ -249,9 +249,9 @@ private def headLimitRefusal : Http.Server.Response :=
 
 /-! ## The buffered route's request and response bodies
 
-  The shared-scheduled route keeps the whole request body in memory and drains the handler's
-  whole response body before writing. These helpers are that route's; the pinned route streams
-  both bodies instead. -/
+  The caller-owned route keeps the whole request body in memory and drains the handler's whole
+  response body before writing. These helpers are that route's; the pinned route streams both
+  bodies instead. -/
 
 /-- Refuse a decoded request-body piece that would carry the request past its configured byte
 cap, naming the cap. Exactly the cap is accepted; the first octet over it is refused. -/
@@ -572,7 +572,7 @@ private def chooseFraming (headOnly forbidsContentLength : Bool) (declared : Opt
 
 /-! ## Connection handling -/
 
-/-- Serve one accepted connection on the shared-scheduled route: read one request, invoke the
+/-- Serve one accepted connection on the caller-owned route: read one request, invoke the
 handler, write the response after draining its body, and reuse the connection for the next
 request when the route's policy leaves it reusable. The buffered body read returns the bytes
 beyond the completed body, which are the next request's head. -/
@@ -695,31 +695,6 @@ def handoverRefusal? (framing : Http.Wire.RequestFraming)
   else if requestFramingCarriesNoEntity framing then
     none
   else some (.requestCarriesEntity framing)
-
-/-- Accept until the executor is stopping, starting each accepted connection through
-`launch` and draining the bodies already started before returning. The poll interval is the
-cost of having no select over accept and stop; it does not delay an already accepted
-connection beyond one tick. -/
-private partial def acceptLoop {cap : Nat} (context : ServerContext cap)
-    (hooks : LeanIn.Runtime.Hooks) (clock : LeanIn.Runtime.Clock)
-    (listener : LeanIn.Runtime.Listener) (interval : Std.Time.Millisecond.Offset)
-    (launch : LeanIn.Runtime.Conn → LeanIn.Task.EAsync IO.Error
-      (LeanIn.Task.Task (Except IO.Error Unit)))
-    (registry : LeanIn.Task.Registry (Except IO.Error Unit)) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  if ← liftIO context.executor.isStopping then
-    (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Registry.drain registry) :
-      LeanIn.Task.EAsync IO.Error Unit)
-  else
-    match ← liftIO (LeanIn.Runtime.Listener.tryAccept listener) with
-    | some client =>
-        let handle ← launch client
-        liftIO (LeanIn.Task.Registry.add registry handle)
-        acceptLoop context hooks clock listener interval launch registry
-    | none =>
-        (LeanIn.Task.EAsync.ofAsync (LeanIn.Runtime.sleep clock interval) :
-          LeanIn.Task.EAsync IO.Error Unit)
-        acceptLoop context hooks clock listener interval launch registry
 
 /-! ## The pinned group-carrier route
 
@@ -1335,22 +1310,59 @@ def serveUpgrade {cap : Nat} {Context : Type}
     handleConnectionPinned handlerContext pool handler
       (finishUpgradePinned pc pool onRefusal) requestLimits pc ByteArray.empty)
 
+/-- Serve on the caller-owned loop with the caller's `ServerContext`. The route binds `address` on
+`context.loop`, announces the bound address and the listener route through `announce`, and places
+every admitted connection's body — and its accepted-`Conn` completion — on the calling thread's
+worker-0 lane. `count? = some n` stops accepting after `n` admissions; the unbounded form keeps
+accepting until an accept failure stops it. The call returns with its serving result. The caller
+creates and owns the loop and executor with `Runtime.withCarrierLoop` and calls this route on that
+owning thread; the package starts no loop, executor, or carrier, and this route binds no listener
+other than its own.
+
+The handler is a `SharedHandler (ServerContext cap)`: it reads the complete request body before
+dispatch and its response body is drained before the head declares its size. The handler enters on
+the caller's worker-0 lane, as do the admitted bodies and their completion. `context.pool` is the
+`TransportLeanin.sharedPooledPool` built over this same loop and executor; from the loop's owner
+lane the shared pool dispatches its owner-sensitive program to worker 0's pinned lane and drives
+the loop only until that operation completes, so the handler can perform the public
+`context.pool.sendBounded` exchange. The shared pool's supported callers are the supplied loop's
+owner and a caller that owns no carrier loop: an owner-thread call drives worker 0 and the loop
+only until the operation completes, and a loopless non-carrier caller hands the operation to
+worker 0's lane and waits while the application keeps worker 0 and the loop actively driven. A
+caller that owns a different loop is refused, and a LeanIn carrier worker is not a supported
+caller. No thread affinity is promised for code resumed after that pool call, for the
+`onBodyFailure` callback, or for the response source, and a handler that directly re-enters
+`Runtime.runOn` for its own client exchange stays outside this route's claimed boundary. The route
+owns and shuts down neither `context.pool` nor the caller's loop: the caller keeps both inside the
+`withCarrierLoop` continuation.
+
+A failure while serving one admitted connection is that connection's: the connection carries
+whatever the body wrote before failing (a refusal, nothing, or a partial response) and then
+closes, and `onBodyFailure` receives the error. The route then keeps accepting the remaining
+connections `count?` admits and its result stays `.ok`; startup, accept and close errors still
+surface as the call's error. `onBodyFailure` is required, so every caller names its failure
+policy, and a failure the callback itself raises is not contained: it fails that connection and
+the call reports it as the route's error. This is this adapter's compatibility
+behavior, and it differs from upstream `Runtime.serveShared`, which stops accepting on the first
+admitted-body failure and reports it as the call's error. Upstream's fail-stop is available only
+by not using this adapter route. -/
 def serveShared {cap : Nat} (context : ServerContext cap)
-    (listener : LeanIn.Runtime.Listener) (handler : SharedHandler (ServerContext cap))
-    (requestLimits : RequestLimits := {}) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  let hooks : LeanIn.Runtime.Hooks ← liftIO LeanIn.Runtime.Hooks.new
-  let clock := LeanIn.Runtime.Clock.live hooks
-  let body := fun client =>
-    handleConnectionBuffered context hooks handler requestLimits client ByteArray.empty
-  let launch : LeanIn.Runtime.Conn → LeanIn.Task.EAsync IO.Error
-      (LeanIn.Task.Task (Except IO.Error Unit)) :=
-    fun client => liftIO
-      (LeanIn.Runtime.spawnShared context.executor
-        (LeanIn.Runtime.Conn.serveBody body client))
-  let registry : LeanIn.Task.Registry (Except IO.Error Unit) ←
-    liftIO LeanIn.Task.Registry.new
-  acceptLoop context hooks clock listener (Std.Time.Millisecond.Offset.ofNat 10)
-    launch registry
+    (address : Std.Net.SocketAddress) (count? : Option Nat := none)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (handler : SharedHandler (ServerContext cap))
+    (requestLimits : RequestLimits := {})
+    (onBodyFailure : IO.Error → IO Unit) :
+    IO (Except IO.Error Unit) := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let body : LeanIn.Runtime.Conn → LeanIn.Runtime.Shared (Except IO.Error Unit) :=
+    fun client => LeanIn.Runtime.Shared.ofEAsync (do
+      try
+        handleConnectionBuffered context hooks handler requestLimits client ByteArray.empty
+      catch error =>
+        -- The connection already holds its refusal (or got nothing) and `Conn.serveBody`
+        -- closes it; reporting here contains the failure to that connection.
+        liftIO (onBodyFailure error))
+  LeanIn.Runtime.serveShared context.loop context.executor hooks address count? announce body
 
 end HttpServerLeanin

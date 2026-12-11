@@ -39,9 +39,9 @@ lean_exe «http-server-leanin-c3-check» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The `serveShared` route check: one loopback exchange through the package's public
-shared-scheduled route on a caller-owned listener and loop. It is likewise not a default target
-and links with the same native arguments as the `serve` route check. -/
+/-- The `serveShared` route check covers loopback success, the C13 205 bodyless Content-Length
+refusal, and the 100/101 informational refusals with their body-failure reports. It is not a
+default target and uses the same native link arguments as the `serve` route check. -/
 lean_exe «http-server-leanin-c4-check» where
   root := `C4ServeSharedContract
   srcDir := "check"
@@ -49,9 +49,9 @@ lean_exe «http-server-leanin-c4-check» where
 
 /-- The same-loop pool check: one external request through the public `serveShared` route whose
 handler calls the context's own pool against the same served route's `/c5/upstream` target on the
-same caller-owned loop, with the downstream parsed status and body bound to the exact upstream
-handler response and its body source. It is not a default target and links with the same native
-arguments as the route checks. -/
+caller-owned loop over that route's bound listener, with the downstream parsed status and body
+bound to the exact upstream handler response and its body source. It is not a default target and
+links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-c5-check» where
   root := `C5SameLoopPoolContract
   srcDir := "check"
@@ -66,22 +66,22 @@ lean_exe «http-server-leanin-c6-check» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The keep-alive check: sequential HTTP/1.1 exchanges on one connection through the pinned
-`serve` route and the shared-scheduled `serveShared` route, with an explicit close request ending
+`serve` route and the caller-owned `serveShared` route, with an explicit close request ending
 reuse. It is not a default target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-c7-check» where
   root := `C7KeepAliveContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The request-framing check: the pinned `serve` route and the shared-scheduled `serveShared`
-route refuse malformed request framing before dispatch and end the connection after the refusal.
+/-- The request-framing check: the pinned `serve` route and the caller-owned `serveShared` route
+refuse malformed request framing before dispatch and end the connection after the refusal.
 It is not a default target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-c8-check» where
   root := `C8RequestFramingContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The configured request-limits check: the pinned `serve` route and the shared-scheduled
+/-- The configured request-limits check: the pinned `serve` route and the caller-owned
 `serveShared` route apply the caller's head-byte, field-count, fixed-body, chunked-body, and
 trailer-field caps and refuse a request over each cap at the boundary the cap governs. It is not a
 default target and links with the same native arguments as the route checks. -/

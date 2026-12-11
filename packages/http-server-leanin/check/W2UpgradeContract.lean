@@ -84,10 +84,11 @@ namespace W2UpgradeContract
   `Compat.serve` take handler forms that cannot construct a `Handover`, so the exclusion is a
   property of the public signatures rather than of a wire exchange: no request an alternate route
   serves can ask it to leave HTTP dispatch. Each ascription spells out the route's complete public
-  telescope — the implicit `cap`, the executor, the caller's context, the carrier count and the
-  address, the handler form, the startup options with their defaults, and the returned effect —
-  and fails to elaborate if a parameter is widened to an upgrade-capable handler or the telescope
-  is reordered. The anonymous handler forms are expanded in the ascription rather than named
+  telescope as that route declares it — the implicit `cap`, the executor or caller-owned loop the
+  route takes, the caller's context, the carrier count or connection bound, the address, the
+  handler form, the startup options with their defaults, and the returned effect — and fails to
+  elaborate if a parameter is widened to an upgrade-capable handler or the telescope is
+  reordered. The anonymous handler forms are expanded in the ascription rather than named
   through an abbreviation — the request handler function types of `serveUpgrade`, `serve`, and
   `serveShared`, and `Compat`'s state type with its `Std.Http.Server.Handler` instance — while
   `StdHandler.serve`'s handler form is the public `HttpServerLeanin.StdHandler.Handler` name.
@@ -128,10 +129,15 @@ namespace W2UpgradeContract
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
 
 #check (@HttpServerLeanin.serveShared :
-  {cap : Nat} → HttpServerLeanin.ServerContext cap → LeanIn.Runtime.Listener →
+  {cap : Nat} → HttpServerLeanin.ServerContext cap → Std.Net.SocketAddress →
+    optParam (Option Nat) none →
+    optParam (Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
+      (fun _ _ => pure ()) →
     (HttpServerLeanin.ServerContext cap → Http.Server.Request →
       LeanIn.Task.EAsync IO.Error Http.Server.Response) →
-    optParam HttpServerLeanin.RequestLimits {} → LeanIn.Task.EAsync IO.Error Unit)
+    optParam HttpServerLeanin.RequestLimits {} →
+    (IO.Error → IO Unit) →
+    IO (Except IO.Error Unit))
 
 #check (@HttpServerLeanin.StdHandler.serve :
   {cap : Nat} → HttpServerLeanin.ServerContext cap → LeanIn.Runtime.Listener →

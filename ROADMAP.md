@@ -19,14 +19,13 @@ the pin through `transport-leanin`. The `HttpServerLeanin` compatibility routes 
 package-local driver adapted from the removed `LeanIn.Http` tree. Item A's `v0.10.1` pin below is
 the delivered history of this wave, not the current target.
 
-The 0.12 line clears the blocker this roadmap recorded for C3/C4, without this repository
-adopting the new surfaces yet. `Runtime.serveShared` (#118) places admitted bodies and
-accepted-`Conn` completions on the caller's worker-0 lane through `spawnCallerLane`, with carriers
-active at indices 1+; the CMS1 contract proves the handler body runs on the caller's TID. That is
-the capability C3/C4 need next: they are available for the next work item rather than
-prerequisite-blocked. This repository's `HttpServerLeanin.serveShared` still calls
-`Runtime.spawnShared` and has not integrated the new route here. Owner records are real
-release/acquire atomics (#103). Cross-executor cancellation compares executor tokens in
+The 0.12 line clears the blocker this roadmap recorded for C3/C4. `Runtime.serveShared` (#118)
+places admitted bodies and accepted-`Conn` completions on the caller's worker-0 lane through
+`spawnCallerLane`, with carriers active at indices 1+; the CMS1 contract proves the handler body
+runs on the caller's TID. Integrating that route is in progress for this release:
+`HttpServerLeanin.serveShared` delegates to `Runtime.serveShared` on the caller-owned loop, so
+C3/C4 are no longer prerequisite-blocked. Owner records are real release/acquire atomics
+(#103). Cross-executor cancellation compares executor tokens in
 `Pinned.cancel`/`Pinned.await`, so a same-numbered worker of a foreign executor is refused
 (#68/#88/#111); the general concurrent-waiter and multi-caller surfaces remain unclaimed, and the
 global `Runtime.runOn` caller-lane placement was withdrawn. Service placement across carriers is
@@ -52,13 +51,12 @@ the explicit shared wrapper/pool option for cross-thread reuse. TLS remains ours
 
 ### C - server on PinnedConn (Assurance)
 `serve`/`serveUpgrade` accept `PinnedConn` and run the handler, body, SSE and handover on the
-owner lane; `serveShared`/`StdHandler`/`Compat` remain the documented shared/lockful surface.
-C3/C4 (the per-serving-lane `Context.pool`) are no longer prerequisite-blocked: LeanIn
-`v0.12.0` carries the upstream `Runtime.serveShared` multi-carrier caller-owned route, with CMS1
-proving the handler body runs on the caller's TID and carriers active at indices 1+. They are
-available for the next work item; this repository's `HttpServerLeanin.serveShared` still uses
-`Runtime.spawnShared`, and the pinned `serve`/`serveUpgrade` routes expose no `ServerContext` and
-no pool. C3-C12 preserve.
+owner lane; `serveShared`/`StdHandler`/`Compat` remain the documented lockful IO-handler surface.
+C3/C4 (the per-serving-lane `Context.pool`) integration is in progress for this release:
+LeanIn `v0.12.0` carries the upstream `Runtime.serveShared` multi-carrier caller-owned route, with
+CMS1 proving the handler body runs on the caller's TID and carriers active at indices 1+.
+`HttpServerLeanin.serveShared` now delegates to that route on the caller's loop, and the pinned
+`serve`/`serveUpgrade` routes still expose no `ServerContext` and no pool. C3-C12 preserve.
 
 ### D - WebSocket carrier (Assurance)
 Rebase `websocket-leanin` on the pinned transport; keep the v0.15.0 client behavior; the

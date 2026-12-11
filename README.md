@@ -30,7 +30,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
 | `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS |
-| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`; listener-bound `serveShared`; listener-bound `Std.Http`-compatible `StdHandler`/`Compat` |
+| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`; caller-owned `serveShared` taking its address, `count?` bound, and `announce` callback; listener-bound `Std.Http`-compatible `StdHandler`/`Compat` |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
 
@@ -159,9 +159,13 @@ its own handler context, the carrier count and the address, and each accepted co
 `PinnedConn` whose request pulls, handler work and socket writes — and, on `serveUpgrade`, a
 handover continuation — stay on that connection's owner lane. A response body source's `openReader`
 and `next` instead run on the route-owned blocking pool, while HTTP framing and socket writes stay
-pinned. `serveShared` remains the shared-scheduled route: it injects each connection into the
-caller's executor, reads the whole request body before dispatch, and drains the response body
-before the head declares its size.
+pinned. `serveShared` is the caller-owned route: it is called on the caller's `withCarrierLoop`
+thread, binds and announces its own listener, places each admitted connection's body and completion
+on that caller lane, reads the whole request body before dispatch, and drains the response body
+before the head declares its size. A refusal while serving one connection is contained to that
+connection: the required `onBodyFailure` callback receives the error and the route keeps accepting
+(an error the callback raises is the route's error), unlike upstream `Runtime.serveShared`, whose
+fail-stop policy is available only by not using this adapter route.
 
 `RequestLimits` bounds request-head bytes and fields, chunked-trailer fields, and, optionally,
 decoded request-body octets. An over-limit request head receives `431` before the handler runs;
@@ -174,16 +178,26 @@ list without final `chunked` or with an earlier `chunked` receives `400`. Malfor
 framing is a body-read error, not a `400` request-head refusal. A connection is reused only for
 two HTTP/1.1 messages that neither side marks `Connection: close`.
 
-`serveShared`, `StdHandler` and `Compat` take the listener the caller binds and a `ServerContext`
-built from the loop and executor created with `Runtime.withCarrierLoop`; the caller starts them
-with `Runtime.runOn` on that same pair. `serveShared` polls the listener on that executor, while
-`StdHandler` and `Compat` pass it to `Runtime.serveUntilStopped`. The loop, executor, listener,
-context and pool stay inside the `withCarrierLoop` continuation, and `ServerContext` carries the
-client pool built for exactly that loop and executor, so a `serveShared` handler reaches an
-upstream through `context.pool` on the serving loop without a nested
-`Runtime.withCarrierLoop` or a pool shared across loops. The pinned routes take no
-`ServerContext`; their handler receives the caller's own context value, and no owner-pinned
-`Context.pool` is exposed.
+`serveShared` takes a `ServerContext` built from the loop and executor created with
+`Runtime.withCarrierLoop` and is called directly on that loop's owning thread with the address, the
+`count?` bound, and an `announce` callback; it binds and announces its own listener and returns
+with its serving result. `StdHandler` and `Compat` keep taking the listener the caller binds
+and are started with `Runtime.runOn` on that same pair, passing it to
+`Runtime.serveUntilStopped`. The loop, executor, context and pool stay inside the
+`withCarrierLoop` continuation, and `ServerContext` carries the
+`TransportLeanin.sharedPooledPool` built for exactly that loop and executor, so a `serveShared`
+handler reaches an upstream through `context.pool` on the serving loop without a nested
+`Runtime.withCarrierLoop`. The handler enters on the caller's worker-0 lane and can perform a
+`context.pool.sendBounded` exchange: on the supplied loop's owner thread the shared pool pins the
+owner-sensitive program to worker 0's lane and drives the loop only until the operation completes,
+and a caller that owns no carrier loop may also call it while the application keeps worker 0 and
+the loop actively driven. A caller that owns a different loop is refused, and a LeanIn carrier
+worker is not a supported caller. No caller-thread affinity is promised for code resumed after
+that pool call, for the `onBodyFailure` callback, or for the response source. A handler that
+directly re-enters `Runtime.runOn` for its own client exchange is not a claimed use case. The
+pinned routes
+take no `ServerContext`; their handler receives the caller's own context value, and no
+owner-pinned `Context.pool` is exposed.
 
 Two compatibility routes serve `Std.Http`-shaped handlers. `HttpServerLeanin.StdHandler` is the
 streaming route: its handler has the `Std.Http.Server` request and response shape, its
@@ -222,8 +236,9 @@ To carry a client exchange, use a client package: `import TransportStd` and call
 `TransportStd.exchange`, or `import TransportLeanin` and call `TransportLeanin.openStream` or
 `TransportLeanin.openExchange`. To serve, `import HttpServerLeanin`: call
 `HttpServerLeanin.serve` or `serveUpgrade` with the executor, your own handler context, the carrier
-count and the address, or run `serveShared` on a caller-bound listener with a built
-`ServerContext`. The package READMEs document their configuration
+count and the address, or call `serveShared` on the `withCarrierLoop` owning thread with a built
+`ServerContext`, the address, the `count?` bound, and an `announce` callback; the route binds its
+own listener. The package READMEs document their configuration
 and event surfaces.
 
 ## Scope and limitations
