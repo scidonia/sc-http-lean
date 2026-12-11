@@ -1,30 +1,33 @@
 /-
-  C8: the pinned `serve` route and the shared-scheduled `serveShared` route refuse a request whose
+  C8: the pinned `serve` route and the caller-owned `serveShared` route refuse a request whose
   framing fields are not ones they can process, before
   any handler dispatch, and end the connection after the refusal.
 
   Actor: a package consumer that supplies its own handler context for the pinned `serve` route,
-  and that owns the caller's loop, executor, `ServerContext` created through `ServerContext.create`,
-  and bound `LeanIn.Runtime.Listener` for the shared-scheduled route, together with a
-  repository-local loopback client.
+  and that owns the caller's loop, executor, and `ServerContext` created through
+  `ServerContext.create` for the caller-owned route, together with a repository-local loopback
+  client.
 
   Boundary: the public pinned `HttpServerLeanin.serve` route on its own carrier group, and the
-  public `HttpServerLeanin.serveShared` route invoked with `LeanIn.Runtime.runOn` inside the same
-  `Runtime.withCarrierLoop` continuation that created the context and listener. Every observation
-  is of a real TCP exchange on `127.0.0.1`; no internal adapter call, external network, model, or
-  file is used. A `HarnessClock` supplies the shared route's pool controls with a fixed instant, so
-  no assertion here observes elapsed time; each route still polls for accept with its own
-  production `LeanIn.Runtime.Clock.live`, which these exchanges exercise but never measure.
+  public `HttpServerLeanin.serveShared` route called on the owning thread of the same
+  `Runtime.withCarrierLoop` continuation that created the context, with a harness recorder passed
+  as `onBodyFailure`. The route binds and announces its listener; the check's client runs on a
+  carrier loop of its own. Every observation is of a real TCP exchange on `127.0.0.1`; no
+  internal adapter call, external network, model, or file is used. A `HarnessClock` supplies the
+  shared route's pool controls with a fixed instant, so no assertion here observes elapsed time;
+  the route binds and accepts on the caller's loop.
 
   Given: each route run starts a fresh route with its own executor, handler, and handler results
-  (the shared-scheduled run also builds its own loop, listener, and context). The handler records
-  the target of every request it is invoked for, so dispatch is observed separately from the wire
+  (the caller-owned run also builds its own loop and context, and the route binds its own
+  listener). The route's `onBodyFailure` reporter is recorded, so the scenario asserts it stayed
+  quiet: no connection body fails on this route's written refusals. The handler records the
+  target of every request it is invoked for, so dispatch is observed separately from the wire
   response, and answers the valid control target with a finite, in-memory body. The valid control
   is one ordinary HTTP/1.1 request on a fresh socket. Each malformed request is sent on its own
   fresh socket; every HTTP/1.1 request carries no `Connection: close`, and the HTTP/1.0 case
   carries a complete valid chunked body. After a refusal response the consumer sends a distinct
   valid follow-up request naming another target on that same socket, and closes every client it
-  opens before the executor stops.
+  opens before the route returns.
 
   When: send the valid control; conflicting duplicate `Content-Length: 0` and
   `Content-Length: 1` fields; a non-decimal `Content-Length`; a `Content-Length` together with
@@ -85,6 +88,26 @@ def checkEq (label : String) (expected actual : Nat) : IO Bool :=
     pure true
   else do
     reportFailure label s!"expected {expected}, got {actual}"
+    pure false
+
+/-- The contained per-connection body failures: exactly `expected` of them, each the adapter's
+`userError` refusal. Reaching the `.ok` branch of the served-route helper already shows the route
+result stayed `.ok`; this is the pair that shows the reporter fired for a refusal and stayed quiet
+for a run whose connections all succeeded. -/
+def checkBodyFailures (label : String) (expected : Nat) (failures : Array IO.Error) : IO Bool := do
+  let countOk ← checkEq label expected failures.size
+  let typedOk := !failures.any fun failure =>
+    match failure with
+    | .userError _ => false
+    | _ => true
+  if typedOk then
+    pure countOk
+  else do
+    reportFailure s!"{label}: every contained failure is a userError"
+      (String.intercalate "; " (failures.toList.map fun failure =>
+        match failure with
+        | .userError message => message
+        | other => toString other))
     pure false
 
 /-- A readable rendering of body bytes for failure messages. -/
@@ -279,7 +302,7 @@ def checkOneCloseField (label : String) (headers : Array Header) : IO Bool :=
         reportFailure label s!"expected the close directive \"close\", got {reprStr field.value}"
         pure false
 
-/-! ## One served route on a caller-owned loop -/
+/-! ## The loopback client -/
 
 def netErrorText : LeanIn.Net.Error → String
   | .connect message => s!"connect: {message}"
@@ -297,47 +320,6 @@ def liftNet {α : Type} (action : LeanIn.Task.EAsync LeanIn.Net.Error α) :
     k (match result with
       | .ok value => .ok value
       | .error error => .error (.userError (netErrorText error))) ctx') ctx⟩
-
-/-- Bind a listener on `127.0.0.1`, create the context for this loop and executor, and start the
-given public route with `Runtime.runOn`. The client program runs against that listener; then the
-executor is stopped and the route task drained. The listener, context, pool, and route task all
-live inside the `withCarrierLoop` continuation. -/
-def withServedRoute {α : Type}
-    (route : HttpServerLeanin.ServerContext 256 → LeanIn.Runtime.Listener →
-      LeanIn.Task.EAsync IO.Error Unit)
-    (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
-  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  LeanIn.Runtime.withCarrierLoop fun loop => do
-    let listener ← LeanIn.Runtime.Listener.bind (LeanIn.Runtime.loopback 0)
-    let address ← LeanIn.Runtime.Listener.sockName listener
-    let port :=
-      match address with
-      | .v4 bound => bound.port.toNat
-      | .v6 bound => bound.port.toNat
-    let hooks ← LeanIn.Runtime.Hooks.new
-    -- A `HarnessClock` gives the pool controls a fixed instant, so pool timing is deterministic;
-    -- no assertion in this scenario reads elapsed time. The route polls for accept with its own
-    -- production `Clock.live`, as it does outside this check.
-    let hc ← LeanIn.Runtime.HarnessClock.new
-    let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc
-      (LeanIn.Runtime.sharedPush executor)
-    let controls ← TransportLeanin.Controls.withoutStop hooks clock
-    let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
-      { maxIdlePerOrigin := 0, now := pure 0 }
-    let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
-    let program : LeanIn.Task.EAsync IO.Error α := do
-      let serveHandle ← LeanIn.Task.MonadAsync.spawn (route context listener)
-      let outcome : Except IO.Error α ← try
-          let value ← client port
-          pure (.ok value)
-        catch error =>
-          pure (.error error)
-      monadLift executor.stop
-      let _ ← (LeanIn.Task.MonadAwait.await serveHandle : LeanIn.Task.EAsync IO.Error Unit)
-      match outcome with
-      | .ok value => pure value
-      | .error error => throw error
-    LeanIn.Runtime.runOn loop executor program
 
 /-! ## The pinned group-carrier route -/
 
@@ -463,6 +445,94 @@ def withPinnedRoute {α : Type} (connections : Nat)
         match served with
         | .ok () => pure (Except.ok value)
         | .error error => pure (Except.error error)
+
+/-- Serve `handler` through the public `serveShared` route on the calling thread's own
+`withCarrierLoop` loop. The route binds and announces its listener, and a dedicated IO task runs
+`client` on a carrier loop and executor of its own once that address is published. `connections`
+bounds the route's accepts, so every check-owned connection counts once; the route returns once
+it has admitted that many connections, and the client's result is returned once both sides have
+finished. The returned pair is the client's value and the per-connection body failures the route
+contained. `requestLimits` is passed to the route unchanged. -/
+def withServedRoute {α : Type} (connections : Nat)
+    (handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256))
+    (client : Nat → LeanIn.Task.EAsync IO.Error α)
+    (requestLimits : HttpServerLeanin.RequestLimits := {}) :
+    IO (Except IO.Error (α × Array IO.Error)) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let bodyFailures ← IO.mkRef (#[] : Array IO.Error)
+  LeanIn.Runtime.withCarrierLoop fun loop => do
+    let hooks ← LeanIn.Runtime.Hooks.new
+    -- A `HarnessClock` gives the pool controls a fixed instant, so pool timing is deterministic;
+    -- no assertion in this scenario reads elapsed time. The route binds and accepts on this
+    -- caller-owned loop with its own hooks, not with the pool's harness clock.
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc
+      (LeanIn.Runtime.sharedPush executor)
+    let controls ← TransportLeanin.Controls.withoutStop hooks clock
+    let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
+      { maxIdlePerOrigin := 0, now := pure 0 }
+    let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
+    let clientTask ← IO.asTask (do
+        match ← Announce.wait announce with
+        | .error error => throw error
+        | .ok address => do
+            let port :=
+              match address with
+              | .v4 bound => bound.port.toNat
+              | .v6 bound => bound.port.toNat
+            LeanIn.Runtime.withCarrierLoop fun clientLoop => do
+              let result : Except IO.Error α ← try
+                  LeanIn.Runtime.runOn clientLoop clientExecutor (client port)
+                catch error => pure (.error error)
+              match result with
+              | .ok value => do
+                  clientExecutor.stop
+                  pure value
+              | .error error => do
+                  -- Best-effort cleanup only: a client that stopped early left fewer than
+                  -- `connections` accepts, so the serving call would otherwise wait for
+                  -- connections that never arrive. Throwaway loopback connect/close attempts
+                  -- let a live route reach its bound; the original client error is rethrown
+                  -- whatever the cleanup does.
+                  let retire : LeanIn.Task.EAsync IO.Error Unit := do
+                    for _ in List.range connections do
+                      let attempt : LeanIn.Task.EAsync IO.Error Unit := do
+                        let probe ← liftNet
+                          (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+                        LeanIn.Net.Tcp.close probe
+                      let _ : Except IO.Error Unit ← try
+                          attempt
+                          pure (.ok ())
+                        catch error => pure (.error error)
+                      pure ()
+                  try
+                    let _ ← LeanIn.Runtime.runOn clientLoop clientExecutor retire
+                    pure ()
+                  catch _ => pure ()
+                  clientExecutor.stop
+                  throw error)
+      _root_.Task.Priority.dedicated
+    let served : Except IO.Error Unit ← try
+        HttpServerLeanin.serveShared context (LeanIn.Runtime.loopback 0) (some connections)
+          (fun address _ => Announce.publish announce address) handler requestLimits
+          (fun error => bodyFailures.modify fun failures => failures.push error)
+      catch error => pure (.error error)
+    -- A route that stopped before announcing settles the wait with its own failure instead of
+    -- leaving the client task blocked on an address that will never be published.
+    match served with
+    | .error error => Announce.fail announce error
+    | .ok () => pure ()
+    let outcome : Except IO.Error α ← match ← IO.wait clientTask with
+      | .ok value => pure (.ok value)
+      | .error error => pure (.error error)
+    executor.stop
+    let failures ← bodyFailures.get
+    match outcome, served with
+    | .ok value, .ok () => pure (.ok (value, failures))
+    | .error error, _ => pure (.error error)
+    | .ok _, .error error => pure (.error error)
 
 /-! ## A client error retires the published route -/
 
@@ -671,7 +741,7 @@ def serveHandler (record : IO.Ref (Array String)) (validTarget : String)
     if request.head.target == validTarget then pure validResponse
     else pure (unexpectedResponse request.head.target)
 
-/-- The shared-scheduled handler's target record, lifted into the handler's task effect. -/
+/-- The caller-owned handler's target record, lifted into the handler's task effect. -/
 def recordTarget (record : IO.Ref (Array String)) (target : String) :
     LeanIn.Task.EAsync IO.Error Unit :=
   let action : IO Unit := do
@@ -679,7 +749,7 @@ def recordTarget (record : IO.Ref (Array String)) (target : String) :
     record.set (seen.push target)
   monadLift action
 
-/-- The shared-scheduled handler: the same record and answer as the pinned one. -/
+/-- The caller-owned handler: the same record and answer as the pinned one. -/
 def sharedHandler (record : IO.Ref (Array String)) (validTarget : String)
     (validResponse : Http.Server.Response) :
     HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
@@ -727,7 +797,7 @@ structure RouteRun where
   cases : List (C8Case × CaseOutcome)
 
 /-- The client program one route serves: the valid control first, then each malformed case on its
-own fresh connection. Every client is closed before the executor stops. -/
+own fresh connection. Every client is closed so each served body ends its request loop. -/
 def runRouteClient (routePath : String) (port : Nat) :
     LeanIn.Task.EAsync IO.Error RouteRun := do
   let validClient ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
@@ -899,7 +969,7 @@ def runC8a : IO Bool := do
       let seen ← record.get
       checkRoute "C8a" routePath validTarget validResponse seen run
 
-/-! ## C8b — the shared-scheduled `serveShared` route refuses the malformed requests -/
+/-! ## C8b — the caller-owned `serveShared` route refuses the malformed requests -/
 
 def runC8b : IO Bool := do
   let routePath := "/c8b"
@@ -907,16 +977,17 @@ def runC8b : IO Bool := do
   let validResponse := c8ValidResponse validTarget
   let record ← IO.mkRef (#[] : Array String)
   let handler := sharedHandler record validTarget validResponse
-  match ← withServedRoute
-      (fun context listener => HttpServerLeanin.serveShared context listener handler)
-      (runRouteClient routePath) with
+  match ← withServedRoute 9 handler (runRouteClient routePath) with
   | .error error => do
       reportFailure "C8b: the serveShared route completes its framing exchanges"
         s!"the route failed: {error}"
       pure false
-  | .ok run => do
+  | .ok (run, failures) => do
+      let failuresOk ← checkBodyFailures
+        "C8b: no connection body failed on the shared route" 0 failures
       let seen ← record.get
-      checkRoute "C8b" routePath validTarget validResponse seen run
+      let runOk ← checkRoute "C8b" routePath validTarget validResponse seen run
+      pure (failuresOk && runOk)
 
 /-- Deterministic, socket-free checks of the startup handshake: a published address wins over a
 later terminal outcome; a completed route task's failure reaches the waiter exactly; and a

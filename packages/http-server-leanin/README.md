@@ -3,12 +3,14 @@
 The HTTP/1.1 server adapter over LeanIn's runtime. `HttpServerLeanin.serve` and `serveUpgrade` run
 on LeanIn's pinned group-carrier entrypoint: the caller supplies an executor, its own handler
 context, the carrier count and the address, the group starts one dedicated worker per carrier, and
-the package starts no loop, executor, or listener. Every accepted connection is a `PinnedConn`, so
-the request reads, the `PinnedHandler`/`PinnedUpgradeHandler` work and every socket write — and, on
-`serveUpgrade`, a handover continuation — stay on that connection's owner lane; a response body
-source's `openReader` and `next` run on the route-owned blocking pool. `serveShared` remains the
-shared-scheduled route over a caller-bound `LeanIn.Runtime.Listener` and `ServerContext`, and the
-package also ships `Std.Http`-shaped `StdHandler` and `Compat` compatibility routes. The three
+the package starts no loop or executor; the group and `serveShared` bind the callers' addresses.
+Every accepted connection is a `PinnedConn`, so the request reads, the
+`PinnedHandler`/`PinnedUpgradeHandler` work and every socket write — and, on `serveUpgrade`, a
+handover continuation — stay on that connection's owner lane; a response body source's
+`openReader` and `next` run on the route-owned blocking pool. `serveShared` is the caller-owned
+route over a `ServerContext`: it is called on the caller's `withCarrierLoop` thread and binds and
+announces its own listener, and the package also ships `Std.Http`-shaped `StdHandler` and `Compat`
+compatibility routes. The three
 core routes parse request heads and frame request bodies through the shared `Http.H1` and
 `Http.Wire` code. The compatibility routes run a package-local compatibility driver over LeanIn's
 runtime and transport APIs with the request and response types `Std.Http` defines; that driver
@@ -48,7 +50,7 @@ response module.
 | --- | --- |
 | `HttpServerLeanin.serve` | Pinned group-carrier route. The group binds the caller's address on the executor's carriers and delivers each accepted connection as a `PinnedConn`; the handler is a `PinnedHandler Context` whose request body pulls and later work are pinned operations on that connection's owner lane, and whose optional response body source the route streams with every `openReader`/`next` on its blocking pool. |
 | `HttpServerLeanin.serveUpgrade` | Pinned group-carrier route that may hand a connection over. It runs the same accepted-connection path as `serve`, with the handler a `PinnedUpgradeHandler Context (UpgradeChannel cap)` whose `PinnedHandlerResult` is an ordinary response or a `PinnedHandover`; a handover's pinned continuation receives the bytes already read past the request head and an `UpgradeChannel` over the same accepted `PinnedConn`. An ordinary response is written exactly as `serve` writes it; a valid handover leaves the HTTP request loop for that connection. The required `onRefusal : HandoverRefusal → IO Unit` receives every refused handover. |
-| `HttpServerLeanin.serveShared` | Shared-scheduled route. It serves the caller-bound `LeanIn.Runtime.Listener` on the context's executor; each accepted connection is injected with `Runtime.spawnShared`, the handler is a `HttpServerLeanin.SharedHandler (ServerContext cap)`, the complete request body is read before dispatch and handed over as a `BodyReader`, and the handler's response body is drained before the head declares its size. |
+| `HttpServerLeanin.serveShared` | Caller-owned route. The caller creates the loop and executor with `Runtime.withCarrierLoop` and calls this route on that owning thread; it binds `address` on the context's loop, announces the bound address, and places each admitted connection's body and completion on the caller's worker-0 lane. `count?` bounds the accepts, `announce` reports readiness, and the required `onBodyFailure` callback receives a contained per-connection body failure (a failure the callback raises is the route's error). The handler is a `HttpServerLeanin.SharedHandler (ServerContext cap)`, the complete request body is read before dispatch and handed over as a `BodyReader`, and the handler's response body is drained before the head declares its size. |
 | `HttpServerLeanin.StdHandler.serve` | `Std.Http`-shaped streaming route. The handler has the `Std.Http.Server` request and response shape, and its `onContinue` decides `100-continue`; request head, framing, keep-alive, and interim decisions stay with the package-local streaming driver on the pinned v0.9.2 behavior, and a generated `Date` is added when the response carries none. |
 | `HttpServerLeanin.Compat.serve` | Buffered stock-handler route. It serves a `Std.Http.Server.Handler σ` value after the whole request body has been read, generates no `Date`, and never consults the stock `onContinue` or `onFailure` hooks. |
 
@@ -57,9 +59,16 @@ routes. LeanIn stops accepting after the first handler error, and neither route 
 already-accepted sibling bodies complete or are cancelled relative to route return; each accepted
 connection closes on its own owner when its body or handover returns. After the group result the
 route shuts its blocking pool down with `shutdownAndWait`, which waits for every worker and is
-unbounded if a job never returns. `serveShared`, `StdHandler` and `Compat` serve the caller-bound
-listener, accept until the caller's executor reports stopping, and then drain the connections
-already in flight.
+unbounded if a job never returns. `serveShared` binds its own listener on the caller's loop,
+stops accepting when `count?` is reached or an accept failure stops it, and returns with
+its serving result. A per-connection body failure is contained: the connection closes,
+`onBodyFailure` receives the error, and the route keeps accepting the remaining `count?`
+connections, so its result stays `.ok` unless startup, accept, or close fails. The callback is
+required, and a failure it raises is not contained: it becomes the route's error. Upstream
+`Runtime.serveShared` instead stops accepting on the first admitted-body failure and reports it as
+the call's error; that fail-stop policy is available only by not using this adapter route.
+`StdHandler` and `Compat` serve the caller-bound listener, accept until the caller's executor
+reports stopping, and then drain the connections already in flight.
 
 The three core routes answer a request whose framing fields they cannot process before the handler
 runs. A malformed, non-decimal, or duplicated `Content-Length`, a `Content-Length` together with
@@ -148,20 +157,29 @@ be opened more than once has to be restartable; a live event stream opens it onc
 
 `ServerContext.create loop executor poolConfig config controls` builds the context `serveShared`,
 `StdHandler.serve` and `Compat.serve` carry: the caller's `Runtime.withCarrierLoop` loop, the
-executor that drives it, and the client pool `TransportLeanin.pooledPool` builds over exactly that
-pair. The constructor is private, so a context cannot pair a loop and executor with a pool built
-for another one.
+executor that drives it, and the client pool `TransportLeanin.sharedPooledPool` builds over exactly
+that pair. The constructor is private, so a context cannot pair a loop and executor with a pool
+built for another one.
 
-The caller binds the listener, builds the context, and runs `serveShared`, `StdHandler.serve` or
-`Compat.serve` with `LeanIn.Runtime.runOn` on that same loop and executor, keeping the loop,
-executor, listener, context, and pool inside the `withCarrierLoop` continuation. A `serveShared`
-handler reaches an upstream through `context.pool` — the `Http.Session.Pool` over
-`TransportLeanin.Connection` and `TransportLeanin.Error`, with `Http.Session.Pool.sendBounded` as
-the bounded whole-response route and `send` as the unbounded one — because the pool's carriers
-submit every operation with `Runtime.runOn` against the serving loop; see
-`../transport-leanin/README.md` for that rule. The pinned `serve` and `serveUpgrade` routes take no
-`ServerContext`: their handler receives the caller's own context value, and the route owns the
-connection's owner lane and its blocking pool.
+The caller builds the context and, for `serveShared`, calls it directly on the owning thread of
+that same loop and executor with the address, the `count?` bound, and an `announce` callback; the
+route binds the listener and returns with its serving result. `StdHandler.serve` and
+`Compat.serve` keep taking the caller-bound listener and are run with `LeanIn.Runtime.runOn` on
+that same pair. The loop, executor, context, and pool stay inside the `withCarrierLoop`
+continuation. A `serveShared` handler enters on the caller's worker-0 lane and reaches an upstream
+through `context.pool` — the `Http.Session.Pool` over `TransportLeanin.Connection` and
+`TransportLeanin.Error`, with `Http.Session.Pool.sendBounded` as the bounded whole-response route
+and `send` as the unbounded one. The pool is the shared bridge: on the supplied loop's owner
+thread the owner-sensitive program is pinned to worker 0's lane, and `Runtime.runOn` drives worker
+0 and the loop only until the operation completes, so the handler can perform a `sendBounded`
+exchange. A caller that owns no carrier loop may also call the pool while the application keeps
+worker 0 and the loop actively driven; a caller that owns a different loop is refused, and a
+LeanIn carrier worker is not a supported caller. No thread affinity is promised for code resumed
+after the pool call, for the `onBodyFailure` callback, or for the response source, and a handler
+that directly re-enters `Runtime.runOn` for its own client exchange stays outside the claimed
+boundary. The pinned `serve` and `serveUpgrade` routes take no `ServerContext`: their handler
+receives the caller's own context value, and the route owns the connection's owner lane and its
+blocking pool.
 
 ## Std compatibility options
 
@@ -240,7 +258,7 @@ nix develop "path:$PWD" -c bash -c '
 | --- | --- |
 | `http-server-leanin-c2-pinned-upgrade-contract` | Check-owned contract for the pinned `serveUpgrade` handover: the raw bytes after the parsed head equal the shared tail the client sent, the channel response equals the continuation's sent bytes, a typed refusal emits no wire byte, and the route keeps serving after it. |
 | `http-server-leanin-c3-check` | `serve` forwards its handler's status and body source over the pinned group-carrier route with a caller-owned handler context. |
-| `http-server-leanin-c4-check` | `serveShared` does the same on the shared-scheduled route, including its status and informational-refusal policy. |
+| `http-server-leanin-c4-check` | `serveShared` does the same on the caller-owned route, including its status and informational-refusal policy. |
 | `http-server-leanin-c5-check` | A `serveShared` handler calls the context's own pool against a route on the same loop and returns the upstream response. |
 | `http-server-leanin-c6-check` | Live request and response bodies, response framing, and refusal before commitment on the pinned `serve` route. |
 | `http-server-leanin-c7-check` | Sequential HTTP/1.1 exchanges on one connection through `serve` and `serveShared`, with an explicit close ending reuse. |
