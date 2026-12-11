@@ -440,11 +440,11 @@ its own manifest inherits the adapters' resolved pins.
   requests the identity after it has received the request bytes: the write path feeds ciphertext
   without servicing the session's read, so a request arriving before those bytes is not supported,
   may surface the existing `Error.sendFailed` outcome, and no before-data result is claimed.
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.11.0`
-  release tag (`df6b7c5d`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.12.0`
+  release tag (`db79d5b3`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
   `deadline`; the carrier failure mapping keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.11.0` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.12.0` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.6.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
