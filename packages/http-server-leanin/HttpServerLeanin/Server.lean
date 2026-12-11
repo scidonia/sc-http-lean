@@ -1263,7 +1263,7 @@ private partial def handleConnectionPinned {Context Result : Type}
 
 /-- Run a pinned route on LeanIn's group-carrier entrypoint: create the route's hooks and
 blocking pool, start the group, and shut the pool down once the group returns. LeanIn stops
-accepting after the first handler error and v0.10.1 reports it as a typed error in the inner
+accepting after the first handler error and reports it as a typed error in the inner
 `Except`; it makes no promise whether bodies already accepted finish or are cancelled before the
 group result returns. Each pinned connection closes on its own owner when its body or handover
 returns, with no foreign close or cancel. The route then waits for the pool: `shutdownAndWait`

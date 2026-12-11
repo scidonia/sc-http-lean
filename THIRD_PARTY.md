@@ -101,14 +101,15 @@ modules are outside the copied set.
 - Project: `leanin`
 - Copyright: © 2026, Scidonia Limited
 - Upstream: <https://github.com/scidonia/leanin>
-- Pinned tag: `v0.10.1`, annotated tag object `e3a1837f6f9935dd16f1a1fe0b1e46c2a0f64969`,
+- Adapted from tag: `v0.10.1`, annotated tag object `e3a1837f6f9935dd16f1a1fe0b1e46c2a0f64969`,
   resolving to commit `ec6b1f40544c9cc85df16b66decbe06ea97eab35`
 - License: Apache License 2.0 (see `LICENSE`)
 
 The `HttpServerLeanin` compatibility driver adapts the HTTP/1.1 handling of the `LeanIn.Http` tree
-that LeanIn `v0.11.0` removes. The local code is an adaptation, not a byte-for-byte copy: its
-declarations are re-expressed over this package's own runtime and connection types, and the
-upstream connection machine, middleware, contract, and stock-host modules are not carried.
+that LeanIn `v0.11.0` removes, so the adapted sources above stay at `v0.10.1` while the dependency
+itself is pinned at `v0.12.0` (`db79d5b3`). The local code is an adaptation, not a byte-for-byte
+copy: its declarations are re-expressed over this package's own runtime and connection types, and
+the upstream connection machine, middleware, contract, and stock-host modules are not carried.
 `leanin` is a Lake dependency for its concurrency runtime and TCP carrier; no local module imports
 or uses `LeanIn.Http`.
 
