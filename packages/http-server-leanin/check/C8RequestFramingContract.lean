@@ -25,9 +25,9 @@
   response, and answers the valid control target with a finite, in-memory body. The valid control
   is one ordinary HTTP/1.1 request on a fresh socket. Each malformed request is sent on its own
   fresh socket; every HTTP/1.1 request carries no `Connection: close`, and the HTTP/1.0 case
-  carries a complete valid chunked body. After a refusal response the consumer sends a distinct
-  valid follow-up request naming another target on that same socket, and closes every client it
-  opens before the route returns.
+  carries a complete valid chunked body. After the valid control's response and after each
+  refusal response the consumer sends a distinct valid follow-up request naming another target on
+  that same socket, and closes every client it opens before the route returns.
 
   When: send the valid control; conflicting duplicate `Content-Length: 0` and
   `Content-Length: 1` fields; a non-decimal `Content-Length`; a `Content-Length` together with
@@ -42,15 +42,17 @@
     Conflicting duplicate Content-Length fields, non-decimal Content-Length, Content-Length with
     Transfer-Encoding, non-final `chunked`, and final non-`chunked` `gzip` — status 400, exactly
     one parsed `Connection: close`, the
-    same-socket follow-up observes only end-of-stream, and no handler invocation is recorded for
+    same-socket follow-up is served no response, and no handler invocation is recorded for
     the malformed target.
     `gzip, chunked` and `identity, chunked` — status 501 with the same close, follow-up, and
     no-dispatch assertions.
     HTTP/1.0 Transfer-Encoding — no status is asserted; no handler invocation is recorded, the
-    same-socket follow-up observes only end-of-stream, and a parsed response, when one was
+    same-socket follow-up is served no response, and a parsed response, when one was
     written, carries the route's single `Connection: close`.
     Both routes produce the same outcomes. The valid control is the same-run affirmation of the
-    route/response detector; the close field is asserted only when a response was written.
+    route/response detector, and the same follow-up written on the valid control's still-reusable
+    connection is served, which is the follow-up detector's affirmative control; the close field
+    is asserted only when a response was written.
 
   Why: a parsed request head is not a framed request unless its route-relevant framing is valid,
   and a refusal must precede handler dispatch and must not leave a reusable connection.
@@ -187,26 +189,35 @@ def parseWireResponse (wire : ByteArray) : Except String ParsedResponse := do
   response the route kept reusable either: the decoder stops at exactly the framed end, and a
   peer's end-of-stream or a transport failure before a response completes is returned as an
   explicit outcome rather than thrown during setup. Only an observed end-of-stream counts as a
-  closed peer, so a transport failure cannot satisfy a closure assertion. -/
+  closed peer, so a transport failure cannot satisfy a closure assertion on a response read.
+  A follow-up written after a refusal is a different question — did any response byte follow —
+  and `FollowUpOutcome` carries it: an end or a reset is no answer, bytes are. -/
 
 /-- What one read of a response from an open connection produced. -/
 inductive ReadOutcome where
   /-- A complete response, parsed to its framed end. -/
   | complete (response : ParsedResponse)
   /-- A receive on this connection reported end-of-stream (`none`) before a complete response
-  arrived. This is the only observation that makes a connection closed. -/
+  arrived. This is the only observation that makes a response read closed. -/
   | closed (detail : String)
   /-- A transport error, or bytes that are not a response this framing accepts. -/
   | failed (detail : String)
 
+/-- One step of the response reader. `pending` holds bytes already received from the connection
+before the read starts: the follow-up classification consumes a first chunk to decide it is an
+answer, and the response is then parsed from that same chunk. -/
 partial def readResponseLoop (client : LeanIn.Net.Tcp.Client)
-    (state : Http.Wire.DecoderState) (body : ByteArray) (received : Nat) :
+    (state : Http.Wire.DecoderState) (body : ByteArray) (received : Nat)
+    (pending : Option ByteArray) :
     LeanIn.Task.EAsync IO.Error ReadOutcome := do
-  let incoming : Except IO.Error (Option ByteArray) ← try
-      let bytes? ← LeanIn.Net.Tcp.recv client 65536
-      pure (.ok bytes?)
-    catch error =>
-      pure (.error error)
+  let incoming : Except IO.Error (Option ByteArray) ←
+    match pending with
+    | some bytes => pure (.ok (some bytes))
+    | none => try
+        let bytes? ← LeanIn.Net.Tcp.recv client 65536
+        pure (.ok bytes?)
+      catch error =>
+        pure (.error error)
   match incoming with
   | .error error =>
       pure (.failed s!"the receive failed before a complete response: {error}")
@@ -219,7 +230,7 @@ partial def readResponseLoop (client : LeanIn.Net.Tcp.Client)
     | .terminal _ =>
         pure (.failed "the decoder reached a terminal state before a response completed")
     | .needMore next =>
-        readResponseLoop client next body (received + bytes.size)
+        readResponseLoop client next body (received + bytes.size) none
     | .data chunk next =>
         let body := body ++ chunk
         match next.phase with
@@ -233,12 +244,12 @@ partial def readResponseLoop (client : LeanIn.Net.Tcp.Client)
                     headers := head.headers
                     body })
         | _ =>
-            readResponseLoop client next body (received + bytes.size)
+            readResponseLoop client next body (received + bytes.size) none
 
 /-- Read one response from an already-connected client, stopping at its framed end. -/
 def readOneResponse (client : LeanIn.Net.Tcp.Client) :
     LeanIn.Task.EAsync IO.Error ReadOutcome := do
-  readResponseLoop client (Http.Wire.DecoderState.initialFor .get) ByteArray.empty 0
+  readResponseLoop client (Http.Wire.DecoderState.initialFor .get) ByteArray.empty 0 none
 
 /-- Read once to establish that the peer ended the stream: only a `Tcp.recv` that returns `none`
 is a closed connection. Bytes or an error on that read leave closure unestablished, so they are
@@ -271,6 +282,48 @@ def sendThenRead (client : LeanIn.Net.Tcp.Client) (request : ByteArray) :
   | .error error =>
       readClosedConfirmation client s!"the connection refused the request: {error}"
   | .ok () => readOneResponse client
+
+/-- What a follow-up written on a socket whose refusal response already ended the connection
+observed. A server that closed the connection answers a late write with a reset, and a reset ends
+the connection exactly as end-of-stream does; neither delivers a response. Only bytes the decoder
+accepts as a complete response mean the route was still serving the connection. -/
+inductive FollowUpOutcome where
+  /-- The connection ended without answering: end-of-stream, or a write or receive that failed
+  because the peer had already closed. -/
+  | ended (detail : String)
+  /-- A complete response arrived: the connection was still serving the follow-up. -/
+  | answered (response : ParsedResponse)
+  /-- Bytes arrived that are not a complete response. -/
+  | malformed (detail : String)
+
+/-- Send one follow-up request on a socket whose refusal response already ended it, and classify
+what follows: no bytes is an ended connection, a complete response is an answer, and anything
+else is a malformed answer. An answer is parsed to its framed end, so the client leaves no unread
+response behind for the route's close. -/
+def readCloseFollowUp (client : LeanIn.Net.Tcp.Client) (request : ByteArray) :
+    LeanIn.Task.EAsync IO.Error FollowUpOutcome := do
+  let sent : Except IO.Error Unit ← try
+      LeanIn.Net.Tcp.send client request
+      pure (.ok ())
+    catch error =>
+      pure (.error error)
+  match sent with
+  | .error error => pure (.ended s!"the request write ended the connection: {error}")
+  | .ok () => do
+      let incoming : Except IO.Error (Option ByteArray) ← try
+          let bytes? ← LeanIn.Net.Tcp.recv client 65536
+          pure (.ok bytes?)
+        catch error =>
+          pure (.error error)
+      match incoming with
+      | .error error => pure (.ended s!"the receive ended the connection: {error}")
+      | .ok none => pure (.ended "the receive reported end-of-stream")
+      | .ok (some bytes) =>
+          match ← readResponseLoop client (Http.Wire.DecoderState.initialFor .get)
+              ByteArray.empty 0 (some bytes) with
+          | .complete response => pure (.answered response)
+          | .closed detail => pure (.ended detail)
+          | .failed detail => pure (.malformed detail)
 
 /-! ## The connection fields, parsed once -/
 
@@ -710,8 +763,9 @@ def c8ValidRequest (routePath : String) : ByteArray :=
   ("GET " ++ c8ValidTarget routePath
     ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").toUTF8
 
-/-- A distinct valid request naming another target, sent on a socket whose refusal response has
-already been read. -/
+/-- A distinct valid request naming another target. On a socket whose refusal response already
+ended the connection it must not be served; on the valid control's still-reusable connection the
+handler answers it with its 404, which is the follow-up detector's affirmative control. -/
 def followUpRequest (target : String) : ByteArray :=
   ("GET " ++ target ++ "/follow-up HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").toUTF8
 
@@ -764,8 +818,9 @@ def sharedHandler (record : IO.Ref (Array String)) (validTarget : String)
 structure CaseOutcome where
   /-- The one response the route wrote for the malformed request, or how the read ended. -/
   response : ReadOutcome
-  /-- The distinct valid follow-up request sent on the same socket afterward. -/
-  followUp : ReadOutcome
+  /-- The distinct valid follow-up written on the same socket afterward: an ended connection, or
+  an answer. -/
+  followUp : FollowUpOutcome
 
 /-- Send one malformed request on a fresh connection, read its response to its framed end, then
 send a distinct valid follow-up on that same socket. The consumer owns this client and closes it
@@ -775,7 +830,7 @@ def runFramingCase (c : C8Case) (port : Nat) :
   let client ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
   let outcome : Except IO.Error CaseOutcome ← try
       let response ← sendThenRead client c.request
-      let followUp ← sendThenRead client (followUpRequest c.target)
+      let followUp ← readCloseFollowUp client (followUpRequest c.target)
       pure (.ok { response, followUp })
     catch error =>
       pure (.error error)
@@ -791,9 +846,13 @@ def runFramingCase (c : C8Case) (port : Nat) :
       | .ok () => pure value
       | .error error => throw error
 
-/-- One route run's observations: the valid control and each malformed case in order. -/
+/-- One route run's observations: the valid control, the follow-up on its still-reusable
+connection, and each malformed case in order. -/
 structure RouteRun where
   valid : ReadOutcome
+  /-- The same follow-up on the valid control's still-reusable connection: an answer, the
+  follow-up detector's affirmative control. -/
+  validFollowUp : FollowUpOutcome
   cases : List (C8Case × CaseOutcome)
 
 /-- The client program one route serves: the valid control first, then each malformed case on its
@@ -801,9 +860,13 @@ own fresh connection. Every client is closed so each served body ends its reques
 def runRouteClient (routePath : String) (port : Nat) :
     LeanIn.Task.EAsync IO.Error RouteRun := do
   let validClient ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
-  let validOutcome : Except IO.Error ReadOutcome ← try
+  let validOutcome : Except IO.Error (ReadOutcome × FollowUpOutcome) ← try
       let response ← sendThenRead validClient (c8ValidRequest routePath)
-      pure (.ok response)
+      -- The valid control's connection is still reusable, so the refusal cases' follow-up is
+      -- answered here with the handler's 404: the follow-up detector's affirmative control,
+      -- read to its own framed end so the client leaves no unread response behind.
+      let followUp ← readCloseFollowUp validClient (followUpRequest (c8ValidTarget routePath))
+      pure (.ok (response, followUp))
     catch error =>
       pure (.error error)
   let validClosed : Except IO.Error Unit ← try
@@ -811,7 +874,7 @@ def runRouteClient (routePath : String) (port : Nat) :
       pure (.ok ())
     catch error =>
       pure (.error error)
-  let valid ←
+  let (valid, validFollowUp) ←
     match validOutcome with
     | .error error => throw error
     | .ok value =>
@@ -822,7 +885,7 @@ def runRouteClient (routePath : String) (port : Nat) :
   for c in c8Cases routePath do
     let outcome ← runFramingCase c port
     outcomes := outcomes ++ [(c, outcome)]
-  pure { valid, cases := outcomes }
+  pure { valid, validFollowUp, cases := outcomes }
 
 /-! ## Asserting one route's outcomes -/
 
@@ -901,19 +964,19 @@ def checkCloseWhenPresent (routeName caseName : String)
       reportFailure label detail
       pure false
 
-/-- A distinct valid follow-up on the refusal's socket observes only end-of-stream. -/
-def checkFollowUpClosed (routeName caseName : String) (outcome : ReadOutcome) : IO Bool := do
+/-- A distinct valid follow-up on the refusal's socket is served no response. -/
+def checkFollowUpClosed (routeName caseName : String) (outcome : FollowUpOutcome) : IO Bool := do
   let label :=
     s!"{routeName}: the {caseName} refusal closes instead of serving a follow-up on the same socket"
   match outcome with
-  | .closed _ => do
+  | .ended _ => do
       IO.println s!"PASS {label}"
       pure true
-  | .failed detail => do
-      reportFailure label s!"the follow-up did not observe end-of-stream: {detail}"
-      pure false
-  | .complete second => do
+  | .answered second => do
       reportFailure label s!"the follow-up was served a second response with status {second.statusCode}"
+      pure false
+  | .malformed detail => do
+      reportFailure label s!"the follow-up produced bytes that are not a complete response: {detail}"
       pure false
 
 /-- The handler recorded no invocation for the refused request's target. -/
@@ -946,7 +1009,20 @@ def checkRoute (routeName : String) (routePath validTarget : String)
     (validResponse : Http.Server.Response) (seen : Array String) (run : RouteRun) :
     IO Bool := do
   let validOk ← checkValidControl routeName validTarget validResponse run.valid seen
-  let mut allOk := validOk
+  let followUpLabel :=
+    s!"{routeName}: the follow-up detector answers on the valid control's still-reusable connection"
+  let followUpOk ←
+    match run.validFollowUp with
+    | .answered answer =>
+        checkEq s!"{followUpLabel} with the handler's 404" 404 answer.statusCode
+    | .ended detail => do
+        reportFailure followUpLabel s!"the reusable connection had ended: {detail}"
+        pure false
+    | .malformed detail => do
+        reportFailure followUpLabel
+          s!"the follow-up produced bytes that are not a complete response: {detail}"
+        pure false
+  let mut allOk := validOk && followUpOk
   for (c, outcome) in run.cases do
     let ok ← checkCase routeName seen c outcome
     allOk := allOk && ok

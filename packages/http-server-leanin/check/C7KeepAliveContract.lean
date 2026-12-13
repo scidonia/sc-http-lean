@@ -46,9 +46,11 @@
             carrying no `Connection` field is an absence the route itself produced.
     Close controls — the same parsed-header detector that asserts that absence finds exactly one
             `Connection: close` in both the request-close response and the response whose
-            handler asked to close, and a distinct valid follow-up sent on that same socket
-            afterward is not served: the connection is closed. The ordinary second response is
-            the same-detector control that a follow-up on a still-reusable connection is served.
+            handler asked to close, and a distinct valid follow-up written on that same socket
+            afterward is served no response: the connection ends, with end-of-stream or with the
+            reset a write into a closed socket draws. The same follow-up written on the
+            still-reusable connection after the ordinary second response is served with the
+            handler's 404, which is that detector's affirmative control.
     Framing — a handler response carrying two identical `Content-Length` fields, a non-decimal
             value, or a decimal value unequal to the bytes its source emits is refused before
             any response byte, while two valid responses on the same route — one whose handler
@@ -58,8 +60,8 @@
     HTTP/1.0 close — the parsed version, status, and body of the response equal the exact
             handler result's version, status, and body bytes; the same detector finds exactly
             one `Connection: close`; and a distinct follow-up sent on that same socket afterward
-            observes only end-of-stream, so no second response is served. Persistence is
-            supported only for HTTP/1.1 response versions.
+            is served no response, the connection ending instead. Persistence is supported only
+            for HTTP/1.1 response versions.
     204 framing — the 204 response with no supplied framing parses with its handler result's
             status and an empty body, and its parsed head carries no `Content-Length` or
             `Transfer-Encoding` field; the same combined detector finds the 200 control's
@@ -206,27 +208,36 @@ def parseWireResponse (wire : ByteArray) : Except String ParsedResponse := do
   a half-parsed response. A peer's end-of-stream, or a transport failure, before the response
   completes is returned as an explicit outcome rather than thrown during setup; only an observed
   end-of-stream with no response octets counts as a closed peer, so neither a transport failure
-  nor a partial response can satisfy a closure assertion. -/
+  nor a partial response can satisfy a closure assertion on a response read. A follow-up written
+  after a close-marked response is a different question — did any response byte follow — and
+  `FollowUpOutcome` carries it: an end or a reset is no answer, bytes are. -/
 
 /-- What one read of a response from an open connection produced. -/
 inductive ReadOutcome where
   /-- A complete response, parsed to its framed end. -/
   | complete (response : ParsedResponse)
   /-- A receive on this connection reported end-of-stream (`none`) before any response octet
-  arrived. This is the only observation that makes a connection closed; end-of-stream after a
+  arrived. This is the only observation that makes a response read closed; end-of-stream after a
   partial response is a failed read, not a close. -/
   | closed (detail : String)
   /-- A transport error, or bytes that are not a response this framing accepts. -/
   | failed (detail : String)
 
+/-- One step of the response reader. `pending` holds bytes already received from the connection
+before the read starts: the follow-up classification consumes a first chunk to decide it is an
+answer, and the response is then parsed from that same chunk. -/
 partial def readResponseLoop (client : LeanIn.Net.Tcp.Client)
-    (state : Http.Wire.DecoderState) (body : ByteArray) (received : Nat) :
+    (state : Http.Wire.DecoderState) (body : ByteArray) (received : Nat)
+    (pending : Option ByteArray) :
     LeanIn.Task.EAsync IO.Error ReadOutcome := do
-  let incoming : Except IO.Error (Option ByteArray) ← try
-      let bytes? ← LeanIn.Net.Tcp.recv client 65536
-      pure (.ok bytes?)
-    catch error =>
-      pure (.error error)
+  let incoming : Except IO.Error (Option ByteArray) ←
+    match pending with
+    | some bytes => pure (.ok (some bytes))
+    | none => try
+        let bytes? ← LeanIn.Net.Tcp.recv client 65536
+        pure (.ok bytes?)
+      catch error =>
+        pure (.error error)
   match incoming with
   | .error error =>
       pure (.failed s!"the receive failed before a complete response: {error}")
@@ -243,7 +254,7 @@ partial def readResponseLoop (client : LeanIn.Net.Tcp.Client)
     | .terminal _ =>
         pure (.failed "the decoder reached a terminal state before a response completed")
     | .needMore next =>
-        readResponseLoop client next body (received + bytes.size)
+        readResponseLoop client next body (received + bytes.size) none
     | .data chunk next =>
         let body := body ++ chunk
         match next.phase with
@@ -257,12 +268,12 @@ partial def readResponseLoop (client : LeanIn.Net.Tcp.Client)
                     headers := head.headers
                     body })
         | _ =>
-            readResponseLoop client next body (received + bytes.size)
+            readResponseLoop client next body (received + bytes.size) none
 
 /-- Read one response from an already-connected client, stopping at its framed end. -/
 def readOneResponse (client : LeanIn.Net.Tcp.Client) :
     LeanIn.Task.EAsync IO.Error ReadOutcome := do
-  readResponseLoop client (Http.Wire.DecoderState.initialFor .get) ByteArray.empty 0
+  readResponseLoop client (Http.Wire.DecoderState.initialFor .get) ByteArray.empty 0 none
 
 /-- Read once to establish that the peer ended the stream: only a `Tcp.recv` that returns `none`
 is a closed connection. Bytes or an error on that read leave closure unestablished, so they are
@@ -295,6 +306,48 @@ def sendThenRead (client : LeanIn.Net.Tcp.Client) (request : ByteArray) :
   | .error error =>
       readClosedConfirmation client s!"the connection refused the request: {error}"
   | .ok () => readOneResponse client
+
+/-- What a follow-up written on a socket whose response already ended the connection observed.
+A server that closed the connection answers a late write with a reset, and a reset ends the
+connection exactly as end-of-stream does; neither delivers a response. Only bytes the decoder
+accepts as a complete response mean the route was still serving the connection. -/
+inductive FollowUpOutcome where
+  /-- The connection ended without answering: end-of-stream, or a write or receive that failed
+  because the peer had already closed. -/
+  | ended (detail : String)
+  /-- A complete response arrived: the connection was still serving the follow-up. -/
+  | answered (response : ParsedResponse)
+  /-- Bytes arrived that are not a complete response. -/
+  | malformed (detail : String)
+
+/-- Send one follow-up request on a socket whose response already ended it, and classify what
+follows: no bytes is an ended connection, a complete response is an answer, and anything else is
+a malformed answer. An answer is parsed to its framed end, so the client leaves no unread
+response behind for the route's close. -/
+def readCloseFollowUp (client : LeanIn.Net.Tcp.Client) (request : ByteArray) :
+    LeanIn.Task.EAsync IO.Error FollowUpOutcome := do
+  let sent : Except IO.Error Unit ← try
+      LeanIn.Net.Tcp.send client request
+      pure (.ok ())
+    catch error =>
+      pure (.error error)
+  match sent with
+  | .error error => pure (.ended s!"the request write ended the connection: {error}")
+  | .ok () => do
+      let incoming : Except IO.Error (Option ByteArray) ← try
+          let bytes? ← LeanIn.Net.Tcp.recv client 65536
+          pure (.ok bytes?)
+        catch error =>
+          pure (.error error)
+      match incoming with
+      | .error error => pure (.ended s!"the receive ended the connection: {error}")
+      | .ok none => pure (.ended "the receive reported end-of-stream")
+      | .ok (some bytes) =>
+          match ← readResponseLoop client (Http.Wire.DecoderState.initialFor .get)
+              ByteArray.empty 0 (some bytes) with
+          | .complete response => pure (.answered response)
+          | .closed detail => pure (.ended detail)
+          | .failed detail => pure (.malformed detail)
 
 /-! ## The connection fields, parsed once -/
 
@@ -776,8 +829,9 @@ def requestCloseRequest (cases : RouteCases) : ByteArray :=
 def handlerCloseRequest (cases : RouteCases) : ByteArray :=
   ("GET " ++ cases.handlerClose ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").toUTF8
 
-/-- A distinct valid request naming another target: sent on a socket whose response already asked
-to close, it must not be served. -/
+/-- A distinct valid request naming another target. On a socket whose response already asked to
+close it must not be served; on a still-reusable connection the handler answers it with its 404,
+which is the follow-up detector's affirmative control. -/
 def followUpRequest (target : String) : ByteArray :=
   ("GET " ++ target ++ "-follow-up" ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").toUTF8
 
@@ -785,8 +839,8 @@ def followUpRequest (target : String) : ByteArray :=
 structure CloseControlOutcome where
   /-- The close-marked response, read to its framed end. -/
   response : ReadOutcome
-  /-- The follow-up request sent afterward on the same socket. -/
-  followUp : ReadOutcome
+  /-- The follow-up written afterward on the same socket: an ended connection, or an answer. -/
+  followUp : FollowUpOutcome
 
 /-- One fresh connection for a close control: send the close-marked request, read its response to
 its framed end, then send a distinct valid follow-up on that same socket. The consumer owns this
@@ -796,7 +850,7 @@ def runCloseControl (port : Nat) (request : ByteArray)
   let client ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
   let outcome : Except IO.Error CloseControlOutcome ← try
       let response ← sendThenRead client request
-      let followUp ← sendThenRead client (followUpRequest target)
+      let followUp ← readCloseFollowUp client (followUpRequest target)
       pure (.ok { response, followUp })
     catch error =>
       pure (.error error)
@@ -812,10 +866,13 @@ def runCloseControl (port : Nat) (request : ByteArray)
       | .ok () => pure value
       | .error error => throw error
 
-/-- The four outcomes of one route run, in exchange order. -/
+/-- The outcomes of one route run, in exchange order. -/
 structure RouteOutcomes where
   first : ReadOutcome
   second : ReadOutcome
+  /-- The same follow-up on the still-reusable connection after response 2: an answer, the
+  follow-up detector's affirmative control. -/
+  followUp : FollowUpOutcome
   requestClose : CloseControlOutcome
   handlerClose : CloseControlOutcome
 
@@ -824,6 +881,10 @@ def runRouteClient (cases : RouteCases) (port : Nat) :
   let client ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
   let first ← sendThenRead client (reuseFirstRequest cases)
   let second ← sendThenRead client (reuseSecondRequest cases)
+  -- The connection is still reusable after response 2, so the close controls' follow-up is
+  -- answered here: the follow-up detector's affirmative control, read to its own framed end so
+  -- the client leaves no unread response behind for the route's close.
+  let followUp ← readCloseFollowUp client (followUpRequest cases.second)
   -- The consumer owns the reusable connection: close it after its last response so the route's
   -- body for that connection ends its request loop instead of waiting for another request.
   LeanIn.Net.Tcp.close client
@@ -831,7 +892,7 @@ def runRouteClient (cases : RouteCases) (port : Nat) :
     runCloseControl port (requestCloseRequest cases) cases.requestClose
   let handlerClose ←
     runCloseControl port (handlerCloseRequest cases) cases.handlerClose
-  pure { first, second, requestClose, handlerClose }
+  pure { first, second, followUp, requestClose, handlerClose }
 
 /-! ## Asserting one route's outcomes -/
 
@@ -894,16 +955,16 @@ def checkCloseControl (scenario : String)
         s!"{scenario}: the {kind} control closes instead of serving a follow-up request on the same socket"
       let closedOk ←
         match outcome.followUp with
-        | .closed _ => do
+        | .ended _ => do
             IO.println s!"PASS {followUpLabel}"
             pure true
-        | .failed detail => do
-            reportFailure followUpLabel
-              s!"the follow-up produced bytes that are not a response: {detail}"
-            pure false
-        | .complete second => do
+        | .answered second => do
             reportFailure followUpLabel
               s!"the follow-up was served a second response with status {second.statusCode}"
+            pure false
+        | .malformed detail => do
+            reportFailure followUpLabel
+              s!"the follow-up produced bytes that are not a complete response: {detail}"
             pure false
       match lookupResponse responses target with
       | none => do
@@ -932,7 +993,20 @@ def checkRouteOutcomes (scenario : String)
       outcomes.handlerClose
   let firstOk ← checkReusableResponse scenario responses "first" cases.first outcomes.first
   let secondOk ← checkReusableResponse scenario responses "second" cases.second outcomes.second
-  pure (firstOk && secondOk && requestCloseOk && handlerCloseOk)
+  let followUpLabel :=
+    s!"{scenario}: the follow-up detector answers on the still-reusable connection after response 2"
+  let detectorOk ←
+    match outcomes.followUp with
+    | .answered answer =>
+        checkEq s!"{followUpLabel} with the handler's 404" 404 answer.statusCode
+    | .ended detail => do
+        reportFailure followUpLabel s!"the reusable connection had ended: {detail}"
+        pure false
+    | .malformed detail => do
+        reportFailure followUpLabel
+          s!"the follow-up produced bytes that are not a complete response: {detail}"
+        pure false
+  pure (firstOk && secondOk && requestCloseOk && handlerCloseOk && detectorOk)
 
 /-! ## C7a — the pinned `serve` route reuses one connection -/
 
@@ -1209,16 +1283,16 @@ def checkVersionCloseControl (scenario : String) (response : Http.Server.Respons
         s!"{scenario}: the connection closes instead of serving a follow-up request on the same socket"
       let closedOk ←
         match outcome.followUp with
-        | .closed _ => do
+        | .ended _ => do
             IO.println s!"PASS {followUpLabel}"
             pure true
-        | .failed detail => do
-            reportFailure followUpLabel
-              s!"the follow-up did not observe end-of-stream: {detail}"
-            pure false
-        | .complete second => do
+        | .answered second => do
             reportFailure followUpLabel
               s!"the follow-up was served a second response with status {second.statusCode}"
+            pure false
+        | .malformed detail => do
+            reportFailure followUpLabel
+              s!"the follow-up produced bytes that are not a complete response: {detail}"
             pure false
       pure (versionOk && statusOk && bodyOk && closeOk && closedOk)
 
