@@ -11,14 +11,14 @@ The package depends on the root `http` package and two pinned runtime dependenci
 ```lean
 require http from "../.."
 require leanin from git "https://github.com/scidonia/leanin"@"v0.12.0"
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.6.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.7.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
 check executable needs. LeanIn is the `v0.12.0` release (`db79d5b3`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`. It supplies the concurrency runtime and
 the TCP carrier only: it declares no `sc_tls` requirement and ships no TLS module, so the
-`sc_tls` `v0.6.0` session above is this package's own direct dependency. The adapter keeps the
+`sc_tls` `v0.7.0` session above is this package's own direct dependency. The adapter keeps the
 socket and feeds the session, which performs no transport I/O of its own.
 
 ## API
@@ -114,8 +114,11 @@ is ever reported as an end of input.
 
 `https` creates a `Tls.Session` for the URL's host. Verification has no off switch: the session
 checks the chain against the platform store plus `Config.caFile`, checks the peer name against
-the URL host, and requires TLS 1.2 or later. A refused setup, chain, name, or protocol is
-`Error.tlsFailed`; a missing or unreadable trust anchor is the same class.
+the URL host, and requires TLS 1.2 or later. The platform store is the file and directory OpenSSL
+resolves from `SSL_CERT_FILE`, `SSL_CERT_DIR` and its compiled-in defaults, and with neither
+override in effect and no certificate in the effective trust file, the first distribution bundle
+that yields one is used. A refused setup, chain, name, or protocol is `Error.tlsFailed`; a
+missing or unreadable trust anchor is the same class.
 
 The optional `Config.tlsClientCertFile` and `Config.tlsClientKeyFile` must be supplied together;
 both default to `none`, preserving server-only client-auth behavior. A one-sided pair is

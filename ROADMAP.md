@@ -13,7 +13,7 @@ only and the shared wrapper was the documented escape hatch.
 **Current pin (0.12.0).** The three adapters pin LeanIn `v0.12.0` (`db79d5b3`) in place of the
 0.11 line: it carries the concurrency runtime and the TCP carrier, declares no `sc_tls`
 requirement, and ships no HTTP server and no TLS module. TLS in the adapters therefore remains
-this repository's `sc_tls` `v0.6.0` session rather than LeanIn's: `transport-leanin`,
+this repository's `sc_tls` `v0.7.0` session rather than LeanIn's: `transport-leanin`,
 `transport-std`, and `websocket-leanin` declare it directly, and `http-server-leanin` inherits
 the pin through `transport-leanin`. The `HttpServerLeanin` compatibility routes keep a
 package-local driver adapted from the removed `LeanIn.Http` tree. Item A's `v0.10.1` pin below is

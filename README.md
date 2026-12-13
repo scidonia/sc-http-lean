@@ -276,7 +276,7 @@ The linked package READMEs describe their APIs and configuration; see [Further r
 check.
 
 The root package has no dependencies. The client adapters pin the shared TLS session `sc_tls` at
-`v0.6.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin` and
+`v0.7.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin` and
 `http-server-leanin` pin LeanIn at `v0.12.0` (`db79d5b3`). No tracked source imports a
 `LeanIn.Net.WebSocket` module; the WebSocket clients and handshake encode through the core
 `Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP carrier,

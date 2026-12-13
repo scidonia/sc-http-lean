@@ -428,7 +428,7 @@ Run every command through the flake from the repository root.
 The adapter and server packages pin their native dependencies. The suite requires them by path, so
 its own manifest inherits the adapters' resolved pins.
 
-- `sc_tls` is pinned to the `v0.6.0` release tag (`de0adf1`), so the delivered tree builds without
+- `sc_tls` is pinned to the `v0.7.0` release tag (`bc21224`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
   the socket and feed the session. `v0.4.0` added an optional client certificate/key pair for mTLS
   and the typed `clientCertificate`/`clientKey`/`clientKeyCheck`/`clientIdentityRequired`
@@ -447,12 +447,21 @@ its own manifest inherits the adapters' resolved pins.
   requests the identity after it has received the request bytes: the write path feeds ciphertext
   without servicing the session's read, so a request arriving before those bytes is not supported,
   may surface the existing `Error.sendFailed` outcome, and no before-data result is claimed.
+  `v0.7.0` finds the platform trust store when OpenSSL's compiled-in default yields no certificate.
+  The platform store is the file and directory OpenSSL resolves from `SSL_CERT_FILE`,
+  `SSL_CERT_DIR` and its compiled-in defaults, and `caFile` is added to it rather than replacing
+  it. When neither trust override is in effect (`SSL_CERT_FILE` and `SSL_CERT_DIR` are unset, or
+  ignored for an elevated process) and the effective trust file yields no certificate, the first
+  common distribution bundle that yields one is used. A session with no `caFile` and no anchor
+  from the effective trust file or those bundles is refused as `setup` before the handshake, and
+  an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
+  stands alone: with unusable store paths, a session that sets one verifies the peer.
 - `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.12.0`
   release tag (`db79d5b3`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
   `deadline`; the carrier failure mapping keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
   concurrency runtime and the TCP carrier only: `v0.12.0` declares no `sc_tls` requirement and
-  ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.6.0`
+  ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
   `Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP carrier and

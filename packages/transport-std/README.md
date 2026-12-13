@@ -34,7 +34,7 @@ The package depends on the root `http` package and pins the shared TLS session t
 
 ```lean
 require http from "../.."
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.6.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.7.0"
 ```
 
 The `sc_tls` dependency provides the shared session and its OpenSSL bridge. TLS verification is
@@ -100,7 +100,9 @@ connection exists, so the TLS handshake, request writes, and response reads are 
 handle, initially unsignalled. Calling `Cancel.signal token` is idempotent.
 
 For HTTPS, `tlsCaFile` adds a CA file to the platform trust roots; when it is `none`, only the
-platform roots are used. Verification cannot be disabled. `tlsAlpn` offers the caller's protocols
+platform roots are used, and when neither `SSL_CERT_FILE` nor `SSL_CERT_DIR` takes effect and the
+compiled-in trust file yields no certificate, the first common distribution bundle that yields one
+is consulted. Verification cannot be disabled. `tlsAlpn` offers the caller's protocols
 in preference order; the default empty array offers no ALPN extension and no `h2`, so the existing
 HTTP/1.1 behavior is unchanged. No selection is treated as HTTP/1.1. If the peer selects a protocol
 other than `http/1.1`, or selects `h2` on a route other than the one-shot `exchange`, the exchange
