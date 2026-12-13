@@ -224,21 +224,13 @@ Run every command through the flake from the repository root.
     done &&
     lake build http-server-leanin-c2-pinned-upgrade-contract &&
     lake exe http-server-leanin-c2-pinned-upgrade-contract &&
-    lake build http-server-leanin-import-closure-check &&
-    lake exe http-server-leanin-import-closure-check &&
     for n in w2-upgrade-contract sse-websocket-interleaving-contract; do
       lake build "http-server-leanin-$n" &&
       lake exe "http-server-leanin-$n" || exit 1
-    done'
-  ```
-  The `c12` event-stream check runs on its own under an outer `timeout`, because its own
-  ten-second watchdog releases the gated producer and the guard ends a route that stalls outside
-  that watchdog:
-  ```bash
-  nix develop "path:$PWD" -c bash -c '
-    cd packages/http-server-leanin &&
+    done &&
     lake build http-server-leanin-c12-check &&
-    timeout --kill-after=1s 40s lake exe http-server-leanin-c12-check'
+    lake build http-server-leanin-import-closure-check &&
+    lake exe http-server-leanin-import-closure-check'
   ```
   `c3` covers the pinned `serve` route over the group carriers, `c4` the caller-owned
   `serveShared` route over its address, `count?` bound, and `announce` callback on a caller-owned
@@ -248,7 +240,17 @@ Run every command through the flake from the repository root.
   pinned-upgrade contract covers the pinned `serveUpgrade` handover, and the W2 and
   SSE/WebSocket interleaving contracts cover its refusal and interleaving behavior. The
   import-closure check verifies that no package library or check module reaches a `LeanIn.Http`
-  module.
+  module; it resolves every check module with `Lean.importModules`, so it runs after every other
+  check target is built, and the block above builds `c12`'s check module for it without running
+  it. The `c12` event-stream check then runs on its own under an outer `timeout`, because
+  its own ten-second watchdog releases the gated producer and the guard ends a route that stalls
+  outside that watchdog:
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-server-leanin &&
+    lake build http-server-leanin-c12-check &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-c12-check'
+  ```
 - `transport-std` base and runtime checks. The runtime check compiles the pinned TLS peer on
   loopback and generates temporary localhost certificates, so `cc` and `openssl` must be on
   `PATH`; it uses no public network. It also drives TLS 1.3 post-handshake authentication
