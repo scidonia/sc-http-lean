@@ -31,6 +31,7 @@
     nix develop "path:$PWD" -c lake env lean --run tests/h2/InterleavedUploadCheck.lean
 -/
 import Http.H2.Multiplexer
+import Http.H2Driver
 import Std.Sync.Mutex
 import Std.Async.Basic
 import Std.Async.TCP
