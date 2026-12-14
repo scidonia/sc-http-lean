@@ -106,6 +106,10 @@ this environment and was never achievable by a pin bump.
 drove left the `Http.H2` family. `tests/suite/EngineCases.lean` stays with `L5`: the split keeps
 `Http/H2/Multiplexer.lean` importable as pure, so that consumer needs no edit.
 
+`L1` additionally owns the suite manifest that carries the inherited leanin entry, the four
+documents that state the pin, and the pool file the 0.14 owner-wake reshape forced it to adapt —
+six paths the bump exposed and none of which had an owner before it.
+
 ## Interfaces
 
 | id | name | owner | surface |
@@ -166,6 +170,43 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "The pin bump exposed a suite manifest carrying the inherited leanin entry, four documents that state the pin, and one pool file the 0.14 owner-wake reshape forced; all six were unowned until the item asked and the conductor granted them.",
+      "changes": [
+        {
+          "item": "L1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "AGENTS.md"
+          ],
+          "to": [
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "AGENTS.md",
+            "tests/suite/lake-manifest.json",
+            "README.md",
+            "THIRD_PARTY.md",
+            "packages/http-server-leanin/README.md",
+            "packages/transport-leanin/README.md",
+            "packages/transport-leanin/TransportLeanin/Pool.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-014",
@@ -214,7 +255,13 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
         "packages/http-server-leanin/lake-manifest.json",
         "packages/websocket-leanin/lakefile.lean",
         "packages/websocket-leanin/lake-manifest.json",
-        "AGENTS.md"
+        "AGENTS.md",
+        "tests/suite/lake-manifest.json",
+        "README.md",
+        "THIRD_PARTY.md",
+        "packages/http-server-leanin/README.md",
+        "packages/transport-leanin/README.md",
+        "packages/transport-leanin/TransportLeanin/Pool.lean"
       ],
       "overlap": "advisory",
       "overlapNote": "AGENTS.md is also edited by L4, L7 and L8; each appends its own section",
