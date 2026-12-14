@@ -349,7 +349,7 @@ private def context {cap : Nat} (call : SharedCall β) (executor : LeanIn.Runtim
       (LeanIn.Task.Item.sendable (call.guard item)).val)
     (fun item => LeanIn.Sched.Executor.pushPinnedRaw executor 0
       (LeanIn.Task.Item.sendable (call.guard item)).val)
-    (fun _ item => LeanIn.Sched.Executor.pushPinnedRaw executor 0
+    (fun _ item => LeanIn.Sched.Executor.tryPushPinnedRaw executor 0
       (LeanIn.Task.Item.sendable (call.guard item)).val)
     (LeanIn.Sched.Executor.ownerToken executor) {} 0
 /-- The root item of a dispatched call: run the program's first step under the worker-0 context, publish its
