@@ -2,14 +2,17 @@
   The HTTP/2 protocol routes.
 
   These are new protocol routes, parallel to `Http.Engine`: they do not feed frames through the
-  HTTP/1.1 engine and the engine does not see HTTP/2 bytes. The declarations in this module
-  operate on a `Carrier` — two effects over a connection that is already established: write these
-  octets, read at most this many — so the routes are independent of the plaintext/TLS choice: an
-  h2c connection and an `https` connection whose `h2` protocol was negotiated through ALPN carry
-  the same frame work. TLS, ALPN, session and pool integration are outside this module. `Http.H2`
-  imports no runtime: the library's closure stays free of LeanIn and `Std.Async`.
+  HTTP/1.1 engine and the engine does not see HTTP/2 bytes. The modules this facade imports hold
+  the pure protocol core; the byte-level `Carrier` — two effects over a connection that is already
+  established: write these octets, read at most this many — and the IO drivers that use it live
+  in `Http.H2Driver`, which this facade does not import. Because the carrier is caller-supplied,
+  the routes are independent of the plaintext/TLS choice: an h2c connection and an `https`
+  connection whose `h2` protocol was negotiated through ALPN carry the same frame work. TLS, ALPN,
+  session and pool integration are outside this module. `Http.H2` imports no runtime: the
+  library's closure stays free of LeanIn and `Std.Async`.
 
-  `exchange` is the retained one-shot route. It sends the client connection preface and a
+  The retained one-shot route is `Http.H2.exchange` in `Http.H2Driver`. It sends the client
+  connection preface and a
   SETTINGS frame, acknowledges the server's SETTINGS, sends one request as a HEADERS frame with
   `END_STREAM` on client stream 1, and reads the response on stream 1 to `END_STREAM`. The four
   request pseudo-header fields are bound to the request: `:method` to `Request.method`, `:scheme`

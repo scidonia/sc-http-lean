@@ -124,6 +124,7 @@ import Std.Sync.Mutex
 import Http.H2.Connection
 import Http.H2.Exchange
 import Http.H2.Stream
+import Http.H2Driver
 
 namespace Http.H2
 

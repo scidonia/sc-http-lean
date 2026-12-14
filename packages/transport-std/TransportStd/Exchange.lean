@@ -78,6 +78,7 @@ import Std.Async
 import Std.Sync.Mutex
 import Http.Engine
 import Http.H2
+import Http.H2Driver
 import Http.Policy.Reuse
 import Tls
 import TransportStd.Cancel

@@ -1,23 +1,14 @@
 /-
-  The public values of the one-stream HTTP/2 exchange.
+  The public values of the HTTP/2 exchange and the protocols it reports.
 
-  A caller hands `Carrier` two effects over a connection it already owns and has already
-  established: write these octets, and read at most this many octets. Nothing here opens a
-  socket, negotiates TLS or ALPN, or owns a runtime, so the same exchange carries an h2c
-  connection and an `https` connection whose `h2` protocol the caller negotiated. The request's
-  `:scheme` is the request URL's scheme, unchanged; this module never infers a transport choice
-  from it.
-
-  `Carrier.read` returns at most the requested count. Returning fewer octets is ordinary, and a
-  carrier that has received more from its transport keeps the remainder for the next call. An
-  empty array before the exchange has reached its end is a closed connection, which the exchange
-  reports as `TransportError.closed`; the carrier owns the connection's lifetime, so a caller
-  closes it after `exchange` returns either outcome.
+  `TransportError`, `ProtocolError`, `ExchangeError` and `Result` are pure values shared by the
+  one-shot route and the connection-level multiplexer route. The byte carrier the caller supplies
+  and the IO loop that drives a connection over it live in `Http.H2Driver`.
 
   `Result` keeps the trailing header block as `trailers`, because `Http.Response` has no trailer
   field. The one-shot exchange reads the response to `END_STREAM` on stream 1; it sends no
   `WINDOW_UPDATE` and makes no multiplexing or general flow-control promise. The connection-level
-  multiplexer route is `Http.H2.Multiplexer`, which shares these carrier and result values.
+  multiplexer route is `Http.H2.Multiplexer`, which shares these result values.
 -/
 import Http.H2.Codec
 import Http.Value
@@ -35,16 +26,6 @@ inductive TransportError where
   /-- The connection ended before the exchange did. -/
   | closed
   deriving Repr, BEq, DecidableEq
-
-/-- The caller's byte carrier: an already-established connection this exchange may use, and
-nothing else. `write` must write every octet of its argument or report `writeFailed`. `read n`
-returns at most `n` octets; fewer is ordinary, and the next call continues where it stopped. An
-empty result means the connection closed. -/
-structure Carrier where
-  /-- Write every octet of `bytes`, or report why not. -/
-  write : ByteArray → IO (Except TransportError Unit)
-  /-- Read at most `count` octets, or report why not. -/
-  read : Nat → IO (Except TransportError ByteArray)
 
 /-- A peer's HTTP/2 protocol refusal on the one driven stream. Each variant is a distinct
 refusal, so a caller can tell a malformed frame from a SETTINGS violation, a reset, a GOAWAY, or
