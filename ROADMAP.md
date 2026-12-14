@@ -77,7 +77,7 @@ cancellation contract that an awaited mailbox operation currently lacks.
 
 | id | outcome | depends on | profile |
 | --- | --- | --- | --- |
-| L1 | The three adapter packages pin LeanIn `v0.14.0` and every command in the repository's check battery is green against it | — | Standard |
+| L1 | The three adapter packages pin LeanIn `v0.14.0`, every battery command that is green at the base revision is green against it, and each remaining failure is attributed by a base control | — | Standard |
 | L2 | The exchange's carrier seam is built from the transport record, and a complete exchange runs over a transport that is not a pinned TCP client | L1 | Standard |
 | L3 | An exchange runs over the ordinary outbound connection through the pool from a thread that owns no carrier loop, with the typed deadline, cancellation and close outcomes the pinned route reports | L2, L5 | Standard |
 | L4 | The HTTP/2 protocol layer declares no effectful surface: connection and stream state, header-block assembly, flow control and framing are a pure step function emitting actions, and the HTTP/2 contracts hold through it | — | Assurance |
@@ -85,11 +85,19 @@ cancellation contract that an awaited mailbox operation currently lacks.
 | L6 | A session opens a response stream over a pinned LeanIn connection and receives its body, with two concurrent streams on one connection returning their own responses | L1, L4, L5 | Standard |
 | L7 | An accepted HTTP/1.1 connection is admitted under a bound, pinned to one worker for its keep-alive life, and served through one handler interface with inline dispatch by default and mailbox dispatch available | L1, L5 | Assurance |
 | L8 | A peer that speaks the HTTP/2 preface gets a server: preface and SETTINGS answered, request streams framed into requests under receive-side flow control, and each stream's handler dispatched to a worker while one pinned connection owns the protocol | L4, L5, L7 | Assurance |
+| L9 | The seven checks that regress against `v0.14.0` — the same-loop pool contract and the six that panic in the pinned-cell teardown — are green against the pinned LeanIn line | L5 | Standard |
 
 L1 and L4 start independently; L2 follows L1, L5 follows L4, L3 follows L2 and L5, L6 follows L1, L4
 and L5, L7 follows L1 and L5, and L8 follows L4, L5 and L7. L2, L3 and L6 edit the same transport
 package and land in that order. L3, L7 and L8 construct session pool records against the module L5
 retypes, so they wait for it rather than reconciling against an older shape.
+
+L9 carries the seven regressions L1's pin exposed, each already controlled at the base revision.
+It has no repository prerequisite and cannot be dispatched until an upstream LeanIn release carries
+the fix; if no such release arrives and the repair becomes this repository's own work, its scope
+widens by amendment before it is dispatched. L1's own criterion is the battery green at the base
+revision, because one command — the transport-std runtime check — is red at the base revision in
+this environment and was never achievable by a pin bump.
 
 ## Interfaces
 
@@ -147,7 +155,7 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
     {
       "id": "L1",
       "title": "Pin LeanIn 0.14",
-      "outcome": "The three adapter packages pin LeanIn v0.14.0 and every command in the repository's check battery is green against it.",
+      "outcome": "The three adapter packages pin LeanIn v0.14.0, every battery command that is green at the base revision is green against it, and each remaining failure is attributed by a base control.",
       "dependsOn": [],
       "ownedPaths": [
         "packages/transport-leanin/lakefile.lean",
@@ -164,7 +172,8 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
       "workflow": "build-first",
       "branch": "wi/l1-leanin-014",
       "evidence": [
-        "the AGENTS.md check battery run against the v0.14.0 pin, one observed result per command",
+        "the AGENTS.md check battery run against the v0.14.0 pin, one observed result per command, with a first-run and rerun column for every intermittent case",
+        "a base control at the base revision for every failing command, separating v0.14.0 regressions from failures already red there",
         "a full build of the library, the three adapters and every check module against that pin, which fails on any reference to the now-opaque Join.lock"
       ],
       "commit": "leanin: pin v0.14.0"
@@ -333,6 +342,27 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
         "body octets delivered in stream order, asserted by offset contiguity"
       ],
       "commit": "h2: serve http/2 over the service layer"
+    },
+    {
+      "id": "L9",
+      "title": "Restore the pinned-route battery against LeanIn 0.14",
+      "outcome": "The seven checks that regress against v0.14.0, the same-loop pool contract and the six that panic in the pinned-cell teardown, are green against the pinned LeanIn line.",
+      "dependsOn": ["L5"],
+      "ownedPaths": [
+        "packages/transport-leanin/TransportLeanin/"
+      ],
+      "overlap": "serialize",
+      "order": 4,
+      "overlapNote": "TransportLeanin/ is edited by L1, L3 and L6; L9 lands after all of them",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/l9-pinned-route-battery",
+      "evidence": [
+        "c5, c6, c7, c9, w2-upgrade-contract, sse-websocket-interleaving-contract and c12 green against the pinned LeanIn line, each already controlled at the base revision",
+        "the c5 same-loop pool contract completing rather than hanging under its outer timeout",
+        "no INTERNAL PANIC from PinnedCell in any of the six teardown checks"
+      ],
+      "commit": "leanin: restore the pinned-route battery"
     }
   ]
 }
