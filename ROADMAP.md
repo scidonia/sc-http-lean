@@ -99,6 +99,12 @@ widens by amendment before it is dispatched. L1's own criterion is the battery g
 revision, because one command — the transport-std runtime check — is red at the base revision in
 this environment and was never achievable by a pin bump.
 
+`L4` additionally owns the drivers its change re-typed: `tests/h2/`, `Http/H2Driver.lean`,
+`packages/transport-std/check/H2CarrierCheck.lean`, `tests/interop/h2/` and
+`tests/session/Check.lean`, all previously unowned, because the effectful HTTP/2 surface they
+drove left the `Http.H2` family. `tests/suite/EngineCases.lean` stays with `L5`: the split keeps
+`Http/H2/Multiplexer.lean` importable as pure, so that consumer needs no edit.
+
 ## Interfaces
 
 | id | name | owner | surface |
@@ -124,6 +130,43 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "L4 changes the effectful HTTP/2 surface these paths drive; all five were unowned until the lead asked and the conductor granted them.",
+      "changes": [
+        {
+          "item": "L4",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Http/H2",
+            "Http/H2.lean",
+            "Http/Session/Transport.lean",
+            "packages/transport-std/TransportStd",
+            "tests/suite/H2Cases.lean",
+            "tests/suite/H2Check.lean",
+            "AGENTS.md"
+          ],
+          "to": [
+            "Http/H2",
+            "Http/H2.lean",
+            "Http/Session/Transport.lean",
+            "packages/transport-std/TransportStd",
+            "tests/suite/H2Cases.lean",
+            "tests/suite/H2Check.lean",
+            "AGENTS.md",
+            "tests/h2",
+            "Http/H2Driver.lean",
+            "packages/transport-std/check/H2CarrierCheck.lean",
+            "tests/interop/h2",
+            "tests/session/Check.lean"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/leanin-014",
   "base": "origin/main",
   "merge": "merge",
@@ -135,19 +178,25 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
       "id": "H2-STREAM-HANDLE",
       "name": "the HTTP/2 stream handle shape",
       "owner": "L4",
-      "surface": ["Http/H2/"]
+      "surface": [
+        "Http/H2/"
+      ]
     },
     {
       "id": "SESSION-STREAM",
       "name": "how a session opens a response stream",
       "owner": "L5",
-      "surface": ["Http/Session/Transport.lean"]
+      "surface": [
+        "Http/Session/Transport.lean"
+      ]
     },
     {
       "id": "DISPATCH",
       "name": "how a connection hands work to a worker",
       "owner": "L7",
-      "surface": ["packages/http-server-leanin/HttpServerLeanin/"]
+      "surface": [
+        "packages/http-server-leanin/HttpServerLeanin/"
+      ]
     }
   ],
   "settlements": [],
@@ -182,7 +231,9 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
       "id": "L2",
       "title": "Build the exchange seam from the transport record",
       "outcome": "The exchange's carrier seam is built from the transport record rather than a pinned TCP handle, and a complete exchange runs over a transport that is not a pinned TCP client.",
-      "dependsOn": ["L1"],
+      "dependsOn": [
+        "L1"
+      ],
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin/Exchange.lean",
         "packages/transport-leanin/check/"
@@ -203,7 +254,10 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
       "id": "L3",
       "title": "Add the unpinned client route",
       "outcome": "An exchange runs over the ordinary outbound connection through the pool from a thread that owns no carrier loop, with the typed deadline, cancellation and close outcomes the pinned route reports.",
-      "dependsOn": ["L2", "L5"],
+      "dependsOn": [
+        "L2",
+        "L5"
+      ],
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin/Pool.lean",
         "packages/transport-leanin/TransportLeanin/Config.lean",
@@ -228,13 +282,18 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
       "outcome": "The HTTP/2 protocol layer declares no effectful surface: connection and stream state, header-block assembly, flow control and framing are a pure step function emitting actions, with reading, writing and the task topology in a driver, and the HTTP/2 contracts hold through it.",
       "dependsOn": [],
       "ownedPaths": [
-        "Http/H2/",
+        "Http/H2",
         "Http/H2.lean",
         "Http/Session/Transport.lean",
-        "packages/transport-std/TransportStd/",
+        "packages/transport-std/TransportStd",
         "tests/suite/H2Cases.lean",
         "tests/suite/H2Check.lean",
-        "AGENTS.md"
+        "AGENTS.md",
+        "tests/h2",
+        "Http/H2Driver.lean",
+        "packages/transport-std/check/H2CarrierCheck.lean",
+        "tests/interop/h2",
+        "tests/session/Check.lean"
       ],
       "overlap": "advisory",
       "overlapNote": "AGENTS.md is also edited by L1, L7 and L8; Http/Session/Transport.lean is edited again by L5",
@@ -252,8 +311,12 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
       "id": "L5",
       "title": "Type the session stream capability in the driver monad",
       "outcome": "The session's stream handle and openStream are typed in the driver's monad and the pool's release-once wrapping no longer forces a blocked thread per outstanding stream.",
-      "dependsOn": ["L4"],
-      "consumes": ["H2-STREAM-HANDLE"],
+      "dependsOn": [
+        "L4"
+      ],
+      "consumes": [
+        "H2-STREAM-HANDLE"
+      ],
       "ownedPaths": [
         "Http/Session/Transport.lean",
         "Http/Session/Pool.lean",
@@ -272,8 +335,15 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
       "id": "L6",
       "title": "Drive HTTP/2 over a pinned LeanIn connection",
       "outcome": "A session opens a response stream over a pinned LeanIn connection and receives its body, with two concurrent streams on one connection returning their own responses.",
-      "dependsOn": ["L1", "L4", "L5"],
-      "consumes": ["H2-STREAM-HANDLE", "SESSION-STREAM"],
+      "dependsOn": [
+        "L1",
+        "L4",
+        "L5"
+      ],
+      "consumes": [
+        "H2-STREAM-HANDLE",
+        "SESSION-STREAM"
+      ],
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin/H2/",
         "packages/transport-leanin/TransportLeanin/Pool.lean",
@@ -298,7 +368,10 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
       "id": "L7",
       "title": "Admit and dispatch connections through one handler interface",
       "outcome": "An accepted HTTP/1.1 connection is admitted under a bound, pinned to one worker for its keep-alive life, and served through one handler interface with inline dispatch by default and mailbox dispatch available.",
-      "dependsOn": ["L1", "L5"],
+      "dependsOn": [
+        "L1",
+        "L5"
+      ],
       "ownedPaths": [
         "packages/http-server-leanin/HttpServerLeanin/",
         "packages/http-server-leanin/check/",
@@ -321,8 +394,15 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
       "id": "L8",
       "title": "Serve HTTP/2 over the service layer",
       "outcome": "A peer that speaks the HTTP/2 preface gets a server: preface and SETTINGS answered, request streams framed into requests under receive-side flow control, and each stream's handler dispatched to a worker while one pinned connection owns the protocol.",
-      "dependsOn": ["L4", "L5", "L7"],
-      "consumes": ["H2-STREAM-HANDLE", "DISPATCH"],
+      "dependsOn": [
+        "L4",
+        "L5",
+        "L7"
+      ],
+      "consumes": [
+        "H2-STREAM-HANDLE",
+        "DISPATCH"
+      ],
       "ownedPaths": [
         "Http/H2/",
         "packages/http-server-leanin/HttpServerLeanin/",
@@ -347,7 +427,9 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
       "id": "L9",
       "title": "Restore the pinned-route battery against LeanIn 0.14",
       "outcome": "The seven checks that regress against v0.14.0, the same-loop pool contract and the six that panic in the pinned-cell teardown, are green against the pinned LeanIn line.",
-      "dependsOn": ["L5"],
+      "dependsOn": [
+        "L5"
+      ],
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin/"
       ],
