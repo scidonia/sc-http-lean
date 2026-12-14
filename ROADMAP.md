@@ -1,77 +1,336 @@
-# v0.16.0: LeanIn 0.10 adoption (pinned runtime and transport)
+# LeanIn 0.14, a pure HTTP/2 core, and a service layer
 
-The 0.10.0 release made LeanIn runtime/transport-centred: the `LeanIn.Net.WebSocket*` modules
-left in 0.10; at that point, the HTTP server and TLS removals had been stated as the 0.11
-direction (0.10 kept them for the 0.9.x line), and the three adapters were then pinned to that line.
-Accepted connections were `PinnedConn`; outbound connections were the owner-only `PinnedClient`, with
-`Task.Sync.Channel`/`Join`/`Promise` and the cancellation model. This wave adopted it across the
-client and server adapters, making the server as lock-free as possible and the client lock-free
-by default with an explicit shared/lockful option. At the time of this 0.10 plan, foreign close/cancel
-and per-write abort were absent in LeanIn's 0.10 line and deferred to 0.11; teardown was owner-lane
-only and the shared wrapper was the documented escape hatch.
+This wave adopts the LeanIn 0.14 line across the three adapters, moves the HTTP/2 protocol layer
+out of `IO`, and gives the LeanIn server a service layer: admission, one handler interface, and
+dispatch of work to worker mailboxes. HTTP/1.1 keeps one request in flight per connection and is
+served pinned by default; HTTP/2 multiplexes one connection over many streams, so its handlers are
+dispatched.
 
-**Current pin (0.12.0).** The three adapters pin LeanIn `v0.12.0` (`db79d5b3`) in place of the
-0.11 line: it carries the concurrency runtime and the TCP carrier, declares no `sc_tls`
-requirement, and ships no HTTP server and no TLS module. TLS in the adapters therefore remains
-this repository's `sc_tls` `v0.7.0` session rather than LeanIn's: `transport-leanin`,
-`transport-std`, and `websocket-leanin` declare it directly, and `http-server-leanin` inherits
-the pin through `transport-leanin`. The `HttpServerLeanin` compatibility routes keep a
-package-local driver adapted from the removed `LeanIn.Http` tree. Item A's `v0.10.1` pin below is
-the delivered history of this wave, not the current target.
+## Where the tree stands
 
-The 0.12 line clears the blocker this roadmap recorded for C3/C4. `Runtime.serveShared` (#118)
-places admitted bodies and accepted-`Conn` completions on the caller's worker-0 lane through
-`spawnCallerLane`, with carriers active at indices 1+; the CMS1 contract proves the handler body
-runs on the caller's TID. Integrating that route is in progress for this release:
-`HttpServerLeanin.serveShared` delegates to `Runtime.serveShared` on the caller-owned loop, so
-C3/C4 are no longer prerequisite-blocked. Owner records are real release/acquire atomics
-(#103). Cross-executor cancellation compares executor tokens in
-`Pinned.cancel`/`Pinned.await`, so a same-numbered worker of a foreign executor is refused
-(#68/#88/#111); the general concurrent-waiter and multi-caller surfaces remain unclaimed, and the
-global `Runtime.runOn` caller-lane placement was withdrawn. Service placement across carriers is
-best-effort (#117): no route selects a carrier, and fairness and per-subscription order are not
-promised. Proof credibility (#114-#116) and Windows support (#60) remain deferred. A foreign
-close and per-write abort are still absent: cross-executor cancellation is token-checked, but
-close stays owner-affine.
+The three adapters pin LeanIn `v0.12.0` (`db79d5b3`). The 0.13 line made the pinned lane a private
+native cell and narrowed its ordering promise to owner-push order plus each foreign producer's
+submission order; it also made `Join.lock` opaque, which no source in this repository references.
+The 0.14 line adds `ConnectedStream`, `BufReader` and `BufferedWriter`, the `Listener` and
+`Connector` capability records, `Conn.servePinned`, `Conn.rehome`, Unix-domain and pipe endpoints,
+and a timer-wheel wake fix. Nothing in 0.14 removes or reshapes an existing surface.
+
+Two upstream items shape what follows. [scidonia/leanin#156](https://github.com/scidonia/leanin/issues/156)
+asks for a cancelable read on the stream contract and a dictionary for the accept-side pinned
+connection; the 0.15.0 line carries both, and marks the error-channel unification as breaking with
+this repository named to settle it. [scidonia/leanin#140](https://github.com/scidonia/leanin/issues/140)
+widens what a compiled handler body may await, and states the continuation affinity and the
+cancellation contract that an awaited mailbox operation currently lacks.
+
+## Decisions
+
+- **The protocol core performs no effects.** HTTP/2 connection and stream state, header-block
+  assembly, flow control and framing are a pure step function from an event to a state and a list
+  of actions. Reading, writing, locking and the task topology belong to a driver in a transport
+  package. This mirrors `Http.Engine`, whose `step` emits actions an adapter executes.
+- **One handle shape, typed in the driver's monad.** A stream handle's wait, cancel and deadline
+  are typed in the monad its driver runs in — `IO` for the std driver, the runtime's computation
+  for the LeanIn driver — rather than in `IO`, so awaiting one stream does not cost a blocked
+  thread. The session's stream capability adopts the same shape while it is still exercised only
+  by fixtures.
+- **The connection owns the protocol; workers own the work.** For HTTP/2 the accepted connection is
+  pinned to one worker and stays there: frame decode, HPACK, the windows, the stream table and
+  every write never leave that lane. Each stream's request and response work moves through a
+  mailbox. The connection posts one item to the shared executor queue when a stream opens;
+  whichever worker takes it becomes that stream's home, and later messages for the stream wake
+  that worker's recorded owner.
+- **The connection never parks on a mailbox.** It offers with the non-blocking send. A full
+  mailbox withholds that stream's receive credit until the worker drains it, so the peer throttles
+  on that stream alone and the connection stays live. Workers, which are ordinary movable work, may
+  park.
+- **Ordered delivery is asserted, not assumed.** The mailbox API promises no FIFO order for
+  buffered delivery, so each body message carries its stream offset and the consumer checks
+  contiguity rather than relying on arrival order.
+- **HTTP/1.1 is pinned and served inline by default.** One request is in flight per connection, so
+  the socket is accepted onto a worker and stays pinned for the connection's life. The handler runs
+  inline on that lane by default; mailbox dispatch is available as an option for handlers that are
+  blocking or CPU-bound. Blocking work belongs on the blocking pool, never on the connection's
+  lane.
+- **Handlers start as runtime computations.** The handler surface stays in the runtime's own
+  computation type, where mailbox affinity and cancellation are already stated. Compiled handler
+  bodies are the 0.15 upgrade path, not a prerequisite, and the dispatch machinery does not depend
+  on which surface a handler is written in.
+
+## Not in this roadmap
+
+- **The LeanIn 0.15 line.** Its two items for #156 gate the server's buffered reader, and its
+  awaitable-mailbox work gates compiled handler bodies. Neither is included, because the
+  `v0.15.0` tag does not exist yet; each becomes its own item — pin bump and check battery as its
+  evidence — when it does. An external prerequisite is never discovered at a dependent item's
+  dispatch.
+- **HTTP session pool purity.** `Http/Session.lean` and `Http/Session/Pool.lean` hold locks and
+  references and force every pool operation to block its calling thread. That is the same defect
+  this wave fixes in HTTP/2; it stays a follow-up rather than riding along here.
+- **Upstream documentation.** LeanIn's `docs/design/10-using.md` records this repository's pooled
+  route as requiring every operation to stay on the loop-owning caller thread. The unpinned route
+  makes that paragraph wrong, and correcting it belongs to the upstream repository.
 
 ## Items
 
-### A - pins and build (Standard)
-**Delivered at `@"v0.10.1"`; at the time, the target was `@"v0.11.0"` (see the pin note above).**
-This step pinned the three adapter packages to `@"v0.10.1"`, regenerated the manifests, and
-compiled against the API deltas exposed by the 0.10 runtime/transport (`Runtime.Net`, `Net.Tcp`,
-and the removed `LeanIn.Net.WebSocket*` modules where imported). It changed no behavior beyond
-compiling against that line.
+| id | outcome | depends on | profile |
+| --- | --- | --- | --- |
+| L1 | The three adapter packages pin LeanIn `v0.14.0` and every command in the repository's check battery is green against it | — | Standard |
+| L2 | The exchange's carrier seam is built from the transport record, and a complete exchange runs over a transport that is not a pinned TCP client | L1 | Standard |
+| L3 | An exchange runs over the ordinary outbound connection through the pool from a thread that owns no carrier loop, with the typed deadline, cancellation and close outcomes the pinned route reports | L2, L5 | Standard |
+| L4 | The HTTP/2 protocol layer declares no effectful surface: connection and stream state, header-block assembly, flow control and framing are a pure step function emitting actions, and the HTTP/2 contracts hold through it | — | Assurance |
+| L5 | The session's stream capability is typed in the driver's monad, so opening and awaiting a stream no longer blocks the awaiting thread | L4 | Standard |
+| L6 | A session opens a response stream over a pinned LeanIn connection and receives its body, with two concurrent streams on one connection returning their own responses | L1, L4, L5 | Standard |
+| L7 | An accepted HTTP/1.1 connection is admitted under a bound, pinned to one worker for its keep-alive life, and served through one handler interface with inline dispatch by default and mailbox dispatch available | L1, L5 | Assurance |
+| L8 | A peer that speaks the HTTP/2 preface gets a server: preface and SETTINGS answered, request streams framed into requests under receive-side flow control, and each stream's handler dispatched to a worker while one pinned connection owns the protocol | L4, L5, L7 | Assurance |
 
-### B - pinned transport client (Assurance)
-Move `TransportLeanin` onto `PinnedClient`: the connection handle, `connectPinned`, owner-only
-recv/send/sendAll/close, multiple connections per loop. The planned lifecycle seam was described
-as `0.11-ready` (one package-level close/cancel function, owner-lane only at the time), alongside
-the explicit shared wrapper/pool option for cross-thread reuse. TLS remains ours via sc-tls-lean.
+L1 and L4 start independently; L2 follows L1, L5 follows L4, L3 follows L2 and L5, L6 follows L1, L4
+and L5, L7 follows L1 and L5, and L8 follows L4, L5 and L7. L2, L3 and L6 edit the same transport
+package and land in that order. L3, L7 and L8 construct session pool records against the module L5
+retypes, so they wait for it rather than reconciling against an older shape.
 
-### C - server on PinnedConn (Assurance)
-`serve`/`serveUpgrade` accept `PinnedConn` and run the handler, body, SSE and handover on the
-owner lane; `serveShared`/`StdHandler`/`Compat` remain the documented lockful IO-handler surface.
-C3/C4 (the per-serving-lane `Context.pool`) integration is in progress for this release:
-LeanIn `v0.12.0` carries the upstream `Runtime.serveShared` multi-carrier caller-owned route, with
-CMS1 proving the handler body runs on the caller's TID and carriers active at indices 1+.
-`HttpServerLeanin.serveShared` now delegates to that route on the caller's loop, and the pinned
-`serve`/`serveUpgrade` routes still expose no `ServerContext` and no pool. C3-C12 preserve.
+## Interfaces
 
-### D - WebSocket carrier (Assurance)
-Rebase `websocket-leanin` on the pinned transport; keep the v0.15.0 client behavior; the
-`websocket-std` path remains the std/lockful route.
+| id | name | owner | surface |
+| --- | --- | --- | --- |
+| H2-STREAM-HANDLE | the HTTP/2 stream handle shape | L4 | `Http/H2/` |
+| SESSION-STREAM | how a session opens a response stream | L5 | `Http/Session/Transport.lean` |
+| DISPATCH | how a connection hands work to a worker | L7 | `packages/http-server-leanin/HttpServerLeanin/` |
 
-### E - session/pool owner-vs-shared split (Standard)
-`Http.Session`/`Http.Session.Pool` get the owner-local carrier and the shared pool option; the
-pure engine and protocol values are unchanged.
-
-### F - tests, interop, docs, backfill (Standard)
-The package checks and interop suites on the pinned surfaces; AGENTS/README pins and the lock
-boundary; the then-open 0.11 backfill issue (foreign close/cancel, per-write abort); the LeanIn
-#104 error-surfacing check.
+L5 consumes H2-STREAM-HANDLE; L6 consumes H2-STREAM-HANDLE and SESSION-STREAM; L8 consumes
+H2-STREAM-HANDLE and DISPATCH.
 
 ## Gate
-The full repository suite, the three packages' checks, the interop suites, and the import
-closure. A build is not behavior evidence; each item's scenarios run on the owner-lane and
-shared paths it changes.
+
+The root checks, every check file under `tests/`, and the conformance suite:
+
+```bash
+nix develop path:$PWD -c bash -c "set -e; lake build; for f in tests/*/Check.lean; do lake env lean --run \"$f\"; done; cd tests/suite && lake build && lake exe http-suite"
+```
+
+A build is not behavior evidence: each item's scenarios run against the paths it changes, and the
+package checks recorded in `AGENTS.md` are that item's evidence rather than the gate's.
+
+```json
+{
+  "version": 2,
+  "collector": "dag/leanin-014",
+  "base": "origin/main",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop path:$PWD -c bash -c \"set -e; lake build; for f in tests/*/Check.lean; do lake env lean --run \\\"$f\\\"; done; cd tests/suite && lake build && lake exe http-suite\"",
+  "interfaces": [
+    {
+      "id": "H2-STREAM-HANDLE",
+      "name": "the HTTP/2 stream handle shape",
+      "owner": "L4",
+      "surface": ["Http/H2/"]
+    },
+    {
+      "id": "SESSION-STREAM",
+      "name": "how a session opens a response stream",
+      "owner": "L5",
+      "surface": ["Http/Session/Transport.lean"]
+    },
+    {
+      "id": "DISPATCH",
+      "name": "how a connection hands work to a worker",
+      "owner": "L7",
+      "surface": ["packages/http-server-leanin/HttpServerLeanin/"]
+    }
+  ],
+  "settlements": [],
+  "items": [
+    {
+      "id": "L1",
+      "title": "Pin LeanIn 0.14",
+      "outcome": "The three adapter packages pin LeanIn v0.14.0 and every command in the repository's check battery is green against it.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "AGENTS.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "AGENTS.md is also edited by L4, L7 and L8; each appends its own section",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/l1-leanin-014",
+      "evidence": [
+        "the AGENTS.md check battery run against the v0.14.0 pin, one observed result per command",
+        "a full build of the library, the three adapters and every check module against that pin, which fails on any reference to the now-opaque Join.lock"
+      ],
+      "commit": "leanin: pin v0.14.0"
+    },
+    {
+      "id": "L2",
+      "title": "Build the exchange seam from the transport record",
+      "outcome": "The exchange's carrier seam is built from the transport record rather than a pinned TCP handle, and a complete exchange runs over a transport that is not a pinned TCP client.",
+      "dependsOn": ["L1"],
+      "ownedPaths": [
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/check/"
+      ],
+      "overlap": "serialize",
+      "order": 1,
+      "overlapNote": "packages/transport-leanin/check/ is also edited by L3 and L6, which land after it",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/l2-transport-seam",
+      "evidence": [
+        "an exchange completed over an in-memory transport that is not a pinned TCP client, asserting the engine inputs the pinned route produces for the same bytes",
+        "the transport-leanin check battery green on the refactored seam"
+      ],
+      "commit": "transport-leanin: build the exchange seam from the transport record"
+    },
+    {
+      "id": "L3",
+      "title": "Add the unpinned client route",
+      "outcome": "An exchange runs over the ordinary outbound connection through the pool from a thread that owns no carrier loop, with the typed deadline, cancellation and close outcomes the pinned route reports.",
+      "dependsOn": ["L2", "L5"],
+      "ownedPaths": [
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/transport-leanin/TransportLeanin/Config.lean",
+        "packages/transport-leanin/check/"
+      ],
+      "overlap": "serialize",
+      "order": 2,
+      "overlapNote": "packages/transport-leanin/check/ is also edited by L2 and L6",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/l3-unpinned-route",
+      "evidence": [
+        "an exchange over the ordinary outbound connection issued from a thread that owns no carrier loop",
+        "deadline, cancellation and close reported as the same typed outcomes on both the pinned and the unpinned route",
+        "the pinned route's existing contracts unchanged"
+      ],
+      "commit": "transport-leanin: add the unpinned client route"
+    },
+    {
+      "id": "L4",
+      "title": "Make the HTTP/2 protocol core pure",
+      "outcome": "The HTTP/2 protocol layer declares no effectful surface: connection and stream state, header-block assembly, flow control and framing are a pure step function emitting actions, with reading, writing and the task topology in a driver, and the HTTP/2 contracts hold through it.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "Http/H2/",
+        "Http/H2.lean",
+        "Http/Session/Transport.lean",
+        "packages/transport-std/TransportStd/",
+        "tests/suite/H2Cases.lean",
+        "tests/suite/H2Check.lean",
+        "AGENTS.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "AGENTS.md is also edited by L1, L7 and L8; Http/Session/Transport.lean is edited again by L5",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/l4-h2-pure-core",
+      "evidence": [
+        "a check that fails when any Http/H2 module declares an IO, Mutex or IO.Ref surface",
+        "the HTTP/2 suite cases green through the pure core and its driver",
+        "the HTTP/2 interop suite green against nghttpd"
+      ],
+      "commit": "h2: make the protocol core pure"
+    },
+    {
+      "id": "L5",
+      "title": "Type the session stream capability in the driver monad",
+      "outcome": "The session's stream handle and openStream are typed in the driver's monad and the pool's release-once wrapping no longer forces a blocked thread per outstanding stream.",
+      "dependsOn": ["L4"],
+      "consumes": ["H2-STREAM-HANDLE"],
+      "ownedPaths": [
+        "Http/Session/Transport.lean",
+        "Http/Session/Pool.lean",
+        "tests/suite/EngineCases.lean"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/l5-session-stream",
+      "evidence": [
+        "a stream awaited from a carrier thread that completes another operation while that await is outstanding",
+        "the suite's stream fixtures re-typed and green"
+      ],
+      "commit": "session: type the stream capability in the driver monad"
+    },
+    {
+      "id": "L6",
+      "title": "Drive HTTP/2 over a pinned LeanIn connection",
+      "outcome": "A session opens a response stream over a pinned LeanIn connection and receives its body, with two concurrent streams on one connection returning their own responses.",
+      "dependsOn": ["L1", "L4", "L5"],
+      "consumes": ["H2-STREAM-HANDLE", "SESSION-STREAM"],
+      "ownedPaths": [
+        "packages/transport-leanin/TransportLeanin/H2/",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/transport-leanin/check/",
+        "packages/transport-leanin/lakefile.lean",
+        "tests/suite/LeaninCases.lean"
+      ],
+      "overlap": "serialize",
+      "order": 3,
+      "overlapNote": "TransportLeanin/Pool.lean and check/ are also edited by L2 and L3, which land first; lakefile.lean is edited by L1",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/l6-h2-client-leanin",
+      "evidence": [
+        "a session opening a response stream over a loopback peer and receiving the response body",
+        "two concurrent streams on one connection returning their own responses, with the peer's stream identifiers asserted",
+        "body octets delivered in stream order, asserted by offset contiguity"
+      ],
+      "commit": "transport-leanin: drive http/2 over a pinned connection"
+    },
+    {
+      "id": "L7",
+      "title": "Admit and dispatch connections through one handler interface",
+      "outcome": "An accepted HTTP/1.1 connection is admitted under a bound, pinned to one worker for its keep-alive life, and served through one handler interface with inline dispatch by default and mailbox dispatch available.",
+      "dependsOn": ["L1", "L5"],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/",
+        "packages/http-server-leanin/check/",
+        "AGENTS.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "AGENTS.md is also edited by L1, L4 and L8; HttpServerLeanin/ and check/ are edited again by L8",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/l7-service-layer",
+      "evidence": [
+        "an accepted connection served by one worker for its whole keep-alive session, with the worker's identity asserted across requests",
+        "the admission bound observed at the accept boundary: a connection beyond the bound is refused",
+        "inline dispatch by default and mailbox dispatch selected by the caller, both observed at the handler",
+        "the existing C2, C3 to C12, W2 and interleaving contracts unchanged"
+      ],
+      "commit": "http-server-leanin: admit and dispatch connections through one handler interface"
+    },
+    {
+      "id": "L8",
+      "title": "Serve HTTP/2 over the service layer",
+      "outcome": "A peer that speaks the HTTP/2 preface gets a server: preface and SETTINGS answered, request streams framed into requests under receive-side flow control, and each stream's handler dispatched to a worker while one pinned connection owns the protocol.",
+      "dependsOn": ["L4", "L5", "L7"],
+      "consumes": ["H2-STREAM-HANDLE", "DISPATCH"],
+      "ownedPaths": [
+        "Http/H2/",
+        "packages/http-server-leanin/HttpServerLeanin/",
+        "packages/http-server-leanin/check/",
+        "tests/suite/H2Cases.lean",
+        "AGENTS.md"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "AGENTS.md is also edited by L1, L4 and L7; Http/H2/ and H2Cases.lean are owned by L4, HttpServerLeanin/ and check/ by L7",
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/l8-h2-server",
+      "evidence": [
+        "a loopback peer that speaks the preface gets its SETTINGS answered and two requests framed into requests on distinct streams",
+        "a stalled stream worker withholds that stream's receive credit while a sibling stream completes",
+        "a reset stream leaves no message unconsumed in its mailbox",
+        "body octets delivered in stream order, asserted by offset contiguity"
+      ],
+      "commit": "h2: serve http/2 over the service layer"
+    }
+  ]
+}
+```
