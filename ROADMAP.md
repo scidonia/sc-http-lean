@@ -13,7 +13,10 @@ native cell and narrowed its ordering promise to owner-push order plus each fore
 submission order; it also made `Join.lock` opaque, which no source in this repository references.
 The 0.14 line adds `ConnectedStream`, `BufReader` and `BufferedWriter`, the `Listener` and
 `Connector` capability records, `Conn.servePinned`, `Conn.rehome`, Unix-domain and pipe endpoints,
-and a timer-wheel wake fix. Nothing in 0.14 removes or reshapes an existing surface.
+and a timer-wheel wake fix. One reshape sits behind that additive surface: `LeanIn.Task.Ctx.at`'s
+`ownerWake` now returns the executor's `PinnedAdmission` rather than `Unit`, so a pinned producer
+learns whether its wake was admitted (`LeanIn/Task/Basic.lean:1144`). The 0.14.0 release notes do
+not record it, and `docs/interface.md:134` still shows the old signature.
 
 Two upstream items shape what follows. [scidonia/leanin#156](https://github.com/scidonia/leanin/issues/156)
 asks for a cancelable read on the stream contract and a dictionary for the accept-side pinned
