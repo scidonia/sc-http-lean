@@ -8,9 +8,10 @@ dispatched.
 
 ## Where the tree stands
 
-The three adapters pin LeanIn `v0.12.0` (`db79d5b3`). The 0.13 line made the pinned lane a private
-native cell and narrowed its ordering promise to owner-push order plus each foreign producer's
-submission order; it also made `Join.lock` opaque, which no source in this repository references.
+At the base this roadmap branches from, the three adapters pin LeanIn `v0.12.0` (`db79d5b3`) — the
+state `L1` replaces with `v0.14.0`. The 0.13 line made the pinned lane a private native cell and
+narrowed its ordering promise to owner-push order plus each foreign producer's submission order; it
+also made `Join.lock` opaque, which no source in this repository references.
 The 0.14 line adds `ConnectedStream`, `BufReader` and `BufferedWriter`, the `Listener` and
 `Connector` capability records, `Conn.servePinned`, `Conn.rehome`, Unix-domain and pipe endpoints,
 and a timer-wheel wake fix. One reshape sits behind that additive surface: `LeanIn.Task.Ctx.at`'s
