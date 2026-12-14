@@ -10,12 +10,12 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.12.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.14.0"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.7.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.12.0` release (`db79d5b3`), which contains
+check executable needs. LeanIn is the `v0.14.0` release (`ee5be574`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`. It supplies the concurrency runtime and
 the TCP carrier only: it declares no `sc_tls` requirement and ships no TLS module, so the
 `sc_tls` `v0.7.0` session above is this package's own direct dependency. The adapter keeps the
@@ -176,7 +176,7 @@ During response pumping, these signals pass through `ReadSignal.toEngineInput` a
 or `.deadline`. During the TLS handshake or a TLS write's protocol-input read, the same signal is
 returned directly as `.protocolFailed .cancelled` or `.protocolFailed .deadlineExpired`. A terminal
 response-read failure triggers best-effort carrier cleanup on the owning lane.
-`Stream.close` and pool-driven teardown must also run on that lane. LeanIn `v0.12.0` compares
+`Stream.close` and pool-driven teardown must also run on that lane. LeanIn `v0.14.0` compares
 executor tokens in `Pinned.cancel` and `Pinned.await`, so a cancellation from a same-numbered
 worker of a foreign executor is refused; a foreign close and per-write cancellation remain absent,
 and close stays owner-affine. `Stream.close` awaits the carrier close and remains idempotent.

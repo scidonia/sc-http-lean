@@ -481,19 +481,27 @@ its own manifest inherits the adapters' resolved pins.
   from the effective trust file or those bundles is refused as `setup` before the handshake, and
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.12.0`
-  release tag (`db79d5b3`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.14.0`
+  release tag (`ee5be574`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
   `deadline`; the carrier failure mapping keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.12.0` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.14.0` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
   `Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP carrier and
-  runtime. The server package's `Std.Http` compatibility routes carry a package-local
-  compatibility driver on those runtime and transport APIs with the pinned v0.9.2 request
-  parsing, framing, and raw response encoding, and import no `LeanIn.Http` module; the package's
-  three core routes keep using the shared `Http` parser, framing, and encoder.
+  runtime. The 0.13 line made the pinned lane a private native cell, narrowed its ordering promise
+  to owner-push order plus each foreign producer's submission order, and made `Join` an opaque
+  wrapper with no exposed `lock` field. The three adapter libraries set `precompileModules := true`,
+  because LeanIn 0.14 module files carry `@[extern]` opaques whose native implementation lives in
+  LeanIn's `netuv` and `pinned_cell` extern archives, and a plain olean build of a downstream
+  library that imports them cannot resolve the symbols. `v0.14.0` adds `ConnectedStream`,
+  `BufReader` and `BufferedWriter`, the `Listener` and `Connector` capability records,
+  `Conn.servePinned`, `Conn.rehome`, Unix-domain and pipe endpoints, and a timer-wheel wake fix.
+  The server package's `Std.Http` compatibility routes carry a package-local compatibility driver
+  on those runtime and transport APIs with the pinned v0.9.2 request parsing, framing, and raw
+  response encoding, and import no `LeanIn.Http` module; the package's three core routes keep using
+  the shared `Http` parser, framing, and encoder.
 
 ### LeanIn 0.10 follow-ups
 

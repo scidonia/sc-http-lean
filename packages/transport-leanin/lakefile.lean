@@ -28,10 +28,10 @@ package «transport-leanin» where
 /-- The shared HTTP package, whose values, wire codecs and exchange engine this adapter pumps. -/
 require http from "../.."
 
-/-- LeanIn is the concurrency runtime this adapter carries its exchange over, pinned to its release
-tag. The carrier failure mapping keeps a cancellation and a deadline distinct in the detail it
-reports, though both surface as `TransportLeanin.Error.connectFailed`. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.12.0"
+/-- LeanIn is the concurrency runtime this adapter carries its exchange over, pinned to the `v0.14.0`
+release tag. The carrier failure mapping keeps a cancellation and a deadline distinct in the detail
+it reports, though both surface as `TransportLeanin.Error.connectFailed`. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.14.0"
 
 /-- The shared TLS session, pinned to its release tag. It performs no transport I/O; this package
 keeps the socket and feeds the session. -/
@@ -39,10 +39,14 @@ require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.7.0"
 
 /-- The adapter library. The root module is `TransportLeanin`, and the submodule glob adds every
 module under `TransportLeanin/`, the refinement module included. The check and peer sources stay
-out of this target. -/
+out of this target. `precompileModules := true` builds and loads the module precompilation
+archive, because LeanIn 0.14 module files carry `@[extern]` opaques whose native implementation
+lives in LeanIn's `netuv` and `pinned_cell` extern archives, which a plain olean build cannot
+resolve. -/
 @[default_target]
 lean_lib TransportLeanin where
   globs := #[.one `TransportLeanin, .submodules `TransportLeanin]
+  precompileModules := true
 
 /-- The check driver: one exchange per case against the package-local loopback peer. Its root
 module arrives with the check source, so it is not a default target and a plain build does not
