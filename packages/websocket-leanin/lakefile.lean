@@ -40,8 +40,8 @@ require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.7.0"
 /-- The client library. The root module is `WebSocketLeanin`, and the submodule glob adds every
 module under `WebSocketLeanin/`. The check and peer sources stay out of this target.
 `precompileModules := true` builds and loads the module precompilation archive, because LeanIn 0.14
-module files carry `@[extern]` opaques whose native implementation exists only in LeanIn's shared
-library, which a plain olean build cannot resolve. -/
+module files carry `@[extern]` opaques whose native implementation lives in LeanIn's `netuv` and
+`pinned_cell` extern archives, which a plain olean build cannot resolve. -/
 @[default_target]
 lean_lib WebSocketLeanin where
   globs := #[.one `WebSocketLeanin, .submodules `WebSocketLeanin]

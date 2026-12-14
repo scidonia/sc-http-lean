@@ -27,7 +27,8 @@ require leanin from git "https://github.com/scidonia/leanin"@"v0.14.0"
 /-- The library. The root module is `HttpServerLeanin`, and the submodule glob adds every module
 under `HttpServerLeanin/`. `precompileModules := true` builds and loads the module precompilation
 archive, because LeanIn 0.14 module files carry `@[extern]` opaques whose native implementation
-exists only in LeanIn's shared library, which a plain olean build cannot resolve. -/
+lives in LeanIn's `netuv` and `pinned_cell` extern archives, which a plain olean build cannot
+resolve. -/
 @[default_target]
 lean_lib HttpServerLeanin where
   globs := #[.one `HttpServerLeanin, .submodules `HttpServerLeanin]

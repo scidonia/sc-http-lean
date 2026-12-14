@@ -470,14 +470,15 @@ its own manifest inherits the adapters' resolved pins.
   runtime. The 0.13 line made the pinned lane a private native cell, narrowed its ordering promise
   to owner-push order plus each foreign producer's submission order, and made `Join` an opaque
   wrapper with no exposed `lock` field. The three adapter libraries set `precompileModules := true`,
-  because LeanIn 0.14 module files carry `@[extern]` opaques whose native implementation exists only
-  in LeanIn's shared library, and a plain olean build of a downstream library that imports them
-  cannot resolve the symbols. `v0.14.0` adds `ConnectedStream`, `BufReader` and `BufferedWriter`,
-  the `Listener` and `Connector` capability records, `Conn.servePinned`, `Conn.rehome`, Unix-domain
-  and pipe endpoints, and a timer-wheel wake fix. The server package's `Std.Http` compatibility
-  routes carry a package-local compatibility driver on those runtime and transport APIs with the
-  pinned v0.9.2 request parsing, framing, and raw response encoding, and import no `LeanIn.Http`
-  module; the package's three core routes keep using the shared `Http` parser, framing, and encoder.
+  because LeanIn 0.14 module files carry `@[extern]` opaques whose native implementation lives in
+  LeanIn's `netuv` and `pinned_cell` extern archives, and a plain olean build of a downstream
+  library that imports them cannot resolve the symbols. `v0.14.0` adds `ConnectedStream`,
+  `BufReader` and `BufferedWriter`, the `Listener` and `Connector` capability records,
+  `Conn.servePinned`, `Conn.rehome`, Unix-domain and pipe endpoints, and a timer-wheel wake fix.
+  The server package's `Std.Http` compatibility routes carry a package-local compatibility driver
+  on those runtime and transport APIs with the pinned v0.9.2 request parsing, framing, and raw
+  response encoding, and import no `LeanIn.Http` module; the package's three core routes keep using
+  the shared `Http` parser, framing, and encoder.
 
 ### LeanIn 0.10 follow-ups
 
