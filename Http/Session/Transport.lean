@@ -75,19 +75,20 @@ deriving Repr, BEq
 /-- A transport's handle for one response stream. Each handle owns its stream identifier and its
 terminal outcome: cancelling or signalling the deadline of one handle changes no other handle.
 The identifier is available only once the transport has allocated a concrete stream, so a handle
-whose request waits in a queue reports `none` until admission rather than a sentinel value. -/
-structure StreamHandle (Error : Type) where
+whose request waits in a queue reports `none` until admission rather than a sentinel value. Its
+operations are typed in the handle's monad `m`, which is `IO` for the standard driver. -/
+structure StreamHandle (Error : Type) (m : Type → Type := IO) where
   /-- The stream identifier once the transport allocated one, or `none` while the request still
   waits for admission. -/
-  streamId? : IO (Option UInt32)
+  streamId? : m (Option UInt32)
   /-- Wait for this handle's terminal response or stream failure. -/
-  await : IO (Except (StreamFailure Error) Response)
+  await : m (Except (StreamFailure Error) Response)
   /-- Cancel this handle. A handle whose stream has not started is retired before any request
   octet is written, and no other handle is affected. -/
-  cancel : IO Unit
+  cancel : m Unit
   /-- Deliver the caller's deadline signal to this handle, with the same independence as
   `cancel`. -/
-  deadline : IO Unit
+  deadline : m Unit
   /-- Whether `error` proves the peer did not process this stream's request, which makes the
   request safe to replay even when its method is not idempotent. The answer is bound to this
   handle's own stream identifier, so a peer's GOAWAY is judged against the stream the request
@@ -113,7 +114,7 @@ def h2StreamHandle (streamId : UInt32) (handle : StreamHandle Http.H2.StreamErro
   { handle with unprocessed? := h2Unprocessed? streamId }
 
 /-- How a session sends one exchange. -/
-structure Transport (Error : Type) where
+structure Transport (Error : Type) (m : Type → Type := IO) where
   /-- Send `request` and return the whole response, or the transport's typed failure. This legacy
   route is unbounded: the response body is assembled without a bound. -/
   send : Request → IO (Except Error Response)
@@ -135,9 +136,12 @@ structure Transport (Error : Type) where
   /-- Submit `request` as one stream over a multiplexed connection and return its handle. The
   call returns without waiting for the response, and a handle may report its stream identifier
   only after admission, so a queued request is represented by `StreamHandle.streamId? = none`
-  rather than by blocking or inventing an identifier. The default is `none`, which keeps every
-  existing transport literal source-compatible; a session asked for a stream from a transport
-  without it refuses instead of substituting a whole-response exchange. -/
-  openStream? : Option (Request → IO (Except (StreamFailure Error) (StreamHandle Error))) := none
+  rather than by blocking or inventing an identifier. The route and the returned handle are
+  typed in the transport's monad `m`, which is `IO` for the standard driver. The default is
+  `none`, which keeps every existing transport literal source-compatible; a session asked for
+  a stream from a transport without it refuses instead of substituting a whole-response
+  exchange. -/
+  openStream? :
+    Option (Request → m (Except (StreamFailure Error) (StreamHandle Error m))) := none
 
 end Http.Session

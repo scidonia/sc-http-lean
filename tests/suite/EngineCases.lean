@@ -3609,6 +3609,306 @@ def sessionStreamRetrySignalCase : IO Bool :=
       runSignal "deadline during retry sleep" (fun handle => handle.deadline) .deadline
     pure (cancelSleep && deadlineSleep)
 
+/-! ## A non-`IO` driver monad for the stream seam -/
+
+/-- The fixture monad's commands: awaiting one stream handle, a sibling operation that runs
+independently, and a release-once claim. -/
+inductive FxCmd : Type where
+  | awaitStream (streamId : UInt32)
+  | sibling (label : String)
+  | claimRelease
+
+/-- The result each fixture command returns: the awaited stream outcome, no sibling result, or
+the release-once claim decision. -/
+def FxResult : FxCmd → Type
+  | .awaitStream _ => Except (Http.Session.StreamFailure SessionTestError) Response
+  | .sibling _ => Unit
+  | .claimRelease => Bool
+
+/-- A free monad over `FxCmd`: the driver program suspends on a command and continues with its
+result. -/
+inductive Fx (α : Type) : Type where
+  | pure (value : α)
+  | step (cmd : FxCmd) (k : FxResult cmd → Fx α)
+
+def Fx.map {α β : Type} (f : α → β) : Fx α → Fx β
+  | .pure a => .pure (f a)
+  | .step cmd k => .step cmd (fun b => Fx.map f (k b))
+
+def Fx.seq {α β : Type} (f : Fx (α → β)) (op : Unit → Fx α) : Fx β :=
+  match f with
+  | .pure g => Fx.map g (op ())
+  | .step cmd k => .step cmd (fun b => Fx.seq (k b) op)
+
+def Fx.bind {α β : Type} : Fx α → (α → Fx β) → Fx β
+  | .pure a, k => k a
+  | .step cmd k, next => .step cmd (fun b => Fx.bind (k b) next)
+
+instance : Functor Fx where
+  map := Fx.map
+
+instance : Pure Fx where
+  pure := Fx.pure
+
+instance : Seq Fx where
+  seq := Fx.seq
+
+instance : SeqLeft Fx where
+  seqLeft a b := Fx.bind a fun x => Fx.bind (b ()) fun _ => Fx.pure x
+
+instance : SeqRight Fx where
+  seqRight a b := Fx.bind a fun _ => b ()
+
+instance : Applicative Fx where
+  pure := Fx.pure
+  seq := Fx.seq
+
+instance : Bind Fx where
+  bind := Fx.bind
+
+instance : Monad Fx where
+  bind := Fx.bind
+  pure := Fx.pure
+
+/-- A program suspended on one stream handle's await. -/
+structure FxParked where
+  streamId : UInt32
+  resume : Except (Http.Session.StreamFailure SessionTestError) Response → Fx Unit
+
+def describeFxOutcome
+    (outcome : Except (Http.Session.StreamFailure SessionTestError) Response) : String :=
+  match outcome with
+  | .ok response => s!"{describeStreamOutcome outcome} body {describeBytes response.body}"
+  | .error _ => describeStreamOutcome outcome
+
+/-- Run a program until it suspends on `awaitStream`, logging every completed sibling operation and
+release claim along the way. The fixture cell's `claim` is `true` on its first call and `false`
+afterwards. -/
+partial def fxRunUntilPark (program : Fx Unit) (log : Array String) (claims : Nat) :
+    Option FxParked × Array String × Nat :=
+  match program with
+  | .pure () => (none, log, claims)
+  | .step cmd k =>
+    match cmd with
+    | .awaitStream streamId =>
+        (some ⟨streamId, k⟩, log.push s!"park awaitStream {streamId}", claims)
+    | .sibling label =>
+        fxRunUntilPark (k ()) (log.push s!"sibling {label}") claims
+    | .claimRelease =>
+        let granted := claims == 0
+        fxRunUntilPark (k granted) (log.push s!"claimRelease {granted}") (claims + 1)
+
+partial def fxDriveLoop (log : Array String) (queue : List FxParked) (claims : Nat)
+    (resolve : UInt32 → Except (Http.Session.StreamFailure SessionTestError) Response) :
+    Array String :=
+  match queue with
+  | [] => log
+  | parked :: rest =>
+    let outcome := resolve parked.streamId
+    let log' := log.push
+      s!"resume awaitStream {parked.streamId} {describeFxOutcome outcome}"
+    let (next, log'', claims') :=
+      fxRunUntilPark (parked.resume outcome) log' claims
+    match next with
+    | none => fxDriveLoop log'' rest claims' resolve
+    | some parked' => fxDriveLoop log'' (rest ++ [parked']) claims' resolve
+
+/-- The deterministic work-list scheduler: run each program until it suspends on an await, park
+it, run later programs to completion, then resolve parked awaits in park order and continue them.
+It uses no IO, clock, or condition variable. The drive is the carrier thread; a second thread or
+runtime exists nowhere in the fixture, and an await that occupied its carrier (as an IO condvar
+wait would on a single thread) could not complete the sibling while outstanding, which is what
+the log pins. -/
+def Fx.drive (programs : List (Fx Unit))
+    (resolve : UInt32 → Except (Http.Session.StreamFailure SessionTestError) Response) :
+    Array String :=
+  let (log0, parked0, claims0) :=
+    programs.foldl (init := (#[], ([] : List FxParked), 0)) fun acc program =>
+      let (parked, log, claims) := fxRunUntilPark program acc.1 acc.2.2
+      match parked with
+      | none => (log, acc.2.1, claims)
+      | some entry => (log, acc.2.1 ++ [entry], claims)
+  fxDriveLoop log0 parked0 claims0 resolve
+
+def Fx.emit (label : String) : Fx Unit :=
+  Fx.step (.sibling label) pure
+
+def fxEntry? (entries : Array String) (marker : String) : Option (Nat × String) :=
+  let rec go (i : Nat) : List String → Option (Nat × String)
+    | [] => none
+    | entry :: rest =>
+        if entry.contains marker then some (i, entry) else go (i + 1) rest
+  go 0 entries.toList
+
+def fxIndicesOf (entries : Array String) (marker : String) : List Nat :=
+  let rec go (i : Nat) : List String → List Nat
+    | [] => []
+    | entry :: rest =>
+        if entry.contains marker then i :: go (i + 1) rest
+        else go (i + 1) rest
+  go 0 entries.toList
+
+/-- A raw stream handle whose await suspends on the fixture scheduler with `streamId`. -/
+def fxRawStreamHandle (streamId : UInt32) :
+    Http.Session.StreamHandle SessionTestError Fx :=
+  { streamId? := pure (some streamId)
+    await := Fx.step (.awaitStream streamId) pure
+    cancel := Fx.emit s!"raw-cancel {streamId}"
+    deadline := Fx.emit s!"raw-deadline {streamId}" }
+
+def fxRequestA : Request :=
+  { method := .get, url := { scheme := "http", host := "stream.test", path := "/a" } }
+
+/-- A transport over the fixture monad: its `openStream?` route returns a handle whose await is
+scheduled by `Fx.drive`, not by `IO`. -/
+def fxStreamTransport : Http.Session.Transport SessionTestError Fx :=
+  { send := fun _ => pure (.error .unreachable)
+    openStream? := some fun _ => pure (.ok (fxRawStreamHandle 1)) }
+
+def fxStreamResponse : Response :=
+  { status := { code := 200 }, body := utf8 "stream-a" }
+
+def fxResolveA (streamId : UInt32) :
+    Except (Http.Session.StreamFailure SessionTestError) Response :=
+  if streamId == 1 then .ok fxStreamResponse else .error .unsupported
+
+def fxDriverProgramA : Fx Unit := do
+  match fxStreamTransport.openStream? with
+  | none => Fx.emit "open-a unsupported"
+  | some openStream =>
+    match ← openStream fxRequestA with
+    | .error failure =>
+        Fx.emit s!"open-a error {describeStreamOutcome (.error failure)}"
+    | .ok handleA =>
+        let outcome ← handleA.await
+        match outcome with
+        | .ok response =>
+            Fx.emit
+              s!"outcome-a status {response.status.code} body {describeBytes response.body}"
+        | .error failure =>
+            Fx.emit s!"outcome-a error {describeStreamOutcome (.error failure)}"
+
+def fxSiblingProgram : Fx Unit :=
+  Fx.emit "sibling-op completed"
+
+/-- A fixture driver program drives the transport's `openStream?` capability in a non-`IO` monad.
+The single drive is the carrier thread; the sibling completes on that same carrier while A's await
+is outstanding, and no second execution context exists. Resuming A delivers A's own scripted
+response bytes, and the body the driver observes binds to `stream-a`, never to the sibling's
+operation. -/
+def sessionStreamDriverMonadCase : IO Bool :=
+  runCase "session-stream-driver-monad" fun failures => do
+    let log := Fx.drive [fxDriverProgramA, fxSiblingProgram] fxResolveA
+    let park := fxEntry? log "park awaitStream 1"
+    let sibling := fxEntry? log "sibling sibling-op completed"
+    let resume := fxEntry? log "resume awaitStream 1"
+    let observed := fxEntry? log "outcome-a status"
+    let bodyText := describeBytes fxStreamResponse.body
+    match park, sibling, resume, observed with
+    | some (parkAt, _), some (siblingAt, _), some (resumeAt, resumeEntry),
+        some (observedAt, observedEntry) => do
+        let a ← failures.that
+          "session-stream-driver-monad: stream A's await is parked before the sibling completes and resumes after it"
+          s!"drive log {reprStr log}"
+          (parkAt < siblingAt && siblingAt < resumeAt)
+        let b ← failures.that
+          "session-stream-driver-monad: resuming stream A records A's own scripted response"
+          s!"resume entry {reprStr resumeEntry}"
+          (resumeEntry.contains "status 200" && resumeEntry.contains bodyText)
+        let c ← failures.that
+          "session-stream-driver-monad: the resumed outcome binds to handle A's response bytes, not the sibling"
+          s!"observed entry {reprStr observedEntry}"
+          (resumeAt < observedAt
+            && observedEntry.contains "status 200"
+            && observedEntry.contains bodyText
+            && !observedEntry.contains "sibling-op")
+        pure (a && b && c)
+    | _, _, _, _ => do
+        failures.add
+          "session-stream-driver-monad: the drive log records park, sibling, resume and bound outcome"
+          s!"drive log {reprStr log}"
+        pure false
+
+/-- The fixture release-once cell: its claim is the scheduler-resolved `claimRelease` command. -/
+def fxReleaseCell : Http.Session.Pool.ReleaseCell Fx :=
+  { claim := Fx.step .claimRelease pure }
+
+def fxReleaseHandle : Http.Session.StreamHandle SessionTestError Fx :=
+  fxRawStreamHandle 7
+
+def fxWrappedReleaseHandle : Http.Session.StreamHandle SessionTestError Fx :=
+  Http.Session.Pool.wrapReleaseOnce fxReleaseHandle fxReleaseCell (Fx.emit "release")
+
+def fxReleaseResponse : Response :=
+  { status := { code := 200 }, body := utf8 "wrapped-body" }
+
+def fxResolveRelease (streamId : UInt32) :
+    Except (Http.Session.StreamFailure SessionTestError) Response :=
+  if streamId == 7 then .ok fxReleaseResponse else .error .unsupported
+
+def fxReleaseOnceProgram : Fx Unit := do
+  let firstOutcome ← fxWrappedReleaseHandle.await
+  match firstOutcome with
+  | .ok response =>
+      Fx.emit s!"first-await status {response.status.code} body {describeBytes response.body}"
+  | .error failure =>
+      Fx.emit s!"first-await error {describeStreamOutcome (.error failure)}"
+  let secondOutcome ← fxWrappedReleaseHandle.await
+  match secondOutcome with
+  | .ok response =>
+      Fx.emit s!"second-await status {response.status.code} body {describeBytes response.body}"
+  | .error failure =>
+      Fx.emit s!"second-await error {describeStreamOutcome (.error failure)}"
+  fxWrappedReleaseHandle.cancel
+  Fx.emit "after-cancel"
+
+/-- Wrapping a raw handle with `Pool.wrapReleaseOnce` composes in the fixture monad. After the
+first await completes, the release log records exactly one release; a second await and a cancel
+through the same wrapped handle run the cell's claim again and release nothing; the outcome the
+await returns is the wrapped handle's own terminal response. -/
+def poolStreamReleaseOnceCase : IO Bool :=
+  runCase "pool-stream-release-once" fun failures => do
+    let log := Fx.drive [fxReleaseOnceProgram] fxResolveRelease
+    let entries := log.toList
+    let releases := entries.filter fun entry => entry == "sibling release"
+    let claims := entries.filter fun entry => entry.contains "claimRelease"
+    let bodyText := describeBytes fxReleaseResponse.body
+    let firstAwait := fxEntry? log "first-await status"
+    let secondAwait := fxEntry? log "second-await status"
+    let firstResume := fxEntry? log "resume awaitStream 7"
+    let release := fxEntry? log "sibling release"
+    let rawCancel := fxEntry? log "raw-cancel 7"
+    match firstAwait, secondAwait, firstResume, release, rawCancel with
+    | some (firstAwaitAt, firstEntry), some (secondAwaitAt, secondEntry),
+        some (resumeAt, _), some (releaseAt, _), some (cancelAt, _) => do
+        let a ← failures.eq
+          "pool-stream-release-once: exactly one release is logged"
+          1 releases.length
+        let b ← failures.eq
+          "pool-stream-release-once: the first await claims the release, while the second await and cancel claim again without releasing"
+          ["claimRelease true", "claimRelease false", "claimRelease false"]
+          claims
+        let c ← failures.that
+          "pool-stream-release-once: release runs after the first await completes and before the wrapped await returns"
+          s!"drive log {reprStr log}"
+          (resumeAt < releaseAt && releaseAt < firstAwaitAt)
+        let d ← failures.that
+          "pool-stream-release-once: the released observation is the wrapped handle's own terminal outcome"
+          s!"first {reprStr firstEntry}, second {reprStr secondEntry}"
+          (firstEntry.contains "status 200" && firstEntry.contains bodyText
+            && secondEntry.contains "status 200" && secondEntry.contains bodyText)
+        let e ← failures.that
+          "pool-stream-release-once: the second await and cancel run the claim again"
+          s!"first await {firstAwaitAt}, second await {secondAwaitAt}, cancel {cancelAt}, log {reprStr log}"
+          (firstAwaitAt < secondAwaitAt && secondAwaitAt < cancelAt
+            && (fxIndicesOf log "claimRelease").length == 3)
+        pure (a && b && c && d && e)
+    | _, _, _, _, _ => do
+        failures.add
+          "pool-stream-release-once: the drive log records both awaits, the release and the cancel"
+          s!"drive log {reprStr log}"
+        pure false
+
 /-- Every session case. `SessionCheck.lean` runs this group alone, and `run` includes it. -/
 def sessionCases : IO Bool := do
   let mut ok := true
@@ -3647,6 +3947,8 @@ def sessionCases : IO Bool := do
   ok := (← poolStreamOpeningCancelFailureCase) && ok
   ok := (← sessionStreamReplayCancelFailureCase) && ok
   ok := (← sessionStreamRetrySignalCase) && ok
+  ok := (← sessionStreamDriverMonadCase) && ok
+  ok := (← poolStreamReleaseOnceCase) && ok
   let switchExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   ok := (← switchTakeoverCase switchExecutor) && ok
   pure ok
