@@ -40,6 +40,7 @@
 -/
 import TransportStd
 import Http.H2.Multiplexer
+import Http.H2Driver
 import Std.Async.Basic
 import Std.Async.TCP
 

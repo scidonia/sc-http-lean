@@ -1,12 +1,13 @@
 /-
-  The one-shot HTTP/2 exchange.
+  The pure one-shot HTTP/2 stream machine.
 
-  `exchange` drives stream 1 of one connection: the client preface and SETTINGS, the server's
-  SETTINGS and its acknowledgement, one GET request as a HEADERS frame with `END_STREAM`, and the
-  response HEADERS, DATA, and trailing HEADERS in wire order. It is the retained one-shot entry
-  point; the connection-owned `Http.H2.Multiplexer` adds multiple concurrent streams over one
-  carrier, while this file keeps the single-stream route and its byte-for-byte behavior. `Http.H2`
-  documents both routes and the limits this file implements.
+  `Reading` accumulates stream 1's response in frame order and `step` applies one validated frame
+  to it, returning the next state and any frames the driver must write: a SETTINGS
+  acknowledgement and a PING acknowledgement. The request field assembly, target and body
+  refusals, and response head and trailer parsing are pure too. The byte carrier, the preflight
+  validation and HPACK encoding, and the exchange loop that reads frames, applies `step`, writes
+  its control frames, and stops at `END_STREAM` or the frame bound live in `Http.H2Driver`.
+  `Http.H2` documents both routes and the limits this file implements.
 
   The request's four pseudo-header fields are `:method` from `Request.method`, `:scheme` from
   `Request.url.scheme` verbatim, `:authority` from `Http.Wire.requestAuthority`, and `:path` from
@@ -123,7 +124,7 @@ def validateRequestTarget (request : Http.Request) : Except ExchangeError Unit :
   | .ok _ => pure ()
 
 /-- Refuse a request this single-stream, no-body exchange cannot send, before writing anything. -/
-private def validateRequest (request : Http.Request) : Except ExchangeError Unit := do
+def validateRequest (request : Http.Request) : Except ExchangeError Unit := do
   refuseBody request "the one-stream exchange sends no request body"
   validateRequestTarget request
 
@@ -179,7 +180,7 @@ def parseTrailers (fields : Array Codec.Hpack.HeaderField) :
 
 /-- The state one response accumulates, in frame order. `table` is the serialized HPACK state
 that makes a later block's dynamic-table reference read an earlier block's insertion. -/
-private structure Reading where
+structure Reading where
   table : Codec.Hpack.DynamicTable := .empty
   head : Option (Http.Status × Array Http.Header) := none
   body : Array ByteArray := #[]
@@ -189,7 +190,7 @@ private structure Reading where
   pending : Option (UInt32 × Bool × ByteArray) := none
 
 /-- Decode one complete header block and apply it as the response head or the trailers. -/
-private def applyHeaderBlock (state : Reading) (block : ByteArray) (endStream : Bool) :
+def applyHeaderBlock (state : Reading) (block : ByteArray) (endStream : Bool) :
     Except ExchangeError Reading := do
   let decoded ←
     match Codec.Hpack.decodeHeaders (Codec.Bytes.Slice.ofByteArray block)
@@ -221,176 +222,108 @@ private def applyHeaderBlock (state : Reading) (block : ByteArray) (endStream : 
     | .ok trailers => pure { state with trailers, complete := true }
 
 /-- Handle one received frame when no fragmented header block is pending. A frame this exchange
-can ignore leaves the state unchanged; a refusal returns before anything else is read. -/
-private def stepFrame (carrier : Carrier) (state : Reading) (frame : Codec.Frame) :
-    IO (Except ExchangeError Reading) := do
+can ignore leaves the state unchanged; a refusal returns before anything else is read. Outbound
+control frames the driver must write are returned in order. -/
+private def stepFrame (state : Reading) (frame : Codec.Frame) :
+    Except ExchangeError (Reading × Array Codec.Frame) := do
   match frame.frameType with
   | .settings =>
     if Codec.Flags.has frame.flags Codec.Flags.ack then
-      pure (.ok state)
+      pure (state, #[])
     else
       match Codec.Settings.decode frame with
-      | .error error => pure (.error (.protocol (.malformedSettings error)))
+      | .error error => throw (.protocol (.malformedSettings error))
       | .ok settings =>
         match forbiddenSetting? settings with
-        | some error => pure (.error (.protocol error))
-        | none =>
-          match ← sendFrame carrier Codec.Settings.ackFrame Codec.defaultMaxFrameSize with
-          | .error error => pure (.error error)
-          | .ok () => pure (.ok state)
+        | some error => throw (.protocol error)
+        | none => pure (state, #[Codec.Settings.ackFrame])
   | .ping =>
     if Codec.Flags.has frame.flags Codec.Flags.ack then
-      pure (.ok state)
+      pure (state, #[])
     else if frame.payload.size != 8 then
-      pure (.error (.protocol (.invalidFramePayload .ping frame.payload.size)))
+      throw (.protocol (.invalidFramePayload .ping frame.payload.size))
     else
       let ack : Codec.Frame := ⟨.ping, Codec.Flags.ack, 0, frame.payload⟩
-      match ← sendFrame carrier ack Codec.defaultMaxFrameSize with
-      | .error error => pure (.error error)
-      | .ok () => pure (.ok state)
+      pure (state, #[ack])
   | .goAway =>
-    pure (.error (.protocol (goAwayRefusal frame)))
+    throw (.protocol (goAwayRefusal frame))
   | .rstStream =>
     if frame.streamId != streamId then
-      pure (.error (.protocol (.unexpectedFrame .rstStream frame.streamId)))
+      throw (.protocol (.unexpectedFrame .rstStream frame.streamId))
     else if frame.payload.size != 4 then
-      pure (.error (.protocol (.invalidFramePayload .rstStream frame.payload.size)))
+      throw (.protocol (.invalidFramePayload .rstStream frame.payload.size))
     else
-      pure (.error (.protocol (.reset (readUInt32 frame.payload 0))))
+      throw (.protocol (.reset (readUInt32 frame.payload 0)))
   | .headers =>
     if frame.streamId != streamId || state.pending.isSome || state.complete then
-      pure (.error (.protocol (.unexpectedFrame .headers frame.streamId)))
+      throw (.protocol (.unexpectedFrame .headers frame.streamId))
     else
       match Codec.applicationPayload? frame with
-      | .error error => pure (.error (.protocol (.malformedFrame error)))
+      | .error error => throw (.protocol (.malformedFrame error))
       | .ok block =>
         let endStream := Codec.Flags.has frame.flags Codec.Flags.endStream
         if Codec.Flags.has frame.flags Codec.Flags.endHeaders then
           match applyHeaderBlock state block endStream with
-          | .error error => pure (.error error)
-          | .ok next => pure (.ok next)
+          | .error error => throw error
+          | .ok next => pure (next, #[])
         else
-          pure (.ok { state with pending := some (streamId, endStream, block) })
+          pure ({ state with pending := some (streamId, endStream, block) }, #[])
   | .continuation =>
     if frame.streamId != streamId then
-      pure (.error (.protocol (.unexpectedFrame .continuation frame.streamId)))
+      throw (.protocol (.unexpectedFrame .continuation frame.streamId))
     else
       match state.pending with
-      | none => pure (.error (.protocol (.unexpectedContinuation frame.streamId)))
+      | none => throw (.protocol (.unexpectedContinuation frame.streamId))
       | some (pendingStream, endStream, block) =>
         if pendingStream != frame.streamId then
-          pure (.error (.protocol (.unexpectedContinuation frame.streamId)))
+          throw (.protocol (.unexpectedContinuation frame.streamId))
         else
           let block := block ++ frame.payload
           if Codec.Flags.has frame.flags Codec.Flags.endHeaders then
             let state := { state with pending := none }
             match applyHeaderBlock state block endStream with
-            | .error error => pure (.error error)
-            | .ok next => pure (.ok next)
+            | .error error => throw error
+            | .ok next => pure (next, #[])
           else
-            pure (.ok { state with pending := some (pendingStream, endStream, block) })
+            pure ({ state with pending := some (pendingStream, endStream, block) }, #[])
   | .data =>
     if frame.streamId != streamId || state.pending.isSome
         || state.head.isNone || state.complete then
-      pure (.error (.protocol (.unexpectedFrame .data frame.streamId)))
+      throw (.protocol (.unexpectedFrame .data frame.streamId))
     else
       match Codec.applicationPayload? frame with
-      | .error error => pure (.error (.protocol (.malformedFrame error)))
+      | .error error => throw (.protocol (.malformedFrame error))
       | .ok bytes =>
         let complete := Codec.Flags.has frame.flags Codec.Flags.endStream
-        pure (.ok { state with body := state.body.push bytes, complete })
+        pure ({ state with body := state.body.push bytes, complete }, #[])
   | .windowUpdate =>
     if frame.payload.size != 4 then
-      pure (.error (.protocol (.invalidFramePayload .windowUpdate frame.payload.size)))
+      throw (.protocol (.invalidFramePayload .windowUpdate frame.payload.size))
     else if frame.streamId == 0 || frame.streamId == streamId then
-      pure (.ok state)
+      pure (state, #[])
     else
-      pure (.error (.protocol (.unexpectedFrame .windowUpdate frame.streamId)))
+      throw (.protocol (.unexpectedFrame .windowUpdate frame.streamId))
   | .priority =>
     if frame.payload.size != 5 then
-      pure (.error (.protocol (.invalidFramePayload .priority frame.payload.size)))
+      throw (.protocol (.invalidFramePayload .priority frame.payload.size))
     else if frame.streamId == streamId then
-      pure (.ok state)
+      pure (state, #[])
     else
-      pure (.error (.protocol (.unexpectedFrame .priority frame.streamId)))
+      throw (.protocol (.unexpectedFrame .priority frame.streamId))
   | .pushPromise =>
-    pure (.error (.protocol (.unexpectedFrame .pushPromise frame.streamId)))
+    throw (.protocol (.unexpectedFrame .pushPromise frame.streamId))
   | .unknown _ =>
-    pure (.ok state)
+    pure (state, #[])
 
-/-- Handle one received frame and return the next state. While a fragmented header block is
-pending, only CONTINUATION may arrive (RFC 9113 §6.2): every other frame type, including one
-this exchange would otherwise ignore, is refused before it is processed. -/
-private def step (carrier : Carrier) (state : Reading) (frame : Codec.Frame) :
-    IO (Except ExchangeError Reading) := do
+/-- Handle one received frame and return the next state and the control frames the driver must
+write. While a fragmented header block is pending, only CONTINUATION may arrive (RFC 9113 §6.2):
+every other frame type, including one this exchange would otherwise ignore, is refused before it
+is processed. -/
+def step (state : Reading) (frame : Codec.Frame) :
+    Except ExchangeError (Reading × Array Codec.Frame) := do
   if state.pending.isSome && frame.frameType != .continuation then
-    pure (.error (.protocol (.unexpectedFrame frame.frameType frame.streamId)))
+    throw (.protocol (.unexpectedFrame frame.frameType frame.streamId))
   else
-    stepFrame carrier state frame
-
-/-- Read frames until stream 1 ends, then assemble the result. The bound is structural: every
-ignorable frame spends one unit, so a peer that sends only ignorable frames is refused instead
-of being read forever. -/
-private def readResponse (carrier : Carrier) :
-    IO (Except ExchangeError Result) := do
-  let rec go (state : Reading) (fuel : Nat) : IO (Except ExchangeError Result) := do
-    if state.complete then
-      match state.head with
-      | some (status, headers) =>
-        pure (.ok {
-          status
-          headers
-          body := concatByteArrays state.body
-          trailers := state.trailers })
-      | none => pure (.error (.protocol .missingStatus))
-    else if _hfuel : fuel = 0 then
-      pure (.error (.protocol (.tooManyFrames maxFramesPerExchange)))
-    else
-      match ← readFrame carrier Codec.defaultMaxFrameSize with
-      | .error error => pure (.error error)
-      | .ok frame =>
-        match ← step carrier state frame with
-        | .error error => pure (.error error)
-        | .ok next => go next (fuel - 1)
-  termination_by fuel
-  decreasing_by omega
-  go {} maxFramesPerExchange
-
-/-- Send one request over stream 1 of the caller's connection and read its response.
-
-The wire sequence is: the client preface and client SETTINGS; the server's SETTINGS, which is
-acknowledged; the request HEADERS with `END_HEADERS` and `END_STREAM`; then the response frames.
-A local preflight validation refusal happens before any setup write. A request header block
-larger than the server's advertised frame limit is refused after the preface and client SETTINGS
-have been sent and the server's initial SETTINGS has been acknowledged; no further bytes are
-written after that refusal. The carrier stays the caller's: this function neither closes it nor
-sends a GOAWAY or RST_STREAM; a peer's GOAWAY or RST_STREAM is reported as a typed error. -/
-def exchange (carrier : Carrier) (request : Http.Request) :
-    IO (Except ExchangeError Result) := do
-  match validateRequest request with
-  | .error error => pure (.error error)
-  | .ok () =>
-    let block :=
-      (Codec.Hpack.encodeHeaderList (requestFields request)
-        Codec.Hpack.DynamicTable.empty .withoutIndexing false).1
-    match ← sendPreface carrier with
-    | .error error => pure (.error error)
-    | .ok () =>
-      match ← readInitialSettings carrier with
-      | .error error => pure (.error error)
-      | .ok server =>
-        if block.size > server.maxFrameSize then
-          let detail :=
-            s!"the request header block is {block.size} octets, above the server's "
-              ++ s!"{server.maxFrameSize}-octet frame limit"
-          pure (.error (.unsupportedRequest detail))
-        else
-          let headers : Codec.Frame :=
-            ⟨.headers,
-              Codec.Flags.union Codec.Flags.endStream Codec.Flags.endHeaders,
-              streamId, block⟩
-          match ← sendFrame carrier headers server.maxFrameSize with
-          | .error error => pure (.error error)
-          | .ok () => readResponse carrier
+    stepFrame state frame
 
 end Http.H2
