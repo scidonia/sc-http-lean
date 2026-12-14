@@ -1,9 +1,10 @@
 /-
   The HTTP/2 driver: reading, writing and task topology for the HTTP/2 routes.
 
-  This slice holds the one-shot driver. `Carrier` is the byte-level boundary the caller supplies:
-  two effects over a connection it already owns and has already established — write these octets,
-  and read at most this many octets. Nothing here opens a socket, negotiates TLS or ALPN, or owns
+  This slice holds the one-shot driver. The caller's `Carrier`, declared in `Http.H2.Exchange` with
+  its two byte-level effects, is the boundary it supplies: two effects over a connection it
+  already owns and has already established — write these octets, and read at most this many
+  octets. Nothing here opens a socket, negotiates TLS or ALPN, or owns
   a runtime, so the same driver carries an h2c connection and an `https` connection whose `h2`
   protocol the caller negotiated. The request's `:scheme` is the request URL's scheme, unchanged;
   this module never infers a transport choice from it.
@@ -32,120 +33,6 @@ import Http.H2.Exchange
 import Http.H2.Stream
 
 namespace Http.H2
-
-/-- The caller's byte carrier: an already-established connection this exchange may use, and
-nothing else. `write` must write every octet of its argument or report `writeFailed`. `read n`
-returns at most `n` octets; fewer is ordinary, and the next call continues where it stopped. An
-empty result means the connection closed. -/
-structure Carrier where
-  /-- Write every octet of `bytes`, or report why not. -/
-  write : ByteArray → IO (Except TransportError Unit)
-  /-- Read at most `count` octets, or report why not. -/
-  read : Nat → IO (Except TransportError ByteArray)
-
-/-- Write every octet, mapping the carrier's typed failure. -/
-def sendBytes (carrier : Carrier) (bytes : ByteArray) :
-    IO (Except ExchangeError Unit) := do
-  match ← carrier.write bytes with
-  | .error error => pure (.error (.transport error))
-  | .ok () => pure (.ok ())
-
-/-- Read exactly `count` octets. A short read is ordinary and is continued; an empty read before
-the count is reached is a closed connection. A carrier that returns more than it was asked for
-is refused rather than silently truncated, because its contract is then not the one this
-exchange relies on. -/
-def readExact (carrier : Carrier) (count : Nat) :
-    IO (Except ExchangeError ByteArray) := do
-  let rec go (chunks : Array ByteArray) (remaining : Nat) :
-      IO (Except ExchangeError ByteArray) :=
-    if remaining == 0 then
-      pure (.ok (concatByteArrays chunks))
-    else do
-      match ← carrier.read remaining with
-      | .error error => pure (.error (.transport error))
-      | .ok chunk =>
-        if _hzero : chunk.size = 0 then
-          pure (.error (.transport .closed))
-        else if _hover : chunk.size > remaining then
-          pure (.error (.transport (.readFailed
-            s!"the carrier returned {chunk.size} octets for a {remaining}-octet read")))
-        else
-          go (chunks.push chunk) (remaining - chunk.size)
-  termination_by remaining
-  decreasing_by omega
-  go #[] count
-
-/-- Read the nine header octets, then the payload the header announces, and validate the frame
-against `maxFrameSize` before its payload is consumed. -/
-def readFrame (carrier : Carrier) (maxFrameSize : Nat) :
-    IO (Except ExchangeError Codec.Frame) := do
-  match ← readExact carrier 9 with
-  | .error error => pure (.error error)
-  | .ok headerBytes =>
-    match Codec.decodeHeader headerBytes with
-    | .error error => pure (.error (.protocol (.malformedFrame error)))
-    | .ok header =>
-      if header.length > maxFrameSize then
-        pure (.error (.protocol
-          (.malformedFrame (.frameTooLarge header.length maxFrameSize))))
-      else
-        match ← readExact carrier header.length with
-        | .error error => pure (.error error)
-        | .ok payload =>
-          let frame : Codec.Frame :=
-            ⟨header.frameType, header.flags, header.streamId, payload⟩
-          match validateFrame frame with
-          | .error error => pure (.error (.protocol error))
-          | .ok () => pure (.ok frame)
-
-/-- Encode one frame at the given maximum payload size and write it. A frame this exchange
-cannot construct is reported as an unsupported request: every such frame is built from the
-caller's request header block, whose size is checked before this call. -/
-def sendFrame (carrier : Carrier) (frame : Codec.Frame) (maxFrameSize : Nat) :
-    IO (Except ExchangeError Unit) := do
-  match Codec.encode frame maxFrameSize with
-  | .error error => pure (.error (.unsupportedRequest
-      s!"the exchange could not frame its own bytes: {reprStr error}"))
-  | .ok bytes => sendBytes carrier bytes
-
-/-- Write the connection preface and the client SETTINGS frame. -/
-def sendPreface (carrier : Carrier) : IO (Except ExchangeError Unit) := do
-  match Codec.Settings.frame clientSettings with
-  | .error error => pure (.error (.protocol (.malformedSettings error)))
-  | .ok settingsFrame =>
-    match Codec.encode settingsFrame with
-    | .error error => pure (.error (.protocol (.malformedFrame error)))
-    | .ok settingsBytes =>
-      sendBytes carrier (connectionPreface ++ settingsBytes)
-
-/-- Read the server's connection preface, which must be a SETTINGS frame that is not an
-acknowledgement, and acknowledge it. A SETTINGS acknowledgement in that position is refused:
-the server's own SETTINGS must be its first frame. -/
-def readInitialSettings (carrier : Carrier) :
-    IO (Except ExchangeError ServerSettings) := do
-  match ← readFrame carrier Codec.defaultMaxFrameSize with
-  | .error error => pure (.error error)
-  | .ok frame =>
-    if frame.frameType == .goAway then
-      pure (.error (.protocol (goAwayRefusal frame)))
-    else if frame.frameType != .settings then
-      pure (.error (.protocol (.unexpectedFrame frame.frameType frame.streamId)))
-    else if Codec.Flags.has frame.flags Codec.Flags.ack then
-      pure (.error (.protocol .unexpectedSettingsAck))
-    else
-      match Codec.Settings.decode frame with
-      | .error error => pure (.error (.protocol (.malformedSettings error)))
-      | .ok settings =>
-        match forbiddenSetting? settings with
-        | some error => pure (.error (.protocol error))
-        | none =>
-          match ← sendFrame carrier Codec.Settings.ackFrame Codec.defaultMaxFrameSize with
-          | .error error => pure (.error error)
-          | .ok () =>
-            pure (.ok
-              { maxFrameSize := maxFrameSizeOf settings
-                initialWindowSize := initialWindowSizeOf settings
-                maxConcurrentStreams := maxConcurrentStreamsOf settings })
 
 /-- Read frames until stream 1 ends, then assemble the result. The bound is structural: every
 ignorable frame spends one unit, so a peer that sends only ignorable frames is refused instead

@@ -1,12 +1,12 @@
 /-
-  The pure HTTP/2 protocol values: the client preface and SETTINGS parameters, the server limit
-  accessors, and frame validation.
+  The HTTP/2 protocol work over the caller's `Carrier`: the client preface, the SETTINGS exchange,
+  and frame reads and writes.
 
-  These functions are stateless protocol utilities over frame and byte values, not a connection
-  object. `Stream` states the one-shot machine over them, and `Multiplexer` owns the connection-
-  level coordination over them. The `Carrier` operations that read and write frames on an
-  established connection live in `Http.H2Driver`. Because the helpers keep no state of their own,
-  a caller that already established an h2c or an `https` connection sees the same values.
+  These functions are stateless frame utilities, not a connection object. `Stream` drives one
+  stream through them, and `Multiplexer` owns the connection-level coordination — its single
+  reader, its serialized writer and its per-stream state — over the same helpers. Because the
+  helpers keep no state of their own, a caller that already established an h2c or an `https`
+  connection sees the same functions.
 
   The client sends the 24-octet connection preface followed by its SETTINGS, and nothing else,
   before it reads the server's SETTINGS. Its SETTINGS carries only `ENABLE_PUSH: 0`, because
@@ -58,6 +58,38 @@ def concatByteArrays (chunks : Array ByteArray) : ByteArray :=
     for chunk in chunks do
       out := out ++ chunk
     return out
+
+/-- Write every octet, mapping the carrier's typed failure. -/
+def sendBytes (carrier : Carrier) (bytes : ByteArray) :
+    IO (Except ExchangeError Unit) := do
+  match ← carrier.write bytes with
+  | .error error => pure (.error (.transport error))
+  | .ok () => pure (.ok ())
+
+/-- Read exactly `count` octets. A short read is ordinary and is continued; an empty read before
+the count is reached is a closed connection. A carrier that returns more than it was asked for
+is refused rather than silently truncated, because its contract is then not the one this
+exchange relies on. -/
+def readExact (carrier : Carrier) (count : Nat) :
+    IO (Except ExchangeError ByteArray) := do
+  let rec go (chunks : Array ByteArray) (remaining : Nat) :
+      IO (Except ExchangeError ByteArray) :=
+    if remaining == 0 then
+      pure (.ok (concatByteArrays chunks))
+    else do
+      match ← carrier.read remaining with
+      | .error error => pure (.error (.transport error))
+      | .ok chunk =>
+        if _hzero : chunk.size = 0 then
+          pure (.error (.transport .closed))
+        else if _hover : chunk.size > remaining then
+          pure (.error (.transport (.readFailed
+            s!"the carrier returned {chunk.size} octets for a {remaining}-octet read")))
+        else
+          go (chunks.push chunk) (remaining - chunk.size)
+  termination_by remaining
+  decreasing_by omega
+  go #[] count
 
 /-- A SETTINGS parameter a server must not send (RFC 9113 §6.5.2): a server cannot ask its
 client to accept pushes. -/
@@ -121,4 +153,77 @@ def validateFrame (frame : Codec.Frame) : Except ProtocolError Unit := do
   | .error error => throw (.malformedFrame error)
   | .ok _ => pure ()
 
+/-- Read the nine header octets, then the payload the header announces, and validate the frame
+against `maxFrameSize` before its payload is consumed. -/
+def readFrame (carrier : Carrier) (maxFrameSize : Nat) :
+    IO (Except ExchangeError Codec.Frame) := do
+  match ← readExact carrier 9 with
+  | .error error => pure (.error error)
+  | .ok headerBytes =>
+    match Codec.decodeHeader headerBytes with
+    | .error error => pure (.error (.protocol (.malformedFrame error)))
+    | .ok header =>
+      if header.length > maxFrameSize then
+        pure (.error (.protocol
+          (.malformedFrame (.frameTooLarge header.length maxFrameSize))))
+      else
+        match ← readExact carrier header.length with
+        | .error error => pure (.error error)
+        | .ok payload =>
+          let frame : Codec.Frame :=
+            ⟨header.frameType, header.flags, header.streamId, payload⟩
+          match validateFrame frame with
+          | .error error => pure (.error (.protocol error))
+          | .ok () => pure (.ok frame)
+
+/-- Encode one frame at the given maximum payload size and write it. A frame this exchange
+cannot construct is reported as an unsupported request: every such frame is built from the
+caller's request header block, whose size is checked before this call. -/
+def sendFrame (carrier : Carrier) (frame : Codec.Frame) (maxFrameSize : Nat) :
+    IO (Except ExchangeError Unit) := do
+  match Codec.encode frame maxFrameSize with
+  | .error error => pure (.error (.unsupportedRequest
+      s!"the exchange could not frame its own bytes: {reprStr error}"))
+  | .ok bytes => sendBytes carrier bytes
+
+/-- Write the connection preface and the client SETTINGS frame. -/
+def sendPreface (carrier : Carrier) : IO (Except ExchangeError Unit) := do
+  match Codec.Settings.frame clientSettings with
+  | .error error => pure (.error (.protocol (.malformedSettings error)))
+  | .ok settingsFrame =>
+    match Codec.encode settingsFrame with
+    | .error error => pure (.error (.protocol (.malformedFrame error)))
+    | .ok settingsBytes =>
+      sendBytes carrier (connectionPreface ++ settingsBytes)
+
+/-- Read the server's connection preface, which must be a SETTINGS frame that is not an
+acknowledgement, and acknowledge it. A SETTINGS acknowledgement in that position is refused:
+the server's own SETTINGS must be its first frame. -/
+def readInitialSettings (carrier : Carrier) :
+    IO (Except ExchangeError ServerSettings) := do
+  match ← readFrame carrier Codec.defaultMaxFrameSize with
+  | .error error => pure (.error error)
+  | .ok frame =>
+    if frame.frameType == .goAway then
+      pure (.error (.protocol (goAwayRefusal frame)))
+    else if frame.frameType != .settings then
+      pure (.error (.protocol (.unexpectedFrame frame.frameType frame.streamId)))
+    else if Codec.Flags.has frame.flags Codec.Flags.ack then
+      pure (.error (.protocol .unexpectedSettingsAck))
+    else
+      match Codec.Settings.decode frame with
+      | .error error => pure (.error (.protocol (.malformedSettings error)))
+      | .ok settings =>
+        match forbiddenSetting? settings with
+        | some error => pure (.error (.protocol error))
+        | none =>
+          match ← sendFrame carrier Codec.Settings.ackFrame Codec.defaultMaxFrameSize with
+          | .error error => pure (.error error)
+          | .ok () =>
+            pure (.ok
+              { maxFrameSize := maxFrameSizeOf settings
+                initialWindowSize := initialWindowSizeOf settings
+                maxConcurrentStreams := maxConcurrentStreamsOf settings })
+
 end Http.H2
+

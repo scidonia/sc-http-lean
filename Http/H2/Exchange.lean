@@ -2,8 +2,9 @@
   The public values of the HTTP/2 exchange and the protocols it reports.
 
   `TransportError`, `ProtocolError`, `ExchangeError` and `Result` are pure values shared by the
-  one-shot route and the connection-level multiplexer route. The byte carrier the caller supplies
-  and the IO loop that drives a connection over it live in `Http.H2Driver`.
+  one-shot route and the connection-level multiplexer route. `Carrier` is the caller's
+  byte-level boundary: its two fields are the two effects over an already-established connection.
+  The IO loop that drives a connection over it lives in `Http.H2Driver`.
 
   `Result` keeps the trailing header block as `trailers`, because `Http.Response` has no trailer
   field. The one-shot exchange reads the response to `END_STREAM` on stream 1; it sends no
@@ -26,6 +27,16 @@ inductive TransportError where
   /-- The connection ended before the exchange did. -/
   | closed
   deriving Repr, BEq, DecidableEq
+
+/-- The caller's byte carrier: an already-established connection this exchange may use, and
+nothing else. `write` must write every octet of its argument or report `writeFailed`. `read n`
+returns at most `n` octets; fewer is ordinary, and the next call continues where it stopped. An
+empty result means the connection closed. -/
+structure Carrier where
+  /-- Write every octet of `bytes`, or report why not. -/
+  write : ByteArray → IO (Except TransportError Unit)
+  /-- Read at most `count` octets, or report why not. -/
+  read : Nat → IO (Except TransportError ByteArray)
 
 /-- A peer's HTTP/2 protocol refusal on the one driven stream. Each variant is a distinct
 refusal, so a caller can tell a malformed frame from a SETTINGS violation, a reset, a GOAWAY, or
