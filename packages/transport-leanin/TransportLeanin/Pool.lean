@@ -236,9 +236,10 @@ owner-sensitive program never runs from a root a thief could take.
 The failure boundary is the item, not the root step. A `Task.Item` action is the only execution boundary the
 runtime offers, and a later step of a computation can throw from `Item.fireWith` without ever reaching the
 completion continuation, so every pushed step is wrapped here: a root's first step, a resumed step, a
-continuation delivered from another thread, and one delivered through an owner wake. The local route,
-`resumeShared`, and owner-wake route all send guarded items through `pushPinnedRaw` to worker 0; a thief
-cannot run one of this call's steps on another worker. A thrown `IO.Error` that wins the first-outcome
+continuation delivered from another thread, and one delivered through an owner wake. The local route
+and `resumeShared` send guarded items through `pushPinnedRaw` to worker 0, and the owner-wake route sends
+them through `tryPushPinnedRaw` to worker 0; a thief cannot run one of this call's steps on another
+worker. A thrown `IO.Error` that wins the first-outcome
 publication sets the call's token as it is published; every guarded step reads that token at fire time, so the
 call's remaining queued steps are skipped, including a spawned child's step whose own token the runtime leaves
 alone. A failure that loses to an already-published outcome changes nothing, so a late error cannot cancel work
