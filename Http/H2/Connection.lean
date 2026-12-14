@@ -8,12 +8,12 @@
 
   The client sends the 24-octet connection preface followed by its SETTINGS, and nothing else,
   before it reads the server's SETTINGS. Its SETTINGS carries only `ENABLE_PUSH: 0`, because
-  this exchange cannot accept a pushed stream and because RFC 9113 §6.5.2 lets a client forbid
+  neither route can accept a pushed stream and because RFC 9113 §6.5.2 lets a client forbid
   push. Every server SETTINGS acknowledgement is written; a later SETTINGS frame is acknowledged
-  too. The server's initial `SETTINGS_MAX_FRAME_SIZE` governs the request HEADERS frame, the only
-  frame this exchange sends whose size is not fixed; a received frame is checked against this
-  exchange's own advertised limit, the protocol default of 16,384 octets, because that is the
-  value the client's SETTINGS leaves in force.
+  too. The server's initial `SETTINGS_MAX_FRAME_SIZE` bounds what the client may send and governs
+  request HEADERS and DATA framing; a received frame is checked against the client's own
+  advertised limit, the protocol default of 16,384 octets, because that is the value the client's
+  SETTINGS leaves in force.
 -/
 import Http.H2.Exchange
 
@@ -32,7 +32,7 @@ def clientSettings : Array Codec.Settings.Setting :=
 a peer's `INITIAL_WINDOW_SIZE` overrides. -/
 def defaultInitialWindowSize : Nat := 65535
 
-/-- The limits the server's SETTINGS frame sets for what this exchange may send. The one-shot
+/-- The limits the server's SETTINGS frame sets for what this client may send. The one-shot
 exchange uses only `MAX_FRAME_SIZE`, because its single request is one HEADERS block and it
 applies no flow control of its own; the multiplexer also uses `INITIAL_WINDOW_SIZE` to seed each
 stream's send window and `MAX_CONCURRENT_STREAMS` to decide how many streams it may have open.
@@ -120,4 +120,3 @@ def validateFrame (frame : Codec.Frame) : Except ProtocolError Unit := do
   | .ok _ => pure ()
 
 end Http.H2
-

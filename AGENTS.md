@@ -117,6 +117,12 @@ zero.
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/h2/InitialWindowOverflowContract.lean
   ```
+- The HTTP/2 protocol core is pure: `Http/H2.lean` and every module under `Http/H2/` hold only
+  pure state, events, actions and step functions, and the facade `Http.H2` imports no driver
+  module. `Http/H2Driver.lean` holds the effectful side: the caller-supplied `Carrier`, the frame
+  read/write helpers, the one-shot `Http.H2.exchange` loop over the pure `Http.H2.Stream.step`,
+  and the multiplexer's reading, serialized writing, task topology and per-stream completion
+  cells. `import Http.H2` stays effect-free.
 - The `http-contract` executable declared in the root `lakefile.lean` (root module `Main`,
   `srcDir := "tests/suite"`) is not the suite entry point: the root package does not depend on
   the adapter packages, so that target cannot link them. The suite is the `http-suite` executable
@@ -347,6 +353,23 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash tests/interop/http1/run.sh
   ```
 
+- HTTP/2 import closure and pure-core gate. The check resolves every module under `Http/`
+  compiler-side and reads the resolved environment: the library's transitive closure must
+  contain no `LeanIn` or `Std.Async` module, and every declaration whose declaring module is
+  `Http.H2` or `Http.H2.*` must reference no effectful constant in its declared type, value or
+  constructor field types. The effectful families are `IO`, `BaseIO`, `EIO`, `ST`, `Task`,
+  `Std.Mutex`/`Std.Sync.Mutex`, `Std.Condvar`/`Std.Sync.Condvar`, `Std.Async` and `LeanIn`,
+  matched by exact name or name prefix; `Http.H2Driver` is outside the scanned family by name.
+  The detector is shown to fire first on `Http.Session`, naming `Http.Session.Session.run` and
+  the `Http.Session.Transport` structure among its offenders, before the `Http.H2` family is
+  asserted clean. This proves declaration-level purity of the HTTP/2 core and the
+  no-`LeanIn`/no-`Std.Async` closure, not behavior: it executes no route, does not inspect the
+  driver's topology, and cannot observe an effect reached through a constant outside the listed
+  families or through a non-`Http.H2` helper beyond the library's closure constraint. Run from
+  the repository root after the library is built:
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+  ```
 - HTTP/2 interop against nghttpd. The suite starts one h2c and one TLS nghttpd instance on
   dynamically allocated `127.0.0.1` ports with a temporary document root and logs, both with
   `--echo-upload` and `--window-bits=8`. Each run generates its own CA and `localhost` server

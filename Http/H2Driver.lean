@@ -16,12 +16,12 @@
 
   The client sends the 24-octet connection preface followed by its SETTINGS, and nothing else,
   before it reads the server's SETTINGS. Its SETTINGS carries only `ENABLE_PUSH: 0`, because
-  this exchange cannot accept a pushed stream and because RFC 9113 §6.5.2 lets a client forbid
+  this client cannot accept a pushed stream and because RFC 9113 §6.5.2 lets a client forbid
   push. Every server SETTINGS acknowledgement is written; a later SETTINGS frame is acknowledged
-  too. The server's initial `SETTINGS_MAX_FRAME_SIZE` governs the request HEADERS frame, the only
-  frame this exchange sends whose size is not fixed; a received frame is checked against this
-  exchange's own advertised limit, the protocol default of 16,384 octets, because that is the
-  value the client's SETTINGS leaves in force.
+  too. The server's initial `SETTINGS_MAX_FRAME_SIZE` bounds what the client may send and governs
+  request HEADERS and DATA framing; a received frame is checked against the client's own
+  advertised limit, the protocol default of 16,384 octets, because that is the value the client's
+  SETTINGS leaves in force.
 
   `exchange` drives the pure one-shot machine in `Http.H2.Stream`: it reads a frame, applies
   `step`, writes any control frames the step returns, and stops at `END_STREAM` or the frame
@@ -30,18 +30,20 @@
   The multiplexer driver owns one reader task and one serialized writer over the pure connection
   core in `Http.H2.Multiplexer`. The reader is a single task that reads frames in wire order,
   feeds them to `step`, performs the returned actions, and routes each stream's outcome to the
-  completion cell keyed by its stream identifier. Writes happen under the state lock, so request
-  HEADERS, RST_STREAM and control frames are serialized and never interleave on the wire. Each
-  handle owns one completion cell: `await` reads that cell directly and keeps working after the
-  connection removes the stream's routing. A source-backed body task parks on the connection's
-  condition variable until its stream is admitted, pulls the source outside the state lock with
-  one lookahead piece to label the last piece, and feeds each piece as an event; the pure core
-  owns all flow control, framing, credit choice, END_STREAM placement and declared-length
-  accounting. After every processed event the driver notifies the condition variable. On a step
-  or action failure it applies `failAll`, publishes every failed token's outcome before
-  installing the closed state, writes nothing further, and stops the reader. The deadline
-  signal is a value the caller delivers to one handle; it is not a timer and does not interrupt
-  an already-blocked `Carrier.read`.
+  completion cell keyed by its stream identifier. A step's published outcomes are delivered to
+  their completion cells before the next state is installed, and each completion cell receives at
+  most one terminal outcome. Writes happen under the state lock, so request HEADERS, RST_STREAM
+  and control frames are serialized and never interleave on the wire. Each handle owns one
+  completion cell: `await` reads that cell directly and keeps working after the connection
+  removes the stream's routing. A source-backed body task parks on the connection's condition
+  variable until its stream is admitted, pulls the source outside the state lock with one
+  lookahead piece to label the last piece, and feeds each piece as an event; the pure core owns
+  all flow control, framing, credit choice, END_STREAM placement and declared-length accounting.
+  After every processed event the driver notifies the condition variable. On a step or action
+  failure it applies `failAll`, publishes every failed token's outcome before installing the
+  closed state, writes nothing further, and stops the reader. The deadline signal is a value the
+  caller delivers to one handle; it is not a timer and does not interrupt an already-blocked
+  `Carrier.read`.
 -/
 import Std.Sync.Mutex
 import Http.H2.Connection

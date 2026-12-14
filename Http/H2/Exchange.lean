@@ -2,8 +2,9 @@
   The public values of the HTTP/2 exchange and the protocols it reports.
 
   `TransportError`, `ProtocolError`, `ExchangeError` and `Result` are pure values shared by the
-  one-shot route and the connection-level multiplexer route. The caller's byte-level `Carrier`
-  and the IO loops that drive a connection over it live in `Http.H2Driver`.
+  one-shot route and the connection-level multiplexer route. The pure one-shot machine lives in
+  `Http.H2.Stream` and the pure connection core in `Http.H2.Multiplexer`; the caller's byte-level
+  `Carrier`, its IO helpers, and the loops that drive a connection over it live in `Http.H2Driver`.
 
   `Result` keeps the trailing header block as `trailers`, because `Http.Response` has no trailer
   field. The one-shot exchange reads the response to `END_STREAM` on stream 1; it sends no
@@ -27,7 +28,7 @@ inductive TransportError where
   | closed
   deriving Repr, BEq, DecidableEq
 
-/-- A peer's HTTP/2 protocol refusal on the one driven stream. Each variant is a distinct
+/-- A peer's HTTP/2 protocol refusal on a driven stream or connection. Each variant is a distinct
 refusal, so a caller can tell a malformed frame from a SETTINGS violation, a reset, a GOAWAY, or
 an unexpected frame without inspecting text. -/
 inductive ProtocolError where
@@ -69,10 +70,10 @@ inductive ProtocolError where
   | goAway (errorCode : UInt32) (lastStreamId : UInt32)
   deriving Repr, BEq
 
-/-- Why the one-stream exchange did not return a response. The three peer families stay
-distinct: `protocol` is the peer's HTTP/2 behavior, `hpack` is its compressed header block, and
-`transport` is the connection the caller supplied. `unsupportedRequest` is the caller's request,
-refused before anything is written. -/
+/-- Why an HTTP/2 exchange did not return a response, or a multiplexed submission was refused.
+The three peer families stay distinct: `protocol` is the peer's HTTP/2 behavior, `hpack` is its
+compressed header block, and `transport` is the connection the caller supplied.
+`unsupportedRequest` is the caller's request, refused before anything is written. -/
 inductive ExchangeError where
   /-- The caller's carrier could not carry the exchange. -/
   | transport (error : TransportError)
@@ -80,11 +81,11 @@ inductive ExchangeError where
   | protocol (error : ProtocolError)
   /-- The peer's header block is not readable HPACK. -/
   | hpack (error : Codec.Hpack.HpackError)
-  /-- This one-stream route cannot send the caller's request, for the stated reason. -/
+  /-- This route cannot send the caller's request, for the stated reason. -/
   | unsupportedRequest (detail : String)
   deriving Repr, BEq
 
-/-- A completed one-stream response. `trailers` holds the trailing HEADERS block's regular
+/-- A completed response. `trailers` holds the trailing HEADERS block's regular
 fields, in the order the peer sent them; it is empty when the response carried no trailers.
 Header names and values are `Http.Header`'s one-character-per-octet carriers, so a raw obs-text
 field octet is preserved as that octet rather than decoded as UTF-8. -/

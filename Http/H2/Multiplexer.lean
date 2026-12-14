@@ -102,9 +102,9 @@ def toExchangeError : StreamError → ExchangeError
 end StreamError
 
 /-- The number of frames one response on one multiplexed stream may occupy. The bound exists so a
-peer that only sends frames for a live stream cannot keep the reader accumulating without end.
-Each received frame is read with `Codec.defaultMaxFrameSize`, so the frame count and that
-per-frame limit together bound one response's buffered frame payload. -/
+peer that only sends frames for a live stream cannot keep the connection core accumulating
+without end. Each received frame is read with `Codec.defaultMaxFrameSize`, so the frame count and
+that per-frame limit together bound one response's buffered frame payload. -/
 def maxFramesPerStreamResponse : Nat := 1024
 
 /-- The number of header frames the connection may decode and discard for streams it has already
@@ -179,12 +179,12 @@ private structure StreamReading where
   sendWindow : Int := 0
   /-- This stream's remaining receive credit for response DATA. It starts at the protocol
   default, because this client advertises no `INITIAL_WINDOW_SIZE`, and is restored as the
-  reader consumes each DATA frame's wire payload. -/
+  core consumes each DATA frame's wire payload. -/
   receiveWindow : Nat := defaultInitialWindowSize
   /-- The request body bytes still to be framed, if the request carries a body. -/
   upload : Option Upload := none
 
-/-- One fragmented header block the reader is assembling. Its fragments are kept in wire order and
+/-- One fragmented header block the core is assembling. Its fragments are kept in wire order and
 joined once when the block ends, so a long block does not copy its accumulated prefix for every
 CONTINUATION. `frames` is the number of frames the block has occupied, carried here so the bound
 still applies after a local cancel removes the stream's active routing. -/
@@ -236,10 +236,10 @@ structure State where
   default and only `WINDOW_UPDATE` frames on stream 0 change it. -/
   private connectionSendWindow : Int := Int.ofNat defaultInitialWindowSize
   /-- The connection-wide remaining receive credit for response DATA across every stream. It
-  starts at the protocol default and is restored as the reader consumes each DATA frame's wire
+  starts at the protocol default and is restored as the core consumes each DATA frame's wire
   payload. -/
   private connectionReceiveWindow : Nat := defaultInitialWindowSize
-  /-- The one HPACK dynamic table the reader threads across every header block. -/
+  /-- The one HPACK dynamic table the core threads across every header block. -/
   private table : Codec.Hpack.DynamicTable := .empty
   /-- An open fragmented header block: its stream, whether it ends the stream, and its fragments. -/
   private pending : Option PendingHeaderBlock := none
@@ -506,18 +506,18 @@ private def countPendingFrame (state : State) (pending : PendingHeaderBlock) :
       else
         pure (state, { pending with frames := pending.frames + 1 })
 
-/-- The transition one received frame calls for: the next state, the control frames the writer
+/-- The transition one received frame calls for: the next state, the control frames the driver
 must emit, and the terminal outcomes to publish before the state is installed. -/
 private structure FrameResult where
   /-- The connection state after the frame. -/
   state : State
-  /-- The control frames the writer must emit. -/
+  /-- The control frames the driver must emit. -/
   outbound : Array Codec.Frame := #[]
   /-- The terminal outcomes to publish before installing `state`. -/
   retired : Array (UInt32 × Except StreamError Result) := #[]
 
 /-- Handle one received frame when no fragmented header block is pending, returning the next state,
-the control frames the writer must emit, and any stream outcomes to publish first. A frame this
+the control frames the driver must emit, and any stream outcomes to publish first. A frame this
 route can ignore leaves the state unchanged. -/
 private def stepFrame (state : State) (frame : Codec.Frame) :
     Except StreamError FrameResult := do
@@ -669,7 +669,7 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
       if retiredStream state frame.streamId then
         -- A DATA frame the peer sent before it observed the stream's end. The stream already has
         -- its outcome, but the frame still spent connection receive credit the peer is waiting
-        -- on; the reader consumes it and returns that credit with a connection WINDOW_UPDATE,
+        -- on; the core consumes it and returns that credit with a connection WINDOW_UPDATE,
         -- so a late frame cannot strand the connection window.
         if wire > state.connectionReceiveWindow then
           throw (.protocol (.flowControl
@@ -699,7 +699,7 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
             throw (.protocol (.flowControl
               "a DATA frame exceeded the stream receive window"))
           else
-            -- The reader consumes this frame's application octets into the stream's buffered
+            -- The core consumes this frame's application octets into the stream's buffered
             -- body in this same step, so the receive credit the frame charged is returned at
             -- once by the WINDOW_UPDATE frames emitted below.
             let connectionWindow :=

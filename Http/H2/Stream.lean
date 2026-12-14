@@ -3,9 +3,11 @@
 
   `Reading` accumulates stream 1's response in frame order and `step` applies one validated frame
   to it, returning the next state and any frames the driver must write: a SETTINGS
-  acknowledgement and a PING acknowledgement. The byte carrier and the exchange loop that reads
-  and writes over it live in `Http.H2Driver`. `Http.H2` documents both routes and the limits this
-  file implements.
+  acknowledgement and a PING acknowledgement. The request field assembly, target and body
+  refusals, and response head and trailer parsing are pure too. The byte carrier, the preflight
+  validation and HPACK encoding, and the exchange loop that reads frames, applies `step`, writes
+  its control frames, and stops at `END_STREAM` or the frame bound live in `Http.H2Driver`.
+  `Http.H2` documents both routes and the limits this file implements.
 
   The request's four pseudo-header fields are `:method` from `Request.method`, `:scheme` from
   `Request.url.scheme` verbatim, `:authority` from `Http.Wire.requestAuthority`, and `:path` from
