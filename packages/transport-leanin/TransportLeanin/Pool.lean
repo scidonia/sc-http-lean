@@ -343,10 +343,14 @@ private def guard (call : SharedCall β) (item : LeanIn.Task.Item) : LeanIn.Task
 /-- The context a dispatched call's steps run under. Every scheduling route ignores its supplied firing index
 and pins guarded items to worker 0, including local resumes, shared deliveries and owner wakes. No item can
 be stolen onto another executor worker. The context names the lane its items really fire on — worker 0's
-settlement capability and the runtime's worker-identity lookup — so a connection-level settlement on the
-ordinary client (a send or close that parks on the connection's carrier loop) resolves against that lane
-instead of being refused for want of a capability. The pinned client reads none of it: its carrier operations
-ride the pinned cell, and its owner identity is recorded by the connect that opened it. -/
+settlement capability and the runtime's worker-identity lookup — so a connection-level settlement (a send or
+close that parks on the connection's carrier loop) resolves against that lane instead of being refused for
+want of a capability. Both parameters are what the pinned connect's own capture reads as well:
+`PinnedClient.connect` captures the context's owner-stop capability and refuses without one, and it records
+the connecting lane from the context's current firing identity, which the identity lookup must name for this
+context's executor and worker. The shared route's pinned-carrier connect was therefore defective before this
+change — under it a pinned carrier could not connect at all — and this context is what repairs it; a pinned
+carrier's later operations still ride the pinned cell, which reads neither parameter. -/
 private def context {cap : Nat} (call : SharedCall β) (executor : LeanIn.Runtime.Executor cap) :
     LeanIn.Task.Ctx :=
   LeanIn.Task.Ctx.at call.cancel
