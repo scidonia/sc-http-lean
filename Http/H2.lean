@@ -51,6 +51,20 @@
   declared-length accounting. `failAll` is the connection-level refusal transition: every active
   and queued stream fails with the same error and the connection closes.
 
+  The pure server-side core in `Http.H2.Server` carries the protocol logic a server route drives
+  over one connection. Its handshake decisions validate the client connection preface and initial
+  SETTINGS frame and build the server's SETTINGS answer, which advertises `MAX_FRAME_SIZE`,
+  `INITIAL_WINDOW_SIZE`, and `MAX_CONCURRENT_STREAMS` when configured and never `ENABLE_PUSH`. Its
+  `State`, `Event`, `Action`, deterministic `step` and `failAll` own inbound HEADERS and
+  CONTINUATION assembly with the connection-wide HPACK dynamic table, request-head decoding of
+  `:method`, `:scheme`, `:authority` and `:path`, request DATA delivery with a cumulative stream
+  offset per body piece, receive-side flow control whose stream and connection `WINDOW_UPDATE`
+  credit stays withheld in state until the driver reports handler consumption, response HEADERS
+  and DATA sending under the peer's send windows and frame-size limit, RST_STREAM, PING, SETTINGS
+  acknowledgement tracking, GOAWAY and connection-level failure, and one terminal outcome per
+  active stream. Like the client core, it is pure and effect-free, and this facade still imports
+  no driver module.
+
   The driver in `Http.H2Driver` supplies the byte-level `Carrier` and the IO topology around that
   pure core. It sends the same preface and SETTINGS handshake once, then owns one reader task and
   one serialized writer: the reader reads frames in wire order and feeds each to `step`, and
@@ -121,3 +135,4 @@ import Http.H2.Exchange
 import Http.H2.Connection
 import Http.H2.Stream
 import Http.H2.Multiplexer
+import Http.H2.Server

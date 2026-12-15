@@ -1263,7 +1263,7 @@ group result returns. Each pinned connection closes on its own owner when its bo
 returns, with no foreign close or cancel. The route then waits for the pool: `shutdownAndWait`
 waits for every worker, unbounded if a job never returns. A failing group start also shuts the
 pool down before the failure leaves the route. -/
-private def servePinned {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (p : Nat)
+def servePinned {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (p : Nat)
     (address : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
     (body : LeanIn.Runtime.BlockingPool → LeanIn.Runtime.PinnedConn →
