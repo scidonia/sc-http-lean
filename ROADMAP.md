@@ -108,8 +108,15 @@ The downstream consumer's socket contract spans tcp, ws and wss: tcp through Lea
 records, ws and wss through `L10`'s socket view in `websocket-leanin`, with TLS carried inside the
 wss route rather than exposed. Plain TLS is not this repository's responsibility, so there is no
 plain-TLS socket record here.
-`L6` is shelved by user decision (2026-12-15) so the bump lands now for the downstream websocket
-consumer; its branch holds no slices and revival rebases onto the landed bump. The attribution
+`L6` is shelved for sequencing only (user decision, 2026-12-15: the bump needed the transport's
+shared files first) — it is planned, not cancelled, and revival rebases onto the landed bump. The
+leanin shape is the HTTP/2 client's home: a long-lived pinned connection multiplexing response
+streams that different clients open through the session is the shape H2 rewards, and the
+std.async multiplexed client is off the table by the same reasoning that took nats-lean off
+std transports (2026-12-15: heavy carrier-vs-users split, long-lived connections wanting pinned
+ownership and the service model). The std one-shot `Http.H2.exchange` over TLS stays: it gates
+the pure engine over a non-leanin carrier seam and the H2 interop suite depends on it.
+The attribution
 correction of 2026-12-15 supersedes the exception framing below: the c5 hang was this repository's
 own, the repaired context passes at both pins, and no upstream fix is awaited.
 The exception `L9`
