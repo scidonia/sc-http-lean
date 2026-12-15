@@ -75,3 +75,13 @@ lean_exe «transport-leanin-h2-session-contract» where
   root := `H2SessionContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 two-stream behavior contract: two bodyless GETs opened before either is
+awaited through `h2Pool` → `Pool.toTransport` → `Session.openStream`, each handle reporting its
+own stream identifier (1 and 3) and its own bound response over the owner-lane relays against the
+nghttp2 loopback peer in mode `multi-stream`. Its root module arrives with the check source, and
+the executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-two-streams-contract» where
+  root := `H2TwoStreamsContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

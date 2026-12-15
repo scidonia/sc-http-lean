@@ -16,8 +16,14 @@
   pulling the deferred body and has the peer observe the carrier close; a stop case signals the
   stop after the head and binds a typed cancellation with no source effect and no request-body
   byte.
+
+  The H2 multi-stream case opens two session streams on one pinned connection over the tracked
+  nghttp2 peer, binding each handle's reported stream identifier to its own response.
 -/
 import TransportLeanin
+import Http.Session
+import Http.Session.Pool
+import TransportLeanin.H2.Pool
 import LeanIn.Sched.Executor
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
@@ -1283,6 +1289,256 @@ def finalResponseWhileSendingCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : Chec
     let refusal ← abandonedRefusalSubcase failures lp e port
     pure (inFlight && readyStep && tail && refusal)
 
+/-! ## The nghttp2 multi-stream peer and the two-stream session case -/
+
+/-- The compiled nghttp2 peer binary and the temporary directory that holds it. -/
+structure Nghttp2PeerBuild where
+  executable : System.FilePath
+  tempDir : System.FilePath
+
+/-- One running nghttp2 peer instance: its loopback port and the action that kills and reaps it. -/
+structure Nghttp2Peer where
+  port : Nat
+  stop : IO Unit
+
+/-- The tracked `fixtures/h2` directory. The suite command runs from `tests/suite`; a run from
+the repository root finds it through the second candidate. -/
+def locateH2PeerFixtures : IO System.FilePath := do
+  let cwd ← IO.currentDir
+  let candidates : Array System.FilePath := #[
+    cwd / "fixtures" / "h2",
+    cwd / ".." / ".." / "fixtures" / "h2"]
+  let mut found : Option System.FilePath := none
+  for candidate in candidates do
+    if (← System.FilePath.pathExists (candidate / "h2-nghttp2-peer.c")) then
+      if found.isNone then
+        found := some candidate
+  match found with
+  | some directory => pure directory
+  | none =>
+      throw (IO.userError
+        s!"the H2 nghttp2 fixture peer source was not found from {cwd}; run the suite from tests/suite")
+
+/-- The compile and link flags the development shell's `pkg-config` reports for `libnghttp2`.
+The suite never hard-codes a store path, so the peer links the library the shell exposes. -/
+def nghttp2PkgConfigFlags : IO (Array String) := do
+  let output ←
+    try
+      IO.Process.output {
+        cmd := "pkg-config"
+        args := #["--cflags", "--libs", "libnghttp2"] }
+    catch error =>
+      throw (IO.userError
+        s!"pkg-config could not be started for libnghttp2: {error}; run this check through the repository flake")
+  if output.exitCode != 0 then
+    throw (IO.userError
+      s!"pkg-config reported no libnghttp2 flags: {output.stderr.trimAscii.toString}")
+  let flags := (output.stdout.trimAscii.toString.replace "\n" " ").splitOn " "
+  pure (flags.filter fun flag => !flag.isEmpty).toArray
+
+/-- Compile the tracked independent nghttp2 peer into a fresh temporary directory. A failed
+compile removes the temporary directory and reports the compiler output. -/
+def buildNghttp2Peer (fixturesDir : System.FilePath) : IO Nghttp2PeerBuild := do
+  let flags ← nghttp2PkgConfigFlags
+  let tempDir ← IO.FS.createTempDir
+  let executable := tempDir / "h2-nghttp2-peer"
+  let source := fixturesDir / "h2-nghttp2-peer.c"
+  let compiled ←
+    try
+      IO.Process.output {
+        cmd := "cc"
+        args := #["-O2", "-std=c11", "-Wall", "-Wextra", "-pthread",
+          "-o", executable.toString, source.toString] ++ flags }
+    catch error => do
+      SuitePeer.throwAfterCleanup
+        s!"cc could not be started for the nghttp2 fixture peer: {error}"
+        (SuitePeer.removeTemp tempDir)
+  if compiled.exitCode != 0 then do
+    SuitePeer.throwAfterCleanup
+      s!"cc failed to build the nghttp2 fixture peer: {compiled.stderr.trimAscii.toString}"
+      (SuitePeer.removeTemp tempDir)
+  pure { executable, tempDir }
+
+/-- Start the nghttp2 peer in mode `multi-stream` and read its `PORT <n>` readiness line. Any
+other line or an out-of-range port is a setup failure; a failed start reaps the child. -/
+def startNghttp2Peer (build : Nghttp2PeerBuild) : IO Nghttp2Peer := do
+  let child ←
+    try
+      IO.Process.spawn {
+        cmd := build.executable.toString
+        args := #["multi-stream"]
+        stdin := .null
+        stdout := .piped
+        stderr := .null }
+    catch error =>
+      throw (IO.userError s!"the H2 nghttp2 fixture peer could not be started: {error}")
+  let reap := SuitePeer.stopChild child
+  let line ←
+    try
+      SuitePeer.readLineFrom child.stdout 128
+    catch error => do
+      try reap catch _ => pure ()
+      throw (IO.userError s!"reading the H2 nghttp2 peer readiness line failed: {error}")
+  let text := line.trimAscii.toString
+  let port? : Option Nat :=
+    if text.startsWith "PORT " then
+      (text.drop 5).toString.toNat?
+    else
+      none
+  match port? with
+  | some port =>
+    if port == 0 || port > 65535 then do
+      try reap catch _ => pure ()
+      throw (IO.userError
+        s!"the H2 nghttp2 peer reported port {text}, not a nonzero port in 1..65535")
+    else do
+      pure { port := port, stop := reap }
+  | none => do
+    try reap catch _ => pure ()
+    throw (IO.userError
+      s!"the H2 nghttp2 peer printed {reprStr text} instead of a `PORT <n>` readiness line")
+
+/-- Bind the response a handle returned to the stream identifier that same handle reported:
+stream 1 carries status 200 with body `first`, stream 3 status 201 with body `second`. -/
+def h2BoundResponse (failures : Failures) (label handleLabel : String)
+    (streamId : UInt32) (response : Response) : IO Bool := do
+  if streamId == 1 then do
+    let statusOk ← failures.eq
+      s!"{label}: the {handleLabel} reporting stream 1 reports status 200"
+      200 response.status.code
+    let bodyOk ← failures.eqBytes
+      s!"{label}: the {handleLabel} reporting stream 1 reports body `first`"
+      (utf8 "first") response.body
+    pure (statusOk && bodyOk)
+  else if streamId == 3 then do
+    let statusOk ← failures.eq
+      s!"{label}: the {handleLabel} reporting stream 3 reports status 201"
+      201 response.status.code
+    let bodyOk ← failures.eqBytes
+      s!"{label}: the {handleLabel} reporting stream 3 reports body `second`"
+      (utf8 "second") response.body
+    pure (statusOk && bodyOk)
+  else do
+    failures.add (label ++ ": stream identifier binding")
+      s!"the handle reported stream {streamId}, not 1 or 3"
+    pure false
+
+/-- Two bodyless GETs opened through the session over the pinned leanin H2 pool before either
+handle is awaited: both handles report stream identifiers 1 and 3 in some assignment on one
+pinned connection, each handle's await returns the response bound to the identifier that same
+handle reported, and teardown leaves the close-failure sink empty and completes `pool.sweep`. -/
+def h2TwoStreamsScenario (failures : Failures) (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (e : CheckExecutor) (port : Nat) : IO Bool := do
+  let label := "leanin-h2-two-streams"
+  let closeFailures ← IO.mkRef ([] : List (Http.Session.Pool.Origin × TransportLeanin.Error))
+  let recordCloseFailure (origin : Http.Session.Pool.Origin)
+      (error : TransportLeanin.Error) : IO Unit :=
+    closeFailures.modify fun entries => entries ++ [(origin, error)]
+  let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
+    { maxIdlePerOrigin := 0
+      onCloseFailure := recordCloseFailure }
+  let sessionConfig : Http.Session.Config TransportLeanin.Error :=
+    { classify := fun _ => .permanent
+      policy := { maxAttempts := 1 } }
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let hc ← LeanIn.Runtime.HarnessClock.new
+  let clock :=
+    LeanIn.Runtime.HarnessClock.clockWithWake hc (LeanIn.Runtime.sharedPush e)
+  let controls ← Controls.withoutStop hooks clock
+  let config : Config := { clientKind := .pinned }
+  let pool? : Option
+      (Http.Session.Pool TransportLeanin.H2.Connection TransportLeanin.Error) ←
+    try pure (some (← TransportLeanin.H2.h2Pool poolConfig config e lp (pure controls)))
+    catch error => do
+      failures.add (label ++ ": h2Pool completes") (toString error)
+      pure none
+  match pool? with
+  | none => pure false
+  | some pool => do
+      let session : Http.Session.Session TransportLeanin.Error :=
+        { config := sessionConfig
+          transport := Http.Session.Pool.toTransport pool }
+      match ← Http.Session.Session.openStream session (requestFor port "/first") with
+      | .error failure => do
+          failures.add (label ++ ": the first stream opens") (reprStr failure)
+          pure false
+      | .ok firstHandle =>
+        match ← Http.Session.Session.openStream session (requestFor port "/second") with
+        | .error failure => do
+            failures.add (label ++ ": the second stream opens before either await")
+              (reprStr failure)
+            pure false
+        | .ok secondHandle => do
+            let firstId? ← firstHandle.streamId?
+            let secondId? ← secondHandle.streamId?
+            let idsOk ← failures.that
+              (label ++ ": the two handles report stream identifiers 1 and 3 in some assignment")
+              s!"expected (some 1, some 3) or (some 3, some 1), got {reprStr firstId?} and {reprStr secondId?}"
+              ((firstId? == some (1 : UInt32) && secondId? == some (3 : UInt32)) ||
+               (firstId? == some (3 : UInt32) && secondId? == some (1 : UInt32)))
+            if !idsOk then pure false
+            else
+              match ← firstHandle.await with
+              | .error failure => do
+                  failures.add (label ++ ": the first handle's await") (reprStr failure)
+                  pure false
+              | .ok firstResponse =>
+                match ← secondHandle.await with
+                | .error failure => do
+                    failures.add (label ++ ": the second handle's await") (reprStr failure)
+                    pure false
+                | .ok secondResponse => do
+                    let firstId := firstId?.getD 0
+                    let secondId := secondId?.getD 0
+                    let firstOk ← h2BoundResponse failures label "first handle"
+                      firstId firstResponse
+                    let secondOk ← h2BoundResponse failures label "second handle"
+                      secondId secondResponse
+                    let recorded ← closeFailures.get
+                    let sinkOk ← failures.that
+                      (label ++ ": the onCloseFailure sink recorded nothing (the one connection closed with none)")
+                      s!"the sink recorded {recorded.length} entries: {reprStr recorded}"
+                      recorded.isEmpty
+                    let sweepOk ←
+                      try do
+                        pool.sweep
+                        pure true
+                      catch error => do
+                        failures.add (label ++ ": pool.sweep completes") (toString error)
+                        pure false
+                    pure (firstOk && secondOk && sinkOk && sweepOk)
+
+/-- One suite row: compile and start the tracked nghttp2 multi-stream peer, run the two-stream
+session scenario, stop and reap the peer, remove the temporary build directory, and check its
+absence. -/
+def h2TwoStreamsCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool :=
+  runCase "leanin-h2-two-streams" fun failures => do
+    let label := "leanin-h2-two-streams"
+    let fixturesDir ← locateH2PeerFixtures
+    let build? ←
+      try pure (some (← buildNghttp2Peer fixturesDir))
+      catch error => do
+        failures.add (label ++ ": nghttp2 peer build") (toString error)
+        pure none
+    match build? with
+    | none => pure false
+    | some build => do
+      let outcome ←
+        try
+          let peer ← startNghttp2Peer build
+          SuitePeer.withCleanup
+            (h2TwoStreamsScenario failures lp e peer.port)
+            #[("H2 nghttp2 fixture peer", peer.stop),
+              ("H2 nghttp2 peer build directory", SuitePeer.removeTemp build.tempDir)]
+        catch error => do
+          failures.add (label ++ ": nghttp2 peer setup") (toString error)
+          try SuitePeer.removeTemp build.tempDir catch _ => pure ()
+          pure false
+      let removed ← failures.true
+        (label ++ ": the temporary peer build directory was removed")
+        (!(← System.FilePath.pathExists build.tempDir))
+      pure (outcome && removed)
+
 /-- Run each case under its own caller-owned carrier loop, so every stream, exchange and
 connection the case opens submits on the loop that case created and the loop outlives the whole
 case. `Runtime.withCarrierLoop` refuses a nested loop, so no case may open a second one. -/
@@ -1301,6 +1557,7 @@ def run (e : CheckExecutor) (port : Nat) : IO Bool := do
   ok := (← LeanIn.Runtime.withCarrierLoop fun lp => closeBeforeBodyPullCase lp e port) && ok
   ok := (← LeanIn.Runtime.withCarrierLoop fun lp => preSourceStopCase lp e port) && ok
   ok := (← LeanIn.Runtime.withCarrierLoop fun lp => finalResponseWhileSendingCase lp e port) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => h2TwoStreamsCase lp e) && ok
   pure ok
 
 end SuiteLeanin
