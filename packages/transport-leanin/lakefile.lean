@@ -66,3 +66,12 @@ lean_exe «transport-leanin-h2-carrier-contract» where
   root := `H2CarrierContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 pool session behavior contract: one bodyless request through
+`h2Pool` → `Pool.toTransport` → `Session.openStream` over the owner-lane relays against the
+package-local loopback peer in mode `mux-single`. Its root module arrives with the check source,
+and the executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-session-contract» where
+  root := `H2SessionContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
