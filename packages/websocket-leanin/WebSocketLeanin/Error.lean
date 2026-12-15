@@ -12,9 +12,82 @@
   predicates read through it, so a protocol refusal whose release also failed still reports
   both `.isProtocol` and `.isTransport`.
 -/
+import LeanIn.Net.Error
 import TransportLeanin.Error
 
 namespace WebSocketLeanin
+
+/-- The byte-stream view's error channel, shaped on the ordinary carrier's `LeanIn.Net.Error`
+with the seven `LeanIn.Net.Error` constructors kept verbatim and the WebSocket layer's four
+typed variants added.
+
+`.connect`, `.dns`, `.deadline`, `.cancelled`, `.busy`, `.closed` and `.io` carry the plain
+carrier shape, so a consumer matching that channel keeps the same constructors. `dns` and `io`
+are shape-parity constructors: the view does not produce them today, because every failure below
+the frame layer keeps the `TransportLeanin.Error` cause at `.transport`. `StreamError.toNetError`
+is the stated fold for consumers that need the plain `LeanIn.Net.Error` channel. -/
+inductive StreamError where
+  /-- A connection could not be established; the message is the carrier's description. This is
+  the plain `LeanIn.Net.Error` shape; the view reports connection failures at `.transport`. -/
+  | connect (message : String)
+  /-- A name could not be resolved; the message is the resolver's description. This is a
+  shape-parity constructor the view does not produce today. -/
+  | dns (message : String)
+  /-- A read or write deadline expired. -/
+  | deadline
+  /-- The caller explicitly cancelled the operation; this is not a deadline. -/
+  | cancelled
+  /-- A second reader or writer was refused, or the connection was already claimed. -/
+  | busy
+  /-- The connection, its read slot, or the carrier loop that owns it is closed. -/
+  | closed
+  /-- The carrier's I/O layer failed; the message is that layer's description. This is a
+  shape-parity constructor the view does not produce today. -/
+  | io (message : String)
+  /-- The peer's bytes, or its handshake response, broke RFC 6455 or this client's rules. -/
+  | protocol (message : String)
+  /-- A message passed the configured bound; `bound` is that bound. -/
+  | messageLimit (bound : Nat)
+  /-- A fragmented message passed the configured fragment count; `bound` is that count. -/
+  | fragmentLimit (bound : Nat)
+  /-- The failure below the frame layer, with its `TransportLeanin.Error` cause intact. -/
+  | transport (cause : TransportLeanin.Error)
+deriving Repr, BEq
+
+/-- The stream error as one line, naming its class and detail. -/
+def StreamError.toString : StreamError → String
+  | .connect message => "connect: " ++ message
+  | .dns message => "dns: " ++ message
+  | .deadline => "deadline: the operation's deadline expired"
+  | .cancelled => "cancelled: the operation was cancelled"
+  | .busy => "busy: a receive is already in progress"
+  | .closed => "closed: the connection is closed"
+  | .io message => "io: " ++ message
+  | .protocol message => "protocol: " ++ message
+  | .messageLimit bound => s!"message limit: {bound}"
+  | .fragmentLimit bound => s!"fragment limit: {bound}"
+  | .transport cause => "transport: " ++ TransportLeanin.Error.toString cause
+
+instance : ToString StreamError := ⟨StreamError.toString⟩
+
+/-- Fold a stream error onto the ordinary carrier's plain `LeanIn.Net.Error` channel for a
+consumer that needs that shape. The plain `LeanIn.Net.Error` constructors — `.connect`, `.dns`,
+`.deadline`, `.cancelled`, `.busy`, `.closed` and `.io` — pass through verbatim. The typed
+WebSocket variants become `.io`: `.protocol message` carries the raw message; `.messageLimit
+bound` carries `"message limit: <bound>"`; `.fragmentLimit bound` carries `"fragment limit:
+<bound>"`; and `.transport cause` carries the rendered `TransportLeanin.Error.toString cause`. -/
+def StreamError.toNetError : StreamError → LeanIn.Net.Error
+  | .connect message => .connect message
+  | .dns message => .dns message
+  | .deadline => .deadline
+  | .cancelled => .cancelled
+  | .busy => .busy
+  | .closed => .closed
+  | .io message => .io message
+  | .protocol message => .io message
+  | .messageLimit bound => .io s!"message limit: {bound}"
+  | .fragmentLimit bound => .io s!"fragment limit: {bound}"
+  | .transport cause => .io (TransportLeanin.Error.toString cause)
 
 /-- Why one WebSocket operation did not complete. -/
 inductive Error where
@@ -47,6 +120,24 @@ def Error.toString : Error → String
         ++ TransportLeanin.Error.toString cleanup
 
 instance : ToString Error := ⟨Error.toString⟩
+
+/-- Map a message-level failure onto the byte-stream view's `StreamError` channel.
+
+`.busy` stays `.busy`; `.protocol`, `.messageLimit` and `.fragmentLimit` pass through verbatim;
+`.transport cause` becomes `.cancelled` when the transport cause is a cancellation and
+`.deadline` when it is an expired deadline, and stays `.transport cause` for every other cause.
+`.cleanupFailed operation cleanup` maps its `operation` cause alone: the release failure is
+reported on the message-level channel, where `Error.cleanupFailed` keeps both causes. -/
+def Error.toStreamError : Error → StreamError
+  | .busy => .busy
+  | .protocol message => .protocol message
+  | .messageLimit bound => .messageLimit bound
+  | .fragmentLimit bound => .fragmentLimit bound
+  | .transport cause =>
+      if cause.isCancelled then .cancelled
+      else if cause.isDeadlineExpired then .deadline
+      else .transport cause
+  | .cleanupFailed operation _ => Error.toStreamError operation
 
 /-- Whether the failure is the local concurrent-receive refusal. -/
 def Error.isBusy : Error → Bool

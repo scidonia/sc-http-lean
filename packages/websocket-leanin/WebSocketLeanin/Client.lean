@@ -77,6 +77,9 @@ private structure State where
   peerClosed : Bool := false
   /-- The fragmented message being collected, if one is. -/
   reassembly : Http.WebSocket.Message.Reassembly := {}
+  /-- A ping's payload whose pong could not be written before a spent receive budget. The pong is
+  resumed at the start of a later receive, after that receive's budget is re-checked. -/
+  deferredPong : Option ByteArray := none
 
 /-- A WebSocket client over one taken-over HTTP carrier. -/
 structure Client where
@@ -119,6 +122,34 @@ private def setReassembly (client : Client)
   client.state.atomically do
     let state ← get
     set { state with reassembly }
+
+/-- Record a ping payload whose pong still has to be written. -/
+private def recordDeferredPong (client : Client) (payload : ByteArray) : IO Unit :=
+  client.state.atomically do
+    let state ← get
+    set { state with deferredPong := some payload }
+
+/-- Clear the deferred pong after its frame has been written. -/
+private def clearDeferredPong (client : Client) : IO Unit :=
+  client.state.atomically do
+    let state ← get
+    set { state with deferredPong := none }
+
+/-- When the pump-top budget check expires and the leading pending frame is already a complete
+ping, record its payload as the deferred pong and consume that frame, so a later receive resumes
+the pong instead of losing it. A frame that is not a complete ping is left pending. -/
+private def deferPendingPing (client : Client) (state : State) : IO Unit :=
+  match state.pending.readyFrame? with
+  | none => pure ()
+  | some bytes =>
+      match Http.WebSocket.decode bytes with
+      | .ok (.complete frame _) =>
+          match frame.opcode with
+          | .ping => do
+              recordDeferredPong client frame.payload
+              consumePending client bytes.size
+          | _ => pure ()
+      | _ => pure ()
 
 /-- Record that the frame layer ended: this side closed, the carrier ended, or a failure ended
 the client. -/
@@ -298,7 +329,20 @@ private partial def pump (client : Client) (controls : Option ReceiveControls)
   let state ← liftIO (readState client)
   if state.ended then
     return none
-  ensureWithinBudget client budget
+  match state.deferredPong with
+  | some payload => do
+      ensureWithinBudget client budget
+      sendFrame client { fin := true, opcode := .pong, payload := payload }
+      liftIO (clearDeferredPong client)
+  | none => pure ()
+  try
+    ensureWithinBudget client budget
+  catch error =>
+    match error with
+    | .transport (.protocolFailed .deadlineExpired) =>
+        liftIO (deferPendingPing client state)
+        throw error
+    | _ => throw error
   match state.pending.announcement? with
   | .error error => failProtocol client (describeFrameError error)
   | .ok (some header) => do
@@ -368,7 +412,14 @@ private partial def handleFrame (client : Client) (state : State)
     (frame : Http.WebSocket.Frame) : EA (Option Message) := do
   match frame.opcode with
   | .ping => do
-      ensureWithinBudget client budget
+      try
+        ensureWithinBudget client budget
+      catch error =>
+        match error with
+        | .transport (.protocolFailed .deadlineExpired) =>
+            liftIO (recordDeferredPong client frame.payload)
+            throw error
+        | _ => throw error
       sendFrame client { fin := true, opcode := .pong, payload := frame.payload }
       ensureWithinBudget client budget
       pump client controls budget
@@ -645,6 +696,24 @@ def receiveWith? (client : Client) (controls : ReceiveControls) : EA (Option Mes
       catch error =>
         liftIO (releaseRead client)
         throw error
+
+/-! ## Observable state -/
+
+/-- Whether the frame layer has ended: this side has closed, the carrier has ended, or a failure
+ended the client. -/
+def ended? (client : Client) : BaseIO Bool :=
+  client.state.atomically do
+    return (← get).ended
+
+/-- Whether the carrier's release completed. -/
+def closed? (client : Client) : BaseIO Bool :=
+  client.state.atomically do
+    return (← get).closed
+
+/-- Whether the peer's close frame was observed. -/
+def peerClosed? (client : Client) : BaseIO Bool :=
+  client.state.atomically do
+    return (← get).peerClosed
 
 /-- Close the client: send a close frame, await the peer's answering close frame under the
 caller's controls, and release the carrier. The wait is the ordinary cancelable carrier read, so
