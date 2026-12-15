@@ -160,3 +160,45 @@ lean_exe «http-server-leanin-sse-websocket-interleaving-contract» where
   root := `SseWebSocketInterleavingContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The shared harness module the HTTP/2 route contracts import: the check-owned loopback raw
+HTTP/2 client and the route/gate helpers. A `lean_exe` compiles only its root module, so the
+contracts' shared module is registered here as a library. It is not a default target. -/
+lean_lib «http-server-leanin-h2-contract-support» where
+  srcDir := "check"
+  roots := #[`H2Peer]
+
+/-- The HTTP/2 route contract for the preface answer and two framed requests on distinct streams:
+a check-owned loopback peer speaks raw HTTP/2 to the public `serveH2` route. It is not a default
+target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-preface-contract» where
+  root := `H2PrefaceContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 route contract for a stalled stream worker withholding its stream receive credit
+while a sibling completes: a check-owned loopback peer speaks raw HTTP/2 to the public `serveH2`
+route with one stream's handler held on a check-owned gate. It is not a default target and links
+with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-credit-contract» where
+  root := `H2CreditContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 route contract for draining a reset stream's mailbox: a check-owned loopback peer
+resets request streams mid-exchange and observes the handler register and sibling completion
+through the public `serveH2` route. It is not a default target and links with the same native
+arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-reset-drain-contract» where
+  root := `H2ResetDrainContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 route contract for body octets in stream order, asserted by offset contiguity: a
+check-owned loopback peer fragments a request body across padded and unpadded DATA frames and
+compares its delivery with a one-frame control through the public `serveH2` route. It is not a
+default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-body-order-contract» where
+  root := `H2BodyOrderContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
