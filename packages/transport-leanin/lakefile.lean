@@ -118,3 +118,15 @@ lean_exe «transport-leanin-h2-outbound-session-contract» where
   root := `H2OutboundSessionContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 outbound lane-release behavior contract: the gated-consumer row keeps a
+stream's application work parked behind a one-shot gate while the sibling completes and then lets
+the gated consumer await its own handle; the owner-await row awaits one stream on the owner
+thread and then waits on a non-owner sibling's completion promise without driving the lane, each
+handle bound to its own parsed response, against the package-local lane-release loopback peer
+(plaintext h2c, compiled separately with `-pthread` and no TLS library). Its root module arrives
+with the check source; the executable links only the libuv archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-lane-release-contract» where
+  root := `H2OutboundLaneReleaseContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]

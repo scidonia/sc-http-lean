@@ -31,15 +31,33 @@
   mailbox without blocking: a full or closed mailbox returns a typed refusal. It returns a
   per-stream `StreamHandle`; `StreamHandle.await` yields the stream's own typed outcome.
 
+  ## The lane never blocks on application work
+
+  The lane executes only framing and protocol work: it feeds complete frames to the pure core,
+  writes the core's frame actions, and records the core's raw stream completions. A stream's
+  completion is signalled through its latch's wake path, which resumes an awaiting thread on that
+  thread's own route; response assembly (`resultToResponse`) and failure classification run in
+  `StreamHandle.await` on the awaiting thread, never on the lane. A stream whose caller has not
+  awaited its handle keeps only its latch; a stream whose consumer is stalled blocks only that
+  consumer. The lane's raw completions for an iteration are delivered after that iteration's
+  buffered frames and actions are processed, so an awaited stream's completion cannot stop the
+  loop driver before the rest of the received frames have been processed. On close or connection
+  loss the lane returns from its loop and the connection episode's teardown step fails every
+  remaining live stream and resolves the session exit, without the lane waiting for application
+  work to finish.
+
   ## Driver discipline
 
   The lane is a task on the caller's executor worker 0, progressed whenever the owning thread
   drives the carrier loop through `LeanIn.Runtime.runOn`. `Outbound.connect`, `StreamHandle.await`
   and `Session.close` drive the loop themselves when called from the loop's owning thread (the
-  thread inside `Runtime.withCarrierLoop`). On any other thread `StreamHandle.await` waits on the
-  handle's completion and `Session.close` waits on the session's exit; the owning thread must be
-  driving the loop concurrently (for example by awaiting another handle or closing the session),
-  and `Session.openStream` only enqueues and never needs the lane to be running.
+  thread inside `Runtime.withCarrierLoop`). On that owning thread `StreamHandle.await` parks a
+  completion wait on the handle's latch (a `runOn` program the loop driver pumps while the lane's
+  read and wake arms run), and `Session.close` parks on the session's exit while the loop driver
+  finishes teardown. On any other thread `StreamHandle.await` waits on the handle's latch condvar
+  and `Session.close` waits on the session's exit condvar; the owning thread must be driving the
+  loop concurrently (for example by awaiting another handle or closing the session), and
+  `Session.openStream` only enqueues and never needs the lane to be running.
 
   ## Credit bounds and stream outcomes
 
@@ -152,10 +170,28 @@ private def resultToResponse (result : Http.H2.Result) : Response :=
     headers := result.headers
     body := result.body }
 
+/-- One stream's raw completion, recorded by the lane and resolved into the public outcome by the
+awaiting thread. The lane records only what the pure core produced; response assembly and failure
+classification run in `StreamHandle.await`, never on the connection lane. -/
+private inductive Completion where
+  /-- The pure core retired the stream with this outcome. -/
+  | settled (outcome : Except Http.H2.StreamError Http.H2.Result)
+  /-- The request was refused before the core submitted a stream. -/
+  | exchangeRefused (error : Http.H2.ExchangeError)
+  /-- The connection or session ended before the stream produced a response. -/
+  | connectionLost (detail : String)
+
+/-- Resolve one raw completion into the public typed outcome. Runs on the awaiting thread. -/
+private def completionToOutcome : Completion → Except StreamFailure Response
+  | .settled (.ok result) => .ok (resultToResponse result)
+  | .settled (.error error) => .error (streamFailureOfStreamError error)
+  | .exchangeRefused error => .error (streamFailureOfExchangeError error)
+  | .connectionLost detail => .error (.connectionLost detail)
+
 /-! ## Completion latch -/
 
-/-- One one-shot outcome cell with both a `Join` for the lane driver and a condvar for a waiting
-non-owner thread. -/
+/-- One one-shot outcome cell with both a `Join` for the owner-await driver and a condvar for a
+waiting non-owner thread. -/
 private structure Latch (α : Type) where
   state : Std.Mutex (Option α)
   ready : Std.Condvar
@@ -338,17 +374,23 @@ end CommandMailbox
 
 /-! ## Session core state -/
 
+/-- One stream's completion latch: the raw completion recorded by the lane, with a `Join` for the
+owner-await driver and a condvar for a waiting non-owner thread. -/
+private abbrev StreamLatch := Latch Completion
+
 /-- The shared session resources: the bounded command mailbox, the live stream latches keyed by
-handle id, and the owner-lane push and await token. -/
+handle id, the final raw completions of a failing connection episode, and the owner-lane push
+and await token. -/
 private structure Core where
   mailbox : CommandMailbox
-  live : Std.Mutex (List (Nat × Latch (Except StreamFailure Response)))
+  live : Std.Mutex (List (Nat × StreamLatch))
   nextId : IO.Ref Nat
   push : LeanIn.Task.Item → BaseIO Unit
   cancelToken : LeanIn.Task.Cancel
+  finalPending : Std.Mutex (List (Nat × Completion))
 
 private def removeLiveEntry
-    (live : Std.Mutex (List (Nat × Latch (Except StreamFailure Response))))
+    (live : Std.Mutex (List (Nat × StreamLatch)))
     (handleId : Nat) : IO Unit :=
   live.atomically do
     modify fun entries => entries.filter fun entry => entry.1 != handleId
@@ -356,7 +398,7 @@ private def removeLiveEntry
 namespace Core
 
 private def takeLive (core : Core) (handleId : Nat) :
-    IO (Option (Latch (Except StreamFailure Response))) :=
+    IO (Option StreamLatch) :=
   core.live.atomically do
     let entries ← get
     match entries.findSome? (fun entry => if entry.1 == handleId then some entry.2 else none) with
@@ -365,14 +407,43 @@ private def takeLive (core : Core) (handleId : Nat) :
         set (entries.filter fun entry => entry.1 != handleId)
         pure (some latch)
 
+/-- Record one completion for a live stream, consuming its live-set entry. The latch's wake path
+signals the waiter; the waiter's continuation runs on its own thread, never on the lane. -/
+private def publishCompletion (core : Core) (handleId : Nat) (completion : Completion) :
+    IO Unit := do
+  match ← core.takeLive handleId with
+  | some latch => latch.publish completion
+  | none => pure ()
+
+/-- Deliver a batch of raw stream completions to their latches. Called after the lane's protocol
+work for an iteration has finished, so a completion never stops the driver before the lane has
+processed the rest of the buffered frames. -/
+private def deliverCompletions (core : Core) (completions : List (Nat × Completion)) :
+    IO Unit := do
+  for entry in completions do
+    core.publishCompletion entry.1 entry.2
+
+/-- Hold raw completions produced on a failing connection path until the connection episode's
+teardown step publishes them, so the lane does not wake an awaiter before its own teardown. -/
+private def recordFinalPending (core : Core) (completions : List (Nat × Completion)) :
+    IO Unit :=
+  core.finalPending.atomically do
+    modify fun pending => pending ++ completions
+
+private def takeFinalPending (core : Core) : IO (List (Nat × Completion)) :=
+  core.finalPending.atomically do
+    let pending ← get
+    set ([] : List (Nat × Completion))
+    pure pending
+
 /-- Fail every live stream not already retired by a per-stream outcome. -/
-private def failLive (core : Core) (failure : StreamFailure) : IO Unit := do
+private def failLive (core : Core) (detail : String) : IO Unit := do
   let entries ← core.live.atomically do
     let entries ← get
-    set ([] : List (Nat × Latch (Except StreamFailure Response)))
+    set ([] : List (Nat × StreamLatch))
     pure entries
   for entry in entries do
-    entry.2.publish (.error failure)
+    entry.2.publish (.connectionLost detail)
 
 end Core
 
@@ -390,31 +461,28 @@ private def scanFrame (buffer : ByteArray) : FrameScan :=
   | .error (.incompletePayload _ _) => .needMore
   | .error error => .malformed error
 
-/-- Publish one core stream outcome to the latch registered for `streamId`, removing the stream
-from the active map and the session's live set. -/
-private def publishToken (core : Core) (activeRef : IO.Ref (List (UInt32 × Nat)))
-    (streamId : UInt32) (outcome : Except Http.H2.StreamError Http.H2.Result) : IO Unit := do
-  let active ← activeRef.get
-  match active.findSome? (fun entry => if entry.1 == streamId then some entry.2 else none) with
-  | none => pure ()
-  | some handleId =>
-      activeRef.set (active.filter fun entry => entry.1 != streamId)
-      match ← core.takeLive handleId with
-      | some latch =>
-          latch.publish
-            (match outcome with
-             | .ok result => .ok (resultToResponse result)
-             | .error error => .error (streamFailureOfStreamError error))
-      | none => pure ()
+/-- One failure carried out of the lane's protocol processing: the core error, the connection state
+at the failure, the active stream bindings and the raw completions already accumulated for this
+iteration. The lane records the failAll outcomes and returns the body error so the teardown step
+publishes every completion without the lane waking an awaiter ahead of its own teardown. -/
+private abbrev LaneError :=
+  Http.H2.StreamError × Http.H2.Multiplexer.State × List (UInt32 × Nat) × List (Nat × Completion)
 
-/-- Apply the pure core's `failAll` to a connection-level failure, publish every retired token's
-outcome and fail any remaining stream latches. -/
-private def failConnectionState (core : Core) (activeRef : IO.Ref (List (UInt32 × Nat)))
-    (state : Http.H2.Multiplexer.State) (error : Http.H2.StreamError) : IO Unit := do
+private abbrev LaneResult (α : Type) := Except LaneError α
+
+/-- Map the pure core's `failAll` tokens through the active stream bindings and append them to the
+raw completions already accumulated for this iteration. The live streams not mapped here are failed
+by the teardown step's `failLive`. -/
+private def failAllCompletions (active : List (UInt32 × Nat))
+    (pending : List (Nat × Completion)) (state : Http.H2.Multiplexer.State)
+    (error : Http.H2.StreamError) : List (Nat × Completion) :=
   let (_, tokens) := Http.H2.Multiplexer.failAll state error
-  for entry in tokens do
-    publishToken core activeRef entry.1 entry.2
-  core.failLive (.connectionLost (streamErrorText error))
+  let step (acc : List (Nat × Completion))
+      (entry : UInt32 × Except Http.H2.StreamError Http.H2.Result) :=
+    match active.findSome? (fun bound => if bound.1 == entry.1 then some bound.2 else none) with
+    | none => acc
+    | some handleId => acc ++ [(handleId, .settled entry.2)]
+  tokens.toList.foldl step pending
 
 /-! ## Handshake and lane loop -/
 
@@ -518,134 +586,135 @@ private def writeFrame (pc : LeanIn.Runtime.PinnedConn)
       | .error ioError => pure (.error (.transport (.writeFailed (causeText ioError))))
       | .ok () => pure (.ok ())
 
-/-- Perform the core's actions in order: publish stream outcomes and write frames. -/
-private partial def performActionsList (pc : LeanIn.Runtime.PinnedConn) (core : Core)
-    (activeRef : IO.Ref (List (UInt32 × Nat)))
-    (state : Http.H2.Multiplexer.State) (actions : List Http.H2.Multiplexer.Action) :
-    LeanIn.Runtime.Pinned (Except Http.H2.StreamError Unit) := do
+/-- Perform the core's actions in order: record raw stream completions and write frames. The
+completions stay in the pure pending list until the iteration's protocol work finishes; no
+response assembly or latch publication runs inside an action. -/
+private partial def performActionsList (pc : LeanIn.Runtime.PinnedConn)
+    (state : Http.H2.Multiplexer.State) (active : List (UInt32 × Nat))
+    (pending : List (Nat × Completion)) (actions : List Http.H2.Multiplexer.Action) :
+    LeanIn.Runtime.Pinned
+      (LaneResult (List (UInt32 × Nat) × List (Nat × Completion))) := do
   match actions with
-  | [] => pure (.ok ())
+  | [] => pure (.ok (active, pending))
   | action :: rest =>
       match action with
       | .publish streamId outcome =>
-          let _ ← ownerIO pc (publishToken core activeRef streamId outcome)
-          performActionsList pc core activeRef state rest
+          match active.findSome?
+              (fun bound => if bound.1 == streamId then some bound.2 else none) with
+          | none => performActionsList pc state active pending rest
+          | some handleId =>
+              performActionsList pc state
+                (active.filter fun bound => bound.1 != streamId)
+                (pending ++ [(handleId, .settled outcome)]) rest
       | .writeFrame frame =>
           match ← writeFrame pc state frame with
-          | .error error => pure (.error error)
-          | .ok () => performActionsList pc core activeRef state rest
+          | .error error => pure (.error (error, state, active, pending))
+          | .ok () => performActionsList pc state active pending rest
 
-private def performActions (pc : LeanIn.Runtime.PinnedConn) (core : Core)
-    (activeRef : IO.Ref (List (UInt32 × Nat)))
-    (state : Http.H2.Multiplexer.State) (actions : Array Http.H2.Multiplexer.Action) :
-    LeanIn.Runtime.Pinned (Except Http.H2.StreamError Unit) :=
-  performActionsList pc core activeRef state actions.toList
+private def performActions (pc : LeanIn.Runtime.PinnedConn)
+    (state : Http.H2.Multiplexer.State) (active : List (UInt32 × Nat))
+    (pending : List (Nat × Completion)) (actions : Array Http.H2.Multiplexer.Action) :
+    LeanIn.Runtime.Pinned
+      (LaneResult (List (UInt32 × Nat) × List (Nat × Completion))) :=
+  performActionsList pc state active pending actions.toList
 
-/-- Process every complete frame in `buffer` in wire order through the pure core. -/
-private partial def processFrames (pc : LeanIn.Runtime.PinnedConn) (core : Core)
-    (activeRef : IO.Ref (List (UInt32 × Nat))) (state : Http.H2.Multiplexer.State)
-    (buffer : ByteArray) :
-    LeanIn.Runtime.Pinned (Except Http.H2.StreamError (Http.H2.Multiplexer.State × ByteArray)) := do
+/-- Process every complete frame in `buffer` in wire order through the pure core, threading the
+active stream bindings and the raw completions accumulated for this iteration. -/
+private partial def processFrames (pc : LeanIn.Runtime.PinnedConn)
+    (state : Http.H2.Multiplexer.State) (buffer : ByteArray)
+    (active : List (UInt32 × Nat)) (pending : List (Nat × Completion)) :
+    LeanIn.Runtime.Pinned
+      (LaneResult
+        (Http.H2.Multiplexer.State × ByteArray × List (UInt32 × Nat) ×
+          List (Nat × Completion))) := do
   match scanFrame buffer with
-  | .needMore => pure (.ok (state, buffer))
+  | .needMore => pure (.ok (state, buffer, active, pending))
   | .malformed error =>
       let streamError : Http.H2.StreamError := .protocol (.malformedFrame error)
-      let _ ← ownerIO pc (failConnectionState core activeRef state streamError)
-      pure (.error streamError)
+      pure (.error (streamError, state, active, pending))
   | .frame frame rest =>
       match Http.H2.Multiplexer.step state (.frame frame) with
-      | .error error =>
-          let _ ← ownerIO pc (failConnectionState core activeRef state error)
-          pure (.error error)
+      | .error error => pure (.error (error, state, active, pending))
       | .ok (next, actions) =>
-          match ← performActions pc core activeRef next actions with
-          | .error error =>
-              let _ ← ownerIO pc (failConnectionState core activeRef next error)
-              pure (.error error)
-          | .ok () => processFrames pc core activeRef next rest
+          match ← performActions pc next active pending actions with
+          | .error failure => pure (.error failure)
+          | .ok (active', pending') =>
+              processFrames pc next rest active' pending'
 
-/-- Submit one opened stream into the pure core and write its initial actions. -/
-private def processOpen (pc : LeanIn.Runtime.PinnedConn) (core : Core)
-    (activeRef : IO.Ref (List (UInt32 × Nat))) (state : Http.H2.Multiplexer.State)
+/-- Submit one opened stream into the pure core and write its initial actions. Refusals become raw
+completions in the pending list, resolved by the awaiting thread. -/
+private def processOpen (pc : LeanIn.Runtime.PinnedConn) (state : Http.H2.Multiplexer.State)
+    (active : List (UInt32 × Nat)) (pending : List (Nat × Completion))
     (handleId : Nat) (block : ByteArray) (endStream : Bool) (body : ByteArray) :
-    LeanIn.Runtime.Pinned (Except Http.H2.StreamError Http.H2.Multiplexer.State) := do
+    LeanIn.Runtime.Pinned
+      (LaneResult
+        (Http.H2.Multiplexer.State × List (UInt32 × Nat) × List (Nat × Completion))) := do
   match Http.H2.Multiplexer.submitRefusal? state block with
   | some exchangeError =>
-      let _ ← ownerIO pc do
-        match ← core.takeLive handleId with
-        | some latch => latch.publish (.error (streamFailureOfExchangeError exchangeError))
-        | none => pure ()
-      pure (.ok state)
+      pure (.ok (state, active, pending ++ [(handleId, .exchangeRefused exchangeError)]))
   | none =>
       let streamId := UInt32.ofNat (Http.H2.Multiplexer.State.nextClientStreamId state)
       match Http.H2.Multiplexer.step state (.submit block endStream body none) with
       | .error error =>
-          let _ ← ownerIO pc do
-            match ← core.takeLive handleId with
-            | some latch => latch.publish (.error (streamFailureOfStreamError error))
-            | none => pure ()
           -- A submission refusal is stream-local; the connection state is unchanged.
-          pure (.ok state)
+          pure (.ok (state, active, pending ++ [(handleId, .settled (.error error))]))
       | .ok (next, actions) =>
-          let _ ← ownerIO pc
-            (activeRef.modify fun entries => entries ++ [(streamId, handleId)])
-          match ← performActions pc core activeRef next actions with
-          | .ok () => pure (.ok next)
-          | .error error =>
-              let _ ← ownerIO pc (failConnectionState core activeRef next error)
-              pure (.error error)
+          let active' := active ++ [(streamId, handleId)]
+          match ← performActions pc next active' pending actions with
+          | .error failure => pure (.error failure)
+          | .ok (active'', pending') => pure (.ok (next, active'', pending'))
 
 /-- Process queued open commands in FIFO order. -/
-private partial def processCommands (pc : LeanIn.Runtime.PinnedConn) (core : Core)
-    (activeRef : IO.Ref (List (UInt32 × Nat))) (state : Http.H2.Multiplexer.State)
-    (commands : List Command) :
-    LeanIn.Runtime.Pinned (Except Http.H2.StreamError Http.H2.Multiplexer.State) := do
+private partial def processCommands (pc : LeanIn.Runtime.PinnedConn)
+    (state : Http.H2.Multiplexer.State) (active : List (UInt32 × Nat))
+    (pending : List (Nat × Completion)) (commands : List Command) :
+    LeanIn.Runtime.Pinned
+      (LaneResult
+        (Http.H2.Multiplexer.State × List (UInt32 × Nat) × List (Nat × Completion))) := do
   match commands with
-  | [] => pure (.ok state)
+  | [] => pure (.ok (state, active, pending))
   | .open handleId block endStream body :: rest =>
-      match ← processOpen pc core activeRef state handleId block endStream body with
-      | .error error => pure (.error error)
-      | .ok next => processCommands pc core activeRef next rest
+      match ← processOpen pc state active pending handleId block endStream body with
+      | .error failure => pure (.error failure)
+      | .ok (next, active', pending') => processCommands pc next active' pending' rest
 
-/-- End the body after a connection loss: close the mailbox so later opens refuse typed, fail
-every remaining live stream, and return a body error so `connectPinned` reports `.lost`. -/
-private def connectionLostEnd (pc : LeanIn.Runtime.PinnedConn) (core : Core)
-    (detail : String) : LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
-  let _ ← ownerIO pc do
-    CommandMailbox.close core.mailbox core.push
-    core.failLive (.connectionLost detail)
+/-- End the body after a connection loss: return the body error so the teardown step closes the
+mailbox, fails every remaining live stream and reports `.lost` on `connectPinned`. -/
+private def connectionLostEnd (detail : String) :
+    LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
   pure (.error (.userError detail))
 
-/-- The lane's lifetime loop: drain commands, process complete frames through the pure core, and
-otherwise park on `Pinned.race2` racing the single outstanding read against the wake cell. -/
+/-- The lane's lifetime loop: drain commands, process complete frames through the pure core,
+deliver the iteration's raw completions to their latches, and otherwise park on `Pinned.race2`
+racing the single outstanding read against the wake cell. The lane never blocks on application
+work: the pure core produces raw completions, the latch wake path signals the awaiting thread, and
+teardown happens in the connection episode's own step. -/
 private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
-    (activeRef : IO.Ref (List (UInt32 × Nat))) (state : Http.H2.Multiplexer.State)
-    (buffer : ByteArray)
-    (outstandingRead? : Option (LeanIn.Task.Join (Except IO.Error (Option ByteArray)))) :
+    (state : Http.H2.Multiplexer.State) (buffer : ByteArray)
+    (outstandingRead? : Option (LeanIn.Task.Join (Except IO.Error (Option ByteArray))))
+    (active : List (UInt32 × Nat)) :
     LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
   let (commands, mailboxClosed) ← ownerIO pc core.mailbox.drain
   if mailboxClosed then
-    let _ ← ownerIO pc
-      (core.failLive (.connectionLost
-        "the outbound HTTP/2 session was closed before the stream completed"))
+    -- The teardown step fails every live stream and closes the episode after the body returns;
+    -- the lane itself wakes no awaiter before its teardown has run.
     pure (.ok ())
   else
-    match ← processCommands pc core activeRef state commands with
-    | .error error =>
-        let detail := streamErrorText error
-        let _ ← ownerIO pc do
-          CommandMailbox.close core.mailbox core.push
-          core.failLive (.connectionLost detail)
-        pure (.error (.userError detail))
-    | .ok stateAfterCommands =>
-        match ← processFrames pc core activeRef stateAfterCommands buffer with
-        | .error error =>
-            let detail := streamErrorText error
-            let _ ← ownerIO pc do
-              CommandMailbox.close core.mailbox core.push
-              core.failLive (.connectionLost detail)
-            pure (.error (.userError detail))
-        | .ok (state', buffer') =>
+    match ← processCommands pc state active [] commands with
+    | .error (error, errorState, errorActive, errorPending) =>
+        let final := failAllCompletions errorActive errorPending errorState error
+        let _ ← ownerIO pc (core.recordFinalPending final)
+        pure (.error (.userError (streamErrorText error)))
+    | .ok (stateAfterCommands, activeAfterCommands, pendingAfterCommands) =>
+        match ← processFrames pc stateAfterCommands buffer activeAfterCommands
+            pendingAfterCommands with
+        | .error (error, errorState, errorActive, errorPending) =>
+            let final := failAllCompletions errorActive errorPending errorState error
+            let _ ← ownerIO pc (core.recordFinalPending final)
+            pure (.error (.userError (streamErrorText error)))
+        | .ok (state', buffer', active', pending') =>
+            if !pending'.isEmpty then
+              let _ ← ownerIO pc (core.deliverCompletions pending')
             let wakeCell ← ownerIO pc core.mailbox.currentWake
             match outstandingRead? with
             | some readCell =>
@@ -657,15 +726,15 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
                 | .inl readOutcome =>
                     match readOutcome with
                     | .ok (some bytes) =>
-                        laneLoop pc core activeRef state' (buffer' ++ bytes) none
+                        laneLoop pc core state' (buffer' ++ bytes) none active'
                     | .ok none =>
-                        connectionLostEnd pc core
+                        connectionLostEnd
                           "the HTTP/2 peer closed the connection"
                     | .error ioError =>
-                        connectionLostEnd pc core
+                        connectionLostEnd
                           s!"reading from the HTTP/2 connection failed: {causeText ioError}"
                 | .inr () =>
-                    laneLoop pc core activeRef state' buffer' (some readCell)
+                    laneLoop pc core state' buffer' (some readCell) active'
             | none =>
                 let readCell ← ownerIO pc
                   (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except IO.Error (Option ByteArray))))
@@ -681,15 +750,15 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
                 | .inl readOutcome =>
                     match readOutcome with
                     | .ok (some bytes) =>
-                        laneLoop pc core activeRef state' (buffer' ++ bytes) none
+                        laneLoop pc core state' (buffer' ++ bytes) none active'
                     | .ok none =>
-                        connectionLostEnd pc core
+                        connectionLostEnd
                           "the HTTP/2 peer closed the connection"
                     | .error ioError =>
-                        connectionLostEnd pc core
+                        connectionLostEnd
                           s!"reading from the HTTP/2 connection failed: {causeText ioError}"
                 | .inr () =>
-                    laneLoop pc core activeRef state' buffer' (some readCell)
+                    laneLoop pc core state' buffer' (some readCell) active'
 
 /-- The connection body: handshake, publish readiness, then run the lane loop for the
 connection's lifetime. A connection loss is returned as a body error so `connectPinned` reports
@@ -703,16 +772,15 @@ private def sessionBody (pc : LeanIn.Runtime.PinnedConn) (core : Core)
       pure (.error (.userError (Error.toString error)))
   | .ok (server, rest) =>
       let _ ← ownerIO pc (setup.publish (.ok ()))
-      let activeRef ← ownerIO pc (IO.mkRef ([] : List (UInt32 × Nat)))
       let initial := Http.H2.Multiplexer.initialState server
-      laneLoop pc core activeRef initial rest none
+      laneLoop pc core initial rest none []
 
 /-! ## Typed public handles -/
 
 private structure StreamHandleImpl where
-  completion : Latch (Except StreamFailure Response)
+  completion : StreamLatch
   isOwner : IO Bool
-  awaitOnOwner : IO (Except StreamFailure Response)
+  awaitOnOwner : StreamLatch → IO Completion
 
 namespace StreamHandle
 
@@ -746,17 +814,21 @@ private def toImpl (handle : StreamHandle) : StreamHandleImpl :=
   (StreamHandle.spec).toImpl handle
 
 /-- Wait for this stream's terminal response or typed failure. Called from the carrier loop's
-owning thread, this drives the loop until the outcome is published; called from any other thread,
-it waits for the lane while the owning thread keeps the loop driven. -/
+owning thread, this parks a completion wait that the loop driver keeps pumping while the lane's
+read and wake arms run; called from any other thread, it waits on the completion latch's condvar
+while the owning thread keeps the loop driven. The raw completion's response assembly and failure
+classification run here, on the awaiting thread, never on the lane. -/
 def await (handle : StreamHandle) : IO (Except StreamFailure Response) := do
   let impl := toImpl handle
-  match ← impl.completion.peek with
-  | some outcome => pure outcome
-  | none =>
-      if ← impl.isOwner then
-        impl.awaitOnOwner
-      else
-        Latch.awaitBlocking impl.completion
+  let completion ←
+    match ← impl.completion.peek with
+    | some outcome => pure outcome
+    | none =>
+        if ← impl.isOwner then
+          impl.awaitOnOwner impl.completion
+        else
+          Latch.awaitBlocking impl.completion
+  pure (completionToOutcome completion)
 
 end StreamHandle
 
@@ -774,11 +846,11 @@ private inductive CloseDecision where
 
 private structure SessionImpl where
   mailbox : CommandMailbox
-  live : Std.Mutex (List (Nat × Latch (Except StreamFailure Response)))
+  live : Std.Mutex (List (Nat × StreamLatch))
   nextId : IO.Ref Nat
   push : LeanIn.Task.Item → BaseIO Unit
   isOwner : IO Bool
-  awaitOnOwner : Latch (Except StreamFailure Response) → IO (Except StreamFailure Response)
+  awaitOnOwner : StreamLatch → IO Completion
   closeLane : IO (Option Error)
 
 namespace Session
@@ -834,7 +906,7 @@ def openStream (session : Session) (request : Request) :
                 (Http.H2.Codec.Hpack.encodeHeaderList (Http.H2.requestFields request)
                   Http.H2.Codec.Hpack.DynamicTable.empty .withoutIndexing false).1
               let endStream := request.body.isEmpty
-              let latch ← Latch.new (α := Except StreamFailure Response) impl.push
+              let latch ← Latch.new (α := Completion) impl.push
               let handleId ← impl.nextId.modifyGet fun n => (n, n + 1)
               impl.live.atomically do
                 modify fun entries => entries ++ [(handleId, latch)]
@@ -844,7 +916,7 @@ def openStream (session : Session) (request : Request) :
                   let handleImpl : StreamHandleImpl :=
                     { completion := latch
                       isOwner := impl.isOwner
-                      awaitOnOwner := impl.awaitOnOwner latch }
+                      awaitOnOwner := impl.awaitOnOwner }
                   pure (.ok (StreamHandle.ofImpl handleImpl))
               | .full =>
                   removeLiveEntry impl.live handleId
@@ -858,9 +930,10 @@ def openStream (session : Session) (request : Request) :
 /-- Close the session. The first caller closes the command mailbox, which wakes the lane, waits
 for the connection body to return and the connection to close, and reports `none` for a clean
 close or `some error` for the first typed failure observed (a lost connection or teardown
-failure). Later callers observe the same result. Called on the loop's owning thread, it drives
-the loop while waiting; called from another thread, it waits while the owning thread keeps the
-loop driven. -/
+failure). The lane returns on the closed mailbox without waiting for any live stream's
+application work; teardown fails the live streams typed. Later callers observe the same result.
+Called on the loop's owning thread, it drives the loop while waiting; called from another
+thread, it waits while the owning thread keeps the loop driven. -/
 def close (session : Session) : IO (Option Error) :=
   (toImpl session).closeLane
 
@@ -927,14 +1000,15 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
             return .error (.connectFailed
               "the outbound HTTP/2 dispatcher connect must be issued on the carrier loop's owning thread inside Runtime.withCarrierLoop")
           let mailbox ← CommandMailbox.new
-          let live ← Std.Mutex.new ([] : List (Nat × Latch (Except StreamFailure Response)))
+          let live ← Std.Mutex.new ([] : List (Nat × StreamLatch))
           let nextId ← IO.mkRef (0 : Nat)
           let push : LeanIn.Task.Item → BaseIO Unit :=
             fun item => LeanIn.Sched.Executor.pushPinnedRaw executor 0 item
           let cancelToken ← LeanIn.Task.Cancel.new
+          let finalPending ← Std.Mutex.new ([] : List (Nat × Completion))
           let core : Core :=
             { mailbox := mailbox, live := live, nextId := nextId, push := push,
-              cancelToken := cancelToken }
+              cancelToken := cancelToken, finalPending := finalPending }
           let setup ← Latch.new (α := Except Error Unit) push
           let exit ← Latch.new (α := Except Error Unit) push
           let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
@@ -948,20 +1022,24 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
               match outcome with
               | .ok (.done ()) =>
                   CommandMailbox.close mailbox push
-                  core.failLive (.connectionLost
-                    "the outbound HTTP/2 session was closed before the stream completed")
+                  core.failLive
+                    "the outbound HTTP/2 session was closed before the stream completed"
                   exit.publish (.ok ())
               | .ok (.lost cause) =>
                   let detail := causeText cause
                   CommandMailbox.close mailbox push
-                  core.failLive (.connectionLost detail)
+                  let final ← core.takeFinalPending
+                  core.deliverCompletions final
+                  core.failLive detail
                   setup.publish (.error (.receiveFailed detail))
                   exit.publish (.error (.receiveFailed detail))
               | .error failure =>
                   let failureError := connectFailureError failure
                   let detail := Error.toString failureError
                   CommandMailbox.close mailbox push
-                  core.failLive (.connectionLost detail)
+                  let final ← core.takeFinalPending
+                  core.deliverCompletions final
+                  core.failLive detail
                   setup.publish (.error failureError)
                   exit.publish (.error failureError)
               k () ctx') ctx⟩
@@ -972,8 +1050,7 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
               let _ ← LeanIn.Runtime.runOn lp executor (Latch.awaitAsync exit)
               pure (.error error)
           | .ok () =>
-              let awaitOnOwnerLatch :
-                  Latch (Except StreamFailure Response) → IO (Except StreamFailure Response) :=
+              let awaitOnOwnerLatch : StreamLatch → IO Completion :=
                 fun latch => LeanIn.Runtime.runOn lp executor (Latch.awaitAsync latch)
               let closeState ← Std.Mutex.new ({} : CloseState)
               let closeReady ← Std.Condvar.new
