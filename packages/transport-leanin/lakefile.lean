@@ -30,10 +30,10 @@ package «transport-leanin» where
 /-- The shared HTTP package, whose values, wire codecs and exchange engine this adapter pumps. -/
 require http from "../.."
 
-/-- LeanIn is the concurrency runtime this adapter carries its exchange over, pinned to the `v0.15.1`
+/-- LeanIn is the concurrency runtime this adapter carries its exchange over, pinned to the `v0.18.0`
 release tag. The carrier failure mapping keeps a cancellation and a deadline distinct in the detail
 it reports, though both surface as `TransportLeanin.Error.connectFailed`. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.15.1"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.18.0"
 
 /-- The shared TLS session, pinned to its release tag. It performs no transport I/O; this package
 keeps the socket and feeds the session. -/
@@ -56,5 +56,53 @@ require it. `-luv` is the libuv LeanIn's socket shim wraps; `-lssl -lcrypto` are
 TLS session's bridge wraps. -/
 lean_exe «transport-leanin-check» where
   root := `Main
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 carrier behavior contract: one bodyless request over the owner-lane relays
+against the package-local loopback peer in mode `mux-single`. Its root module arrives with the
+check source, and the executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-carrier-contract» where
+  root := `H2CarrierContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 pool session behavior contract: one bodyless request through
+`h2Pool` → `Pool.toTransport` → `Session.openStream` over the owner-lane relays against the
+package-local loopback peer in mode `mux-single`. Its root module arrives with the check source,
+and the executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-session-contract» where
+  root := `H2SessionContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 two-stream behavior contract: two bodyless GETs opened before either is
+awaited through `h2Pool` → `Pool.toTransport` → `Session.openStream`, each handle reporting its
+own stream identifier (1 and 3) and its own bound response over the owner-lane relays against the
+nghttp2 loopback peer in mode `multi-stream`. Its root module arrives with the check source, and
+the executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-two-streams-contract» where
+  root := `H2TwoStreamsContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The pinned HTTP/2 failure-scoping behavior contract: two concurrent bodyless streams over
+`h2Pool` → `Pool.toTransport` → `Session.openStream`, the first row observing a peer RST_STREAM
+code 7 as a typed transport failure on its own stream while the sibling completes, the second
+observing a peer GOAWAY code 11 / last-stream 1 on both active handles. Its root module arrives
+with the check source, and the executable links the same system libraries as
+`transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-failure-scoping-contract» where
+  root := `H2FailureScopingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 send-side credit-row behavior contract: a 70,000-octet bodySource upload
+and a bodyless control over `h2Pool` → `Pool.toTransport` → `Session.openStream` under a zero
+initial stream window, and two gated uploads sharing the connection credit, both answered only
+after the peer validates every DATA frame against its credit rows. Its root module arrives with
+the check source, and the executable links the same system libraries as
+`transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-credit-row-contract» where
+  root := `H2CreditRowContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

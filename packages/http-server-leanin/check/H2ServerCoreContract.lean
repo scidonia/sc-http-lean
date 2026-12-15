@@ -1,0 +1,929 @@
+/-
+  H2S1: the pure HTTP/2 server connection core's public promises.
+
+  Actor: the driver this core is written for, a consumer of `Http.H2.Server` that decides the
+  handshake, feeds one frame or one handler event at a time through `step`, and reads the
+  returned `Action`s and the observable state accessors.
+
+  Boundary: the public `Http.H2.Server` entry points only: the stateless handshake and parse
+  functions, the connection state machine (`initialState`, `step`, `failAll`, its accessors and
+  `Event`/`Action`), and the typed errors. No private `State` field is read, no internal call is
+  asserted, and no socket, runtime, clock, file, or double is involved: every input is a pure
+  value encoded through the public codec entry points, and every expected frame or refusal is
+  derived from those constructed values rather than retyped octets.
+
+  Given: each case builds its own `ServerSettings`/`ClientSettings` and initial state; no case
+  depends on another's side effects.
+
+  When: the cases drive the five recorded scenario groups: the handshake answer and refusal,
+  the request-head parser's accepted, refused, fragmented and trailers outcomes, DATA body
+  delivery with offset contiguity and withheld receive credit, connection-level flow-control
+  refusal and once-only `failAll` outcomes, and the response send window's credit release and
+  final DATA framing.
+
+  Then: each case asserts its own exact relation — the expected settings, answer frames,
+  RequestHead fields and typed RequestHeadError, body piece offsets/bytes and WINDOW_UPDATE
+  increments derived from the wire sizes, `.protocol (.flowControl _)` and once-only terminal
+  outcomes, and the DATA payloads, flags and WINDOW_UPDATE increments under the peer's window.
+
+  Why: the pure core's own promises — exact WINDOW_UPDATE increments, refusal typing, failAll
+  once-only behavior, and offset contiguity — are deterministic at this boundary and cannot be
+  isolated through the route contracts.
+
+  Run from the repository root:
+    nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-server-core-contract && lake exe http-server-leanin-h2-server-core-contract'
+-/
+import Http.H2
+
+open Http
+open Http.H2
+open Http.H2.Server
+
+namespace H2ServerCoreContract
+
+/-! ## Reporting -/
+
+def passRow (label : String) : IO Bool := do
+  IO.println s!"PASS {label}"
+  pure true
+
+def failRow (label detail : String) : IO Bool := do
+  IO.println s!"FAIL {label}: {detail}"
+  pure false
+
+def checkTrue (label : String) (condition : Bool) : IO Bool :=
+  if condition then passRow label
+  else failRow label "the condition did not hold"
+
+def checkEq {α : Type} (label : String) (expected actual : α) [BEq α] [Repr α] : IO Bool :=
+  if expected == actual then passRow label
+  else failRow label s!"expected {reprStr expected}, got {reprStr actual}"
+
+/-- A readable rendering of body bytes for failure messages. -/
+def describeBytes (bytes : ByteArray) : String :=
+  match String.fromUTF8? bytes with
+  | some text => reprStr text
+  | none =>
+    s!"<{bytes.size} octets: "
+      ++ String.intercalate " " (bytes.toList.map fun b => toString b.toNat) ++ ">"
+
+def checkEqBytes (label : String) (expected actual : ByteArray) : IO Bool :=
+  if expected == actual then passRow label
+  else failRow label s!"expected {describeBytes expected}, got {describeBytes actual}"
+
+def describeFrame (frame : Codec.Frame) : String :=
+  "frame(type=" ++ reprStr frame.frameType ++ ", flags=" ++ toString frame.flags.raw
+    ++ ", streamId=" ++ toString frame.streamId
+    ++ ", payload=" ++ describeBytes frame.payload ++ ")"
+
+def describeFrames (frames : Array Codec.Frame) : String :=
+  "[" ++ String.intercalate ", " (frames.toList.map describeFrame) ++ "]"
+
+def checkFramesEq (label : String) (expected actual : Array Codec.Frame) : IO Bool :=
+  if expected == actual then passRow label
+  else failRow label s!"expected {describeFrames expected}, got {describeFrames actual}"
+
+def outcomeEq : Except ServerError Unit → Except ServerError Unit → Bool
+  | .ok (), .ok () => true
+  | .error expected, .error actual => expected == actual
+  | _, _ => false
+
+def outcomesEq (expected actual : List (UInt32 × Except ServerError Unit)) : Bool :=
+  match expected, actual with
+  | [], [] => true
+  | e :: es, a :: as =>
+      e.1 == a.1 && outcomeEq e.2 a.2 && outcomesEq es as
+  | _, _ => false
+
+def describeOutcome : Except ServerError Unit → String
+  | .ok () => "ok ()"
+  | .error error => "error " ++ reprStr error
+
+def describeOutcomes (outcomes : Array (UInt32 × Except ServerError Unit)) : String :=
+  "[" ++ String.intercalate ", "
+    (outcomes.toList.map fun entry => s!"({entry.1}, {describeOutcome entry.2})") ++ "]"
+
+def checkOutcomesEq (label : String)
+    (expected actual : Array (UInt32 × Except ServerError Unit)) : IO Bool :=
+  if outcomesEq expected.toList actual.toList then passRow label
+  else failRow label s!"expected {describeOutcomes expected}, got {describeOutcomes actual}"
+
+/-! ## Input construction through the public codec -/
+
+def headerField (name value : String) : Codec.Hpack.HeaderField :=
+  ⟨name.toUTF8, value.toUTF8⟩
+
+def pairsToFields (pairs : Array (String × String)) : Array Codec.Hpack.HeaderField :=
+  pairs.map fun pair => headerField pair.1 pair.2
+
+def encodeBlock (fields : Array Codec.Hpack.HeaderField) : ByteArray :=
+  (Codec.Hpack.encodeHeaderList fields Codec.Hpack.DynamicTable.empty .withoutIndexing false).1
+
+def headersFrame (streamId : UInt32) (block : ByteArray) (endStream endHeaders : Bool) :
+    Codec.Frame :=
+  let flags := if endStream then Codec.Flags.endStream else Codec.Flags.none
+  let flags := if endHeaders then Codec.Flags.union flags Codec.Flags.endHeaders else flags
+  { frameType := .headers, flags := flags, streamId := streamId, payload := block }
+
+def continuationFrame (streamId : UInt32) (block : ByteArray) (endHeaders : Bool) :
+    Codec.Frame :=
+  { frameType := .continuation
+    flags := if endHeaders then Codec.Flags.endHeaders else Codec.Flags.none
+    streamId := streamId
+    payload := block }
+
+def dataFrame (streamId : UInt32) (bytes : ByteArray) (endStream : Bool) : Codec.Frame :=
+  { frameType := .data
+    flags := if endStream then Codec.Flags.endStream else Codec.Flags.none
+    streamId := streamId
+    payload := bytes }
+
+def paddedDataFrame (streamId : UInt32) (bytes : ByteArray) (padLength : Nat)
+    (endStream : Bool) : Codec.Frame :=
+  let padding := ByteArray.mk (Array.replicate padLength (0 : UInt8))
+  let base := Codec.Flags.padded
+  let flags := if endStream then Codec.Flags.union base Codec.Flags.endStream else base
+  { frameType := .data
+    flags := flags
+    streamId := streamId
+    payload := ByteArray.mk #[padLength.toUInt8] ++ bytes ++ padding }
+
+def rstStreamFrame (streamId : UInt32) (code : UInt32) : Codec.Frame :=
+  { frameType := .rstStream
+    flags := Codec.Flags.none
+    streamId := streamId
+    payload := ByteArray.mk
+      #[(code >>> 24).toUInt8, (code >>> 16).toUInt8,
+        (code >>> 8).toUInt8, code.toUInt8] }
+
+def windowUpdateFrame (streamId : UInt32) (increment : Nat) : Codec.Frame :=
+  let n : UInt32 := UInt32.ofNat increment
+  { frameType := .windowUpdate
+    flags := Codec.Flags.none
+    streamId := streamId
+    payload := ByteArray.mk
+      #[(n >>> 24).toUInt8, (n >>> 16).toUInt8, (n >>> 8).toUInt8, n.toUInt8] }
+
+def buildHeaders : List (String × String) → Except Http.HeaderError (Array Http.Header)
+  | [] => .ok #[]
+  | (name, value) :: rest => do
+      let header ← Http.Header.of? name value
+      let headers ← buildHeaders rest
+      pure (#[header] ++ headers)
+
+def defaultServer : ServerSettings := {}
+def defaultClient : ClientSettings := {}
+
+def basicRequestFields (path : String) : Array Codec.Hpack.HeaderField :=
+  #[headerField ":method" "GET", headerField ":scheme" "https",
+    headerField ":authority" "h2.test", headerField ":path" path]
+
+def openStreamExcept (state : State) (streamId : UInt32) (block : ByteArray)
+    (endStream : Bool) : Except ServerError (State × Array Action) :=
+  step state (.frame (headersFrame streamId block endStream true))
+
+/-! ## Action extraction -/
+
+def deliverHeads (actions : Array Action) : Array (UInt32 × RequestHead × Bool) :=
+  actions.filterMap fun action =>
+    match action with
+    | .deliverHead streamId head endStream => some (streamId, head, endStream)
+    | _ => none
+
+def deliverTrailersList (actions : Array Action) : Array (UInt32 × Array Http.Header) :=
+  actions.filterMap fun action =>
+    match action with
+    | .deliverTrailers streamId trailers => some (streamId, trailers)
+    | _ => none
+
+def deliverBodies (actions : Array Action) : Array (UInt32 × Nat × ByteArray × Bool) :=
+  actions.filterMap fun action =>
+    match action with
+    | .deliverBody streamId offset bytes endStream => some (streamId, offset, bytes, endStream)
+    | _ => none
+
+def publishes (actions : Array Action) : Array (UInt32 × Except ServerError Unit) :=
+  actions.filterMap fun action =>
+    match action with
+    | .publish streamId outcome => some (streamId, outcome)
+    | _ => none
+
+def windowUpdates (actions : Array Action) : Array (UInt32 × Nat) :=
+  actions.filterMap fun action =>
+    match action with
+    | .writeFrame frame =>
+      if frame.frameType == .windowUpdate then
+        some (frame.streamId,
+          (Http.H2.readUInt32 frame.payload 0 &&& Codec.maxStreamId).toNat)
+      else none
+    | _ => none
+
+def dataFrames (actions : Array Action) : Array Codec.Frame :=
+  actions.filterMap fun action =>
+    match action with
+    | .writeFrame frame => if frame.frameType == .data then some frame else none
+    | _ => none
+
+def checkSingleBodyDelivery (label : String) (actions : Array Action)
+    (expectedStream : UInt32) (expectedOffset : Nat) (expectedBytes : ByteArray)
+    (expectedEndStream : Bool) : IO Bool := do
+  match deliverBodies actions with
+  | #[ (streamId, offset, bytes, endStream) ] =>
+      let a ← checkEq (label ++ ": stream") expectedStream streamId
+      let b ← checkEq (label ++ ": offset") expectedOffset offset
+      let c ← checkEqBytes (label ++ ": bytes") expectedBytes bytes
+      let d ← checkEq (label ++ ": END_STREAM") expectedEndStream endStream
+      pure (a && b && c && d)
+  | deliveries =>
+      failRow label s!"expected one body delivery, got {deliveries.size}"
+
+def checkSingleData (label : String) (actions : Array Action) (expectedStream : UInt32)
+    (expectedPayload : ByteArray) (expectedEndStream : Bool) : IO Bool := do
+  match dataFrames actions with
+  | #[frame] =>
+      let a ← checkEq (label ++ ": stream") expectedStream frame.streamId
+      let b ← checkEqBytes (label ++ ": payload") expectedPayload frame.payload
+      let expectedFlags :=
+        if expectedEndStream then Codec.Flags.endStream else Codec.Flags.none
+      let c ← checkEq (label ++ ": flags") expectedFlags frame.flags
+      pure (a && b && c)
+  | frames =>
+      failRow label s!"expected exactly one DATA frame, got {frames.size}"
+
+/-! ## Scenario 1 — handshake answer -/
+
+def handshakeAdvertisedCase : IO Bool := do
+  let frameSize := 20000
+  let window := 1234
+  let concurrency := 7
+  let server : ServerSettings :=
+    { maxFrameSize := frameSize, initialWindowSize := window,
+      maxConcurrentStreams := some concurrency }
+  let expected : Array Codec.Settings.Setting :=
+    #[ { id := .maxFrameSize, value := UInt32.ofNat frameSize },
+       { id := .initialWindowSize, value := UInt32.ofNat window },
+       { id := .maxConcurrentStreams, value := UInt32.ofNat concurrency } ]
+  let a ← checkEq
+    "H2S1 handshake: advertisedSettings carries exactly the configured limits"
+    expected (advertisedSettings server)
+  let b ← checkTrue
+    "H2S1 handshake: advertisedSettings never carries ENABLE_PUSH"
+    (!(advertisedSettings server).any fun setting => setting.id == .enablePush)
+  let serverNoLimit : ServerSettings :=
+    { maxFrameSize := frameSize, initialWindowSize := window }
+  let expectedNoLimit : Array Codec.Settings.Setting :=
+    #[ { id := .maxFrameSize, value := UInt32.ofNat frameSize },
+       { id := .initialWindowSize, value := UInt32.ofNat window } ]
+  let c ← checkEq
+    "H2S1 handshake: advertisedSettings omits MAX_CONCURRENT_STREAMS when unconfigured"
+    expectedNoLimit (advertisedSettings serverNoLimit)
+  pure (a && b && c)
+
+def handshakeAcceptCase : IO Bool := do
+  let frameSize := 20000
+  let window := 1234
+  let server : ServerSettings :=
+    { maxFrameSize := frameSize, initialWindowSize := window }
+  let clientFrameSize := 32768
+  let clientWindow := 8192
+  let clientInput : Array Codec.Settings.Setting :=
+    #[ { id := .enablePush, value := 0 },
+       { id := .initialWindowSize, value := UInt32.ofNat clientWindow },
+       { id := .maxFrameSize, value := UInt32.ofNat clientFrameSize } ]
+  match Codec.Settings.frame clientInput with
+  | .error error =>
+      failRow "H2S1 handshake: client initial SETTINGS encode" (reprStr error)
+  | .ok initialFrame =>
+      match Codec.Settings.frame (advertisedSettings server) with
+      | .error error =>
+          failRow "H2S1 handshake: server SETTINGS encode" (reprStr error)
+      | .ok serverFrame =>
+          let expectedClient : ClientSettings :=
+            { maxFrameSize := clientFrameSize, initialWindowSize := clientWindow,
+              maxConcurrentStreams := none }
+          let expectedAnswer : Array Codec.Frame :=
+            #[serverFrame, Codec.Settings.ackFrame]
+          match handshakeAnswer server with
+          | .error error =>
+              failRow "H2S1 handshake: handshakeAnswer succeeds" (reprStr error)
+          | .ok answer =>
+              let a ← checkFramesEq
+                "H2S1 handshake: handshakeAnswer emits the server SETTINGS then the client SETTINGS ACK"
+                expectedAnswer answer
+              match acceptClientHandshake server connectionPreface initialFrame with
+              | .error error =>
+                  failRow "H2S1 handshake: acceptClientHandshake accepts a valid client handshake"
+                    (reprStr error)
+              | .ok (client, acceptedAnswer) =>
+                  let b ← checkEq
+                    "H2S1 handshake: accepted client limits bind the peer's SETTINGS"
+                    expectedClient client
+                  let c ← checkFramesEq
+                    "H2S1 handshake: acceptClientHandshake returns the server answer frames"
+                    expectedAnswer acceptedAnswer
+                  pure (a && b && c)
+
+def handshakeRefusalCase : IO Bool := do
+  let server : ServerSettings := {}
+  let validFrameResult := Codec.Settings.frame #[{ id := .enablePush, value := 0 }]
+  match validFrameResult with
+  | .error error => failRow "H2S1 handshake: client SETTINGS encode" (reprStr error)
+  | .ok initialFrame =>
+      let wrongPreface := "PRI * HTTP/2.0\r\n\r\nSM\r\n\r".toUTF8
+      let prefaceResult : Except ServerError Unit := validateClientPreface wrongPreface
+      let a ←
+        match prefaceResult with
+        | .error .prefaceMismatch =>
+            passRow "H2S1 handshake: a wrong preface is .prefaceMismatch"
+        | .error other =>
+            failRow "H2S1 handshake: a wrong preface is .prefaceMismatch"
+              s!"got {reprStr other}"
+        | .ok () =>
+            failRow "H2S1 handshake: a wrong preface is .prefaceMismatch" "got an accepted preface"
+      match acceptClientHandshake server wrongPreface initialFrame with
+      | .error .prefaceMismatch =>
+          let b ← passRow
+            "H2S1 handshake: acceptClientHandshake refuses a wrong preface as .prefaceMismatch"
+          let pingFrame : Codec.Frame :=
+            { frameType := .ping, flags := Codec.Flags.none, streamId := 0,
+              payload := ByteArray.mk (Array.replicate 8 (0 : UInt8)) }
+          let c ←
+            match validateInitialSettings pingFrame with
+            | .error (.protocol (.unexpectedFrame frameType streamId)) => do
+                let typeOk ← checkEq
+                  "H2S1 handshake: a non-SETTINGS first frame is refused with its frame type"
+                  Codec.FrameType.ping frameType
+                let streamOk ← checkEq
+                  "H2S1 handshake: a non-SETTINGS first frame is refused with its stream id"
+                  (0 : UInt32) streamId
+                pure (typeOk && streamOk)
+            | .error other =>
+                failRow "H2S1 handshake: a non-SETTINGS first frame is refused as unexpectedFrame"
+                  s!"got {reprStr other}"
+            | .ok _ =>
+                failRow "H2S1 handshake: a non-SETTINGS first frame is refused as unexpectedFrame"
+                  "got an accepted ClientSettings"
+          let d ←
+            match validateInitialSettings Codec.Settings.ackFrame with
+            | .error (.protocol .unexpectedSettingsAck) =>
+                passRow "H2S1 handshake: a SETTINGS ACK as the first frame is refused as unexpectedSettingsAck"
+            | .error other =>
+                failRow "H2S1 handshake: a SETTINGS ACK as the first frame is refused as unexpectedSettingsAck"
+                  s!"got {reprStr other}"
+            | .ok _ =>
+                failRow "H2S1 handshake: a SETTINGS ACK as the first frame is refused as unexpectedSettingsAck"
+                  "got an accepted ClientSettings"
+          pure (a && b && c && d)
+      | .error other =>
+          let b ← failRow
+            "H2S1 handshake: acceptClientHandshake refuses a wrong preface as .prefaceMismatch"
+            s!"got {reprStr other}"
+          pure (a && b)
+      | .ok _ =>
+          let b ← failRow
+            "H2S1 handshake: acceptClientHandshake refuses a wrong preface as .prefaceMismatch"
+            "got an accepted handshake"
+          pure (a && b)
+
+def handshakeAckStateCase : IO Bool := do
+  let state0 := initialState defaultServer defaultClient
+  let a ← checkTrue
+    "H2S1 handshake: initialState starts with serverSettingsAcknowledged false"
+    (!state0.serverSettingsAcknowledged)
+  match step state0 (.frame Codec.Settings.ackFrame) with
+  | .error error =>
+      failRow "H2S1 handshake: a SETTINGS ACK frame is accepted" (reprStr error)
+  | .ok (state1, _) =>
+      let b ← checkTrue
+        "H2S1 handshake: a SETTINGS ACK frame flips serverSettingsAcknowledged"
+        state1.serverSettingsAcknowledged
+      pure (a && b)
+
+/-! ## Scenario 2 — request-head rules -/
+
+def acceptedMethodText := "POST"
+def acceptedScheme := "https"
+def acceptedAuthority := "api.example.test:8443"
+def acceptedPath := "/items?x=1"
+def acceptedRegularPairs : Array (String × String) :=
+  #[("x-one", "alpha"), ("te", "trailers"), ("x-two", "beta")]
+
+def acceptedRequestFields : Array Codec.Hpack.HeaderField :=
+  #[headerField ":method" acceptedMethodText,
+    headerField ":scheme" acceptedScheme,
+    headerField ":authority" acceptedAuthority,
+    headerField ":path" acceptedPath]
+    ++ pairsToFields acceptedRegularPairs
+
+def acceptedRequestHead : Except String RequestHead := do
+  let method ←
+    match Http.Method.ofString? acceptedMethodText with
+    | some method => pure method
+    | none => throw s!"invalid method fixture {acceptedMethodText}"
+  let headers ←
+    match buildHeaders acceptedRegularPairs.toList with
+    | .ok headers => pure headers
+    | .error error => throw s!"invalid header fixture {reprStr error}"
+  pure
+    { method := method, scheme := acceptedScheme, authority := acceptedAuthority,
+      path := acceptedPath, headers := headers }
+
+def requestHeadAcceptedCase : IO Bool := do
+  match acceptedRequestHead with
+  | .error detail => failRow "H2S1 request head: fixture builds" detail
+  | .ok expectedHead =>
+      let state := initialState defaultServer defaultClient
+      let frame := headersFrame 1 (encodeBlock acceptedRequestFields) true true
+      match step state (.frame frame) with
+      | .error error => failRow "H2S1 request head: well-formed block accepted" (reprStr error)
+      | .ok (_, actions) =>
+          let a ← checkEq
+            "H2S1 request head: a well-formed block delivers exactly one deliverHead"
+            #[ (1, expectedHead, true) ] (deliverHeads actions)
+          let ids ← checkEq
+            "H2S1 request head: the delivered head binds pseudo-fields and regular wire order"
+            (1 : UInt32) (match deliverHeads actions with | #[ (id, _, _) ] => id | _ => 0)
+          let fields ← checkEq
+            "H2S1 request head: the delivered head carries the constructed RequestHead"
+            expectedHead (match deliverHeads actions with | #[ (_, head, _) ] => head | _ => expectedHead)
+          pure (a && ids && fields)
+
+def requestHeadRefusalCase (label : String) (fields : Array Codec.Hpack.HeaderField)
+    (expected : RequestHeadError) : IO Bool := do
+  let state := initialState defaultServer defaultClient
+  let frame := headersFrame 1 (encodeBlock fields) true true
+  match step state (.frame frame) with
+  | .error (.requestHead error) => checkEq label expected error
+  | .error other =>
+      failRow label s!"expected .requestHead {reprStr expected}, got {reprStr other}"
+  | .ok _ =>
+      failRow label s!"expected .requestHead {reprStr expected}, got an accepted step"
+
+def requestHeadRefusalsCase : IO Bool := do
+  let afterName := ":scheme"
+  let a ← requestHeadRefusalCase
+    "H2S1 request head: a pseudo-header after a regular field is pseudoAfterRegular"
+    #[headerField ":method" "GET", headerField "x-early" "1",
+      headerField afterName "https", headerField ":authority" "a.test",
+      headerField ":path" "/"]
+    (.pseudoAfterRegular afterName)
+  let dupName := ":method"
+  let b ← requestHeadRefusalCase
+    "H2S1 request head: a duplicate pseudo-header is duplicatePseudo"
+    #[headerField dupName "GET", headerField dupName "POST",
+      headerField ":scheme" "https", headerField ":authority" "a.test",
+      headerField ":path" "/"]
+    (.duplicatePseudo dupName)
+  let unknownName := ":protocol"
+  let c ← requestHeadRefusalCase
+    "H2S1 request head: an unknown pseudo-header is unknownPseudo"
+    (#[headerField ":method" "GET", headerField ":scheme" "https",
+       headerField ":authority" "a.test", headerField ":path" "/",
+       headerField unknownName "websocket"])
+    (.unknownPseudo unknownName)
+  let upperName := "X-Thing"
+  let d ← requestHeadRefusalCase
+    "H2S1 request head: an uppercase field name is uppercaseFieldName"
+    (#[headerField ":method" "GET", headerField ":scheme" "https",
+       headerField ":authority" "a.test", headerField ":path" "/",
+       headerField upperName "value"])
+    (.uppercaseFieldName upperName)
+  let connName := "connection"
+  let e ← requestHeadRefusalCase
+    "H2S1 request head: a connection-specific field is connectionSpecificHeader"
+    (#[headerField ":method" "GET", headerField ":scheme" "https",
+       headerField ":authority" "a.test", headerField ":path" "/",
+       headerField connName "close"])
+    (.connectionSpecificHeader connName)
+  let teName := "te"
+  let teValue := "gzip"
+  let f ← requestHeadRefusalCase
+    "H2S1 request head: a te field other than trailers is teNotTrailers"
+    (#[headerField ":method" "GET", headerField ":scheme" "https",
+       headerField ":authority" "a.test", headerField ":path" "/",
+       headerField teName teValue])
+    (.teNotTrailers teValue)
+  let forbiddenScheme := ":scheme"
+  let g ← requestHeadRefusalCase
+    "H2S1 request head: CONNECT carrying :scheme is forbiddenPseudo"
+    #[headerField ":method" "CONNECT", headerField ":authority" "a.test:443",
+      headerField forbiddenScheme "https"]
+    (.forbiddenPseudo forbiddenScheme)
+  let forbiddenPath := ":path"
+  let h ← requestHeadRefusalCase
+    "H2S1 request head: CONNECT carrying :path is forbiddenPseudo"
+    #[headerField ":method" "CONNECT", headerField ":authority" "a.test:443",
+      headerField forbiddenPath "/"]
+    (.forbiddenPseudo forbiddenPath)
+  let i ← requestHeadRefusalCase
+    "H2S1 request head: a non-CONNECT request missing :method is missingPseudo"
+    #[headerField ":scheme" "https", headerField ":authority" "a.test",
+      headerField ":path" "/"]
+    (.missingPseudo ":method")
+  let j ← requestHeadRefusalCase
+    "H2S1 request head: a non-CONNECT request missing :scheme is missingPseudo"
+    #[headerField ":method" "GET", headerField ":authority" "a.test",
+      headerField ":path" "/"]
+    (.missingPseudo ":scheme")
+  let k ← requestHeadRefusalCase
+    "H2S1 request head: a non-CONNECT request missing :authority is missingPseudo"
+    #[headerField ":method" "GET", headerField ":scheme" "https",
+      headerField ":path" "/"]
+    (.missingPseudo ":authority")
+  let l ← requestHeadRefusalCase
+    "H2S1 request head: a non-CONNECT request missing :path is missingPseudo"
+    #[headerField ":method" "GET", headerField ":scheme" "https",
+      headerField ":authority" "a.test"]
+    (.missingPseudo ":path")
+  let m ← do
+    let connectAuthority := "a.test:443"
+    let state := initialState defaultServer defaultClient
+    let fields := #[headerField ":method" "CONNECT", headerField ":authority" connectAuthority]
+    match step state (.frame (headersFrame 1 (encodeBlock fields) true true)) with
+    | .error error =>
+        failRow "H2S1 request head: a CONNECT with :method and :authority is accepted"
+          (reprStr error)
+    | .ok (_, actions) =>
+        match deliverHeads actions with
+        | #[ (_, head, true) ] => do
+            let methodOk ←
+              match Http.Method.ofString? "CONNECT" with
+              | some method =>
+                  checkEq "H2S1 request head: CONNECT binds :method to the extension method"
+                    method head.method
+              | none =>
+                  failRow "H2S1 request head: CONNECT fixture method parses" "Method.ofString? refused"
+            let authorityOk ← checkEq
+              "H2S1 request head: CONNECT binds :authority"
+              connectAuthority head.authority
+            let schemeOk ← checkEq
+              "H2S1 request head: CONNECT leaves :scheme empty"
+              "" head.scheme
+            let pathOk ← checkEq
+              "H2S1 request head: CONNECT leaves :path empty"
+              "" head.path
+            pure (methodOk && authorityOk && schemeOk && pathOk)
+        | _ =>
+            failRow "H2S1 request head: a CONNECT with :method and :authority is accepted"
+              "expected one deliverHead"
+  pure (a && b && c && d && e && f && g && h && i && j && k && l && m)
+
+def requestHeadFragmentedCase : IO Bool := do
+  match acceptedRequestHead with
+  | .error detail => failRow "H2S1 request head: fragmented fixture builds" detail
+  | .ok expectedHead =>
+      let block := encodeBlock acceptedRequestFields
+      let split := block.size / 2
+      if split == 0 || split >= block.size then
+        failRow "H2S1 request head: fragmented block splits" s!"block size {block.size}"
+      else
+        let state := initialState defaultServer defaultClient
+        let first := headersFrame 1 (block.extract 0 split) false false
+        match step state (.frame first) with
+        | .error error =>
+            failRow "H2S1 request head: HEADERS fragment is accepted" (reprStr error)
+        | .ok (state1, actions1) =>
+            let a ← checkEq
+              "H2S1 request head: an incomplete HEADERS block delivers no head yet"
+              (#[] : Array (UInt32 × RequestHead × Bool)) (deliverHeads actions1)
+            let second := continuationFrame 1 (block.extract split block.size) true
+            match step state1 (.frame second) with
+            | .error error =>
+                failRow "H2S1 request head: final CONTINUATION is accepted" (reprStr error)
+            | .ok (_, actions2) =>
+                let b ← checkEq
+                  "H2S1 request head: a fragmented HEADERS + CONTINUATION block delivers one head"
+                  #[ (1, expectedHead, false) ] (deliverHeads actions2)
+                pure (a && b)
+
+def requestHeadTrailersCase : IO Bool := do
+  let trailerPairs : Array (String × String) :=
+    #[("x-trailer-one", "v1"), ("x-trailer-two", "v2")]
+  let trailerFields := pairsToFields trailerPairs
+  let trailerBlock := encodeBlock trailerFields
+  let state := initialState defaultServer defaultClient
+  match openStreamExcept state 1 (encodeBlock acceptedRequestFields) false with
+  | .error error =>
+      failRow "H2S1 request head: opening the stream for trailers succeeds" (reprStr error)
+  | .ok (openState, _) =>
+      match buildHeaders trailerPairs.toList with
+      | .error error =>
+          failRow "H2S1 request head: trailers fixture builds" (reprStr error)
+      | .ok expectedTrailers =>
+          let trailerFrame := headersFrame 1 trailerBlock true true
+          match step openState (.frame trailerFrame) with
+          | .error error =>
+              failRow "H2S1 request head: END_STREAM trailers on an active stream are accepted"
+                (reprStr error)
+          | .ok (_, actions) =>
+              let a ← checkEq
+                "H2S1 request head: a second block on an active stream delivers deliverTrailers"
+                #[ (1, expectedTrailers) ] (deliverTrailersList actions)
+              let b ← checkEq
+                "H2S1 request head: the trailers block delivers no second deliverHead"
+                (#[] : Array (UInt32 × RequestHead × Bool)) (deliverHeads actions)
+              let noEndFrame := headersFrame 1 trailerBlock false true
+              let c ←
+                match step openState (.frame noEndFrame) with
+                | .error (.protocol .trailersWithoutEndStream) =>
+                    passRow "H2S1 request head: a trailers block without END_STREAM is refused"
+                | .error other =>
+                    failRow "H2S1 request head: a trailers block without END_STREAM is refused"
+                      s!"got {reprStr other}"
+                | .ok _ =>
+                    failRow "H2S1 request head: a trailers block without END_STREAM is refused"
+                      "got an accepted step"
+              let pseudoName := ":path"
+              let pseudoFields := #[headerField pseudoName "/oops"]
+              let pseudoFrame := headersFrame 1 (encodeBlock pseudoFields) true true
+              let d ←
+                match step openState (.frame pseudoFrame) with
+                | .error (.protocol (.invalidPseudoField name)) => do
+                    let got ← checkEq
+                      "H2S1 request head: a pseudo-header in trailers is invalidPseudoField"
+                      pseudoName name
+                    pure got
+                | .error other =>
+                    failRow "H2S1 request head: a pseudo-header in trailers is invalidPseudoField"
+                      s!"got {reprStr other}"
+                | .ok _ =>
+                    failRow "H2S1 request head: a pseudo-header in trailers is invalidPseudoField"
+                      "got an accepted step"
+              pure (a && b && c && d)
+
+/-! ## Scenario 3 — offset contiguity and credit withholding -/
+
+def bodyContiguityCase : IO Bool := do
+  let state := initialState defaultServer defaultClient
+  match openStreamExcept state 1 (encodeBlock (basicRequestFields "/body")) false with
+  | .error error => failRow "H2S1 body: opening the request stream succeeds" (reprStr error)
+  | .ok (openState, _) =>
+      let firstBytes := "hello".toUTF8
+      let secondBytes := "world!".toUTF8
+      let padLength := 3
+      let firstFrame := paddedDataFrame 1 firstBytes padLength false
+      let secondFrame := dataFrame 1 secondBytes true
+      let firstWire := 1 + firstBytes.size + padLength
+      let secondWire := secondBytes.size
+      match step openState (.frame firstFrame) with
+      | .error error => failRow "H2S1 body: padded DATA is accepted" (reprStr error)
+      | .ok (s1, a1) =>
+          let a ← checkSingleBodyDelivery
+            "H2S1 body: padded DATA delivers its application octets at offset 0"
+            a1 1 0 firstBytes false
+          let b ← checkEq
+            "H2S1 body: a DATA step that charged credit emits no WINDOW_UPDATE write"
+            (#[] : Array (UInt32 × Nat)) (windowUpdates a1)
+          let c ← checkEq
+            "H2S1 body: unconsumedBodyOctets counts delivered application octets"
+            firstBytes.size (s1.unconsumedBodyOctets 1)
+          let d ← checkEq
+            "H2S1 body: withheldReceiveCredit counts the charged wire payload including padding"
+            firstWire (s1.withheldReceiveCredit 1)
+          match step s1 (.frame secondFrame) with
+          | .error error => failRow "H2S1 body: unpadded DATA is accepted" (reprStr error)
+          | .ok (s2, a2) =>
+              let firstOffset := 0
+              let firstLength := firstBytes.size
+              let e ← checkSingleBodyDelivery
+                "H2S1 body: the next DATA piece's offset is the previous offset plus its length"
+                a2 1 (firstOffset + firstLength) secondBytes true
+              let f ← checkEq
+                "H2S1 body: the second DATA step emits no WINDOW_UPDATE write"
+                (#[] : Array (UInt32 × Nat)) (windowUpdates a2)
+              let g ← checkEq
+                "H2S1 body: unconsumedBodyOctets accumulates delivered application octets"
+                (firstBytes.size + secondBytes.size) (s2.unconsumedBodyOctets 1)
+              let h ← checkEq
+                "H2S1 body: withheldReceiveCredit accumulates the charged wire payload"
+                (firstWire + secondWire) (s2.withheldReceiveCredit 1)
+              let consumed := firstBytes.size + secondBytes.size
+              let paddingReleased :=
+                (firstWire - firstBytes.size) + (secondWire - secondBytes.size)
+              let expectedGrant := consumed + paddingReleased
+              match step s2 (.bodyConsumed 1 consumed) with
+              | .error error =>
+                  failRow "H2S1 body: bodyConsumed accepts the delivered octets" (reprStr error)
+              | .ok (s3, a3) =>
+                  let i ← checkEq
+                    "H2S1 body: bodyConsumed emits one stream and one connection WINDOW_UPDATE with consumed octets plus released padding"
+                    #[ (1, expectedGrant), (0, expectedGrant) ] (windowUpdates a3)
+                  let j ← checkEq
+                    "H2S1 body: unconsumedBodyOctets drops to zero after consumption"
+                    0 (s3.unconsumedBodyOctets 1)
+                  let k ← checkEq
+                    "H2S1 body: withheldReceiveCredit drops to zero for the consumed amount"
+                    0 (s3.withheldReceiveCredit 1)
+                  pure (a && b && c && d && e && f && g && h && i && j && k)
+
+/-! ## Scenario 4 — connection-level refusal and once-only outcomes -/
+
+def windowRefusalCheck (label : String) (server : ServerSettings)
+    (makeFrame : Unit → Codec.Frame) : IO Bool := do
+  let state := initialState server defaultClient
+  match openStreamExcept state 1 (encodeBlock (basicRequestFields "/window")) false with
+  | .error error => failRow label s!"opening the request stream failed: {reprStr error}"
+  | .ok (openState, _) =>
+      match step openState (.frame (makeFrame ())) with
+      | .ok _ =>
+          failRow label "expected a connection-level flow-control refusal, got an accepted step"
+      | .error error =>
+          match error with
+          | .protocol (.flowControl _) =>
+              let a ← passRow
+                s!"{label}: DATA above a receive window is refused as .protocol (.flowControl _)"
+              let (closed, outcomes) := failAll openState error
+              let b ← checkTrue
+                s!"{label}: failAll marks the connection closed"
+                closed.isClosed
+              let expectedOutcomes : Array (UInt32 × Except ServerError Unit) :=
+                #[ (1, .error error) ]
+              let c ← checkOutcomesEq
+                s!"{label}: failAll publishes the same typed error for the active stream"
+                expectedOutcomes outcomes
+              let (closedAgain, more) := failAll closed error
+              let d ← checkTrue
+                s!"{label}: a second failAll on the closed state publishes nothing more"
+                (more.isEmpty && closedAgain.isClosed)
+              pure (a && b && c && d)
+          | other =>
+              failRow label s!"expected .protocol (.flowControl _), got {reprStr other}"
+
+def streamWindowRefusalCase : IO Bool := do
+  let window := 4
+  let server : ServerSettings := { initialWindowSize := window }
+  let over := window + 1
+  let payload := ByteArray.mk (Array.replicate over (0 : UInt8))
+  windowRefusalCheck
+    "H2S1 refusal (stream window)"
+    server
+    (fun _ => dataFrame 1 payload false)
+
+def connectionWindowRefusalCase : IO Bool := do
+  let connectionWindow := defaultInitialWindowSize
+  let over := connectionWindow + 1
+  let server : ServerSettings :=
+    { maxFrameSize := over + 10, initialWindowSize := over + 10 }
+  let payload := ByteArray.mk (Array.replicate over (0 : UInt8))
+  windowRefusalCheck
+    "H2S1 refusal (connection window)"
+    server
+    (fun _ => dataFrame 1 payload false)
+
+def openTwoStreamsExcept : Except ServerError State := do
+  let state0 := initialState defaultServer defaultClient
+  let (s1, _) ← openStreamExcept state0 1 (encodeBlock (basicRequestFields "/one")) false
+  let (s3, _) ← openStreamExcept s1 3 (encodeBlock (basicRequestFields "/three")) false
+  pure s3
+
+def failAllOutcomesCase : IO Bool := do
+  match openTwoStreamsExcept with
+  | .error error => failRow "H2S1 failAll: opening two streams succeeds" (reprStr error)
+  | .ok state =>
+      let failure : ServerError := .protocol (.flowControl "test connection failure")
+      let (closed, outcomes) := failAll state failure
+      let a ← checkTrue "H2S1 failAll: two active streams are both active before failAll"
+        (state.streamActive 1 && state.streamActive 3)
+      let b ← checkTrue "H2S1 failAll: the connection is closed" closed.isClosed
+      let expectedBoth : Array (UInt32 × Except ServerError Unit) :=
+        #[ (1, .error failure), (3, .error failure) ]
+      let c ← checkOutcomesEq
+        "H2S1 failAll: two active streams publish exactly one terminal outcome each with the same typed error"
+        expectedBoth outcomes
+      let resetCode : UInt32 := 8
+      match step state (.frame (rstStreamFrame 1 resetCode)) with
+      | .error error =>
+          failRow "H2S1 failAll: RST_STREAM retires stream 1" (reprStr error)
+      | .ok (retiredState, retireActions) =>
+          let expectedReset : Array (UInt32 × Except ServerError Unit) :=
+            #[ (1, .error (.protocol (.reset resetCode))) ]
+          let d ← checkOutcomesEq
+            "H2S1 failAll: RST_STREAM publishes stream 1's reset outcome once"
+            expectedReset (publishes retireActions)
+          let e ← checkTrue
+            "H2S1 failAll: the reset stream is retired while its sibling stays active"
+            (!retiredState.streamActive 1 && retiredState.streamActive 3)
+          let (_, remainingOutcomes) := failAll retiredState failure
+          let expectedRemaining : Array (UInt32 × Except ServerError Unit) :=
+            #[ (3, .error failure) ]
+          let f ← checkOutcomesEq
+            "H2S1 failAll: a stream already retired never receives a second outcome"
+            expectedRemaining remainingOutcomes
+          pure (a && b && c && d && e && f)
+
+/-! ## Scenario 5 — response send window -/
+
+def readyForResponse (client : ClientSettings) : Except ServerError State := do
+  let state0 := initialState defaultServer client
+  let (s1, _) ← openStreamExcept state0 1 (encodeBlock (basicRequestFields "/response")) true
+  let status : Http.Status := { code := 200 }
+  let (s2, _) ← step s1 (.responseHead 1 status #[] false)
+  pure s2
+
+def responseWindowPartialCase : IO Bool := do
+  let credit := 4
+  let client : ClientSettings := { initialWindowSize := credit }
+  let body := "abcdef".toUTF8
+  match readyForResponse client with
+  | .error error => failRow "H2S1 send window: request stream is ready" (reprStr error)
+  | .ok ready =>
+      match step ready (.responseChunk 1 body true) with
+      | .error error => failRow "H2S1 send window: response chunk is accepted" (reprStr error)
+      | .ok (s3, a3) =>
+          let firstLen := min body.size credit
+          let firstPayload := body.extract 0 firstLen
+          let a ← checkSingleData
+            "H2S1 send window: a response above stream credit writes only the credit"
+            a3 1 firstPayload false
+          let b ← checkTrue
+            "H2S1 send window: the buffered remainder keeps the stream active"
+            (s3.streamActive 1)
+          let firstIncrement := 1
+          match step s3 (.frame (windowUpdateFrame 1 firstIncrement)) with
+          | .error error =>
+              failRow "H2S1 send window: a peer WINDOW_UPDATE is accepted" (reprStr error)
+          | .ok (s4, a4) =>
+              let secondLen := min (body.size - firstLen) firstIncrement
+              let secondPayload := body.extract firstLen (firstLen + secondLen)
+              let c ← checkSingleData
+                "H2S1 send window: a WINDOW_UPDATE releases exactly the increment it grants"
+                a4 1 secondPayload false
+              let secondIncrement := 1
+              match step s4 (.frame (windowUpdateFrame 1 secondIncrement)) with
+              | .error error =>
+                  failRow "H2S1 send window: the final WINDOW_UPDATE is accepted" (reprStr error)
+              | .ok (s5, a5) =>
+                  let thirdLen :=
+                    min (body.size - firstLen - secondLen) secondIncrement
+                  let thirdPayload :=
+                    body.extract (firstLen + secondLen)
+                      (firstLen + secondLen + thirdLen)
+                  let d ← checkSingleData
+                    "H2S1 send window: END_STREAM is placed on the final DATA frame"
+                    a5 1 thirdPayload true
+                  let expectedPublishes : Array (UInt32 × Except ServerError Unit) :=
+                    #[ (1, .ok ()) ]
+                  let e ← checkOutcomesEq
+                    "H2S1 send window: the completed exchange publishes .ok ()"
+                    expectedPublishes (publishes a5)
+                  let f ← checkTrue
+                    "H2S1 send window: the completed stream is retired"
+                    (!s5.streamActive 1)
+                  pure (a && b && c && d && e && f)
+
+def responseEmptyFinalCase : IO Bool := do
+  let credit := 5
+  let client : ClientSettings := { initialWindowSize := credit }
+  let body := ByteArray.mk (Array.replicate credit (65 : UInt8))
+  match readyForResponse client with
+  | .error error => failRow "H2S1 send window: request stream is ready" (reprStr error)
+  | .ok ready =>
+      match step ready (.responseChunk 1 body false) with
+      | .error error => failRow "H2S1 send window: nonfinal response chunk is accepted" (reprStr error)
+      | .ok (s3, a3) =>
+          let a ← checkSingleData
+            "H2S1 send window: a nonfinal chunk that exactly spends credit has no END_STREAM"
+            a3 1 body false
+          match step s3 (.responseChunk 1 ByteArray.empty true) with
+          | .error error =>
+              failRow "H2S1 send window: final empty response chunk is accepted" (reprStr error)
+          | .ok (s4, a4) =>
+              let b ← checkSingleData
+                "H2S1 send window: an empty final DATA frame carries END_STREAM when the body ends without bytes"
+                a4 1 ByteArray.empty true
+              let expectedPublishes : Array (UInt32 × Except ServerError Unit) :=
+                #[ (1, .ok ()) ]
+              let c ← checkOutcomesEq
+                "H2S1 send window: the empty-final response publishes .ok ()"
+                expectedPublishes (publishes a4)
+              let d ← checkTrue
+                "H2S1 send window: the empty-final stream is retired"
+                (!s4.streamActive 1)
+              pure (a && b && c && d)
+
+end H2ServerCoreContract
+
+open H2ServerCoreContract
+
+def main : IO UInt32 := do
+  let mut ok := true
+  ok := (← handshakeAdvertisedCase) && ok
+  ok := (← handshakeAcceptCase) && ok
+  ok := (← handshakeRefusalCase) && ok
+  ok := (← handshakeAckStateCase) && ok
+  ok := (← requestHeadAcceptedCase) && ok
+  ok := (← requestHeadRefusalsCase) && ok
+  ok := (← requestHeadFragmentedCase) && ok
+  ok := (← requestHeadTrailersCase) && ok
+  ok := (← bodyContiguityCase) && ok
+  ok := (← streamWindowRefusalCase) && ok
+  ok := (← connectionWindowRefusalCase) && ok
+  ok := (← failAllOutcomesCase) && ok
+  ok := (← responseWindowPartialCase) && ok
+  ok := (← responseEmptyFinalCase) && ok
+  if ok then do
+    IO.println "H2S1 pure server connection core contract: all assertions passed"
+    pure 0
+  else do
+    IO.println "H2S1 pure server connection core contract: at least one assertion failed"
+    pure 1

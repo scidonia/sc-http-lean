@@ -17,18 +17,28 @@ owner-lane. The TLS session runs over the same record either way. The module als
 `Connection` over a supplied record, so a check can complete an exchange over an in-memory carrier
 that is not a pinned TCP client.
 
+The module also carries the pinned HTTP/2 session route: a session opens response streams over
+one long-lived pinned connection through `h2Pool` → `Pool.toTransport` → `Session.openStream`, and
+two concurrent streams return their own responses with the peer's stream identifiers asserted. The
+route's behavior is pinned by the five contracts the package registers in the repository's
+`AGENTS.md` — the connection carrier, the end-to-end session stream, two concurrent streams,
+failure scoping (a mid-connection stream reset is a typed failure on its own stream while the
+sibling completes; a peer GOAWAY fails both active handles typed), and credit rows (request-body
+DATA frames the peer validates against every granted credit row). The route speaks the shared
+`Http.Session` stream capability, not the HTTP/1.1 exchange.
+
 ## Requirements
 
 The package depends on the root `http` package and two pinned runtime dependencies:
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.15.1"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.18.0"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.7.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.15.1` release (`a778df0`), which contains
+check executable needs. LeanIn is the `v0.18.0` release (`1fabec3`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`. It supplies the concurrency runtime and
 the TCP carrier only: it declares no `sc_tls` requirement and ships no TLS module, so the
 `sc_tls` `v0.7.0` session above is this package's own direct dependency. The adapter keeps the
@@ -194,7 +204,7 @@ returned directly as `.protocolFailed .cancelled` or `.protocolFailed .deadlineE
 response-read failure triggers best-effort carrier cleanup — on the owning lane for the pinned
 client, and from whichever step runs the exchange for the ordinary client. For the pinned client,
 `Stream.close` and pool-driven teardown must also run on that lane; the ordinary client's release
-is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.15.1` compares
+is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.18.0` compares
 executor tokens in `Pinned.cancel` and `Pinned.await`, so on the pinned client a cancellation from
 a same-numbered worker of a foreign executor is refused; a foreign pinned close and per-write
 cancellation remain absent, and the pinned close stays owner-affine. `Stream.close` awaits the
@@ -285,5 +295,6 @@ The package's checks stay here; the repository conformance suite does not collec
 
 ## Scope
 
-One request per connection. HTTP/2, HPACK, gRPC, proxy CONNECT, cookie jars, and compression
-negotiation are out of scope. `Accept-Encoding` is not sent and no decoding is performed.
+The HTTP/1.1 exchange runs one request per connection. The pinned HTTP/2 session route above is
+the HTTP/2 story; HPACK details, gRPC, proxy CONNECT, cookie jars, and compression negotiation
+are out of scope. `Accept-Encoding` is not sent and no decoding is performed.

@@ -5,7 +5,7 @@ open Lake DSL
 The `http-server-leanin` package. `HttpServerLeanin` is the library and the default target.
 
 The package requires the root `http` package, the `transport-leanin` path dependency, and LeanIn
-directly at the v0.15.1 release tag. The path dependency's workspace and pin are not edited here.
+directly at the v0.18.0 release tag. The path dependency's workspace and pin are not edited here.
 -/
 
 package «http-server-leanin» where
@@ -21,8 +21,8 @@ require http from "../.."
 /-- The existing LeanIn HTTP adapter. -/
 require «transport-leanin» from "../transport-leanin"
 
-/-- LeanIn, pinned to the v0.15.1 release tag. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.15.1"
+/-- LeanIn, pinned to the v0.18.0 release tag. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.18.0"
 
 /-- The library. The root module is `HttpServerLeanin`, and the submodule glob adds every module
 under `HttpServerLeanin/`. `precompileModules := true` builds and loads the module precompilation
@@ -127,6 +127,12 @@ default target, imports no native library, and needs no additional link argument
 lean_exe «http-server-leanin-import-closure-check» where
   root := `ImportClosureCheck
   srcDir := "check"
+/-- The pure HTTP/2 server connection core contract: drives the public `Http.H2.Server` handshake,
+request-head, receive-credit, refusal and response-window entry points over pure values. It is not
+a default target, is pure, and needs no native link arguments. -/
+lean_exe «http-server-leanin-h2-server-core-contract» where
+  root := `H2ServerCoreContract
+  srcDir := "check"
 
 /-- The C2 pinned upgrade-route check: loopback exchanges through the group-carrier `serveUpgrade`
 route bind a valid 101 handover's raw post-head bytes and its channel response to the actions of
@@ -152,5 +158,67 @@ completes and frames round-trip while the SSE producer is still held. It is not 
 and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-sse-websocket-interleaving-contract» where
   root := `SseWebSocketInterleavingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The shared harness module the HTTP/2 route contracts import: the check-owned loopback raw
+HTTP/2 client and the route/gate helpers. A `lean_exe` compiles only its root module, so the
+contracts' shared module is registered here as a library. It is not a default target. -/
+lean_lib «http-server-leanin-h2-contract-support» where
+  srcDir := "check"
+  roots := #[`H2Peer]
+
+/-- The HTTP/2 route contract for the preface answer and two framed requests on distinct streams:
+a check-owned loopback peer speaks raw HTTP/2 to the public `serveH2` route. It is not a default
+target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-preface-contract» where
+  root := `H2PrefaceContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 route contract for a stalled stream worker withholding its stream receive credit
+while a sibling completes: a check-owned loopback peer speaks raw HTTP/2 to the public `serveH2`
+route with one stream's handler held on a check-owned gate. It is not a default target and links
+with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-credit-contract» where
+  root := `H2CreditContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 route contract for draining a reset stream's mailbox: a check-owned loopback peer
+resets request streams mid-exchange and observes the handler register and sibling completion
+through the public `serveH2` route. It is not a default target and links with the same native
+arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-reset-drain-contract» where
+  root := `H2ResetDrainContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 route contract for body octets in stream order, asserted by offset contiguity: a
+check-owned loopback peer fragments a request body across padded and unpadded DATA frames and
+compares its delivery with a one-frame control through the public `serveH2` route. It is not a
+default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-body-order-contract» where
+  root := `H2BodyOrderContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 route failure-policy check: a check-owned loopback peer drives the public `serveH2`
+route's failure paths — a stream-local pre-response handler failure, connection-level flow-control
+and oversized-head refusals, and a mailbox under backpressure — and observes the wire frames, the
+handler register, and the required `onFailure` callback register. It is not a default target and
+links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-failure-contract» where
+  root := `H2FailureContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 seam contract: the repository's own HTTP/2 client session stack drives the public
+`serveH2` route over one real loopback TCP connection, pinning a single response, two concurrent
+streams on one connection with distinct stream identities, and a pre-response stream failure
+scoped to its stream while a sibling completes. It is not a default target and links with the same
+native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-seam-contract» where
+  root := `H2SeamContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

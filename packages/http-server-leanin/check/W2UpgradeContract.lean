@@ -80,24 +80,31 @@ namespace W2UpgradeContract
 
 /-! ## C6 — alternate route interface pins
 
-  Only the pinned group-carrier route admits a handover. `serveShared`, `StdHandler.serve`, and
-  `Compat.serve` take handler forms that cannot construct a `Handover`, so the exclusion is a
-  property of the public signatures rather than of a wire exchange: no request an alternate route
-  serves can ask it to leave HTTP dispatch. Each ascription spells out the route's complete public
-  telescope as that route declares it — the implicit `cap`, the executor or caller-owned loop the
-  route takes, the caller's context, the carrier count or connection bound, the address, the
-  handler form, the startup options with their defaults, and the returned effect — and fails to
-  elaborate if a parameter is widened to an upgrade-capable handler or the telescope is
-  reordered. The anonymous handler forms are expanded in the ascription rather than named
-  through an abbreviation — the request handler function types of `serveUpgrade`, `serve`, and
-  `serveShared`, and `Compat`'s state type with its `Std.Http.Server.Handler` instance — while
-  `StdHandler.serve`'s handler form is the public `HttpServerLeanin.StdHandler.Handler` name.
+  Only the pinned group-carrier route admits a handover. `serveShared`, `serveDispatched`,
+  `StdHandler.serve`, and `Compat.serve` take handler forms that cannot construct a `Handover`, so
+  the exclusion is a property of the public signatures rather than of a wire exchange: no request
+  an alternate route serves can ask it to leave HTTP dispatch. Each ascription spells out the
+  route's complete public telescope as that route declares it — the implicit `cap`, the executor
+  or caller-owned loop the route takes, the caller's context, the carrier count or connection
+  bound, the address, the handler form or dispatch selection, the startup options with their
+  defaults, and the returned effect — and fails to elaborate if a parameter is widened to an
+  upgrade-capable handler or the telescope is reordered. The anonymous handler forms are expanded
+  in the ascription rather than named through an abbreviation — the request handler function types
+  of `serveUpgrade`, `serve`, and `serveShared`, and `Compat`'s state type with its
+  `Std.Http.Server.Handler` instance — while `StdHandler.serve`'s handler form is the public
+  `HttpServerLeanin.StdHandler.Handler` name and `serveDispatched`'s selection is the public
+  `HttpServerLeanin.Dispatch.DispatchSelection` type whose `.inline` alternative takes
+  `DispatchHandler` and `.mailbox` alternative takes a `RequestMailbox` carrying `MailboxHandler`.
   Naming that handler type does not put the no-`Handover` property on the pin: source inspection of
   `HttpServerLeanin.StdHandler.Handler` establishes it, because its `onRequest` returns an ordinary
   `Std.Http.Response` rather than the `Http.Server.HandlerResult` a handover requires, so a handler
-  of that shape cannot construct one, and source inspection of each other route's own definition
-  and telescope establishes the same for its expanded form. This is a compile-time interface check;
-  it asserts no served behavior and observes no wire exchange.
+  of that shape cannot construct one; source inspection of `DispatchSelection`'s two alternatives
+  establishes the same for `serveDispatched`, each carrying a handler that returns an ordinary
+  `Http.Server.Response`; and source inspection of each other route's own definition and telescope
+  establishes it for its expanded form. The `serveDispatched` pin completes this route enumeration;
+  the route's telescope is the public signature it already declares, and the pin adds only its
+  compile-time ascription. This is a compile-time interface check; it asserts no served behavior and
+  observes no wire exchange.
 
   Each pin names the route with `@` and spells every defaulted option binder as the definition
   elaborates it, `optParam … <default>`: a bare route ascription has its defaulted arguments filled
@@ -148,6 +155,17 @@ namespace W2UpgradeContract
   {cap : Nat} → {σ : Type} → [Std.Http.Server.Handler σ] →
     HttpServerLeanin.ServerContext cap → LeanIn.Runtime.Listener → σ →
     optParam HttpServerLeanin.Compat.Config {} → LeanIn.Task.EAsync IO.Error Unit)
+
+#check (@HttpServerLeanin.serveDispatched :
+  {cap : Nat} → {Context : Type} → LeanIn.Runtime.Executor cap → Context → Nat →
+    Std.Net.SocketAddress →
+    HttpServerLeanin.Dispatch.DispatchSelection Context →
+    optParam HttpServerLeanin.Dispatch.DispatchOptions {} →
+    optParam HttpServerLeanin.RequestLimits {} →
+    optParam (Option Nat) none → optParam Bool false →
+    optParam (Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
+      (fun _ _ => pure ()) →
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
 
 /-! ## Reporting -/
 

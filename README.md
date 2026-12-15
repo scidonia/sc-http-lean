@@ -29,8 +29,8 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | --- | --- | --- |
 | root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
-| `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS |
-| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`; caller-owned `serveShared` taking its address, `count?` bound, and `announce` callback; listener-bound `Std.Http`-compatible `StdHandler`/`Compat` |
+| `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session streams over one long-lived connection |
+| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`, dispatched `serveDispatched`, caller-owned `serveShared` taking its address, `count?` bound, and `announce` callback; listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 route `serveH2` |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
 
@@ -126,6 +126,13 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   worker 0 and the loop until completion. A loopless caller dispatches on worker 0 and must keep
   its owner loop actively driven; the wrapper starts no driver and has no nonzero-worker route.
   Pools/carriers cannot outlive the loop; finish calls and perform teardown on the owner lane before shutdown.
+- A session can also open HTTP/2 response streams over one long-lived pinned connection
+  (`h2Pool` → `Pool.toTransport` → `Session.openStream`), and two concurrent streams return their own
+  responses with the peer's stream identifiers asserted. The route speaks the shared `Http.Session`
+  stream capability and is pinned by the five contracts registered in `AGENTS.md`: the connection
+  carrier, the end-to-end session stream, two concurrent streams, failure scoping (a mid-connection
+  stream reset fails its own stream typed while the sibling completes; a peer GOAWAY fails both active
+  handles), and credit rows.
 
 ### WebSocket clients
 
@@ -150,14 +157,16 @@ perform a close handshake.
 
 ## Server
 
-`packages/http-server-leanin` serves HTTP/1.1 over LeanIn's runtime. The protocol work stays in
-the core: `HttpServerLeanin.serve`, `serveUpgrade` and `serveShared` parse request heads and frame
-request bodies through the shared `Http.H1` and `Http.Wire` code, dispatch a handler, and reuse
-the `Http.Value` and `Http.Server.Response` types and the wire syntax the client uses. `serve` and
-`serveUpgrade` run on LeanIn's pinned group-carrier entrypoint: the caller supplies the executor,
-its own handler context, the carrier count and the address, and each accepted connection is a
-`PinnedConn` whose request pulls, handler work and socket writes — and, on `serveUpgrade`, a
-handover continuation — stay on that connection's owner lane. A response body source's `openReader`
+`packages/http-server-leanin` serves HTTP/1.1 and h2c HTTP/2 over LeanIn's runtime. The protocol
+work stays in the core: `HttpServerLeanin.serve`, `serveUpgrade`, `serveShared` and
+`serveDispatched` parse request heads and frame request bodies through the shared `Http.H1` and
+`Http.Wire` code, dispatch a handler, and reuse the `Http.Value` and `Http.Server.Response` types
+and the wire syntax the client uses; `serveH2` serves h2c HTTP/2 through the pure
+`Http.H2.Server` connection core. `serve` and `serveUpgrade` run on LeanIn's pinned group-carrier
+entrypoint: the caller supplies the executor, its own handler context, the carrier count and the
+address, and each accepted connection is a `PinnedConn` whose request pulls, handler work and
+socket writes — and, on `serveUpgrade`, a handover continuation — stay on that connection's owner
+lane. A response body source's `openReader`
 and `next` instead run on the route-owned blocking pool, while HTTP framing and socket writes stay
 pinned. `serveShared` is the caller-owned route: it is called on the caller's `withCarrierLoop`
 thread, binds and announces its own listener, places each admitted connection's body and completion
@@ -166,6 +175,31 @@ before the head declares its size. A refusal while serving one connection is con
 connection: the required `onBodyFailure` callback receives the error and the route keeps accepting
 (an error the callback raises is the route's error), unlike upstream `Runtime.serveShared`, whose
 fail-stop policy is available only by not using this adapter route.
+
+`serveDispatched` serves HTTP/1.1 through a `DispatchSelection`: `.inline` gives the handler the
+connection's owner lane and `serve`'s pipeline, refusal, limits, framing, reuse and handler-error
+behavior, while `.mailbox` buffers the request body on the owner lane and offers the handler
+computation to a `RequestMailbox`'s bounded `Mailbox`, suspending the connection until the outcome
+returns without parking its lane. A failed mailbox handler computation closes only its connection
+without a response byte and calls the required `onHandlerFailure`, leaving the route serving.
+`DispatchOptions.admission?` bounds connections currently being served at the accept boundary by
+occupancy, and the request's `lane?` is the serving lane identity, constant across a keep-alive
+session.
+
+`serveH2` serves h2c HTTP/2 on LeanIn's pinned group-carrier entrypoint. One accepted `PinnedConn`
+owns the protocol on its owner lane: it answers the client connection preface and initial SETTINGS
+with the server's SETTINGS and a SETTINGS acknowledgement, reads frames in wire order through the
+pure `Http.H2.Server` core, and writes every frame the core emits. Each stream's handler work goes
+through its own bounded mailbox with one receiving computation and `trySend`-only offers; a
+stalled worker withholds that stream's receive credit while sibling streams complete, body pieces
+carry cumulative stream offsets asserted for contiguity, and response body sources' IO runs on the
+route's blocking pool. A stream-local handler or response-policy failure before any response byte
+resets only that stream (`RST_STREAM` INTERNAL_ERROR); a failure after the response head has
+started (including a response body-source failure), a malformed or oversized header block, or a
+flow-control or frame refusal ends the connection with a GOAWAY carrying the mapped RFC 9113
+error code before closing. The required `onFailure` callback receives every stream-scoped and
+connection-scoped failure, and fires on every connection end — a transport-closed row plus one row
+per active stream on a normal disconnect — so callers do not treat disconnect noise as faults.
 
 `RequestLimits` bounds request-head bytes and fields, chunked-trailer fields, and, optionally,
 decoded request-body octets. An over-limit request head receives `431` before the handler runs;
@@ -217,8 +251,9 @@ generated when the response carries none. `HttpServerLeanin.Compat` is the buffe
 serves a stock `Std.Http.Server.Handler` after reading the whole request body, generates no `Date`,
 and does not consult the stock `onContinue` or `onFailure` hooks. Both compatibility routes run
 that driver over LeanIn's runtime and transport APIs and import no `LeanIn.Http` module; only the
-three core routes above use the shared `Http` parser, framing, and encoder. The
-[package README](packages/http-server-leanin/README.md) documents all six routes, their limits and
+four core HTTP/1.1 routes above use the shared `Http` parser, framing, and encoder, while `serveH2`
+uses the pure `Http.H2.Server` core. The
+[package README](packages/http-server-leanin/README.md) documents all seven routes, their limits and
 their configuration.
 
 ## Using the library
@@ -245,15 +280,19 @@ def renderedHead : Except Http.Wire.WireError ByteArray :=
 To carry a client exchange, use a client package: `import TransportStd` and call
 `TransportStd.exchange`, or `import TransportLeanin` and call `TransportLeanin.openStream` or
 `TransportLeanin.openExchange`. To serve, `import HttpServerLeanin`: call
-`HttpServerLeanin.serve` or `serveUpgrade` with the executor, your own handler context, the carrier
-count and the address, or call `serveShared` on the `withCarrierLoop` owning thread with a built
+`HttpServerLeanin.serve`, `serveUpgrade` or `serveDispatched` with the executor, your own handler
+context, the carrier count and the address (plus a `DispatchSelection` for `serveDispatched`),
+call `serveH2` with the executor, handler context, carrier count, address, handler and required
+`onFailure`, or call `serveShared` on the `withCarrierLoop` owning thread with a built
 `ServerContext`, the address, the `count?` bound, and an `announce` callback; the route binds its
 own listener. The package READMEs document their configuration
 and event surfaces.
 
 ## Scope and limitations
 
-- The client adapters and the server speak HTTP/1.1; gRPC is not implemented.
+- The client adapters speak HTTP/1.1 over their exchange routes; the `transport-leanin` session also
+  opens HTTP/2 streams over one pinned connection. The server's routes speak HTTP/1.1 and its
+  `serveH2` route serves h2c HTTP/2. gRPC is not implemented.
 - Proxy `CONNECT`, cookie jars and S3 request signing are out of scope.
 - The library does not negotiate content coding: it does not send `Accept-Encoding` or select a
   coding automatically. A caller that advertises gzip can decode a complete response body through
@@ -287,7 +326,7 @@ check.
 
 The root package has no dependencies. The client adapters pin the shared TLS session `sc_tls` at
 `v0.7.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin` and
-`http-server-leanin` pin LeanIn at `v0.15.1` (`a778df0`). No tracked source imports a
+`http-server-leanin` pin LeanIn at `v0.18.0` (`1fabec3`). No tracked source imports a
 `LeanIn.Net.WebSocket` module; the WebSocket clients and handshake encode through the core
 `Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP carrier,
 runtime, and the server package's compatibility routes, whose package-local driver runs on those
@@ -296,7 +335,7 @@ see `LICENSE` and `NOTICE`.
 
 ## Further reading
 
-- [http-server-leanin](packages/http-server-leanin/README.md) — the five server routes, request
+- [http-server-leanin](packages/http-server-leanin/README.md) — the seven server routes, request
   limits, the caller-owned loop and context only for `serveShared`/`StdHandler`/`Compat`, and
   the build and checks
 - [transport-std](packages/transport-std/README.md)
