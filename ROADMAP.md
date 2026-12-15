@@ -95,15 +95,20 @@ retypes, so they wait for it rather than reconciling against an older shape.
 
 L9 carries the seven regressions L1's pin exposed, each already controlled at the base revision.
 `L6` is shelved by user decision (2026-12-15) so the bump lands now for the downstream websocket
-consumer; its branch holds no slices and revival rebases onto the landed bump. The exception `L9`
-lands under is deliberate and named: the same-loop pool contract (c5) still hangs at `v0.15.0` —
-the delivery route the owner-wake reshape forces — and stays red while upstream tracks it, with
-the known issue recorded in `AGENTS.md` at the pattern that hangs, so no downstream reader meets a
-silent hang instead of a documented one.
-The upstream releases it needed exist (`v0.15.0` carries the fixes; the c5 fix is tracked upstream
-for a patch line), so `L9` dispatches immediately; if the c5 repair instead becomes this
-repository's own work, its scope widens by amendment before any such change is made. L1's own
-criterion is the battery green at the base
+consumer; its branch holds no slices and revival rebases onto the landed bump. The attribution
+correction of 2026-12-15 supersedes the exception framing below: the c5 hang was this repository's
+own, the repaired context passes at both pins, and no upstream fix is awaited.
+The exception `L9`
+lands under turned out to be vacuous, and the correction is recorded rather than papered over: the
+c5 hang we attributed upstream was this repository's own — the pre-L3 `Pool.context` omitted the
+`ownerStop` capability that `PinnedClient.connect` has required since 0.14, refusing loudly at
+preflight, and c5's count-bounded route waited forever on the connection that never opened. With
+L3's repaired context, c5 passes at `v0.15.0` (verified twice at the tag revision) and at
+`v0.14.0` on the collector tip. The criterion's conditional exception is therefore satisfied by a
+full green; `L9` reports the observed result, and no known-issue note is written unless the final
+bytes actually hang.
+The upstream releases it needed exist (`v0.15.0` carries the fixes), so `L9` dispatches
+immediately. L1's own criterion is the battery green at the base
 revision, because one command — the transport-std runtime check — is red at the base revision in
 this environment and was never achievable by a pin bump.
 
