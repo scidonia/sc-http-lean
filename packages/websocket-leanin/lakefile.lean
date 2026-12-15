@@ -27,19 +27,19 @@ require http from "../.."
 /-- The HTTP carrier this client upgrades and then takes over. -/
 require «transport-leanin» from "../transport-leanin"
 
-/-- The LeanIn TCP carrier/runtime, pinned to the `v0.14.0` release tag alongside the transport
+/-- The LeanIn TCP carrier/runtime, pinned to the `v0.15.1` release tag alongside the transport
 package's pin. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.14.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.15.1"
 
 /-- The shared TLS session, pinned to `v0.7.0` exactly as the transport package pins it. This client
 opens no session of its own, but the workspace holds a single `sc_tls` instance, and this
-requirement states that pin rather than relying on the path dependency's. LeanIn `v0.14.0`
+requirement states that pin rather than relying on the path dependency's. LeanIn `v0.15.1`
 declares no `sc_tls` requirement of its own. -/
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.7.0"
 
 /-- The client library. The root module is `WebSocketLeanin`, and the submodule glob adds every
 module under `WebSocketLeanin/`. The check and peer sources stay out of this target.
-`precompileModules := true` builds and loads the module precompilation archive, because LeanIn 0.14
+`precompileModules := true` builds and loads the module precompilation archive, because LeanIn 0.15
 module files carry `@[extern]` opaques whose native implementation lives in LeanIn's `netuv` and
 `pinned_cell` extern archives, which a plain olean build cannot resolve. -/
 @[default_target]
