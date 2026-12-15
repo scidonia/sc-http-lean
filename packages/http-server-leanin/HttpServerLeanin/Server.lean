@@ -1398,6 +1398,59 @@ private def mailboxJob {cap : Nat} {Context : Type} (executor : LeanIn.Runtime.E
       mailbox.onHandlerFailure error
       resume (.value none)
 
+/-- The admission counter of one dispatched route: the bound and the occupancy of connections
+currently being served, shared across the group's carriers and created before the group starts.
+The count is occupancy, not cumulative admissions: a refused connection changes no slot, and an
+admitted connection's slot is released when its connection ends. -/
+private structure AdmissionGate where
+  bound : Nat
+  serving : Std.Mutex Nat
+
+/-- Create the admission gate for a route whose options bound admissions at `bound`. -/
+private def AdmissionGate.new (bound : Nat) : IO AdmissionGate := do
+  pure { bound := bound, serving := ← Std.Mutex.new (0 : Nat) }
+
+/-- Read the current occupancy and take a slot for one connection when fewer than `bound`
+connections are being served. The read and the increment are one critical section, so concurrent
+carriers cannot both take the same free slot. -/
+private def AdmissionGate.admit (gate : AdmissionGate) : IO Bool :=
+  gate.serving.atomically do
+    let serving ← get
+    if serving < gate.bound then
+      set (serving + 1)
+      return true
+    else
+      return false
+
+/-- Release one admitted connection's slot when its body ends. -/
+private def AdmissionGate.release (gate : AdmissionGate) : IO Unit :=
+  gate.serving.atomically do
+    let serving ← get
+    set (serving - 1)
+
+/-- Run one accepted connection's body under the route's admission gate. An absent gate admits
+every connection with no counter traffic; `some gate` admits the connection only while the bound
+is open. A connection beyond the bound returns without reading or writing a byte, and the
+accepted connection then closes on its own owner through the route's existing teardown while
+the route keeps serving. An admitted connection's slot is released on every exit — a successful
+return, a body or handler failure, and cancellation — before a failure is rethrown, so the slot
+is free for the next accept. -/
+private def serveWithAdmission (gate? : Option AdmissionGate)
+    (pc : LeanIn.Runtime.PinnedConn) (body : LeanIn.Runtime.Pinned Unit) :
+    LeanIn.Runtime.Pinned Unit := do
+  match gate? with
+  | none => body
+  | some gate =>
+      if ← pinnedLiftIO pc gate.admit then
+        let result ← try
+            body
+          catch error => do
+            pinnedLiftIO pc gate.release
+            throw error
+        pinnedLiftIO pc gate.release
+        pure result
+      else pure ()
+
 /-- Serve ordinary HTTP responses on the pinned group-carrier route through the one dispatch
 interface. `.inline` runs the handler on the connection's owner lane with the same pipeline,
 refusal, limits, framing, reuse and handler-error behavior `serve` has: a handler that raises
@@ -1412,7 +1465,15 @@ successful response with the same reuse policy and keep-alive loop the inline pa
 handler computation that fails closes its connection without writing a response byte and calls
 the mailbox's required `onHandlerFailure` callback; the route keeps serving the remaining
 connections. That differs deliberately from the inline route's stop-accepting handler-error
-behavior. `serve` and `serveUpgrade` are untouched. -/
+behavior.
+
+`options.admission?` bounds the connections currently being served on both selection branches:
+`some n` refuses a connection accepted while `n` connections are already being served — the
+connection is closed at the accept boundary on its own owner without a request byte read or a
+response byte written, and the route keeps serving the connections it admitted — while `none`
+admits every accepted connection. The count is occupancy, so a refused connection frees no slot
+and a connection's slot is released when its keep-alive session ends. `serve` and
+`serveUpgrade` are untouched. -/
 def serveDispatched {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress)
@@ -1423,44 +1484,48 @@ def serveDispatched {cap : Nat} {Context : Type}
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ()) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
-  let _ := options
+  let gate? ← match options.admission? with
+    | some bound => some <$> AdmissionGate.new bound
+    | none => pure none
   match selection with
   | .inline handler =>
       servePinned executor p address count? forceHandoff announce (fun pool pc =>
-        handleConnectionPinned pool
-          (fun head cursor => do
-            let lane? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
-            handler handlerContext
-              { head := head, lane? := lane?, body := .live cursor.next })
-          (finishResponsePinned pc pool) requestLimits pc ByteArray.empty)
+        serveWithAdmission gate? pc
+          (handleConnectionPinned pool
+            (fun head cursor => do
+              let lane? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
+              handler handlerContext
+                { head := head, lane? := lane?, body := .live cursor.next })
+            (finishResponsePinned pc pool) requestLimits pc ByteArray.empty))
   | .mailbox mailbox =>
       servePinned executor p address count? forceHandoff announce (fun pool pc =>
-        handleConnectionPinned pool
-          (fun head cursor => do
-            let body? ← bufferRequestBodyPinned cursor ByteArray.empty
-            match body? with
-            | none => pure none
-            | some (body, rest) => do
-                if ← pinnedLiftIO pc cursor.overflowed.get then pure none
-                else if ← pinnedLiftIO pc cursor.trailerLimited.get then pure none
-                else do
-                  let outcome? ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
-                    let job : LeanIn.Task.Async Unit :=
-                      mailboxJob executor mailbox handlerContext
-                        { head := head, body := body } resume
-                    let _ ← Mailbox.offer mailbox.mailbox job
-                    pure ()
-                  match outcome? with
-                  | .value (some response) => pure (some (response, rest))
-                  | _ => pure none)
-          (fun head _afterHead _cursor result =>
-            match result with
-            | some (response, rest) => do
-                let reusable ←
-                  writeResponsePinned pc pool head.method
-                    (reusableConnection head response) response
-                if reusable then pure (some rest) else pure none
-            | none => pure none)
-          requestLimits pc ByteArray.empty)
+        serveWithAdmission gate? pc
+          (handleConnectionPinned pool
+            (fun head cursor => do
+              let body? ← bufferRequestBodyPinned cursor ByteArray.empty
+              match body? with
+              | none => pure none
+              | some (body, rest) => do
+                  if ← pinnedLiftIO pc cursor.overflowed.get then pure none
+                  else if ← pinnedLiftIO pc cursor.trailerLimited.get then pure none
+                  else do
+                    let outcome? ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
+                      let job : LeanIn.Task.Async Unit :=
+                        mailboxJob executor mailbox handlerContext
+                          { head := head, body := body } resume
+                      let _ ← Mailbox.offer mailbox.mailbox job
+                      pure ()
+                    match outcome? with
+                    | .value (some response) => pure (some (response, rest))
+                    | _ => pure none)
+            (fun head _afterHead _cursor result =>
+              match result with
+              | some (response, rest) => do
+                  let reusable ←
+                    writeResponsePinned pc pool head.method
+                      (reusableConnection head response) response
+                  if reusable then pure (some rest) else pure none
+              | none => pure none)
+            requestLimits pc ByteArray.empty))
 
 end HttpServerLeanin

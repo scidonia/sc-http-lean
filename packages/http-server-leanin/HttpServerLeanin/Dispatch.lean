@@ -61,8 +61,13 @@ abbrev DispatchHandler (Context : Type) :=
 
 /-- The accept-boundary options of one dispatched serving route. -/
 structure DispatchOptions where
-  /-- The admission bound: `some n` refuses a connection accepted while `n` connections are
-  already being served; `none` admits every accepted connection. -/
+  /-- The admission bound: `some n` serves at most `n` connections at once. A connection accepted
+  while `n` connections are already being served is refused at the accept boundary — it is closed
+  on its own owner without a request byte read or a response byte written — and the route keeps
+  serving the connections it admitted. `none` admits every accepted connection. The bound counts
+  connections currently being served (occupancy), not cumulative admissions: a refused connection
+  frees no slot, and an admitted connection releases its slot when its connection ends, so the
+  next accept can take it. -/
   admission? : Option Nat := none
 
 /-- How a drain loop runs one popped job. The capability is explicit in the type because the
