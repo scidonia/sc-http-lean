@@ -108,7 +108,8 @@ The downstream consumer's socket contract spans tcp, ws and wss: tcp through Lea
 records, ws and wss through `L10`'s socket view in `websocket-leanin`, with TLS carried inside the
 wss route rather than exposed. Plain TLS is not this repository's responsibility, so there is no
 plain-TLS socket record here.
-`L6` is shelved for sequencing only (user decision, 2026-12-15: the bump needed the transport's
+`L6` landed as F6 in the h2 follow-up wave (`ROADMAP.h2-followup.md`) after the release cut; its
+original shelving was sequencing only (user decision, 2026-12-15: the bump needed the transport's
 shared files first) — it is planned, not cancelled, and revival rebases onto the landed bump. The
 leanin shape is the HTTP/2 client's home: a long-lived pinned connection multiplexing response
 streams that different clients open through the session is the shape H2 rewards, and the

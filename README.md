@@ -29,7 +29,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | --- | --- | --- |
 | root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
-| `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS |
+| `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session streams over one long-lived connection |
 | `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`, dispatched `serveDispatched`, caller-owned `serveShared` taking its address, `count?` bound, and `announce` callback; listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 route `serveH2` |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
@@ -126,6 +126,13 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   worker 0 and the loop until completion. A loopless caller dispatches on worker 0 and must keep
   its owner loop actively driven; the wrapper starts no driver and has no nonzero-worker route.
   Pools/carriers cannot outlive the loop; finish calls and perform teardown on the owner lane before shutdown.
+- A session can also open HTTP/2 response streams over one long-lived pinned connection
+  (`h2Pool` → `Pool.toTransport` → `Session.openStream`), and two concurrent streams return their own
+  responses with the peer's stream identifiers asserted. The route speaks the shared `Http.Session`
+  stream capability and is pinned by the five contracts registered in `AGENTS.md`: the connection
+  carrier, the end-to-end session stream, two concurrent streams, failure scoping (a mid-connection
+  stream reset fails its own stream typed while the sibling completes; a peer GOAWAY fails both active
+  handles), and credit rows.
 
 ### WebSocket clients
 
@@ -283,8 +290,9 @@ and event surfaces.
 
 ## Scope and limitations
 
-- The client adapters speak HTTP/1.1; the server's routes speak HTTP/1.1 and its `serveH2` route
-  serves h2c HTTP/2. gRPC is not implemented.
+- The client adapters speak HTTP/1.1 over their exchange routes; the `transport-leanin` session also
+  opens HTTP/2 streams over one pinned connection. The server's routes speak HTTP/1.1 and its
+  `serveH2` route serves h2c HTTP/2. gRPC is not implemented.
 - Proxy `CONNECT`, cookie jars and S3 request signing are out of scope.
 - The library does not negotiate content coding: it does not send `Accept-Encoding` or select a
   coding automatically. A caller that advertises gzip can decode a complete response body through

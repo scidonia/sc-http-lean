@@ -17,6 +17,16 @@ owner-lane. The TLS session runs over the same record either way. The module als
 `Connection` over a supplied record, so a check can complete an exchange over an in-memory carrier
 that is not a pinned TCP client.
 
+The module also carries the pinned HTTP/2 session route: a session opens response streams over
+one long-lived pinned connection through `h2Pool` → `Pool.toTransport` → `Session.openStream`, and
+two concurrent streams return their own responses with the peer's stream identifiers asserted. The
+route's behavior is pinned by the five contracts the package registers in the repository's
+`AGENTS.md` — the connection carrier, the end-to-end session stream, two concurrent streams,
+failure scoping (a mid-connection stream reset is a typed failure on its own stream while the
+sibling completes; a peer GOAWAY fails both active handles typed), and credit rows (request-body
+DATA frames the peer validates against every granted credit row). The route speaks the shared
+`Http.Session` stream capability, not the HTTP/1.1 exchange.
+
 ## Requirements
 
 The package depends on the root `http` package and two pinned runtime dependencies:
