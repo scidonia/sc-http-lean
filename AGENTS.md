@@ -402,9 +402,16 @@ Run every command through the flake from the repository root.
   sibling is served, pinning the failing handle's typed `StreamFailure.transport` carrying
   `TransportLeanin.Error.receiveFailed` with the route's `RST_STREAM` refusal rendered for
   `ProtocolError.reset 2` (`INTERNAL_ERROR`) while the sibling's response completes.
+  The seam contract must run after the server-contracts block below has built the `H2` contract
+  modules: the route-checks block's import-closure check resolves every registered check module,
+  including the seam module, so the block that builds the h2 server-contract modules must precede
+  any block whose import-closure check runs after the seam module is registered. A standalone run
+  of the route-checks block reproduces the ordering defect: the import-closure check fails with
+  `unknown module prefix 'H2SeamContract'` until the server-contracts block has built the module.
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/http-server-leanin &&
+    lake build http-server-leanin-h2-server-core-contract &&
     lake build http-server-leanin-h2-seam-contract &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-h2-seam-contract'
   ```

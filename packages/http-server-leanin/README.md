@@ -29,16 +29,16 @@ continuation.
 ## Requirements
 
 The package is its own Lake workspace. It requires the root `http` package, the existing LeanIn
-client adapter for its pool and carrier types, and LeanIn directly at the `v0.17.0` release tag:
+client adapter for its pool and carrier types, and LeanIn directly at the `v0.18.0` release tag:
 
 ```lean
 require http from "../.."
 require «transport-leanin» from "../transport-leanin"
-require leanin from git "https://github.com/scidonia/leanin"@"v0.17.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.18.0"
 ```
 
-The manifest records LeanIn at revision `876bcd1f80422c0513fbdcc05f8a29569884aa60` for the
-`v0.17.0` tag; the workspace's `sc_tls` entry stays at `v0.7.0`, inherited through
+The manifest records LeanIn at revision `1fabec32967773c64c25278cb3880c9136f84d5d` for the
+`v0.18.0` tag; the workspace's `sc_tls` entry stays at `v0.7.0`, inherited through
 `transport-leanin`. The root `http` package has no dependencies and does not require this package,
 so the build runs from the package directory. The root dev shell provides the pinned toolchain,
 `libuv`, and OpenSSL the linked check executables need.
