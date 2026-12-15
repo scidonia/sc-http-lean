@@ -17,12 +17,15 @@
 
   A dispatched request carries its parsed head, the body in the form the selected dispatch
   supplies, and the serving lane's identity read from the accepted connection. Inline dispatch
-  hands the handler a live owner-lane body cursor on the connection's lane.
+  hands the handler a live owner-lane body cursor on the connection's lane. Mailbox dispatch
+  buffers the body on the owner lane and offers the handler computation as a job to a bounded
+  mailbox, with the connection's progress withheld until the handler's outcome returns.
 -/
 import Http.H1
 import Http.Server
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Net
+import LeanIn.Task.Error
 import LeanIn.Task.Sync
 
 namespace HttpServerLeanin
@@ -56,27 +59,28 @@ handler shape over the dispatched request. -/
 abbrev DispatchHandler (Context : Type) :=
   Context → DispatchRequest → LeanIn.Runtime.Pinned Http.Server.Response
 
-/-- The dispatch selection one `serveDispatched` call serves. `.inline` runs the handler on the
-connection's owner lane with the same pipeline, refusal, limits, framing, reuse and handler-error
-behavior `serve` has. -/
-inductive DispatchSelection (Context : Type) where
-  | inline (handler : DispatchHandler Context)
-
 /-- The accept-boundary options of one dispatched serving route. -/
 structure DispatchOptions where
   /-- The admission bound: `some n` refuses a connection accepted while `n` connections are
   already being served; `none` admits every accepted connection. -/
   admission? : Option Nat := none
 
-/-- A job type a mailbox drain loop can run: `run` executes one job to completion in `IO`. The
-capability is explicit because a generic drain loop cannot apply an arbitrary `Job` as `IO Unit`
-on its own; the `IO Unit` instance runs the closure itself, which is the form the HTTP/1.1
-dispatch route offers. -/
+/-- How a drain loop runs one popped job. The capability is explicit in the type because the
+drain loop is generic over `Job` and cannot apply an arbitrary value as `IO Unit`. The step is
+the runtime's computation type, so a drain loop composes the job's steps into its own and parks
+on the job's awaits — the carrier is released while a job's handler runs and the mailbox's slot
+stays held until the job completes. The `IO Unit` instance is the plain closure route — quick
+coordination steps and the check-owned gates — lifted with `Task.Async.ofIO`; an `Async Unit`
+job is itself; a later HTTP/2 item implements the class for its own typed work-item record
+without touching this core. -/
 class MailboxJob (Job : Type) where
-  run : Job → IO Unit
+  run : Job → LeanIn.Task.Async Unit
 
 instance : MailboxJob (IO Unit) where
-  run act := act
+  run act := LeanIn.Task.Async.ofIO act
+
+instance : MailboxJob (LeanIn.Task.Async Unit) where
+  run := id
 
 /-- The withheld register: a two-list FIFO, so registering an offer that found no room is O(1)
 and re-offer takes the oldest withheld job first. Each job is prepended once and moved by at
@@ -167,7 +171,7 @@ private partial def drainLoop {Job : Type} [MailboxJob Job] (m : Mailbox Job)
     (channel : LeanIn.Task.Sync.Channel Job) : LeanIn.Task.Async Unit := do
   match ← LeanIn.Task.Sync.Channel.recv channel with
   | .value job =>
-      let _ : Unit ← LeanIn.Task.Async.ofIO (MailboxJob.run job)
+      let _ : Unit ← MailboxJob.run job
       let _ : Unit ← LeanIn.Task.Async.ofIO (reofferWithheld m)
       drainLoop m channel
   | .closed => pure ()
@@ -197,6 +201,45 @@ def Mailbox.new (Job : Type) {cap : Nat} [MailboxJob Job]
     let _ ← LeanIn.Runtime.Handle.spawn (LeanIn.Runtime.handle executor) .normal
       (drainLoop m channel)
   pure m
+
+/-- One request a mailbox-dispatched handler receives: the parsed head and the body the route
+buffered on the owner lane before offering. -/
+structure BufferedRequest where
+  head : Http.H1.RequestHead
+  body : ByteArray
+
+/-- A mailbox-dispatched handler: a runtime computation over the buffered request, run off the
+connection's lane. Its failure is that connection's failure. -/
+abbrev MailboxHandler (Context : Type) :=
+  Context → BufferedRequest → LeanIn.Task.EAsync IO.Error Http.Server.Response
+
+/-- One mailbox dispatch selection: the bounded mailboxes and the handler they run. The failure
+callback is required, so a caller names its failure policy, as `serveShared` requires
+`onBodyFailure`. -/
+structure RequestMailbox (Context : Type) where
+  private mk ::
+  mailbox : Mailbox (LeanIn.Task.Async Unit)
+  handler : MailboxHandler Context
+  onHandlerFailure : IO.Error → IO Unit
+
+/-- Build the request mailbox over `executor`: `mailboxes` bounded channels of `capacity` jobs
+each, one drain loop per channel, and the handler and required failure callback an offered
+handler job runs with. -/
+def RequestMailbox.new {cap : Nat} (Context : Type)
+    (executor : LeanIn.Runtime.Executor cap) (handler : MailboxHandler Context)
+    (onHandlerFailure : IO.Error → IO Unit)
+    (mailboxes : Nat := 1) (capacity : Nat := 64) : IO (RequestMailbox Context) := do
+  let mailbox ← Mailbox.new (LeanIn.Task.Async Unit) executor mailboxes capacity
+  pure { mailbox := mailbox, handler := handler, onHandlerFailure := onHandlerFailure }
+
+/-- The dispatch selection one `serveDispatched` call serves. `.inline` runs the handler on the
+connection's owner lane with the same pipeline, refusal, limits, framing, reuse and handler-error
+behavior `serve` has. `.mailbox` buffers the request body on the owner lane and offers the
+handler computation to the selected mailbox, withholding the connection's progress until the
+job's outcome returns to the owner lane. -/
+inductive DispatchSelection (Context : Type) where
+  | inline (handler : DispatchHandler Context)
+  | mailbox (mailbox : RequestMailbox Context)
 
 /-- Offer a job without blocking: rotate across the mailboxes from the current rotation
 position and return `admitted` when a channel takes the job; if every channel reports `full`,

@@ -971,6 +971,17 @@ private partial def drainRequestBodyPinned (cursor : PinnedBodyCursor) :
   | .end => pure (some (← pinnedLiftIO cursor.pc cursor.rest.get))
   | .error _ => pure none
 
+/-- Pull the request body cursor to its completion while retaining every delivered piece,
+returning the buffered body and the bytes beyond it, or `none` when the body failed, was
+truncated, or crossed its cap. The cursor's own completion path is the one used, so the body cap
+and trailer-field limit are observed identically. -/
+private partial def bufferRequestBodyPinned (cursor : PinnedBodyCursor) (acc : ByteArray) :
+    LeanIn.Runtime.Pinned (Option (ByteArray × ByteArray)) := do
+  match ← cursor.next with
+  | .piece piece => bufferRequestBodyPinned cursor (acc ++ piece)
+  | .end => pure (some (acc, ← pinnedLiftIO cursor.pc cursor.rest.get))
+  | .error _ => pure none
+
 /-- Write a fixed-length response body on the pinned connection, checking every piece against the
 declared count and the final count against it exactly. Every pull is the source's `IO` work, so it
 runs on the route's blocking pool; only the count check and the sends are the owner's. -/
@@ -1368,10 +1379,40 @@ def serveShared {cap : Nat} (context : ServerContext cap)
         liftIO (onBodyFailure error))
   LeanIn.Runtime.serveShared context.loop context.executor hooks address count? announce body
 
+/-- Build one mailbox job for a buffered request: spawn the handler computation on the executor
+through the shared spawn route, whose completion can land on any carrier because the drain
+awaiting it may be on another carrier; await that task as a runtime computation, so the drain's
+carrier is released while the handler runs; then resume the suspended pinned connection on its
+owner lane with the response, or report the failure through `onHandlerFailure` and resume the
+connection with no response. -/
+private def mailboxJob {cap : Nat} {Context : Type} (executor : LeanIn.Runtime.Executor cap)
+    (mailbox : RequestMailbox Context) (context : Context) (request : BufferedRequest)
+    (resume : LeanIn.Runtime.PinnedConn.LeafResult (Option Http.Server.Response) → IO Unit) :
+    LeanIn.Task.Async Unit := do
+  let handlerTask ← LeanIn.Task.Async.ofIO
+    (LeanIn.Runtime.spawnShared executor (mailbox.handler context request))
+  let outcome ← LeanIn.Task.Async.await handlerTask
+  match outcome with
+  | .ok response => LeanIn.Task.Async.ofIO (resume (.value (some response)))
+  | .error error => LeanIn.Task.Async.ofIO do
+      mailbox.onHandlerFailure error
+      resume (.value none)
+
 /-- Serve ordinary HTTP responses on the pinned group-carrier route through the one dispatch
 interface. `.inline` runs the handler on the connection's owner lane with the same pipeline,
-refusal, limits, framing, reuse and handler-error behavior `serve` has. `serve` and `serveUpgrade`
-are untouched. -/
+refusal, limits, framing, reuse and handler-error behavior `serve` has: a handler that raises
+writes no response byte, ends the connection, and LeanIn stops accepting.
+
+`.mailbox` drains the request body on the owner lane into a buffer, then offers the handler
+computation to the selection's bounded mailbox as a job that spawns the handler off the
+connection's lane and awaits its completion. The connection's progress is withheld through
+`PinnedConn.awaitLeaf` until the job's outcome returns to the owner lane — a full mailbox
+therefore withholds that connection without parking its lane — and the owner lane then writes a
+successful response with the same reuse policy and keep-alive loop the inline path uses. A
+handler computation that fails closes its connection without writing a response byte and calls
+the mailbox's required `onHandlerFailure` callback; the route keeps serving the remaining
+connections. That differs deliberately from the inline route's stop-accepting handler-error
+behavior. `serve` and `serveUpgrade` are untouched. -/
 def serveDispatched {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress)
@@ -1392,5 +1433,34 @@ def serveDispatched {cap : Nat} {Context : Type}
             handler handlerContext
               { head := head, lane? := lane?, body := .live cursor.next })
           (finishResponsePinned pc pool) requestLimits pc ByteArray.empty)
+  | .mailbox mailbox =>
+      servePinned executor p address count? forceHandoff announce (fun pool pc =>
+        handleConnectionPinned pool
+          (fun head cursor => do
+            let body? ← bufferRequestBodyPinned cursor ByteArray.empty
+            match body? with
+            | none => pure none
+            | some (body, rest) => do
+                if ← pinnedLiftIO pc cursor.overflowed.get then pure none
+                else if ← pinnedLiftIO pc cursor.trailerLimited.get then pure none
+                else do
+                  let outcome? ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
+                    let job : LeanIn.Task.Async Unit :=
+                      mailboxJob executor mailbox handlerContext
+                        { head := head, body := body } resume
+                    let _ ← Mailbox.offer mailbox.mailbox job
+                    pure ()
+                  match outcome? with
+                  | .value (some response) => pure (some (response, rest))
+                  | _ => pure none)
+          (fun head _afterHead _cursor result =>
+            match result with
+            | some (response, rest) => do
+                let reusable ←
+                  writeResponsePinned pc pool head.method
+                    (reusableConnection head response) response
+                if reusable then pure (some rest) else pure none
+            | none => pure none)
+          requestLimits pc ByteArray.empty)
 
 end HttpServerLeanin
