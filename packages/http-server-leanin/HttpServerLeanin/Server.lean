@@ -1,4 +1,5 @@
 import HttpServerLeanin.Context
+import HttpServerLeanin.Dispatch
 import HttpServerLeanin.Upgrade
 import Http.H1
 import Http.Server
@@ -13,6 +14,7 @@ import LeanIn.Task.Registry
 namespace HttpServerLeanin
 
 open Http
+open HttpServerLeanin.Dispatch
 
 abbrev SharedHandler (Context : Type) :=
   Context → Http.Server.Request → LeanIn.Task.EAsync IO.Error Http.Server.Response
@@ -1188,15 +1190,15 @@ private def finishUpgradePinned {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
       handOverPinned pc pool onRefusal head afterHead handover
       pure none
 
-/-- Serve one accepted connection on a pinned route: read one request head, hand the handler a live
-body cursor on the connection's owner lane, and let `finish` write the handler's result. `finish`
-returns the next request's already-read bytes when the connection stays in HTTP dispatch, and
-`none` when this connection is finished. The request body's framing is validated before the
+/-- Serve one accepted connection on a pinned route: read one request head, hand the route's
+`handle` a live body cursor on the connection's owner lane, and let `finish` write the result.
+`finish` returns the next request's already-read bytes when the connection stays in HTTP dispatch,
+and `none` when this connection is finished. The request body's framing is validated before the
 handler runs, so a contradictory request never reaches it. A handler that raises writes no
 response byte and ends the connection, which is both routes' unchanged handler-error behavior. -/
-private partial def handleConnectionPinned {Context Result : Type}
-    (handlerContext : Context) (pool : LeanIn.Runtime.BlockingPool)
-    (handler : Context → PinnedRequest → LeanIn.Runtime.Pinned Result)
+private partial def handleConnectionPinned {Result : Type}
+    (pool : LeanIn.Runtime.BlockingPool)
+    (handle : Http.H1.RequestHead → PinnedBodyCursor → LeanIn.Runtime.Pinned Result)
     (finish : Http.H1.RequestHead → ByteArray → PinnedBodyCursor → Result →
       LeanIn.Runtime.Pinned (Option ByteArray))
     (requestLimits : RequestLimits)
@@ -1229,11 +1231,10 @@ private partial def handleConnectionPinned {Context Result : Type}
             let cursor ← pinnedLiftIO pc
               (PinnedBodyCursor.new pc requestLimits.wire requestLimits.maxBodyBytes decoder
                 afterHead)
-            let result ←
-              handler handlerContext { head := head, body := { next := cursor.next } }
+            let result ← handle head cursor
             match ← finish head afterHead cursor result with
             | some rest =>
-                handleConnectionPinned handlerContext pool handler finish requestLimits pc rest
+                handleConnectionPinned pool handle finish requestLimits pc rest
             | none => pure ()
 
 /-- Run a pinned route on LeanIn's group-carrier entrypoint: create the route's hooks and
@@ -1280,7 +1281,8 @@ def serve {cap : Nat} {Context : Type}
       fun _ _ => pure ()) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   servePinned executor p address count? forceHandoff announce (fun pool pc =>
-    handleConnectionPinned handlerContext pool handler
+    handleConnectionPinned pool
+      (fun head cursor => handler handlerContext { head := head, body := { next := cursor.next } })
       (finishResponsePinned pc pool) requestLimits pc ByteArray.empty)
 
 /-- Serve upgrade-capable results on LeanIn's pinned group-carrier route. An ordinary response is
@@ -1307,7 +1309,8 @@ def serveUpgrade {cap : Nat} {Context : Type}
       fun _ _ => pure ()) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   servePinned executor p address count? forceHandoff announce (fun pool pc =>
-    handleConnectionPinned handlerContext pool handler
+    handleConnectionPinned pool
+      (fun head cursor => handler handlerContext { head := head, body := { next := cursor.next } })
       (finishUpgradePinned pc pool onRefusal) requestLimits pc ByteArray.empty)
 
 /-- Serve on the caller-owned loop with the caller's `ServerContext`. The route binds `address` on
@@ -1364,5 +1367,30 @@ def serveShared {cap : Nat} (context : ServerContext cap)
         -- closes it; reporting here contains the failure to that connection.
         liftIO (onBodyFailure error))
   LeanIn.Runtime.serveShared context.loop context.executor hooks address count? announce body
+
+/-- Serve ordinary HTTP responses on the pinned group-carrier route through the one dispatch
+interface. `.inline` runs the handler on the connection's owner lane with the same pipeline,
+refusal, limits, framing, reuse and handler-error behavior `serve` has. `serve` and `serveUpgrade`
+are untouched. -/
+def serveDispatched {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress)
+    (selection : DispatchSelection Context)
+    (options : DispatchOptions := {})
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ()) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
+  let _ := options
+  match selection with
+  | .inline handler =>
+      servePinned executor p address count? forceHandoff announce (fun pool pc =>
+        handleConnectionPinned pool
+          (fun head cursor => do
+            let lane? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
+            handler handlerContext
+              { head := head, lane? := lane?, body := .live cursor.next })
+          (finishResponsePinned pc pool) requestLimits pc ByteArray.empty)
 
 end HttpServerLeanin

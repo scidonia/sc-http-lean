@@ -1,5 +1,6 @@
 /-
-  The bounded worker mailbox pool.
+  The dispatch surface: the bounded worker mailbox pool and the request interface the
+  dispatched serving route delivers.
 
   A mailbox pool is a fixed set of bounded channels, one per worker drain loop. An offer is a
   non-blocking send that rotates across the channels: it returns `admitted` when a channel takes
@@ -13,8 +14,15 @@
   stream's work item are both offerable without reshaping this module. It uses the channel's
   own `trySend` and `recv`, the runtime executor for the drain loops, and the runtime's shared
   push route for receiver wakes.
+
+  A dispatched request carries its parsed head, the body in the form the selected dispatch
+  supplies, and the serving lane's identity read from the accepted connection. Inline dispatch
+  hands the handler a live owner-lane body cursor on the connection's lane.
 -/
+import Http.H1
+import Http.Server
 import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Net
 import LeanIn.Task.Sync
 
 namespace HttpServerLeanin
@@ -28,6 +36,37 @@ inductive OfferOutcome where
   | admitted
   | withheld
   deriving Repr, BEq, DecidableEq
+
+/-- What one dispatched request's body is: the live owner-lane cursor under inline dispatch, or
+the bytes the route buffered before offering under mailbox dispatch. -/
+inductive DispatchBody where
+  | live (next : LeanIn.Runtime.Pinned Http.BodyRead)
+  | buffered (bytes : ByteArray)
+
+/-- One request the dispatched route delivers: the parsed head, the body in the form the dispatch
+selection chose, and the serving lane's identity — the accepted connection's
+`PinnedConn.acceptedLoopId?` value, constant across its keep-alive session. -/
+structure DispatchRequest where
+  head : Http.H1.RequestHead
+  lane? : Option Nat
+  body : DispatchBody
+
+/-- The inline-dispatched handler: runs on the connection's owner lane, exactly `serve`'s
+handler shape over the dispatched request. -/
+abbrev DispatchHandler (Context : Type) :=
+  Context → DispatchRequest → LeanIn.Runtime.Pinned Http.Server.Response
+
+/-- The dispatch selection one `serveDispatched` call serves. `.inline` runs the handler on the
+connection's owner lane with the same pipeline, refusal, limits, framing, reuse and handler-error
+behavior `serve` has. -/
+inductive DispatchSelection (Context : Type) where
+  | inline (handler : DispatchHandler Context)
+
+/-- The accept-boundary options of one dispatched serving route. -/
+structure DispatchOptions where
+  /-- The admission bound: `some n` refuses a connection accepted while `n` connections are
+  already being served; `none` admits every accepted connection. -/
+  admission? : Option Nat := none
 
 /-- A job type a mailbox drain loop can run: `run` executes one job to completion in `IO`. The
 capability is explicit because a generic drain loop cannot apply an arbitrary `Job` as `IO Unit`
