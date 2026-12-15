@@ -272,13 +272,37 @@ def Announce.wait (announce : Announce) : IO (Except IO.Error Std.Net.SocketAddr
       | some outcome => return outcome
       | none => return (Except.error (.userError "the route startup wait woke without a state")))
 
+/-! ## Failure observations -/
+
+/-- One failure observation the route's required `onFailure` callback reported, recorded in the
+check-owned register: a stream-local failure with the failed stream's identifier and detail, or a
+connection-level failure with its detail. -/
+inductive FailureObservation where
+  | stream (streamId : UInt32) (detail : String)
+  | connection (detail : String)
+  deriving Repr, BEq
+
+def recordFailure (register : Std.Mutex (Array FailureObservation))
+    (failure : HttpServerLeanin.H2Failure) : IO Unit :=
+  register.atomically do
+    let observation :=
+      match failure with
+      | .stream streamId detail => FailureObservation.stream streamId detail
+      | .connection detail => FailureObservation.connection detail
+    set ((← get).push observation)
+
+def snapshotFailures (register : Std.Mutex (Array FailureObservation)) :
+    IO (Array FailureObservation) :=
+  register.atomically do pure (← get)
+
 /-- Serve `handler` through the public `serveH2` route on a fresh executor, run the check's
 loopback client on its own carrier loop and executor against the published address, and return the
 client's result once the route and client have both finished. The client program is responsible
 for closing its connection so the count-bounded route can drain. -/
-def withH2Route {α : Type} (connections : Nat)
+private def withH2RouteCore {α : Type} (connections : Nat)
     (handler : HttpServerLeanin.H2Handler Unit)
-    (options : HttpServerLeanin.H2Options := {})
+    (onFailure : HttpServerLeanin.H2Failure → IO Unit)
+    (options : HttpServerLeanin.H2Options)
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :
     IO (Except IO.Error α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
@@ -286,7 +310,7 @@ def withH2Route {α : Type} (connections : Nat)
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       let (_carriers, outcome) ←
         HttpServerLeanin.serveH2 executor () 1 (LeanIn.Runtime.loopback 0) handler
-          (fun _ => pure ()) options
+          onFailure options
           (count? := some connections)
           (announce := fun address _ => Announce.publish announce address)
       match outcome with
@@ -328,6 +352,25 @@ def withH2Route {α : Type} (connections : Nat)
         match served with
         | .ok () => pure (Except.ok value)
         | .error error => pure (Except.error error)
+
+/-- Serve `handler` through the public `serveH2` route with an ignored failure callback. The
+client program is responsible for closing its connection so the count-bounded route can drain. -/
+def withH2Route {α : Type} (connections : Nat)
+    (handler : HttpServerLeanin.H2Handler Unit)
+    (options : HttpServerLeanin.H2Options := {})
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) :
+    IO (Except IO.Error α) :=
+  withH2RouteCore connections handler (fun _ => pure ()) options client
+
+/-- Serve `handler` through the public `serveH2` route with the required failure callback wired to
+a check-owned observation register. -/
+def withH2RouteObservingFailures {α : Type} (connections : Nat)
+    (handler : HttpServerLeanin.H2Handler Unit)
+    (failures : Std.Mutex (Array FailureObservation))
+    (options : HttpServerLeanin.H2Options := {})
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) :
+    IO (Except IO.Error α) :=
+  withH2RouteCore connections handler (recordFailure failures) options client
 
 /-! ## Loopback raw HTTP/2 client -/
 

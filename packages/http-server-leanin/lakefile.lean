@@ -202,3 +202,13 @@ lean_exe «http-server-leanin-h2-body-order-contract» where
   root := `H2BodyOrderContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 route failure-policy check: a check-owned loopback peer drives the public `serveH2`
+route's failure paths — a stream-local pre-response handler failure, connection-level flow-control
+and oversized-head refusals, and a mailbox under backpressure — and observes the wire frames, the
+handler register, and the required `onFailure` callback register. It is not a default target and
+links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-failure-contract» where
+  root := `H2FailureContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
