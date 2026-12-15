@@ -70,6 +70,30 @@ branches and land into this wave. Recorded 2026-12-15, at the release cut.
   ],
   "items": [
     {
+      "id": "B0",
+      "title": "Adopt LeanIn 0.17.0",
+      "outcome": "All three leanin adapters and the conformance suite resolve LeanIn v0.17.0 with manifest revisions verified against the tag commit, the full check gate is green on the bumped tree, and the L1 tryPushPinnedRaw adaptation's stale forcing rationale is rewritten against upstream #175's landed wake (source-compatible: pushPinnedRaw remains as the try-form with the outcome discarded).",
+      "dependsOn": [],
+      "consumes": [],
+      "ownedPaths": [
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/websocket-leanin/lakefile.lean",
+        "tests/suite/lake-manifest.json"
+      ],
+      "overlap": "serialize",
+      "order": 1,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "manifest rev == git rev-parse v0.17.0 at every surface",
+        "full check gate green (root build, tests/*/Check.lean, conformance suite)",
+        "c5 dispatched-call contract green — the wake change touches its delivery path",
+        "AGENTS.md adaptation note rewritten (no behavior change claimed)"
+      ],
+      "commit": "leanin: adopt 0.17.0 (maker-keyed wake landed upstream)"
+    },
+    {
       "id": "F6",
       "title": "Finish the h2 client over a pinned connection",
       "outcome": "A session opens response streams over one long-lived pinned LeanIn connection, two concurrent streams return their own responses with peer stream identifiers asserted, and body octets arrive in stream order by offset contiguity.",
@@ -84,7 +108,7 @@ branches and land into this wave. Recorded 2026-12-15, at the release cut.
         "AGENTS.md"
       ],
       "overlap": "serialize",
-      "order": 1,
+      "order": 0,
       "overlapNote": "AGENTS.md is also edited by F8; each appends its own section. The branch wi/l6-h2-client-leanin carries in-flight work (tip 238dfc5) that this item continues, not restarts.",
       "profile": "Standard",
       "workflow": "build-first",
