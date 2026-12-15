@@ -94,6 +94,10 @@ package and land in that order. L3, L7 and L8 construct session pool records aga
 retypes, so they wait for it rather than reconciling against an older shape.
 
 L9 carries the seven regressions L1's pin exposed, each already controlled at the base revision.
+The downstream consumer's socket contract spans tcp, ws and wss: tcp through LeanIn's own stream
+records, ws and wss through `L10`'s socket view in `websocket-leanin`, with TLS carried inside the
+wss route rather than exposed. Plain TLS is not this repository's responsibility, so there is no
+plain-TLS socket record here.
 `L6` is shelved by user decision (2026-12-15) so the bump lands now for the downstream websocket
 consumer; its branch holds no slices and revival rebases onto the landed bump. The attribution
 correction of 2026-12-15 supersedes the exception framing below: the c5 hang was this repository's
@@ -657,31 +661,6 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
         "each contract carries an observed red at its base or a recorded new-surface base observation"
       ],
       "commit": "websocket: expose connections as ordinary sockets"
-    },
-    {
-      "id": "L11",
-      "title": "TLS connections speak the ordinary socket contract",
-      "outcome": "A TLS connection exposes read, write, close and flush as a ConnectedStream-shaped record that LeanIn's BufReader and BufferedWriter wrap directly, with the TLS session's lifecycle — handshake, shutdown, typed refusals — surfacing as ordinary socket outcomes rather than hangs.",
-      "dependsOn": [
-        "L9"
-      ],
-      "ownedPaths": [
-        "packages/transport-leanin/TransportLeanin/"
-      ],
-      "overlap": "serialize",
-      "order": 5,
-      "overlapNote": "TransportLeanin/ is edited by L1, L3, L6 (shelved) and L9; L11 lands after L9 and before acceptance of the release",
-      "profile": "Standard",
-      "workflow": "build-first",
-      "branch": "wi/l11-tls-socket-view",
-      "evidence": [
-        "a BufReader wrapped around the TLS record reads the decrypted byte stream in order against the loopback peer",
-        "writes through the record surface as TLS application data the peer decrypts",
-        "close performs the TLS shutdown and both ends observe an ordinary close",
-        "typed TLS refusals surface as ordinary socket failures, never as hangs",
-        "each contract carries an observed red at its base or a recorded new-surface base observation"
-      ],
-      "commit": "transport: expose TLS connections as ordinary sockets"
     }
   ]
 }
