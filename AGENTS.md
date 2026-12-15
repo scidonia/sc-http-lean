@@ -435,6 +435,42 @@ Run every command through the flake from the repository root.
     timeout --kill-after=1s 60s lake exe transport-leanin-check "$ARTIFACTS/transport-leanin-peer" "$ARTIFACTS/certificates" "$ARTIFACTS/transport-leanin-mtls-peer"'
   ```
 
+- `transport-leanin` pinned HTTP/2 contracts. Each pinned h2 route contract is its own check
+  executable under `packages/transport-leanin/check/`, built and run from the package directory
+  against the tracked loopback HTTP/2 fixture peer, which the command compiles at run time into a
+  temporary directory outside the repository; the peers bind only `127.0.0.1`, and the peer's path
+  is handed to the executable through `TRANSPORT_LEANIN_PEER` or its first argument. The
+  `h2-carrier` contract pins one request over the owner-lane carrier bridge, the `h2-session`
+  contract pins `h2Pool` → `Pool.toTransport` → `Session.openStream` end to end, the
+  `h2-two-streams` contract pins two concurrent session streams with the nghttp2 peer's own
+  stream-identifier assertion (peer compiled with the flags `pkg-config --cflags --libs libnghttp2`
+  reports), the `h2-failure-scoping` contract pins a mid-connection stream reset as a typed failure
+  on its own stream while the sibling completes, and a peer GOAWAY as typed failures on both active
+  handles, and the `h2-credit-row` contract pins request-body uploads whose DATA frames the peer
+  validates against every granted credit row. A pinned h2 check creates its loop with
+  `Runtime.withCarrierLoop` on the calling thread, issues every operation through `Runtime.runOn`
+  against that loop, and keeps the connection inside the continuation; a multi-row check gives
+  each row its own
+  `withCarrierLoop`, since each loop is bound to its own harness clock.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build &&
+    for t in transport-leanin-h2-carrier-contract transport-leanin-h2-session-contract \
+             transport-leanin-h2-two-streams-contract transport-leanin-h2-failure-scoping-contract \
+             transport-leanin-h2-credit-row-contract; do
+      lake build "$t" || exit 1
+      artifacts=$(mktemp -d /tmp/transport-leanin-h2.XXXXXX)
+      if [ "$t" = transport-leanin-h2-two-streams-contract ]; then
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" ../../fixtures/h2/h2-nghttp2-peer.c $(pkg-config --cflags --libs libnghttp2) || exit 1
+      else
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto || exit 1
+      fi
+      TRANSPORT_LEANIN_PEER="$artifacts/peer" lake exe "$t" || exit 1
+      rm -rf "$artifacts"
+    done'
+  ```
+
 - `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn
   fixtures directory; no public network. Its LeanIn deadline case is the third real-clock
   case (a 100 ms deadline under a 10 s outer ceiling), and the stop path is tested
