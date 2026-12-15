@@ -199,6 +199,16 @@ pinned routes
 take no `ServerContext`; their handler receives the caller's own context value, and no
 owner-pinned `Context.pool` is exposed.
 
+`serveDispatched` is a pinned group-carrier route with a dispatch seam: per accepted connection a
+required `DispatchSelection` chooses between inline execution on the connection's owner lane and
+a bounded dispatch mailbox. A mailbox job runs as a runtime computation off the connection's
+lane (`IO` is lifted into it) after the route has buffered the request body on the owner lane;
+the connection awaits the offered job's outcome and never parks on the mailbox itself — a full
+mailbox reports `full` to the handler rather than enqueueing — blocking handler work goes to the
+blocking pool, and the dispatch seam does not depend on how a handler is written. The
+[package README](packages/http-server-leanin/README.md) documents the selection shape and the
+route's contracts.
+
 Two compatibility routes serve `Std.Http`-shaped handlers. `HttpServerLeanin.StdHandler` is the
 streaming route: its handler has the `Std.Http.Server` request and response shape, its
 `onContinue` decides `100-continue`, request head, framing, keep-alive and interim decisions stay
@@ -208,7 +218,7 @@ serves a stock `Std.Http.Server.Handler` after reading the whole request body, g
 and does not consult the stock `onContinue` or `onFailure` hooks. Both compatibility routes run
 that driver over LeanIn's runtime and transport APIs and import no `LeanIn.Http` module; only the
 three core routes above use the shared `Http` parser, framing, and encoder. The
-[package README](packages/http-server-leanin/README.md) documents all five routes, their limits and
+[package README](packages/http-server-leanin/README.md) documents all six routes, their limits and
 their configuration.
 
 ## Using the library

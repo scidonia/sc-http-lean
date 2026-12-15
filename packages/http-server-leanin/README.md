@@ -43,7 +43,7 @@ so the build runs from the package directory. The root dev shell provides the pi
 
 ## Routes
 
-`import HttpServerLeanin` brings in the context, all five routes, and the server-sent-events
+`import HttpServerLeanin` brings in the context, all six routes, and the server-sent-events
 response module.
 
 | Entry point | Route |
@@ -53,6 +53,7 @@ response module.
 | `HttpServerLeanin.serveShared` | Caller-owned route. The caller creates the loop and executor with `Runtime.withCarrierLoop` and calls this route on that owning thread; it binds `address` on the context's loop, announces the bound address, and places each admitted connection's body and completion on the caller's worker-0 lane. `count?` bounds the accepts, `announce` reports readiness, and the required `onBodyFailure` callback receives a contained per-connection body failure (a failure the callback raises is the route's error). The handler is a `HttpServerLeanin.SharedHandler (ServerContext cap)`, the complete request body is read before dispatch and handed over as a `BodyReader`, and the handler's response body is drained before the head declares its size. |
 | `HttpServerLeanin.StdHandler.serve` | `Std.Http`-shaped streaming route. The handler has the `Std.Http.Server` request and response shape, and its `onContinue` decides `100-continue`; request head, framing, keep-alive, and interim decisions stay with the package-local streaming driver on the pinned v0.9.2 behavior, and a generated `Date` is added when the response carries none. |
 | `HttpServerLeanin.Compat.serve` | Buffered stock-handler route. It serves a `Std.Http.Server.Handler σ` value after the whole request body has been read, generates no `Date`, and never consults the stock `onContinue` or `onFailure` hooks. |
+| `HttpServerLeanin.serveDispatched` | Pinned group-carrier route with a dispatch seam. It runs the same accepted-connection path as `serve`; the required `HttpServerLeanin.DispatchSelection` chooses per connection between inline execution on the connection's owner lane (request body stays lazy) and a bounded dispatch mailbox (the route buffers the request body on the owner lane before offering; a full mailbox reports `full` to the handler rather than enqueueing). A mailbox job runs as a runtime computation off the connection's lane, and the connection awaits its outcome rather than parking on the mailbox. Blocking handler work goes to the blocking pool, and the dispatch seam does not depend on how a handler is written. |
 
 The group binds the caller's address on its carriers for the pinned `serve` and `serveUpgrade`
 routes. LeanIn stops accepting after the first handler error, and neither route promises whether
