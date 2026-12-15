@@ -7,7 +7,10 @@
   stream's octets in order regardless of how the peer framed or split them into messages, and a
   write may fragment one buffer across several complete data messages. Control frames are handled
   inside the connection: pings are answered, pongs and continuations advance the message layer,
-  and the close handshake surfaces as an ordinary end of stream.
+  and the close handshake surfaces as an ordinary end of stream. The deferred-pong resume is a
+  property of the per-receive-controls route (`readWith?`); on the captured-controls route the
+  connection-level stop is terminal, and a pending ping is answered inline exactly once before
+  that terminal cancellation.
 
   Both surfaces may be used on the same `Client` with reads sequential by caller discipline. They
   drain the same cursor, so a message-level receive followed by a view read (or the reverse)
