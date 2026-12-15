@@ -1509,10 +1509,11 @@ def serveDispatched {cap : Nat} {Context : Type}
                   if ← pinnedLiftIO pc cursor.overflowed.get then pure none
                   else if ← pinnedLiftIO pc cursor.trailerLimited.get then pure none
                   else do
+                    let lane? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
                     let outcome? ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
                       let job : LeanIn.Task.Async Unit :=
                         mailboxJob executor mailbox handlerContext
-                          { head := head, body := body } resume
+                          { head := head, lane? := lane?, body := body } resume
                       let _ ← Mailbox.offer mailbox.mailbox job
                       pure ()
                     match outcome? with

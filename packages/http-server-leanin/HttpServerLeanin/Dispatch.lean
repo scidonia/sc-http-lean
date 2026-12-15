@@ -207,14 +207,21 @@ def Mailbox.new (Job : Type) {cap : Nat} [MailboxJob Job]
       (drainLoop m channel)
   pure m
 
-/-- One request a mailbox-dispatched handler receives: the parsed head and the body the route
-buffered on the owner lane before offering. -/
+/-- One request a mailbox-dispatched handler receives: the parsed head, the serving lane's
+identity, and the body the route buffered on the owner lane before offering. The identity
+travels with the buffered request under both dispatch selections. -/
 structure BufferedRequest where
   head : Http.H1.RequestHead
+  /-- The serving lane's identity, as `PinnedConn.acceptedLoopId?` reports it — the same
+  observable `DispatchRequest.lane?` carries under inline dispatch; constant across a
+  keep-alive session. -/
+  lane? : Option Nat
   body : ByteArray
 
 /-- A mailbox-dispatched handler: a runtime computation over the buffered request, run off the
-connection's lane. Its failure is that connection's failure. -/
+connection's lane. The request carries the serving lane's identity, the same observable the
+inline selection delivers on `DispatchRequest.lane?`. Its failure is that connection's
+failure. -/
 abbrev MailboxHandler (Context : Type) :=
   Context → BufferedRequest → LeanIn.Task.EAsync IO.Error Http.Server.Response
 
