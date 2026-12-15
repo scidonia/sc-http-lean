@@ -20,7 +20,8 @@
   Given: each scenario builds its own executor, mailbox pool, carrier group, and handler state.
   The first scenario runs `p = 1` with two mailboxes of capacity 2 and one gated handler; the
   second runs `p = 1` with one mailbox of capacity 1 and three connections; the third runs
-  `p = 1` with one mailbox and a keep-alive connection; the fourth runs `p = 1` with one mailbox,
+  `p = 1` with one mailbox and a keep-alive connection whose handler records `request.lane?` per
+  request; the fourth runs `p = 1` with one mailbox,
   a handler that raises for the failure target, and an `onHandlerFailure` callback recording the
   failure. The client sends each request only after the previous response has been parsed to its
   framed end and closes every connection it opens before the route returns.
@@ -38,7 +39,9 @@
        handler starts before the release; after the release all three responses complete in drain
        order with `gateOpenAtStart == true` for the queued and withheld handlers.
     3. Two sequential requests on one connection through the mailbox route both carry the
-       scripted status and body and neither response carries `Connection: close`.
+       scripted status and body, neither response carries `Connection: close`, reuse is observed
+       by driving the second request on the same socket, and both per-request recordings are
+       `some` and pairwise equal for that connection.
     4. The failing handler's connection ends with no response byte, `onHandlerFailure` runs
        exactly once, a subsequent connection completes with its scripted response, and the route
        result stays `.ok`.
@@ -745,8 +748,35 @@ def checkAssertion2 : IO Bool := do
 
 /-! ## Assertion 3 — keep-alive through the mailbox route -/
 
+/-- One handler recording: the request target and the `lane?` the mailbox-dispatched route
+delivered. -/
+structure Recording where
+  target : String
+  lane? : Option Nat
+
+def recordingLane? (recordings : List Recording) (target : String) : Option (Option Nat) :=
+  recordings.findSome? fun record =>
+    if record.target == target then some record.lane? else none
+
+def describeLane? : Option Nat → String
+  | none => "none"
+  | some id => s!"some {id}"
+
+def describeRecordings (recordings : List Recording) : String :=
+  if recordings.isEmpty then "no handler recordings"
+  else String.intercalate "; " (recordings.map fun record =>
+    s!"{record.target} -> {describeLane? record.lane?}")
+
+/-- The keep-alive row's handler: records the target and `lane?` of every delivered request and
+answers the scripted response for the target. -/
+def recordingMailboxHandler (recordings : IO.Ref (List Recording)) : MailboxHandler Unit :=
+  fun _ request => do
+    let record : Recording := { target := request.head.target, lane? := request.lane? }
+    liftCheck (recordings.modify fun entries => entries ++ [record])
+    pure (scriptedResponse request.head.target)
+
 def label3 : String :=
-  "C3.3 mailbox dispatch keep-alive: two sequential requests on one connection are both answered with the scripted status and body and neither response carries Connection: close"
+  "C3.3 mailbox dispatch keep-alive: two sequential requests on one connection are both answered with the scripted status and body, neither response carries Connection: close, and both requests record some and equal lane? identities"
 
 def driveAssertion3 (port : Nat) (runner : CarrierRunner) :
     IO (List (Except String ParsedResponse)) := do
@@ -758,9 +788,11 @@ def driveAssertion3 (port : Nat) (runner : CarrierRunner) :
 
 def checkAssertion3 : IO Bool := do
   let gate ← Gate.new [reuseFirstTarget, reuseSecondTarget] false
-  let handler := mailboxHandler gate none
+  let recordings ← IO.mkRef ([] : List Recording)
+  let handler := recordingMailboxHandler recordings
   let onFailure (error : IO.Error) : IO Unit := gate.recordFailure error
   let result ← withMailboxRoute 1 1 1 1 handler onFailure (driveAssertion3)
+  let recorded ← recordings.get
   match result.client with
   | .error error => do
       reportFailure label3 s!"the client failed: {error}"
@@ -772,17 +804,24 @@ def checkAssertion3 : IO Bool := do
             match response with
             | .ok parsed => matchesScripted target parsed && !hasCloseField parsed.headers
             | .error _ => false
+          let lane1? := recordingLane? recorded reuseFirstTarget
+          let lane2? := recordingLane? recorded reuseSecondTarget
+          let lanesOk :=
+            match lane1?, lane2? with
+            | some (some id1), some (some id2) => id1 == id2
+            | _, _ => false
           let servedOk := match result.served with
             | .ok () => true
             | .error _ => false
           let ok := responseOk reuseFirstTarget first
-            && responseOk reuseSecondTarget second && servedOk
+            && responseOk reuseSecondTarget second && lanesOk && servedOk
           if ok then do
             reportPass label3
             pure true
           else do
             reportFailure label3
-              s!"responses [{describeParsed reuseFirstTarget first}; \
+              s!"recordings [{describeRecordings recorded}]; \
+                responses [{describeParsed reuseFirstTarget first}; \
                 {describeParsed reuseSecondTarget second}]; served {describeServed result.served}"
             pure false
       | _ => do
