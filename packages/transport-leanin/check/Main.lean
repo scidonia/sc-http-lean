@@ -6,11 +6,18 @@
   against the package-local loopback peer over `127.0.0.1` and, for the TLS cases, the same peer behind
   the shared `Tls.Session`. The completion-close and close-note cases inject an inline
   callback-backed `Link` instead of the peer, because no real peer can deterministically fail the
-  client's local close. No public network, no host HTTP tool, no language model.
+  client's local close. The transport-record case injects an in-memory `Transport` built from
+  `IO.Ref` state instead of a pinned TCP client, and compares its outcome sequence against the
+  pinned loopback route serving the same scripted response bytes. No public network, no host HTTP
+  tool, no language model.
 
   Each case is a promise of the API, named as such:
 
   * a fixed-length response delivers its header, binary body, and completion;
+  * a complete exchange over an in-memory `Transport` record built from `IO.Ref` state — no socket
+    and no pinned TCP client — delivers the same outcome sequence (head status, body pieces,
+    trailer section, completion) as the pinned loopback route for the same scripted response bytes,
+    writes the engine's rendered request head into the record's sink, and releases the carrier;
   * a known-length request source that supplies three bytes under a declaration of five is refused
     at the carrier: the peer reads the actual request head's five-byte `Content-Length` and exactly
     the three bytes the source yielded, reaches EOF, and observes no excess, while the exchange
@@ -4084,6 +4091,152 @@ def checkCloseNoteAfterRetry (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExec
               (observed == some note)) && ok
             pure ok
 
+/-! ## In-memory transport exchange -/
+
+/-- The response bytes the loopback peer's `normal` target serves: a fixed-length 200 head with
+`Connection: close`, followed by `fixedBody`. The in-memory transport scripts exactly these bytes,
+and the same-run pinned route reads them from the peer for the same request. -/
+def fixedResponseBytes : ByteArray :=
+  utf8 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n" ++ fixedBody
+
+/-- An in-memory carrier record built from `IO.Ref` state and no socket or pinned client: `recv`
+hands out the scripted response in one bounded chunk and then a clean end, `send` appends every
+written request byte to the sink, and `close` counts releases. The scripted bytes are immediately
+ready, so `recv` reads no wall clock and arms no wait. -/
+structure MemoryTransport where
+  transport : Transport
+  reads : IO.Ref Nat
+  written : IO.Ref ByteArray
+  closes : IO.Ref Nat
+
+/-- Build the in-memory `Transport` over the `IO.Ref` state a case observes. -/
+def memoryTransport (response : ByteArray) : IO MemoryTransport := do
+  let reads ← IO.mkRef (0 : Nat)
+  let written ← IO.mkRef ByteArray.empty
+  let closes ← IO.mkRef (0 : Nat)
+  let cursor ← IO.mkRef (0 : Nat)
+  let transport : Transport :=
+    { recv := fun _controls _clock _deadline => do
+        eaIO (reads.modify (· + 1))
+        let position ← eaIO cursor.get
+        if position >= response.size then
+          pure (.ok (some none))
+        else do
+          let stop := min (position + 65536) response.size
+          let chunk := response.extract position stop
+          eaIO (cursor.set stop)
+          pure (.ok (some (some chunk)))
+      send := fun bytes => do
+        eaIO (written.modify (· ++ bytes))
+      close := fun () => do
+        eaIO (closes.modify (· + 1)) }
+  pure { transport, reads, written, closes }
+
+/-- The outcome sequence one exchange produced: the head status, every returned piece in order
+(body pieces and trailer sections), and completion. Two routes over the same bytes must agree on
+every entry. -/
+def exchangeOutcomeSequence (head : Http.StreamResponse) (drained : Drained) : Array String :=
+  let ending :=
+    match drained.outcome with
+    | .ok () => #["complete"]
+    | .error error => #[s!"error {reprStr error}"]
+  let pieces := drained.pieces.map describePiece
+  #[s!"head status {head.status.code}"] ++ pieces ++ ending
+
+/-- The request bytes the engine's start transition emits, head and nonempty body writes in order,
+as the exchange seam hands them to the carrier. -/
+def renderedRequestBytes (limits : Http.Wire.Limits) (request : Request)
+    (connectionMode : Http.Wire.ConnectionMode) : ByteArray :=
+  let transition := Http.Engine.start limits request connectionMode
+  transition.actions.foldl (fun acc action =>
+    match action with
+    | .writeRequestHead bytes => acc ++ bytes
+    | .writeRequestBody bytes => if bytes.isEmpty then acc else acc ++ bytes
+    | _ => acc) ByteArray.empty
+
+/-- A complete exchange runs over an in-memory `Transport` that is not a pinned TCP client, and its
+outcome sequence matches the pinned loopback route's for the same scripted response bytes. The
+pinned control runs first against the peer's `normal` target, whose response bytes the in-memory
+record scripts; the in-memory route runs through `InternalTesting.connectionWithTransport`,
+`Connection.start`, and `Stream.read?`. The record's sink must receive the engine's rendered request
+head, its read counter must show the scripted response was read, and its close counter must show the
+completion released the carrier once. -/
+def checkTransportRecordExchange (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool :=
+  withPeer executable "normal" none fun peer => do
+    let request := getRequest (plainUrl peer.port)
+    let config := exchangeConfig none
+    let pinned? ←
+      match ← runEA lp e (openStream config request (← unscriptedControls e)) with
+      | .error error => do
+          reportFailure
+            "transport record exchange: the pinned route delivers the response head"
+            (toString error)
+          pure (none : Option (Http.StreamResponse × Drained))
+      | .ok stream => do
+          let drained ← drain lp e stream #[]
+          pure (some (stream.response, drained))
+    match pinned? with
+    | none => pure false
+    | some (pinnedHead, pinnedDrained) => do
+        let memory ← memoryTransport fixedResponseBytes
+        let memoryControls ← unscriptedControls e
+        let memory? ←
+          match ← runEA lp e
+              (TransportLeanin.InternalTesting.connectionWithTransport
+                config request memory.transport) with
+          | .error error => do
+              reportFailure
+                "transport record exchange: the in-memory carrier builds a connection from the record"
+                (toString error)
+              pure (none : Option (Http.StreamResponse × Drained))
+          | .ok connection =>
+              match ← runEA lp e (Connection.start connection request memoryControls .closing) with
+              | .error error => do
+                  reportFailure
+                    "transport record exchange: the in-memory connection starts the exchange"
+                    (toString error)
+                  pure none
+              | .ok (.error error) => do
+                  reportFailure
+                    "transport record exchange: the in-memory connection starts the exchange"
+                    (reprStr error)
+                  pure none
+              | .ok (.ok stream) => do
+                  let drained ← drain lp e stream #[]
+                  pure (some (stream.response, drained))
+        match memory? with
+        | none => pure false
+        | some (memoryHead, memoryDrained) => do
+            let mut ok := true
+            let pinnedSequence := exchangeOutcomeSequence pinnedHead pinnedDrained
+            let memorySequence := exchangeOutcomeSequence memoryHead memoryDrained
+            ok := (← checkEq
+              "transport record exchange: the in-memory route matches the pinned route's outcome sequence"
+              pinnedSequence memorySequence) && ok
+            ok := (← checkEq
+              "transport record exchange: the in-memory response head matches the pinned route's"
+              pinnedHead memoryHead) && ok
+            ok := (← checkEq "transport record exchange: the in-memory head status is 200"
+              200 memoryHead.status.code) && ok
+            ok := (← checkEqBytes
+              "transport record exchange: the in-memory body is the scripted fixed body"
+              fixedBody (dataBytes memoryDrained.pieces)) && ok
+            ok := (← checkCompleted
+              "transport record exchange: the in-memory exchange completes"
+              memoryDrained.outcome) && ok
+            ok := (← checkEqBytes
+              "transport record exchange: the sink received the rendered request head"
+              (renderedRequestBytes config.limits request .closing)
+              (← memory.written.get)) && ok
+            ok := (← checkEq
+              "transport record exchange: the carrier read the scripted response"
+              true (0 < (← memory.reads.get))) && ok
+            ok := (← checkEq
+              "transport record exchange: the completion released the carrier once"
+              1 (← memory.closes.get)) && ok
+            pure ok
+
 /-! ## Released runtime -/
 
 /-- Render a carrier failure by its constructor, so a case that expected one typed result reports
@@ -4243,6 +4396,7 @@ def runCases (executable certsDir : String) (strictPeer? : Option String) : IO U
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTwoLiveConnections lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkCloseHeaderRefusesReuse lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkFixedLength lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTransportRecordExchange lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkStreamingUpload lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkShortBodySource lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkOverlongBodySource lp e executable) && ok
