@@ -70,6 +70,33 @@ branches and land into this wave. Recorded 2026-12-15, at the release cut.
   ],
   "items": [
     {
+      "id": "C0",
+      "title": "Adopt LeanIn 0.18.0",
+      "outcome": "All three leanin adapters, the nested contracts package, and the conformance suite resolve LeanIn v0.18.0 with manifest revisions verified against the tag commit; the full check gate is green on the bumped tree including c5; a smoke proves the socket view's BufReader composition still elaborates and reads correctly over the rewritten reader; and the h2 route contracts re-run green.",
+      "dependsOn": [],
+      "consumes": [],
+      "ownedPaths": [
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/websocket-leanin/lakefile.lean",
+        "tests/suite/lake-manifest.json",
+        "AGENTS.md"
+      ],
+      "overlap": "serialize",
+      "order": 2,
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "manifest rev == git rev-parse v0.18.0 at every surface",
+        "full check gate green on the bumped tree",
+        "c5 dispatched-call contract green",
+        "socket-view BufReader smoke green over the rewritten reader",
+        "h2 route contracts (server, client, seam) green on the bumped tree"
+      ],
+      "commit": "leanin: adopt 0.18.0 (typed error channel and recvUntil landed upstream)"
+    },
+    {
       "id": "B0",
       "title": "Adopt LeanIn 0.17.0",
       "outcome": "All three leanin adapters and the conformance suite resolve LeanIn v0.17.0 with manifest revisions verified against the tag commit, the full check gate is green on the bumped tree, and the L1 tryPushPinnedRaw adaptation's stale forcing rationale is rewritten against upstream #175's landed wake (source-compatible: pushPinnedRaw remains as the try-form with the outcome discarded).",
@@ -137,7 +164,7 @@ branches and land into this wave. Recorded 2026-12-15, at the release cut.
         "AGENTS.md"
       ],
       "overlap": "serialize",
-      "order": 2,
+      "order": 3,
       "overlapNote": "AGENTS.md is also edited by F6; each appends its own section. The branch wi/l8-h2-server carries in-flight work (tip 0009f1e, split final review pass 1) that this item completes, not restarts.",
       "profile": "Assurance",
       "workflow": "build-first",
