@@ -632,6 +632,56 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
         "each pinned manifest's resolved revision read back and matched to the v0.15.0 tag commit"
       ],
       "commit": "leanin: restore the pinned-route battery"
+    },
+    {
+      "id": "L10",
+      "title": "WebSocket connections speak the ordinary socket contract",
+      "outcome": "A websocket connection, over plain TCP or TLS, exposes read, write, close and flush as a ConnectedStream-shaped record that LeanIn's BufReader and BufferedWriter wrap directly; control frames are handled inside the connection, fragmentation assembles on read, writes frame as data messages, and the close handshake surfaces as an ordinary close.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/websocket-leanin/WebSocketLeanin/",
+        "packages/websocket-leanin/WebSocketLeanin.lean",
+        "packages/websocket-leanin/check/"
+      ],
+      "overlap": "advisory",
+      "overlapNote": "packages/websocket-leanin/lakefile.lean, lake-manifest.json and README.md belong to L9 while it is in flight; L10 touches none of them and lands after L9",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/l10-ws-socket-view",
+      "evidence": [
+        "a BufReader wrapped around the socket view reads an assembled multi-frame message in order with no message boundary visible, against the loopback peer",
+        "writes through the socket view surface as data frames the peer reassembles, and flush drains them",
+        "ping and close control frames are handled inside the connection and leave the byte view intact",
+        "close on the socket view performs the close handshake and both ends observe an ordinary close",
+        "the same record passes the same cases over the wss route",
+        "each contract carries an observed red at its base or a recorded new-surface base observation"
+      ],
+      "commit": "websocket: expose connections as ordinary sockets"
+    },
+    {
+      "id": "L11",
+      "title": "TLS connections speak the ordinary socket contract",
+      "outcome": "A TLS connection exposes read, write, close and flush as a ConnectedStream-shaped record that LeanIn's BufReader and BufferedWriter wrap directly, with the TLS session's lifecycle — handshake, shutdown, typed refusals — surfacing as ordinary socket outcomes rather than hangs.",
+      "dependsOn": [
+        "L9"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/TransportLeanin/"
+      ],
+      "overlap": "serialize",
+      "order": 5,
+      "overlapNote": "TransportLeanin/ is edited by L1, L3, L6 (shelved) and L9; L11 lands after L9 and before acceptance of the release",
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/l11-tls-socket-view",
+      "evidence": [
+        "a BufReader wrapped around the TLS record reads the decrypted byte stream in order against the loopback peer",
+        "writes through the record surface as TLS application data the peer decrypts",
+        "close performs the TLS shutdown and both ends observe an ordinary close",
+        "typed TLS refusals surface as ordinary socket failures, never as hangs",
+        "each contract carries an observed red at its base or a recorded new-surface base observation"
+      ],
+      "commit": "transport: expose TLS connections as ordinary sockets"
     }
   ]
 }
