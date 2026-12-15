@@ -106,3 +106,15 @@ lean_exe «transport-leanin-h2-credit-row-contract» where
   root := `H2CreditRowContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 outbound dispatcher behavior contract: owner-thread connect over a
+bodyless GET yields the parsed 200/`ok` major-2 response on the handle `Outbound.Session.openStream`
+returns and closes with `none`; an off-owner connect returns a typed error naming the carrier-loop
+owner-thread precondition; and the two-stream-interleaved peer binds an owner-opened stream to its
+own 200/`first-body` response while a non-owner OS thread opens and awaits the other stream to its
+own 201/`second` response. Its root module arrives with the check source, and the executable links
+the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-outbound-session-contract» where
+  root := `H2OutboundSessionContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
