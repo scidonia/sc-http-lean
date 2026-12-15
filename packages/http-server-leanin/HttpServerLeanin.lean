@@ -7,6 +7,7 @@
 import HttpServerLeanin.Context
 import HttpServerLeanin.Upgrade
 import HttpServerLeanin.Server
+import HttpServerLeanin.H2
 import HttpServerLeanin.Sse
 import HttpServerLeanin.StdHandler
 import HttpServerLeanin.Compat
