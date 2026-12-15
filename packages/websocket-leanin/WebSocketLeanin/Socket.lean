@@ -1,0 +1,240 @@
+/-
+  The connected byte-stream view over the message-level WebSocket client.
+
+  `Socket` is a facade over `WebSocketLeanin.Client`, not a second connection path: its reads run
+  over the same `receiveWith?`/`receive?` frame consumption the message API uses, and its writes
+  run over `sendBinary`. Message boundaries are invisible at this surface — a read returns the
+  stream's octets in order regardless of how the peer framed or split them into messages, and a
+  write may fragment one buffer across several complete data messages. Control frames are handled
+  inside the connection: pings are answered, pongs and continuations advance the message layer,
+  and the close handshake surfaces as an ordinary end of stream.
+
+  Both surfaces may be used on the same `Client` with reads sequential by caller discipline. They
+  drain the same cursor, so a message-level receive followed by a view read (or the reverse)
+  delivers consecutive, non-duplicated, non-lossy octets; the view retains only what one read took
+  past its request.
+
+  The upgrade stays hidden in `connect`: the request head, handshake validation, and carrier
+  takeover all happen inside `Client.connect`, and no head, handshake, or takeover surface is
+  exposed here. `stream` supplies the `LeanIn.Net.ConnectedStream` record — the pinned v0.14
+  four-field shape — so LeanIn's `BufReader` and `BufferedWriter` wrap the view directly.
+-/
+import LeanIn.Net.Transport
+import WebSocketLeanin.Client
+import WebSocketLeanin.Config
+import WebSocketLeanin.Error
+
+namespace WebSocketLeanin
+
+/-- A WebSocket connection presented as an ordinary connected byte stream.
+
+The view holds the message-level client it draws from and the one retained suffix: octets one read
+delivered past its request, kept for the next read. Both fields are public, and every operation is
+a function over them. -/
+structure Socket where
+  /-- The message-level client whose frame consumption and sends the view uses. -/
+  client : Client
+  /-- Octets one read delivered past its request, retained for the next read. -/
+  unread : IO.Ref ByteArray
+
+namespace Socket
+
+/-- Lift a `BaseIO` action into the view's error channel. -/
+private def liftBase {α : Type} (action : BaseIO α) :
+    LeanIn.Task.EAsync StreamError α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (BaseIO.toIO action))
+
+/-- Thread one message-level computation onto the view's `StreamError` channel, mapping a failure
+through `Error.toStreamError` and leaving a value untouched. -/
+private def mapError {α : Type} (action : EA α) :
+    LeanIn.Task.EAsync StreamError α :=
+  ⟨fun k ctx => action.step (fun result ctx' => k (match result with
+    | .ok value => .ok value
+    | .error error => .error (Error.toStreamError error)) ctx') ctx⟩
+
+/-- The largest payload one complete binary data message carries through this view. A write larger
+than this is split across several complete data messages in order, because peers and intermediaries
+enforce their own message-size limits. -/
+def writeFrameBytes : Nat := 1048576
+
+/-- Build a view over an existing message-level client.
+
+Both surfaces drain the same frame cursor, so mixed use delivers contiguous octets when the caller
+sequences its reads. The view starts with no retained bytes. -/
+def over (client : Client) : BaseIO Socket := do
+  let unread ← IO.mkRef ByteArray.empty
+  return { client, unread }
+
+/-- Connect to `url`, complete the HTTP upgrade internally, and return the connected view.
+
+The upgrade is `Client.connect`'s: the request head, handshake validation, subprotocol offer, and
+carrier takeover all happen inside this call, so the view exposes no head, handshake, or takeover
+surface. Errors map through `Error.toStreamError`. -/
+def connect (config : Config) (url : String) (controls : TransportLeanin.Controls) :
+    LeanIn.Task.EAsync StreamError Socket := do
+  let client ← mapError (WebSocketLeanin.connect config url controls)
+  liftBase (over client)
+
+/-- Refuse an operation after this side started `close` and the carrier's release completed. A
+peer-initiated close never sets the local close bit, so it is not refused here. -/
+private def refuseLocalClose (sock : Socket) : LeanIn.Task.EAsync StreamError Unit := do
+  let closed ← liftBase (WebSocketLeanin.closed? sock.client)
+  if closed then
+    let localClosed ← liftBase (WebSocketLeanin.localClose? sock.client)
+    if localClosed then
+      throw .closed
+
+/-- The requested read size: a zero `size` asks for at most 65,536 octets, the cap LeanIn's
+`normalizeReadSize` applies to an explicit read size; a nonzero `size` is taken as written. -/
+private def readSize (size : UInt64) : Nat :=
+  if size == 0 then 65536 else size.toNat
+
+/-- Split `bytes` at `count`, returning the leading `count` octets and the retained suffix. A
+request that covers the whole buffer returns it without copying. -/
+private def splitBytes (bytes : ByteArray) (count : Nat) : ByteArray × ByteArray :=
+  let n := min count bytes.size
+  if n == bytes.size then
+    (bytes, ByteArray.empty)
+  else
+    (bytes.extract 0 n, bytes.extract n bytes.size)
+
+/-- Append one received message's octets to any retained bytes, take the leading `request` octets
+of the result, and retain the rest. The message's octets stay in order whether they arrived as one
+message or a fragment sequence. -/
+private def takeMessage (sock : Socket) (bytes : ByteArray) (request : Nat) :
+    LeanIn.Task.EAsync StreamError (Option ByteArray) := do
+  let buffered ← liftBase sock.unread.get
+  let combined := if buffered.isEmpty then bytes else buffered ++ bytes
+  let (taken, rest) := splitBytes combined request
+  liftBase (sock.unread.set rest)
+  return some taken
+
+/-- Read up to `size` octets of the stream. -/
+private def readImpl (sock : Socket) (controls : Option ReceiveControls) (size : UInt64) :
+    LeanIn.Task.EAsync StreamError (Option ByteArray) := do
+  refuseLocalClose sock
+  let request := readSize size
+  let buffered ← liftBase sock.unread.get
+  if !buffered.isEmpty then
+    let (taken, rest) := splitBytes buffered request
+    liftBase (sock.unread.set rest)
+    return some taken
+  let received ←
+    match controls with
+    | none => mapError (WebSocketLeanin.receive? sock.client)
+    | some controls => mapError (WebSocketLeanin.receiveWith? sock.client controls)
+  match received with
+  | some (.text value) => takeMessage sock value.toUTF8 request
+  | some (.binary value) => takeMessage sock value request
+  | some (.close _ _) => pure none
+  | none => do
+      let peerClosed ← liftBase (WebSocketLeanin.peerClosed? sock.client)
+      if peerClosed then
+        pure none
+      else
+        throw (.protocol "the carrier ended without the peer's close frame")
+
+/-- Read up to `size` octets of the stream, or `none` at end of stream.
+
+The bytes returned are the stream's octets in order regardless of how the peer framed or split
+them into messages; message boundaries are invisible. A zero `size` asks for at most 65,536 octets
+— the cap LeanIn's `normalizeReadSize` applies to an explicit read size — and a nonzero `size` is
+taken as written. A short read carrying fewer octets than requested is ordinary: one message can
+complete with fewer octets than asked for.
+
+A read after this side started `close` and released the carrier is the typed `.closed` refusal,
+matching the ordinary carrier's post-close refusals; a peer-initiated close is not refused that
+way. Retained bytes from an earlier read are returned first without touching the carrier. When
+none are retained, the read performs exactly one message-level receive under the client's captured
+controls: a text message becomes its UTF-8 octets and a binary message its bytes; octets past the
+request are retained for the next read; a peer-initiated close, already echoed and released by
+the receive path, is the ordinary end of stream (`none`); and a receive that reports the end of
+the carrier with no peer close frame is the typed `.protocol` failure, never a clean close. A
+peer close observed earlier also reports `none`.
+
+Message, fragment, and protocol refusals and transport failures map through `Error.toStreamError`. -/
+def read? (sock : Socket) (size : UInt64) :
+    LeanIn.Task.EAsync StreamError (Option ByteArray) :=
+  readImpl sock none size
+
+/-- Read up to `size` octets of the stream under one receive's `ReceiveControls`, or `none` at end
+of stream.
+
+`controls` is passed unchanged to `Client.receiveWith?`, so its stop token and relative budget
+govern the one receive this read performs exactly as the message API defines them: a stop ends a
+parked carrier read as `.cancelled`, and a spent budget is `.deadline`, with the client and
+carrier left usable. Retained bytes are still returned before any receive starts.
+
+Otherwise the behavior is `read?`'s: local-close refusal first, a zero `size` asks for at most
+65,536 octets, a short read is ordinary, one receive occurs when no bytes are retained, a peer close
+is `none`, and a carrier end with no peer close frame is the typed `.protocol` failure. Errors map
+through `Error.toStreamError`. -/
+def readWith? (sock : Socket) (controls : ReceiveControls) (size : UInt64) :
+    LeanIn.Task.EAsync StreamError (Option ByteArray) :=
+  readImpl sock (some controls) size
+
+/-- Send `bytes` as one or more complete binary data messages, in order, stopping at the first
+failure. -/
+private partial def sendChunks (client : Client) (bytes : ByteArray) (offset total : Nat) :
+    LeanIn.Task.EAsync StreamError Unit := do
+  if offset < total then
+    let count := min writeFrameBytes (total - offset)
+    let chunk :=
+      if offset == 0 && count == bytes.size then bytes
+      else bytes.extract offset (offset + count)
+    mapError (WebSocketLeanin.sendBinary client chunk)
+    sendChunks client bytes (offset + count) total
+  else
+    pure ()
+
+/-- Write `bytes` to the stream.
+
+A stream whose local close handshake took effect (this side started `close` and the carrier's
+release completed) refuses with the typed `.closed`, as `read?` does; a peer-initiated close is not
+refused here. An empty buffer writes no message and returns `0`. Otherwise the buffer is split
+into consecutive chunks of at most `writeFrameBytes` octets and each chunk is sent as one complete
+binary data message through `Client.sendBinary`, in order; the peer reassembles the byte stream
+from message order alone. One view write may therefore fragment across several complete data
+messages, because peers and intermediaries enforce message-size limits. Any send failure maps
+through `Error.toStreamError` and is terminal. On success the count is the whole buffer's length:
+all-or-error, like the ordinary carrier's write. -/
+def write (sock : Socket) (bytes : ByteArray) :
+    LeanIn.Task.EAsync StreamError Nat := do
+  refuseLocalClose sock
+  if bytes.isEmpty then
+    return 0
+  else
+    sendChunks sock.client bytes 0 bytes.size
+    pure bytes.size
+
+/-- Complete the stream's write path.
+
+A view write completes when its carrier write completes (send-all semantics below the view), so
+`flush` performs no native work on an open stream. Like `read?` and `write`, a stream whose local
+close handshake took effect refuses with the typed `.closed`; a peer-initiated close is not a
+local close and does not refuse it. -/
+def flush (sock : Socket) : LeanIn.Task.EAsync StreamError Unit := do
+  refuseLocalClose sock
+  pure ()
+
+/-- Close the stream: send a close frame with code `1000` and an empty reason, await the peer's
+answering close frame, and release the carrier.
+
+This is `Client.close` with its default close frame. It is idempotent once the carrier is
+released and a no-op after a peer-initiated close already ended the connection; errors map through
+`Error.toStreamError`. -/
+def close (sock : Socket) : LeanIn.Task.EAsync StreamError Unit :=
+  mapError (WebSocketLeanin.close sock.client)
+
+/-- The view as a `LeanIn.Net.ConnectedStream`, so LeanIn's `BufReader` and `BufferedWriter` wrap
+it directly.
+
+The four-field record literal supplies `read`, `write`, `flush`, and `close`; it compiles against
+the pinned v0.14 record and against a later record that adds fields with defaults, since every
+field this shape sets is named. -/
+def stream : LeanIn.Net.ConnectedStream StreamError Socket :=
+  { read := read?, write := write, flush := flush, close := close }
+
+end Socket
+
+end WebSocketLeanin

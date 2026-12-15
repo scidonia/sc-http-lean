@@ -73,6 +73,9 @@ private structure State where
   /-- The carrier's release completed; a later `close` is a no-op. A failed release leaves this
   unset, so a later `close` retries it even though the frame layer has ended. -/
   closed : Bool := false
+  /-- This side's `close` started the close handshake: the branch that admitted the read and began
+  writing the close frame, not a no-op or release-retry branch. -/
+  localClose : Bool := false
   /-- The peer's close frame was observed. -/
   peerClosed : Bool := false
   /-- The fragmented message being collected, if one is. -/
@@ -163,6 +166,12 @@ private def markClosed (client : Client) : IO Unit :=
   client.state.atomically do
     let state ← get
     set { state with ended := true, closed := true }
+
+/-- Record that this side's close handshake started. -/
+private def markLocalClose (client : Client) : IO Unit :=
+  client.state.atomically do
+    let state ← get
+    set { state with localClose := true }
 
 private def markFailed (client : Client) : IO Unit :=
   client.state.atomically do
@@ -710,6 +719,12 @@ def closed? (client : Client) : BaseIO Bool :=
   client.state.atomically do
     return (← get).closed
 
+/-- Whether this side's `close` started the close handshake: the branch that admitted the read and
+began writing the close frame. A peer-initiated close never sets it. -/
+def localClose? (client : Client) : BaseIO Bool :=
+  client.state.atomically do
+    return (← get).localClose
+
 /-- Whether the peer's close frame was observed. -/
 def peerClosed? (client : Client) : BaseIO Bool :=
   client.state.atomically do
@@ -740,6 +755,7 @@ def close (client : Client) (code : Option Nat := some 1000) (reason : String :=
     | .error error => throw error
     | .ok false => pure ()
     | .ok true =>
+        liftIO (markLocalClose client)
         try
           let frame ←
             match Http.WebSocket.closeFrame code reason with
