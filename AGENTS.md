@@ -526,12 +526,12 @@ its own manifest inherits the adapters' resolved pins.
   from the effective trust file or those bundles is refused as `setup` before the handshake, and
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.15.0`
-  release tag (`93a7649`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.15.1`
+  release tag (`a778df0`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
   `deadline` (`v0.15.0` re-typed the `ConnectedStream` error channel from `IO.Error` to
   `Net.Error`); the carrier failure mapping keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.15.0` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.15.1` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -548,7 +548,8 @@ its own manifest inherits the adapters' resolved pins.
   `async def` nesting, the pinned twin stream record and shared buffered-read core, the cancelable
   stream read seam, the `ConnectedStream` error channel re-type to `Net.Error`, spawn ownership
   linearization, the UDS pathname lifecycle, `Runtime.Pinned.placeOn` with strict and reroute
-  policies, and the public raw receive seams.
+  policies, and the public raw receive seams. `v0.15.1` is a patch over `v0.15.0` with no public
+  surface changes; `Io.stop` now aborts registered carrier loops as well as the default context.
   The server package's `Std.Http` compatibility routes carry a package-local compatibility driver
   on those runtime and transport APIs with the pinned v0.9.2 request parsing, framing, and raw
   response encoding, and import no `LeanIn.Http` module; the package's four core routes (`serve`,
