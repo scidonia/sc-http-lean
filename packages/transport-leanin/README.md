@@ -4,6 +4,16 @@ The HTTP/1.1 adapter over LeanIn's TCP carrier and the shared TLS session. One e
 one `LeanIn.Net.Tcp.PinnedClient`; the pure `Http.Engine` decides every wire outcome, and an `https`
 exchange drives a `Tls.Session` over that same carrier.
 
+The exchange's carrier seam is built from a `Transport` record: one cancelable bounded read, one
+send-all write, and one release, with the pinned client's own outcome shapes. Every stop and
+absolute-deadline classification stays in the seam above the record, so a carrier observation
+reaches the engine through the same mapping whichever record supplies it. For `http` and `https`
+the record is built from the pinned client, whose release reaches `closePinned`, the package's one
+pinned teardown, and the TLS session runs over the same record. The module also exposes
+`InternalTesting.connectionWithTransport`, a public test-only constructor that builds a
+`Connection` over a supplied record, so a check can complete an exchange over an in-memory carrier
+that is not a pinned TCP client.
+
 ## Requirements
 
 The package depends on the root `http` package and two pinned runtime dependencies:
