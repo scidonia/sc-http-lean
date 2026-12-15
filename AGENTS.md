@@ -257,6 +257,24 @@ Run every command through the flake from the repository root.
     lake build http-server-leanin-c12-check &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-c12-check'
   ```
+- `http-server-leanin` dispatch contracts. The dispatch-surface contracts are a nested Lake
+  package under `check/contracts/`; each contract is its own executable built and run from that
+  directory, linking the same native libraries as the route checks. No external network, peer
+  process, or fixture file is involved. The import-closure check's enumeration skips
+  `check/contracts/`, whose modules the outer package's environment does not resolve.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-server-leanin/check/contracts &&
+    lake build http-server-leanin-c1-mailbox-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-c1-mailbox-contract'
+  ```
+  The `c1-mailbox-contract` covers the bounded dispatch mailbox: a gated admitted job holds the
+  mailbox, a queued offer is admitted while a further offer is withheld without starting its
+  job, the gate's release runs the gated, queued and withheld jobs exactly once with the
+  withheld job starting only after the release, ten jobs across two mailboxes each run exactly
+  once, and `Mailbox.new` refuses a zero capacity and a zero mailbox count, each refusal naming
+  the offending value. The command runs under an outer timeout because a stalled drain must not
+  hang the check.
 - `transport-std` base and runtime checks. The runtime check compiles the pinned TLS peer on
   loopback and generates temporary localhost certificates, so `cc` and `openssl` must be on
   `PATH`; it uses no public network. It also drives TLS 1.3 post-handshake authentication

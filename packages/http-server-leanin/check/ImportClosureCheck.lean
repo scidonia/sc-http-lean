@@ -51,7 +51,8 @@ private def libraryModuleNames : IO (Array Name) := do
 
 /-- Every package check module, read from the `check` source directory the targets share. -/
 private def checkModuleNames : IO (Array Name) := do
-  let files ← System.FilePath.walkDir "check"
+  -- Skip the nested `check/contracts` package, whose modules the outer package's environment does not resolve.
+  let files ← System.FilePath.walkDir "check" (enter := fun path => pure (path.toString != "check/contracts"))
   let names := files.filterMap (moduleNameOf "check")
   if names.isEmpty then
     throw (IO.userError "no Lean modules were found under check/")
