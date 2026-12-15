@@ -135,10 +135,11 @@ zero.
   a stated reason, and the check for those invariants rejects every other axiom, including
   `sorryAx`.
 - The caller supplies the executor, its own handler context, the carrier count, and the address to
-  `serve` and `serveUpgrade`. LeanIn's group binds the listener, starts one dedicated worker per
-  carrier, and delivers every accepted connection as a `PinnedConn`. Connection teardown stays on
-  that owner lane: the routes issue no foreign close or cancel and no per-write abort, and each
-  Pinned connection closes on its own owner when its body or handover returns. LeanIn stops
+  `serve`, `serveUpgrade` and `serveDispatched`. LeanIn's group binds the listener, starts one
+  dedicated worker per carrier, and delivers every accepted connection as a `PinnedConn`.
+  Connection teardown stays on that owner lane: the routes issue no foreign close or cancel and no
+  per-write abort, and each Pinned connection closes on its own owner when its body or handover
+  returns. On `serve` and `serveUpgrade`, and on `serveDispatched`'s inline selection, LeanIn stops
   accepting after the first handler error and makes no promise whether already-accepted sibling
   bodies complete or are cancelled relative to route return; after the group result the route
   shuts its blocking pool down with `shutdownAndWait`, which waits for every worker and is
@@ -151,6 +152,20 @@ zero.
   accepting on the first body failure. `StdHandler` and `Compat` pass the caller-bound listener to
   `Runtime.serveUntilStopped`; the package starts no loop or executor, and the pinned routes'
   group and `serveShared` bind the callers' addresses.
+- `serveDispatched` serves through a `DispatchSelection`: `.inline` gives the handler the
+  connection's owner lane and `serve`'s pipeline, refusal, limits, framing, reuse and handler-error
+  behavior; `.mailbox` buffers the request body on the owner lane and offers the handler
+  computation to a `RequestMailbox`'s bounded `Mailbox`, suspending the connection in
+  `PinnedConn.awaitLeaf` until the outcome returns, so a full mailbox withholds that connection
+  without parking its lane and a failed mailbox handler computation closes only its own connection
+  without a response byte, calls the required `onHandlerFailure` callback, and leaves the route
+  serving. `DispatchOptions.admission?` bounds the connections currently being served at the
+  accept boundary: a connection accepted while the bound is full is closed on its own owner
+  without reading a request byte or writing a response byte while the route keeps serving its
+  admitted connections, and the bound counts occupancy, released when an admitted connection ends;
+  `none` admits every accepted connection. `DispatchRequest.lane?` and `BufferedRequest.lane?`
+  carry the serving lane's `PinnedConn.acceptedLoopId?` identity, constant across a keep-alive
+  session.
 - The loop, executor, context, and client pool stay inside the `withCarrierLoop` continuation
   that `serveShared`, `StdHandler` and `Compat` use; `StdHandler` and `Compat` also take the
   listener the caller binds there. `ServerContext.create` builds the one pool over exactly that
@@ -159,9 +174,9 @@ zero.
   because every pool operation is submitted with `Runtime.runOn` against that loop. That nested
   `Runtime.runOn` keeps LeanIn's shared root placement, so no caller-thread affinity is promised
   for the continuation a pool operation resumes on. A `serveShared` handler opens no nested
-  `Runtime.withCarrierLoop`, and no pool is shared across loops. The pinned `serve` and
-  `serveUpgrade` routes take the caller's own handler context rather than `ServerContext`, so no
-  owner-pinned client pool is exposed to a pinned handler.
+  `Runtime.withCarrierLoop`, and no pool is shared across loops. The pinned `serve`,
+  `serveUpgrade` and `serveDispatched` routes take the caller's own handler context rather than
+  `ServerContext`, so no owner-pinned client pool is exposed to a pinned handler.
 
 ## Checks
 
@@ -530,8 +545,9 @@ its own manifest inherits the adapters' resolved pins.
   `Conn.servePinned`, `Conn.rehome`, Unix-domain and pipe endpoints, and a timer-wheel wake fix.
   The server package's `Std.Http` compatibility routes carry a package-local compatibility driver
   on those runtime and transport APIs with the pinned v0.9.2 request parsing, framing, and raw
-  response encoding, and import no `LeanIn.Http` module; the package's three core routes keep using
-  the shared `Http` parser, framing, and encoder.
+  response encoding, and import no `LeanIn.Http` module; the package's four core routes (`serve`,
+  `serveUpgrade`, `serveShared` and `serveDispatched`) keep using the shared `Http` parser,
+  framing, and encoder.
 
 ### LeanIn 0.10 follow-ups
 
