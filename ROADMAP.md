@@ -62,11 +62,11 @@ cancellation contract that an awaited mailbox operation currently lacks.
 
 ## Not in this roadmap
 
-- **The LeanIn 0.15 line.** Its two items for #156 gate the server's buffered reader, and its
-  awaitable-mailbox work gates compiled handler bodies. Neither is included, because the
-  `v0.15.0` tag does not exist yet; each becomes its own item — pin bump and check battery as its
-  evidence — when it does. An external prerequisite is never discovered at a dependent item's
-  dispatch.
+- **The LeanIn 0.15 line.** Taken as `L9`'s bump — retargeted to `v0.15.1` after that patch
+  release shipped — plus the `L10` socket view. What stays excluded from this roadmap: the server
+  read path over LeanIn's `BufReader` and the pinned stream record (both available upstream now),
+  and the `async def` handler migration the awaitable surface enables. An external prerequisite
+  is never discovered at a dependent item's dispatch.
 - **HTTP session pool purity.** `Http/Session.lean` and `Http/Session/Pool.lean` hold locks and
   references and force every pool operation to block its calling thread. That is the same defect
   this wave fixes in HTTP/2; it stays a follow-up rather than riding along here.
@@ -78,7 +78,7 @@ cancellation contract that an awaited mailbox operation currently lacks.
 
 | id | outcome | depends on | profile |
 | --- | --- | --- | --- |
-| L1 | The three adapter packages pin LeanIn `v0.14.0`, every battery command that is green at the base revision is green against it, and each remaining failure is attributed by a base control | — | Standard |
+| L1 | The three adapter packages pin LeanIn `v0.14.0`, every check-gate command green at the base revision is green against it, and each remaining failure is attributed by a base control | — | Standard |
 | L2 | The exchange's carrier seam is built from the transport record, and a complete exchange runs over a transport that is not a pinned TCP client | L1 | Standard |
 | L3 | An exchange runs over the ordinary outbound connection through the pool from a thread that owns no carrier loop, with the typed deadline, cancellation and close outcomes the pinned route reports | L2, L5 | Standard |
 | L4 | The HTTP/2 protocol layer declares no effectful surface: connection and stream state, header-block assembly, flow control and framing are a pure step function emitting actions, and the HTTP/2 contracts hold through it | — | Assurance |
@@ -112,7 +112,7 @@ L3's repaired context, c5 passes at `v0.15.0` (verified twice at the tag revisio
 full green; `L9` reports the observed result, and no known-issue note is written unless the final
 bytes actually hang.
 The upstream releases it needed exist (`v0.15.0` carries the fixes), so `L9` dispatches
-immediately. L1's own criterion is the battery green at the base
+immediately. L1's own criterion is the check gate green at the base
 revision, because one command — the transport-std runtime check — is red at the base revision in
 this environment and was never achievable by a pin bump.
 
