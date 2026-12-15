@@ -109,9 +109,10 @@ parked inside the producer stays free for the next connection. Several unknown-l
 be waiting on their producers at the same time, so the width is more than one: one blocked provider
 must not hold up another streaming body. The pool is the route's, created with the route and shut
 down after the group call finishes; `shutdownAndWait` waits for every pool worker to exit and drain
-its queue, so a job that never returns makes this wait unbounded. Both pinned routes send every
-response body source's IO work through the pool whatever its framing, so no producer's blocking IO
-parks its connection's owner lane. -/
+its queue, so a job that never returns makes this wait unbounded. The three pinned routes (`serve`,
+`serveUpgrade`, and `serveDispatched`) send every response body source's IO work through the pool
+whatever its framing — the mailbox selection sends response-source work through the pool the same
+way — so no producer's blocking IO parks its connection's owner lane. -/
 private def streamingPoolWidth : Nat := 4
 
 /-- Whether a header with this name is already present, matched case-insensitively. -/
@@ -189,11 +190,12 @@ private partial def readHead? (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runti
 
   A parsed head is not yet a message whose body this route can read: the framing fields are
   validated before the handler is invoked and before any body byte is consumed. `serve`,
-  `serveUpgrade`, and `serveShared` all reject the same invalid framing before dispatch. The shared
-  framing verdict reports every refusal as one wire error, so the route maps that verdict to the
-  status the client observes and closes the connection in every case. A request the client got
-  wrong — a malformed or duplicated `Content-Length`, a `Content-Length` together with
-  `Transfer-Encoding`, a transfer-coding list that does not end in `chunked`, or a `chunked` coding
+  `serveUpgrade`, `serveDispatched` (both selections), and `serveShared` all reject the same invalid
+  framing before dispatch. The shared framing verdict reports every refusal as one wire error, so
+  the route maps that verdict to the status the client observes and closes the connection in every
+  case. A request the client got wrong — a malformed or duplicated `Content-Length`, a
+  `Content-Length` together with `Transfer-Encoding`, a transfer-coding list that does not end in
+  `chunked`, or a `chunked` coding
   before the final one — is answered with 400. A final `chunked` preceded by a coding this server does
   not decode is answered with 501.
 
@@ -252,8 +254,9 @@ private def headLimitRefusal : Http.Server.Response :=
 /-! ## The buffered route's request and response bodies
 
   The caller-owned route keeps the whole request body in memory and drains the handler's whole
-  response body before writing. These helpers are that route's; the pinned route streams both
-  bodies instead. -/
+  response body before writing. These helpers are that route's; `serve`, `serveUpgrade`, and
+  `serveDispatched`'s inline selection stream both bodies instead, while `serveDispatched`'s mailbox
+  selection buffers the request body before dispatch and still streams the response. -/
 
 /-- Refuse a decoded request-body piece that would carry the request past its configured byte
 cap, naming the cap. Exactly the cap is accepted; the first octet over it is refused. -/
@@ -700,29 +703,32 @@ def handoverRefusal? (framing : Http.Wire.RequestFraming)
 
 /-! ## The pinned group-carrier route
 
-  `serve` and `serveUpgrade` run on LeanIn's pinned group-carrier entrypoint: the caller supplies
-  the executor the group starts its carriers on, its own handler context, and the address the group
-  binds, and LeanIn starts one dedicated worker per carrier. Each accepted connection is delivered
-  as a `PinnedConn` body, so the route's reads, writes and handler dispatch stay on the loop that
-  accepted the connection. The package starts no loop, executor, or listener of its own: the group
-  does, and the routes never receive a `ServerContext` or a caller-loop pool.
+  `serve`, `serveUpgrade`, and `serveDispatched` run on LeanIn's pinned group-carrier entrypoint:
+  the caller supplies the executor the group starts its carriers on, its own handler context, and
+  the address the group binds, and LeanIn starts one dedicated worker per carrier. Each accepted
+  connection is delivered as a `PinnedConn` body, so the route's reads, writes and handler dispatch
+  stay on the loop that accepted the connection. The package starts no loop, executor, or listener
+  of its own: the group does, and the routes never receive a `ServerContext` or a caller-loop pool.
 
   A pinned body cannot lift `IO` directly (`Pinned` has no `MonadLift IO`), and the accepted
   connection is not a `Conn`. The published operations are used instead: `PinnedConn.recv`/`send`
   read and write the connection on its owner lane, and `PinnedConn.awaitLeaf` runs one `IO` action
-  and resumes the pinned step on that owner. The routes' handlers are `PinnedHandler` and
-  `PinnedUpgradeHandler`, so their request-body pulls and their own work are pinned computations on
-  the same owner lane: there is no IO handler thread and no body handover queue.
+  and resumes the pinned step on that owner. The pinned routes' handlers are `PinnedHandler` and
+  `PinnedUpgradeHandler`, and the dispatched route adds `DispatchHandler`, whose request body is
+  live on the owner lane, and `MailboxHandler`, whose request body the route buffered before the
+  offer. The pinned handlers' request-body pulls and their own work are pinned computations on the
+  same owner lane: there is no IO handler thread and no body handover queue.
 
-  The request body stays lazy: `PinnedRequest.body.next` decodes the bytes already available and
-  calls `PinnedConn.recv` only when the decoder needs more, so the peer's bytes are read by the
-  handler's own pull rather than ahead of it. After the handler returns, the route drains the
-  remainder on the owner lane before deciding reuse, so the next request starts at the decoder's
-  exact rest bytes and a body-cap or trailer-field crossing is still observed and suppresses the
-  response. A body that fails or is truncated hands the handler the received prefix followed by
-  the typed error. Response framing, chunking and every socket write stay on the owner lane; only
-  the IO response body source's `openReader`/`next` work runs on the route's blocking pool, which
-  keeps a gated SSE producer from occupying the carrier. -/
+  The request body stays lazy on the pinned routes' inline path (the mailbox selection buffers it
+  before the offer): `PinnedRequest.body.next` decodes the bytes already available and calls
+  `PinnedConn.recv` only when the decoder needs more, so the peer's bytes are read by the handler's
+  own pull rather than ahead of it. On the inline path, after the handler returns, the route drains
+  the remainder on the owner lane before deciding reuse, so the next request starts at the
+  decoder's exact rest bytes and a body-cap or trailer-field crossing is still observed and
+  suppresses the response. A body that fails or is truncated hands the handler the received prefix
+  followed by the typed error. Response framing, chunking and every socket write stay on the owner
+  lane; only the IO response body source's `openReader`/`next` work runs on the route's blocking
+  pool, which keeps a gated SSE producer from occupying the carrier. -/
 
 /-- Map one completed leaf registration back into the pinned effect. -/
 private def pinnedLeafResult {α : Type} (result : LeanIn.Runtime.PinnedConn.LeafResult α) :
@@ -1206,7 +1212,8 @@ private def finishUpgradePinned {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
 `finish` returns the next request's already-read bytes when the connection stays in HTTP dispatch,
 and `none` when this connection is finished. The request body's framing is validated before the
 handler runs, so a contradictory request never reaches it. A handler that raises writes no
-response byte and ends the connection, which is both routes' unchanged handler-error behavior. -/
+response byte and ends the connection, which is the handler-error behavior of `serve`,
+`serveUpgrade`, and `serveDispatched`'s inline selection. -/
 private partial def handleConnectionPinned {Result : Type}
     (pool : LeanIn.Runtime.BlockingPool)
     (handle : Http.H1.RequestHead → PinnedBodyCursor → LeanIn.Runtime.Pinned Result)
@@ -1303,8 +1310,8 @@ handover writes its 101 head and runs its pinned continuation over the same acce
 which then parses no further HTTP request. A handover the route refuses is delivered to
 `onRefusal` as its typed `HandoverRefusal` before any response byte; only that connection then
 closes without a response, and the route keeps serving. `onRefusal` is required, so a refusal is
-never dropped. This is the only route that executes a handover: `serveShared`, `StdHandler`, and
-`Compat` keep their own response policies and no upgrade path. The handler is a
+never dropped. This is the only route that executes a handover: `serveDispatched`, `serveShared`,
+`StdHandler`, and `Compat` keep their own response policies and no upgrade path. The handler is a
 `PinnedUpgradeHandler Context (UpgradeChannel cap)` invoked once per parsed request. The group
 binds `address` on `p` carriers of `executor`; `handlerContext` is the caller's own value, never
 `ServerContext`, and `count?`, `forceHandoff` and `announce` are the same LeanIn startup controls
