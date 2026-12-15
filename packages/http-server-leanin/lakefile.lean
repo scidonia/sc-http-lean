@@ -212,3 +212,13 @@ lean_exe «http-server-leanin-h2-failure-contract» where
   root := `H2FailureContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 seam contract: the repository's own HTTP/2 client session stack drives the public
+`serveH2` route over one real loopback TCP connection, pinning a single response, two concurrent
+streams on one connection with distinct stream identities, and a pre-response stream failure
+scoped to its stream while a sibling completes. It is not a default target and links with the same
+native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-seam-contract» where
+  root := `H2SeamContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
