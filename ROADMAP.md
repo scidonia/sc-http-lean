@@ -94,9 +94,16 @@ package and land in that order. L3, L7 and L8 construct session pool records aga
 retypes, so they wait for it rather than reconciling against an older shape.
 
 L9 carries the seven regressions L1's pin exposed, each already controlled at the base revision.
-It has no repository prerequisite and cannot be dispatched until an upstream LeanIn release carries
-the fix; if no such release arrives and the repair becomes this repository's own work, its scope
-widens by amendment before it is dispatched. L1's own criterion is the battery green at the base
+`L6` is shelved by user decision (2026-12-15) so the bump lands now for the downstream websocket
+consumer; its branch holds no slices and revival rebases onto the landed bump. The exception `L9`
+lands under is deliberate and named: the same-loop pool contract (c5) still hangs at `v0.15.0` —
+the delivery route the owner-wake reshape forces — and stays red while upstream tracks it, with
+the known issue recorded in `AGENTS.md` at the pattern that hangs, so no downstream reader meets a
+silent hang instead of a documented one.
+The upstream releases it needed exist (`v0.15.0` carries the fixes; the c5 fix is tracked upstream
+for a patch line), so `L9` dispatches immediately; if the c5 repair instead becomes this
+repository's own work, its scope widens by amendment before any such change is made. L1's own
+criterion is the battery green at the base
 revision, because one command — the transport-std runtime check — is red at the base revision in
 this environment and was never achievable by a pin bump.
 
@@ -261,6 +268,61 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
           "kind": "criterion",
           "from": "The seven checks that regress against v0.14.0, the same-loop pool contract and the six that panic in the pinned-cell teardown, are green against the pinned LeanIn line.",
           "to": "The seven checks that regress against v0.14.0, the same-loop pool contract and the six that panic in the pinned-cell teardown, are green with the adapters pinned to LeanIn v0.15.0."
+        }
+      ]
+    },
+    {
+      "revision": 6,
+      "source": "#user",
+      "reason": "User decision: land the LeanIn 0.15 bump now for nats-lean's websocket switch, with the same-loop pool contract (c5) as a named exception while its hang is tracked upstream (leanin#162, reopened with a posted differential and a distilled repro in progress); it closes by a subsequent re-bump when the fix ships. L6 is shelved, so the bump's dependency files and the known-issue note are L9's to own.",
+      "changes": [
+        {
+          "item": "L9",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/TransportLeanin"
+          ],
+          "to": [
+            "packages/transport-leanin/TransportLeanin",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lake-manifest.json",
+            "tests/suite/lake-manifest.json",
+            "README.md",
+            "THIRD_PARTY.md",
+            "packages/transport-leanin/README.md",
+            "packages/http-server-leanin/README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "L9",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "c5, c6, c7, c9, w2-upgrade-contract, sse-websocket-interleaving-contract and c12 green against LeanIn v0.15.0, each already controlled at the base revision",
+            "the c5 same-loop pool contract completing rather than hanging under its outer timeout",
+            "no INTERNAL PANIC from PinnedCell in any of the six teardown checks"
+          ],
+          "to": [
+            "c6, c7, c9, c12, w2-upgrade-contract and sse-websocket-interleaving-contract green against LeanIn v0.15.0, each already controlled at the base revision",
+            "the websocket-leanin client check green at v0.15.0 and the transport-leanin check green at v0.15.0 with its known intermittent noted",
+            "c5 observed at the new pin and recorded as the named exception: the hang reproduces, the resolved manifest revision is verified against the v0.15.0 tag commit, and leanin#162 tracks the fix",
+            "the known-issue note recorded in AGENTS.md at the serveShared outbound-call pattern the hang breaks, so a downstream reader meets it before a hang does",
+            "each pinned manifest's resolved revision read back and matched to the v0.15.0 tag commit"
+          ]
+        },
+        {
+          "item": "L9",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The seven checks that regress against v0.14.0, the same-loop pool contract and the six that panic in the pinned-cell teardown, are green with the adapters pinned to LeanIn v0.15.0.",
+          "to": "The battery is green with the adapters pinned to LeanIn v0.15.0, with one named exception: the same-loop pool contract (c5) may remain red while its hang is tracked upstream in leanin#162, closing by a subsequent re-bump when the upstream fix ships; the docs record the known issue at the pattern that hangs."
         }
       ]
     }
@@ -532,12 +594,24 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
     {
       "id": "L9",
       "title": "Restore the pinned-route battery on LeanIn 0.15",
-      "outcome": "The seven checks that regress against v0.14.0, the same-loop pool contract and the six that panic in the pinned-cell teardown, are green with the adapters pinned to LeanIn v0.15.0.",
+      "outcome": "The battery is green with the adapters pinned to LeanIn v0.15.0, with one named exception: the same-loop pool contract (c5) may remain red while its hang is tracked upstream in leanin#162, closing by a subsequent re-bump when the upstream fix ships; the docs record the known issue at the pattern that hangs.",
       "dependsOn": [
         "L5"
       ],
       "ownedPaths": [
-        "packages/transport-leanin/TransportLeanin/"
+        "packages/transport-leanin/TransportLeanin",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/websocket-leanin/lake-manifest.json",
+        "tests/suite/lake-manifest.json",
+        "README.md",
+        "THIRD_PARTY.md",
+        "packages/transport-leanin/README.md",
+        "packages/http-server-leanin/README.md",
+        "AGENTS.md"
       ],
       "overlap": "serialize",
       "order": 4,
@@ -546,9 +620,11 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
       "workflow": "build-first",
       "branch": "wi/l9-pinned-route-battery",
       "evidence": [
-        "c5, c6, c7, c9, w2-upgrade-contract, sse-websocket-interleaving-contract and c12 green against LeanIn v0.15.0, each already controlled at the base revision",
-        "the c5 same-loop pool contract completing rather than hanging under its outer timeout",
-        "no INTERNAL PANIC from PinnedCell in any of the six teardown checks"
+        "c6, c7, c9, c12, w2-upgrade-contract and sse-websocket-interleaving-contract green against LeanIn v0.15.0, each already controlled at the base revision",
+        "the websocket-leanin client check green at v0.15.0 and the transport-leanin check green at v0.15.0 with its known intermittent noted",
+        "c5 observed at the new pin and recorded as the named exception: the hang reproduces, the resolved manifest revision is verified against the v0.15.0 tag commit, and leanin#162 tracks the fix",
+        "the known-issue note recorded in AGENTS.md at the serveShared outbound-call pattern the hang breaks, so a downstream reader meets it before a hang does",
+        "each pinned manifest's resolved revision read back and matched to the v0.15.0 tag commit"
       ],
       "commit": "leanin: restore the pinned-route battery"
     }
