@@ -295,5 +295,6 @@ The package's checks stay here; the repository conformance suite does not collec
 
 ## Scope
 
-One request per connection. HTTP/2, HPACK, gRPC, proxy CONNECT, cookie jars, and compression
-negotiation are out of scope. `Accept-Encoding` is not sent and no decoding is performed.
+The HTTP/1.1 exchange runs one request per connection. The pinned HTTP/2 session route above is
+the HTTP/2 story; HPACK details, gRPC, proxy CONNECT, cookie jars, and compression negotiation
+are out of scope. `Accept-Encoding` is not sent and no decoding is performed.
