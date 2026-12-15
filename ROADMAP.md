@@ -67,8 +67,47 @@ cancellation contract that an awaited mailbox operation currently lacks.
   `BufReader` untouched — verified against the `v0.16.0` tag), so nothing here gates on it, and a
   re-bump alone would be version-field churn. It carries the async-def handler migration tier,
   where `select!`, `withDeadline` and the registry arm become substance instead of overhead.
-- The `async def` handler migration tier itself: the awaitability surface landed upstream in
-  0.15/0.16; a roadmap wave adopts it wherever it beats the CPS seams in practice.
+- **The async def defunctionalization pass.** The CPS monads the carriers, engine seams, socket
+  view and exchange routes are written in (`EA`, the `Fx` fixture driver monad, the exchange's
+  `Task.EAsync` composition) get an `async def` rewrite on LeanIn's awaitability surface (0.15/0.16
+  landed it upstream; #140's classified-form await is the piece that makes a body await a channel
+  or a timer directly). This is a big item on its own — a user decision 2026-12-15 that it is
+  coming, placement deferred to the next wave's planning. The sequencing logic that would place it:
+  it touches every seam the carriers and routes share, so it wants to land *after* the outbound-h2
+  shape decision (the dispatched variant's new code would be written twice otherwise) and *with* a
+  full-battery gate, not inside a feature wave. LeanIn's own migration guidance and the
+  `AwaitControls` contracts are the upstream reference. **Sequencing constraint, user decision
+  2026-12-15: hold it until the nats-lean unblock lands.** nats-lean waits on LeanIn 0.18.0
+  (#179 landed; #180 the remaining checklist item, draft PR #181 open) — the dependency that
+  unblocks their websocket switch — and the defunctionalization wave should not start ahead of
+  it: the 0.18 bump (or a later one) belongs in the same train as the pass, so nats-lean's
+  unblock and this repository's async-def migration land as one dependency line rather than two
+  staggered churn waves. Plan the pass for the wave after the 0.18 adoption.
+- **A LeanIn 0.17 bump** retires the `tryPushPinnedRaw` adaptation for real: upstream #175
+  (0.17.0's "Executor wake hardening") runs the installed carrier wake on the accepted foreign
+  push — the wake our swap worked around — while `pushPinnedRaw` survives as the try-form with the
+  outcome discarded, so the bump is source-compatible (three `Pool.lean` call sites unchanged) and
+  the deliverable is the stale forcing note's rewrite plus a c5 re-run.
+- **Outbound h2 over the pinned service model — the 0.18.0 consumer.** The h2 engine is
+  direction-agnostic: the landed client route (`wi/l6-h2-client-leanin`) drives it over one pinned
+  connection; the outbound story reuses the same multiplexer over a connection produced by
+  `Runtime.connectPinned` (leanin#179, landed on 0.18.0) — the born-pinned producer whose shape was
+  decided in consultation with the downstream team, with #180's stop-raced receive and pinned select
+  over {read completion, channel wake} as the primitive the dispatched client's lane needs. User
+  decision 2026-12-15: outbound h2 is the real consumer of that surface, and the h2 work here is the
+  basis for a future gRPC client — gRPC/2 is HTTP/2 framing plus a message protocol, and the pieces
+  it needs from below (offset-contiguous body assembly, per-stream typed failure scoping,
+  concurrent streams) are exactly what the landed contracts pin. Scope decision for the next wave's
+  planning: whether the outbound client is the dispatched variant (connection lane runs protocol
+  work, workers own streams — the `connectPinned` + #180 surface) or the pool-of-pinned-clients
+  shape the current client route takes. **Two consumers now decide it, user decision
+  2026-12-15: gRPC and GraphQL.** gRPC wants multiplexed per-RPC streams with handler work off the
+  connection lane. GraphQL-over-WebSocket (the `graphql-transport-ws` profile) wants the same
+  shape for subscriptions: the connection lane pumps protocol frames and routes by operation id
+  while per-subscription application work dispatches to workers — server-push with per-message
+  fan-out is exactly the hazard the pinned service model prevents. Both point at the dispatched
+  variant; the pool-of-pinned-clients shape serves request/response exchange and stays the
+  non-dispatched route.
 
 ## Not in this roadmap
 

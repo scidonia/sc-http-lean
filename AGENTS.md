@@ -668,12 +668,12 @@ its own manifest inherits the adapters' resolved pins.
   from the effective trust file or those bundles is refused as `setup` before the handshake, and
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.15.1`
-  release tag (`a778df0`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.17.0`
+  release tag (`876bcd1`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
   `deadline` (`v0.15.0` re-typed the `ConnectedStream` error channel from `IO.Error` to
   `Net.Error`); the carrier failure mapping keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.15.1` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.17.0` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -698,6 +698,15 @@ its own manifest inherits the adapters' resolved pins.
   (`serve`, `serveUpgrade`, `serveShared` and `serveDispatched`) keep using the shared `Http`
   parser, framing, and encoder, and `serveH2` serves h2c HTTP/2 over the pure `Http.H2.Server`
   connection core.
+
+  The `TransportLeanin.Pool` dispatched-call context swapped its owner-wake push to
+  `tryPushPinnedRaw` because a 0.14-era foreign pinned push did not wake a native-poll-parked
+  carrier. LeanIn `v0.17.0` supersedes that rationale: upstream #175, release notes section
+  "Executor wake hardening (#175)" (`docs/releases/0.17.0.md`), makes the accepted foreign pinned
+  push run the installed carrier wake unconditionally, and `pushPinnedRaw` remains defined as the
+  try-form with the outcome discarded. The swap is therefore semantically redundant but
+  source-compatible, and the call sites stay unchanged. This note documents superseded rationale
+  and claims no behavior change for this repository.
 
 ### LeanIn 0.10 follow-ups
 
