@@ -110,6 +110,10 @@ drove left the `Http.H2` family. `tests/suite/EngineCases.lean` stays with `L5`:
 documents that state the pin, and the pool file the 0.14 owner-wake reshape forced it to adapt —
 six paths the bump exposed and none of which had an owner before it.
 
+`L2` additionally owns the package root header and the package README: the transport record it
+introduces is new public surface, and public surface with no documented entry is a gap the next
+reader meets rather than a detail.
+
 ## Interfaces
 
 | id | name | owner | surface |
@@ -207,6 +211,29 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "L2 introduced a new public transport record and an InternalTesting hook; the package root header and README document the package's public surface and neither mentions them.",
+      "changes": [
+        {
+          "item": "L2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/transport-leanin/check"
+          ],
+          "to": [
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/transport-leanin/check",
+            "packages/transport-leanin/TransportLeanin.lean",
+            "packages/transport-leanin/README.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-014",
@@ -284,7 +311,9 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
       ],
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin/Exchange.lean",
-        "packages/transport-leanin/check/"
+        "packages/transport-leanin/check",
+        "packages/transport-leanin/TransportLeanin.lean",
+        "packages/transport-leanin/README.md"
       ],
       "overlap": "serialize",
       "order": 1,
