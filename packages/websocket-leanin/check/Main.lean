@@ -51,12 +51,27 @@
   * a second concurrent receive refuses with `.busy` while the first completes and the carrier
     stays open for a later exchange;
   * a truncated carrier is a typed transport failure and closes the carrier;
-  * a `wss` exchange over the trusted local certificate sends and receives text.
+  * a `wss` exchange over the trusted local certificate sends and receives text;
+  * the socket view reads a peer's 16384-octet stream as four 4096-octet chunks through a
+    `BufReader`, across a split frame and a message boundary, and releases the carrier;
+  * socket-view writes through threshold-0 and buffered `BufferedWriter`s reach the peer as
+    binary data messages it reassembles and validates against the global deterministic pattern,
+    flush draining them, with the four expected message lengths in order;
+  * an incoming ping is answered inside the socket view, the peer observes the pong, and the
+    ping's payload never surfaces as read bytes;
+  * a peer close is the ordinary end of stream at the socket view, a carrier that ends inside a
+    message is the typed transport failure, and invalid UTF-8 is the typed protocol refusal;
+  * a socket-view close performs the close handshake, a repeated close is an idempotent success,
+    and a read after this side's close is the typed `.closed` refusal;
+  * the socket view's four-read 16384-octet assembly and a buffered write/read echo pass over
+    the `wss` route.
 
   Only the deadline case uses real time; its bound is 100 ms, and the whole check is run under a
   10-second process ceiling so a regression that parks the read fails that run rather than
   hanging it. The stop case is deterministic: the stop token is set after the handshake and
-  before the receive, so the carrier read observes it after it parks.
+  before the receive, so the carrier read observes it after it parks. The socket-view cases are
+  deterministic and add no sleep or wall-time assertion; `socket-write` moves about 3 MiB over
+  loopback as throughput, not a time-based bound.
 
   Run from the package directory, with the peer executable built first:
     cc -O2 -std=c11 -Wall -Wextra -o /tmp/websocket-leanin-peer peer/peer.c -lssl -lcrypto
@@ -76,6 +91,8 @@ import LeanIn.Sched.Executor
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Io
+import LeanIn.Net.BufReader
+import LeanIn.Net.BufWriter
 import Std.Sync.Mutex
 
 open WebSocketLeanin
@@ -158,6 +175,83 @@ def checkMessage (label : String) (expected : Option Message)
         pure false
   | .error error => do
       reportFailure label s!"the receive ended as {reprStr error}"
+      pure false
+
+/-! ## Socket-view observations -/
+
+def runStreamEA (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) {α : Type}
+    (program : LeanIn.Task.EAsync StreamError α) : IO (Except StreamError α) :=
+  LeanIn.Runtime.runOn lp e program
+
+def runWriterEA (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) {α : Type}
+    (program : LeanIn.Task.EAsync (LeanIn.Net.WriterError StreamError) α) :
+    IO (Except (LeanIn.Net.WriterError StreamError) α) :=
+  LeanIn.Runtime.runOn lp e program
+
+def describeStreamError (error : StreamError) : String :=
+  StreamError.toString error
+
+def describeViewRead (outcome : Except StreamError (Option ByteArray)) : String :=
+  match outcome with
+  | .ok none => "end of stream"
+  | .ok (some bytes) => s!"bytes {describeBytes bytes}"
+  | .error error => describeStreamError error
+
+def describeWriterError : LeanIn.Net.WriterError StreamError → String
+  | .stream error => s!"stream ({describeStreamError error})"
+  | .noProgress => "noProgress"
+  | .closed => "closed"
+  | .busy => "busy"
+
+def checkViewReadBytes (label : String) (expected : ByteArray)
+    (outcome : Except StreamError (Option ByteArray)) : IO Bool :=
+  match outcome with
+  | .ok (some bytes) =>
+      if bytes == expected then do
+        IO.println s!"PASS {label}"
+        pure true
+      else do
+        reportFailure label
+          s!"expected {describeBytes expected}, got {describeBytes bytes}"
+        pure false
+  | .ok none => do
+      reportFailure label "the read reported end of stream instead of bytes"
+      pure false
+  | .error error => do
+      reportFailure label s!"the read ended as {describeStreamError error}"
+      pure false
+
+def checkViewCompleted (label : String) (outcome : Except StreamError Unit) : IO Bool :=
+  match outcome with
+  | .ok () => do
+      IO.println s!"PASS {label}"
+      pure true
+  | .error error => do
+      reportFailure label s!"the operation ended as {describeStreamError error}"
+      pure false
+
+def checkWriterWriteCount (label : String) (expected : Nat)
+    (outcome : Except (LeanIn.Net.WriterError StreamError) Nat) : IO Bool :=
+  match outcome with
+  | .ok count =>
+      if count == expected then do
+        IO.println s!"PASS {label}"
+        pure true
+      else do
+        reportFailure label s!"expected {expected}, got {count}"
+        pure false
+  | .error error => do
+      reportFailure label s!"the buffered write ended as {describeWriterError error}"
+      pure false
+
+def checkWriterFlush (label : String)
+    (outcome : Except (LeanIn.Net.WriterError StreamError) Unit) : IO Bool :=
+  match outcome with
+  | .ok () => do
+      IO.println s!"PASS {label}"
+      pure true
+  | .error error => do
+      reportFailure label s!"the buffered flush ended as {describeWriterError error}"
       pure false
 
 /-! ## Controls -/
@@ -1475,6 +1569,385 @@ def checkWss (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (executabl
         let lineOk ← checkEq "the wss peer observes the release" "CLOSED" line
         pure (head && sentOk && receivedOk && closeOk && lineOk)
 
+/-! ## Socket-view cases -/
+
+/-- The deterministic stream octets: the octet at stream offset `start + index` is
+`(start + index) mod 256`. -/
+def deterministicBytes (start length : Nat) : ByteArray :=
+  ByteArray.mk (Array.ofFn (fun (index : Fin length) =>
+    UInt8.ofNat ((start + index.val) % 256)))
+
+/-- Read four 4096-octet chunks through one `BufReader` over the view, asserting each chunk's
+exact bytes and that their concatenation is the 16384-octet deterministic pattern. -/
+def socketReadFourChunks (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (sock : Socket) (label : String) : IO Bool := do
+  let reader ← BaseIO.toIO (LeanIn.Net.BufReader.create Socket.stream sock)
+  let mut assembled := ByteArray.empty
+  let mut readsOk := true
+  for start in [0, 4096, 8192, 12288] do
+    let outcome ← runStreamEA lp e (LeanIn.Net.BufReader.read reader 4096)
+    let expected := deterministicBytes start 4096
+    let chunkOk ←
+      match outcome with
+      | .ok (some bytes) =>
+          if bytes == expected then do
+            IO.println s!"PASS {label}: the chunk at offset {start} is the exact 4096-octet sequence"
+            pure true
+          else do
+            reportFailure
+              s!"{label}: the chunk at offset {start} is the exact 4096-octet sequence"
+              s!"expected {describeBytes expected}, got {describeBytes bytes}"
+            pure false
+      | .ok none => do
+          reportFailure
+            s!"{label}: the chunk at offset {start} is the exact 4096-octet sequence"
+            "the read reported end of stream"
+          pure false
+      | .error error => do
+          reportFailure
+            s!"{label}: the chunk at offset {start} is the exact 4096-octet sequence"
+            s!"the read ended as {describeStreamError error}"
+          pure false
+    readsOk := readsOk && chunkOk
+    match outcome with
+    | .ok (some bytes) => assembled := assembled ++ bytes
+    | _ => pure ()
+  let joinedOk ← checkEqBytes
+    s!"{label}: the four chunks concatenate to the 16384-octet pattern"
+    (deterministicBytes 0 16384) assembled
+  pure (readsOk && joinedOk)
+
+/-- The `socket-read` peer sends the 16384-octet deterministic stream as two binary messages:
+the first 10000 octets split across a non-final binary frame and a final continuation, the
+remaining 6384 in one final binary frame. Four 4096-octet reads through a `BufReader` over the
+view must see the octets in order across both the frame and message boundaries. -/
+def checkSocketRead (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool :=
+  withPeer executable "socket-read" none fun peer => do
+    let controls ← unscriptedControls
+    match ← runStreamEA lp e
+        (Socket.connect (wsConfig) (wsUrl peer.port "/socket-read") controls) with
+    | .error error => do
+        reportFailure "socket-read: the handshake completes" (describeStreamError error)
+        pure false
+    | .ok sock => do
+        let head ← checkPeerHead peer "/socket-read"
+        let readsOk ← socketReadFourChunks lp e sock "socket-read"
+        let closed ← runStreamEA lp e (Socket.close sock)
+        let closeOk ← checkViewCompleted
+          "socket-read: the view close completes the close handshake" closed
+        let line ← peer.nextLine
+        let lineOk ← checkEq
+          "socket-read: the peer observes the released carrier" "CLOSED" line
+        pure (head && readsOk && closeOk && lineOk)
+
+/-- The declared writes of the `socket-write` case: two writeFrameBytes writes through a
+threshold-0 writer (each one complete message), then a buffered 1048577-octet write submitted by
+flush and split by the view into 1048576 and 1 octets — four messages in total. -/
+def socketWriteMessages : List Nat := [1048576, 1048576, 1048576, 1]
+
+/-- Writes through threshold-0 and buffered `BufferedWriter`s over the view: the peer reassembles
+binary data messages and prints `MSG <length>` per completed message; the rows must be the four
+declared lengths in order, the pattern validated across message boundaries by the peer, and the
+close released. -/
+def checkSocketWrite (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool :=
+  withPeer executable "socket-write" none fun peer => do
+    let controls ← unscriptedControls
+    match ← runStreamEA lp e
+        (Socket.connect (wsConfig) (wsUrl peer.port "/socket-write") controls) with
+    | .error error => do
+        reportFailure "socket-write: the handshake completes" (describeStreamError error)
+        pure false
+    | .ok sock => do
+        let head ← checkPeerHead peer "/socket-write"
+        let frameBytes := Socket.writeFrameBytes
+        let firstPattern := deterministicBytes 0 frameBytes
+        let secondPattern := deterministicBytes frameBytes frameBytes
+        let thirdPattern := deterministicBytes (2 * frameBytes) (frameBytes + 1)
+        let writer1 ← LeanIn.Net.BufferedWriter.new Socket.stream sock 0
+        let first ← runWriterEA lp e
+          (LeanIn.Net.BufferedWriter.write writer1 firstPattern)
+        let firstOk ← checkWriterWriteCount
+          "socket-write: writer 1's first write returns writeFrameBytes" frameBytes first
+        let second ← runWriterEA lp e
+          (LeanIn.Net.BufferedWriter.write writer1 secondPattern)
+        let secondOk ← checkWriterWriteCount
+          "socket-write: writer 1's second write returns writeFrameBytes" frameBytes second
+        let flush1 ← runWriterEA lp e (LeanIn.Net.BufferedWriter.flush writer1)
+        let flush1Ok ← checkWriterFlush
+          "socket-write: writer 1's flush drains its writes" flush1
+        let mut rowsOk := true
+        let mut index := 0
+        for expected in socketWriteMessages.take 2 do
+          let line ← peer.nextLine
+          let ok ← checkEq
+            s!"socket-write: message {index} completes with length {expected}"
+            s!"MSG {expected}" line
+          rowsOk := ok && rowsOk
+          index := index + 1
+        let writer2 ← LeanIn.Net.BufferedWriter.new Socket.stream sock (frameBytes + 1 + 16)
+        let third ← runWriterEA lp e
+          (LeanIn.Net.BufferedWriter.write writer2 thirdPattern)
+        let thirdOk ← checkWriterWriteCount
+          "socket-write: writer 2's buffered write returns its whole length" (frameBytes + 1) third
+        let flush2 ← runWriterEA lp e (LeanIn.Net.BufferedWriter.flush writer2)
+        let flush2Ok ← checkWriterFlush
+          "socket-write: writer 2's flush submits the buffered write" flush2
+        for expected in socketWriteMessages.drop 2 do
+          let line ← peer.nextLine
+          let ok ← checkEq
+            s!"socket-write: message {index} completes with length {expected}"
+            s!"MSG {expected}" line
+          rowsOk := ok && rowsOk
+          index := index + 1
+        let closed ← runStreamEA lp e (Socket.close sock)
+        let closeOk ← checkViewCompleted
+          "socket-write: the view close completes the close handshake" closed
+        let line ← peer.nextLine
+        let lineOk ← checkEq
+          "socket-write: the peer observes the released carrier" "CLOSED" line
+        pure (head && firstOk && secondOk && flush1Ok && thirdOk && flush2Ok && rowsOk
+          && closeOk && lineOk)
+
+/-- The `ping-pong` peer sends a ping, waits for the client's pong, then sends text `pong-ok`.
+One view read must return exactly `pong-ok`; the ping's `probe` payload is answered inside the
+connection and never surfaces as read bytes. -/
+def checkSocketPing (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool :=
+  withPeer executable "ping-pong" none fun peer => do
+    let controls ← unscriptedControls
+    match ← runStreamEA lp e
+        (Socket.connect (wsConfig) (wsUrl peer.port "/socket-ping") controls) with
+    | .error error => do
+        reportFailure "socket-ping: the handshake completes" (describeStreamError error)
+        pure false
+    | .ok sock => do
+        let head ← checkPeerHead peer "/socket-ping"
+        let received ← runStreamEA lp e (Socket.read? sock 65536)
+        let readOk ← checkViewReadBytes
+          "socket-ping: the view read returns exactly pong-ok" (utf8 "pong-ok") received
+        let probeAbsent ←
+          match received with
+          | .ok (some bytes) => do
+              if bytes != utf8 "probe" then do
+                IO.println "PASS socket-ping: the ping's probe payload never surfaces as read bytes"
+                pure true
+              else do
+                reportFailure
+                  "socket-ping: the ping's probe payload never surfaces as read bytes"
+                  "the ping payload was returned as read bytes"
+                pure false
+          | other => do
+              reportFailure
+                "socket-ping: the ping's probe payload never surfaces as read bytes"
+                s!"got {describeViewRead other}"
+              pure false
+        let pongLine ← peer.nextLine
+        let pongOk ← checkEq
+          "socket-ping: the peer observes the answering pong" "PONG" pongLine
+        let closed ← runStreamEA lp e (Socket.close sock)
+        let closeOk ← checkViewCompleted
+          "socket-ping: the view close completes the close handshake" closed
+        let line ← peer.nextLine
+        let lineOk ← checkEq
+          "socket-ping: the peer observes the released carrier" "CLOSED" line
+        pure (head && readOk && probeAbsent && pongOk && closeOk && lineOk)
+
+/-- The `close` peer sends close(1000, `bye`) and waits for the carrier's release. The view
+read is the ordinary end of stream (`none`, no error); the view's close then completes as the
+idempotent no-op it is after a peer-initiated close. -/
+def checkSocketPeerClose (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool :=
+  withPeer executable "close" none fun peer => do
+    let controls ← unscriptedControls
+    match ← runStreamEA lp e
+        (Socket.connect (wsConfig) (wsUrl peer.port "/socket-peer-close") controls) with
+    | .error error => do
+        reportFailure "socket-peer-close: the handshake completes" (describeStreamError error)
+        pure false
+    | .ok sock => do
+        let head ← checkPeerHead peer "/socket-peer-close"
+        let received ← runStreamEA lp e (Socket.read? sock 65536)
+        let noneOk ←
+          match received with
+          | .ok none => do
+              IO.println "PASS socket-peer-close: the peer's close is the ordinary end of stream"
+              pure true
+          | other => do
+              reportFailure
+                "socket-peer-close: the peer's close is the ordinary end of stream"
+                s!"got {describeViewRead other}"
+              pure false
+        let closed ← runStreamEA lp e (Socket.close sock)
+        let closeOk ← checkViewCompleted
+          "socket-peer-close: close after the peer's close is an idempotent success" closed
+        let line ← peer.nextLine
+        let lineOk ← checkEq
+          "socket-peer-close: the peer observes the released carrier" "CLOSED" line
+        pure (head && noneOk && closeOk && lineOk)
+
+/-- The `disconnect` peer sends the 101 and a truncated data frame, then ends the carrier. The
+view read must be the typed transport-class failure the view maps carrier failures to, never a
+clean end of stream. -/
+def checkSocketEof (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool :=
+  withPeer executable "disconnect" none fun peer => do
+    let controls ← unscriptedControls
+    match ← runStreamEA lp e
+        (Socket.connect (wsConfig) (wsUrl peer.port "/socket-eof") controls) with
+    | .error error => do
+        reportFailure "socket-eof: the handshake completes" (describeStreamError error)
+        pure false
+    | .ok sock => do
+        let head ← checkPeerHead peer "/socket-eof"
+        let received ← runStreamEA lp e (Socket.read? sock 65536)
+        let typed ←
+          match received with
+          | .error (.transport cause) => do
+              IO.println s!"PASS socket-eof: the ended carrier is the typed .transport failure ({reprStr cause})"
+              pure true
+          | other => do
+              reportFailure
+                "socket-eof: the ended carrier is the typed .transport failure"
+                s!"got {describeViewRead other}"
+              pure false
+        pure (head && typed)
+
+/-- The `bad-utf8` peer sends a fragmented text message whose joined octets are invalid UTF-8.
+The view read must end in the typed `.protocol` refusal, never garbage octets delivered as a
+successful read. -/
+def checkSocketBadUtf8 (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool :=
+  withPeer executable "bad-utf8" none fun peer => do
+    let controls ← unscriptedControls
+    match ← runStreamEA lp e
+        (Socket.connect (wsConfig) (wsUrl peer.port "/socket-bad-utf8") controls) with
+    | .error error => do
+        reportFailure "socket-bad-utf8: the handshake completes" (describeStreamError error)
+        pure false
+    | .ok sock => do
+        let head ← checkPeerHead peer "/socket-bad-utf8"
+        let received ← runStreamEA lp e (Socket.read? sock 65536)
+        let typed ←
+          match received with
+          | .error (.protocol _) => do
+              IO.println
+                "PASS socket-bad-utf8: invalid UTF-8 is the typed .protocol refusal"
+              pure true
+          | other => do
+              reportFailure
+                "socket-bad-utf8: invalid UTF-8 is the typed .protocol refusal"
+                s!"got {describeViewRead other}"
+              pure false
+        let line ← peer.nextLine
+        let lineOk ← checkEq
+          "socket-bad-utf8: the peer observes the released carrier" "CLOSED" line
+        pure (head && typed && lineOk)
+
+/-- The `valid` peer sends the 101 and the prefetched text in one write, then waits for the
+client's close. The view read returns exactly `prefetched`; the view's close performs the close
+handshake and releases the carrier; a second close is an idempotent success; and a view read
+after this side's own close is the typed `.closed` refusal. -/
+def checkSocketCloseHandshake (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool :=
+  withPeer executable "valid" none fun peer => do
+    let controls ← unscriptedControls
+    match ← runStreamEA lp e
+        (Socket.connect (wsConfig) (wsUrl peer.port "/socket-close-handshake") controls) with
+    | .error error => do
+        reportFailure "socket-close-handshake: the handshake completes"
+          (describeStreamError error)
+        pure false
+    | .ok sock => do
+        let head ← checkPeerHead peer "/socket-close-handshake"
+        let received ← runStreamEA lp e (Socket.read? sock 65536)
+        let readOk ← checkViewReadBytes
+          "socket-close-handshake: the view read returns exactly prefetched"
+          (utf8 "prefetched") received
+        let closed ← runStreamEA lp e (Socket.close sock)
+        let closeOk ← checkViewCompleted
+          "socket-close-handshake: the view close completes the close handshake" closed
+        let line ← peer.nextLine
+        let lineOk ← checkEq
+          "socket-close-handshake: the peer observes the released carrier" "CLOSED" line
+        let again ← runStreamEA lp e (Socket.close sock)
+        let againOk ← checkViewCompleted
+          "socket-close-handshake: a second close is an idempotent success" again
+        let after ← runStreamEA lp e (Socket.read? sock 65536)
+        let afterOk ←
+          match after with
+          | .error .closed => do
+              IO.println
+                "PASS socket-close-handshake: a view read after this side's close is the typed .closed refusal"
+              pure true
+          | other => do
+              reportFailure
+                "socket-close-handshake: a view read after this side's close is the typed .closed refusal"
+                s!"got {describeViewRead other}"
+              pure false
+        pure (head && readOk && closeOk && lineOk && againOk && afterOk)
+
+/-- The socket view over the `wss` route: the same four-read assembled record against the
+`socket-read` mode behind the trusted test certificate, and a buffered write/read echo against
+`wss-echo`. -/
+def checkSocketWss (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable certsDir : String) : IO Bool := do
+  let cert := certsDir ++ "/server.crt"
+  let key := certsDir ++ "/server.key"
+  let ca := certsDir ++ "/ca.crt"
+  let config : Config :=
+    { transport := { caFile := some ca, connectTimeout := Std.Time.Millisecond.Offset.ofNat 10000 }
+      maxMessageBytes := 1048576 }
+  let readCase ← withPeer executable "socket-read" (some (cert, key)) fun peer => do
+    let controls ← unscriptedControls
+    match ← runStreamEA lp e
+        (Socket.connect config (wssUrl peer.port "/socket-wss-read") controls) with
+    | .error error => do
+        reportFailure "socket-wss read: the handshake completes" (describeStreamError error)
+        pure false
+    | .ok sock => do
+        let head ← checkPeerHead peer "/socket-wss-read"
+        let readsOk ← socketReadFourChunks lp e sock "socket-wss read"
+        let closed ← runStreamEA lp e (Socket.close sock)
+        let closeOk ← checkViewCompleted
+          "socket-wss read: the view close completes the close handshake" closed
+        let line ← peer.nextLine
+        let lineOk ← checkEq
+          "socket-wss read: the peer observes the released carrier" "CLOSED" line
+        pure (head && readsOk && closeOk && lineOk)
+  let echoCase ← withPeer executable "wss-echo" (some (cert, key)) fun peer => do
+    let controls ← unscriptedControls
+    match ← runStreamEA lp e
+        (Socket.connect config (wssUrl peer.port "/socket-wss-echo") controls) with
+    | .error error => do
+        reportFailure "socket-wss echo: the handshake completes" (describeStreamError error)
+        pure false
+    | .ok sock => do
+        let head ← checkPeerHead peer "/socket-wss-echo"
+        let payload := ByteArray.mk #[0x00, 0x7F, 0x80, 0xFE, 0xFF, 0x5A, 0xA5]
+        let writer ← LeanIn.Net.BufferedWriter.new Socket.stream sock 0
+        let written ← runWriterEA lp e (LeanIn.Net.BufferedWriter.write writer payload)
+        let writeOk ← checkWriterWriteCount
+          "socket-wss echo: the buffered write returns the whole payload" payload.size written
+        let flushed ← runWriterEA lp e (LeanIn.Net.BufferedWriter.flush writer)
+        let flushOk ← checkWriterFlush
+          "socket-wss echo: the buffered flush drains the write to the view" flushed
+        let reader ← BaseIO.toIO (LeanIn.Net.BufReader.create Socket.stream sock)
+        let echoed ← runStreamEA lp e
+          (LeanIn.Net.BufReader.read reader payload.size.toUInt64)
+        let echoOk ← checkViewReadBytes
+          "socket-wss echo: the buffered read reassembles the two echoed frames"
+          payload echoed
+        let closed ← runStreamEA lp e (Socket.close sock)
+        let closeOk ← checkViewCompleted
+          "socket-wss echo: the view close completes the close handshake" closed
+        let line ← peer.nextLine
+        let lineOk ← checkEq
+          "socket-wss echo: the peer observes the released carrier" "CLOSED" line
+        pure (head && writeOk && flushOk && echoOk && closeOk && lineOk)
+  pure (readCase && echoCase)
+
 /-! ## Entry point -/
 
 def locateCertificates (argument : Option String) : IO (Option String) := do
@@ -1511,10 +1984,13 @@ def runCases (executable : String) (certs : Option String) : IO UInt32 := do
       | some directory =>
           [("wss", LeanIn.Runtime.withCarrierLoop fun lp => checkWss lp e executable directory),
            ("many-small-reads", LeanIn.Runtime.withCarrierLoop fun lp =>
-             checkManySmallReads lp e executable directory)]
+             checkManySmallReads lp e executable directory),
+           ("socket-wss", LeanIn.Runtime.withCarrierLoop fun lp =>
+             checkSocketWss lp e executable directory)]
       | none =>
           [("wss", reportMissingCertificates "the wss case"),
-           ("many-small-reads", reportMissingCertificates "the many-small-reads case")]
+           ("many-small-reads", reportMissingCertificates "the many-small-reads case"),
+           ("socket-wss", reportMissingCertificates "the socket-wss case")]
     -- The cases in run order; this table is also the accepted `WEBSOCKET_LEANIN_CASE` vocabulary,
     -- so a selector that names no entry is refused before any case runs.
     let cases : List (String × IO Bool) := [
@@ -1541,6 +2017,16 @@ def runCases (executable : String) (certs : Option String) : IO UInt32 := do
       ("stop", LeanIn.Runtime.withCarrierLoop fun lp => checkStop lp e executable),
       ("disconnect", LeanIn.Runtime.withCarrierLoop fun lp => checkDisconnect lp e executable),
       ("busy", LeanIn.Runtime.withCarrierLoop fun lp => checkBusy lp e executable),
+      ("socket-read", LeanIn.Runtime.withCarrierLoop fun lp => checkSocketRead lp e executable),
+      ("socket-write", LeanIn.Runtime.withCarrierLoop fun lp => checkSocketWrite lp e executable),
+      ("socket-ping", LeanIn.Runtime.withCarrierLoop fun lp => checkSocketPing lp e executable),
+      ("socket-peer-close", LeanIn.Runtime.withCarrierLoop fun lp =>
+         checkSocketPeerClose lp e executable),
+      ("socket-eof", LeanIn.Runtime.withCarrierLoop fun lp => checkSocketEof lp e executable),
+      ("socket-bad-utf8", LeanIn.Runtime.withCarrierLoop fun lp =>
+         checkSocketBadUtf8 lp e executable),
+      ("socket-close-handshake", LeanIn.Runtime.withCarrierLoop fun lp =>
+         checkSocketCloseHandshake lp e executable),
       ("close-release-retry", LeanIn.Runtime.withCarrierLoop fun lp =>
          checkCloseReleaseRetry lp e),
       ("close-primary-and-release-failure", LeanIn.Runtime.withCarrierLoop fun lp =>

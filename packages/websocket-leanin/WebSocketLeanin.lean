@@ -19,7 +19,15 @@ and the carrier stays open.
 The runtime seams are the caller's `TransportLeanin.Controls`: every carrier read is attributed to
 the caller's hooks and clock, a set stop token stops it as a cancellation, and the relative read
 bound is the carrier read's own. The client holds no separate timer or clock.
+
+`WebSocketLeanin.Socket` presents the same connection as an ordinary connected byte stream:
+`read?`/`readWith?` run over the message-level receive path, `write` splits a buffer into complete
+binary data messages, and `stream` supplies the `ConnectedStream` record that `BufReader` and
+`BufferedWriter` wrap. Message boundaries are invisible at that surface, control frames are
+handled inside the connection, and the view and the message-level API share one cursor on the same
+client.
 -/
 import WebSocketLeanin.Config
 import WebSocketLeanin.Error
 import WebSocketLeanin.Client
+import WebSocketLeanin.Socket
