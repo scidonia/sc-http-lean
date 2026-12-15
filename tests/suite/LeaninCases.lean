@@ -1539,6 +1539,181 @@ def h2TwoStreamsCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : 
         (!(← System.FilePath.pathExists build.tempDir))
       pure (outcome && removed)
 
+/-! ## The tracked indexed-body peer and the offset-contiguity session case -/
+
+/-- The compiled peer binary and the temporary directory that holds it. -/
+structure IndexedPeerBuild where
+  executable : System.FilePath
+  tempDir : System.FilePath
+
+/-- One running peer instance: its loopback port and the action that kills and reaps it. -/
+structure ModePeer where
+  port : Nat
+  stop : IO Unit
+
+/-- Compile the tracked `fixtures/h2/h2-peer.c` peer into a fresh temporary directory. The
+OpenSSL libraries are required by its TLS modes and linked unconditionally. A failed compile
+removes the temporary directory and reports the compiler output. -/
+def buildIndexedPeer (fixturesDir : System.FilePath) : IO IndexedPeerBuild := do
+  let tempDir ← IO.FS.createTempDir
+  let executable := tempDir / "h2-peer"
+  let source := fixturesDir / "h2-peer.c"
+  let compiled ←
+    try
+      IO.Process.output {
+        cmd := "cc"
+        args := #["-O2", "-std=c11", "-Wall", "-Wextra", "-pthread",
+          "-o", executable.toString, source.toString, "-lssl", "-lcrypto"] }
+    catch error => do
+      SuitePeer.throwAfterCleanup
+        s!"cc could not be started for the H2 fixture peer: {error}"
+        (SuitePeer.removeTemp tempDir)
+  if compiled.exitCode != 0 then do
+    SuitePeer.throwAfterCleanup
+      s!"cc failed to build the H2 fixture peer: {compiled.stderr.trimAscii.toString}"
+      (SuitePeer.removeTemp tempDir)
+  pure { executable, tempDir }
+
+/-- Start the `h2-peer.c` peer in `mode` and read its `PORT <n>` readiness line. Any other line
+or an out-of-range port is a setup failure; a failed start reaps the child. -/
+def startIndexedPeer (build : IndexedPeerBuild) (mode : String) : IO ModePeer := do
+  let child ←
+    try
+      IO.Process.spawn {
+        cmd := build.executable.toString
+        args := #[mode]
+        stdin := .null
+        stdout := .piped
+        stderr := .null }
+    catch error =>
+      throw (IO.userError s!"the H2 fixture peer could not be started: {error}")
+  let reap := SuitePeer.stopChild child
+  let line ←
+    try
+      SuitePeer.readLineFrom child.stdout 128
+    catch error => do
+      try reap catch _ => pure ()
+      throw (IO.userError s!"reading the H2 peer readiness line failed: {error}")
+  let text := line.trimAscii.toString
+  let port? : Option Nat :=
+    if text.startsWith "PORT " then
+      (text.drop 5).toString.toNat?
+    else
+      none
+  match port? with
+  | some port =>
+    if port == 0 || port > 65535 then do
+      try reap catch _ => pure ()
+      throw (IO.userError
+        s!"the H2 peer reported port {text}, not a nonzero port in 1..65535")
+    else do
+      pure { port := port, stop := reap }
+  | none => do
+    try reap catch _ => pure ()
+    throw (IO.userError
+      s!"the H2 peer printed {reprStr text} instead of a `PORT <n>` readiness line")
+
+/-- The peer's deterministic indexed body: the octet at index `index` is `index % 251`. -/
+def indexedBody (size : Nat) : ByteArray :=
+  ByteArray.mk (Array.ofFn fun index : Fin size => UInt8.ofNat (index.val % 251))
+
+/-- One bodyless GET through the session over the pinned leanin H2 pool to the tracked
+`mux-receive-window` peer: the peer sends a 200 head and 65,527 application octets in the
+protocol-default 65,535-octet receive window, then releases the final 4,465 application octets
+only after the client returned enough stream and connection credit. The awaited response carries
+status 200 and the 69,992-octet indexed body byte-equal by content, so any reordering, gap, or
+duplication fails. Teardown leaves the close-failure sink empty and completes `pool.sweep`. -/
+def h2OffsetContiguityScenario (failures : Failures)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) (port : Nat) : IO Bool := do
+  let label := "leanin-h2-offset-contiguity"
+  let closeFailures ← IO.mkRef ([] : List (Http.Session.Pool.Origin × TransportLeanin.Error))
+  let recordCloseFailure (origin : Http.Session.Pool.Origin)
+      (error : TransportLeanin.Error) : IO Unit :=
+    closeFailures.modify fun entries => entries ++ [(origin, error)]
+  let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
+    { maxIdlePerOrigin := 0
+      onCloseFailure := recordCloseFailure }
+  let sessionConfig : Http.Session.Config TransportLeanin.Error :=
+    { classify := fun _ => .permanent
+      policy := { maxAttempts := 1 } }
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let hc ← LeanIn.Runtime.HarnessClock.new
+  let clock :=
+    LeanIn.Runtime.HarnessClock.clockWithWake hc (LeanIn.Runtime.sharedPush e)
+  let controls ← Controls.withoutStop hooks clock
+  let config : Config := { clientKind := .pinned }
+  let pool? : Option
+      (Http.Session.Pool TransportLeanin.H2.Connection TransportLeanin.Error) ←
+    try pure (some (← TransportLeanin.H2.h2Pool poolConfig config e lp (pure controls)))
+    catch error => do
+      failures.add (label ++ ": h2Pool completes") (toString error)
+      pure none
+  match pool? with
+  | none => pure false
+  | some pool => do
+      let session : Http.Session.Session TransportLeanin.Error :=
+        { config := sessionConfig
+          transport := Http.Session.Pool.toTransport pool }
+      match ← Http.Session.Session.openStream session (requestFor port "/receive-window") with
+      | .error failure => do
+          failures.add (label ++ ": the stream opens") (reprStr failure)
+          pure false
+      | .ok handle =>
+        match ← handle.await with
+        | .error failure => do
+            failures.add (label ++ ": the handle's await") (reprStr failure)
+            pure false
+        | .ok response => do
+            let statusOk ← failures.eq
+              (label ++ ": the awaited response reports status 200") 200 response.status.code
+            let bodyOk ← failures.eqBytes
+              (label ++ ": the awaited body delivers octet i of the indexed pattern at offset i")
+              (indexedBody 69992) response.body
+            let recorded ← closeFailures.get
+            let sinkOk ← failures.that
+              (label ++ ": the onCloseFailure sink recorded nothing")
+              s!"the sink recorded {recorded.length} entries: {reprStr recorded}"
+              recorded.isEmpty
+            let sweepOk ←
+              try do
+                pool.sweep
+                pure true
+              catch error => do
+                failures.add (label ++ ": pool.sweep completes") (toString error)
+                pure false
+            pure (statusOk && bodyOk && sinkOk && sweepOk)
+
+/-- One suite row: compile the tracked `h2-peer.c`, start it in mode `mux-receive-window`, run
+the offset-contiguity session scenario, stop and reap the peer, remove the temporary build
+directory, and check its absence. -/
+def h2OffsetContiguityCase (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool :=
+  runCase "leanin-h2-offset-contiguity" fun failures => do
+    let label := "leanin-h2-offset-contiguity"
+    let fixturesDir ← locateH2PeerFixtures
+    let build? ←
+      try pure (some (← buildIndexedPeer fixturesDir))
+      catch error => do
+        failures.add (label ++ ": H2 fixture peer build") (toString error)
+        pure none
+    match build? with
+    | none => pure false
+    | some build => do
+      let outcome ←
+        try
+          let peer ← startIndexedPeer build "mux-receive-window"
+          SuitePeer.withCleanup
+            (h2OffsetContiguityScenario failures lp e peer.port)
+            #[("H2 fixture peer", peer.stop),
+              ("H2 fixture peer build directory", SuitePeer.removeTemp build.tempDir)]
+        catch error => do
+          failures.add (label ++ ": H2 fixture peer setup") (toString error)
+          try SuitePeer.removeTemp build.tempDir catch _ => pure ()
+          pure false
+      let removed ← failures.true
+        (label ++ ": the temporary peer build directory was removed")
+        (!(← System.FilePath.pathExists build.tempDir))
+      pure (outcome && removed)
+
 /-- Run each case under its own caller-owned carrier loop, so every stream, exchange and
 connection the case opens submits on the loop that case created and the loop outlives the whole
 case. `Runtime.withCarrierLoop` refuses a nested loop, so no case may open a second one. -/
@@ -1558,6 +1733,7 @@ def run (e : CheckExecutor) (port : Nat) : IO Bool := do
   ok := (← LeanIn.Runtime.withCarrierLoop fun lp => preSourceStopCase lp e port) && ok
   ok := (← LeanIn.Runtime.withCarrierLoop fun lp => finalResponseWhileSendingCase lp e port) && ok
   ok := (← LeanIn.Runtime.withCarrierLoop fun lp => h2TwoStreamsCase lp e) && ok
+  ok := (← LeanIn.Runtime.withCarrierLoop fun lp => h2OffsetContiguityCase lp e) && ok
   pure ok
 
 end SuiteLeanin
