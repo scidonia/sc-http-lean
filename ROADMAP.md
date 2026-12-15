@@ -334,6 +334,59 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
           "to": "The battery is green with the adapters pinned to LeanIn v0.15.0, with one named exception: the same-loop pool contract (c5) may remain red while its hang is tracked upstream in leanin#162, closing by a subsequent re-bump when the upstream fix ships; the docs record the known issue at the pattern that hangs."
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#user",
+      "reason": "User decision 2026-12-15: retarget the pin to v0.15.1 after that patch release shipped (additive over v0.15.0, carries the #163 stop fix and the #162 c5 disposition). The conductor's L9 contracts-package grant and the toolchain pin join the owned set at this boundary; both were authorized in flight and applied here.",
+      "changes": [
+        {
+          "item": "L9",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/TransportLeanin",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lake-manifest.json",
+            "tests/suite/lake-manifest.json",
+            "README.md",
+            "THIRD_PARTY.md",
+            "packages/transport-leanin/README.md",
+            "packages/http-server-leanin/README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "packages/transport-leanin/TransportLeanin",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lake-manifest.json",
+            "tests/suite/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lean-toolchain",
+            "README.md",
+            "THIRD_PARTY.md",
+            "packages/transport-leanin/README.md",
+            "packages/http-server-leanin/README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "L9",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The battery is green with the adapters pinned to LeanIn v0.15.0, with one named exception: the same-loop pool contract (c5) may remain red while its hang is tracked upstream in leanin#162, closing by a subsequent re-bump when the upstream fix ships; the docs record the known issue at the pattern that hangs.",
+          "to": "The check gate is green with the adapters pinned to LeanIn v0.15.1; the earlier same-loop pool contract exception was retracted after the attribution was corrected to this repository's own missing capability, repaired by L3, and c5 passes at the new pin."
+        }
+      ]
     }
   ],
   "collector": "dag/leanin-014",
@@ -603,7 +656,7 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
     {
       "id": "L9",
       "title": "Restore the pinned-route battery on LeanIn 0.15",
-      "outcome": "The battery is green with the adapters pinned to LeanIn v0.15.0, with one named exception: the same-loop pool contract (c5) may remain red while its hang is tracked upstream in leanin#162, closing by a subsequent re-bump when the upstream fix ships; the docs record the known issue at the pattern that hangs.",
+      "outcome": "The check gate is green with the adapters pinned to LeanIn v0.15.1; the earlier same-loop pool contract exception was retracted after the attribution was corrected to this repository's own missing capability, repaired by L3, and c5 passes at the new pin.",
       "dependsOn": [
         "L5"
       ],
@@ -616,6 +669,9 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
         "packages/http-server-leanin/lake-manifest.json",
         "packages/websocket-leanin/lake-manifest.json",
         "tests/suite/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lean-toolchain",
         "README.md",
         "THIRD_PARTY.md",
         "packages/transport-leanin/README.md",
