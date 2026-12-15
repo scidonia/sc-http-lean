@@ -85,3 +85,24 @@ lean_exe «transport-leanin-h2-two-streams-contract» where
   root := `H2TwoStreamsContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The pinned HTTP/2 failure-scoping behavior contract: two concurrent bodyless streams over
+`h2Pool` → `Pool.toTransport` → `Session.openStream`, the first row observing a peer RST_STREAM
+code 7 as a typed transport failure on its own stream while the sibling completes, the second
+observing a peer GOAWAY code 11 / last-stream 1 on both active handles. Its root module arrives
+with the check source, and the executable links the same system libraries as
+`transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-failure-scoping-contract» where
+  root := `H2FailureScopingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 send-side credit-row behavior contract: a 70,000-octet bodySource upload
+and a bodyless control over `h2Pool` → `Pool.toTransport` → `Session.openStream` under a zero
+initial stream window, and two gated uploads sharing the connection credit, both answered only
+after the peer validates every DATA frame against its credit rows. Its root module arrives with
+the check source, and the executable links the same system libraries as
+`transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-credit-row-contract» where
+  root := `H2CreditRowContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
