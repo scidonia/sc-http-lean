@@ -78,13 +78,25 @@ def connect (config : Config) (url : String) (controls : TransportLeanin.Control
   let client ← mapError (WebSocketLeanin.connect config url controls)
   liftBase (over client)
 
-/-- Refuse an operation after this side started `close` and the carrier's release completed. A
+/-- Refuse a read after this side started `close` and the carrier's release completed. A
 peer-initiated close never sets the local close bit, so it is not refused here. -/
 private def refuseLocalClose (sock : Socket) : LeanIn.Task.EAsync StreamError Unit := do
   let closed ← liftBase (WebSocketLeanin.closed? sock.client)
   if closed then
     let localClosed ← liftBase (WebSocketLeanin.localClose? sock.client)
     if localClosed then
+      throw .closed
+
+/-- Refuse a write or flush after the carrier's release completed following either side's close:
+this side's close handshake or an observed peer close. -/
+private def refuseWrittenClose (sock : Socket) : LeanIn.Task.EAsync StreamError Unit := do
+  let closed ← liftBase (WebSocketLeanin.closed? sock.client)
+  if closed then
+    let localClosed ← liftBase (WebSocketLeanin.localClose? sock.client)
+    if localClosed then
+      throw .closed
+    let peerClosed ← liftBase (WebSocketLeanin.peerClosed? sock.client)
+    if peerClosed then
       throw .closed
 
 /-- The requested read size: a zero `size` asks for at most 65,536 octets, the cap LeanIn's
@@ -153,7 +165,8 @@ controls: a text message becomes its UTF-8 octets and a binary message its bytes
 request are retained for the next read; a peer-initiated close, already echoed and released by
 the receive path, is the ordinary end of stream (`none`); and a receive that reports the end of
 the carrier with no peer close frame is the typed `.protocol` failure, never a clean close. A
-peer close observed earlier also reports `none`.
+peer close observed earlier also reports `none`. After a `none` result, `peerCloseInfo?` names the
+peer's close frame when one was observed.
 
 Message, fragment, and protocol refusals and transport failures map through `Error.toStreamError`. -/
 def read? (sock : Socket) (size : UInt64) :
@@ -192,18 +205,20 @@ private partial def sendChunks (client : Client) (bytes : ByteArray) (offset tot
 
 /-- Write `bytes` to the stream.
 
-A stream whose local close handshake took effect (this side started `close` and the carrier's
-release completed) refuses with the typed `.closed`, as `read?` does; a peer-initiated close is not
-refused here. An empty buffer writes no message and returns `0`. Otherwise the buffer is split
-into consecutive chunks of at most `writeFrameBytes` octets and each chunk is sent as one complete
-binary data message through `Client.sendBinary`, in order; the peer reassembles the byte stream
-from message order alone. One view write may therefore fragment across several complete data
-messages, because peers and intermediaries enforce message-size limits. Any send failure maps
-through `Error.toStreamError` and is terminal. On success the count is the whole buffer's length:
-all-or-error, like the ordinary carrier's write. -/
+A stream whose carrier release completed after this side's close handshake or after an observed
+peer close refuses with the typed `.closed`; the peer-close cause is named by `peerCloseInfo?`,
+because `.closed` carries no payload. A close frame that arrived on the wire but was not yet
+observed by a read is not covered until a read observes it; a write in that window reaches the
+ended carrier and fails terminally. An empty buffer writes no message and returns `0`. Otherwise
+the buffer is split into consecutive chunks of at most `writeFrameBytes` octets and each chunk is
+sent as one complete binary data message through `Client.sendBinary`, in order; the peer
+reassembles the byte stream from message order alone. One view write may therefore fragment across
+several complete data messages, because peers and intermediaries enforce message-size limits. Any
+send failure maps through `Error.toStreamError` and is terminal. On success the count is the whole
+buffer's length: all-or-error, like the ordinary carrier's write. -/
 def write (sock : Socket) (bytes : ByteArray) :
     LeanIn.Task.EAsync StreamError Nat := do
-  refuseLocalClose sock
+  refuseWrittenClose sock
   if bytes.isEmpty then
     return 0
   else
@@ -213,12 +228,22 @@ def write (sock : Socket) (bytes : ByteArray) :
 /-- Complete the stream's write path.
 
 A view write completes when its carrier write completes (send-all semantics below the view), so
-`flush` performs no native work on an open stream. Like `read?` and `write`, a stream whose local
-close handshake took effect refuses with the typed `.closed`; a peer-initiated close is not a
-local close and does not refuse it. -/
+`flush` performs no native work on an open stream. Like `write`, a stream whose carrier release
+completed after this side's close handshake or after an observed peer close refuses with the typed
+`.closed`; the peer-close cause is named by `peerCloseInfo?`. -/
 def flush (sock : Socket) : LeanIn.Task.EAsync StreamError Unit := do
-  refuseLocalClose sock
+  refuseWrittenClose sock
   pure ()
+
+/-- The peer's close classification, read after a `none` read.
+
+The pinned v0.14 `ConnectedStream.read` returns only bytes, so a caller that must classify why the
+stream ended reads this accessor after a `none` result: the peer close frame's code and reason
+when one was observed, or `none` when no close frame was seen (including a carrier that ended with
+no close handshake, which the read reports as the typed `.protocol` failure). It delegates to
+`Client.peerCloseInfo?`. -/
+def peerCloseInfo? (sock : Socket) : BaseIO (Option Http.WebSocket.CloseInfo) :=
+  WebSocketLeanin.peerCloseInfo? sock.client
 
 /-- Close the stream: send a close frame with code `1000` and an empty reason, await the peer's
 answering close frame, and release the carrier.

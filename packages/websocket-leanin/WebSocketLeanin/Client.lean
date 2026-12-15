@@ -78,6 +78,8 @@ private structure State where
   localClose : Bool := false
   /-- The peer's close frame was observed. -/
   peerClosed : Bool := false
+  /-- The peer's successfully parsed close frame, with its code and reason, once observed. -/
+  peerCloseInfo : Option Http.WebSocket.CloseInfo := none
   /-- The fragmented message being collected, if one is. -/
   reassembly : Http.WebSocket.Message.Reassembly := {}
   /-- A ping's payload whose pong could not be written before a spent receive budget. The pong is
@@ -160,6 +162,12 @@ private def markEnded (client : Client) (peer : Bool) : IO Unit :=
   client.state.atomically do
     let state ← get
     set { state with ended := true, peerClosed := state.peerClosed || peer }
+
+/-- Record the peer's successfully parsed close frame. -/
+private def recordPeerCloseInfo (client : Client) (info : Http.WebSocket.CloseInfo) : IO Unit :=
+  client.state.atomically do
+    let state ← get
+    set { state with peerCloseInfo := some info }
 
 /-- Record that the carrier's release completed. -/
 private def markClosed (client : Client) : IO Unit :=
@@ -453,6 +461,7 @@ private partial def handleFrame (client : Client) (state : State)
       match Http.WebSocket.closeInfo frame with
       | .error error => failProtocol client (describeFrameError error)
       | .ok info => do
+          liftIO (recordPeerCloseInfo client info)
           -- Echo the close with no status: a received code such as 1010 is not a client-sendable
           -- wire code, and RFC 6455 accepts a close frame without a payload.
           ensureWithinBudget client budget
@@ -514,7 +523,8 @@ private partial def awaitClose (client : Client) : EA Unit := do
             | .close =>
                 match Http.WebSocket.closeInfo frame with
                 | .error error => failProtocol client (describeFrameError error)
-                | .ok _ => do
+                | .ok info => do
+                    liftIO (recordPeerCloseInfo client info)
                     liftIO (markEnded client true)
                     match ← releaseCarrier client with
                     | some cause => throw (.transport cause)
@@ -745,6 +755,12 @@ def localClose? (client : Client) : BaseIO Bool :=
 def peerClosed? (client : Client) : BaseIO Bool :=
   client.state.atomically do
     return (← get).peerClosed
+
+/-- The peer's successfully parsed close frame, with its code and reason, or `none` when no close
+frame was observed. -/
+def peerCloseInfo? (client : Client) : BaseIO (Option Http.WebSocket.CloseInfo) :=
+  client.state.atomically do
+    return (← get).peerCloseInfo
 
 /-- Close the client: send a close frame, await the peer's answering close frame under the
 caller's controls, and release the carrier. The wait is the ordinary cancelable carrier read, so
