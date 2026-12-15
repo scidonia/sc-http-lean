@@ -86,7 +86,7 @@ cancellation contract that an awaited mailbox operation currently lacks.
 | L6 | A session opens a response stream over a pinned LeanIn connection and receives its body, with two concurrent streams on one connection returning their own responses | L1, L4, L5 | Standard |
 | L7 | An accepted HTTP/1.1 connection is admitted under a bound, pinned to one worker for its keep-alive life, and served through one handler interface with inline dispatch by default and mailbox dispatch available | L1, L5 | Assurance |
 | L8 | A peer that speaks the HTTP/2 preface gets a server: preface and SETTINGS answered, request streams framed into requests under receive-side flow control, and each stream's handler dispatched to a worker while one pinned connection owns the protocol | L4, L5, L7 | Assurance |
-| L9 | The seven checks that regress against `v0.14.0` — the same-loop pool contract and the six that panic in the pinned-cell teardown — are green against the pinned LeanIn line | L5 | Standard |
+| L9 | The seven checks that regress against `v0.14.0` — the same-loop pool contract and the six that panic in the pinned-cell teardown — are green with the adapters pinned to LeanIn `v0.15.0` | L5 | Standard |
 
 L1 and L4 start independently; L2 follows L1, L5 follows L4, L3 follows L2 and L5, L6 follows L1, L4
 and L5, L7 follows L1 and L5, and L8 follows L4, L5 and L7. L2, L3 and L6 edit the same transport
@@ -232,6 +232,35 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
             "packages/transport-leanin/README.md"
           ],
           "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 5,
+      "source": "#user",
+      "reason": "User decision: jump the pin straight to v0.15.0 rather than stepping through v0.14.1. v0.15.0 is additive over v0.14.1 and carries the #162 fixes, so the battery target and the pin destination are the same release.",
+      "changes": [
+        {
+          "item": "L9",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "c5, c6, c7, c9, w2-upgrade-contract, sse-websocket-interleaving-contract and c12 green against the pinned LeanIn line, each already controlled at the base revision",
+            "the c5 same-loop pool contract completing rather than hanging under its outer timeout",
+            "no INTERNAL PANIC from PinnedCell in any of the six teardown checks"
+          ],
+          "to": [
+            "c5, c6, c7, c9, w2-upgrade-contract, sse-websocket-interleaving-contract and c12 green against LeanIn v0.15.0, each already controlled at the base revision",
+            "the c5 same-loop pool contract completing rather than hanging under its outer timeout",
+            "no INTERNAL PANIC from PinnedCell in any of the six teardown checks"
+          ]
+        },
+        {
+          "item": "L9",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "The seven checks that regress against v0.14.0, the same-loop pool contract and the six that panic in the pinned-cell teardown, are green against the pinned LeanIn line.",
+          "to": "The seven checks that regress against v0.14.0, the same-loop pool contract and the six that panic in the pinned-cell teardown, are green with the adapters pinned to LeanIn v0.15.0."
         }
       ]
     }
@@ -502,8 +531,8 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
     },
     {
       "id": "L9",
-      "title": "Restore the pinned-route battery against LeanIn 0.14",
-      "outcome": "The seven checks that regress against v0.14.0, the same-loop pool contract and the six that panic in the pinned-cell teardown, are green against the pinned LeanIn line.",
+      "title": "Restore the pinned-route battery on LeanIn 0.15",
+      "outcome": "The seven checks that regress against v0.14.0, the same-loop pool contract and the six that panic in the pinned-cell teardown, are green with the adapters pinned to LeanIn v0.15.0.",
       "dependsOn": [
         "L5"
       ],
@@ -517,7 +546,7 @@ package checks recorded in `AGENTS.md` are that item's evidence rather than the 
       "workflow": "build-first",
       "branch": "wi/l9-pinned-route-battery",
       "evidence": [
-        "c5, c6, c7, c9, w2-upgrade-contract, sse-websocket-interleaving-contract and c12 green against the pinned LeanIn line, each already controlled at the base revision",
+        "c5, c6, c7, c9, w2-upgrade-contract, sse-websocket-interleaving-contract and c12 green against LeanIn v0.15.0, each already controlled at the base revision",
         "the c5 same-loop pool contract completing rather than hanging under its outer timeout",
         "no INTERNAL PANIC from PinnedCell in any of the six teardown checks"
       ],
