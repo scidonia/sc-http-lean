@@ -69,6 +69,17 @@ cancellation contract that an awaited mailbox operation currently lacks.
   where `select!`, `withDeadline` and the registry arm become substance instead of overhead.
 - The `async def` handler migration tier itself: the awaitability surface landed upstream in
   0.15/0.16; a roadmap wave adopts it wherever it beats the CPS seams in practice.
+- **A LeanIn 0.17 bump** retires the `tryPushPinnedRaw` adaptation for real: upstream #175
+  (0.17.0's "Executor wake hardening") runs the installed carrier wake on the accepted foreign
+  push — the wake our swap worked around — while `pushPinnedRaw` survives as the try-form with the
+  outcome discarded, so the bump is source-compatible (three `Pool.lean` call sites unchanged) and
+  the deliverable is the stale forcing note's rewrite plus a c5 re-run.
+- **A LeanIn 0.18 watch, not a dependency.** 0.18.0's outbound pinned story (`Runtime.connectPinned`,
+  leanin#179, landed; the stop-raced receive and pinned select, leanin#180) is the surface for a
+  *dispatched outbound* client — handler work on the connection's own lane. This repository has no
+  consumer in-tree for it: our client dials into the `Task.EAsync` world and drives the loop through
+  `withCarrierLoop` continuations, and its read-vs-stop race is already served by #156's cancelable
+  read. Revisit if a dispatched outbound client (h2 or NATS-style) enters a wave.
 
 ## Not in this roadmap
 
