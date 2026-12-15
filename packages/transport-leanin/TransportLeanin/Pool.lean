@@ -340,9 +340,13 @@ private def guard (call : SharedCall β) (item : LeanIn.Task.Item) : LeanIn.Task
       unless ← BaseIO.toIO (LeanIn.Task.Cancel.isSet call.cancel) do
         try item.act worker catch error => call.fail error }
 
-/- The context a dispatched call's steps run under. Every scheduling route ignores its supplied firing index
+/-- The context a dispatched call's steps run under. Every scheduling route ignores its supplied firing index
 and pins guarded items to worker 0, including local resumes, shared deliveries and owner wakes. No item can
-be stolen onto another executor worker. -/
+be stolen onto another executor worker. The context names the lane its items really fire on — worker 0's
+settlement capability and the runtime's worker-identity lookup — so a connection-level settlement on the
+ordinary client (a send or close that parks on the connection's carrier loop) resolves against that lane
+instead of being refused for want of a capability. The pinned client reads none of it: its carrier operations
+ride the pinned cell, and its owner identity is recorded by the connect that opened it. -/
 private def context {cap : Nat} (call : SharedCall β) (executor : LeanIn.Runtime.Executor cap) :
     LeanIn.Task.Ctx :=
   LeanIn.Task.Ctx.at call.cancel
@@ -353,6 +357,11 @@ private def context {cap : Nat} (call : SharedCall β) (executor : LeanIn.Runtim
     (fun _ item => LeanIn.Sched.Executor.tryPushPinnedRaw executor 0
       (LeanIn.Task.Item.sendable (call.guard item)).val)
     (LeanIn.Sched.Executor.ownerToken executor) {} 0
+    (ownerStop := some
+      (LeanIn.Sched.Executor.ownerStop executor
+        (LeanIn.Sched.Executor.workerId executor 0)))
+    (ownerIdentities := LeanIn.Runtime.ownerIdentities executor)
+
 /-- The root item of a dispatched call: run the program's first step under the worker-0 context, publish its
 value when the program finishes, and carry the call's token so `fireWith` skips it after a failure. -/
 private def root {cap : Nat} (call : SharedCall β) (executor : LeanIn.Runtime.Executor cap)
