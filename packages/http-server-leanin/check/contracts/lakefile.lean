@@ -5,7 +5,7 @@ open Lake DSL
 The `http-server-leanin` contract checks: native executables of their own Lake package inside
 `check/contracts/`.
 
-A contract executable links the LeanIn and `sc_tls` native archives, because LeanIn 0.14 module
+A contract executable links the LeanIn and `sc_tls` native archives, because LeanIn 0.15 module
 files carry `@[extern]` opaques whose native implementation is compiled into their extern
 archives. The outer package's default `lake build` does not build these targets, and the
 contracts require the outer package, the shared `http` package and `transport-leanin` by path so
@@ -27,8 +27,8 @@ require «http» from "../../../.."
 /-- The LeanIn HTTP adapter, carried into the closure for the package's route checks. -/
 require «transport-leanin» from "../../../transport-leanin"
 
-/-- LeanIn, pinned to the same v0.14.0 release tag as the outer package. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.14.0"
+/-- LeanIn, pinned to the same v0.15.0 release tag as the outer package. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.15.0"
 
 /-- The C1 mailbox contract: a package consumer offers gated, queued, withheld and repeated jobs
 to the bounded mailbox and observes the named construction refusals. It is not a default target
