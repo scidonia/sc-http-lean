@@ -710,8 +710,8 @@ its own manifest inherits the adapters' resolved pins.
 
   LeanIn `v0.18.0` adds `LeanIn.Net.BufReader.recvUntil` for delimiter-delimited reads
   (`docs/releases/0.18.0.md`, section "`recvUntil`: delimiter-delimited reads (#184)"),
-  `Runtime.Net.connectPinned` for pinned outbound connect (section "Outbound pinned story
-  (#179)"), and `Runtime.Net.race2` for the stop-raced receive and two-arm race (section
+  `Runtime.connectPinned` for pinned outbound connect (section "Outbound pinned story
+  (#179)"), and `Runtime.Pinned.race2` for the pinned two-arm race (section
   "Stop-raced receive and the pinned two-arm race (#180)"). This repository deliberately does
   not adopt any of them: no call site changes, and nothing outside the existing surfaces is
   used. This note records the upstream additions and claims no behavior change for this
