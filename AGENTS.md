@@ -135,8 +135,9 @@ zero.
   a stated reason, and the check for those invariants rejects every other axiom, including
   `sorryAx`.
 - The caller supplies the executor, its own handler context, the carrier count, and the address to
-  `serve`, `serveUpgrade` and `serveDispatched`. LeanIn's group binds the listener, starts one
-  dedicated worker per carrier, and delivers every accepted connection as a `PinnedConn`.
+  `serve`, `serveUpgrade`, `serveDispatched` and `serveH2`. LeanIn's group binds the listener,
+  starts one dedicated worker per carrier, and delivers every accepted connection as a
+  `PinnedConn`.
   Connection teardown stays on that owner lane: the routes issue no foreign close or cancel and no
   per-write abort, and each Pinned connection closes on its own owner when its body or handover
   returns. On `serve` and `serveUpgrade`, and on `serveDispatched`'s inline selection, LeanIn stops
@@ -166,6 +167,36 @@ zero.
   `none` admits every accepted connection. `DispatchRequest.lane?` and `BufferedRequest.lane?`
   carry the serving lane's `PinnedConn.acceptedLoopId?` identity, constant across a keep-alive
   session.
+- `serveH2` serves h2c HTTP/2 over the same pinned group-carrier entrypoint: the caller supplies
+  the executor, its own handler context, the carrier count, the address, an `H2Handler` and the
+  required `onFailure : H2Failure → IO Unit`, with `H2Options.serverSettings`, `count?`,
+  `forceHandoff` and `announce` as the route's controls and no admission bound. One accepted
+  `PinnedConn` owns the protocol on its owner lane: it answers the 24-octet client connection
+  preface and initial SETTINGS with the server's SETTINGS and the SETTINGS acknowledgement, reads
+  frames in wire order through the pure `Http.H2.Server` core, and writes every frame the core
+  emits (only the owner writes). Each request stream's handler work is offered to that stream's own
+  bounded mailbox with one receiving computation as an `H2WorkItem` implementing
+  `Dispatch.MailboxJob` in `HttpServerLeanin/H2.lean` (leaving `Dispatch.lean` unchanged); the
+  owner offers with `trySend` only and never parks on a mailbox, so a stalled worker withholds
+  that stream's receive credit instead — no `WINDOW_UPDATE` is written until the handler consumes
+  the body bytes, while sibling streams complete. Request body pieces carry the core's cumulative
+  stream offsets and the body cursor asserts contiguity; handler computations run as cooperative
+  async work on the executor, while a response body source's `openReader` and every `next` pull
+  run on `servePinned`'s blocking pool. A peer `RST_STREAM` drains and closes that stream's
+  mailbox so no queued work starts and a body cursor reports the reset instead of a queued piece.
+- `serveH2`'s failure policy: a handler or response-policy failure before any response byte is
+  stream-local — the route writes `RST_STREAM` INTERNAL_ERROR for that stream, writes no response
+  bytes for it, retires it with its withheld connection credit returned, and keeps serving its
+  other streams. A body-source failure after the response head has started is connection-level,
+  not stream-local, and joins a malformed or oversized header block, a flow-control or frame
+  refusal, and any other connection-inconsistent event: the route writes a GOAWAY carrying the
+  failure's mapped RFC 9113 error code before closing, applies `failAll` so each active stream's
+  mailbox is closed and drained with its reset flag set, closes the event channel, and writes no
+  frame after the GOAWAY. Every failure reaches the required `onFailure` callback:
+  `H2Failure.stream streamId detail` for a stream-local failure and for each active stream's
+  `failAll` outcome, and one `H2Failure.connection detail` for the connection-level failure. The
+  callback fires on every connection end — a transport-closed row plus one row per active stream
+  on a normal disconnect — so callers do not treat disconnect noise as faults.
 - The loop, executor, context, and client pool stay inside the `withCarrierLoop` continuation
   that `serveShared`, `StdHandler` and `Compat` use; `StdHandler` and `Compat` also take the
   listener the caller binds there. `ServerContext.create` builds the one pool over exactly that
@@ -175,8 +206,8 @@ zero.
   `Runtime.runOn` keeps LeanIn's shared root placement, so no caller-thread affinity is promised
   for the continuation a pool operation resumes on. A `serveShared` handler opens no nested
   `Runtime.withCarrierLoop`, and no pool is shared across loops. The pinned `serve`,
-  `serveUpgrade` and `serveDispatched` routes take the caller's own handler context rather than
-  `ServerContext`, so no owner-pinned client pool is exposed to a pinned handler.
+  `serveUpgrade`, `serveDispatched` and `serveH2` routes take the caller's own handler context
+  rather than `ServerContext`, so no owner-pinned client pool is exposed to a pinned handler.
 
 ## Checks
 
@@ -258,14 +289,15 @@ Run every command through the flake from the repository root.
   loop, `c5` the same-loop handler call through the context's pool, `c6` live request and response bodies, `c7` keep-alive
   and explicit close, `c8` malformed request framing, `c9` the request limits, `c10` the
   `StdHandler` route, `c11` the buffered `Compat` route, and `c12` the event stream. The C2
-  pinned-upgrade contract covers the pinned `serveUpgrade` handover, and the W2 and
-  SSE/WebSocket interleaving contracts cover its refusal and interleaving behavior. The
-  import-closure check verifies that no package library or check module reaches a `LeanIn.Http`
-  module; it resolves every check module with `Lean.importModules`, so it runs after every other
-  check target is built, and the block above builds `c12`'s check module for it without running
-  it. The `c12` event-stream check then runs on its own under an outer `timeout`, because
-  its own ten-second watchdog releases the gated producer and the guard ends a route that stalls
-  outside that watchdog:
+  pinned-upgrade contract covers the pinned `serveUpgrade` handover; the W2 contract covers its
+  refusal paths, bare-101 behavior, and the alternate-route exclusion pins naming
+  `serveDispatched`; and the SSE/WebSocket interleaving contract covers its interleaving
+  behavior. The import-closure check verifies that no package library or check module reaches a
+  `LeanIn.Http` module; it resolves every check module with `Lean.importModules`, so it runs
+  after every other check target is built, and the block above builds `c12`'s check module for it
+  without running it. The `c12` event-stream check then runs on its own under an outer `timeout`,
+  because its own ten-second watchdog releases the gated producer and the guard ends a route that
+  stalls outside that watchdog:
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/http-server-leanin &&
@@ -302,6 +334,55 @@ Run every command through the flake from the repository root.
   body cursor to `.end` and the client reads exactly the posted bytes back, and on two carriers
   each of four sequential connections keeps its own constant `lane?` across its two requests,
   with the identities across connections printed rather than pinned. The `c3-mailbox-dispatch-contract` covers the dispatched route's mailbox selection: a gated handler does not occupy the connection's lane, a capacity-1 mailbox withholds queued and further connections until the gate releases and runs them in drain order, two requests share one keep-alive connection with no `Connection: close` and record some and equal `lane?` identities, and a failing handler computation closes only its own connection with no response byte, calls `onHandlerFailure` once, and leaves the route serving. The command runs under an outer timeout because a stalled drain must not hang the check. The `c4-admission-contract` covers the dispatched route's accept-boundary admission bound: under `admission? = some 1` a connection beyond the bound is refused with an empty read-to-end and no handler start while the admitted connection completes, the bound is occupancy rather than cumulative so a further connection is admitted after the first session ends with the refusal in between consuming nothing, and the default `admission? = none` admits two concurrent gated handlers that both complete after their gates release.
+- `http-server-leanin` HTTP/2 contracts. The pure server-core contract and the five route contracts
+  run from the package directory as outer-package executables; the pure contract binds no listener
+  and links no native library, while each route contract binds a loopback `127.0.0.1` listener and
+  drives `serveH2` with a check-owned raw HTTP/2 client built on the public codec. No external
+  network, peer process, model, clock, or fixture file is involved; gated cases run under an outer
+  `timeout`.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-server-leanin &&
+    lake build http-server-leanin-h2-server-core-contract &&
+    lake exe http-server-leanin-h2-server-core-contract &&
+    lake build http-server-leanin-h2-preface-contract &&
+    lake exe http-server-leanin-h2-preface-contract &&
+    lake build http-server-leanin-h2-credit-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-h2-credit-contract &&
+    lake build http-server-leanin-h2-reset-drain-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-h2-reset-drain-contract &&
+    lake build http-server-leanin-h2-body-order-contract &&
+    lake exe http-server-leanin-h2-body-order-contract &&
+    lake build http-server-leanin-h2-failure-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-h2-failure-contract'
+  ```
+  The `h2-server-core-contract` covers the pure `Http.H2.Server` entry points over values with no
+  doubles: the handshake answer and typed preface/SETTINGS refusals, each request-head rule and
+  fragmented/trailers outcome, DATA offset contiguity with `WINDOW_UPDATE` withheld until
+  `bodyConsumed` releases the exact consumed octets plus padding, connection-level flow-control
+  refusal with once-only `failAll` outcomes, and response DATA under the peer's send windows with
+  `END_STREAM` on the final frame. The five route contracts share the check-owned raw-HTTP/2
+  loopback client and check-owned handler register, gates and callback register; their only doubles
+  are scripted handlers, in-process gates and that register. The `h2-preface-contract` covers the
+  preface answer and two requests framed on distinct streams: the server's SETTINGS and SETTINGS
+  ACK, exact per-stream request heads, both responses, and a third request on the still-serving
+  connection. The `h2-credit-contract` covers receive-credit withholding under a gated stream
+  worker: no frame or stream `WINDOW_UPDATE` for the gated stream while the gate holds, a sibling
+  completing, and after release the stream increments totalling the constructed wire payload
+  including padding with the handler receiving the exact application octets. The
+  `h2-reset-drain-contract` covers a reset stream's mailbox draining: no queued work starts for
+  the reset stream, its first post-reset body observation is the reset error rather than a queued
+  piece, no late frame is written for it, and a sibling completes. The `h2-body-order-contract`
+  covers offset-contiguous body delivery from fragmented padded and unpadded DATA frames equal to
+  the sent octets, a byte-identical one-frame control, and the `.trailers` variant. The
+  `h2-failure-contract` covers the route's typed failure policy: a pre-response handler failure
+  writes `RST_STREAM(INTERNAL_ERROR)` and no response bytes with one stream-scoped callback while
+  siblings and a third request keep serving; a flow-control-violating DATA frame and an oversized
+  header block each write a GOAWAY carrying the mapped RFC 9113 error code before closing with one
+  connection-scoped callback and one stream-scoped row per active stream's `failAll` outcome; and
+  under a full mailbox a gated handler receives every body piece at contiguous offsets and the
+  trailers block while a sibling completes. The credit, reset-drain and failure commands run under
+  the outer `timeout`; a hang is that case's failure.
 - `transport-std` base and runtime checks. The runtime check compiles the pinned TLS peer on
   loopback and generates temporary localhost certificates, so `cc` and `openssl` must be on
   `PATH`; it uses no public network. It also drives TLS 1.3 post-handshake authentication
@@ -545,9 +626,10 @@ its own manifest inherits the adapters' resolved pins.
   `Conn.servePinned`, `Conn.rehome`, Unix-domain and pipe endpoints, and a timer-wheel wake fix.
   The server package's `Std.Http` compatibility routes carry a package-local compatibility driver
   on those runtime and transport APIs with the pinned v0.9.2 request parsing, framing, and raw
-  response encoding, and import no `LeanIn.Http` module; the package's four core routes (`serve`,
-  `serveUpgrade`, `serveShared` and `serveDispatched`) keep using the shared `Http` parser,
-  framing, and encoder.
+  response encoding, and import no `LeanIn.Http` module; the package's four core HTTP/1.1 routes
+  (`serve`, `serveUpgrade`, `serveShared` and `serveDispatched`) keep using the shared `Http`
+  parser, framing, and encoder, and `serveH2` serves h2c HTTP/2 over the pure `Http.H2.Server`
+  connection core.
 
 ### LeanIn 0.10 follow-ups
 

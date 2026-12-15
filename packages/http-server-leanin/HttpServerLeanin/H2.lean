@@ -1105,9 +1105,10 @@ worker's stream withholds its receive credit instead of parking the owner. Reque
 carry the core's cumulative stream offsets and the body cursor asserts contiguity. A response body
 source's IO work runs on the route's blocking pool.
 
-Failure policy: a handler or response-policy failure before any response byte, and any
-stream-local body failure, resets only that stream with `RST_STREAM(INTERNAL_ERROR)` and writes no
-response bytes for it; the connection keeps serving its other streams. A failure after a response
+Failure policy: a handler or response-policy failure before any response byte is stream-local: it
+resets only that stream with `RST_STREAM(INTERNAL_ERROR)` and writes no response bytes for it
+while the connection keeps serving its other streams, whereas a body-source failure after the
+response head has started is connection-level, not stream-local. A failure after a response
 byte was produced, a malformed or oversized header block, a flow-control or frame refusal, or any
 other connection-inconsistent event ends the connection: the route writes a GOAWAY carrying the
 failure's mapped RFC 9113 error code before closing, applies `failAll` so each active stream's
