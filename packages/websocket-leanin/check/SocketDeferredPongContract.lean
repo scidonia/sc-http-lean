@@ -1,6 +1,6 @@
 /-
-  C6: a pong that could not be written before a spent receive budget stays recorded and the next
-  receive resumes that send before delivering new bytes.
+  C6: a pong that could not be written before a spent receive budget or a set stop stays
+  recorded and the next receive resumes that send before delivering new bytes.
 
   Actor: the `websocket-leanin` check, as a caller of the public receive route (`receiveWith?`,
   then `receive?`) over a client built through `WebSocketLeanin.InternalTesting.clientFromTakeover`.
@@ -13,10 +13,14 @@
   `ByteArray` to an `IO.Ref (List ByteArray)` log and returning success — whose initial pending
   bytes carry a server ping frame with payload `probe` followed by a text frame `after`. The clock
   is a harness clock at a fixed virtual instant, and the spent budget is a zero-length relative
-  deadline (`some 0`), so `remaining?` floors the remainder to `none` at every measurement.
+  deadline (`some 0`), so `remaining?` floors the remainder to `none` at every measurement. The
+  stop-side scenario uses the same harness and prefetch with the receive's stop token set in
+  advance and no relative deadline.
 
   When: `receiveWith?` with a zero-length `readDeadline`, then a retry: an unbounded `receive?`
-  in the resumption scenario, and a second zero-length `receiveWith?` in the spent-retry scenario.
+  in the resumption scenario, and a second zero-length `receiveWith?` in the spent-retry scenario;
+  and, in the stop-side scenario, `receiveWith?` with a pre-set stop and an unset deadline, then a
+  later `receive?` with fresh unset controls.
 
   Then:
     * the first receive throws the typed transport deadline
@@ -25,10 +29,14 @@
       exactly one pong frame with the ping's payload `probe` — the ping is not answered twice;
     * a retry whose budget is also spent rethrows the typed transport deadline with the write log
       unchanged, and the pong stays recorded: a later unbounded receive delivers `.text "after"`
-      and writes exactly one pong with payload `probe`.
+      and writes exactly one pong with payload `probe`;
+    * a receive with a pre-set stop throws exactly the typed cancellation
+      `.transport (.protocolFailed .cancelled)` and its write log is pong-free at that moment,
+      and a later `receive?` with fresh unset controls resumes the pong before delivering
+      `.text "after"`: exactly one pong frame with payload `probe` in the log, no double answer.
 
-  Why: an incoming ping whose pong cannot be written before the receive's budget expires must not
-  be forgotten when the caller retries the receive.
+  Why: an incoming ping whose pong cannot be written before the receive's budget expires or its
+  stop is set must not be forgotten when the caller retries the receive.
 
   Run from the package directory after building the library:
     lake build WebSocketLeanin
@@ -106,6 +114,16 @@ def checkText (label : String) (expected : String) (outcome : Except Error (Opti
         pure false
   | _ => do
       reportFailure label s!"expected text {reprStr expected}, got {describeOutcome outcome}"
+      pure false
+
+def checkCancellation (label : String) (outcome : Except Error (Option Message)) : IO Bool :=
+  match outcome with
+  | .error (.transport (.protocolFailed .cancelled)) => do
+      IO.println s!"PASS {label}"
+      pure true
+  | _ => do
+      reportFailure label
+        s!"expected the typed transport cancellation, got {describeOutcome outcome}"
       pure false
 
 /-! ## Scripted carrier -/
@@ -215,6 +233,18 @@ def spentControls : IO ReceiveControls := do
   let stop ← neverSetStop
   pure { stop := stop, readDeadline := some (Std.Time.Millisecond.Offset.ofNat 0) }
 
+/-- A receive stop token that is already set. -/
+def preSetStop : IO (LeanIn.Task.Task Unit) := do
+  let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let token ← LeanIn.Task.Cancel.new
+  BaseIO.toIO (LeanIn.Task.Cancel.set token)
+  pure { cell, token }
+
+/-- A receive whose stop token is already set and whose relative deadline is absent. -/
+def stoppedControls : IO ReceiveControls := do
+  let stop ← preSetStop
+  pure { stop := stop, readDeadline := none }
+
 /-! ## Write-log observation -/
 
 def decodeLoggedFrames (entries : List ByteArray) : Except String (List Http.WebSocket.Frame) := do
@@ -318,6 +348,27 @@ def runSpentRetry (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO 
       let logOk ← checkLog "spent retry: after the later receive" log 1
       pure (firstOk && retryOk && unchangedOk && afterOk && logOk)
 
+/-- The stop-side scenario: a pre-set stop throws the typed cancellation with a pong-free write
+log, and a later unbounded receive with fresh unset controls resumes the pong before delivering
+the following text with exactly one pong carrying the ping's payload. -/
+def runStoppedPong (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor) : IO Bool := do
+  match ← makeClient lp e with
+  | .error message => do
+      reportFailure "stopped pong: the scripted client is built" message
+      pure false
+  | .ok (client, log) => do
+      let controls ← stoppedControls
+      let first ← runEA lp e (receiveWith? client controls)
+      let cancelOk ←
+        checkCancellation "stopped pong: a set stop throws the typed transport cancellation" first
+      let logOk ← checkLog "stopped pong" log 0
+      let after ← runEA lp e (receive? client)
+      let afterOk ←
+        checkText "stopped pong: a later receive with fresh controls delivers the text" "after"
+          after
+      let resumedLogOk ← checkLog "stopped pong: after the later receive" log 1
+      pure (cancelOk && logOk && afterOk && resumedLogOk)
+
 end SocketDeferredPongContract
 
 open SocketDeferredPongContract
@@ -326,8 +377,9 @@ def main : IO UInt32 := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let resumption ← LeanIn.Runtime.withCarrierLoop fun lp => runResumption lp executor
   let spentRetry ← LeanIn.Runtime.withCarrierLoop fun lp => runSpentRetry lp executor
+  let stoppedPong ← LeanIn.Runtime.withCarrierLoop fun lp => runStoppedPong lp executor
   LeanIn.Runtime.Io.stop
-  if resumption && spentRetry then do
+  if resumption && spentRetry && stoppedPong then do
     IO.println "SocketDeferredPong contract: all assertions passed"
     pure 0
   else do

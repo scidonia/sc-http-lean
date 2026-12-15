@@ -312,6 +312,14 @@ client. -/
 private def receiveScoped (controls : Option ReceiveControls) (error : Error) : Bool :=
   controls.isSome && (error.isCancelled || error.isDeadlineExpired)
 
+/-- Whether the caller's stop token for this receive is set. The captured-controls route has no
+caller controls, so it is never stopped here. -/
+private def stopRequested (controls : Option ReceiveControls) : EA Bool :=
+  match controls with
+  | none => pure false
+  | some controls =>
+      liftIO (BaseIO.toIO (LeanIn.Task.Cancel.isSet controls.stop.token))
+
 mutual
 
 /-- Read one complete frame's worth of input, or return the message it completes.
@@ -323,10 +331,13 @@ path.
 The budget is measured before any buffered input is handled, so a prefetched frame — a ping to
 answer, a fragment in progress, or a message already complete — cannot be delivered after the
 receive's budget has passed. A buffered ping is measured again before its pong is written and
-again immediately after it, before the next read. When input must come from the carrier, the read
-measures what is left of the budget immediately before it starts, so no processing between reads
-is granted to the next read. A frame that is handled has the budget measured again before a
-completed message is returned.
+again immediately after it, before the next read. On the caller-controlled route, a pong write —
+a buffered ping's or the deferred pong resumed at the top of the pump — is gated on the receive's
+controls being alive: a spent budget is the typed deadline and a set stop is the typed
+cancellation, both leaving the payload recorded and the client usable. When input must come from
+the carrier, the read measures what is left of the budget immediately before it starts, so no
+processing between reads is granted to the next read. A frame that is handled has the budget
+measured again before a completed message is returned.
 
 The leading header is validated first and the announced data length and fragment count are
 measured against what the message still allows — the configured message bound and frame count for
@@ -341,6 +352,8 @@ private partial def pump (client : Client) (controls : Option ReceiveControls)
   match state.deferredPong with
   | some payload => do
       ensureWithinBudget client budget
+      if ← stopRequested controls then
+        throw (.transport (.protocolFailed .cancelled))
       sendFrame client { fin := true, opcode := .pong, payload := payload }
       liftIO (clearDeferredPong client)
   | none => pure ()
@@ -429,6 +442,9 @@ private partial def handleFrame (client : Client) (state : State)
             liftIO (recordDeferredPong client frame.payload)
             throw error
         | _ => throw error
+      if ← stopRequested controls then do
+        liftIO (recordDeferredPong client frame.payload)
+        throw (.transport (.protocolFailed .cancelled))
       sendFrame client { fin := true, opcode := .pong, payload := frame.payload }
       ensureWithinBudget client budget
       pump client controls budget
