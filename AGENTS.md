@@ -270,7 +270,9 @@ Run every command through the flake from the repository root.
     lake build http-server-leanin-c2-dispatch-inline-contract &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-c2-dispatch-inline-contract &&
     lake build http-server-leanin-c3-mailbox-dispatch-contract &&
-    timeout --kill-after=1s 40s lake exe http-server-leanin-c3-mailbox-dispatch-contract'
+    timeout --kill-after=1s 40s lake exe http-server-leanin-c3-mailbox-dispatch-contract &&
+    lake build http-server-leanin-c4-admission-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-c4-admission-contract'
   ```
   The `c1-mailbox-contract` covers the bounded dispatch mailbox: a gated admitted job holds the
   mailbox, a queued offer is admitted while a further offer is withheld without starting its
@@ -284,7 +286,7 @@ Run every command through the flake from the repository root.
   persistence sequence with no `Connection: close` on reuse, the handler pulls the live request
   body cursor to `.end` and the client reads exactly the posted bytes back, and on two carriers
   each of four sequential connections keeps its own constant `lane?` across its two requests,
-  with the identities across connections printed rather than pinned. The `c3-mailbox-dispatch-contract` covers the dispatched route's mailbox selection: a gated handler does not occupy the connection's lane, a capacity-1 mailbox withholds queued and further connections until the gate releases and runs them in drain order, two requests share one keep-alive connection with no `Connection: close`, and a failing handler computation closes only its own connection with no response byte, calls `onHandlerFailure` once, and leaves the route serving. The command runs under an outer timeout because a stalled drain must not hang the check.
+  with the identities across connections printed rather than pinned. The `c3-mailbox-dispatch-contract` covers the dispatched route's mailbox selection: a gated handler does not occupy the connection's lane, a capacity-1 mailbox withholds queued and further connections until the gate releases and runs them in drain order, two requests share one keep-alive connection with no `Connection: close`, and a failing handler computation closes only its own connection with no response byte, calls `onHandlerFailure` once, and leaves the route serving. The command runs under an outer timeout because a stalled drain must not hang the check. The `c4-admission-contract` covers the dispatched route's accept-boundary admission bound: under `admission? = some 1` a connection beyond the bound is refused with an empty read-to-end and no handler start while the admitted connection completes, the bound is occupancy rather than cumulative so a further connection is admitted after the first session ends with the refusal in between consuming nothing, and the default `admission? = none` admits two concurrent gated handlers that both complete after their gates release.
 - `transport-std` base and runtime checks. The runtime check compiles the pinned TLS peer on
   loopback and generates temporary localhost certificates, so `cc` and `openssl` must be on
   `PATH`; it uses no public network. It also drives TLS 1.3 post-handshake authentication

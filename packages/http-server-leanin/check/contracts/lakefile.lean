@@ -55,3 +55,13 @@ lean_exe «http-server-leanin-c3-mailbox-dispatch-contract» where
   root := `C3MailboxDispatchContract
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The C4 admission contract: loopback exchanges through the dispatched route's accept-boundary
+admission bound observe a refused connection's empty read-to-end and zero handler starts under
+`admission? = some 1`, a later connection admitted after the first session ends with the refusal
+in between consuming nothing, and two concurrent gated handlers admitted under the default
+`admission? = none`. It is not a default target and links the same native libraries. -/
+lean_exe «http-server-leanin-c4-admission-contract» where
+  root := `C4AdmissionContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
