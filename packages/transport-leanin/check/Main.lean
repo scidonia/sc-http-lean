@@ -4355,6 +4355,331 @@ def runSharedPool (executable : String) : IO UInt32 := do
     "FAIL transport-leanin: the shared-pool case failed")
   pure result
 
+/-! ## The unpinned client route -/
+
+/-- One exchange over the public `connect` boundary with the selected client kind: connect, read
+`Connection.clientKind` by BEq on the accessor's own result, start the request on the carrier,
+drain the response to completion with status 200 and the peer's fixed body, and close. -/
+private def carrierKindExchange (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) (config : Config) (expected : ClientKind) (label : String) : IO Bool :=
+  withPeer executable "normal" none fun peer => do
+    let controls ← unscriptedControls e
+    let request := getRequest (plainUrl peer.port)
+    match ← runEA lp e (connect config request controls) with
+    | .error error => do
+        reportFailure s!"{label}: the carrier opens for the request's origin" (toString error)
+        pure false
+    | .ok connection => do
+        let kind ← checkEq s!"{label}: Connection.clientKind is the selected client kind"
+          expected (Connection.clientKind connection)
+        match ← runEA lp e (Connection.start connection request controls) with
+        | .error error => do
+            reportFailure s!"{label}: the exchange starts on the carrier" (toString error)
+            let _ ← runEA lp e (Connection.close connection)
+            pure false
+        | .ok (.error error) => do
+            reportFailure s!"{label}: the exchange starts on the carrier" (reprStr error)
+            let _ ← runEA lp e (Connection.close connection)
+            pure false
+        | .ok (.ok stream) => do
+            let status ← checkEq s!"{label}: the status is 200"
+              200 stream.response.status.code
+            let drained ← drain lp e stream #[]
+            let body ← checkEqBytes s!"{label}: the body arrives whole"
+              fixedBody (dataBytes drained.pieces)
+            let complete ← checkCompleted s!"{label}: the exchange completes" drained.outcome
+            let closed ←
+              match ← runEA lp e (Connection.close connection) with
+              | .ok (.ok ()) =>
+                  checkTrue s!"{label}: the carrier closes without an error" true
+              | other => do
+                  reportFailure s!"{label}: the carrier closes without an error" (reprStr other)
+                  pure false
+            pure (kind && status && body && complete && closed)
+
+/-- The carrier-kind observation binds the ordinary-client operand at the public `connect`
+boundary, with the default configuration's `.pinned` kind as the affirmative control in the same
+run. -/
+def checkUnpinnedCarrierKind (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool := do
+  let ordinaryConfig : Config := { exchangeConfig none with clientKind := .ordinary }
+  -- The pinned default runs first: its connect budget arms a live timer on the loop's wheel,
+  -- which must be retired before the ordinary route's caller-clock connect arms its harness one.
+  let pinned ← carrierKindExchange lp e executable (exchangeConfig none) .pinned
+    "pinned default carrier kind"
+  let ordinary ← carrierKindExchange lp e executable ordinaryConfig .ordinary
+    "unpinned carrier kind"
+  pure (ordinary && pinned)
+
+/-- An ordinary-client exchange through the public `sharedPooledPool` boundary from two
+non-carrier OS-thread callers, sequential on one reused carrier while both callers stay live on a
+release gate. Each caller's typed result answers its own path's peer row, and the owner lane's
+sweep closes the reused carrier through the ordinary client. -/
+def checkUnpinnedSharedPool (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool :=
+  withReportPeer executable "reuse-distinct-response" fun peer => do
+    let idleSince ← IO.mkRef (0 : Nat)
+    let ordinaryConfig : Config := { exchangeConfig none with clientKind := .ordinary }
+    -- One harness clock and never-set stop across every per-exchange Controls the pool asks for:
+    -- a carrier loop's wheel carries one clock identity for its lifetime.
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let stop ← neverSetStop
+    let controlsFactory : IO Controls := harnessControlsOf e hc stop none
+    let pool ← sharedPooledPool
+      { maxIdlePerOrigin := 1, idleTtlMs := 1000, now := idleSince.get }
+      ordinaryConfig e lp controlsFactory
+    let firstUrl : Url := { plainUrl peer.port with path := "/caller-a" }
+    let secondUrl : Url := { plainUrl peer.port with path := "/caller-b" }
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let firstDone ← (IO.Promise.new : IO (IO.Promise SharedSendResult))
+    let secondDone ← (IO.Promise.new : IO (IO.Promise SharedSendResult))
+    let firstTid ← (IO.Promise.new : IO (IO.Promise Nat))
+    let secondTid ← (IO.Promise.new : IO (IO.Promise Nat))
+    let release ← (IO.Promise.new : IO (IO.Promise Unit))
+    let window? ←
+      try
+        let firstThread ← IO.asTask
+          (sharedGatedForeignSend pool firstUrl firstTid firstDone release)
+          _root_.Task.Priority.dedicated
+        let firstOutcome : Except IO.Error SharedSendResult ←
+          try pure (.ok (← LeanIn.Runtime.runOn lp e
+              (LeanIn.Runtime.awaitPromiseE hooks firstDone)))
+          catch error => pure (.error error)
+        let secondThread ← IO.asTask
+          (sharedGatedForeignSend pool secondUrl secondTid secondDone release)
+          _root_.Task.Priority.dedicated
+        let secondOutcome : Except IO.Error SharedSendResult ←
+          try pure (.ok (← LeanIn.Runtime.runOn lp e
+              (LeanIn.Runtime.awaitPromiseE hooks secondDone)))
+          catch error => pure (.error error)
+        release.resolve ()
+        let firstJoin ← IO.wait firstThread
+        let secondJoin ← IO.wait secondThread
+        let firstTid? ← IO.wait (IO.Promise.result? firstTid)
+        let secondTid? ← IO.wait (IO.Promise.result? secondTid)
+        pure (some (firstOutcome, secondOutcome, firstJoin, secondJoin, firstTid?, secondTid?))
+      finally
+        release.resolve ()
+    match window? with
+    | none => do
+        reportFailure "unpinned shared pool: both callers' sends complete"
+          "a send path raised before both caller results were observed"
+        try peer.child.kill catch _ => pure ()
+        pure false
+    | some (firstOutcome, secondOutcome, firstJoin, secondJoin, firstTid?, secondTid?) => do
+        let tids ←
+          match firstTid?, secondTid? with
+          | some first, some second =>
+              checkThat "unpinned shared pool: the two callers run on distinct OS threads"
+                s!"the /caller-a caller ran on thread {first} and the /caller-b caller on thread {second}"
+                (first != second)
+          | _, _ => do
+              reportFailure "unpinned shared pool: the two callers run on distinct OS threads"
+                "a caller did not record the OS thread it ran on"
+              pure false
+        let laneOk ←
+          match firstOutcome, secondOutcome with
+          | .ok _, .ok _ =>
+              checkTrue "unpinned shared pool: the owner lane awaits both callers on worker 0" true
+          | .error error, _ => do
+              reportFailure "unpinned shared pool: the owner lane awaits both callers on worker 0"
+                s!"the /caller-a wait raised {toString error}"
+              pure false
+          | _, .error error => do
+              reportFailure "unpinned shared pool: the owner lane awaits both callers on worker 0"
+                s!"the /caller-b wait raised {toString error}"
+              pure false
+        match firstOutcome, secondOutcome with
+        | .ok firstResult, .ok secondResult => do
+            let responded ← checkThat
+              "unpinned shared pool: both non-carrier callers receive a response through sharedPooledPool"
+              s!"the /caller-a caller observed {describeSharedResult firstResult}; the /caller-b caller observed {describeSharedResult secondResult}"
+              (sharedSucceeded firstResult && sharedSucceeded secondResult)
+            if !responded then do
+              try peer.child.kill catch _ => pure ()
+              pure false
+            else do
+              let joins ←
+                match firstJoin, secondJoin with
+                | .ok (), .ok () => checkTrue "unpinned shared pool: both caller threads end" true
+                | _, _ => do
+                    reportFailure "unpinned shared pool: both caller threads end"
+                      s!"the first returned {describeSharedJoin firstJoin}; the second returned {describeSharedJoin secondJoin}"
+                    pure false
+              idleSince.set 2000
+              let closed ←
+                try
+                  Http.Session.Pool.sweep pool
+                  checkTrue "unpinned shared pool: the owner lane closes the reused carrier" true
+                catch error => do
+                  reportFailure "unpinned shared pool: the owner lane closes the reused carrier"
+                    (toString error)
+                  pure false
+              let (report, malformed, exitCode) ← finishReportPeer peer
+              let settled ← checkPeerReport "unpinned shared pool" report malformed exitCode
+                #[1] #[(1, 1), (1, 2)]
+              let bound ← checkSharedPathResults "unpinned shared pool caller"
+                #["/caller-a", "/caller-b"] #[firstResult, secondResult] report
+              pure (tids && laneOk && joins && closed && settled && bound)
+        | _, _ => do
+            reportFailure "unpinned shared pool: each caller resolves its typed result"
+              "a caller's waiter returned no typed result"
+            try peer.child.kill catch _ => pure ()
+            pure false
+
+/-- The unpinned pool route's absolute exchange deadline fails the buffered send as the engine's
+typed deadline on the owner lane, with an answering exchange under the same deadline configuration
+completing in the same run. -/
+def checkUnpinnedDeadline (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool := do
+  let ordinaryConfig : Config := { exchangeConfig none with clientKind := .ordinary }
+  -- One harness clock for both halves: a carrier loop's wheel carries one clock identity for its
+  -- lifetime. The control runs first so its clock reading is still the initial instant.
+  let hc ← LeanIn.Runtime.HarnessClock.new
+  let controlOk ← withPeer executable "normal" none fun peer => do
+    let idleSince ← IO.mkRef (0 : Nat)
+    let gate ← BoundGate.new
+    let stop ← neverSetStop
+    let controlsFactory : IO Controls :=
+      gatedAbsoluteControls e hc gate stop (Std.Time.Millisecond.Offset.ofNat 2000) 1000000000
+    let pool ← sharedPooledPool
+      { maxIdlePerOrigin := 1, idleTtlMs := 1000, now := idleSince.get }
+      ordinaryConfig e lp controlsFactory
+    let outcome ← sharedSendOutcome pool (plainUrl peer.port)
+    gate.finish
+    checkSharedResponse "unpinned deadline control" fixedBody outcome
+  let deadlineOk ← withPeer executable "hold" none fun peer => do
+    let idleSince ← IO.mkRef (0 : Nat)
+    let gate ← BoundGate.new
+    let stop ← neverSetStop
+    let controlsFactory : IO Controls :=
+      gatedAbsoluteControls e hc gate stop (Std.Time.Millisecond.Offset.ofNat 2000) 1000000000
+    let pool ← sharedPooledPool
+      { maxIdlePerOrigin := 1, idleTtlMs := 1000, now := idleSince.get }
+      ordinaryConfig e lp controlsFactory
+    let orchestrator ← IO.asTask (orchestrateTlsBound peer gate hc)
+      _root_.Task.Priority.dedicated
+    let outcome ←
+      try
+        sharedSendOutcome pool (plainUrl peer.port)
+      finally
+        gate.finish
+    peer.stop
+    let orchestration ← IO.wait orchestrator
+    let orchestrationOk ←
+      match orchestration with
+      | .ok () => pure true
+      | .error error => do
+          reportFailure "unpinned deadline: the clock orchestrator completes" (toString error)
+          pure false
+    match outcome with
+    | .ok (.error error) => do
+        let typed ← checkEq
+          "unpinned deadline: the pool send fails as the engine's typed deadline"
+          (.protocolFailed .deadlineExpired) error
+        pure (typed && orchestrationOk)
+    | .ok (.ok response) => do
+        reportFailure "unpinned deadline: the pool send fails as the engine's typed deadline"
+          s!"the pool send returned status {response.status.code}"
+        pure false
+    | .error error => do
+        reportFailure "unpinned deadline: the pool send fails as the engine's typed deadline"
+          s!"the call raised {toString error}"
+        pure false
+  pure (deadlineOk && controlOk)
+
+/-- The unpinned pool route's caller stop fails the buffered send as the engine's typed
+cancellation, distinct from a deadline, with a never-set stop control completing in the same run.
+The controls factory wraps one shared `Join`/`Cancel` stop token into each per-exchange `Controls`,
+and the check sets that token after the peer's `READY`. -/
+def checkUnpinnedCancellation (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool := do
+  let ordinaryConfig : Config := { exchangeConfig none with clientKind := .ordinary }
+  -- One harness clock for both halves: a carrier loop's wheel carries one clock identity for its
+  -- lifetime.
+  let hc ← LeanIn.Runtime.HarnessClock.new
+  let cancelledOk ← withPeer executable "stall" none fun peer => do
+    let idleSince ← IO.mkRef (0 : Nat)
+    let armed ← Armed.new
+    let stopCell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+    let stopToken ← LeanIn.Task.Cancel.new
+    let stop : LeanIn.Task.Task Unit := { cell := stopCell, token := stopToken }
+    let controlsFactory : IO Controls :=
+      harnessControls e hc armed stop (Std.Time.Millisecond.Offset.ofNat 5000)
+    let pool ← sharedPooledPool
+      { maxIdlePerOrigin := 1, idleTtlMs := 1000, now := idleSince.get }
+      ordinaryConfig e lp controlsFactory
+    let signal : IO Unit := do
+      stopToken.set
+      LeanIn.Task.Join.resolveFirst stopCell (LeanIn.Runtime.sharedPush e) ()
+    let orchestrator ← IO.asTask (orchestrate peer armed signal)
+      _root_.Task.Priority.dedicated
+    let outcome ←
+      try
+        sharedSendOutcome pool (plainUrl peer.port)
+      finally
+        armed.finish
+    peer.stop
+    let orchestration ← IO.wait orchestrator
+    let orchestrationOk ←
+      match orchestration with
+      | .ok () => pure true
+      | .error error => do
+          reportFailure "unpinned cancellation: the stop orchestrator completes" (toString error)
+          pure false
+    match outcome with
+    | .ok (.error error) => do
+        let typed ← checkEq
+          "unpinned cancellation: the pool send fails as the engine's typed cancellation"
+          (.protocolFailed .cancelled) error
+        pure (typed && orchestrationOk)
+    | .ok (.ok response) => do
+        reportFailure "unpinned cancellation: the pool send fails as the engine's typed cancellation"
+          s!"the pool send returned status {response.status.code}"
+        pure false
+    | .error error => do
+        reportFailure "unpinned cancellation: the pool send fails as the engine's typed cancellation"
+          s!"the call raised {toString error}"
+        pure false
+  let controlOk ← withPeer executable "normal" none fun peer => do
+    let idleSince ← IO.mkRef (0 : Nat)
+    let stop ← neverSetStop
+    let controlsFactory : IO Controls :=
+      harnessControlsOf e hc stop (some (Std.Time.Millisecond.Offset.ofNat 5000))
+    let pool ← sharedPooledPool
+      { maxIdlePerOrigin := 1, idleTtlMs := 1000, now := idleSince.get }
+      ordinaryConfig e lp controlsFactory
+    let outcome ← sharedSendOutcome pool (plainUrl peer.port)
+    checkSharedResponse "unpinned cancellation control" fixedBody outcome
+  pure (cancelledOk && controlOk)
+
+/-- Run only the unpinned-route cases against the package-local loopback peer, so the focused
+mode measures those cases and nothing else. The shared-pool case needs no registered second
+worker, so one worker is enough for all four cases. -/
+def runUnpinnedCases (executable : String) : IO UInt32 := do
+  let result ←
+    try
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let mut ok := true
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp =>
+        checkUnpinnedCarrierKind lp e executable) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp =>
+        checkUnpinnedSharedPool lp e executable) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp =>
+        checkUnpinnedDeadline lp e executable) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp =>
+        checkUnpinnedCancellation lp e executable) && ok
+      pure (if ok then 0 else 1)
+    catch error => do
+      IO.println s!"FAIL unpinned route: {error}"
+      pure 1
+  LeanIn.Runtime.Io.stop
+  IO.println (if result == 0 then
+    "PASS transport-leanin: the unpinned-route cases passed"
+  else
+    "FAIL transport-leanin: the unpinned-route cases failed")
+  pure result
+
 /-! ## Entry point -/
 
 def credentialsPresent (certsDir : String) : IO Bool := do
@@ -4416,6 +4741,10 @@ def runCases (executable certsDir : String) (strictPeer? : Option String) : IO U
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkSubMillisecondDeadlineBody lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkExpiredDeadlineRefusesConnect lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkExpiredDeadlineRefusesExchange lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkUnpinnedCarrierKind lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkUnpinnedSharedPool lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkUnpinnedDeadline lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkUnpinnedCancellation lp e executable) && ok
     if ← credentialsPresent certsDir then do
       ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsVerified lp e executable certsDir) && ok
       ok := (← checkTlsPrefixDrainControl executable certsDir) && ok
@@ -4732,6 +5061,11 @@ def run (args : List String) : IO UInt32 := do
   | ["--run-shared-pool"] => do
     IO.println
       "FAIL shared pool: pass the loopback peer executable after --run-shared-pool"
+    pure 1
+  | ["--run-unpinned", executable] => runUnpinnedCases executable
+  | ["--run-unpinned"] => do
+    IO.println
+      "FAIL unpinned route: pass the loopback peer executable after --run-unpinned"
     pure 1
   | _ => runArtifacts args
 

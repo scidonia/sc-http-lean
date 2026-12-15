@@ -1,15 +1,18 @@
 # transport-leanin
 
 The HTTP/1.1 adapter over LeanIn's TCP carrier and the shared TLS session. One exchange runs over
-one `LeanIn.Net.Tcp.PinnedClient`; the pure `Http.Engine` decides every wire outcome, and an `https`
-exchange drives a `Tls.Session` over that same carrier.
+one TCP client — the owner-affine `LeanIn.Net.Tcp.PinnedClient` by default, or the ordinary
+`LeanIn.Net.Tcp.Client` selected with `Config.clientKind := .ordinary`; the pure `Http.Engine`
+decides every wire outcome, and an `https` exchange drives a `Tls.Session` over that same carrier.
 
 The exchange's carrier seam is built from a `Transport` record: one cancelable bounded read, one
-send-all write, and one release, with the pinned client's own outcome shapes. Every stop and
+send-all write, and one release, with the TCP clients' own outcome shapes. Every stop and
 absolute-deadline classification stays in the seam above the record, so a carrier observation
 reaches the engine through the same mapping whichever record supplies it. For `http` and `https`
-the record is built from the pinned client, whose release reaches `closePinned`, the package's one
-pinned teardown, and the TLS session runs over the same record. The module also exposes
+the record is built from the selected client: `tcpTransport` builds it from the default pinned
+client, whose release reaches `closePinned`, the package's one pinned teardown, and
+`tcpTransportUnpinned` builds it from the ordinary `LeanIn.Net.Tcp.Client`, whose release is not
+owner-lane. The TLS session runs over the same record either way. The module also exposes
 `InternalTesting.connectionWithTransport`, a public test-only constructor that builds a
 `Connection` over a supplied record, so a check can complete an exchange over an in-memory carrier
 that is not a pinned TCP client.
@@ -44,7 +47,7 @@ socket and feeds the session, which performs no transport I/O of its own.
 | `Stream.response : Http.StreamResponse` | The final head, available before any body byte. |
 | `Stream.read? : Stream → Task.EAsync Error (Option Http.StreamPiece)` | Pull one body chunk or the trailer section; `none` after completion. |
 | `Stream.close : Stream → Task.EAsync Error Unit` | Release the carrier early. Idempotent. |
-| `Config` | The engine's `Limits`, TLS read size and connect timeout (capped by `Controls.deadlineAt`), CA trust anchor (`caFile`), optional paired client certificate/key (`tlsClientCertFile`/`tlsClientKeyFile`, both `none` by default), and ALPN offer. |
+| `Config` | The engine's `Limits`, TLS read size and connect timeout (capped by `Controls.deadlineAt`), the carrier's `clientKind` (`.pinned` by default, or `.ordinary` for the ordinary `LeanIn.Net.Tcp.Client`), CA trust anchor (`caFile`), optional paired client certificate/key (`tlsClientCertFile`/`tlsClientKeyFile`, both `none` by default), and ALPN offer. |
 | `Controls` | The caller's runtime `hooks` and `clock`, its stop token, the relative `readDeadline` bound for each carrier read, and the absolute `deadlineAt` instant, in nanoseconds on `clock.now`, for the whole exchange. `Controls.withoutStop hooks clock` makes a never-set token with neither bound. |
 | `Error` | URL/scheme refusals, resolve/connect/send/receive failures, a typed `Tls.Error`, an unsupported negotiated ALPN, an invalid TLS read geometry, the engine's typed `Failure`, and cleanup failure. A connect refused because the absolute deadline had already passed is `.connectFailed`; an expired TLS handshake or response read is `.protocolFailed .deadlineExpired`. |
 
@@ -106,8 +109,9 @@ discarded and not written. The response body and trailers continue
 in engine order; after completion, one later pull reports the typed `.sendFailed`, then later pulls
 return `none`.
 
-Every carrier read runs on the caller's `Controls.hooks` and `Controls.clock` through
-`LeanIn.Net.Tcp.PinnedClient.recv?`, which reads at most 65536 bytes per call. Its bound is the caller's relative
+Every carrier read runs on the caller's `Controls.hooks` and `Controls.clock` through the selected
+client's `recv?` (`LeanIn.Net.Tcp.PinnedClient.recv?`, or `LeanIn.Net.Tcp.recv?` for the ordinary
+client), which reads at most 65536 bytes per call. Its bound is the caller's relative
 `Controls.readDeadline` and the whole-millisecond remainder of the absolute `Controls.deadlineAt`,
 whichever ends sooner; that remainder is floored, so the requested wait is never longer than the
 time left when it is computed. A read boundary already at or past the absolute instant fails
@@ -155,7 +159,7 @@ never as a completed HTTP message. `Error.isTlsTruncated` names that case.
 
 ## Deadlines and cancellation limits
 
-The cancelable read is `LeanIn.Net.Tcp.PinnedClient.recv?`, so a stop or an expired bound ends a parked
+The cancelable read is the selected client's `recv?`, so a stop or an expired bound ends a parked
 response read without consuming buffered bytes; each call returns at most 65536 bytes.
 `Controls.readDeadline` is per read: time an exchange spends outside a carrier read does not count
 against the next read. `Controls.deadlineAt` is absolute: each read is additionally bounded by the
@@ -173,10 +177,12 @@ carrier with the caller's stop token, clock, and relative `readDeadline`, and cl
 
 The TCP connect is not raced against the stop token or either bound. A deadline that has already
 passed refuses the connect as `.connectFailed` before it starts. The adapter's intended policy is
-to cap the `LeanIn.Net.Tcp.PinnedClient.connect` timeout by the remaining absolute budget; under
-`Clock.live` this is intended to bound the live-clock connect at whole-millisecond resolution.
-In the current implementation, an injected clock does not interrupt an in-flight TCP/DNS connect.
-A post-connect clock check runs only after a successful connection. The end-to-end DNS-inclusive
+to cap the connect timeout by the remaining absolute budget: the pinned route caps
+`LeanIn.Net.Tcp.PinnedClient.connect`, and under `Clock.live` this is intended to bound the
+live-clock connect at whole-millisecond resolution, while an injected clock does not interrupt an
+in-flight TCP/DNS connect. The unpinned route caps `LeanIn.Net.Tcp.connectHostWithClock`'s budget
+the same way and measures it on the caller's clock, so an injected clock decides the whole connect
+budget. A post-connect clock check runs only after a successful connection. The end-to-end DNS-inclusive
 timing and fallback across addresses have not been verified. Neither a plain request write nor the
 transport write of TLS ciphertext is preempted at the instant. A TLS request write can still need
 more protocol input; that carrier read uses the caller's `Controls`, so a stop or expired bound
@@ -185,11 +191,14 @@ can end it while the write is in progress.
 During response pumping, these signals pass through `ReadSignal.toEngineInput` as engine `.cancel`
 or `.deadline`. During the TLS handshake or a TLS write's protocol-input read, the same signal is
 returned directly as `.protocolFailed .cancelled` or `.protocolFailed .deadlineExpired`. A terminal
-response-read failure triggers best-effort carrier cleanup on the owning lane.
-`Stream.close` and pool-driven teardown must also run on that lane. LeanIn `v0.14.0` compares
-executor tokens in `Pinned.cancel` and `Pinned.await`, so a cancellation from a same-numbered
-worker of a foreign executor is refused; a foreign close and per-write cancellation remain absent,
-and close stays owner-affine. `Stream.close` awaits the carrier close and remains idempotent.
+response-read failure triggers best-effort carrier cleanup — on the owning lane for the pinned
+client, and from whichever step runs the exchange for the ordinary client. For the pinned client,
+`Stream.close` and pool-driven teardown must also run on that lane; the ordinary client's release
+is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.14.0` compares
+executor tokens in `Pinned.cancel` and `Pinned.await`, so on the pinned client a cancellation from
+a same-numbered worker of a foreign executor is refused; a foreign pinned close and per-write
+cancellation remain absent, and the pinned close stays owner-affine. `Stream.close` awaits the
+carrier close and remains idempotent.
 `Error.isDeadlineExpired` recognizes the `.protocolFailed .deadlineExpired` outcome; a connect
 refused because the absolute deadline had already passed is `.connectFailed` and does not match it.
 
