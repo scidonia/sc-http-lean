@@ -74,12 +74,19 @@ cancellation contract that an awaited mailbox operation currently lacks.
   push — the wake our swap worked around — while `pushPinnedRaw` survives as the try-form with the
   outcome discarded, so the bump is source-compatible (three `Pool.lean` call sites unchanged) and
   the deliverable is the stale forcing note's rewrite plus a c5 re-run.
-- **A LeanIn 0.18 watch, not a dependency.** 0.18.0's outbound pinned story (`Runtime.connectPinned`,
-  leanin#179, landed; the stop-raced receive and pinned select, leanin#180) is the surface for a
-  *dispatched outbound* client — handler work on the connection's own lane. This repository has no
-  consumer in-tree for it: our client dials into the `Task.EAsync` world and drives the loop through
-  `withCarrierLoop` continuations, and its read-vs-stop race is already served by #156's cancelable
-  read. Revisit if a dispatched outbound client (h2 or NATS-style) enters a wave.
+- **Outbound h2 over the pinned service model — the 0.18.0 consumer.** The h2 engine is
+  direction-agnostic: the landed client route (`wi/l6-h2-client-leanin`) drives it over one pinned
+  connection; the outbound story reuses the same multiplexer over a connection produced by
+  `Runtime.connectPinned` (leanin#179, landed on 0.18.0) — the born-pinned producer whose shape was
+  decided in consultation with the downstream team, with #180's stop-raced receive and pinned select
+  over {read completion, channel wake} as the primitive the dispatched client's lane needs. User
+  decision 2026-12-15: outbound h2 is the real consumer of that surface, and the h2 work here is the
+  basis for a future gRPC client — gRPC/2 is HTTP/2 framing plus a message protocol, and the pieces
+  it needs from below (offset-contiguous body assembly, per-stream typed failure scoping,
+  concurrent streams) are exactly what the landed contracts pin. Scope decision for the next wave's
+  planning: whether the outbound client is the dispatched variant (connection lane runs protocol
+  work, workers own streams — the `connectPinned` + #180 surface) or the pool-of-pinned-clients
+  shape the current client route takes; both are open, and the gRPC requirement decides it.
 
 ## Not in this roadmap
 
