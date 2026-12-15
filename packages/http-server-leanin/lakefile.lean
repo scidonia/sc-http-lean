@@ -127,6 +127,12 @@ default target, imports no native library, and needs no additional link argument
 lean_exe «http-server-leanin-import-closure-check» where
   root := `ImportClosureCheck
   srcDir := "check"
+/-- The pure HTTP/2 server connection core contract: drives the public `Http.H2.Server` handshake,
+request-head, receive-credit, refusal and response-window entry points over pure values. It is not
+a default target, is pure, and needs no native link arguments. -/
+lean_exe «http-server-leanin-h2-server-core-contract» where
+  root := `H2ServerCoreContract
+  srcDir := "check"
 
 /-- The C2 pinned upgrade-route check: loopback exchanges through the group-carrier `serveUpgrade`
 route bind a valid 101 handover's raw post-head bytes and its channel response to the actions of
