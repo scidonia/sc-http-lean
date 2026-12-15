@@ -668,12 +668,12 @@ its own manifest inherits the adapters' resolved pins.
   from the effective trust file or those bundles is refused as `setup` before the handshake, and
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.17.0`
-  release tag (`876bcd1`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.18.0`
+  release tag (`1fabec3`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
   `deadline` (`v0.15.0` re-typed the `ConnectedStream` error channel from `IO.Error` to
   `Net.Error`); the carrier failure mapping keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.17.0` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.18.0` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -707,6 +707,15 @@ its own manifest inherits the adapters' resolved pins.
   try-form with the outcome discarded. The swap is therefore semantically redundant but
   source-compatible, and the call sites stay unchanged. This note documents superseded rationale
   and claims no behavior change for this repository.
+
+  LeanIn `v0.18.0` adds `LeanIn.Net.BufReader.recvUntil` for delimiter-delimited reads
+  (`docs/releases/0.18.0.md`, section "`recvUntil`: delimiter-delimited reads (#184)"),
+  `Runtime.Net.connectPinned` for pinned outbound connect (section "Outbound pinned story
+  (#179)"), and `Runtime.Net.race2` for the stop-raced receive and two-arm race (section
+  "Stop-raced receive and the pinned two-arm race (#180)"). This repository deliberately does
+  not adopt any of them: no call site changes, and nothing outside the existing surfaces is
+  used. This note records the upstream additions and claims no behavior change for this
+  repository.
 
 ### LeanIn 0.10 follow-ups
 
