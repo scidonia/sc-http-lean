@@ -1677,6 +1677,15 @@ def checkSocketWrite (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
         let flush1 ← runWriterEA lp e (LeanIn.Net.BufferedWriter.flush writer1)
         let flush1Ok ← checkWriterFlush
           "socket-write: writer 1's flush drains its writes" flush1
+        let mut rowsOk := true
+        let mut index := 0
+        for expected in socketWriteMessages.take 2 do
+          let line ← peer.nextLine
+          let ok ← checkEq
+            s!"socket-write: message {index} completes with length {expected}"
+            s!"MSG {expected}" line
+          rowsOk := ok && rowsOk
+          index := index + 1
         let writer2 ← LeanIn.Net.BufferedWriter.new Socket.stream sock (frameBytes + 1 + 16)
         let third ← runWriterEA lp e
           (LeanIn.Net.BufferedWriter.write writer2 thirdPattern)
@@ -1685,9 +1694,7 @@ def checkSocketWrite (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
         let flush2 ← runWriterEA lp e (LeanIn.Net.BufferedWriter.flush writer2)
         let flush2Ok ← checkWriterFlush
           "socket-write: writer 2's flush submits the buffered write" flush2
-        let mut rowsOk := true
-        let mut index := 0
-        for expected in socketWriteMessages do
+        for expected in socketWriteMessages.drop 2 do
           let line ← peer.nextLine
           let ok ← checkEq
             s!"socket-write: message {index} completes with length {expected}"

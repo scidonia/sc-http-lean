@@ -99,8 +99,10 @@ private def refuseWrittenClose (sock : Socket) : LeanIn.Task.EAsync StreamError 
     if peerClosed then
       throw .closed
 
-/-- The requested read size: a zero `size` asks for at most 65,536 octets, the cap LeanIn's
-`normalizeReadSize` applies to an explicit read size; a nonzero `size` is taken as written. -/
+/-- The requested read size: a zero `size` asks for at most 65,536 octets, following the
+`normalizeReadSize` precedent's zero case; a nonzero `size` is taken as written — this view
+deliberately does not adopt `normalizeReadSize`'s above-65,536 cap, because the view slices
+messages itself and retains what one read took past its request. -/
 private def readSize (size : UInt64) : Nat :=
   if size == 0 then 65536 else size.toNat
 
@@ -124,8 +126,10 @@ private def takeMessage (sock : Socket) (bytes : ByteArray) (request : Nat) :
   liftBase (sock.unread.set rest)
   return some taken
 
-/-- Read up to `size` octets of the stream. -/
-private def readImpl (sock : Socket) (controls : Option ReceiveControls) (size : UInt64) :
+/-- Read up to `size` octets of the stream. A delivered message whose octets are empty while
+`unread` is empty is skipped by another receive on the same route; each skip consumes one frame
+or performs one carrier read. -/
+private partial def readImpl (sock : Socket) (controls : Option ReceiveControls) (size : UInt64) :
     LeanIn.Task.EAsync StreamError (Option ByteArray) := do
   refuseLocalClose sock
   let request := readSize size
@@ -139,8 +143,13 @@ private def readImpl (sock : Socket) (controls : Option ReceiveControls) (size :
     | none => mapError (WebSocketLeanin.receive? sock.client)
     | some controls => mapError (WebSocketLeanin.receiveWith? sock.client controls)
   match received with
-  | some (.text value) => takeMessage sock value.toUTF8 request
-  | some (.binary value) => takeMessage sock value request
+  | some (.text value) =>
+      let octets := value.toUTF8
+      if octets.isEmpty then readImpl sock controls size
+      else takeMessage sock octets request
+  | some (.binary value) =>
+      if value.isEmpty then readImpl sock controls size
+      else takeMessage sock value request
   | some (.close _ _) => pure none
   | none => do
       let peerClosed ← liftBase (WebSocketLeanin.peerClosed? sock.client)
@@ -152,21 +161,25 @@ private def readImpl (sock : Socket) (controls : Option ReceiveControls) (size :
 /-- Read up to `size` octets of the stream, or `none` at end of stream.
 
 The bytes returned are the stream's octets in order regardless of how the peer framed or split
-them into messages; message boundaries are invisible. A zero `size` asks for at most 65,536 octets
-— the cap LeanIn's `normalizeReadSize` applies to an explicit read size — and a nonzero `size` is
-taken as written. A short read carrying fewer octets than requested is ordinary: one message can
-complete with fewer octets than asked for.
+them into messages; message boundaries are invisible. A zero `size` asks for at most 65,536 octets,
+following the `normalizeReadSize` precedent's zero case; a nonzero `size` is taken as written —
+this view deliberately does not adopt `normalizeReadSize`'s above-65,536 cap, because the view
+slices messages itself and retains what one read took past its request. A short read carrying
+fewer octets than requested is ordinary: one message can complete with fewer octets than asked
+for.
 
 A read after this side started `close` and released the carrier is the typed `.closed` refusal,
 matching the ordinary carrier's post-close refusals; a peer-initiated close is not refused that
 way. Retained bytes from an earlier read are returned first without touching the carrier. When
-none are retained, the read performs exactly one message-level receive under the client's captured
-controls: a text message becomes its UTF-8 octets and a binary message its bytes; octets past the
-request are retained for the next read; a peer-initiated close, already echoed and released by
-the receive path, is the ordinary end of stream (`none`); and a receive that reports the end of
-the carrier with no peer close frame is the typed `.protocol` failure, never a clean close. A
-peer close observed earlier also reports `none`. After a `none` result, `peerCloseInfo?` names the
-peer's close frame when one was observed.
+none are retained, the read performs message-level receives under the client's captured controls
+until a message contributes octets or the stream ends: a text message becomes its UTF-8 octets
+and a binary message its bytes; octets past the request are retained for the next read; a
+peer-initiated close, already echoed and released by the receive path, is the ordinary end of
+stream (`none`); and a receive that reports the end of the carrier with no peer close frame is
+the typed `.protocol` failure, never a clean close. An empty message contributes no octets and is
+skipped: the read continues to the next message, so an empty message never surfaces as an empty
+chunk or as end of stream. A peer close observed earlier also reports `none`. After a `none`
+result, `peerCloseInfo?` names the peer's close frame when one was observed.
 
 Message, fragment, and protocol refusals and transport failures map through `Error.toStreamError`. -/
 def read? (sock : Socket) (size : UInt64) :
@@ -182,7 +195,10 @@ parked carrier read as `.cancelled`, and a spent budget is `.deadline`, with the
 carrier left usable. Retained bytes are still returned before any receive starts.
 
 Otherwise the behavior is `read?`'s: local-close refusal first, a zero `size` asks for at most
-65,536 octets, a short read is ordinary, one receive occurs when no bytes are retained, a peer close
+65,536 octets, following the `normalizeReadSize` precedent's zero case, while a nonzero `size` is
+taken as written — this view deliberately does not adopt `normalizeReadSize`'s above-65,536 cap,
+because the view slices messages itself and retains what one read took past its request; a short
+read is ordinary, an empty message is skipped by another receive on the same route, a peer close
 is `none`, and a carrier end with no peer close frame is the typed `.protocol` failure. Errors map
 through `Error.toStreamError`. -/
 def readWith? (sock : Socket) (controls : ReceiveControls) (size : UInt64) :
