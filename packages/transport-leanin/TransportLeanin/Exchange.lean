@@ -6,12 +6,16 @@
   `Engine.start` emits, feed received plaintext bytes to `Engine.step`, and translate the carrier's
   stop and read-bound outcomes into the engine's own `.cancel` and `.deadline` inputs.
 
-  The carrier seam is built from a `Transport` record: one bounded cancelable read, one send-all
-  write, and one release. `Transport` is the byte carrier under this exchange seam, distinct from
+  The carrier seam is built from a `Transport` record: one bounded cancelable read, one
+  send-all write, and one release. `Transport` is the byte carrier under this exchange seam, distinct from
   the session-level whole-response `Http.Session.Transport` in the shared core. For `http` and
-  `https` this adapter builds the record from a `LeanIn.Net.Tcp.PinnedClient`: its connect pins the
-  handle to the carrier step that ran it, and every read, write and close must run on that owner,
-  because a foreign step is refused before any socket work. This adapter issues every carrier
+  `https` this adapter builds the record from the TCP client `Config.clientKind` selects. The
+  default is a `LeanIn.Net.Tcp.PinnedClient`: its connect pins the handle to the carrier step that
+  ran it, and every read, write and close must run on that owner, because a foreign step is
+  refused before any socket work. `Config.clientKind := .ordinary` selects the ordinary
+  `LeanIn.Net.Tcp.Client` instead: no owner binding, the same typed read outcomes, the same
+  connect-deadline reduction and post-connect deadline check, and a send or release classified
+  onto the same typed send and cleanup outcomes. This adapter issues every carrier
   operation on the lane that connected the handle — the exchange's own pump — and callers issue
   their exchanges through `Runtime.runOn` on the loop and executor they own. One definition,
   `closePinned`, is the package's only pinned teardown, reached through the TCP record's `close`; on
@@ -26,8 +30,9 @@
 
   Every carrier read runs on the caller's `Controls.hooks` and `Controls.clock`, and its bound is
   the caller's relative `Controls.readDeadline`, reduced by the absolute deadline's remainder and
-  passed to the transport record's `recv`; the TCP record forwards it to
-  `LeanIn.Net.Tcp.PinnedClient.recv?`, which reads at most 65536 bytes per call. The
+  passed to the transport record's `recv`; the TCP record forwards it to the selected client's
+  `recv?` — `LeanIn.Net.Tcp.PinnedClient.recv?` for the pinned client, `LeanIn.Net.Tcp.recv?` for
+  the ordinary one — which reads at most 65536 bytes per call. The
   adapter reads no clock of its own: `Controls.deadlineAt`, when set, is an absolute instant on
   the caller's clock that caps each read by the time left before it, so a peer that stays inside
   every per-read bound still fails when the exchange passes that instant. The carrier's own
@@ -144,7 +149,7 @@ private def RawRead.toEngineInput : RawRead → Http.Engine.Input
   | .deadline => ReadSignal.toEngineInput .deadline
 
 /-- The byte-carrier record the exchange seam is built from: one bounded cancelable read, one
-send-all write, and one release. Its outcome shapes are the pinned client's own, and every stop and
+send-all write, and one release. Its outcome shapes are the TCP clients' own, and every stop and
 absolute-deadline classification stays in the exchange seam above it, so any carrier satisfies the
 same semantics. `Transport` is the byte carrier under this exchange seam; the session-level
 whole-response `Http.Session.Transport` lives in the shared core. -/
