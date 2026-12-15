@@ -56,11 +56,7 @@ response module.
 | `HttpServerLeanin.serveDispatched` | Pinned group-carrier dispatch route. It serves through a `DispatchSelection`: `.inline` gives a `DispatchHandler Context` the connection's owner lane and `serve`'s pipeline, refusal, limits, framing, reuse and handler-error behavior; `.mailbox` buffers each request body on the owner lane and offers the handler computation to a `RequestMailbox`'s bounded `Mailbox`, suspending the connection in `PinnedConn.awaitLeaf` until the outcome returns so a full mailbox withholds that connection without parking its lane. A failed mailbox handler computation closes only its connection without a response byte, calls the required `onHandlerFailure` callback, and leaves the route serving. `DispatchOptions.admission?` bounds the connections currently being served at the accept boundary (occupancy released when an admitted connection ends; `none` admits every connection), and `DispatchRequest.lane?`/`BufferedRequest.lane?` carry the serving lane's `PinnedConn.acceptedLoopId?` identity, constant across a keep-alive session. |
 | `HttpServerLeanin.StdHandler.serve` | `Std.Http`-shaped streaming route. The handler has the `Std.Http.Server` request and response shape, and its `onContinue` decides `100-continue`; request head, framing, keep-alive, and interim decisions stay with the package-local streaming driver on the pinned v0.9.2 behavior, and a generated `Date` is added when the response carries none. |
 | `HttpServerLeanin.Compat.serve` | Buffered stock-handler route. It serves a `Std.Http.Server.Handler σ` value after the whole request body has been read, generates no `Date`, and never consults the stock `onContinue` or `onFailure` hooks. |
-<<<<<<< HEAD
-| `HttpServerLeanin.serveDispatched` | Pinned group-carrier route with a dispatch seam. It runs the same accepted-connection path as `serve`; the required `HttpServerLeanin.DispatchSelection` chooses per connection between inline execution on the connection's owner lane (request body stays lazy) and a bounded dispatch mailbox (the route buffers the request body on the owner lane before offering; a full mailbox reports `full` to the handler rather than enqueueing). A mailbox job runs as a runtime computation off the connection's lane, and the connection awaits its outcome rather than parking on the mailbox. Blocking handler work goes to the blocking pool, and the dispatch seam does not depend on how a handler is written. |
-=======
 | `HttpServerLeanin.serveH2` | Pinned group-carrier h2c HTTP/2 route. One accepted `PinnedConn` owns the protocol on its owner lane: it answers the client connection preface and initial SETTINGS with the server's SETTINGS and SETTINGS acknowledgement, frames request streams on distinct identifiers through the pure `Http.H2.Server` core, and writes every frame the core emits. Each stream's handler work goes through its own bounded mailbox with one receiving computation and `trySend`-only offers, so a stalled worker withholds that stream's receive credit while sibling streams complete; body pieces carry cumulative stream offsets, and response body sources' IO runs on the route's blocking pool. A stream-local failure before any response byte resets only that stream (`RST_STREAM` INTERNAL_ERROR); connection-level failures write a GOAWAY with the mapped RFC 9113 error code before closing. The required `onFailure : H2Failure → IO Unit` receives every failure, including on every connection end. The handler is an `H2Handler Context` over an `H2Request` and `H2BodyReader`; `H2Options.serverSettings` configures the advertised SETTINGS; the route is h2c only with no admission bound. |
->>>>>>> 22a478a637a240d82d891f2d3403eeca0891fddf
 
 The group binds the caller's address on its carriers for the pinned `serve`, `serveUpgrade`,
 `serveDispatched` and `serveH2` routes. On `serve` and `serveUpgrade`, LeanIn stops accepting
@@ -272,9 +268,11 @@ claimed.
 Run the build and the package checks from the repository root through the root dev shell. No check
 target is a default target and none takes arguments. The C3–C12 route checks, the W2 upgrade
 contract, the C2 pinned-upgrade contract, and the five HTTP/2 route contracts each bind a listener
-on `127.0.0.1`, drive it with a check-owned client, and exit nonzero after printing their pass or
-fail summary line; the SSE/WebSocket interleaving contract binds one `serveUpgrade` listener and
-drives it the same way; the pure `http-server-leanin-h2-server-core-contract` binds nothing and
+on `127.0.0.1` with a check-owned client; the HTTP/2 seam contract binds one `127.0.0.1` listener
+per scenario and drives it with the repository's own HTTP/2 client stack; each exits nonzero after
+printing its pass or fail summary line; the SSE/WebSocket interleaving contract binds one
+`serveUpgrade` listener and drives it the same way; the pure
+`http-server-leanin-h2-server-core-contract` binds nothing and
 drives the public pure server core; the import-closure check binds no listener and instead
 resolves every package library and check module with `Lean.importModules`. No external network,
 external peer process, or fixture file is involved; `lake` may fetch the pinned LeanIn and
@@ -313,7 +311,8 @@ nix develop "path:$PWD" -c bash -c '
 ```
 
 The HTTP/2 contract targets run from the package directory as outer-package executables; the
-gated credit, reset-drain and failure contracts run under an outer `timeout`.
+gated credit and reset-drain contracts and the failure and seam contracts run under an outer
+`timeout`.
 
 ```bash
 nix develop "path:$PWD" -c bash -c '
@@ -329,7 +328,9 @@ nix develop "path:$PWD" -c bash -c '
   lake build http-server-leanin-h2-body-order-contract &&
   lake exe http-server-leanin-h2-body-order-contract &&
   lake build http-server-leanin-h2-failure-contract &&
-  timeout --kill-after=1s 40s lake exe http-server-leanin-h2-failure-contract'
+  timeout --kill-after=1s 40s lake exe http-server-leanin-h2-failure-contract &&
+  lake build http-server-leanin-h2-seam-contract &&
+  timeout --kill-after=1s 40s lake exe http-server-leanin-h2-seam-contract'
 ```
 
 | Target | What it checks |
@@ -353,6 +354,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-h2-reset-drain-contract` | Check-owned loopback contract for `serveH2` mailbox reset draining: after `RST_STREAM` no queued work starts for the reset stream, its first post-reset body observation is the reset error rather than a queued piece, no late frame is written for it, and a sibling completes untouched. |
 | `http-server-leanin-h2-body-order-contract` | Check-owned loopback contract for `serveH2` body order: fragmented padded and unpadded DATA frames deliver contiguous offsets and the exact application octets, a one-frame control echo is byte-identical, and a trailers variant reports `.trailers` with the sent fields. |
 | `http-server-leanin-h2-failure-contract` | Check-owned loopback contract for `serveH2` failure policy: a pre-response handler failure writes `RST_STREAM(INTERNAL_ERROR)` and no response bytes with one stream-scoped callback, connection-level flow-control and oversized-head refusals write GOAWAY before closing with connection-scoped and per-active-stream callback rows, and a full mailbox delivers every body piece and trailers without loss while a sibling completes. |
+| `http-server-leanin-h2-seam-contract` | Check-owned loopback contract pairing the repository's HTTP/2 client stack with `serveH2` on one connection per scenario: a single stream returns the handler's scripted status, headers and body octets; two concurrent streams report distinct peer stream identifiers 1 and 3 in some assignment, each matching the handler's recorded stream identifier for its path, and each returns its own scripted response; and a pre-response handler failure yields a typed `StreamFailure.transport` carrying `TransportLeanin.Error.receiveFailed` with `RST_STREAM(INTERNAL_ERROR)` while the sibling completes. |
 | `http-server-leanin-sse-websocket-interleaving-contract` | Check-owned integration contract for the W2 SSE/REST/WebSocket interleaving assertions. |
 
 The package keeps its checks; the repository conformance suite does not collect them. The core
