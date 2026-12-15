@@ -130,3 +130,16 @@ lean_exe «transport-leanin-h2-outbound-lane-release-contract» where
   root := `H2OutboundLaneReleaseContract
   srcDir := "check"
   moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 outbound connection-loss behavior contract: against the package-local loss
+loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in modes
+`loss-goaway`, `loss-eof`, `loss-abrupt`, and `loss-stall`, both active handles report the typed
+`StreamFailure.connectionLost` constructor carrying the episode's cause detail, close reports the
+episode's typed `Error.receiveFailed` note once and again on a second close, and a non-owner close
+while the owner awaits a stalled stream fails the handle from the `.done` arm and returns `none`.
+Its root module arrives with the check source; the executable links only the libuv archive
+LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-loss-contract» where
+  root := `H2OutboundLossContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]

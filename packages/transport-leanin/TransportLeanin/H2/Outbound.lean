@@ -70,9 +70,17 @@
   This route's public surface is one request to one response per stream: a request carries buffered
   body bytes only, and the handle's `await` returns the assembled `Http.Response` (version major 2,
   trailers not represented) or a typed `StreamFailure`. A connection loss fails every live stream
-  with `StreamFailure.connectionLost` and ends the connection through the `connectPinned` `.lost`
-  arm. The per-stream request/body plumbing stays package-internal so a later full-duplex surface
-  can extend this module without changing these public types.
+  with a typed outcome and ends the connection through the `connectPinned` `.lost` arm:
+  connection-level causes — end of input, a read-arm or socket failure, a peer GOAWAY, a write-arm
+  failure ending the connection, or teardown after an observed loss — fail every live stream with
+  `StreamFailure.connectionLost` carrying the cause detail, while a stream-scoped refusal keeps the
+  adapter's existing failure mapping (that stream's protocol or compression refusal is
+  `StreamFailure.transport` with `Error.receiveFailed`, a request refusal is
+  `StreamFailure.refused`, and a cancelled or deadline signal keeps its own constructor).
+  `Session.close` reports a connection-level loss as `some Error.receiveFailed` carrying the cause
+  detail on its clean/lost distinction, and later `Session.openStream` calls refuse typed once the
+  mailbox closes. The per-stream request/body plumbing stays package-internal so a later
+  full-duplex surface can extend this module without changing these public types.
 
   This module is imported directly (`import TransportLeanin.H2.Outbound`); the package facade does
   not re-export it.
@@ -162,6 +170,30 @@ private def streamErrorText : Http.H2.StreamError → String
   | .cancelled => "the stream was cancelled"
   | .deadline => "the stream reached its deadline"
 
+/-- The typed classification of one connection-ending episode: the outcome every live stream
+receives and the adapter error `Session.close` reports. -/
+private structure Loss where
+  /-- The outcome a live stream that produced no response receives. -/
+  streamFailure : StreamFailure
+  /-- The error `Session.close` reports for the lost connection. -/
+  error : Error
+
+/-- Classify a connection that ended without a response: every stream reports the cause detail on
+`StreamFailure.connectionLost`, and close reports the carrier read failure. -/
+private def connectionLostLoss (detail : String) : Loss :=
+  { streamFailure := .connectionLost detail
+    error := .receiveFailed detail }
+
+/-- Classify a connection-level error that ended the lane: the cause is the connection's, so every
+live stream receives `StreamFailure.connectionLost` carrying the cause detail even when the pure
+core classified the cause as a protocol or transport value. -/
+private def connectionLossOfError (error : Http.H2.StreamError) : Loss :=
+  connectionLostLoss (streamErrorText error)
+
+/-- Classify a connection episode whose `.lost` arm carried an unrecorded cause. -/
+private def lostCauseLoss (cause : IO.Error) : Loss :=
+  connectionLostLoss (causeText cause)
+
 /-- Assemble the whole response a handle reports from a completed HTTP/2 result.
 `Http.Response` has no trailer field, so `result.trailers` are not represented. -/
 private def resultToResponse (result : Http.H2.Result) : Response :=
@@ -178,15 +210,16 @@ private inductive Completion where
   | settled (outcome : Except Http.H2.StreamError Http.H2.Result)
   /-- The request was refused before the core submitted a stream. -/
   | exchangeRefused (error : Http.H2.ExchangeError)
-  /-- The connection or session ended before the stream produced a response. -/
-  | connectionLost (detail : String)
+  /-- The connection or session ended before the stream produced a response, classified by the
+  episode's loss mapping. -/
+  | failed (failure : StreamFailure)
 
 /-- Resolve one raw completion into the public typed outcome. Runs on the awaiting thread. -/
 private def completionToOutcome : Completion → Except StreamFailure Response
   | .settled (.ok result) => .ok (resultToResponse result)
   | .settled (.error error) => .error (streamFailureOfStreamError error)
   | .exchangeRefused error => .error (streamFailureOfExchangeError error)
-  | .connectionLost detail => .error (.connectionLost detail)
+  | .failed failure => .error failure
 
 /-! ## Completion latch -/
 
@@ -379,8 +412,8 @@ owner-await driver and a condvar for a waiting non-owner thread. -/
 private abbrev StreamLatch := Latch Completion
 
 /-- The shared session resources: the bounded command mailbox, the live stream latches keyed by
-handle id, the final raw completions of a failing connection episode, and the owner-lane push
-and await token. -/
+handle id, the final raw completions and typed loss of a failing connection episode, and the
+owner-lane push and await token. -/
 private structure Core where
   mailbox : CommandMailbox
   live : Std.Mutex (List (Nat × StreamLatch))
@@ -388,6 +421,7 @@ private structure Core where
   push : LeanIn.Task.Item → BaseIO Unit
   cancelToken : LeanIn.Task.Cancel
   finalPending : Std.Mutex (List (Nat × Completion))
+  loss : Std.Mutex (Option Loss)
 
 private def removeLiveEntry
     (live : Std.Mutex (List (Nat × StreamLatch)))
@@ -436,14 +470,29 @@ private def takeFinalPending (core : Core) : IO (List (Nat × Completion)) :=
     set ([] : List (Nat × Completion))
     pure pending
 
-/-- Fail every live stream not already retired by a per-stream outcome. -/
-private def failLive (core : Core) (detail : String) : IO Unit := do
+/-- Record the first typed classification of a failing connection episode. A later classification
+does not replace it. -/
+private def recordLoss (core : Core) (loss : Loss) : IO Unit :=
+  core.loss.atomically do
+    let current ← get
+    if current.isNone then
+      set (some loss)
+
+private def takeLoss (core : Core) : IO (Option Loss) :=
+  core.loss.atomically do
+    let loss ← get
+    set (none : Option Loss)
+    pure loss
+
+/-- Fail every live stream not already retired by a per-stream outcome, publishing its typed
+failure so the awaiting thread classifies nothing on the lane. -/
+private def failLive (core : Core) (failure : StreamFailure) : IO Unit := do
   let entries ← core.live.atomically do
     let entries ← get
     set ([] : List (Nat × StreamLatch))
     pure entries
   for entry in entries do
-    entry.2.publish (.connectionLost detail)
+    entry.2.publish (.failed failure)
 
 end Core
 
@@ -476,12 +525,13 @@ by the teardown step's `failLive`. -/
 private def failAllCompletions (active : List (UInt32 × Nat))
     (pending : List (Nat × Completion)) (state : Http.H2.Multiplexer.State)
     (error : Http.H2.StreamError) : List (Nat × Completion) :=
+  let loss := connectionLossOfError error
   let (_, tokens) := Http.H2.Multiplexer.failAll state error
   let step (acc : List (Nat × Completion))
       (entry : UInt32 × Except Http.H2.StreamError Http.H2.Result) :=
     match active.findSome? (fun bound => if bound.1 == entry.1 then some bound.2 else none) with
     | none => acc
-    | some handleId => acc ++ [(handleId, .settled entry.2)]
+    | some handleId => acc ++ [(handleId, .failed loss.streamFailure)]
   tokens.toList.foldl step pending
 
 /-! ## Handshake and lane loop -/
@@ -678,10 +728,13 @@ private partial def processCommands (pc : LeanIn.Runtime.PinnedConn)
       | .error failure => pure (.error failure)
       | .ok (next, active', pending') => processCommands pc next active' pending' rest
 
-/-- End the body after a connection loss: return the body error so the teardown step closes the
-mailbox, fails every remaining live stream and reports `.lost` on `connectPinned`. -/
-private def connectionLostEnd (detail : String) :
-    LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
+/-- End the body after a connection loss: record the episode's typed loss and return the body
+error so the teardown step closes the mailbox, fails every remaining live stream with that typed
+outcome and reports `.lost` on `connectPinned`. -/
+private def connectionLostEnd (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (detail : String) (loss : Loss) :
+    LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
+  let _ ← ownerIO pc (core.recordLoss loss)
   pure (.error (.userError detail))
 
 /-- The lane's lifetime loop: drain commands, process complete frames through the pure core,
@@ -703,14 +756,18 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
     match ← processCommands pc state active [] commands with
     | .error (error, errorState, errorActive, errorPending) =>
         let final := failAllCompletions errorActive errorPending errorState error
-        let _ ← ownerIO pc (core.recordFinalPending final)
+        let _ ← ownerIO pc do
+          core.recordLoss (connectionLossOfError error)
+          core.recordFinalPending final
         pure (.error (.userError (streamErrorText error)))
     | .ok (stateAfterCommands, activeAfterCommands, pendingAfterCommands) =>
         match ← processFrames pc stateAfterCommands buffer activeAfterCommands
             pendingAfterCommands with
         | .error (error, errorState, errorActive, errorPending) =>
             let final := failAllCompletions errorActive errorPending errorState error
-            let _ ← ownerIO pc (core.recordFinalPending final)
+            let _ ← ownerIO pc do
+              core.recordLoss (connectionLossOfError error)
+              core.recordFinalPending final
             pure (.error (.userError (streamErrorText error)))
         | .ok (state', buffer', active', pending') =>
             if !pending'.isEmpty then
@@ -728,11 +785,12 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
                     | .ok (some bytes) =>
                         laneLoop pc core state' (buffer' ++ bytes) none active'
                     | .ok none =>
-                        connectionLostEnd
-                          "the HTTP/2 peer closed the connection"
+                        let detail := "the HTTP/2 peer closed the connection"
+                        connectionLostEnd pc core detail (connectionLostLoss detail)
                     | .error ioError =>
-                        connectionLostEnd
+                        let detail :=
                           s!"reading from the HTTP/2 connection failed: {causeText ioError}"
+                        connectionLostEnd pc core detail (connectionLostLoss detail)
                 | .inr () =>
                     laneLoop pc core state' buffer' (some readCell) active'
             | none =>
@@ -752,11 +810,12 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
                     | .ok (some bytes) =>
                         laneLoop pc core state' (buffer' ++ bytes) none active'
                     | .ok none =>
-                        connectionLostEnd
-                          "the HTTP/2 peer closed the connection"
+                        let detail := "the HTTP/2 peer closed the connection"
+                        connectionLostEnd pc core detail (connectionLostLoss detail)
                     | .error ioError =>
-                        connectionLostEnd
+                        let detail :=
                           s!"reading from the HTTP/2 connection failed: {causeText ioError}"
+                        connectionLostEnd pc core detail (connectionLostLoss detail)
                 | .inr () =>
                     laneLoop pc core state' buffer' (some readCell) active'
 
@@ -768,7 +827,10 @@ private def sessionBody (pc : LeanIn.Runtime.PinnedConn) (core : Core)
     LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
   match ← handshake pc with
   | .error error =>
-      let _ ← ownerIO pc (setup.publish (.error error))
+      let _ ← ownerIO pc do
+        core.recordLoss
+          { streamFailure := .connectionLost (Error.toString error), error := error }
+        setup.publish (.error error)
       pure (.error (.userError (Error.toString error)))
   | .ok (server, rest) =>
       let _ ← ownerIO pc (setup.publish (.ok ()))
@@ -929,11 +991,13 @@ def openStream (session : Session) (request : Request) :
 
 /-- Close the session. The first caller closes the command mailbox, which wakes the lane, waits
 for the connection body to return and the connection to close, and reports `none` for a clean
-close or `some error` for the first typed failure observed (a lost connection or teardown
-failure). The lane returns on the closed mailbox without waiting for any live stream's
-application work; teardown fails the live streams typed. Later callers observe the same result.
-Called on the loop's owning thread, it drives the loop while waiting; called from another
-thread, it waits while the owning thread keeps the loop driven. -/
+close or `some error` for the first typed failure observed: a lost connection reported as
+`Error.receiveFailed` carrying the cause detail on the clean/lost distinction, or a teardown
+failure. The lane returns on the closed mailbox without waiting for any live stream's application
+work; teardown fails the live streams typed, and a later `openStream` returns a typed refusal.
+Later callers observe the same result and the connection is closed once. Called on the loop's
+owning thread, it drives the loop while waiting; called from another thread, it waits while the
+owning thread keeps the loop driven. -/
 def close (session : Session) : IO (Option Error) :=
   (toImpl session).closeLane
 
@@ -1006,9 +1070,10 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
             fun item => LeanIn.Sched.Executor.pushPinnedRaw executor 0 item
           let cancelToken ← LeanIn.Task.Cancel.new
           let finalPending ← Std.Mutex.new ([] : List (Nat × Completion))
+          let loss ← Std.Mutex.new (none : Option Loss)
           let core : Core :=
             { mailbox := mailbox, live := live, nextId := nextId, push := push,
-              cancelToken := cancelToken, finalPending := finalPending }
+              cancelToken := cancelToken, finalPending := finalPending, loss := loss }
           let setup ← Latch.new (α := Except Error Unit) push
           let exit ← Latch.new (α := Except Error Unit) push
           let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
@@ -1023,23 +1088,27 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
               | .ok (.done ()) =>
                   CommandMailbox.close mailbox push
                   core.failLive
-                    "the outbound HTTP/2 session was closed before the stream completed"
+                    (.connectionLost
+                      "the outbound HTTP/2 session was closed before the stream completed")
                   exit.publish (.ok ())
               | .ok (.lost cause) =>
-                  let detail := causeText cause
                   CommandMailbox.close mailbox push
+                  let loss ←
+                    match ← core.takeLoss with
+                    | some loss => pure loss
+                    | none => pure (lostCauseLoss cause)
                   let final ← core.takeFinalPending
                   core.deliverCompletions final
-                  core.failLive detail
-                  setup.publish (.error (.receiveFailed detail))
-                  exit.publish (.error (.receiveFailed detail))
+                  core.failLive loss.streamFailure
+                  setup.publish (.error loss.error)
+                  exit.publish (.error loss.error)
               | .error failure =>
                   let failureError := connectFailureError failure
                   let detail := Error.toString failureError
                   CommandMailbox.close mailbox push
                   let final ← core.takeFinalPending
                   core.deliverCompletions final
-                  core.failLive detail
+                  core.failLive (.connectionLost detail)
                   setup.publish (.error failureError)
                   exit.publish (.error failureError)
               k () ctx') ctx⟩
