@@ -101,6 +101,12 @@ private def captureNet {α : Type} (action : LeanIn.Task.EAsync LeanIn.Net.Error
     EA (Except LeanIn.Net.Error α) :=
   ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
+/-- Run a carrier computation on the `IO.Error` channel and hand its result back as a value, so
+the ordinary client's send and close failures can be classified at their own sites. -/
+private def captureIOError {α : Type} (action : LeanIn.Task.EAsync IO.Error α) :
+    EA (Except IO.Error α) :=
+  ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
 /-- A carrier failure's text, without re-classifying it. -/
 private def netMessage : LeanIn.Net.Error → String
   | .connect message => message
@@ -379,6 +385,39 @@ reported: the original failure and the release failure are both named. -/
 private def releaseFailure (primary cleanup : Error) : Error :=
   .cleanupFailed s!"{toString primary}; releasing the carrier failed: {cleanupDetail cleanup}"
 
+/-! ## The ordinary client -/
+
+/-- Release an ordinary client, raising the failure on this adapter's typed channel. Unlike the
+pinned teardown, the ordinary client's close is not owner-lane: any step that holds the carrier
+can release it. -/
+private def closeUnpinned (client : LeanIn.Net.Tcp.Client) : EA Unit := do
+  match ← captureIOError (LeanIn.Net.Tcp.close client) with
+  | .ok () => pure ()
+  | .error error => throw (.cleanupFailed error.toString)
+
+/-- Release the ordinary client, returning the failure as a value instead of raising it, so a
+caller that has already failed can report both that failure and this release. -/
+private def tryCloseUnpinned (client : LeanIn.Net.Tcp.Client) : EA (Option Error) := do
+  try
+    closeUnpinned client
+    pure none
+  catch error => pure (some error)
+
+/-- The ordinary client as the byte-carrier record the exchange seam is built from. Its read
+keeps the ordinary client's own outcome shapes — data, a clean end, a stop that won, an expired
+bound — exactly the shapes the pinned record maps, so every stop and absolute-deadline
+classification above the record is unchanged. Its send and release run on the ordinary client's
+`IO.Error` channel and classify onto this adapter's typed send and cleanup outcomes. -/
+private def tcpTransportUnpinned (client : LeanIn.Net.Tcp.Client) : Transport :=
+  { recv := fun controls clock deadline =>
+      captureNet
+        (LeanIn.Net.Tcp.recv? client controls.hooks clock controls.stop deadline)
+    send := fun bytes => do
+      match ← captureIOError (LeanIn.Net.Tcp.sendAll client #[bytes]) with
+      | .ok () => pure ()
+      | .error error => throw (.sendFailed error.toString)
+    close := fun () => closeUnpinned client }
+
 /-! ## The host connect on the pinned client -/
 
 /-- What one host resolution reported to the connect that started it. -/
@@ -601,6 +640,38 @@ private def connectClient (config : Config) (url : Url) (port : UInt16)
               | some cleanup =>
                   throw (releaseFailure (.connectFailed "connect: the deadline expired") cleanup)
           | _ => pure (client, owner)
+
+/-- Connect the URL's authority on the ordinary client under the configured connect timeout,
+further bounded by the time left before the caller's absolute exchange deadline, exactly as the
+pinned connect bounds its own. The caller's clock drives the connect budget — including every
+resolution and attempt timer — so a deterministic caller decides the host budget instead of a
+live clock; the typed outcomes are the pinned connect's: a lookup failure is a resolver failure,
+an expired budget or attempt is a deadline, and the last refused attempt is what is reported when
+none connects. A deadline already reached refuses the connect before it starts, and is checked
+once more after the carrier is open, releasing the client through the ordinary close when the
+instant was reached in between. The connect is not raced against the caller's stop token or read
+bound, the same as the pinned connect. -/
+private def connectClientUnpinned (config : Config) (url : Url) (port : UInt16)
+    (controls : Controls) : EA LeanIn.Net.Tcp.Client := do
+  match ← deadlineState controls with
+  | .reached => throw (.connectFailed "connect: the deadline expired")
+  | state =>
+      let timeout :=
+        match state with
+        | .absent => config.connectTimeout
+        | .pending milliseconds => boundedTimeout config.connectTimeout milliseconds
+        | .reached => config.connectTimeout -- refused by the branch above
+      match ← captureNet
+          (LeanIn.Net.Tcp.connectHostWithClock url.host port controls.clock timeout) with
+      | .error error => throw (netFailure "connect" error)
+      | .ok client =>
+          match ← deadlineState controls with
+          | .reached =>
+              match ← tryCloseUnpinned client with
+              | none => throw (.connectFailed "connect: the deadline expired")
+              | some cleanup =>
+                  throw (releaseFailure (.connectFailed "connect: the deadline expired") cleanup)
+          | _ => pure client
 
 /-! ## The plain carrier -/
 
@@ -878,9 +949,15 @@ private structure ConnectionImpl where
   config : Config
   /-- The origin the carrier was opened for. -/
   origin : Origin
-  /-- The step that opened the carrier, exactly as the pinned handle records it. `Connection.close`
-  admits only this step, and a foreign or unbound caller is refused before the disposition changes. -/
+  /-- The step that opened the carrier, exactly as the pinned handle records it; `none` for an
+  unpinned carrier, which no step owns. For an owner-bound carrier `Connection.close` admits only
+  this step, and a foreign or unbound caller is refused before the disposition changes; an
+  owner-free carrier closes from any step. -/
   owner : Option OwnerIdentity
+  /-- Which TCP client kind the carrier is built from, recorded at connect. A read-only
+  observation: it never changes a runtime decision. -/
+  clientKind : ClientKind
+
   /-- The carrier's closed, close-reservation, reuse, and in-flight disposition. -/
   state : Std.Mutex CarrierState
   /-- The note the carrier's release reported once it succeeded: the TLS `close_notify` or drain
@@ -1699,7 +1776,7 @@ marked closed only after the release succeeds, so a failed close is reported and
 successful close publishes the carrier's note for `Connection.closeNote?`. -/
 def Connection.close (connection : Connection) : EA (Except ConnectionError Unit) := do
   let running ← LeanIn.Task.EAsync.ofAsync stepOwner?
-  if !ownerMatches connection.owner running then
+  if connection.owner.isSome && !ownerMatches connection.owner running then
     pure (.error (.exchange (.cleanupFailed "the carrier close must run on the step that opened it")))
   else
     match ← liftIO connection.claimClose with
@@ -1727,6 +1804,13 @@ and a later close that succeeds publishes it. -/
 def Connection.closeNote? (connection : Connection) : EA (Option Error) :=
   liftIO connection.closeNoteState.get
 
+/-- Which TCP client the carrier is built from, recorded at connect: `.pinned` for the
+owner-affine pinned client, `.ordinary` for the ordinary client. A read-only observation, so a
+caller can bind the carrier it exchanged over to its client kind; it never changes a runtime
+decision, and the carrier stays an opaque handle. -/
+def Connection.clientKind (connection : Connection) : ClientKind :=
+  (toImpl connection).clientKind
+
 /-- Open a carrier for `request`'s origin without starting an exchange. The request is rendered
 first, so an unrenderable request fails before a socket is made; the `https` handshake verifies the
 peer before any request byte is sent. The carrier then carries exchanges through
@@ -1750,8 +1834,15 @@ def connect (config : Config) (request : Request) (controls : Controls) : EA Con
       (requestHeadMode request .keepAlive)) with
   | .error error => throw error
   | .ok _ => pure ()
-  let (client, owner) ← connectClient config request.url port controls
-  let transport := tcpTransport client
+  let (transport, owner) ←
+    match config.clientKind with
+    | .pinned => do
+        let (client, owner) ← connectClient config request.url port controls
+        pure (tcpTransport client, owner)
+    | .ordinary => do
+        let client ← connectClientUnpinned config request.url port controls
+        pure (tcpTransportUnpinned client, none)
+
   let link ←
     if secure then
       tlsLink transport config request.url controls
@@ -1761,7 +1852,7 @@ def connect (config : Config) (request : Request) (controls : Controls) : EA Con
   let closeNoteState ← liftIO (IO.mkRef (none : Option Error))
   pure (Connection.ofImpl {
     link, config, origin := Origin.ofRequest scheme request port
-    owner, state, closeNoteState })
+    owner, clientKind := config.clientKind, state, closeNoteState })
 
 /-! ## The injection seam -/
 
@@ -1799,7 +1890,7 @@ def connectionWithLink (config : Config) (request : Request) (link : Link) :
   let closeNoteState ← liftIO (IO.mkRef (none : Option Error))
   pure (Connection.ofImpl {
     link, config, origin := Origin.ofRequest scheme request port
-    owner, state, closeNoteState })
+    owner, clientKind := config.clientKind, state, closeNoteState })
 
 /-- Build a `Connection` over a supplied carrier `Transport` instead of opening one for the
 request's origin. This is a test-only seam: it exists so a check can drive an exchange over a
@@ -1834,7 +1925,7 @@ def connectionWithTransport (config : Config) (request : Request) (transport : T
   let closeNoteState ← liftIO (IO.mkRef (none : Option Error))
   pure (Connection.ofImpl {
     link, config, origin := Origin.ofRequest scheme request port
-    owner, state, closeNoteState })
+    owner, clientKind := config.clientKind, state, closeNoteState })
 
 /-- Drive the production resolution race over injected child computations and return both child handles
 with its result.

@@ -12,6 +12,21 @@ import LeanIn.Task.Basic
 
 namespace TransportLeanin
 
+/-- Which TCP client one exchange's carrier is built from. The pinned client is owner-affine: the
+carrier step that connected its handle owns it, and every operation on it must return to that
+owner. The ordinary client is not owner-affine: its carrier can be driven from any step that
+holds it, so a caller that owns no carrier loop can carry an exchange through the pool without
+an owner-affine carrier. The default is the pinned client, so every route that does not select a
+kind behaves exactly as before. -/
+inductive ClientKind where
+  /-- The owner-affine `LeanIn.Net.Tcp.PinnedClient`: the carrier step that connected the handle
+  owns it, and every later read, write and close runs on that owner. -/
+  | pinned
+  /-- The ordinary `LeanIn.Net.Tcp.Client`: no owner binding, the same typed read outcomes, and
+  a release that is not owner-lane. -/
+  | ordinary
+deriving Repr, BEq
+
 /-- The bounds, read geometry, and TLS inputs of one exchange. -/
 structure Config where
   /-- The head and trailer bounds the engine enforces while decoding the response. -/
@@ -21,6 +36,12 @@ structure Config where
   recvChunkSize : UInt64 := 65536
   /-- The total deadline for establishing the TCP connection. -/
   connectTimeout : Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat 10000
+  /-- Which TCP client the exchange's carrier is built from. The default is the pinned client,
+  so every existing route is unchanged; `.ordinary` builds the carrier from the ordinary
+  `LeanIn.Net.Tcp.Client`, whose release is not owner-lane, so a caller that owns no carrier
+  loop can carry an exchange through the pool without an owner-affine carrier. -/
+  clientKind : ClientKind := .pinned
+
   /-- A certificate-authority file added to the platform trust store. Verification itself cannot
   be turned off. -/
   caFile : Option String := none
