@@ -60,6 +60,16 @@ cancellation contract that an awaited mailbox operation currently lacks.
   bodies are the 0.15 upgrade path, not a prerequisite, and the dispatch machinery does not depend
   on which surface a handler is written in.
 
+## The next wave (recorded, not dispatched)
+
+- **The 0.16.0 re-bump** joins the next wave rather than riding this release: the release's own
+  diff leaves the `LeanIn/` core byte-identical from 0.15.1 (zero commits, `ConnectedStream` and
+  `BufReader` untouched — verified against the `v0.16.0` tag), so nothing here gates on it, and a
+  re-bump alone would be version-field churn. It carries the async-def handler migration tier,
+  where `select!`, `withDeadline` and the registry arm become substance instead of overhead.
+- The `async def` handler migration tier itself: the awaitability surface landed upstream in
+  0.15/0.16; a roadmap wave adopts it wherever it beats the CPS seams in practice.
+
 ## Not in this roadmap
 
 - **The LeanIn 0.15 line.** Taken as `L9`'s bump — retargeted to `v0.15.1` after that patch
