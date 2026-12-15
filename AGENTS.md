@@ -383,6 +383,31 @@ Run every command through the flake from the repository root.
   under a full mailbox a gated handler receives every body piece at contiguous offsets and the
   trailers block while a sibling completes. The credit, reset-drain and failure commands run under
   the outer `timeout`; a hang is that case's failure.
+- `http-server-leanin` HTTP/2 seam contract. The seam contract pairs the repository's own HTTP/2
+  client stack with the public `serveH2` route over one real loopback `127.0.0.1` TCP connection:
+  a Lean caller builds the client pool from `TransportLeanin.H2.h2Pool`, derives the session
+  transport with `Http.Session.Pool.toTransport`, and issues `Http.Session.Session.openStream` on
+  the owner thread inside the `Runtime.withCarrierLoop` continuation while the route serves each
+  scenario on its own executor. The check-owned raw HTTP/2 client (`H2Peer.lean`) and the C
+  fixture peers remain the peers of the pre-existing route and client contracts; this seam
+  contract adds the client-stack↔server pairing those contracts do not exercise. The only doubles
+  are scripted handlers and a check-owned handler register; no external network, peer process,
+  model, clock, or fixture file is involved, and the gated failure scenario runs under an outer
+  `timeout`. The single-stream scenario pins one response's status, headers and body octets
+  byte-exact against the same scripted body source the handler returns; the two-concurrent-streams
+  scenario opens two streams on one connection before awaiting either handle and pins the peer
+  stream identifiers 1 and 3 in some assignment, each cross-bound to the server handler's recorded
+  stream identifier for its request path, with each handle receiving its own scripted response; and
+  the failure-scoping scenario raises in the handler before any response byte on one stream while a
+  sibling is served, pinning the failing handle's typed `StreamFailure.transport` carrying
+  `TransportLeanin.Error.receiveFailed` with the route's `RST_STREAM` refusal rendered for
+  `ProtocolError.reset 2` (`INTERNAL_ERROR`) while the sibling's response completes.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-server-leanin &&
+    lake build http-server-leanin-h2-seam-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-h2-seam-contract'
+  ```
 - `transport-std` base and runtime checks. The runtime check compiles the pinned TLS peer on
   loopback and generates temporary localhost certificates, so `cc` and `openssl` must be on
   `PATH`; it uses no public network. It also drives TLS 1.3 post-handshake authentication
