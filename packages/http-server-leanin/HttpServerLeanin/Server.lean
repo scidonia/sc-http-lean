@@ -1,4 +1,5 @@
 import HttpServerLeanin.Context
+import HttpServerLeanin.Dispatch
 import HttpServerLeanin.Upgrade
 import Http.H1
 import Http.Server
@@ -13,6 +14,7 @@ import LeanIn.Task.Registry
 namespace HttpServerLeanin
 
 open Http
+open HttpServerLeanin.Dispatch
 
 abbrev SharedHandler (Context : Type) :=
   Context → Http.Server.Request → LeanIn.Task.EAsync IO.Error Http.Server.Response
@@ -107,9 +109,10 @@ parked inside the producer stays free for the next connection. Several unknown-l
 be waiting on their producers at the same time, so the width is more than one: one blocked provider
 must not hold up another streaming body. The pool is the route's, created with the route and shut
 down after the group call finishes; `shutdownAndWait` waits for every pool worker to exit and drain
-its queue, so a job that never returns makes this wait unbounded. Both pinned routes send every
-response body source's IO work through the pool whatever its framing, so no producer's blocking IO
-parks its connection's owner lane. -/
+its queue, so a job that never returns makes this wait unbounded. The three pinned routes (`serve`,
+`serveUpgrade`, and `serveDispatched`) send every response body source's IO work through the pool
+whatever its framing — the mailbox selection sends response-source work through the pool the same
+way — so no producer's blocking IO parks its connection's owner lane. -/
 private def streamingPoolWidth : Nat := 4
 
 /-- Whether a header with this name is already present, matched case-insensitively. -/
@@ -187,11 +190,12 @@ private partial def readHead? (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runti
 
   A parsed head is not yet a message whose body this route can read: the framing fields are
   validated before the handler is invoked and before any body byte is consumed. `serve`,
-  `serveUpgrade`, and `serveShared` all reject the same invalid framing before dispatch. The shared
-  framing verdict reports every refusal as one wire error, so the route maps that verdict to the
-  status the client observes and closes the connection in every case. A request the client got
-  wrong — a malformed or duplicated `Content-Length`, a `Content-Length` together with
-  `Transfer-Encoding`, a transfer-coding list that does not end in `chunked`, or a `chunked` coding
+  `serveUpgrade`, `serveDispatched` (both selections), and `serveShared` all reject the same invalid
+  framing before dispatch. The shared framing verdict reports every refusal as one wire error, so
+  the route maps that verdict to the status the client observes and closes the connection in every
+  case. A request the client got wrong — a malformed or duplicated `Content-Length`, a
+  `Content-Length` together with `Transfer-Encoding`, a transfer-coding list that does not end in
+  `chunked`, or a `chunked` coding
   before the final one — is answered with 400. A final `chunked` preceded by a coding this server does
   not decode is answered with 501.
 
@@ -250,8 +254,9 @@ private def headLimitRefusal : Http.Server.Response :=
 /-! ## The buffered route's request and response bodies
 
   The caller-owned route keeps the whole request body in memory and drains the handler's whole
-  response body before writing. These helpers are that route's; the pinned route streams both
-  bodies instead. -/
+  response body before writing. These helpers are that route's; `serve`, `serveUpgrade`, and
+  `serveDispatched`'s inline selection stream both bodies instead, while `serveDispatched`'s mailbox
+  selection buffers the request body before dispatch and still streams the response. -/
 
 /-- Refuse a decoded request-body piece that would carry the request past its configured byte
 cap, naming the cap. Exactly the cap is accepted; the first octet over it is refused. -/
@@ -698,29 +703,32 @@ def handoverRefusal? (framing : Http.Wire.RequestFraming)
 
 /-! ## The pinned group-carrier route
 
-  `serve` and `serveUpgrade` run on LeanIn's pinned group-carrier entrypoint: the caller supplies
-  the executor the group starts its carriers on, its own handler context, and the address the group
-  binds, and LeanIn starts one dedicated worker per carrier. Each accepted connection is delivered
-  as a `PinnedConn` body, so the route's reads, writes and handler dispatch stay on the loop that
-  accepted the connection. The package starts no loop, executor, or listener of its own: the group
-  does, and the routes never receive a `ServerContext` or a caller-loop pool.
+  `serve`, `serveUpgrade`, and `serveDispatched` run on LeanIn's pinned group-carrier entrypoint:
+  the caller supplies the executor the group starts its carriers on, its own handler context, and
+  the address the group binds, and LeanIn starts one dedicated worker per carrier. Each accepted
+  connection is delivered as a `PinnedConn` body, so the route's reads, writes and handler dispatch
+  stay on the loop that accepted the connection. The package starts no loop, executor, or listener
+  of its own: the group does, and the routes never receive a `ServerContext` or a caller-loop pool.
 
   A pinned body cannot lift `IO` directly (`Pinned` has no `MonadLift IO`), and the accepted
   connection is not a `Conn`. The published operations are used instead: `PinnedConn.recv`/`send`
   read and write the connection on its owner lane, and `PinnedConn.awaitLeaf` runs one `IO` action
-  and resumes the pinned step on that owner. The routes' handlers are `PinnedHandler` and
-  `PinnedUpgradeHandler`, so their request-body pulls and their own work are pinned computations on
-  the same owner lane: there is no IO handler thread and no body handover queue.
+  and resumes the pinned step on that owner. The pinned routes' handlers are `PinnedHandler` and
+  `PinnedUpgradeHandler`, and the dispatched route adds `DispatchHandler`, whose request body is
+  live on the owner lane, and `MailboxHandler`, whose request body the route buffered before the
+  offer. The pinned handlers' request-body pulls and their own work are pinned computations on the
+  same owner lane: there is no IO handler thread and no body handover queue.
 
-  The request body stays lazy: `PinnedRequest.body.next` decodes the bytes already available and
-  calls `PinnedConn.recv` only when the decoder needs more, so the peer's bytes are read by the
-  handler's own pull rather than ahead of it. After the handler returns, the route drains the
-  remainder on the owner lane before deciding reuse, so the next request starts at the decoder's
-  exact rest bytes and a body-cap or trailer-field crossing is still observed and suppresses the
-  response. A body that fails or is truncated hands the handler the received prefix followed by
-  the typed error. Response framing, chunking and every socket write stay on the owner lane; only
-  the IO response body source's `openReader`/`next` work runs on the route's blocking pool, which
-  keeps a gated SSE producer from occupying the carrier. -/
+  The request body stays lazy on the pinned routes' inline path (the mailbox selection buffers it
+  before the offer): `PinnedRequest.body.next` decodes the bytes already available and calls
+  `PinnedConn.recv` only when the decoder needs more, so the peer's bytes are read by the handler's
+  own pull rather than ahead of it. On the inline path, after the handler returns, the route drains
+  the remainder on the owner lane before deciding reuse, so the next request starts at the
+  decoder's exact rest bytes and a body-cap or trailer-field crossing is still observed and
+  suppresses the response. A body that fails or is truncated hands the handler the received prefix
+  followed by the typed error. Response framing, chunking and every socket write stay on the owner
+  lane; only the IO response body source's `openReader`/`next` work runs on the route's blocking
+  pool, which keeps a gated SSE producer from occupying the carrier. -/
 
 /-- Map one completed leaf registration back into the pinned effect. -/
 private def pinnedLeafResult {α : Type} (result : LeanIn.Runtime.PinnedConn.LeafResult α) :
@@ -969,6 +977,17 @@ private partial def drainRequestBodyPinned (cursor : PinnedBodyCursor) :
   | .end => pure (some (← pinnedLiftIO cursor.pc cursor.rest.get))
   | .error _ => pure none
 
+/-- Pull the request body cursor to its completion while retaining every delivered piece,
+returning the buffered body and the bytes beyond it, or `none` when the body failed, was
+truncated, or crossed its cap. The cursor's own completion path is the one used, so the body cap
+and trailer-field limit are observed identically. -/
+private partial def bufferRequestBodyPinned (cursor : PinnedBodyCursor) (acc : ByteArray) :
+    LeanIn.Runtime.Pinned (Option (ByteArray × ByteArray)) := do
+  match ← cursor.next with
+  | .piece piece => bufferRequestBodyPinned cursor (acc ++ piece)
+  | .end => pure (some (acc, ← pinnedLiftIO cursor.pc cursor.rest.get))
+  | .error _ => pure none
+
 /-- Write a fixed-length response body on the pinned connection, checking every piece against the
 declared count and the final count against it exactly. Every pull is the source's `IO` work, so it
 runs on the route's blocking pool; only the count check and the sends are the owner's. -/
@@ -1188,15 +1207,16 @@ private def finishUpgradePinned {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
       handOverPinned pc pool onRefusal head afterHead handover
       pure none
 
-/-- Serve one accepted connection on a pinned route: read one request head, hand the handler a live
-body cursor on the connection's owner lane, and let `finish` write the handler's result. `finish`
-returns the next request's already-read bytes when the connection stays in HTTP dispatch, and
-`none` when this connection is finished. The request body's framing is validated before the
+/-- Serve one accepted connection on a pinned route: read one request head, hand the route's
+`handle` a live body cursor on the connection's owner lane, and let `finish` write the result.
+`finish` returns the next request's already-read bytes when the connection stays in HTTP dispatch,
+and `none` when this connection is finished. The request body's framing is validated before the
 handler runs, so a contradictory request never reaches it. A handler that raises writes no
-response byte and ends the connection, which is both routes' unchanged handler-error behavior. -/
-private partial def handleConnectionPinned {Context Result : Type}
-    (handlerContext : Context) (pool : LeanIn.Runtime.BlockingPool)
-    (handler : Context → PinnedRequest → LeanIn.Runtime.Pinned Result)
+response byte and ends the connection, which is the handler-error behavior of `serve`,
+`serveUpgrade`, and `serveDispatched`'s inline selection. -/
+private partial def handleConnectionPinned {Result : Type}
+    (pool : LeanIn.Runtime.BlockingPool)
+    (handle : Http.H1.RequestHead → PinnedBodyCursor → LeanIn.Runtime.Pinned Result)
     (finish : Http.H1.RequestHead → ByteArray → PinnedBodyCursor → Result →
       LeanIn.Runtime.Pinned (Option ByteArray))
     (requestLimits : RequestLimits)
@@ -1229,11 +1249,10 @@ private partial def handleConnectionPinned {Context Result : Type}
             let cursor ← pinnedLiftIO pc
               (PinnedBodyCursor.new pc requestLimits.wire requestLimits.maxBodyBytes decoder
                 afterHead)
-            let result ←
-              handler handlerContext { head := head, body := { next := cursor.next } }
+            let result ← handle head cursor
             match ← finish head afterHead cursor result with
             | some rest =>
-                handleConnectionPinned handlerContext pool handler finish requestLimits pc rest
+                handleConnectionPinned pool handle finish requestLimits pc rest
             | none => pure ()
 
 /-- Run a pinned route on LeanIn's group-carrier entrypoint: create the route's hooks and
@@ -1280,7 +1299,8 @@ def serve {cap : Nat} {Context : Type}
       fun _ _ => pure ()) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   servePinned executor p address count? forceHandoff announce (fun pool pc =>
-    handleConnectionPinned handlerContext pool handler
+    handleConnectionPinned pool
+      (fun head cursor => handler handlerContext { head := head, body := { next := cursor.next } })
       (finishResponsePinned pc pool) requestLimits pc ByteArray.empty)
 
 /-- Serve upgrade-capable results on LeanIn's pinned group-carrier route. An ordinary response is
@@ -1290,8 +1310,8 @@ handover writes its 101 head and runs its pinned continuation over the same acce
 which then parses no further HTTP request. A handover the route refuses is delivered to
 `onRefusal` as its typed `HandoverRefusal` before any response byte; only that connection then
 closes without a response, and the route keeps serving. `onRefusal` is required, so a refusal is
-never dropped. This is the only route that executes a handover: `serveShared`, `StdHandler`, and
-`Compat` keep their own response policies and no upgrade path. The handler is a
+never dropped. This is the only route that executes a handover: `serveDispatched`, `serveShared`,
+`StdHandler`, and `Compat` keep their own response policies and no upgrade path. The handler is a
 `PinnedUpgradeHandler Context (UpgradeChannel cap)` invoked once per parsed request. The group
 binds `address` on `p` carriers of `executor`; `handlerContext` is the caller's own value, never
 `ServerContext`, and `count?`, `forceHandoff` and `announce` are the same LeanIn startup controls
@@ -1307,7 +1327,8 @@ def serveUpgrade {cap : Nat} {Context : Type}
       fun _ _ => pure ()) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   servePinned executor p address count? forceHandoff announce (fun pool pc =>
-    handleConnectionPinned handlerContext pool handler
+    handleConnectionPinned pool
+      (fun head cursor => handler handlerContext { head := head, body := { next := cursor.next } })
       (finishUpgradePinned pc pool onRefusal) requestLimits pc ByteArray.empty)
 
 /-- Serve on the caller-owned loop with the caller's `ServerContext`. The route binds `address` on
@@ -1364,5 +1385,155 @@ def serveShared {cap : Nat} (context : ServerContext cap)
         -- closes it; reporting here contains the failure to that connection.
         liftIO (onBodyFailure error))
   LeanIn.Runtime.serveShared context.loop context.executor hooks address count? announce body
+
+/-- Build one mailbox job for a buffered request: spawn the handler computation on the executor
+through the shared spawn route, whose completion can land on any carrier because the drain
+awaiting it may be on another carrier; await that task as a runtime computation, so the drain's
+carrier is released while the handler runs; then resume the suspended pinned connection on its
+owner lane with the response, or report the failure through `onHandlerFailure` and resume the
+connection with no response. -/
+private def mailboxJob {cap : Nat} {Context : Type} (executor : LeanIn.Runtime.Executor cap)
+    (mailbox : RequestMailbox Context) (context : Context) (request : BufferedRequest)
+    (resume : LeanIn.Runtime.PinnedConn.LeafResult (Option Http.Server.Response) → IO Unit) :
+    LeanIn.Task.Async Unit := do
+  let handlerTask ← LeanIn.Task.Async.ofIO
+    (LeanIn.Runtime.spawnShared executor (mailbox.handler context request))
+  let outcome ← LeanIn.Task.Async.await handlerTask
+  match outcome with
+  | .ok response => LeanIn.Task.Async.ofIO (resume (.value (some response)))
+  | .error error => LeanIn.Task.Async.ofIO do
+      mailbox.onHandlerFailure error
+      resume (.value none)
+
+/-- The admission counter of one dispatched route: the bound and the occupancy of connections
+currently being served, shared across the group's carriers and created before the group starts.
+The count is occupancy, not cumulative admissions: a refused connection changes no slot, and an
+admitted connection's slot is released when its connection ends. -/
+private structure AdmissionGate where
+  bound : Nat
+  serving : Std.Mutex Nat
+
+/-- Create the admission gate for a route whose options bound admissions at `bound`. -/
+private def AdmissionGate.new (bound : Nat) : IO AdmissionGate := do
+  pure { bound := bound, serving := ← Std.Mutex.new (0 : Nat) }
+
+/-- Read the current occupancy and take a slot for one connection when fewer than `bound`
+connections are being served. The read and the increment are one critical section, so concurrent
+carriers cannot both take the same free slot. -/
+private def AdmissionGate.admit (gate : AdmissionGate) : IO Bool :=
+  gate.serving.atomically do
+    let serving ← get
+    if serving < gate.bound then
+      set (serving + 1)
+      return true
+    else
+      return false
+
+/-- Release one admitted connection's slot when its body ends. -/
+private def AdmissionGate.release (gate : AdmissionGate) : IO Unit :=
+  gate.serving.atomically do
+    let serving ← get
+    set (serving - 1)
+
+/-- Run one accepted connection's body under the route's admission gate. An absent gate admits
+every connection with no counter traffic; `some gate` admits the connection only while the bound
+is open. A connection beyond the bound returns without reading or writing a byte, and the
+accepted connection then closes on its own owner through the route's existing teardown while
+the route keeps serving. An admitted connection's slot is released on every exit — a successful
+return, a body or handler failure, and cancellation — before a failure is rethrown, so the slot
+is free for the next accept. -/
+private def serveWithAdmission (gate? : Option AdmissionGate)
+    (pc : LeanIn.Runtime.PinnedConn) (body : LeanIn.Runtime.Pinned Unit) :
+    LeanIn.Runtime.Pinned Unit := do
+  match gate? with
+  | none => body
+  | some gate =>
+      if ← pinnedLiftIO pc gate.admit then
+        let result ← try
+            body
+          catch error => do
+            pinnedLiftIO pc gate.release
+            throw error
+        pinnedLiftIO pc gate.release
+        pure result
+      else pure ()
+
+/-- Serve ordinary HTTP responses on the pinned group-carrier route through the one dispatch
+interface. `.inline` runs the handler on the connection's owner lane with the same pipeline,
+refusal, limits, framing, reuse and handler-error behavior `serve` has: a handler that raises
+writes no response byte, ends the connection, and LeanIn stops accepting.
+
+`.mailbox` drains the request body on the owner lane into a buffer, then offers the handler
+computation to the selection's bounded mailbox as a job that spawns the handler off the
+connection's lane and awaits its completion. The connection's progress is withheld through
+`PinnedConn.awaitLeaf` until the job's outcome returns to the owner lane — a full mailbox
+therefore withholds that connection without parking its lane — and the owner lane then writes a
+successful response with the same reuse policy and keep-alive loop the inline path uses. A
+handler computation that fails closes its connection without writing a response byte and calls
+the mailbox's required `onHandlerFailure` callback; the route keeps serving the remaining
+connections. That differs deliberately from the inline route's stop-accepting handler-error
+behavior.
+
+`options.admission?` bounds the connections currently being served on both selection branches:
+`some n` refuses a connection accepted while `n` connections are already being served — the
+connection is closed at the accept boundary on its own owner without a request byte read or a
+response byte written, and the route keeps serving the connections it admitted — while `none`
+admits every accepted connection. The count is occupancy, so a refused connection frees no slot
+and a connection's slot is released when its keep-alive session ends. `serve` and
+`serveUpgrade` are untouched. -/
+def serveDispatched {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress)
+    (selection : DispatchSelection Context)
+    (options : DispatchOptions := {})
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ()) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
+  let gate? ← match options.admission? with
+    | some bound => some <$> AdmissionGate.new bound
+    | none => pure none
+  match selection with
+  | .inline handler =>
+      servePinned executor p address count? forceHandoff announce (fun pool pc =>
+        serveWithAdmission gate? pc
+          (handleConnectionPinned pool
+            (fun head cursor => do
+              let lane? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
+              handler handlerContext
+                { head := head, lane? := lane?, body := .live cursor.next })
+            (finishResponsePinned pc pool) requestLimits pc ByteArray.empty))
+  | .mailbox mailbox =>
+      servePinned executor p address count? forceHandoff announce (fun pool pc =>
+        serveWithAdmission gate? pc
+          (handleConnectionPinned pool
+            (fun head cursor => do
+              let body? ← bufferRequestBodyPinned cursor ByteArray.empty
+              match body? with
+              | none => pure none
+              | some (body, rest) => do
+                  if ← pinnedLiftIO pc cursor.overflowed.get then pure none
+                  else if ← pinnedLiftIO pc cursor.trailerLimited.get then pure none
+                  else do
+                    let lane? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
+                    let outcome? ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
+                      let job : LeanIn.Task.Async Unit :=
+                        mailboxJob executor mailbox handlerContext
+                          { head := head, lane? := lane?, body := body } resume
+                      let _ ← Mailbox.offer mailbox.mailbox job
+                      pure ()
+                    match outcome? with
+                    | .value (some response) => pure (some (response, rest))
+                    | _ => pure none)
+            (fun head _afterHead _cursor result =>
+              match result with
+              | some (response, rest) => do
+                  let reusable ←
+                    writeResponsePinned pc pool head.method
+                      (reusableConnection head response) response
+                  if reusable then pure (some rest) else pure none
+              | none => pure none)
+            requestLimits pc ByteArray.empty))
 
 end HttpServerLeanin
