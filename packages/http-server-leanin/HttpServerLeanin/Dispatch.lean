@@ -1,0 +1,182 @@
+/-
+  The bounded worker mailbox pool.
+
+  A mailbox pool is a fixed set of bounded channels, one per worker drain loop. An offer is a
+  non-blocking send that rotates across the channels: it returns `admitted` when a channel takes
+  the job and `withheld` when every channel is full, in which case the job enters a withheld
+  queue and no channel slot is consumed. A drain loop waits on its own channel, runs a received
+  job to completion, then re-offers the withheld queue from the front until an offer is withheld
+  again. Every withheld job therefore runs once a drain frees room, and the queue preserves the
+  order in which offers found no room.
+
+  The pool is generic over the job type: an HTTP/1.1 request's handler job and an HTTP/2
+  stream's work item are both offerable without reshaping this module. It uses the channel's
+  own `trySend` and `recv`, the runtime executor for the drain loops, and the runtime's shared
+  push route for receiver wakes.
+-/
+import LeanIn.Runtime.Basic
+import LeanIn.Task.Sync
+
+namespace HttpServerLeanin
+
+namespace Dispatch
+
+/-- What a non-blocking offer did. `admitted` means a mailbox took the job and its drain loop
+runs it; `withheld` means every mailbox was full — nothing was enqueued, the job is registered
+for re-offer, and the offering caller withholds its progress until its job eventually runs. -/
+inductive OfferOutcome where
+  | admitted
+  | withheld
+  deriving Repr, BEq, DecidableEq
+
+/-- A job type a mailbox drain loop can run: `run` executes one job to completion in `IO`. The
+capability is explicit because a generic drain loop cannot apply an arbitrary `Job` as `IO Unit`
+on its own; the `IO Unit` instance runs the closure itself, which is the form the HTTP/1.1
+dispatch route offers. -/
+class MailboxJob (Job : Type) where
+  run : Job → IO Unit
+
+instance : MailboxJob (IO Unit) where
+  run act := act
+
+/-- The withheld register: a two-list FIFO, so registering an offer that found no room is O(1)
+and re-offer takes the oldest withheld job first. Each job is prepended once and moved by at
+most one reverse, so both ends are O(1) amortised. -/
+private structure WithheldQueue (Job : Type) where
+  front : List Job
+  back : List Job
+
+private def WithheldQueue.push {Job : Type} (q : WithheldQueue Job) (job : Job) :
+    WithheldQueue Job :=
+  { q with back := job :: q.back }
+
+private def WithheldQueue.pop? {Job : Type} (q : WithheldQueue Job) :
+    Option (Job × WithheldQueue Job) :=
+  match q.front with
+  | job :: rest => some (job, { q with front := rest })
+  | [] =>
+      match q.back.reverse with
+      | [] => none
+      | job :: rest => some (job, { q with front := rest, back := [] })
+
+/-- One bounded worker mailbox pool with its drain loops. Generic over the job: an HTTP/1.1
+request's handler job and an HTTP/2 stream's work item are both offerable. Offers use the
+channel's non-blocking `trySend` (a full mailbox reports `full` and nothing is enqueued); each
+drain loop pops a job, runs it to completion, then re-offers the withheld register until an
+offer is withheld again. -/
+structure Mailbox (Job : Type) where
+  private mk ::
+  private channels : Array (LeanIn.Task.Sync.Channel Job)
+  private push : LeanIn.Task.Item → BaseIO Unit
+  private lock : Std.BaseMutex
+  private withheld : IO.Ref (WithheldQueue Job)
+  private rotation : IO.Ref Nat
+
+/-- Take the pool lock around `act`. The critical sections only read and update pool state and
+issue non-blocking channel sends; no action inside waits on mailbox room. -/
+private def Mailbox.withLock {Job : Type} {α : Type} (m : Mailbox Job) (act : IO α) : IO α := do
+  m.lock.lock
+  try
+    act
+  finally
+    m.lock.unlock
+
+/-- Try to place `job` in a channel, starting at rotation position `start` and visiting every
+channel once. Returns the channel index that took the job, or `none` when every channel reported
+`full`. The caller holds the pool lock. -/
+private partial def tryPlaceFrom {Job : Type}
+    (channels : Array (LeanIn.Task.Sync.Channel Job))
+    (push : LeanIn.Task.Item → BaseIO Unit) (job : Job) (start offset : Nat) :
+    IO (Option Nat) := do
+  let n := channels.size
+  if offset < n then
+    let i := (start + offset) % n
+    match channels[i]? with
+    | none => tryPlaceFrom channels push job start (offset + 1)
+    | some channel =>
+        match ← LeanIn.Task.Sync.Channel.trySend channel job push with
+        | .sent => pure (some i)
+        | .full => tryPlaceFrom channels push job start (offset + 1)
+        | .closed =>
+            throw (IO.userError s!"HttpServerLeanin.Dispatch.Mailbox.offer: mailbox {i} is closed; \
+              a mailbox channel is never closed, so the offer has no mailbox to enter")
+  else
+    pure none
+
+/-- Re-offer withheld jobs from the front of the register until one finds no room again. The
+whole pass holds the pool lock, so a withheld job is offered before any later offer can take a
+freed slot, and a job that is not placed stays at the front for the next pass. -/
+private def reofferWithheld {Job : Type} (m : Mailbox Job) : IO Unit :=
+  m.withLock do
+    let n := m.channels.size
+    let mut offering := true
+    while offering do
+      let withheld ← m.withheld.get
+      match withheld.pop? with
+      | none => offering := false
+      | some (job, rest) =>
+          let rotation ← m.rotation.get
+          match ← tryPlaceFrom m.channels m.push job (rotation % n) 0 with
+          | some i =>
+              m.withheld.set rest
+              m.rotation.set ((i + 1) % n)
+          | none => offering := false
+
+/-- One mailbox's drain loop: wait on its own channel, run the received job to completion, then
+re-offer the withheld register until an offer is withheld again. -/
+private partial def drainLoop {Job : Type} [MailboxJob Job] (m : Mailbox Job)
+    (channel : LeanIn.Task.Sync.Channel Job) : LeanIn.Task.Async Unit := do
+  match ← LeanIn.Task.Sync.Channel.recv channel with
+  | .value job =>
+      let _ : Unit ← LeanIn.Task.Async.ofIO (MailboxJob.run job)
+      let _ : Unit ← LeanIn.Task.Async.ofIO (reofferWithheld m)
+      drainLoop m channel
+  | .closed => pure ()
+  | .empty => pure ()
+
+/-- Create a pool of `mailboxes` bounded channels of `capacity` jobs each and start one drain
+loop per channel on `executor`. A zero mailbox count or a zero capacity is refused, naming the
+value, as `Sync.Channel.new` refuses a zero capacity: a pool with no mailbox takes no offer and
+a mailbox with no room admits none. -/
+def Mailbox.new (Job : Type) {cap : Nat} [MailboxJob Job]
+    (executor : LeanIn.Runtime.Executor cap) (mailboxes : Nat) (capacity : Nat) :
+    IO (Mailbox Job) := do
+  if mailboxes == 0 then
+    throw (IO.userError s!"HttpServerLeanin.Dispatch.Mailbox.new: mailboxes {mailboxes} leaves no mailbox to take an offer, so no job could ever run; a bounded pool needs at least one mailbox")
+  if capacity == 0 then
+    throw (IO.userError s!"HttpServerLeanin.Dispatch.Mailbox.new: capacity {capacity} leaves no room for a job, so no offer could ever be admitted; a rendezvous needs a different shape than a buffer")
+  let mut channels : Array (LeanIn.Task.Sync.Channel Job) := #[]
+  for _ in List.range mailboxes do
+    channels := channels.push (← LeanIn.Task.Sync.Channel.new Job capacity)
+  let withheld ← IO.mkRef ({ front := [], back := [] } : WithheldQueue Job)
+  let rotation ← IO.mkRef (0 : Nat)
+  let lock ← Std.BaseMutex.new
+  let m : Mailbox Job :=
+    { channels := channels, push := LeanIn.Runtime.sharedPush executor, lock := lock,
+      withheld := withheld, rotation := rotation }
+  for channel in channels do
+    let _ ← LeanIn.Runtime.Handle.spawn (LeanIn.Runtime.handle executor) .normal
+      (drainLoop m channel)
+  pure m
+
+/-- Offer a job without blocking: rotate across the mailboxes from the current rotation
+position and return `admitted` when a channel takes the job; if every channel reports `full`,
+register the job at the back of the withheld queue and return `withheld`, enqueueing nothing.
+The offering caller waits for nothing here and never parks; its withheld progress stays with
+the caller until a drain frees room and re-offers the job. -/
+def Mailbox.offer {Job : Type} (m : Mailbox Job) (job : Job) : IO OfferOutcome :=
+  m.withLock do
+    let n := m.channels.size
+    let rotation ← m.rotation.get
+    match ← tryPlaceFrom m.channels m.push job (rotation % n) 0 with
+    | some i =>
+        m.rotation.set ((i + 1) % n)
+        pure .admitted
+    | none =>
+        let withheld ← m.withheld.get
+        m.withheld.set (withheld.push job)
+        pure .withheld
+
+end Dispatch
+
+end HttpServerLeanin
