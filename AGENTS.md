@@ -392,7 +392,7 @@ Run every command through the flake from the repository root.
   fixture peers remain the peers of the pre-existing route and client contracts; this seam
   contract adds the client-stack↔server pairing those contracts do not exercise. The only doubles
   are scripted handlers and a check-owned handler register; no external network, peer process,
-  model, clock, or fixture file is involved, and the gated failure scenario runs under an outer
+  model, clock, or fixture file is involved, and the failure scenario runs under an outer
   `timeout`. The single-stream scenario pins one response's status, headers and body octets
   byte-exact against the same scripted body source the handler returns; the two-concurrent-streams
   scenario opens two streams on one connection before awaiting either handle and pins the peer
