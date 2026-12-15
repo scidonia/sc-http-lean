@@ -46,3 +46,12 @@ lean_exe «http-server-leanin-c2-dispatch-inline-contract» where
   root := `C2DispatchInlineContract
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The C3 mailbox-dispatch contract: loopback exchanges through the dispatched route's mailbox
+selection observe a gated handler off the connection's lane, capacity-1 withholding at the route,
+keep-alive reuse, and a failing handler's connection-local containment. It is not a default
+target and links the same native libraries. -/
+lean_exe «http-server-leanin-c3-mailbox-dispatch-contract» where
+  root := `C3MailboxDispatchContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
