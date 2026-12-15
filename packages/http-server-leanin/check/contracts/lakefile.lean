@@ -37,3 +37,12 @@ lean_exe «http-server-leanin-c1-mailbox-contract» where
   root := `C1MailboxContract
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The C2 dispatch-inline contract: loopback keep-alive exchanges through the dispatched route's
+inline selection record the serving lane per request, compare the client-observed sequence with
+`serve`, pull the live request body cursor, and observe per-connection identity stability on two
+carriers. It is not a default target and links the same native libraries. -/
+lean_exe «http-server-leanin-c2-dispatch-inline-contract» where
+  root := `C2DispatchInlineContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

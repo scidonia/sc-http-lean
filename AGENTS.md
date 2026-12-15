@@ -266,15 +266,24 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash -c '
     cd packages/http-server-leanin/check/contracts &&
     lake build http-server-leanin-c1-mailbox-contract &&
-    timeout --kill-after=1s 40s lake exe http-server-leanin-c1-mailbox-contract'
+    timeout --kill-after=1s 40s lake exe http-server-leanin-c1-mailbox-contract &&
+    lake build http-server-leanin-c2-dispatch-inline-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-c2-dispatch-inline-contract'
   ```
   The `c1-mailbox-contract` covers the bounded dispatch mailbox: a gated admitted job holds the
   mailbox, a queued offer is admitted while a further offer is withheld without starting its
   job, the gate's release runs the gated, queued and withheld jobs exactly once with the
   withheld job starting only after the release, ten jobs across two mailboxes each run exactly
   once, and `Mailbox.new` refuses a zero capacity and a zero mailbox count, each refusal naming
-  the offending value. The command runs under an outer timeout because a stalled drain must not
-  hang the check.
+  the offending value. The `c2-dispatch-inline-contract` covers the dispatched route's inline
+  serving path and serving-lane identity: across one keep-alive connection the handler-observed
+  `lane?` values are `some` and equal while both responses carry the scripted status and body,
+  the same scripted exchange through `serve` yields the same client-observed status, body and
+  persistence sequence with no `Connection: close` on reuse, the handler pulls the live request
+  body cursor to `.end` and the client reads exactly the posted bytes back, and on two carriers
+  each of four sequential connections keeps its own constant `lane?` across its two requests,
+  with the identities across connections printed rather than pinned. The command runs under an
+  outer timeout because a stalled drain must not hang the check.
 - `transport-std` base and runtime checks. The runtime check compiles the pinned TLS peer on
   loopback and generates temporary localhost certificates, so `cc` and `openssl` must be on
   `PATH`; it uses no public network. It also drives TLS 1.3 post-handshake authentication
