@@ -16,9 +16,10 @@
   `LeanIn.Net.Tcp.Client` instead: no owner binding, the same typed read outcomes, the same
   connect-deadline reduction and post-connect deadline check, and a send or release classified
   onto the same typed send and cleanup outcomes. This adapter issues every carrier
-  operation on the lane that connected the handle — the exchange's own pump — and callers issue
-  their exchanges through `Runtime.runOn` on the loop and executor they own. One definition,
-  `closePinned`, is the package's only pinned teardown, reached through the TCP record's `close`; on
+  operation from the exchange's own pump — for the pinned client, the lane that connected the
+  handle — and callers issue their exchanges through `Runtime.runOn` on the loop and executor they
+  own. One definition, `closePinned`, is the package's only pinned teardown, reached through the
+  pinned TCP record's `close`; on
   LeanIn 0.10 it is the handle's owner-lane close, which is the only teardown the pinned surface
   offers, so a runtime that later gains a foreign close or cancel changes that definition alone.
 

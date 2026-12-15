@@ -54,7 +54,9 @@ as the end of input.
 `deadlineAt` also reduces the connect timeout and bounds TLS protocol-input waits; the pinned
 connect API measures that timeout on the live clock, so under `Clock.live` the reduced timeout
 bounds the connect, while an injected clock cannot interrupt an in-flight TCP/DNS connect at the
-injected instant. For TLS, a raw transport end is reported with `Tls.Session.inputEof`; only the
+injected instant. The ordinary client's connect caps `LeanIn.Net.Tcp.connectHostWithClock` the same
+way and measures its budget on the caller's clock, so an injected clock decides the whole connect
+budget. For TLS, a raw transport end is reported with `Tls.Session.inputEof`; only the
 session's clean `close_notify` end reaches the engine as `.endOfInput`, and `.truncated` is a TLS
 failure. The ALPN offer preserves `Config.tlsAlpn`'s order and only `none` or `http/1.1` is
 accepted after the handshake, so another negotiated selection is `Error.unsupportedAlpn` before any

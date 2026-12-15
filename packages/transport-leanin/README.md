@@ -47,7 +47,7 @@ socket and feeds the session, which performs no transport I/O of its own.
 | `Stream.response : Http.StreamResponse` | The final head, available before any body byte. |
 | `Stream.read? : Stream → Task.EAsync Error (Option Http.StreamPiece)` | Pull one body chunk or the trailer section; `none` after completion. |
 | `Stream.close : Stream → Task.EAsync Error Unit` | Release the carrier early. Idempotent. |
-| `Config` | The engine's `Limits`, TLS read size and connect timeout (capped by `Controls.deadlineAt`), CA trust anchor (`caFile`), optional paired client certificate/key (`tlsClientCertFile`/`tlsClientKeyFile`, both `none` by default), and ALPN offer. |
+| `Config` | The engine's `Limits`, TLS read size and connect timeout (capped by `Controls.deadlineAt`), the carrier's `clientKind` (`.pinned` by default, or `.ordinary` for the ordinary `LeanIn.Net.Tcp.Client`), CA trust anchor (`caFile`), optional paired client certificate/key (`tlsClientCertFile`/`tlsClientKeyFile`, both `none` by default), and ALPN offer. |
 | `Controls` | The caller's runtime `hooks` and `clock`, its stop token, the relative `readDeadline` bound for each carrier read, and the absolute `deadlineAt` instant, in nanoseconds on `clock.now`, for the whole exchange. `Controls.withoutStop hooks clock` makes a never-set token with neither bound. |
 | `Error` | URL/scheme refusals, resolve/connect/send/receive failures, a typed `Tls.Error`, an unsupported negotiated ALPN, an invalid TLS read geometry, the engine's typed `Failure`, and cleanup failure. A connect refused because the absolute deadline had already passed is `.connectFailed`; an expired TLS handshake or response read is `.protocolFailed .deadlineExpired`. |
 
@@ -191,11 +191,14 @@ can end it while the write is in progress.
 During response pumping, these signals pass through `ReadSignal.toEngineInput` as engine `.cancel`
 or `.deadline`. During the TLS handshake or a TLS write's protocol-input read, the same signal is
 returned directly as `.protocolFailed .cancelled` or `.protocolFailed .deadlineExpired`. A terminal
-response-read failure triggers best-effort carrier cleanup on the owning lane.
-`Stream.close` and pool-driven teardown must also run on that lane. LeanIn `v0.14.0` compares
-executor tokens in `Pinned.cancel` and `Pinned.await`, so a cancellation from a same-numbered
-worker of a foreign executor is refused; a foreign close and per-write cancellation remain absent,
-and close stays owner-affine. `Stream.close` awaits the carrier close and remains idempotent.
+response-read failure triggers best-effort carrier cleanup — on the owning lane for the pinned
+client, and from whichever step runs the exchange for the ordinary client. For the pinned client,
+`Stream.close` and pool-driven teardown must also run on that lane; the ordinary client's release
+is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.14.0` compares
+executor tokens in `Pinned.cancel` and `Pinned.await`, so on the pinned client a cancellation from
+a same-numbered worker of a foreign executor is refused; a foreign pinned close and per-write
+cancellation remain absent, and the pinned close stays owner-affine. `Stream.close` awaits the
+carrier close and remains idempotent.
 `Error.isDeadlineExpired` recognizes the `.protocolFailed .deadlineExpired` outcome; a connect
 refused because the absolute deadline had already passed is `.connectFailed` and does not match it.
 

@@ -99,7 +99,9 @@ structure Controls where
   .deadlineExpired`, and a request write already in flight is not preempted. The pinned connect API
   measures its reduced timeout on the live clock: under `Clock.live` the timeout bounds the connect
   (at whole-millisecond resolution), while an injected clock cannot interrupt an in-flight TCP/DNS
-  connect at the injected instant. -/
+  connect at the injected instant. The ordinary connect (`.clientKind := .ordinary`) measures its
+  reduced timeout on the caller's clock through `Tcp.connectHostWithClock`, so an injected clock
+  decides the whole connect budget instead. -/
   deadlineAt : Option Nat := none
 
 namespace Controls
