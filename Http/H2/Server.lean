@@ -20,7 +20,11 @@
   Inbound request streams are framed from HEADERS and CONTINUATION. A fragmented header block is
   assembled under the connection-wide HPACK dynamic table and decoded once when its final
   CONTINUATION arrives; while a block is open, only a CONTINUATION for that stream may arrive
-  (RFC 9113 §6.2). A request head maps `:method`, `:scheme`, `:authority`, and `:path` to
+  (RFC 9113 §6.2). The block's accumulated payload octets are bounded by `maxHeaderListSize` at
+  assembly: a HEADERS or CONTINUATION fragment that would carry the block past the decoded
+  header-list cap is refused as `HpackError.headerListTooLarge` before the block is joined or
+  decoded, with `maxHeaderBlockFrames` as the secondary structural bound on the fragment count. A
+  request head maps `:method`, `:scheme`, `:authority`, and `:path` to
   `RequestHead` and keeps the regular fields as `Http.Header` in wire order. Pseudo-header fields
   must precede regular fields and may not repeat; a CONNECT request (RFC 9113 §8.5) requires
   `:method` and `:authority` and forbids `:scheme` and `:path`, while every other request requires
@@ -481,7 +485,9 @@ inductive Action where
 
 /-- The number of frames one fragmented header block may occupy. The bound keeps a peer that never
 ends a header block from retaining fragments without bound; the frame that would exceed it is a
-connection-level `ProtocolError.tooManyFrames` refusal. -/
+connection-level `ProtocolError.tooManyFrames` refusal. It is the secondary structural bound on
+the fragment count; the primary bound on the fragmented block's accumulated payload octets is
+`maxHeaderListSize`, refused at assembly as `HpackError.headerListTooLarge`. -/
 def maxHeaderBlockFrames : Nat := 1024
 
 /-- The unsent response body bytes, mirroring the client core's upload buffer: `pending` holds
@@ -528,6 +534,8 @@ private structure PendingHeaderBlock where
   streamId : UInt32
   endStream : Bool
   frames : Nat := 1
+  /-- The cumulative payload octets of this block's fragments so far. -/
+  octets : Nat := 0
   fragments : Array ByteArray := #[]
   target : HeaderTarget := .newStream
 
@@ -867,6 +875,8 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
     match Codec.applicationPayload? frame with
     | .error error => throw (.protocol (.malformedFrame error))
     | .ok block =>
+      if block.size > maxHeaderListSize then
+        throw (.hpack .headerListTooLarge)
       let endStream := Codec.Flags.has frame.flags Codec.Flags.endStream
       let endHeaders := Codec.Flags.has frame.flags Codec.Flags.endHeaders
       match findStream? state.streams frame.streamId with
@@ -901,6 +911,7 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
                       { streamId := frame.streamId
                         endStream := true
                         frames := 1
+                        octets := block.size
                         fragments := #[block]
                         target := .trailers } } }
       | none =>
@@ -916,6 +927,7 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
                         { streamId := frame.streamId
                           endStream := endStream
                           frames := 1
+                          octets := block.size
                           fragments := #[block]
                           target := .discard } } }
         else if frame.streamId == 0 || frame.streamId % 2 == 0
@@ -944,6 +956,7 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
                       { streamId := frame.streamId
                         endStream := endStream
                         frames := 1
+                        octets := block.size
                         fragments := #[block]
                         target := .newStream } } }
   | .continuation =>
@@ -952,12 +965,15 @@ private def stepFrame (state : State) (frame : Codec.Frame) :
     | some pending =>
       if pending.streamId != frame.streamId then
         throw (.protocol (.unexpectedContinuation frame.streamId))
+      else if pending.octets + frame.payload.size > maxHeaderListSize then
+        throw (.hpack .headerListTooLarge)
       else if pending.frames >= maxHeaderBlockFrames then
         throw (.protocol (.tooManyFrames maxHeaderBlockFrames))
       else
         let pending :=
           { pending with
               frames := pending.frames + 1
+              octets := pending.octets + frame.payload.size
               fragments := pending.fragments.push frame.payload }
         if !Codec.Flags.has frame.flags Codec.Flags.endHeaders then
           pure { state := { state with pending := some pending } }

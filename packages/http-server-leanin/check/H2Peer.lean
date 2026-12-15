@@ -285,7 +285,8 @@ def withH2Route {α : Type} (connections : Nat)
   let announce ← Announce.new
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       let (_carriers, outcome) ←
-        HttpServerLeanin.serveH2 executor () 1 (LeanIn.Runtime.loopback 0) handler options
+        HttpServerLeanin.serveH2 executor () 1 (LeanIn.Runtime.loopback 0) handler
+          (fun _ => pure ()) options
           (count? := some connections)
           (announce := fun address _ => Announce.publish announce address)
       match outcome with
