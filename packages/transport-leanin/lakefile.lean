@@ -58,3 +58,11 @@ lean_exe «transport-leanin-check» where
   root := `Main
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 carrier behavior contract: one bodyless request over the owner-lane relays
+against the package-local loopback peer in mode `mux-single`. Its root module arrives with the
+check source, and the executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-carrier-contract» where
+  root := `H2CarrierContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
