@@ -1,13 +1,25 @@
 /-
 # `TransportLeanin`
 
-The HTTP/1.1 adapter over LeanIn's carrier and the shared TLS session: one exchange runs over one
-`LeanIn.Net.Tcp.PinnedClient` while the pure `Http.Engine` decides every wire outcome. An `https`
-exchange drives a `Tls.Session` over that same carrier. The pinned handle belongs to the carrier
-step that connected it, so every operation on it — an exchange, a stream pull, a takeover, and the
-close — runs through `Runtime.runOn` on the loop and executor the caller owns. Pooled use keeps the
-`pooledPool` carrier on its caller's loop, and `Http.Session.Pool` callers issue pool operations the
-same way.
+The HTTP/1.1 adapter over LeanIn's carrier and the shared TLS session: one exchange runs over the
+TCP client `Config.clientKind` selects — the owner-affine `LeanIn.Net.Tcp.PinnedClient` by
+default, or the ordinary `LeanIn.Net.Tcp.Client` — while the pure `Http.Engine` decides every wire
+outcome. The
+exchange's carrier seam is built from a `Transport` record: one cancelable bounded read (`recv`,
+with the TCP clients' own outcome shapes — data, clean end, a stop that won, an expired bound),
+one send-all write (`send`), and one release (`close`). Every stop and absolute-deadline
+classification stays in the seam above the record, so a carrier observation reaches the engine
+through the same mapping whichever record supplies it. For `http` and `https` the record is built
+from the selected client: `tcpTransport` builds it from the default pinned client, whose release
+reaches `closePinned`, the package's one pinned teardown, and `tcpTransportUnpinned` builds it
+from the ordinary `LeanIn.Net.Tcp.Client` a caller selects with `Config.clientKind := .ordinary`,
+whose release is not owner-lane. `plainLink` and `tlsLink`,
+and the TLS session's handshake, read, write, and release helpers, are built on the record: an
+`https` exchange drives a `Tls.Session` over the same record. The pinned handle belongs to the
+carrier step that connected it, so every operation on it — an exchange, a stream pull, a takeover,
+and the close — runs through `Runtime.runOn` on the loop and executor the caller owns. Pooled use
+keeps the `pooledPool` carrier on its caller's loop, and `Http.Session.Pool` callers issue pool
+operations the same way.
 
 `TransportLeanin.openStream` resolves and connects the request's authority, writes the request
 head and body, and returns a live `Stream` once the final response head has arrived. The head is
@@ -42,7 +54,9 @@ as the end of input.
 `deadlineAt` also reduces the connect timeout and bounds TLS protocol-input waits; the pinned
 connect API measures that timeout on the live clock, so under `Clock.live` the reduced timeout
 bounds the connect, while an injected clock cannot interrupt an in-flight TCP/DNS connect at the
-injected instant. For TLS, a raw transport end is reported with `Tls.Session.inputEof`; only the
+injected instant. The ordinary client's connect caps `LeanIn.Net.Tcp.connectHostWithClock` the same
+way and measures its budget on the caller's clock, so an injected clock decides the whole connect
+budget. For TLS, a raw transport end is reported with `Tls.Session.inputEof`; only the
 session's clean `close_notify` end reaches the engine as `.endOfInput`, and `.truncated` is a TLS
 failure. The ALPN offer preserves `Config.tlsAlpn`'s order and only `none` or `http/1.1` is
 accepted after the handshake, so another negotiated selection is `Error.unsupportedAlpn` before any
@@ -52,11 +66,14 @@ request byte is written. An `https` exchange with `recvChunkSize == 0` is
 The formal seam between carrier observations and engine inputs is `TransportLeanin.ReadSignal` in
 `TransportLeanin/Refinement.lean`, which imports only the pure HTTP package.
 
-The module also exposes one test-only constructor,
-`TransportLeanin.InternalTesting.connectionWithLink`, which builds a `Connection` over a supplied
-carrier `Link` after the same origin and render checks `connect` performs. It is not supported
-public API: a check uses it to inject a carrier whose close fails, and no production path may call
-it.
+The module also exposes two test-only constructors.
+`TransportLeanin.InternalTesting.connectionWithLink` is public and builds a `Connection` over a
+supplied carrier `Link` after the same origin and render checks `connect` performs. Beside it,
+`TransportLeanin.InternalTesting.connectionWithTransport` is public and builds a `Connection` over
+a supplied `Transport` record through the plain link, after the same checks. Neither is supported
+public API: a check uses the link constructor to inject a carrier whose close fails, and the record
+constructor to complete an exchange over an in-memory carrier that is not a pinned TCP client, and
+no production path may call either.
 
 ```lean
 import TransportLeanin

@@ -6,11 +6,18 @@
   against the package-local loopback peer over `127.0.0.1` and, for the TLS cases, the same peer behind
   the shared `Tls.Session`. The completion-close and close-note cases inject an inline
   callback-backed `Link` instead of the peer, because no real peer can deterministically fail the
-  client's local close. No public network, no host HTTP tool, no language model.
+  client's local close. The transport-record case injects an in-memory `Transport` built from
+  `IO.Ref` state instead of a pinned TCP client, and compares its outcome sequence against the
+  pinned loopback route serving the same scripted response bytes. No public network, no host HTTP
+  tool, no language model.
 
   Each case is a promise of the API, named as such:
 
   * a fixed-length response delivers its header, binary body, and completion;
+  * a complete exchange over an in-memory `Transport` record built from `IO.Ref` state — no socket
+    and no pinned TCP client — delivers the same outcome sequence (head status, body pieces,
+    trailer section, completion) as the pinned loopback route for the same scripted response bytes,
+    writes the engine's rendered request head into the record's sink, and releases the carrier;
   * a known-length request source that supplies three bytes under a declaration of five is refused
     at the carrier: the peer reads the actual request head's five-byte `Content-Length` and exactly
     the three bytes the source yielded, reaches EOF, and observes no excess, while the exchange
@@ -4084,6 +4091,152 @@ def checkCloseNoteAfterRetry (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExec
               (observed == some note)) && ok
             pure ok
 
+/-! ## In-memory transport exchange -/
+
+/-- The response bytes the loopback peer's `normal` target serves: a fixed-length 200 head with
+`Connection: close`, followed by `fixedBody`. The in-memory transport scripts exactly these bytes,
+and the same-run pinned route reads them from the peer for the same request. -/
+def fixedResponseBytes : ByteArray :=
+  utf8 "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n" ++ fixedBody
+
+/-- An in-memory carrier record built from `IO.Ref` state and no socket or pinned client: `recv`
+hands out the scripted response in one bounded chunk and then a clean end, `send` appends every
+written request byte to the sink, and `close` counts releases. The scripted bytes are immediately
+ready, so `recv` reads no wall clock and arms no wait. -/
+structure MemoryTransport where
+  transport : Transport
+  reads : IO.Ref Nat
+  written : IO.Ref ByteArray
+  closes : IO.Ref Nat
+
+/-- Build the in-memory `Transport` over the `IO.Ref` state a case observes. -/
+def memoryTransport (response : ByteArray) : IO MemoryTransport := do
+  let reads ← IO.mkRef (0 : Nat)
+  let written ← IO.mkRef ByteArray.empty
+  let closes ← IO.mkRef (0 : Nat)
+  let cursor ← IO.mkRef (0 : Nat)
+  let transport : Transport :=
+    { recv := fun _controls _clock _deadline => do
+        eaIO (reads.modify (· + 1))
+        let position ← eaIO cursor.get
+        if position >= response.size then
+          pure (.ok (some none))
+        else do
+          let stop := min (position + 65536) response.size
+          let chunk := response.extract position stop
+          eaIO (cursor.set stop)
+          pure (.ok (some (some chunk)))
+      send := fun bytes => do
+        eaIO (written.modify (· ++ bytes))
+      close := fun () => do
+        eaIO (closes.modify (· + 1)) }
+  pure { transport, reads, written, closes }
+
+/-- The outcome sequence one exchange produced: the head status, every returned piece in order
+(body pieces and trailer sections), and completion. Two routes over the same bytes must agree on
+every entry. -/
+def exchangeOutcomeSequence (head : Http.StreamResponse) (drained : Drained) : Array String :=
+  let ending :=
+    match drained.outcome with
+    | .ok () => #["complete"]
+    | .error error => #[s!"error {reprStr error}"]
+  let pieces := drained.pieces.map describePiece
+  #[s!"head status {head.status.code}"] ++ pieces ++ ending
+
+/-- The request bytes the engine's start transition emits, head and nonempty body writes in order,
+as the exchange seam hands them to the carrier. -/
+def renderedRequestBytes (limits : Http.Wire.Limits) (request : Request)
+    (connectionMode : Http.Wire.ConnectionMode) : ByteArray :=
+  let transition := Http.Engine.start limits request connectionMode
+  transition.actions.foldl (fun acc action =>
+    match action with
+    | .writeRequestHead bytes => acc ++ bytes
+    | .writeRequestBody bytes => if bytes.isEmpty then acc else acc ++ bytes
+    | _ => acc) ByteArray.empty
+
+/-- A complete exchange runs over an in-memory `Transport` that is not a pinned TCP client, and its
+outcome sequence matches the pinned loopback route's for the same scripted response bytes. The
+pinned control runs first against the peer's `normal` target, whose response bytes the in-memory
+record scripts; the in-memory route runs through `InternalTesting.connectionWithTransport`,
+`Connection.start`, and `Stream.read?`. The record's sink must receive the engine's rendered request
+head, its read counter must show the scripted response was read, and its close counter must show the
+completion released the carrier once. -/
+def checkTransportRecordExchange (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool :=
+  withPeer executable "normal" none fun peer => do
+    let request := getRequest (plainUrl peer.port)
+    let config := exchangeConfig none
+    let pinned? ←
+      match ← runEA lp e (openStream config request (← unscriptedControls e)) with
+      | .error error => do
+          reportFailure
+            "transport record exchange: the pinned route delivers the response head"
+            (toString error)
+          pure (none : Option (Http.StreamResponse × Drained))
+      | .ok stream => do
+          let drained ← drain lp e stream #[]
+          pure (some (stream.response, drained))
+    match pinned? with
+    | none => pure false
+    | some (pinnedHead, pinnedDrained) => do
+        let memory ← memoryTransport fixedResponseBytes
+        let memoryControls ← unscriptedControls e
+        let memory? ←
+          match ← runEA lp e
+              (TransportLeanin.InternalTesting.connectionWithTransport
+                config request memory.transport) with
+          | .error error => do
+              reportFailure
+                "transport record exchange: the in-memory carrier builds a connection from the record"
+                (toString error)
+              pure (none : Option (Http.StreamResponse × Drained))
+          | .ok connection =>
+              match ← runEA lp e (Connection.start connection request memoryControls .closing) with
+              | .error error => do
+                  reportFailure
+                    "transport record exchange: the in-memory connection starts the exchange"
+                    (toString error)
+                  pure none
+              | .ok (.error error) => do
+                  reportFailure
+                    "transport record exchange: the in-memory connection starts the exchange"
+                    (reprStr error)
+                  pure none
+              | .ok (.ok stream) => do
+                  let drained ← drain lp e stream #[]
+                  pure (some (stream.response, drained))
+        match memory? with
+        | none => pure false
+        | some (memoryHead, memoryDrained) => do
+            let mut ok := true
+            let pinnedSequence := exchangeOutcomeSequence pinnedHead pinnedDrained
+            let memorySequence := exchangeOutcomeSequence memoryHead memoryDrained
+            ok := (← checkEq
+              "transport record exchange: the in-memory route matches the pinned route's outcome sequence"
+              pinnedSequence memorySequence) && ok
+            ok := (← checkEq
+              "transport record exchange: the in-memory response head matches the pinned route's"
+              pinnedHead memoryHead) && ok
+            ok := (← checkEq "transport record exchange: the in-memory head status is 200"
+              200 memoryHead.status.code) && ok
+            ok := (← checkEqBytes
+              "transport record exchange: the in-memory body is the scripted fixed body"
+              fixedBody (dataBytes memoryDrained.pieces)) && ok
+            ok := (← checkCompleted
+              "transport record exchange: the in-memory exchange completes"
+              memoryDrained.outcome) && ok
+            ok := (← checkEqBytes
+              "transport record exchange: the sink received the rendered request head"
+              (renderedRequestBytes config.limits request .closing)
+              (← memory.written.get)) && ok
+            ok := (← checkEq
+              "transport record exchange: the carrier read the scripted response"
+              true (0 < (← memory.reads.get))) && ok
+            ok := (← checkEq
+              "transport record exchange: the completion released the carrier once"
+              1 (← memory.closes.get)) && ok
+            pure ok
+
 /-! ## Released runtime -/
 
 /-- Render a carrier failure by its constructor, so a case that expected one typed result reports
@@ -4202,6 +4355,331 @@ def runSharedPool (executable : String) : IO UInt32 := do
     "FAIL transport-leanin: the shared-pool case failed")
   pure result
 
+/-! ## The unpinned client route -/
+
+/-- One exchange over the public `connect` boundary with the selected client kind: connect, read
+`Connection.clientKind` by BEq on the accessor's own result, start the request on the carrier,
+drain the response to completion with status 200 and the peer's fixed body, and close. -/
+private def carrierKindExchange (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) (config : Config) (expected : ClientKind) (label : String) : IO Bool :=
+  withPeer executable "normal" none fun peer => do
+    let controls ← unscriptedControls e
+    let request := getRequest (plainUrl peer.port)
+    match ← runEA lp e (connect config request controls) with
+    | .error error => do
+        reportFailure s!"{label}: the carrier opens for the request's origin" (toString error)
+        pure false
+    | .ok connection => do
+        let kind ← checkEq s!"{label}: Connection.clientKind is the selected client kind"
+          expected (Connection.clientKind connection)
+        match ← runEA lp e (Connection.start connection request controls) with
+        | .error error => do
+            reportFailure s!"{label}: the exchange starts on the carrier" (toString error)
+            let _ ← runEA lp e (Connection.close connection)
+            pure false
+        | .ok (.error error) => do
+            reportFailure s!"{label}: the exchange starts on the carrier" (reprStr error)
+            let _ ← runEA lp e (Connection.close connection)
+            pure false
+        | .ok (.ok stream) => do
+            let status ← checkEq s!"{label}: the status is 200"
+              200 stream.response.status.code
+            let drained ← drain lp e stream #[]
+            let body ← checkEqBytes s!"{label}: the body arrives whole"
+              fixedBody (dataBytes drained.pieces)
+            let complete ← checkCompleted s!"{label}: the exchange completes" drained.outcome
+            let closed ←
+              match ← runEA lp e (Connection.close connection) with
+              | .ok (.ok ()) =>
+                  checkTrue s!"{label}: the carrier closes without an error" true
+              | other => do
+                  reportFailure s!"{label}: the carrier closes without an error" (reprStr other)
+                  pure false
+            pure (kind && status && body && complete && closed)
+
+/-- The carrier-kind observation binds the ordinary-client operand at the public `connect`
+boundary, with the default configuration's `.pinned` kind as the affirmative control in the same
+run. -/
+def checkUnpinnedCarrierKind (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool := do
+  let ordinaryConfig : Config := { exchangeConfig none with clientKind := .ordinary }
+  -- The pinned default runs first: its connect budget arms a live timer on the loop's wheel,
+  -- which must be retired before the ordinary route's caller-clock connect arms its harness one.
+  let pinned ← carrierKindExchange lp e executable (exchangeConfig none) .pinned
+    "pinned default carrier kind"
+  let ordinary ← carrierKindExchange lp e executable ordinaryConfig .ordinary
+    "unpinned carrier kind"
+  pure (ordinary && pinned)
+
+/-- An ordinary-client exchange through the public `sharedPooledPool` boundary from two
+non-carrier OS-thread callers, sequential on one reused carrier while both callers stay live on a
+release gate. Each caller's typed result answers its own path's peer row, and the owner lane's
+sweep closes the reused carrier through the ordinary client. -/
+def checkUnpinnedSharedPool (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool :=
+  withReportPeer executable "reuse-distinct-response" fun peer => do
+    let idleSince ← IO.mkRef (0 : Nat)
+    let ordinaryConfig : Config := { exchangeConfig none with clientKind := .ordinary }
+    -- One harness clock and never-set stop across every per-exchange Controls the pool asks for:
+    -- a carrier loop's wheel carries one clock identity for its lifetime.
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let stop ← neverSetStop
+    let controlsFactory : IO Controls := harnessControlsOf e hc stop none
+    let pool ← sharedPooledPool
+      { maxIdlePerOrigin := 1, idleTtlMs := 1000, now := idleSince.get }
+      ordinaryConfig e lp controlsFactory
+    let firstUrl : Url := { plainUrl peer.port with path := "/caller-a" }
+    let secondUrl : Url := { plainUrl peer.port with path := "/caller-b" }
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let firstDone ← (IO.Promise.new : IO (IO.Promise SharedSendResult))
+    let secondDone ← (IO.Promise.new : IO (IO.Promise SharedSendResult))
+    let firstTid ← (IO.Promise.new : IO (IO.Promise Nat))
+    let secondTid ← (IO.Promise.new : IO (IO.Promise Nat))
+    let release ← (IO.Promise.new : IO (IO.Promise Unit))
+    let window? ←
+      try
+        let firstThread ← IO.asTask
+          (sharedGatedForeignSend pool firstUrl firstTid firstDone release)
+          _root_.Task.Priority.dedicated
+        let firstOutcome : Except IO.Error SharedSendResult ←
+          try pure (.ok (← LeanIn.Runtime.runOn lp e
+              (LeanIn.Runtime.awaitPromiseE hooks firstDone)))
+          catch error => pure (.error error)
+        let secondThread ← IO.asTask
+          (sharedGatedForeignSend pool secondUrl secondTid secondDone release)
+          _root_.Task.Priority.dedicated
+        let secondOutcome : Except IO.Error SharedSendResult ←
+          try pure (.ok (← LeanIn.Runtime.runOn lp e
+              (LeanIn.Runtime.awaitPromiseE hooks secondDone)))
+          catch error => pure (.error error)
+        release.resolve ()
+        let firstJoin ← IO.wait firstThread
+        let secondJoin ← IO.wait secondThread
+        let firstTid? ← IO.wait (IO.Promise.result? firstTid)
+        let secondTid? ← IO.wait (IO.Promise.result? secondTid)
+        pure (some (firstOutcome, secondOutcome, firstJoin, secondJoin, firstTid?, secondTid?))
+      finally
+        release.resolve ()
+    match window? with
+    | none => do
+        reportFailure "unpinned shared pool: both callers' sends complete"
+          "a send path raised before both caller results were observed"
+        try peer.child.kill catch _ => pure ()
+        pure false
+    | some (firstOutcome, secondOutcome, firstJoin, secondJoin, firstTid?, secondTid?) => do
+        let tids ←
+          match firstTid?, secondTid? with
+          | some first, some second =>
+              checkThat "unpinned shared pool: the two callers run on distinct OS threads"
+                s!"the /caller-a caller ran on thread {first} and the /caller-b caller on thread {second}"
+                (first != second)
+          | _, _ => do
+              reportFailure "unpinned shared pool: the two callers run on distinct OS threads"
+                "a caller did not record the OS thread it ran on"
+              pure false
+        let laneOk ←
+          match firstOutcome, secondOutcome with
+          | .ok _, .ok _ =>
+              checkTrue "unpinned shared pool: the owner lane awaits both callers on worker 0" true
+          | .error error, _ => do
+              reportFailure "unpinned shared pool: the owner lane awaits both callers on worker 0"
+                s!"the /caller-a wait raised {toString error}"
+              pure false
+          | _, .error error => do
+              reportFailure "unpinned shared pool: the owner lane awaits both callers on worker 0"
+                s!"the /caller-b wait raised {toString error}"
+              pure false
+        match firstOutcome, secondOutcome with
+        | .ok firstResult, .ok secondResult => do
+            let responded ← checkThat
+              "unpinned shared pool: both non-carrier callers receive a response through sharedPooledPool"
+              s!"the /caller-a caller observed {describeSharedResult firstResult}; the /caller-b caller observed {describeSharedResult secondResult}"
+              (sharedSucceeded firstResult && sharedSucceeded secondResult)
+            if !responded then do
+              try peer.child.kill catch _ => pure ()
+              pure false
+            else do
+              let joins ←
+                match firstJoin, secondJoin with
+                | .ok (), .ok () => checkTrue "unpinned shared pool: both caller threads end" true
+                | _, _ => do
+                    reportFailure "unpinned shared pool: both caller threads end"
+                      s!"the first returned {describeSharedJoin firstJoin}; the second returned {describeSharedJoin secondJoin}"
+                    pure false
+              idleSince.set 2000
+              let closed ←
+                try
+                  Http.Session.Pool.sweep pool
+                  checkTrue "unpinned shared pool: the owner lane closes the reused carrier" true
+                catch error => do
+                  reportFailure "unpinned shared pool: the owner lane closes the reused carrier"
+                    (toString error)
+                  pure false
+              let (report, malformed, exitCode) ← finishReportPeer peer
+              let settled ← checkPeerReport "unpinned shared pool" report malformed exitCode
+                #[1] #[(1, 1), (1, 2)]
+              let bound ← checkSharedPathResults "unpinned shared pool caller"
+                #["/caller-a", "/caller-b"] #[firstResult, secondResult] report
+              pure (tids && laneOk && joins && closed && settled && bound)
+        | _, _ => do
+            reportFailure "unpinned shared pool: each caller resolves its typed result"
+              "a caller's waiter returned no typed result"
+            try peer.child.kill catch _ => pure ()
+            pure false
+
+/-- The unpinned pool route's absolute exchange deadline fails the buffered send as the engine's
+typed deadline on the owner lane, with an answering exchange under the same deadline configuration
+completing in the same run. -/
+def checkUnpinnedDeadline (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool := do
+  let ordinaryConfig : Config := { exchangeConfig none with clientKind := .ordinary }
+  -- One harness clock for both halves: a carrier loop's wheel carries one clock identity for its
+  -- lifetime. The control runs first so its clock reading is still the initial instant.
+  let hc ← LeanIn.Runtime.HarnessClock.new
+  let controlOk ← withPeer executable "normal" none fun peer => do
+    let idleSince ← IO.mkRef (0 : Nat)
+    let gate ← BoundGate.new
+    let stop ← neverSetStop
+    let controlsFactory : IO Controls :=
+      gatedAbsoluteControls e hc gate stop (Std.Time.Millisecond.Offset.ofNat 2000) 1000000000
+    let pool ← sharedPooledPool
+      { maxIdlePerOrigin := 1, idleTtlMs := 1000, now := idleSince.get }
+      ordinaryConfig e lp controlsFactory
+    let outcome ← sharedSendOutcome pool (plainUrl peer.port)
+    gate.finish
+    checkSharedResponse "unpinned deadline control" fixedBody outcome
+  let deadlineOk ← withPeer executable "hold" none fun peer => do
+    let idleSince ← IO.mkRef (0 : Nat)
+    let gate ← BoundGate.new
+    let stop ← neverSetStop
+    let controlsFactory : IO Controls :=
+      gatedAbsoluteControls e hc gate stop (Std.Time.Millisecond.Offset.ofNat 2000) 1000000000
+    let pool ← sharedPooledPool
+      { maxIdlePerOrigin := 1, idleTtlMs := 1000, now := idleSince.get }
+      ordinaryConfig e lp controlsFactory
+    let orchestrator ← IO.asTask (orchestrateTlsBound peer gate hc)
+      _root_.Task.Priority.dedicated
+    let outcome ←
+      try
+        sharedSendOutcome pool (plainUrl peer.port)
+      finally
+        gate.finish
+    peer.stop
+    let orchestration ← IO.wait orchestrator
+    let orchestrationOk ←
+      match orchestration with
+      | .ok () => pure true
+      | .error error => do
+          reportFailure "unpinned deadline: the clock orchestrator completes" (toString error)
+          pure false
+    match outcome with
+    | .ok (.error error) => do
+        let typed ← checkEq
+          "unpinned deadline: the pool send fails as the engine's typed deadline"
+          (.protocolFailed .deadlineExpired) error
+        pure (typed && orchestrationOk)
+    | .ok (.ok response) => do
+        reportFailure "unpinned deadline: the pool send fails as the engine's typed deadline"
+          s!"the pool send returned status {response.status.code}"
+        pure false
+    | .error error => do
+        reportFailure "unpinned deadline: the pool send fails as the engine's typed deadline"
+          s!"the call raised {toString error}"
+        pure false
+  pure (deadlineOk && controlOk)
+
+/-- The unpinned pool route's caller stop fails the buffered send as the engine's typed
+cancellation, distinct from a deadline, with a never-set stop control completing in the same run.
+The controls factory wraps one shared `Join`/`Cancel` stop token into each per-exchange `Controls`,
+and the check sets that token after the peer's `READY`. -/
+def checkUnpinnedCancellation (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecutor)
+    (executable : String) : IO Bool := do
+  let ordinaryConfig : Config := { exchangeConfig none with clientKind := .ordinary }
+  -- One harness clock for both halves: a carrier loop's wheel carries one clock identity for its
+  -- lifetime.
+  let hc ← LeanIn.Runtime.HarnessClock.new
+  let cancelledOk ← withPeer executable "stall" none fun peer => do
+    let idleSince ← IO.mkRef (0 : Nat)
+    let armed ← Armed.new
+    let stopCell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+    let stopToken ← LeanIn.Task.Cancel.new
+    let stop : LeanIn.Task.Task Unit := { cell := stopCell, token := stopToken }
+    let controlsFactory : IO Controls :=
+      harnessControls e hc armed stop (Std.Time.Millisecond.Offset.ofNat 5000)
+    let pool ← sharedPooledPool
+      { maxIdlePerOrigin := 1, idleTtlMs := 1000, now := idleSince.get }
+      ordinaryConfig e lp controlsFactory
+    let signal : IO Unit := do
+      stopToken.set
+      LeanIn.Task.Join.resolveFirst stopCell (LeanIn.Runtime.sharedPush e) ()
+    let orchestrator ← IO.asTask (orchestrate peer armed signal)
+      _root_.Task.Priority.dedicated
+    let outcome ←
+      try
+        sharedSendOutcome pool (plainUrl peer.port)
+      finally
+        armed.finish
+    peer.stop
+    let orchestration ← IO.wait orchestrator
+    let orchestrationOk ←
+      match orchestration with
+      | .ok () => pure true
+      | .error error => do
+          reportFailure "unpinned cancellation: the stop orchestrator completes" (toString error)
+          pure false
+    match outcome with
+    | .ok (.error error) => do
+        let typed ← checkEq
+          "unpinned cancellation: the pool send fails as the engine's typed cancellation"
+          (.protocolFailed .cancelled) error
+        pure (typed && orchestrationOk)
+    | .ok (.ok response) => do
+        reportFailure "unpinned cancellation: the pool send fails as the engine's typed cancellation"
+          s!"the pool send returned status {response.status.code}"
+        pure false
+    | .error error => do
+        reportFailure "unpinned cancellation: the pool send fails as the engine's typed cancellation"
+          s!"the call raised {toString error}"
+        pure false
+  let controlOk ← withPeer executable "normal" none fun peer => do
+    let idleSince ← IO.mkRef (0 : Nat)
+    let stop ← neverSetStop
+    let controlsFactory : IO Controls :=
+      harnessControlsOf e hc stop (some (Std.Time.Millisecond.Offset.ofNat 5000))
+    let pool ← sharedPooledPool
+      { maxIdlePerOrigin := 1, idleTtlMs := 1000, now := idleSince.get }
+      ordinaryConfig e lp controlsFactory
+    let outcome ← sharedSendOutcome pool (plainUrl peer.port)
+    checkSharedResponse "unpinned cancellation control" fixedBody outcome
+  pure (cancelledOk && controlOk)
+
+/-- Run only the unpinned-route cases against the package-local loopback peer, so the focused
+mode measures those cases and nothing else. The shared-pool case needs no registered second
+worker, so one worker is enough for all four cases. -/
+def runUnpinnedCases (executable : String) : IO UInt32 := do
+  let result ←
+    try
+      let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+      let mut ok := true
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp =>
+        checkUnpinnedCarrierKind lp e executable) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp =>
+        checkUnpinnedSharedPool lp e executable) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp =>
+        checkUnpinnedDeadline lp e executable) && ok
+      ok := (← LeanIn.Runtime.withCarrierLoop fun lp =>
+        checkUnpinnedCancellation lp e executable) && ok
+      pure (if ok then 0 else 1)
+    catch error => do
+      IO.println s!"FAIL unpinned route: {error}"
+      pure 1
+  LeanIn.Runtime.Io.stop
+  IO.println (if result == 0 then
+    "PASS transport-leanin: the unpinned-route cases passed"
+  else
+    "FAIL transport-leanin: the unpinned-route cases failed")
+  pure result
+
 /-! ## Entry point -/
 
 def credentialsPresent (certsDir : String) : IO Bool := do
@@ -4243,6 +4721,7 @@ def runCases (executable certsDir : String) (strictPeer? : Option String) : IO U
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTwoLiveConnections lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkCloseHeaderRefusesReuse lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkFixedLength lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTransportRecordExchange lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkStreamingUpload lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkShortBodySource lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkOverlongBodySource lp e executable) && ok
@@ -4262,6 +4741,10 @@ def runCases (executable certsDir : String) (strictPeer? : Option String) : IO U
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkSubMillisecondDeadlineBody lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkExpiredDeadlineRefusesConnect lp e executable) && ok
     ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkExpiredDeadlineRefusesExchange lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkUnpinnedCarrierKind lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkUnpinnedSharedPool lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkUnpinnedDeadline lp e executable) && ok
+    ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkUnpinnedCancellation lp e executable) && ok
     if ← credentialsPresent certsDir then do
       ok := (← LeanIn.Runtime.withCarrierLoop fun lp => checkTlsVerified lp e executable certsDir) && ok
       ok := (← checkTlsPrefixDrainControl executable certsDir) && ok
@@ -4578,6 +5061,11 @@ def run (args : List String) : IO UInt32 := do
   | ["--run-shared-pool"] => do
     IO.println
       "FAIL shared pool: pass the loopback peer executable after --run-shared-pool"
+    pure 1
+  | ["--run-unpinned", executable] => runUnpinnedCases executable
+  | ["--run-unpinned"] => do
+    IO.println
+      "FAIL unpinned route: pass the loopback peer executable after --run-unpinned"
     pure 1
   | _ => runArtifacts args
 

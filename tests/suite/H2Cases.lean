@@ -62,6 +62,7 @@
     tls-no-alpn              select no protocol and serve the fixed HTTP/1.1 200 response
 -/
 import Http.H2
+import Http.H2Driver
 import TransportStd
 import SuiteReport
 import Peer

@@ -50,6 +50,13 @@
  *                 `i mod 256`, used with a one-octet TLS read chunk
  *   many-fragments
  *                 send a 101 then a binary message split into 16384 one-byte fragments
+ *   socket-read   send a 101 then the deterministic 16384-octet stream `i mod 256` as two
+ *                 messages: 10000 octets in a 6000-octet non-final binary frame and a
+ *                 4000-octet final continuation, then the remaining 6384 octets in one final
+ *                 binary frame, and wait for the client's close
+ *   socket-write  send a 101 then read the client's binary messages, validating the opcode
+ *                 sequence and every octet against `i mod 256` across message boundaries, print
+ *                 MSG <payload-length> per completed message, and echo the client's close
  *   coalesced-frames
  *                 send the 101 and 48 complete small frames in one write, then answer the
  *                 client's close, so several frames arrive in one transport read
@@ -825,6 +832,125 @@ static int serve_coalesced_frames(Conn *conn, const char *accept) {
   return wait_for_client_close(conn);
 }
 
+/* Send the deterministic 16384-octet stream `i mod 256` as two binary messages: the first 10000
+ * octets in a 6000-octet non-final binary frame and a 4000-octet final continuation, the
+ * remaining 6384 octets in one final binary frame, then wait for the client's close. */
+static int serve_socket_read(Conn *conn, const char *accept) {
+  if (send_upgrade(conn, accept) != 0)
+    return 1;
+  unsigned char payload[16384];
+  for (size_t i = 0; i < sizeof(payload); i++)
+    payload[i] = (unsigned char)(i % 256);
+  if (send_frame(conn, 0, 0x2, payload, 6000) != 0)
+    return 1;
+  if (send_frame(conn, 1, 0x0, payload + 6000, 4000) != 0)
+    return 1;
+  if (send_frame(conn, 1, 0x2, payload + 10000, sizeof(payload) - 10000) != 0)
+    return 1;
+  return wait_for_client_close(conn);
+}
+
+/* Append one frame's payload to the growing message accumulator. Returns 0 on success. */
+static int append_payload(unsigned char **buffer, size_t *capacity, size_t *used,
+                          const unsigned char *payload, size_t length) {
+  if (length == 0)
+    return 0;
+  if (*used + length > *capacity) {
+    size_t next = *capacity == 0 ? 4096 : *capacity;
+    while (next < *used + length) {
+      if (next > (size_t)-1 / 2)
+        return -1;
+      next *= 2;
+    }
+    unsigned char *grown = realloc(*buffer, next);
+    if (grown == NULL)
+      return -1;
+    *buffer = grown;
+    *capacity = next;
+  }
+  memcpy(*buffer + *used, payload, length);
+  *used += length;
+  return 0;
+}
+
+/* Read the client's data messages. The first frame of each message must be binary and every
+ * continuation must be opcode 0x0; each octet is validated against the stream-wide pattern
+ * `i mod 256`, whose offset spans message boundaries. A completed message reports `MSG <length>`
+ * and the accumulator resets. An unexpected opcode or pattern mismatch prints a failure row and
+ * ends the peer nonzero; the client's close frame is echoed and followed by a drain to CLOSED. */
+static int serve_socket_write(Conn *conn, const char *accept) {
+  if (send_upgrade(conn, accept) != 0)
+    return 1;
+  unsigned char *message = NULL;
+  size_t capacity = 0;
+  size_t used = 0;
+  size_t offset = 0;
+  int in_message = 0;
+  for (;;) {
+    int fin;
+    unsigned char opcode;
+    unsigned char *payload = NULL;
+    size_t length = 0;
+    if (read_frame(conn, &fin, &opcode, &payload, &length) != 0) {
+      free(payload);
+      free(message);
+      return read_until_eof(conn, "CLOSED");
+    }
+    if (opcode == 0x8) {
+      int status = send_frame(conn, 1, 0x8, payload, length);
+      free(payload);
+      free(message);
+      if (status != 0)
+        return 1;
+      return read_until_eof(conn, "CLOSED");
+    }
+    if (opcode == 0x9) {
+      if (send_frame(conn, 1, 0xA, payload, length) != 0) {
+        free(payload);
+        free(message);
+        return 1;
+      }
+      free(payload);
+      continue;
+    }
+    if (opcode == 0xA) {
+      free(payload);
+      continue;
+    }
+    int ok_opcode = in_message ? opcode == 0x0 : opcode == 0x2;
+    if (!ok_opcode) {
+      printf("UNEXPECTED-OPCODE\n");
+      fflush(stdout);
+      free(payload);
+      free(message);
+      return 4;
+    }
+    for (size_t i = 0; i < length; i++) {
+      if (payload[i] != (unsigned char)((offset + i) % 256)) {
+        printf("PATTERN-MISMATCH\n");
+        fflush(stdout);
+        free(payload);
+        free(message);
+        return 4;
+      }
+    }
+    if (append_payload(&message, &capacity, &used, payload, length) != 0) {
+      free(payload);
+      free(message);
+      return 1;
+    }
+    offset += length;
+    in_message = 1;
+    if (fin) {
+      printf("MSG %zu\n", used);
+      fflush(stdout);
+      used = 0;
+      in_message = 0;
+    }
+    free(payload);
+  }
+}
+
 static int serve_ws(Conn *conn, const char *mode, const unsigned char *head, size_t head_length) {
   char accept[64];
   if (report_head_and_accept(conn, head, head_length, accept, sizeof(accept)) != 0) {
@@ -893,6 +1019,12 @@ static int serve_ws(Conn *conn, const char *mode, const unsigned char *head, siz
 
   if (strcmp(mode, "coalesced-frames") == 0)
     return serve_coalesced_frames(conn, accept);
+
+  if (strcmp(mode, "socket-read") == 0)
+    return serve_socket_read(conn, accept);
+
+  if (strcmp(mode, "socket-write") == 0)
+    return serve_socket_write(conn, accept);
 
   if (strcmp(mode, "bad-utf8") == 0) {
     if (send_upgrade(conn, accept) != 0)

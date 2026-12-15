@@ -6,14 +6,22 @@
   `Engine.start` emits, feed received plaintext bytes to `Engine.step`, and translate the carrier's
   stop and read-bound outcomes into the engine's own `.cancel` and `.deadline` inputs.
 
-  The carrier is a `LeanIn.Net.Tcp.PinnedClient`: its connect pins the handle to the carrier step
-  that ran it, and every read, write and close must run on that owner, because a foreign step is
-  refused before any socket work. This adapter issues every carrier operation on the lane that
-  connected the handle — the exchange's own pump — and callers issue their exchanges through
-  `Runtime.runOn` on the loop and executor they own. One definition, `closePinned`, is the
-  package's only teardown; on LeanIn 0.10 it is the handle's owner-lane close, which is the only
-  teardown the pinned surface offers, so a runtime that later gains a foreign close or cancel
-  changes that definition alone.
+  The carrier seam is built from a `Transport` record: one bounded cancelable read, one
+  send-all write, and one release. `Transport` is the byte carrier under this exchange seam, distinct from
+  the session-level whole-response `Http.Session.Transport` in the shared core. For `http` and
+  `https` this adapter builds the record from the TCP client `Config.clientKind` selects. The
+  default is a `LeanIn.Net.Tcp.PinnedClient`: its connect pins the handle to the carrier step that
+  ran it, and every read, write and close must run on that owner, because a foreign step is
+  refused before any socket work. `Config.clientKind := .ordinary` selects the ordinary
+  `LeanIn.Net.Tcp.Client` instead: no owner binding, the same typed read outcomes, the same
+  connect-deadline reduction and post-connect deadline check, and a send or release classified
+  onto the same typed send and cleanup outcomes. This adapter issues every carrier
+  operation from the exchange's own pump — for the pinned client, the lane that connected the
+  handle — and callers issue their exchanges through `Runtime.runOn` on the loop and executor they
+  own. One definition, `closePinned`, is the package's only pinned teardown, reached through the
+  pinned TCP record's `close`; on
+  LeanIn 0.10 it is the handle's owner-lane close, which is the only teardown the pinned surface
+  offers, so a runtime that later gains a foreign close or cancel changes that definition alone.
 
   The carrier seam is one `Link`: a read reports data, a clean end, a stop, or an expiry; a write
   sends bytes; a close releases the carrier. Plain HTTP reports the TCP client's end as `.eof`.
@@ -23,7 +31,9 @@
 
   Every carrier read runs on the caller's `Controls.hooks` and `Controls.clock`, and its bound is
   the caller's relative `Controls.readDeadline`, reduced by the absolute deadline's remainder and
-  passed to `LeanIn.Net.Tcp.PinnedClient.recv?`, which reads at most 65536 bytes per call. The
+  passed to the transport record's `recv`; the TCP record forwards it to the selected client's
+  `recv?` — `LeanIn.Net.Tcp.PinnedClient.recv?` for the pinned client, `LeanIn.Net.Tcp.recv?` for
+  the ordinary one — which reads at most 65536 bytes per call. The
   adapter reads no clock of its own: `Controls.deadlineAt`, when set, is an absolute instant on
   the caller's clock that caps each read by the time left before it, so a peer that stays inside
   every per-read bound still fails when the exchange passes that instant. The carrier's own
@@ -97,6 +107,12 @@ private def captureNet {α : Type} (action : LeanIn.Task.EAsync LeanIn.Net.Error
     EA (Except LeanIn.Net.Error α) :=
   ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
 
+/-- Run a carrier computation on the `IO.Error` channel and hand its result back as a value, so
+the ordinary client's send and close failures can be classified at their own sites. -/
+private def captureIOError {α : Type} (action : LeanIn.Task.EAsync IO.Error α) :
+    EA (Except IO.Error α) :=
+  ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+
 /-- A carrier failure's text, without re-classifying it. -/
 private def netMessage : LeanIn.Net.Error → String
   | .connect message => message
@@ -132,6 +148,23 @@ private def RawRead.toEngineInput : RawRead → Http.Engine.Input
   | .eof => ReadSignal.toEngineInput .peerClosed
   | .stopped => ReadSignal.toEngineInput .cancelled
   | .deadline => ReadSignal.toEngineInput .deadline
+
+/-- The byte-carrier record the exchange seam is built from: one bounded cancelable read, one
+send-all write, and one release. Its outcome shapes are the TCP clients' own, and every stop and
+absolute-deadline classification stays in the exchange seam above it, so any carrier satisfies the
+same semantics. `Transport` is the byte carrier under this exchange seam; the session-level
+whole-response `Http.Session.Transport` lives in the shared core. -/
+structure Transport where
+  /-- One cancelable bounded read, taking the exchange's controls, the clock to arm the wait on
+  (the caller's clock with its wait re-measured against the absolute deadline), and the relative
+  bound. `some (some bytes)` is data, `some none` a clean end, `none` a stop that won, and
+  `.error .deadline` an expired bound. -/
+  recv : Controls → LeanIn.Runtime.Clock → Option Std.Time.Millisecond.Offset →
+    EA (Except LeanIn.Net.Error (Option (Option ByteArray)))
+  /-- One send-all write of a buffer. -/
+  send : ByteArray → EA Unit
+  /-- Release the carrier. A thrown error is the carrier's own shutdown or close failure. -/
+  close : Unit → EA Unit
 
 /-- The carrier seam the engine pump drives. Each field is a function so every pull asks the
 carrier for one more observation; the closure's state is the live socket and, for TLS, the
@@ -261,19 +294,17 @@ private def requireBeforeSource (controls : Controls) : EA Unit := do
 
 /-! ## TCP operations -/
 
-/-- One cancelable TCP read under an explicit relative bound. A stop reports `.stopped`; an expired
-bound reports `.deadline`; a raw end reports `.eof`. The carrier consumes nothing when the stop or
-the bound wins. The pinned `recv?` takes only a relative bound and reads at most 65536 bytes, and
-already-buffered data can win its race even when the bound has expired, so a successful read that
-returns bytes re-reads the caller's clock: once the absolute instant is reached the caller receives
-the typed deadline, not the late bytes. The carrier's own wait is measured against that instant
-again when it arms, through `deadlineClock`, so a bound computed before a delayed dispatch cannot
-extend the expiry past the instant. -/
-private def readTcpBound (client : LeanIn.Net.Tcp.PinnedClient) (controls : Controls)
+/-- One cancelable transport read under an explicit relative bound. A stop reports `.stopped`; an
+expired bound reports `.deadline`; a raw end reports `.eof`. The carrier consumes nothing when the
+stop or the bound wins. The transport's `recv` takes only a relative bound and the TCP record reads
+at most 65536 bytes, and already-buffered data can win its race even when the bound has expired, so
+a successful read that returns bytes re-reads the caller's clock: once the absolute instant is
+reached the caller receives the typed deadline, not the late bytes. The carrier's own wait is
+measured against that instant again when it arms, through `deadlineClock`, so a bound computed
+before a delayed dispatch cannot extend the expiry past the instant. -/
+private def readTransportBound (transport : Transport) (controls : Controls)
     (deadline : Option Std.Time.Millisecond.Offset) : EA RawRead := do
-  match ← captureNet
-      (LeanIn.Net.Tcp.PinnedClient.recv? client controls.hooks (deadlineClock controls) controls.stop
-        deadline) with
+  match ← transport.recv controls (deadlineClock controls) deadline with
   | .ok (some (some bytes)) =>
       match ← deadlineState controls with
       | .reached =>
@@ -284,30 +315,28 @@ private def readTcpBound (client : LeanIn.Net.Tcp.PinnedClient) (controls : Cont
   | .error .deadline => pure .deadline
   | .error error => throw (.receiveFailed (netMessage error))
 
-/-- One cancelable TCP read on the caller's hooks and clock. A stop reports `.stopped`; an expired
-read bound or a reached absolute exchange deadline reports `.deadline`; a raw end reports `.eof`.
-The bound is relative and applies to this read alone: it is the caller's `readDeadline` and the
-floored whole-millisecond remainder of the time left before `deadlineAt`, whichever ends sooner. A
-deadline already reached is refused without a carrier read, and a successful read is measured again
-after it returns, so a byte already buffered when the instant passes is reported as the deadline
-rather than delivered. -/
-private def readTcp (client : LeanIn.Net.Tcp.PinnedClient) (controls : Controls) : EA RawRead := do
+/-- One cancelable transport read on the caller's hooks and clock. A stop reports `.stopped`; an
+expired read bound or a reached absolute exchange deadline reports `.deadline`; a raw end reports
+`.eof`. The bound is relative and applies to this read alone: it is the caller's `readDeadline` and
+the floored whole-millisecond remainder of the time left before `deadlineAt`, whichever ends
+sooner. A deadline already reached is refused without a carrier read, and a successful read is
+measured again after it returns, so a byte already buffered when the instant passes is reported as
+the deadline rather than delivered. -/
+private def readTransport (transport : Transport) (controls : Controls) : EA RawRead := do
   match ← deadlineState controls with
   | .reached =>
       if ← stopSet controls then pure .stopped else pure .deadline
-  | .absent => readTcpBound client controls controls.readDeadline
+  | .absent => readTransportBound transport controls controls.readDeadline
   | .pending milliseconds =>
-      readTcpBound client controls (some (boundedReadDeadline controls milliseconds))
+      readTransportBound transport controls (some (boundedReadDeadline controls milliseconds))
 
-/-- Send one buffer over the pinned client. -/
-private def writeTcp (client : LeanIn.Net.Tcp.PinnedClient) (bytes : ByteArray) :
+/-- Send one buffer over the transport. -/
+private def writeTransport (transport : Transport) (bytes : ByteArray) :
     EA Unit := do
   if bytes.isEmpty then
     pure ()
   else
-    match ← captureNet (LeanIn.Net.Tcp.PinnedClient.sendAll client #[bytes]) with
-    | .ok () => pure ()
-    | .error error => throw (.sendFailed (netMessage error))
+    transport.send bytes
 
 /-- The package's one PinnedClient teardown seam.
 
@@ -321,6 +350,19 @@ private def closePinned (client : LeanIn.Net.Tcp.PinnedClient) : EA Unit := do
   match ← captureNet (LeanIn.Net.Tcp.PinnedClient.close client) with
   | .ok () => pure ()
   | .error error => throw (.cleanupFailed (netMessage error))
+
+/-- The pinned client as the byte-carrier record the exchange seam is built from. Its read and
+write keep the pinned handle's own operations and error classification, and its release reaches the
+package's one pinned teardown seam, `closePinned`. -/
+private def tcpTransport (client : LeanIn.Net.Tcp.PinnedClient) : Transport :=
+  { recv := fun controls clock deadline =>
+      captureNet
+        (LeanIn.Net.Tcp.PinnedClient.recv? client controls.hooks clock controls.stop deadline)
+    send := fun bytes => do
+      match ← captureNet (LeanIn.Net.Tcp.PinnedClient.sendAll client #[bytes]) with
+      | .ok () => pure ()
+      | .error error => throw (.sendFailed (netMessage error))
+    close := fun () => closePinned client }
 
 /-- A release failure's own text, without its class prefix, so it is reported beside the failure
 that caused the release instead of reading as two nested cleanup failures. -/
@@ -336,10 +378,51 @@ private def tryClosePinned (client : LeanIn.Net.Tcp.PinnedClient) : EA (Option E
     pure none
   catch error => pure (some error)
 
+/-- Release the transport, returning the failure as a value instead of raising it, so a caller that
+has already failed can report both that failure and this release. -/
+private def tryCloseTransport (transport : Transport) : EA (Option Error) := do
+  try
+    transport.close ()
+    pure none
+  catch error => pure (some error)
+
 /-- The failure to report when releasing the carrier fails while another failure is being
 reported: the original failure and the release failure are both named. -/
 private def releaseFailure (primary cleanup : Error) : Error :=
   .cleanupFailed s!"{toString primary}; releasing the carrier failed: {cleanupDetail cleanup}"
+
+/-! ## The ordinary client -/
+
+/-- Release an ordinary client, raising the failure on this adapter's typed channel. Unlike the
+pinned teardown, the ordinary client's close is not owner-lane: any step that holds the carrier
+can release it. -/
+private def closeUnpinned (client : LeanIn.Net.Tcp.Client) : EA Unit := do
+  match ← captureIOError (LeanIn.Net.Tcp.close client) with
+  | .ok () => pure ()
+  | .error error => throw (.cleanupFailed error.toString)
+
+/-- Release the ordinary client, returning the failure as a value instead of raising it, so a
+caller that has already failed can report both that failure and this release. -/
+private def tryCloseUnpinned (client : LeanIn.Net.Tcp.Client) : EA (Option Error) := do
+  try
+    closeUnpinned client
+    pure none
+  catch error => pure (some error)
+
+/-- The ordinary client as the byte-carrier record the exchange seam is built from. Its read
+keeps the ordinary client's own outcome shapes — data, a clean end, a stop that won, an expired
+bound — exactly the shapes the pinned record maps, so every stop and absolute-deadline
+classification above the record is unchanged. Its send and release run on the ordinary client's
+`IO.Error` channel and classify onto this adapter's typed send and cleanup outcomes. -/
+private def tcpTransportUnpinned (client : LeanIn.Net.Tcp.Client) : Transport :=
+  { recv := fun controls clock deadline =>
+      captureNet
+        (LeanIn.Net.Tcp.recv? client controls.hooks clock controls.stop deadline)
+    send := fun bytes => do
+      match ← captureIOError (LeanIn.Net.Tcp.sendAll client #[bytes]) with
+      | .ok () => pure ()
+      | .error error => throw (.sendFailed error.toString)
+    close := fun () => closeUnpinned client }
 
 /-! ## The host connect on the pinned client -/
 
@@ -564,18 +647,50 @@ private def connectClient (config : Config) (url : Url) (port : UInt16)
                   throw (releaseFailure (.connectFailed "connect: the deadline expired") cleanup)
           | _ => pure (client, owner)
 
+/-- Connect the URL's authority on the ordinary client under the configured connect timeout,
+further bounded by the time left before the caller's absolute exchange deadline, exactly as the
+pinned connect bounds its own. The caller's clock drives the connect budget — including every
+resolution and attempt timer — so a deterministic caller decides the host budget instead of a
+live clock; the typed outcomes are the pinned connect's: a lookup failure is a resolver failure,
+an expired budget or attempt is a deadline, and the last refused attempt is what is reported when
+none connects. A deadline already reached refuses the connect before it starts, and is checked
+once more after the carrier is open, releasing the client through the ordinary close when the
+instant was reached in between. The connect is not raced against the caller's stop token or read
+bound, the same as the pinned connect. -/
+private def connectClientUnpinned (config : Config) (url : Url) (port : UInt16)
+    (controls : Controls) : EA LeanIn.Net.Tcp.Client := do
+  match ← deadlineState controls with
+  | .reached => throw (.connectFailed "connect: the deadline expired")
+  | state =>
+      let timeout :=
+        match state with
+        | .absent => config.connectTimeout
+        | .pending milliseconds => boundedTimeout config.connectTimeout milliseconds
+        | .reached => config.connectTimeout -- refused by the branch above
+      match ← captureNet
+          (LeanIn.Net.Tcp.connectHostWithClock url.host port controls.clock timeout) with
+      | .error error => throw (netFailure "connect" error)
+      | .ok client =>
+          match ← deadlineState controls with
+          | .reached =>
+              match ← tryCloseUnpinned client with
+              | none => throw (.connectFailed "connect: the deadline expired")
+              | some cleanup =>
+                  throw (releaseFailure (.connectFailed "connect: the deadline expired") cleanup)
+          | _ => pure client
+
 /-! ## The plain carrier -/
 
-/-- A plain HTTP carrier over the connected TCP client. The close is idempotent here, because both
-an explicit `Stream.close` and the release after a typed failure can reach it. -/
-private def plainLink (client : LeanIn.Net.Tcp.PinnedClient) : IO Link := do
+/-- A plain HTTP carrier over a transport record. The close is idempotent here, because both an
+explicit `Stream.close` and the release after a typed failure can reach it. -/
+private def plainLink (transport : Transport) : IO Link := do
   let closed ← IO.mkRef false
   let link : Link :=
-    { read := fun controls () => readTcp client controls
-      write := fun _ bytes => writeTcp client bytes
+    { read := fun controls () => readTransport transport controls
+      write := fun _ bytes => writeTransport transport bytes
       close := fun () => do
         unless ← liftIO closed.get do
-          closePinned client
+          transport.close ()
           liftIO (closed.set true)
         pure none }
   return link
@@ -588,7 +703,7 @@ private def tlsReadBound (config : Config) : Nat :=
   config.recvChunkSize.toNat
 
 /-- Drain every ciphertext array the session wants sent, in order. -/
-private partial def drainOutput (session : Tls.Session) (client : LeanIn.Net.Tcp.PinnedClient)
+private partial def drainOutput (session : Tls.Session) (transport : Transport)
     (fuel : Nat) : EA Unit := do
   if fuel = 0 then
     throw (.sendFailed "the TLS session kept producing ciphertext")
@@ -597,8 +712,8 @@ private partial def drainOutput (session : Tls.Session) (client : LeanIn.Net.Tcp
     if bytes.isEmpty then
       pure ()
     else do
-      writeTcp client bytes
-      drainOutput session client (fuel - 1)
+      writeTransport transport bytes
+      drainOutput session transport (fuel - 1)
 
 /-- Report the transport's end to the session, once, after every received byte was fed. -/
 private def notifyInputEof (session : Tls.Session) (ended : IO.Ref Bool) : IO Unit := do
@@ -609,7 +724,7 @@ private def notifyInputEof (session : Tls.Session) (ended : IO.Ref Bool) : IO Un
 /-- One non-blocking handshake step, with its queued output drained after every call. A raw end
 is reported to the session and the step is retried, so the session classifies a truncation
 instead of this adapter inventing an end of input. -/
-private partial def handshakeLoop (session : Tls.Session) (client : LeanIn.Net.Tcp.PinnedClient)
+private partial def handshakeLoop (session : Tls.Session) (transport : Transport)
     (controls : Controls) (ended : IO.Ref Bool) (fuel : Nat) : EA Unit := do
   if fuel = 0 then
     throw (.tlsFailed .handshake)
@@ -618,19 +733,19 @@ private partial def handshakeLoop (session : Tls.Session) (client : LeanIn.Net.T
     match ← liftIO (Tls.Session.handshake session) with
     | .error error => throw (.tlsFailed error)
     | .ok step =>
-        drainOutput session client fuel
+        drainOutput session transport fuel
         match step with
         | .complete => pure ()
-        | .wantOutput => handshakeLoop session client controls ended (fuel - 1)
+        | .wantOutput => handshakeLoop session transport controls ended (fuel - 1)
         | .wantInput =>
-            match ← readTcp client controls with
+            match ← readTransport transport controls with
             | .data bytes =>
                 match ← liftIO (Tls.Session.feed session bytes) with
                 | .error error => throw (.tlsFailed error)
-                | .ok () => handshakeLoop session client controls ended (fuel - 1)
+                | .ok () => handshakeLoop session transport controls ended (fuel - 1)
             | .eof =>
                 liftIO (notifyInputEof session ended)
-                handshakeLoop session client controls ended (fuel - 1)
+                handshakeLoop session transport controls ended (fuel - 1)
             | .stopped => throw (.protocolFailed .cancelled)
             | .deadline => throw (.protocolFailed .deadlineExpired)
 
@@ -639,28 +754,28 @@ to `inputEof` and the session's answer is what this reports, so `.truncated` nev
 end of input. The session may answer from plaintext it already decrypted, so the absolute exchange
 deadline is checked before each session read as well as inside the carrier read: data that the
 session buffered before the instant is not delivered past it. -/
-private partial def tlsRead (session : Tls.Session) (client : LeanIn.Net.Tcp.PinnedClient)
+private partial def tlsRead (session : Tls.Session) (transport : Transport)
     (config : Config) (controls : Controls) (ended : IO.Ref Bool)
     (fuel : Nat) : EA RawRead := do
   if fuel = 0 then
     throw (.receiveFailed "the TLS session kept asking for input without producing plaintext")
   else
     requireBeforeDeadline controls
-    drainOutput session client fuel
+    drainOutput session transport fuel
     match ← liftIO (Tls.Session.read session (tlsReadBound config)) with
     | .error error => throw (.tlsFailed error)
     | .ok (.data bytes) => pure (.data bytes)
     | .ok .eof => pure .eof
-    | .ok .wantWrite => tlsRead session client config controls ended (fuel - 1)
+    | .ok .wantWrite => tlsRead session transport config controls ended (fuel - 1)
     | .ok .wantRead =>
-        match ← readTcp client controls with
+        match ← readTransport transport controls with
         | .data bytes =>
             match ← liftIO (Tls.Session.feed session bytes) with
             | .error error => throw (.tlsFailed error)
-            | .ok () => tlsRead session client config controls ended (fuel - 1)
+            | .ok () => tlsRead session transport config controls ended (fuel - 1)
         | .eof =>
             liftIO (notifyInputEof session ended)
-            tlsRead session client config controls ended (fuel - 1)
+            tlsRead session transport config controls ended (fuel - 1)
         | .stopped => pure .stopped
         | .deadline => pure .deadline
 
@@ -671,37 +786,37 @@ The `.wantRead` branch is defensive with the pinned session: renegotiation is di
 KeyUpdate is processed on a read, and the bridge maps a terminal write failure to a session error,
 so no peer input reaches a `.wantRead` write today and no fixture exercises the branch. It stays
 so that a session which does ask for input during a write is still classified correctly. -/
-private partial def tlsWrite (session : Tls.Session) (client : LeanIn.Net.Tcp.PinnedClient)
+private partial def tlsWrite (session : Tls.Session) (transport : Transport)
     (controls : Controls) (ended : IO.Ref Bool) (plaintext : ByteArray)
     (offset : Nat) (fuel : Nat) : EA Unit := do
   if offset >= plaintext.size then
-    drainOutput session client fuel
+    drainOutput session transport fuel
   else if fuel = 0 then
     throw (.sendFailed "the TLS session kept refusing the payload")
   else
     match ← liftIO (Tls.Session.write session plaintext (USize.ofNat offset)) with
     | .error error => throw (.tlsFailed error)
     | .ok (.written count) =>
-        drainOutput session client fuel
+        drainOutput session transport fuel
         let accepted := count.toNat
         if accepted = 0 then
           throw (.sendFailed "the TLS session accepted no payload byte")
         else
-          tlsWrite session client controls ended plaintext
+          tlsWrite session transport controls ended plaintext
             (offset + accepted) (fuel - 1)
     | .ok .wantWrite =>
-        drainOutput session client fuel
-        tlsWrite session client controls ended plaintext offset (fuel - 1)
+        drainOutput session transport fuel
+        tlsWrite session transport controls ended plaintext offset (fuel - 1)
     | .ok .wantRead =>
-        match ← readTcp client controls with
+        match ← readTransport transport controls with
         | .data bytes =>
             match ← liftIO (Tls.Session.feed session bytes) with
             | .error error => throw (.tlsFailed error)
             | .ok () =>
-                tlsWrite session client controls ended plaintext offset (fuel - 1)
+                tlsWrite session transport controls ended plaintext offset (fuel - 1)
         | .eof =>
             liftIO (notifyInputEof session ended)
-            tlsWrite session client controls ended plaintext offset (fuel - 1)
+            tlsWrite session transport controls ended plaintext offset (fuel - 1)
         | .stopped => throw (.protocolFailed .cancelled)
         | .deadline => throw (.protocolFailed .deadlineExpired)
 
@@ -715,7 +830,7 @@ both the session refusing further output after a failed exchange and the queued 
 reaching the peer. Releasing the session is separate from closing the socket: once
 `Tls.Session.free` has run, a retried close skips the shutdown and the output drain, because a
 freed session cannot accept another of either. -/
-private def releaseTls (session : Tls.Session) (client : LeanIn.Net.Tcp.PinnedClient)
+private def releaseTls (session : Tls.Session) (transport : Transport)
     (fuel : Nat) : EA (Option Error) := do
   let started : Except Error (Option Tls.ShutdownOutcome) ←
     try
@@ -731,18 +846,18 @@ private def releaseTls (session : Tls.Session) (client : LeanIn.Net.Tcp.PinnedCl
         pure (some (.tlsFailed .record))
     | .ok (some .queued) | .ok (some .wantRead) | .ok (some .wantWrite) =>
         try
-          drainOutput session client fuel
+          drainOutput session transport fuel
           pure none
         catch error => pure (some error)
   liftIO (Tls.Session.free session)
   pure note
 
-/-- Upgrade the connected TCP client to a verified TLS session and return the TLS carrier. A
-refused chain or name, an unsupported protocol, a truncation, and every other typed failure while
-the session is established are reported as they occurred; no field in this adapter can disable
-verification. Every failure path here releases the connected client, and a release that itself
-fails is reported as `cleanupFailed` naming both failures. -/
-private def tlsLink (client : LeanIn.Net.Tcp.PinnedClient) (config : Config) (url : Url)
+/-- Upgrade the transport to a verified TLS session and return the TLS carrier. A refused chain or
+name, an unsupported protocol, a truncation, and every other typed failure while the session is
+established are reported as they occurred; no field in this adapter can disable verification. Every
+failure path here releases the transport, and a release that itself fails is reported as
+`cleanupFailed` naming both failures. -/
+private def tlsLink (transport : Transport) (config : Config) (url : Url)
     (controls : Controls) : EA Link := do
   let ended ← liftIO (IO.mkRef false)
   let session ←
@@ -753,7 +868,7 @@ private def tlsLink (client : LeanIn.Net.Tcp.PinnedClient) (config : Config) (ur
         clientKeyFile := config.tlsClientKeyFile
         alpn := config.tlsAlpn }) with
     | .error error =>
-        match ← tryClosePinned client with
+        match ← tryCloseTransport transport with
         | none => throw (.tlsFailed error)
         | some cleanup => throw (releaseFailure (.tlsFailed error) cleanup)
     | .ok session => pure session
@@ -761,7 +876,7 @@ private def tlsLink (client : LeanIn.Net.Tcp.PinnedClient) (config : Config) (ur
   let sessionReleased ← liftIO (IO.mkRef false)
   let note ← liftIO (IO.mkRef (none : Option Error))
   try
-    handshakeLoop session client controls ended 1048576
+    handshakeLoop session transport controls ended 1048576
     let selected ← liftIO (Tls.Session.negotiatedAlpn session)
     match selected with
     | none => pure ()
@@ -769,21 +884,21 @@ private def tlsLink (client : LeanIn.Net.Tcp.PinnedClient) (config : Config) (ur
         if protocol == "http/1.1" then pure ()
         else throw (.unsupportedAlpn protocol)
     let link : Link :=
-      { read := fun controls () => tlsRead session client config controls ended 1048576
+      { read := fun controls () => tlsRead session transport config controls ended 1048576
         write := fun controls bytes =>
-          tlsWrite session client controls ended bytes 0 1048576
+          tlsWrite session transport controls ended bytes 0 1048576
         close := fun () => do
           unless ← liftIO closed.get do
             unless ← liftIO sessionReleased.get do
-              liftIO (note.set (← releaseTls session client 1048576))
+              liftIO (note.set (← releaseTls session transport 1048576))
               liftIO (sessionReleased.set true)
-            closePinned client
+            transport.close ()
             liftIO (closed.set true)
           liftIO (note.get) }
     pure link
   catch error =>
     liftIO (Tls.Session.free session)
-    match ← tryClosePinned client with
+    match ← tryCloseTransport transport with
     | none => throw error
     | some cleanup => throw (releaseFailure error cleanup)
 
@@ -832,17 +947,23 @@ private structure CarrierState where
   /-- The exchange that currently holds, or most recently held, the claim. -/
   generation : Nat := 0
 
-/-- The representation of one open carrier: the `Link` over the pinned client and, for `https`, its
-verified TLS session; the configuration and origin it was opened for; and the guarded disposition
-every start, stream transition and close consults. -/
+/-- The representation of one open carrier: the `Link` built from the transport record and, for
+`https`, its verified TLS session; the configuration and origin it was opened for; and the guarded
+disposition every start, stream transition and close consults. -/
 private structure ConnectionImpl where
   link : Link
   config : Config
   /-- The origin the carrier was opened for. -/
   origin : Origin
-  /-- The step that opened the carrier, exactly as the pinned handle records it. `Connection.close`
-  admits only this step, and a foreign or unbound caller is refused before the disposition changes. -/
+  /-- The step that opened the carrier, exactly as the pinned handle records it; `none` for an
+  unpinned carrier, which no step owns. For an owner-bound carrier `Connection.close` admits only
+  this step, and a foreign or unbound caller is refused before the disposition changes; an
+  owner-free carrier closes from any step. -/
   owner : Option OwnerIdentity
+  /-- Which TCP client kind the carrier is built from, recorded at connect. A read-only
+  observation: it never changes a runtime decision. -/
+  clientKind : ClientKind
+
   /-- The carrier's closed, close-reservation, reuse, and in-flight disposition. -/
   state : Std.Mutex CarrierState
   /-- The note the carrier's release reported once it succeeded: the TLS `close_notify` or drain
@@ -871,12 +992,12 @@ private opaque spec : Spec := specImpl
 
 end Connection
 
-/-- **One open carrier bound to a single origin.** A token rather than a record: the pinned client,
-the origin, and the exchange disposition behind it are the private spec's, so only this module's
-connect and test-only link seam build one, and a caller holds it and issues `start`, `reusable?`,
-`closeNote?`, and `close`. It carries one exchange at a time, and only while the previous response
-leaves it reusable. The reuse disposition is recorded as the response is decoded, so a caller never
-reconstructs it from framing the engine has already cleared. -/
+/-- **One open carrier bound to a single origin.** A token rather than a record: the transport
+record, the origin, and the exchange disposition behind it are the private spec's, so only this
+module's connect and test-only carrier seams build one, and a caller holds it and issues `start`,
+`reusable?`, `closeNote?`, and `close`. It carries one exchange at a time, and only while the
+previous response leaves it reusable. The reuse disposition is recorded as the response is
+decoded, so a caller never reconstructs it from framing the engine has already cleared. -/
 def Connection : Type := (Connection.spec).ty
 
 namespace Connection
@@ -1661,7 +1782,7 @@ marked closed only after the release succeeds, so a failed close is reported and
 successful close publishes the carrier's note for `Connection.closeNote?`. -/
 def Connection.close (connection : Connection) : EA (Except ConnectionError Unit) := do
   let running ← LeanIn.Task.EAsync.ofAsync stepOwner?
-  if !ownerMatches connection.owner running then
+  if connection.owner.isSome && !ownerMatches connection.owner running then
     pure (.error (.exchange (.cleanupFailed "the carrier close must run on the step that opened it")))
   else
     match ← liftIO connection.claimClose with
@@ -1689,6 +1810,13 @@ and a later close that succeeds publishes it. -/
 def Connection.closeNote? (connection : Connection) : EA (Option Error) :=
   liftIO connection.closeNoteState.get
 
+/-- Which TCP client the carrier is built from, recorded at connect: `.pinned` for the
+owner-affine pinned client, `.ordinary` for the ordinary client. A read-only observation, so a
+caller can bind the carrier it exchanged over to its client kind; it never changes a runtime
+decision, and the carrier stays an opaque handle. -/
+def Connection.clientKind (connection : Connection) : ClientKind :=
+  (toImpl connection).clientKind
+
 /-- Open a carrier for `request`'s origin without starting an exchange. The request is rendered
 first, so an unrenderable request fails before a socket is made; the `https` handshake verifies the
 peer before any request byte is sent. The carrier then carries exchanges through
@@ -1712,17 +1840,25 @@ def connect (config : Config) (request : Request) (controls : Controls) : EA Con
       (requestHeadMode request .keepAlive)) with
   | .error error => throw error
   | .ok _ => pure ()
-  let (client, owner) ← connectClient config request.url port controls
+  let (transport, owner) ←
+    match config.clientKind with
+    | .pinned => do
+        let (client, owner) ← connectClient config request.url port controls
+        pure (tcpTransport client, owner)
+    | .ordinary => do
+        let client ← connectClientUnpinned config request.url port controls
+        pure (tcpTransportUnpinned client, none)
+
   let link ←
     if secure then
-      tlsLink client config request.url controls
+      tlsLink transport config request.url controls
     else
-      liftIO (plainLink client)
+      liftIO (plainLink transport)
   let state ← liftIO (Std.Mutex.new ({} : CarrierState))
   let closeNoteState ← liftIO (IO.mkRef (none : Option Error))
   pure (Connection.ofImpl {
     link, config, origin := Origin.ofRequest scheme request port
-    owner, state, closeNoteState })
+    owner, clientKind := config.clientKind, state, closeNoteState })
 
 /-! ## The injection seam -/
 
@@ -1760,7 +1896,42 @@ def connectionWithLink (config : Config) (request : Request) (link : Link) :
   let closeNoteState ← liftIO (IO.mkRef (none : Option Error))
   pure (Connection.ofImpl {
     link, config, origin := Origin.ofRequest scheme request port
-    owner, state, closeNoteState })
+    owner, clientKind := config.clientKind, state, closeNoteState })
+
+/-- Build a `Connection` over a supplied carrier `Transport` instead of opening one for the
+request's origin. This is a test-only seam: it exists so a check can drive an exchange over a
+carrier that is not a pinned TCP client, it is not supported public API, and no production path may
+call it. The request's scheme, port, and renderability are validated exactly as `connect` validates
+them, and the returned connection owns a fresh mutex and carrier disposition, so every claim,
+start, stream, close, and generation transition still runs through the ordinary `Connection`
+methods. The supplied record is wrapped in a plain `Link`; this issues no carrier I/O. -/
+def connectionWithTransport (config : Config) (request : Request) (transport : Transport) :
+    EA Connection := do
+  let owner ← LeanIn.Task.EAsync.ofAsync stepOwner?
+  let scheme := request.url.scheme.toLower
+  let (port, secure) ←
+    match scheme with
+    | "http" =>
+        match portFor request.url 80 with
+        | .error error => throw error
+        | .ok port => pure (port, false)
+    | "https" =>
+        match portFor request.url 443 with
+        | .error error => throw error
+        | .ok port => pure (port, true)
+    | other => throw (.unsupportedScheme other)
+  if secure && config.recvChunkSize == 0 then
+    throw .invalidRecvChunkSize
+  match requestBytes (Http.Engine.start config.limits request
+      (requestHeadMode request .keepAlive)) with
+  | .error error => throw error
+  | .ok _ => pure ()
+  let link ← liftIO (plainLink transport)
+  let state ← liftIO (Std.Mutex.new ({} : CarrierState))
+  let closeNoteState ← liftIO (IO.mkRef (none : Option Error))
+  pure (Connection.ofImpl {
+    link, config, origin := Origin.ofRequest scheme request port
+    owner, clientKind := config.clientKind, state, closeNoteState })
 
 /-- Drive the production resolution race over injected child computations and return both child handles
 with its result.

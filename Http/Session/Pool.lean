@@ -191,11 +191,40 @@ structure CarrierStream (Error : Type) where
 establishes. The pool holds one such connection per canonical origin and opens independent
 streams on it; the adapter reports the peer's current stream limit and returns a `StreamHandle`
 for each request, even when its own queue defers that request's HEADERS. -/
-structure Multiplex (Connection Error : Type) where
+structure Multiplex (Connection Error : Type) (m : Type → Type := IO) where
   /-- The peer's current `MAX_CONCURRENT_STREAMS`, or `none` when the peer has named no limit. -/
   maxConcurrentStreams? : Connection → IO (Option Nat)
-  /-- Submit one request as a stream on `connection` and return its handle. -/
-  openStream : Connection → Request → IO (Except Error (StreamHandle Error))
+  /-- Submit one request as a stream on `connection` and return its handle. The route and the
+  returned handle are typed in the multiplexer's monad `m`, which is `IO` for the standard
+  driver. -/
+  openStream : Connection → Request → m (Except Error (StreamHandle Error m))
+
+/-- A one-shot claim a caller supplies so that an action releases a resource at most once. Its
+`claim` reports `true` exactly once for the first terminal observation and `false` afterwards;
+the caller supplies the underlying state and its behavior record. -/
+structure ReleaseCell (m : Type → Type) where
+  /-- Claim the one release: `true` on the first call, `false` on every later call. -/
+  claim : m Bool
+
+/-- Compose `release` after the first of the handle's `await`, `cancel`, and `deadline`
+operations to complete normally, in the handle's own monad. The cell ensures that a second
+terminal observation through the returned handle runs `release` no more than once; the handle's
+stream identifier and `unprocessed?` are unchanged. A handle operation that throws does not run
+`release` here, because only a normal completion claims it. -/
+def wrapReleaseOnce {Error : Type} {m : Type → Type} [Monad m]
+    (handle : StreamHandle Error m) (cell : ReleaseCell m) (release : m Unit) :
+    StreamHandle Error m :=
+  { handle with
+    await := do
+      let outcome ← handle.await
+      if ← cell.claim then release
+      pure outcome
+    cancel := do
+      handle.cancel
+      if ← cell.claim then release
+    deadline := do
+      handle.deadline
+      if ← cell.claim then release }
 
 /-- The adapter operations a pool drives. Each operation belongs to the adapter because only it
 knows how to open, exchange over, drain, inspect and close its own carrier type. -/
@@ -1321,29 +1350,28 @@ private partial def wrapStream (pool : Pool Connection Error)
   let released ← IO.mkRef false
   let wrap : StreamHandle Error → IO (StreamHandle Error) := fun next =>
     pool.wrapStream multiplex origin generation next
-  let release : IO Unit := do
-    let already ← released.modifyGet fun done => (done, true)
-    unless already do
-      pool.releaseAndAdmit multiplex origin generation wrap
-  return { streamId? := handle.streamId?
-           await := do
-             let outcome ←
-               try
-                 handle.await
-               finally
-                 release
-             pure outcome
+  let release : IO Unit := pool.releaseAndAdmit multiplex origin generation wrap
+  let cell : ReleaseCell IO :=
+    { claim := released.modifyGet fun done => (!done, true) }
+  let wrapped := wrapReleaseOnce handle cell release
+  let finalize : IO Unit := do
+    if ← cell.claim then release
+  return { wrapped with
+           await :=
+             try
+               wrapped.await
+             finally
+               finalize
            cancel :=
              try
-               handle.cancel
+               wrapped.cancel
              finally
-               release
+               finalize
            deadline :=
              try
-               handle.deadline
+               wrapped.deadline
              finally
-               release
-           unprocessed? := handle.unprocessed? }
+               finalize }
 
 /-- Start a direct submission for `origin` while holding the origin's admission mutex. The
 decision revalidates the connection generation, refuses to take a slot ahead of queued work, and

@@ -29,6 +29,7 @@
 import Http.Session
 import Http.Session.Pool
 import Http.H2.Multiplexer
+import Http.H2Driver
 import Std.Sync.Mutex
 
 open Http

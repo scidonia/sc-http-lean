@@ -236,9 +236,10 @@ owner-sensitive program never runs from a root a thief could take.
 The failure boundary is the item, not the root step. A `Task.Item` action is the only execution boundary the
 runtime offers, and a later step of a computation can throw from `Item.fireWith` without ever reaching the
 completion continuation, so every pushed step is wrapped here: a root's first step, a resumed step, a
-continuation delivered from another thread, and one delivered through an owner wake. The local route,
-`resumeShared`, and owner-wake route all send guarded items through `pushPinnedRaw` to worker 0; a thief
-cannot run one of this call's steps on another worker. A thrown `IO.Error` that wins the first-outcome
+continuation delivered from another thread, and one delivered through an owner wake. The local route
+and `resumeShared` send guarded items through `pushPinnedRaw` to worker 0, and the owner-wake route sends
+them through `tryPushPinnedRaw` to worker 0; a thief cannot run one of this call's steps on another
+worker. A thrown `IO.Error` that wins the first-outcome
 publication sets the call's token as it is published; every guarded step reads that token at fire time, so the
 call's remaining queued steps are skipped, including a spawned child's step whose own token the runtime leaves
 alone. A failure that loses to an already-published outcome changes nothing, so a late error cannot cancel work
@@ -339,9 +340,17 @@ private def guard (call : SharedCall β) (item : LeanIn.Task.Item) : LeanIn.Task
       unless ← BaseIO.toIO (LeanIn.Task.Cancel.isSet call.cancel) do
         try item.act worker catch error => call.fail error }
 
-/- The context a dispatched call's steps run under. Every scheduling route ignores its supplied firing index
+/-- The context a dispatched call's steps run under. Every scheduling route ignores its supplied firing index
 and pins guarded items to worker 0, including local resumes, shared deliveries and owner wakes. No item can
-be stolen onto another executor worker. -/
+be stolen onto another executor worker. The context names the lane its items really fire on — worker 0's
+settlement capability and the runtime's worker-identity lookup — so a connection-level settlement (a send or
+close that parks on the connection's carrier loop) resolves against that lane instead of being refused for
+want of a capability. Both parameters are what the pinned connect's own capture reads as well:
+`PinnedClient.connect` captures the context's owner-stop capability and refuses without one, and it records
+the connecting lane from the context's current firing identity, which the identity lookup must name for this
+context's executor and worker. The shared route's pinned-carrier connect was therefore defective before this
+change — under it a pinned carrier could not connect at all — and this context is what repairs it; a pinned
+carrier's later operations still ride the pinned cell, which reads neither parameter. -/
 private def context {cap : Nat} (call : SharedCall β) (executor : LeanIn.Runtime.Executor cap) :
     LeanIn.Task.Ctx :=
   LeanIn.Task.Ctx.at call.cancel
@@ -349,9 +358,14 @@ private def context {cap : Nat} (call : SharedCall β) (executor : LeanIn.Runtim
       (LeanIn.Task.Item.sendable (call.guard item)).val)
     (fun item => LeanIn.Sched.Executor.pushPinnedRaw executor 0
       (LeanIn.Task.Item.sendable (call.guard item)).val)
-    (fun _ item => LeanIn.Sched.Executor.pushPinnedRaw executor 0
+    (fun _ item => LeanIn.Sched.Executor.tryPushPinnedRaw executor 0
       (LeanIn.Task.Item.sendable (call.guard item)).val)
     (LeanIn.Sched.Executor.ownerToken executor) {} 0
+    (ownerStop := some
+      (LeanIn.Sched.Executor.ownerStop executor
+        (LeanIn.Sched.Executor.workerId executor 0)))
+    (ownerIdentities := LeanIn.Runtime.ownerIdentities executor)
+
 /-- The root item of a dispatched call: run the program's first step under the worker-0 context, publish its
 value when the program finishes, and carry the call's token so `fireWith` skips it after a failure. -/
 private def root {cap : Nat} (call : SharedCall β) (executor : LeanIn.Runtime.Executor cap)

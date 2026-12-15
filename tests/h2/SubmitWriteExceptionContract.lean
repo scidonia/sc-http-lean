@@ -26,6 +26,7 @@
     nix develop "path:$PWD" -c lake env lean --run tests/h2/SubmitWriteExceptionContract.lean
 -/
 import Http.H2.Multiplexer
+import Http.H2Driver
 import Std.Sync.Mutex
 
 open Http.H2

@@ -1,0 +1,67 @@
+import Lake
+open Lake DSL
+
+/-
+The `http-server-leanin` contract checks: native executables of their own Lake package inside
+`check/contracts/`.
+
+A contract executable links the LeanIn and `sc_tls` native archives, because LeanIn 0.15 module
+files carry `@[extern]` opaques whose native implementation is compiled into their extern
+archives. The outer package's default `lake build` does not build these targets, and the
+contracts require the outer package, the shared `http` package and `transport-leanin` by path so
+they always exercise the tree they live in.
+-/
+
+package «http-server-leanin-contracts» where
+  version := v!"0.1.0"
+  description := "Native contract checks for the http-server-leanin package."
+  license := "Apache-2.0"
+  fixedToolchain := true
+
+/-- The package whose dispatch surface the contracts exercise. -/
+require «http-server-leanin» from "../.."
+
+/-- The shared HTTP package, whose request and response values the contracts use. -/
+require «http» from "../../../.."
+
+/-- The LeanIn HTTP adapter, carried into the closure for the package's route checks. -/
+require «transport-leanin» from "../../../transport-leanin"
+
+/-- LeanIn, pinned to the same v0.15.1 release tag as the outer package. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.15.1"
+
+/-- The C1 mailbox contract: a package consumer offers gated, queued, withheld and repeated jobs
+to the bounded mailbox and observes the named construction refusals. It is not a default target
+and links the same native libraries as the outer package's route checks. -/
+lean_exe «http-server-leanin-c1-mailbox-contract» where
+  root := `C1MailboxContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The C2 dispatch-inline contract: loopback keep-alive exchanges through the dispatched route's
+inline selection record the serving lane per request, compare the client-observed sequence with
+`serve`, pull the live request body cursor, and observe per-connection identity stability on two
+carriers. It is not a default target and links the same native libraries. -/
+lean_exe «http-server-leanin-c2-dispatch-inline-contract» where
+  root := `C2DispatchInlineContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The C3 mailbox-dispatch contract: loopback exchanges through the dispatched route's mailbox
+selection observe a gated handler off the connection's lane, capacity-1 withholding at the route,
+keep-alive reuse, and a failing handler's connection-local containment. It is not a default
+target and links the same native libraries. -/
+lean_exe «http-server-leanin-c3-mailbox-dispatch-contract» where
+  root := `C3MailboxDispatchContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The C4 admission contract: loopback exchanges through the dispatched route's accept-boundary
+admission bound observe a refused connection's empty read-to-end and zero handler starts under
+`admission? = some 1`, a later connection admitted after the first session ends with the refusal
+in between consuming nothing, and two concurrent gated handlers admitted under the default
+`admission? = none`. It is not a default target and links the same native libraries. -/
+lean_exe «http-server-leanin-c4-admission-contract» where
+  root := `C4AdmissionContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

@@ -43,6 +43,7 @@
 -/
 import TransportStd
 import Http.H2.Multiplexer
+import Http.H2Driver
 
 open Http
 open Http.H2
