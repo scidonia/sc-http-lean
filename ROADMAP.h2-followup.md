@@ -23,7 +23,7 @@ branches and land into this wave. Recorded 2026-12-15, at the release cut.
 ```json
 {
   "version": 2,
-  "collector": "dag/h2-followup",
+  "collector": "dag/leanin-014",
   "base": "origin/main",
   "merge": "merge",
   "delivery": "branch",
@@ -41,6 +41,31 @@ branches and land into this wave. Recorded 2026-12-15, at the release cut.
       "name": "the serveH2 pinned serving route",
       "owner": "F8",
       "surface": ["packages/http-server-leanin/HttpServerLeanin/Server.lean"]
+    },
+    {
+      "id": "H2-STREAM-HANDLE",
+      "name": "the pure multiplexer's stream handle and open API (released core, F6 owns follow-up changes)",
+      "owner": "F6",
+      "surface": ["Http/H2/Multiplexer.lean", "Http/H2/StreamHandle.lean"]
+    },
+    {
+      "id": "SESSION-STREAM",
+      "name": "the session's m-typed stream capability",
+      "owner": "F6",
+      "surface": ["Http/Session/Transport.lean"]
+    },
+    {
+      "id": "DISPATCH",
+      "name": "the service layer's inline dispatch seam (landed, settled)",
+      "owner": "F8",
+      "surface": ["packages/http-server-leanin/HttpServerLeanin/Dispatch.lean"]
+    }
+  ],
+  "settlements": [
+    {
+      "interface": "DISPATCH",
+      "commit": "46d5224",
+      "reason": "the dispatch seam landed on the collector with L8's first merge; F8 continues its own settled surface"
     }
   ],
   "items": [
@@ -76,7 +101,7 @@ branches and land into this wave. Recorded 2026-12-15, at the release cut.
       "id": "F8",
       "title": "Finish the h2 server over the service layer",
       "outcome": "The pinned serving route drives HTTP/2 through the service layer: serveH2 reuses the route's pool and group setup, its contracts pin admission, handover refusal, and per-stream completion, and the route inventory documents it.",
-      "dependsOn": [],
+      "dependsOn": ["F6"],
       "consumes": ["H2-STREAM-HANDLE", "DISPATCH"],
       "ownedPaths": [
         "Http/H2/",
