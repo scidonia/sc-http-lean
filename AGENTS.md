@@ -363,12 +363,13 @@ Run every command through the flake from the repository root.
   contract pins `h2Pool` → `Pool.toTransport` → `Session.openStream` end to end, the
   `h2-two-streams` contract pins two concurrent session streams with the nghttp2 peer's own
   stream-identifier assertion (peer compiled with the flags `pkg-config --cflags --libs libnghttp2`
-  reports), the `h2-failure-scoping` contract pins a mid-connection stream reset and a peer GOAWAY
-  as typed failures scoped to their streams with the sibling still completing, and the
-  `h2-credit-row` contract pins request-body uploads whose DATA frames the peer validates against
-  every granted credit row. A pinned h2 check creates its loop with `Runtime.withCarrierLoop` on
-  the calling thread, issues every operation through `Runtime.runOn` against that loop, and keeps
-  the connection inside the continuation; a multi-row check gives each row its own
+  reports), the `h2-failure-scoping` contract pins a mid-connection stream reset as a typed failure
+  on its own stream while the sibling completes, and a peer GOAWAY as typed failures on both active
+  handles, and the `h2-credit-row` contract pins request-body uploads whose DATA frames the peer
+  validates against every granted credit row. A pinned h2 check creates its loop with
+  `Runtime.withCarrierLoop` on the calling thread, issues every operation through `Runtime.runOn`
+  against that loop, and keeps the connection inside the continuation; a multi-row check gives
+  each row its own
   `withCarrierLoop`, since each loop is bound to its own harness clock.
   ```bash
   nix develop "path:$PWD" -c bash -c '
