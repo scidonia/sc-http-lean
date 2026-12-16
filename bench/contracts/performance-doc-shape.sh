@@ -78,6 +78,7 @@ require_command() {
 }
 require_command matrix-driver 'bench/scripts/run-serving-matrix.sh'
 require_command dispatcher 'lake exe bench-dispatcher'
+require_command decomp 'lake exe bench-h2-decomp'
 require_command micro-h1 'lake exe bench-h1-head-parse'
 require_command micro-frames 'lake exe bench-h2-frame-decode'
 require_command micro-encode 'lake exe bench-hpack-encode'

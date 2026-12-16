@@ -14,7 +14,10 @@ metadata: the serving-matrix run of `2026-12-16T21:55:34Z` at git head `817a454`
 run of `2026-12-16T19:28:55Z` at git head `a2f047e` recorded `uname` `Linux 6.18.64` (x86_64), Lean `4.35.0` (commit
 `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), `h2load nghttp2/1.70.0`, Node `v24.21.0`, `cargo 1.98.0`, `rustc 1.98.1`, and the hyper anchor lockfile's `hyper 1.13.1` and `tokio 1.54.2`. The
 microbenchmark executables ran on the same machine and toolchain immediately after the dispatcher
-measurement, at git head `a2f047e`.
+measurement, at git head `a2f047e`. The decomposition run of `2026-12-16T23:23:07Z` at git head
+`9eb0111` ran on the same reference instance whose `uname` `Linux 6.18.64` (x86_64) the
+serving-matrix and dispatcher runs recorded, and its metadata records Lean `4.35.0` (commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`).
 
 What is measured, and what every row carries in common:
 
@@ -59,6 +62,18 @@ What is measured, and what every row carries in common:
   call is checked and folded into a checksum that must equal 10000. ns/op is the pass's elapsed
   nanoseconds divided by 10000. Passes are shown raw and never averaged; the headline is the
   median across the two passes (the midpoint of the two values) with min–max.
+- **Decomposition rows (ns/op, req/s, and p50/p99 latency).** The decomposition executable
+  mirrors the shipped `serveH2` route's per-request stage sequence in memory on one thread,
+  timing six component rows, one op per request-cycle stage, at 10000 calls per pass with two
+  separately timed passes per row; every timed call is checked and folded into a checksum that
+  must equal the call count, and each row's output is validated against the fixed workload by a
+  precondition before each timed pass. The cycle row submits one outstanding request at a time
+  and reports per-request p50 and p99 nearest-rank latency; the throughput row uses the
+  dispatcher baseline construction (four dedicated non-owner OS threads, at most one outstanding
+  stream each); the unattributed remainder is computed per pass as that pass's cycle p50 in
+  nanoseconds minus the sum of the six component rows' ns/op values from the same pass. Passes
+  are shown raw and never averaged; the headline is the median across the two passes (the
+  midpoint of the two values) with min–max.
 - **Payload.** Every arm on every server returns status 200, keep-alive, an explicit
   `Content-Length`, and the same fixed 200-byte body: the repeated prefix `sc-http-lean bench-serving fixed 200-byte response body ` padded with `x`, whose SHA-256 digest is
   `9b91e8309abf484f604c37fc6794310bb18cd8e554d45a26316104d903e312e2`. The body is byte-identical
@@ -70,10 +85,10 @@ What is measured, and what every row carries in common:
 
 The canonical figures come from a leased reference gcloud instance with a fixed machine shape, no
 background noise, no user-profile inheritance, and a reproducible environment others can
-re-measure against: the serving-matrix run of `2026-12-16T21:55:34Z` at git head `817a454` and the
-dispatcher run of `2026-12-16T19:28:55Z` at git head `a2f047e` (v0.22.0), both on a spot
-`c4-highcpu-8` (8 vCPU, 16 GB) in `europe-west9-a`, booted from the `nixos-x86-64` image with
-kernel `Linux 6.18.64` (x86_64). The machine has no desktop session or background load; the Lean
+re-measure against: the serving-matrix run of `2026-12-16T21:55:34Z` at git head `817a454`, the
+dispatcher run of `2026-12-16T19:28:55Z` at git head `a2f047e` (v0.22.0), and the decomposition
+run of `2026-12-16T23:23:07Z` at git head `9eb0111`, all on a spot `c4-highcpu-8` (8 vCPU, 16 GB)
+in `europe-west9-a`, booted from the `nixos-x86-64` image with kernel `Linux 6.18.64` (x86_64). The machine has no desktop session or background load; the Lean
 toolchain was provided from a copied Nix store closure, the bench package's git dependencies were
 materialized from a local checkout, and executables were linked with `LEAN_CC` pointing at the dev
 shell's gcc wrapper so they carry the Nix store glibc interpreter.
@@ -87,7 +102,8 @@ Per headline row, the event that produces its re-measurement is whichever comes 
 
 1. any change lands on the row's measured surface — the serving routes, dispatcher, or runtime for
    serving and dispatcher rows; the anchors or the anchor toolchains for anchor rows; the pure
-   codecs for microbenchmark rows; or
+   codecs for microbenchmark rows; the decomposition mirror or instrument for decomposition rows;
+   or
 1. the next run on the leased reference gcloud instance, whose figures replace these workstation
    baselines as the canonical rows (the workstation figures remain recorded here as the
    development-loop baseline with this caveat).
@@ -155,7 +171,9 @@ Per-round raw h2load figures bound to the same runs:
   `h2-inline`, `h2-inline-m1`, `node-h2`, `node-h2-m1`, `hyper-h2`, `hyper-h2-m1` in each of
   three rounds, and each matched arm's `-m 8` and `-m 1` runs alternate inside the same invocation
   within each round; dispatcher passes alternate baseline and worker0-contention; microbenchmark
-  arms alternate A B A B. Rounds are visible in every table, never averaged into a single number,
+  arms alternate A B A B; the decomposition runs both passes in one invocation with each pass's
+  cycle p50 paired against that pass's component sum inside the instrument. Rounds are visible in
+  every table, never averaged into a single number,
   and each headline is the median with min–max.
 - **Verified `TCP_NODELAY` symmetry.** The anchors and our Lean routes run with Nagle disabled:
   the hyper anchor sets `stream.set_nodelay(true)` explicitly on every accepted connection,
@@ -315,6 +333,67 @@ index, every timed call sanity-checked and checksummed.
 | `bench-hpack-encode` | `encodeHeadersDynamic` | 2786 (2778–2794) | 2794 | 2778 | `Http.H2.Codec.Hpack.encodeHeadersDynamic` over the same four 7-field lists with a fresh empty dynamic table per call; one header list per op |
 | `bench-hpack-decode` | `decodeHeaders` | 2646 (2645–2647) | 2645 | 2647 | `Http.H2.Codec.Hpack.decodeHeaders` over one of four fixed pre-encoded 7-field blocks with a fresh default dynamic table per call and `maxHeaderListSize` 65536; one block per op |
 
+### HTTP/2 serving-cost decomposition
+
+Recorded by the `bench-h2-decomp` instrument run of `2026-12-16T23:23:07Z` at git head
+`9eb0111` on the leased reference instance (spot `c4-highcpu-8`, 8 vCPU, 16 GB, `europe-west9-a`,
+`Linux 6.18.64`, x86_64) with Lean `4.35.0` (commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), against a `bench-serving --mode h2-serve` peer
+(1 carrier, fixed 200-byte body). The instrument exited 0 and the peer exited 0 after stdin EOF.
+
+The six component rows are an in-memory, single-threaded mirror of the shipped `serveH2` route's
+per-request stage sequence over public surfaces; the route itself is not instrumented. The mirror
+uses the fixed matrix payload — a bodyless `GET /` with the four pseudo-header fields
+(`:method`, `:scheme`, `:authority`, `:path`) and the fixed 200-byte `bench-serving` response —
+and the once-per-connection handshake is processed once in setup outside the timed ops. Each
+component row times 10000 calls per pass in two separately timed passes, with the iteration
+index selecting the input where an input varies, every timed call checked and folded into a
+checksum that must equal 10000, and a precondition validating each row's output against the
+fixed workload before each timed pass. Passes are shown raw and never averaged; the headline is
+the median across the two passes (the midpoint of the two values) with min–max.
+
+| Row | Median ns/op (min–max) | Pass 1 | Pass 2 | Construction delta |
+| --- | --- | --- | --- | --- |
+| `frame-decode` | 229.5 (184–275) | 184 | 275 | `Http.H2.Codec.decodeHeader` plus `Http.H2.Codec.decode` over the fixed request HEADERS frame (END_STREAM and END_HEADERS), rotated across stream identifiers 1, 3, 5, 7; the handshake SETTINGS frame is decoded once outside the timed op — the mirror of the route's `parseOneFrame` |
+| `hpack-decode` | 2795.5 (2616–2975) | 2616 | 2975 | `Http.H2.Server.decodeRequestHead` over the fixed request header block with one connection-wide dynamic table held across the pass; the block is encoded `withoutIndexing`, so the held table stays at its steady-state empty contents — the mirror of the route's connection-wide table |
+| `stream-state-offer` | 3046.5 (2970–3123) | 2970 | 3123 | `Http.H2.Server.step` over the request HEADERS event from the post-handshake state, plus `LeanIn.Task.Sync.Channel.new` at the route's per-stream mailbox capacity (8) and a `trySend`-only offer of a work-item-shaped message — the mirror of `openStreamIO`; the handshake SETTINGS is stepped once outside the timed op |
+| `drain-await-handler` | 1010 (988–1032) | 988 | 1032 | one `Channel.recv` of the offered item, the trivial handler call returning the prebuilt fixed response, the drain-after-work `recv` returning closed for a bodyless request, and a per-stream outcome cell resolve/await shaped like the route's publish handling |
+| `response-encode` | 1412 (1408–1416) | 1408 | 1416 | `Http.H2.Server.encodeResponseHead` for the fixed response head plus `Http.H2.Codec.encode` of the response HEADERS frame and the one END_STREAM DATA frame, rotated across stream identifiers 1, 3, 5, 7 |
+| `socket-write` | 19971.5 (19629–20314) | 20314 | 19629 | the response-side core work through `Http.H2.Server.step` over the response events (`responseHead`, `responseChunk` carrying the 200-byte body, `bodyConsumed` of 0 octets), producing the HEADERS and END_STREAM DATA write actions, plus a real loopback TCP write of the encoded response frame bytes to a draining peer opened once per pass (LeanIn listener plus outbound connect inside the executable; the pass validates total drained octets equal the encoded response octets). For the bodyless payload the shipped route emits no `WINDOW_UPDATE`: the credit-return path runs through the `bodyConsumed` bookkeeping and produces no frame |
+
+The bench-side message offered through the mailbox is the instrument's own work-item-shaped
+value (a stream identifier and the decoded request head): the route's `H2WorkItem` and
+`StreamMessage` types are package-private, so the channel capacity and offer discipline are the
+route's while the payload shape is bench-side.
+
+Cycle and throughput are client-observed through the repository's outbound h2 stack
+(`TransportLeanin.H2.Outbound`) against the same `bench-serving --mode h2-serve` peer the matrix
+`h2-serve` arm serves, each pass opening one freshly connected pinned session: the cycle section
+submits 200 bodyless `GET /` requests strictly one at a time from one dedicated non-owner OS
+thread (the idle-connection single-request cycle), per-request latency running from just before
+`Session.openStream` to complete response return from `StreamHandle.await` with nearest-rank p50
+and p99; the throughput section submits the same request count from four dedicated non-owner OS
+threads with at most one outstanding stream per thread (the dispatcher's matched `-m 1` baseline
+construction), reporting completed streams over the elapsed time from first submission to last
+completion. The remainder is computed per pass as that pass's cycle p50 in nanoseconds minus the
+sum of the six component rows' ns/op values from the same pass; per-pass pairing of each cycle
+reading with its same-pass component sum is inside the instrument, so the paired same-session
+rule applies to the decomposition rows from this one invocation.
+
+| Pass | Cycle requests | Cycle p50 | Cycle p99 | Throughput req/s | Remainder ns |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 200 | 304.508us | 382.090us | 5767.53 | 276028 |
+| 2 | 200 | 272.892us | 340.713us | 5637.63 | 244442 |
+
+The remainder is the unattributed share: the client stack's own cost, the kernel loopback round
+trip, executor scheduling, the event-channel crossings, the blocking-pool dispatch, GC pauses,
+and everything else the in-memory mirror does not model.
+
+**Allocations:** not exposed: the Lean toolchain exposes no per-op allocation counter; no proxy
+is claimed.
+
+The instrument's caveat line reads `these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance`.
+
 ## Recorded workstation development-loop baseline
 
 The following figures were recorded on the workstation before the reference-instance run: the
@@ -453,6 +532,28 @@ clang links a generic `/lib64` interpreter the image cannot start.
   rm -f "$peer_fifo" "$peer_out"
   ```
 
+- Serving-cost decomposition, against a `bench-serving --mode h2-serve` peer started with
+  FIFO-held stdin:
+
+  ```bash
+  peer_out="$(mktemp)"
+  peer_fifo="$(mktemp -u)"
+  mkfifo "$peer_fifo"
+  nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h2-serve' \
+    <"$peer_fifo" >"$peer_out" 2>&1 &
+  peer_pid=$!
+  exec 3>"$peer_fifo"
+  until grep -q '^PORT [0-9]' "$peer_out"; do sleep 0.1; done
+  port="$(sed -n 's/^PORT \([0-9]\{1,5\}\)$/\1/p' "$peer_out" | head -n 1)"
+  nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-h2-decomp --port "$1"' _ "$port"
+  exec 3>&-
+  wait "$peer_pid"
+  rm -f "$peer_fifo" "$peer_out"
+  ```
+
+  The instrument prints `decomp-meta ...` lines, keyed `decomp validation`, `decomp component`,
+  `decomp cycle`, `decomp throughput`, and `decomp remainder` lines.
+
 - Microbenchmark executables:
 
   ```bash
@@ -472,4 +573,5 @@ clang links a generic `/lib64` interpreter the image cannot start.
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/anchor-servers.sh
   nix develop "path:$PWD" -c bash bench/contracts/dispatcher-shape.sh
+  nix develop "path:$PWD" -c bash bench/contracts/decomp-shape.sh
   ```
