@@ -10,7 +10,9 @@ import TransportLeanin.Config
 
 namespace WebSocketLeanin
 
-/-- The carrier configuration and the bound on one message. -/
+/-- The carrier configuration and the bound on one message. The embedded `TransportLeanin.Config`
+carries a function-valued `resolver` field, so `Config` carries no derived `Repr` or `BEq`
+instance. -/
 structure Config where
   /-- The HTTP carrier's bounds and TLS inputs. -/
   transport : TransportLeanin.Config := {}
@@ -26,6 +28,5 @@ structure Config where
   maxMessageFragments : Nat := 65536
   /-- The subprotocol to offer, when the caller wants one. The peer must echo it exactly. -/
   subprotocol : Option String := none
-deriving Repr, BEq
 
 end WebSocketLeanin

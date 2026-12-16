@@ -230,3 +230,15 @@ lean_exe «transport-leanin-h2-outbound-profile-close-contract» where
   root := `H2OutboundProfileCloseContract
   srcDir := "check"
   moreLinkArgs := #["-luv"]
+
+/-- The pinned connect-budget and resolver-order behavior contract: a controlled resolver over the
+harness clock parks past a configured connect budget and the pinned HTTP/2 and ordinary HTTP/1.1
+connects fail with the typed connect-deadline refusal at the budget instant, and a controlled
+resolver serving a refused loopback address followed by the package-local loopback peer proves the
+default h1 pinned route fails on the refusal alone and succeeds through the peer in resolver order.
+Its root module arrives with the check source, and the executable links the same system libraries
+as `transport-leanin-check`. -/
+lean_exe «transport-leanin-connect-budget-contract» where
+  root := `contracts.ConnectBudgetContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

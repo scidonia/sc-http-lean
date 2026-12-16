@@ -640,6 +640,20 @@ Run every command through the flake from the repository root.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && bash check/contracts/verify-connection-opaque.sh'
   ```
+- `transport-leanin` connect-budget contract. Pins through `Config.resolver` the DNS-inclusive
+  connect budget on the pinned HTTP/2 and ordinary HTTP/1.1 connect paths, and resolver-order
+  failover on the default pinned HTTP/1.1 connect path, against the package-local loopback peer
+  compiled into a temporary artifact directory outside the repository and driven only over
+  loopback; the check executable takes the compiled peer through `TRANSPORT_LEANIN_PEER`.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build transport-leanin-connect-budget-contract &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-connect-budget.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -o "$artifacts/peer" peer/peer.c -lssl -lcrypto &&
+    TRANSPORT_LEANIN_PEER="$artifacts/peer" timeout --kill-after=1s 60s lake exe transport-leanin-connect-budget-contract'
+  ```
 - `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn
   fixtures directory; no public network. Its LeanIn deadline case is the third real-clock
   case (a 100 ms deadline under a 10 s outer ceiling), and the stop path is tested

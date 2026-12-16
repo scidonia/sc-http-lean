@@ -151,7 +151,7 @@ socket and feeds the session, which performs no transport I/O of its own.
 | `Stream.response : Http.StreamResponse` | The final head, available before any body byte. |
 | `Stream.read? : Stream → Task.EAsync Error (Option Http.StreamPiece)` | Pull one body chunk or the trailer section; `none` after completion. |
 | `Stream.close : Stream → Task.EAsync Error Unit` | Release the carrier early. Idempotent. |
-| `Config` | The engine's `Limits`, TLS read size and connect timeout (capped by `Controls.deadlineAt`), the carrier's `clientKind` (`.pinned` by default, or `.ordinary` for the ordinary `LeanIn.Net.Tcp.Client`), CA trust anchor (`caFile`), optional paired client certificate/key (`tlsClientCertFile`/`tlsClientKeyFile`, both `none` by default), and ALPN offer. |
+| `Config` | The engine's `Limits`, TLS read size and connect timeout (capped by `Controls.deadlineAt`), the carrier's `clientKind` (`.pinned` by default, or `.ordinary` for the ordinary `LeanIn.Net.Tcp.Client`), the host resolver (`resolver`, `LeanIn.Net.Resolver.default` by default), CA trust anchor (`caFile`), optional paired client certificate/key (`tlsClientCertFile`/`tlsClientKeyFile`, both `none` by default), and ALPN offer. `Config` derives no `Repr` or `BEq` instance because `resolver` is function-valued. |
 | `Controls` | The caller's runtime `hooks` and `clock`, its stop token, the relative `readDeadline` bound for each carrier read, and the absolute `deadlineAt` instant, in nanoseconds on `clock.now`, for the whole exchange. `Controls.withoutStop hooks clock` makes a never-set token with neither bound. |
 | `Error` | URL/scheme refusals, resolve/connect/send/receive failures, a typed `Tls.Error`, an unsupported negotiated ALPN, an invalid TLS read geometry, the engine's typed `Failure`, and cleanup failure. A connect refused because the absolute deadline had already passed is `.connectFailed`; an expired TLS handshake or response read is `.protocolFailed .deadlineExpired`. |
 
@@ -286,11 +286,15 @@ to cap the connect timeout by the remaining absolute budget: the pinned route ca
 live-clock connect at whole-millisecond resolution, while an injected clock does not interrupt an
 in-flight TCP/DNS connect. The unpinned route caps `LeanIn.Net.Tcp.connectHostWithClock`'s budget
 the same way and measures it on the caller's clock, so an injected clock decides the whole connect
-budget. A post-connect clock check runs only after a successful connection. The end-to-end DNS-inclusive
-timing and fallback across addresses have not been verified. Neither a plain request write nor the
-transport write of TLS ciphertext is preempted at the instant. A TLS request write can still need
-more protocol input; that carrier read uses the caller's `Controls`, so a stop or expired bound
-can end it while the write is in progress.
+budget. A post-connect clock check runs only after a successful connection. The contracts in
+`check/contracts/ConnectBudgetContract.lean` pin, through `Config.resolver`, that the pinned HTTP/2
+and ordinary HTTP/1.1 connects fail at the absolute DNS-inclusive budget on an injected clock, and
+that the default pinned HTTP/1.1 connect tries the resolver's addresses in order with failover to
+a serving second address; per-address budget accounting is out of scope here and belongs to
+LeanIn's PHC scenario. Neither a plain request write nor the transport write of TLS ciphertext is
+preempted at the instant. A TLS request write can still need more protocol input; that carrier
+read uses the caller's `Controls`, so a stop or expired bound can end it while the write is in
+progress.
 
 During response pumping, these signals pass through `ReadSignal.toEngineInput` as engine `.cancel`
 or `.deadline`. During the TLS handshake or a TLS write's protocol-input read, the same signal is

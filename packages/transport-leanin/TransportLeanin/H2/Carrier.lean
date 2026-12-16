@@ -464,12 +464,13 @@ private def connectTimeout (config : Config) (controls : Controls) :
 blocking pool, spawn the two owner-lane relays, and run the HTTP/2 handshake on the pool while the
 program parks. A handshake failure tears every resource down before returning the typed refusal. -/
 private def connectProgram {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
-    (controls : Controls) (timeout : Std.Time.Millisecond.Offset)
+    (config : Config) (controls : Controls) (timeout : Std.Time.Millisecond.Offset)
     (host : String) (port : UInt16) :
     LeanIn.Task.EAsync Error (Http.H2.Multiplexer × RouteData) := do
   let client ←
     match ← captureNet
-        (LeanIn.Net.Tcp.PinnedClient.connectHostWithClock host port controls.clock timeout) with
+        (LeanIn.Net.Tcp.PinnedClient.connectHostWithClock host port controls.clock timeout
+          config.resolver) with
     | .ok client => pure client
     | .error error => throw (netFailure "connect" error)
   let inbound ← liftSetup "creating the inbound mailbox" Mailbox.new
@@ -615,7 +616,7 @@ def connectHost {cap : Nat} (config : Config)
               Except IO.Error (Except Error (Http.H2.Multiplexer × RouteData)) ←
             try
               pure (.ok (← LeanIn.Runtime.runOn lp executor
-                (connectProgram executor ctrl timeout host port)))
+                (connectProgram executor config ctrl timeout host port)))
             catch error => pure (.error error)
           match programOutcome with
           | .error error =>
