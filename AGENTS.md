@@ -641,10 +641,10 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && bash check/contracts/verify-connection-opaque.sh'
   ```
 - `transport-leanin` connect-budget contract. Pins through `Config.resolver` the DNS-inclusive
-  connect budget and resolver-order failover on the pinned HTTP/2 and HTTP/1.1 connect paths,
-  against the package-local loopback peer compiled into a temporary artifact directory outside
-  the repository and driven only over loopback; the check executable takes the compiled peer
-  through `TRANSPORT_LEANIN_PEER`.
+  connect budget on the pinned HTTP/2 and ordinary HTTP/1.1 connect paths, and resolver-order
+  failover on the default pinned HTTP/1.1 connect path, against the package-local loopback peer
+  compiled into a temporary artifact directory outside the repository and driven only over
+  loopback; the check executable takes the compiled peer through `TRANSPORT_LEANIN_PEER`.
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/transport-leanin &&
