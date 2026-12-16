@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Serving-route matrix driver: runs every bench-serving mode with h2load from the
-# dev shell, alternating arms inside one run, and prints one keyed summary line per
-# (arm, round) plus the raw h2load output under the results directory.
+# Serving-route matrix driver: runs every bench-serving mode and every anchor arm
+# (Node and hyper) with h2load from the dev shell, alternating arms inside one
+# run, and prints one keyed summary line per (arm, round) plus the raw h2load
+# output under the results directory.
 #
 # Run from the repository root through the dev shell:
 #   nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh
@@ -14,7 +15,7 @@ rounds=3
 nrequests=10000
 out_dir="bench/results"
 
-arms=(h1-serve h1-shared h1-dispatched-1 h1-dispatched-n h2-serve)
+arms=(h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h2-serve node-h2 hyper-h2)
 fixed_clients=4
 h2_max_streams=8
 warmup_arm=h1-serve
@@ -24,6 +25,7 @@ wait_tick_seconds=0.1
 port_wait_seconds=60
 exit_wait_seconds=30
 h2load_timeout_seconds=120
+hyper_build_timeout_seconds=600
 
 server_pid=""
 server_fifo=""
@@ -128,6 +130,65 @@ if ! h2load --version >/dev/null 2>&1; then
 fi
 h2load_version="$(h2load --version 2>&1 | head -n 1)"
 
+for tool in node cargo rustc; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    fail "$tool not found; run this driver inside the dev shell"
+  fi
+done
+if ! node_version="$(node --version 2>&1)"; then
+  fail "node --version failed"
+fi
+if ! cargo_version="$(cargo --version 2>&1)"; then
+  fail "cargo --version failed"
+fi
+if ! rustc_version="$(rustc --version 2>&1)"; then
+  fail "rustc --version failed"
+fi
+
+hyper_lockfile="bench/anchor-hyper/Cargo.lock"
+if ! [ -f "$hyper_lockfile" ]; then
+  fail "hyper anchor lockfile missing at $hyper_lockfile"
+fi
+extract_lock_version() {
+  # $1 = package name; echoes the version from its Cargo.lock package stanza.
+  awk -v pkg="$1" '
+    /^\[\[package\]\]/ { in_pkg = 0 }
+    $0 == "name = \"" pkg "\"" { in_pkg = 1; next }
+    in_pkg && /^version = "/ {
+      sub(/^version = "/, "")
+      sub(/"$/, "")
+      print
+      exit
+    }
+  ' "$hyper_lockfile"
+}
+if ! hyper_version="$(extract_lock_version hyper)"; then
+  fail "could not extract hyper_version from $hyper_lockfile"
+fi
+if [ -z "$hyper_version" ]; then
+  fail "hyper_version not found in $hyper_lockfile"
+fi
+if ! tokio_version="$(extract_lock_version tokio)"; then
+  fail "could not extract tokio_version from $hyper_lockfile"
+fi
+if [ -z "$tokio_version" ]; then
+  fail "tokio_version not found in $hyper_lockfile"
+fi
+
+hyper_anchor_bin="bench/anchor-hyper/target/release/anchor-hyper"
+build_rc=0
+timeout --kill-after=10s "${hyper_build_timeout_seconds}s" \
+  cargo build --release --quiet --manifest-path bench/anchor-hyper/Cargo.toml || build_rc=$?
+if [ "$build_rc" -ne 0 ]; then
+  if [ "$build_rc" -eq 124 ] || [ "$build_rc" -eq 137 ]; then
+    fail "hyper anchor build timed out after ${hyper_build_timeout_seconds}s"
+  fi
+  fail "hyper anchor build exited $build_rc"
+fi
+if ! [ -x "$hyper_anchor_bin" ]; then
+  fail "hyper anchor binary missing at $hyper_anchor_bin after build"
+fi
+
 if ! timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; then
   fail "date -u failed"
 fi
@@ -144,6 +205,11 @@ printf 'matrix-meta timestamp=%s\n' "$timestamp"
 printf 'matrix-meta h2load_version=%s\n' "$h2load_version"
 printf 'matrix-meta git_head=%s\n' "$git_head"
 printf 'matrix-meta uname=%s\n' "$uname_out"
+printf 'matrix-meta node_version=%s\n' "$node_version"
+printf 'matrix-meta cargo_version=%s\n' "$cargo_version"
+printf 'matrix-meta rustc_version=%s\n' "$rustc_version"
+printf 'matrix-meta hyper_version=%s\n' "$hyper_version"
+printf 'matrix-meta tokio_version=%s\n' "$tokio_version"
 printf 'matrix-meta out_dir=%s\n' "$out_dir"
 printf 'matrix-meta arms=%s\n' "${arms[*]}"
 printf 'matrix-meta rounds=%s\n' "$rounds"
@@ -154,16 +220,49 @@ printf 'matrix-meta warmup_arm=%s\n' "$warmup_arm"
 printf 'matrix-meta warmup_nrequests=%s\n' "$warmup_nrequests"
 printf 'matrix-meta caveat=%s\n' "these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance"
 
+arm_proto() {
+  # $1 = arm name; echoes its HTTP protocol (h1 or h2).
+  case "$1" in
+  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | node-h1 | hyper-h1)
+    printf 'h1\n'
+    ;;
+  h2-serve | node-h2 | hyper-h2)
+    printf 'h2\n'
+    ;;
+  *)
+    return 1
+    ;;
+  esac
+}
+
 start_server() {
-  # $1 = mode, $2 = stdout capture path.
-  local mode="$1" capture="$2"
+  # $1 = arm, $2 = stdout capture path.
+  local arm="$1" capture="$2" proto
   server_out="$capture"
   server_fifo="$(mktemp -u "${TMPDIR:-/tmp}/bench-matrix-in.XXXXXX")" || return 1
   mkfifo "$server_fifo" || return 1
-  # The inner script is a program for that shell, not an expression of this one.
-  # shellcheck disable=SC2016
-  nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode "$1"' _ "$mode" \
-    <"$server_fifo" >"$capture" 2>&1 &
+  if ! proto="$(arm_proto "$arm")"; then
+    return 1
+  fi
+  case "$arm" in
+  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h2-serve)
+    # The inner script is a program for that shell, not an expression of this one.
+    # shellcheck disable=SC2016
+    nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode "$1"' _ "$arm" \
+      <"$server_fifo" >"$capture" 2>&1 &
+    ;;
+  node-h1 | node-h2)
+    node bench/anchor-node/server.mjs --proto "$proto" \
+      <"$server_fifo" >"$capture" 2>&1 &
+    ;;
+  hyper-h1 | hyper-h2)
+    "$hyper_anchor_bin" --proto "$proto" \
+      <"$server_fifo" >"$capture" 2>&1 &
+    ;;
+  *)
+    return 1
+    ;;
+  esac
   server_pid=$!
   # Writer holds the FIFO open; this unblocks once the server opens its stdin.
   exec 3>"$server_fifo" || return 1
@@ -272,14 +371,15 @@ run_measurement() {
   # (empty to discard), $5 = emit summary line (1 or 0).
   local round="$1" arm="$2" requests="$3" raw_out="$4" emit="$5"
   local label="round=$round arm=$arm"
-  local capture port rc parse_result load_out detail
+  local capture port rc parse_result load_out detail proto
   local req_s p50 p99 succeeded failed errored timed_out
   local -a load_args=()
 
   capture="$(mktemp "${TMPDIR:-/tmp}/bench-matrix-server.XXXXXX")" ||
     fail "$label: mktemp failed for server capture"
+  proto="$(arm_proto "$arm")" || fail "$label: unknown arm $arm"
   if ! start_server "$arm" "$capture"; then
-    fail "$label: could not start bench-serving --mode $arm with FIFO-held stdin"
+    fail "$label: could not start $arm with FIFO-held stdin"
   fi
 
   port="$(wait_for_port "$server_pid" "$capture")"
@@ -292,8 +392,8 @@ run_measurement() {
   fi
 
   load_args=(-n "$requests" -c "$fixed_clients")
-  case "$arm" in
-  h2-serve) load_args+=(-p h2c -m "$h2_max_streams") ;;
+  case "$proto" in
+  h2) load_args+=(-p h2c -m "$h2_max_streams") ;;
   *) load_args+=(--h1) ;;
   esac
 
@@ -315,13 +415,13 @@ run_measurement() {
   exec 3>&-
   server_fd_open=0
   if ! wait_for_exit "$server_pid"; then
-    fail "$label: bench-serving did not exit within ${exit_wait_seconds}s after stdin EOF (port $port)"
+    fail "$label: $arm did not exit within ${exit_wait_seconds}s after stdin EOF (port $port)"
   fi
   wait "$server_pid" 2>/dev/null
   rc=$?
   server_pid=""
   if [ "$rc" -ne 0 ]; then
-    fail "$label: bench-serving exited $rc after stdin EOF (port $port)"
+    fail "$label: $arm exited $rc after stdin EOF (port $port)"
   fi
   cleanup_current
 
