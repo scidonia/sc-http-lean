@@ -50,6 +50,16 @@ open HttpServerLeanin.Dispatch
 
 /-! ## The public HTTP/2 handler surface -/
 
+/-- How `serveH2` dispatches one request stream's handler computation. -/
+inductive H2Dispatch where
+  /-- The default: each request stream gets one bounded mailbox channel and one worker computation
+  spawned on the executor. -/
+  | mailbox
+  /-- Each request stream runs without a per-stream mailbox channel or worker computation: the
+  connection's owner lane buffers the request body and runs the handler computation itself. -/
+  | inline
+  deriving Repr, BEq, DecidableEq
+
 /-- One observation from an HTTP/2 request body cursor. Each body piece carries the cumulative
 stream offset the server core assigned it, so a consumer can assert contiguous delivery without
 relying on channel delivery order. -/
@@ -81,16 +91,21 @@ structure H2Request where
   body : H2BodyReader
 
 /-- An HTTP/2 handler: the caller's own handler context, the request, and the response
-computation. The handler runs off the connection's owner lane; its body pulls are the stream
-mailbox's receives and its response body source's IO work runs on the route's blocking pool. -/
+computation. Under the default `.mailbox` dispatch the handler runs off the connection's owner
+lane, its body pulls are the stream mailbox's receives, and its response body source's IO work
+runs on the route's blocking pool; under `.inline` the owner lane runs the handler computation
+itself over its buffered request body. -/
 abbrev H2Handler (Context : Type) :=
   Context → H2Request → LeanIn.Task.EAsync IO.Error Http.Server.Response
 
 /-- The HTTP/2 route's options. `serverSettings` is what the server advertises in its initial
-SETTINGS frame and applies to inbound frames. -/
+SETTINGS frame and applies to inbound frames; `dispatch` selects how each request stream's handler
+computation is dispatched. -/
 structure H2Options where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
+  /-- How each request stream's handler computation is dispatched. Defaults to `.mailbox`. -/
+  dispatch : H2Dispatch := .mailbox
 
 /-- One failure observation `serveH2` reports through its required `onFailure` callback. A
 stream-scoped failure is local to one stream and leaves the connection serving its siblings; a
@@ -172,6 +187,31 @@ private structure StreamRuntime where
   reset : IO.Ref Bool
   pending : IO.Ref (List StreamMessage)
 
+/-- One request-body piece buffered on the owner lane for an inline stream. -/
+private structure InlinePiece where
+  offset : Nat
+  bytes : ByteArray
+  endStream : Bool
+
+/-- One request stream under inline dispatch: no mailbox channel and no worker computation. The
+owner buffers body pieces on its lane, marks the stream ready when the request side is complete,
+and runs the handler on the owner lane. `reset` is set when the stream is reset or the connection
+fails; `ready` marks a stream whose request side is complete and whose handler has not started. -/
+private structure InlineRuntime where
+  streamId : UInt32
+  head : Http.H2.Server.RequestHead
+  initialEndStream : Bool
+  reset : IO.Ref Bool
+  pieces : IO.Ref (Array InlinePiece)
+  trailers : IO.Ref (Option (Array Http.Header))
+  ready : IO.Ref Bool
+
+/-- The owner lane's inline-stream bookkeeping: the active inline streams and the buffered
+request-body octets whose receive credit the owner still has to report to the pure core. -/
+private structure InlineState where
+  streams : Array InlineRuntime := #[]
+  consumed : Array (UInt32 × Nat) := #[]
+
 private def streamMailboxCapacity : Nat := 8
 
 private def eventChannelCapacity : Nat := 256
@@ -242,6 +282,28 @@ private def ownerIO {α : Type} (pc : LeanIn.Runtime.PinnedConn) (action : IO α
   | .value value => pure value
   | .error error => throw error
   | .abort error => throw error
+
+/-- Run one blocking `IO` action on the route's blocking pool and resume the pinned step on the
+connection's owner lane with its outcome as a value, so a response-body source failure maps to the
+route's response failure policy instead of escaping as a carrier error. -/
+private def pinnedBlockingIO {α : Type} (pc : LeanIn.Runtime.PinnedConn)
+    (pool : LeanIn.Runtime.BlockingPool) (action : IO α) :
+    LeanIn.Runtime.Pinned (Except IO.Error α) := do
+  let result ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
+    let job : IO Unit := do
+      let outcome : Except IO.Error α ←
+        try pure (.ok (← action)) catch error => pure (.error error)
+      resume (match outcome with
+        | .ok value => .value value
+        | .error error => .error error)
+    try
+      pool.submit job
+    catch error =>
+      resume (.error error)
+  match result with
+  | .value value => pure (.ok value)
+  | .error error => pure (.error error)
+  | .abort error => pure (.error error)
 
 /-- Receive one event on the owner lane. The event channel's completion crosses from the shared
 route to the pinned owner through `Pinned.awaitShared`. -/
@@ -367,6 +429,84 @@ private partial def BodyCursor.next (cursor : BodyCursor) :
           let detail := "the request body mailbox was empty while the stream is open"
           eio (cursor.failure.set (some detail))
           pure (.error detail)
+
+/-! ## The inline body cursor -/
+
+/-- A request body cursor over the pieces the owner buffered for an inline stream. The handler
+runs only after the request side is complete, so every pull reads the owner-buffered pieces
+without a channel; receive credit for these octets was reported when the owner buffered them. -/
+private structure InlineBodyCursor where
+  reset : IO.Ref Bool
+  pieces : Array InlinePiece
+  trailersOption : Option (Array Http.Header)
+  initialEndStream : Bool
+  expectedOffset : IO.Ref Nat
+  index : IO.Ref Nat
+  finished : IO.Ref Bool
+  failure : IO.Ref (Option String)
+
+private def makeInlineBodyCursor (reset : IO.Ref Bool) (pieces : Array InlinePiece)
+    (trailersOption : Option (Array Http.Header)) (initialEndStream : Bool) :
+    IO InlineBodyCursor := do
+  let expectedOffset ← IO.mkRef (0 : Nat)
+  let index ← IO.mkRef (0 : Nat)
+  let finished ← IO.mkRef false
+  let failure ← IO.mkRef (none : Option String)
+  let cursor : InlineBodyCursor :=
+    { reset := reset, pieces := pieces, trailersOption := trailersOption,
+      initialEndStream := initialEndStream, expectedOffset := expectedOffset, index := index,
+      finished := finished, failure := failure }
+  pure cursor
+
+private def InlineBodyCursor.next (cursor : InlineBodyCursor) :
+    LeanIn.Task.EAsync IO.Error H2BodyRead := do
+  match ← eio cursor.failure.get with
+  | some detail => pure (.error detail)
+  | none =>
+    if ← eio cursor.finished.get then
+      pure .end
+    else if cursor.initialEndStream then do
+      eio (cursor.finished.set true)
+      pure .end
+    else if ← eio cursor.reset.get then do
+      eio (cursor.finished.set true)
+      eio (cursor.failure.set (some resetDetail))
+      pure (.error resetDetail)
+    else do
+      let index ← eio cursor.index.get
+      if h : index < cursor.pieces.size then do
+        let piece := cursor.pieces[index]
+        if ← eio cursor.reset.get then do
+          eio (cursor.finished.set true)
+          eio (cursor.failure.set (some resetDetail))
+          pure (.error resetDetail)
+        else do
+          let expected ← eio cursor.expectedOffset.get
+          if piece.offset != expected then do
+            let detail :=
+              s!"the request body chunk at offset {piece.offset} does not continue the previous chunk at {expected}"
+            eio (cursor.failure.set (some detail))
+            pure (.error detail)
+          else do
+            eio (cursor.expectedOffset.set (expected + piece.bytes.size))
+            eio (cursor.index.set (index + 1))
+            if piece.endStream then
+              eio (cursor.finished.set true)
+            pure (.piece piece.offset piece.bytes piece.endStream)
+      else
+        match cursor.trailersOption with
+        | some trailers =>
+            if ← eio cursor.reset.get then do
+              eio (cursor.finished.set true)
+              eio (cursor.failure.set (some resetDetail))
+              pure (.error resetDetail)
+            else do
+              eio (cursor.finished.set true)
+              pure (.trailers trailers)
+        | none =>
+            let detail := "the request body ended before the request side closed"
+            eio (cursor.failure.set (some detail))
+            pure (.error detail)
 
 /-! ## Response delivery from a stream worker -/
 
@@ -654,14 +794,122 @@ private def closeStreamIO (streamsRef : IO.Ref (Array StreamRuntime)) (streamId 
         streams.filter fun runtime => runtime.streamId != streamId
       LeanIn.Task.Sync.Channel.close runtime.mailbox
 
+/-- Create one request stream under inline dispatch: no per-stream mailbox channel, no spawned
+worker computation, and no work item offered through a channel. A bodyless request is ready for
+the owner lane to run its handler as soon as its head is delivered; a request with a body is ready
+once the request side is complete. -/
+private def openInlineStreamIO (inlineRef : IO.Ref InlineState) (streamId : UInt32)
+    (head : Http.H2.Server.RequestHead) (endStream : Bool) : IO Unit := do
+  let state ← inlineRef.get
+  if state.streams.any fun runtime => runtime.streamId == streamId then
+    throw (IO.userError
+      s!"HttpServerLeanin.serveH2: stream {streamId} already has a dispatcher")
+  let reset ← IO.mkRef false
+  let pieces ← IO.mkRef (#[] : Array InlinePiece)
+  let trailers ← IO.mkRef (none : Option (Array Http.Header))
+  let ready ← IO.mkRef endStream
+  let runtime : InlineRuntime :=
+    { streamId := streamId, head := head, initialEndStream := endStream, reset := reset,
+      pieces := pieces, trailers := trailers, ready := ready }
+  inlineRef.modify fun current => { current with streams := current.streams.push runtime }
+
+/-- Buffer one request-body piece on the owner lane for an inline stream and record its octets for
+the owner to report as consumed to the pure core. -/
+private def deliverInlineBodyIO (inlineRef : IO.Ref InlineState) (streamId : UInt32)
+    (offset : Nat) (bytes : ByteArray) (endStream : Bool) : IO Unit := do
+  let state ← inlineRef.get
+  match state.streams.findSome? fun runtime =>
+      if runtime.streamId == streamId then some runtime else none with
+  | none => pure ()
+  | some runtime =>
+      runtime.pieces.modify fun pieces =>
+        pieces.push { offset := offset, bytes := bytes, endStream := endStream }
+      if endStream then
+        runtime.ready.set true
+      if bytes.size > 0 then
+        inlineRef.modify fun current =>
+          { current with consumed := current.consumed.push (streamId, bytes.size) }
+
+/-- Buffer a trailing-headers block on the owner lane for an inline stream and mark the request
+side complete. -/
+private def deliverInlineTrailersIO (inlineRef : IO.Ref InlineState) (streamId : UInt32)
+    (trailers : Array Http.Header) : IO Unit := do
+  let state ← inlineRef.get
+  match state.streams.findSome? fun runtime =>
+      if runtime.streamId == streamId then some runtime else none with
+  | none => pure ()
+  | some runtime =>
+      runtime.trailers.set (some trailers)
+      runtime.ready.set true
+
+/-- Retire one inline stream: a reset sets its reset flag so a pending body cursor reports the
+reset before dropping the stream. -/
+private def closeInlineStreamIO (inlineRef : IO.Ref InlineState) (streamId : UInt32)
+    (isReset : Bool) : IO Unit := do
+  let state ← inlineRef.get
+  match state.streams.findSome? fun runtime =>
+      if runtime.streamId == streamId then some runtime else none with
+  | none => pure ()
+  | some runtime =>
+      if isReset then
+        runtime.reset.set true
+      runtime.ready.set false
+      inlineRef.modify fun current =>
+        { current with streams := current.streams.filter fun entry => entry.streamId != streamId }
+
+private partial def findReadyInline (streams : Array InlineRuntime) (index : Nat) :
+    IO (Option InlineRuntime) := do
+  if h : index < streams.size then
+    let runtime := streams[index]
+    if ← runtime.ready.get then
+      pure (some runtime)
+    else
+      findReadyInline streams (index + 1)
+  else
+    pure none
+
+/-- One unit of inline work the owner lane takes: a buffered request-body consumption report or a
+ready inline stream's handler with its owner-buffered body cursor. -/
+private inductive InlineWork where
+  | credit (streamId : UInt32) (octets : Nat)
+  | ready (streamId : UInt32) (head : Http.H2.Server.RequestHead)
+      (cursor : InlineBodyCursor)
+  | none
+
+/-- Take one unit of inline work, preferring buffered body-consumption reports in frame order over
+a ready stream's handler. A ready stream is marked as no longer ready so a deferred failure is not
+retried as a fresh stream run; a stream already reset is retired and skipped. -/
+private partial def takeInlineWorkIO (inlineRef : IO.Ref InlineState) : IO InlineWork := do
+  let state ← inlineRef.get
+  match state.consumed[0]? with
+  | some (streamId, octets) =>
+      inlineRef.modify fun current =>
+        { current with consumed := current.consumed.extract 1 current.consumed.size }
+      pure (.credit streamId octets)
+  | none =>
+      match ← findReadyInline state.streams 0 with
+      | none => pure .none
+      | some runtime =>
+          runtime.ready.set false
+          if ← runtime.reset.get then do
+            closeInlineStreamIO inlineRef runtime.streamId true
+            takeInlineWorkIO inlineRef
+          else do
+            let pieces ← runtime.pieces.get
+            let trailersOption ← runtime.trailers.get
+            let cursor ← makeInlineBodyCursor runtime.reset pieces trailersOption
+              runtime.initialEndStream
+            pure (.ready runtime.streamId runtime.head cursor)
+
 /-- Write one core action's frames or deliveries. Returns the failure that ends the connection,
 or `none` when the action completed. -/
 private partial def performAction {Context : Type} {cap : Nat}
     (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
     (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context)
+    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
     (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (state : Http.H2.Server.State)
+    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
+    (state : Http.H2.Server.State)
     (action : Http.H2.Server.Action) :
     LeanIn.Runtime.Pinned (Option Http.H2.Server.ServerError) := do
   match action with
@@ -684,8 +932,12 @@ private partial def performAction {Context : Type} {cap : Nat}
   | .deliverHead streamId head endStream =>
       let result ←
         try
-          ownerIO pc (openStreamIO executor pool hooks context handler events streamsRef
-            streamId head endStream)
+          match dispatch with
+          | .mailbox =>
+              ownerIO pc (openStreamIO executor pool hooks context handler events streamsRef
+                streamId head endStream)
+          | .inline =>
+              ownerIO pc (openInlineStreamIO inlineRef streamId head endStream)
           pure (none : Option Http.H2.Server.ServerError)
         catch error =>
           pure (some (.invalidEvent
@@ -694,8 +946,12 @@ private partial def performAction {Context : Type} {cap : Nat}
   | .deliverBody streamId offset bytes endStream =>
       let result ←
         try
-          ownerIO pc (deliverMessageIO executor streamsRef streamId
-            (.body offset bytes endStream))
+          match dispatch with
+          | .mailbox =>
+              ownerIO pc (deliverMessageIO executor streamsRef streamId
+                (.body offset bytes endStream))
+          | .inline =>
+              ownerIO pc (deliverInlineBodyIO inlineRef streamId offset bytes endStream)
           pure (none : Option Http.H2.Server.ServerError)
         catch error =>
           pure (some (.invalidEvent
@@ -704,7 +960,11 @@ private partial def performAction {Context : Type} {cap : Nat}
   | .deliverTrailers streamId trailers =>
       let result ←
         try
-          ownerIO pc (deliverMessageIO executor streamsRef streamId (.trailers trailers))
+          match dispatch with
+          | .mailbox =>
+              ownerIO pc (deliverMessageIO executor streamsRef streamId (.trailers trailers))
+          | .inline =>
+              ownerIO pc (deliverInlineTrailersIO inlineRef streamId trailers)
           pure (none : Option Http.H2.Server.ServerError)
         catch error =>
           pure (some (.invalidEvent
@@ -717,7 +977,9 @@ private partial def performAction {Context : Type} {cap : Nat}
         | .ok () => false
       let result ←
         try
-          ownerIO pc (closeStreamIO streamsRef streamId isReset)
+          ownerIO pc (match dispatch with
+            | .mailbox => closeStreamIO streamsRef streamId isReset
+            | .inline => closeInlineStreamIO inlineRef streamId isReset)
           pure (none : Option Http.H2.Server.ServerError)
         catch error =>
           pure (some (.invalidEvent
@@ -727,18 +989,21 @@ private partial def performAction {Context : Type} {cap : Nat}
 private partial def performActions {Context : Type} {cap : Nat}
     (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
     (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context)
+    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
     (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (state : Http.H2.Server.State)
+    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
+    (state : Http.H2.Server.State)
     (actions : List Http.H2.Server.Action) :
     LeanIn.Runtime.Pinned (Option Http.H2.Server.ServerError) := do
   match actions with
   | [] => pure none
   | action :: rest =>
-      match ← performAction pc executor pool hooks context handler events streamsRef state action with
+      match ← performAction pc executor pool hooks context handler dispatch events streamsRef
+          inlineRef state action with
       | some error => pure (some error)
       | none =>
-          performActions pc executor pool hooks context handler events streamsRef state rest
+          performActions pc executor pool hooks context handler dispatch events streamsRef
+            inlineRef state rest
 
 /-- What handling one stream-local failure did: the stream was reset and retired (with its next
 core state), the reset must wait for an open header block to finish, or the attempt failed at the
@@ -758,9 +1023,10 @@ while a fragmented header block is open is deferred until that block completes, 
 private partial def handleStreamFailure {Context : Type} {cap : Nat}
     (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
     (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context)
+    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
     (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (state : Http.H2.Server.State)
+    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
+    (state : Http.H2.Server.State)
     (streamId : UInt32) (detail : String) (onFailure : H2Failure → IO Unit) :
     LeanIn.Runtime.Pinned StreamFailureOutcome := do
   if !Http.H2.Server.State.streamActive state streamId then do
@@ -772,8 +1038,8 @@ private partial def handleStreamFailure {Context : Type} {cap : Nat}
     | .error (.protocol (.unexpectedFrame .rstStream _)) => pure .deferred
     | .error error => pure (.failed error)
     | .ok (nextState, actions) =>
-        match ← performActions pc executor pool hooks context handler events streamsRef nextState
-            (.writeFrame rst :: actions.toList) with
+        match ← performActions pc executor pool hooks context handler dispatch events streamsRef
+            inlineRef nextState (.writeFrame rst :: actions.toList) with
         | some error => pure (.failed error)
         | none => do
             let _ ← ownerIO pc (onFailure (.stream streamId detail))
@@ -784,9 +1050,10 @@ stays queued; a handled one advances the core state and reports its stream-scope
 private partial def flushDeferredFailures {Context : Type} {cap : Nat}
     (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
     (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context)
+    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
     (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (state : Http.H2.Server.State)
+    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
+    (state : Http.H2.Server.State)
     (deferred : IO.Ref (Array (UInt32 × String)))
     (onFailure : H2Failure → IO Unit) :
     LeanIn.Runtime.Pinned (Except Http.H2.Server.ServerError Http.H2.Server.State) := do
@@ -795,14 +1062,226 @@ private partial def flushDeferredFailures {Context : Type} {cap : Nat}
   else
     let (streamId, detail) := entries[0]!
     let rest := entries.extract 1 entries.size
-    match ← handleStreamFailure pc executor pool hooks context handler events streamsRef state
-        streamId detail onFailure with
+    match ← handleStreamFailure pc executor pool hooks context handler dispatch events streamsRef
+        inlineRef state streamId detail onFailure with
     | .deferred => pure (.ok state)
     | .failed error => pure (.error error)
     | .handled nextState => do
         ownerIO pc (deferred.set rest)
-        flushDeferredFailures pc executor pool hooks context handler events streamsRef nextState
-          deferred onFailure
+        flushDeferredFailures pc executor pool hooks context handler dispatch events streamsRef
+          inlineRef nextState deferred onFailure
+
+/-! ## Inline owner-lane handler execution -/
+
+/-- What stepping one response or credit event through the pure core did. -/
+private inductive InlineProgress where
+  | done (state : Http.H2.Server.State)
+  | failed (state : Http.H2.Server.State) (error : Http.H2.Server.ServerError)
+
+/-- What delivering one inline handler's response did: the route wrote the whole response, the
+handler's response head failed the route's response policy before any response byte (stream-local),
+or a response body source failed after the head started (connection-level). -/
+private inductive InlineResponseOutcome where
+  | done (state : Http.H2.Server.State)
+  | streamFailure (detail : String)
+  | connectionFailure (state : Http.H2.Server.State) (error : Http.H2.Server.ServerError)
+
+/-- Step one inline response or consumption event through the pure server core and perform its
+actions on the owner lane. -/
+private partial def stepInlineServerEvent {Context : Type} {cap : Nat}
+    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
+    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
+    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
+    (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
+    (state : Http.H2.Server.State) (event : Http.H2.Server.Event) :
+    LeanIn.Runtime.Pinned
+      (Http.H2.Server.State × Option Http.H2.Server.ServerError) := do
+  match Http.H2.Server.step state event with
+  | .error error => pure (state, some error)
+  | .ok (nextState, actions) =>
+      match ← performActions pc executor pool hooks context handler dispatch events streamsRef
+          inlineRef nextState actions.toList with
+      | some error => pure (nextState, some error)
+      | none => pure (nextState, none)
+
+/-- Pull one inline response body source on the route's blocking pool and step its pieces through
+the pure core on the owner lane, with one-piece lookahead so the final chunk carries the last
+flag. The owner lane runs the handler and response without yielding to another connection-level
+step, so no peer reset can be processed before the response concludes. -/
+private partial def pumpInlineBody {Context : Type} {cap : Nat}
+    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
+    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
+    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
+    (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
+    (streamId : UInt32) (reader : Http.BodyReader)
+    (state : Http.H2.Server.State) (held : Option ByteArray) :
+    LeanIn.Runtime.Pinned InlineProgress := do
+  let pulled ← pinnedBlockingIO pc pool reader.next
+  match pulled with
+  | .error error =>
+      pure (.failed state (.invalidEvent (toString error)))
+  | .ok (.error detail) =>
+      pure (.failed state (.invalidEvent detail))
+  | .ok .end =>
+      let final := match held with
+        | some piece => piece
+        | none => ByteArray.empty
+      match ← stepInlineServerEvent pc executor pool hooks context handler dispatch events
+          streamsRef inlineRef state (.responseChunk streamId final true) with
+      | (nextState, some error) => pure (.failed nextState error)
+      | (nextState, none) => pure (.done nextState)
+  | .ok (.piece piece) =>
+      match held with
+      | none =>
+          pumpInlineBody pc executor pool hooks context handler dispatch events streamsRef
+            inlineRef streamId reader state (some piece)
+      | some previous =>
+          match ← stepInlineServerEvent pc executor pool hooks context handler dispatch events
+              streamsRef inlineRef state (.responseChunk streamId previous false) with
+          | (nextState, some error) => pure (.failed nextState error)
+          | (nextState, none) =>
+              pumpInlineBody pc executor pool hooks context handler dispatch events streamsRef
+                inlineRef streamId reader nextState (some piece)
+
+/-- Deliver one inline handler's response on the owner lane with the route's response policy: the
+same status validation, HEAD/no-body/205 handling, bodyless head, response head then body source
+pumped on the blocking pool, and the same response head and chunk events stepped through the pure
+core as the mailbox path's delivery. A pre-byte policy failure stays stream-local; a body-source
+failure after the head has started is connection-level. -/
+private partial def deliverInlineResponse {Context : Type} {cap : Nat}
+    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
+    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
+    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
+    (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
+    (state : Http.H2.Server.State) (streamId : UInt32) (method : Http.Method)
+    (response : Http.Server.Response) :
+    LeanIn.Runtime.Pinned InlineResponseOutcome := do
+  if response.status.code < 100 || response.status.code > 999 then
+    pure (.streamFailure
+      s!"the response status {response.status.code} is outside 100 through 999")
+  else if response.status.isInformational then
+    pure (.streamFailure
+      s!"the response status {response.status.code} is informational; this route writes one final response")
+  else do
+    let headOnly := method == .head || response.status.isNoBody || response.status.code == 205
+    match response.body with
+    | none =>
+        match ← stepInlineServerEvent pc executor pool hooks context handler dispatch events
+            streamsRef inlineRef state
+            (.responseHead streamId response.status response.headers true) with
+        | (nextState, some error) => pure (.connectionFailure nextState error)
+        | (nextState, none) => pure (.done nextState)
+    | some source =>
+        if headOnly then
+          match ← stepInlineServerEvent pc executor pool hooks context handler dispatch events
+              streamsRef inlineRef state
+              (.responseHead streamId response.status response.headers true) with
+          | (nextState, some error) => pure (.connectionFailure nextState error)
+          | (nextState, none) => pure (.done nextState)
+        else do
+          match ← stepInlineServerEvent pc executor pool hooks context handler dispatch events
+              streamsRef inlineRef state
+              (.responseHead streamId response.status response.headers false) with
+          | (nextState, some error) => pure (.connectionFailure nextState error)
+          | (nextState, none) => do
+              let opened ← pinnedBlockingIO pc pool source.openReader
+              match opened with
+              | .error error =>
+                  pure (.connectionFailure nextState (.invalidEvent (toString error)))
+              | .ok reader =>
+                  match ← pumpInlineBody pc executor pool hooks context handler dispatch events
+                      streamsRef inlineRef streamId reader nextState none with
+                  | .done finalState => pure (.done finalState)
+                  | .failed finalState error =>
+                      pure (.connectionFailure finalState error)
+
+/-- What running one ready inline stream's handler did: its response was delivered, its
+pre-response-byte handler or response-policy failure must be handled as a stream-local failure, or
+its response delivery failed at the connection level. -/
+private inductive InlineRunResult where
+  | done (state : Http.H2.Server.State)
+  | streamFailure (streamId : UInt32) (detail : String) (state : Http.H2.Server.State)
+  | failed (state : Http.H2.Server.State) (error : Http.H2.Server.ServerError)
+
+/-- Run one ready inline stream's handler on the connection's owner lane and deliver its response.
+No mailbox channel, no worker computation, and no channel work item are created: the handler
+computation starts on the owner lane over the owner-buffered request body, and the owner lane
+waits for its outcome before starting any other inline stream's handler. -/
+private partial def runReadyInlineHandler {Context : Type} {cap : Nat}
+    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
+    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
+    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
+    (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
+    (state : Http.H2.Server.State) (streamId : UInt32)
+    (head : Http.H2.Server.RequestHead) (cursor : InlineBodyCursor) :
+    LeanIn.Runtime.Pinned InlineRunResult := do
+  let request : H2Request :=
+    { streamId := streamId, head := head, body := { next := cursor.next } }
+  let outcome : Except IO.Error Http.Server.Response ←
+    try
+      pure (.ok (← LeanIn.Runtime.Pinned.awaitShared
+        (LeanIn.Runtime.Shared.ofEAsync (handler context request))))
+    catch error =>
+      pure (.error error)
+  match outcome with
+  | .error error =>
+      pure (.streamFailure streamId (toString error) state)
+  | .ok response =>
+      match ← deliverInlineResponse pc executor pool hooks context handler dispatch events
+          streamsRef inlineRef state streamId head.method response with
+      | .done nextState => pure (.done nextState)
+      | .streamFailure detail =>
+          pure (.streamFailure streamId detail state)
+      | .connectionFailure nextState error => pure (.failed nextState error)
+
+/-- Apply the inline stream bookkeeping for the owner lane: report buffered request-body octets
+as consumed to the pure core, then run every ready inline stream's handler on the owner lane in
+arrival order, each waiting for the previous handler to return before starting. -/
+private partial def drainInline {Context : Type} {cap : Nat}
+    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
+    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
+    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
+    (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
+    (deferred : IO.Ref (Array (UInt32 × String)))
+    (state : Http.H2.Server.State) (onFailure : H2Failure → IO Unit) :
+    LeanIn.Runtime.Pinned InlineProgress := do
+  match ← ownerIO pc (takeInlineWorkIO inlineRef) with
+  | .credit streamId octets =>
+      match Http.H2.Server.step state (.bodyConsumed streamId octets) with
+      | .error error => pure (.failed state error)
+      | .ok (nextState, actions) =>
+          match ← performActions pc executor pool hooks context handler dispatch events streamsRef
+              inlineRef nextState actions.toList with
+          | some error => pure (.failed nextState error)
+          | none =>
+              drainInline pc executor pool hooks context handler dispatch events streamsRef
+                inlineRef deferred nextState onFailure
+  | .ready streamId head cursor =>
+      match ← runReadyInlineHandler pc executor pool hooks context handler dispatch events
+          streamsRef inlineRef state streamId head cursor with
+      | .done nextState =>
+          drainInline pc executor pool hooks context handler dispatch events streamsRef
+            inlineRef deferred nextState onFailure
+      | .failed failedState error => pure (.failed failedState error)
+      | .streamFailure streamId detail failedState =>
+          match ← handleStreamFailure pc executor pool hooks context handler dispatch events
+              streamsRef inlineRef failedState streamId detail onFailure with
+          | .deferred => do
+              ownerIO pc (deferred.modify fun entries => entries.push (streamId, detail))
+              ownerIO pc (retryPendingIO executor streamsRef)
+              drainInline pc executor pool hooks context handler dispatch events streamsRef
+                inlineRef deferred failedState onFailure
+          | .failed error => pure (.failed failedState error)
+          | .handled nextState => do
+              ownerIO pc (retryPendingIO executor streamsRef)
+              drainInline pc executor pool hooks context handler dispatch events streamsRef
+                inlineRef deferred nextState onFailure
+  | .none => pure (.done state)
 
 /-! ## Handshake and frame loop -/
 
@@ -907,17 +1386,20 @@ step's actions before reading the next frame. -/
 private partial def processFrames {Context : Type} {cap : Nat}
     (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
     (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context)
+    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
     (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime))
+    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
     (state : Http.H2.Server.State) (buffer : ByteArray) :
     LeanIn.Runtime.Pinned FrameProgress := do
   let maxFrame := Http.H2.Server.State.maxReceiveFrameSize state
   match parseOneFrame buffer maxFrame with
   | .incomplete => do
       -- The batch of complete frames is drained: offer every stream's queued work item and
-      -- pending deliveries in order before waiting for more connection input.
-      ownerIO pc (retryPendingIO executor streamsRef)
+      -- pending deliveries in order before waiting for more connection input. Inline dispatch
+      -- creates no per-stream mailbox, so there is no pending queue to re-offer.
+      match dispatch with
+      | .mailbox => ownerIO pc (retryPendingIO executor streamsRef)
+      | .inline => pure ()
       pure (.needMore state buffer)
   | .malformed error => pure (.failed state (.protocol (.malformedFrame error)))
   | .ok frame consumed =>
@@ -925,11 +1407,12 @@ private partial def processFrames {Context : Type} {cap : Nat}
       match Http.H2.Server.step state (.frame frame) with
       | .error error => pure (.failed state error)
       | .ok (nextState, actions) =>
-          match ← performActions pc executor pool hooks context handler events streamsRef
-              nextState actions.toList with
+          match ← performActions pc executor pool hooks context handler dispatch events streamsRef
+              inlineRef nextState actions.toList with
           | some error => pure (.failed nextState error)
           | none =>
-              processFrames pc executor pool hooks context handler events streamsRef nextState rest
+              processFrames pc executor pool hooks context handler dispatch events streamsRef
+                inlineRef nextState rest
 
 /-- Write a GOAWAY frame for a connection-level failure as a best-effort last frame: the carrier
 may already be closed, and a carrier write failure is swallowed because the connection is ending.
@@ -960,6 +1443,7 @@ private def finishFailure
     (pc : LeanIn.Runtime.PinnedConn)
     (events : LeanIn.Task.Sync.Channel ServerEvent)
     (streamsRef : IO.Ref (Array StreamRuntime))
+    (inlineRef : IO.Ref InlineState)
     (deferred : IO.Ref (Array (UInt32 × String)))
     (state : Http.H2.Server.State) (error : Http.H2.Server.ServerError)
     (onFailure : H2Failure → IO Unit) :
@@ -975,6 +1459,11 @@ private def finishFailure
       runtime.pending.set []
       LeanIn.Task.Sync.Channel.close runtime.mailbox
     streamsRef.set #[]
+    let inline ← inlineRef.get
+    for runtime in inline.streams do
+      runtime.reset.set true
+      runtime.ready.set false
+    inlineRef.set {}
     LeanIn.Task.Sync.Channel.close events
   ownerIO pc do
     for entry in outcomes do
@@ -995,80 +1484,96 @@ complete, apply handler events through the pure core, and perform every returned
 private partial def ownerLoop {Context : Type} {cap : Nat}
     (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
     (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context)
+    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
     (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime))
+    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
     (deferred : IO.Ref (Array (UInt32 × String)))
     (state : Http.H2.Server.State) (buffer : ByteArray)
     (onFailure : H2Failure → IO Unit) :
     LeanIn.Runtime.Pinned Unit := do
-  match ← processFrames pc executor pool hooks context handler events streamsRef state buffer with
+  match ← processFrames pc executor pool hooks context handler dispatch events streamsRef inlineRef
+      state buffer with
   | .failed failedState error =>
-      finishFailure pc events streamsRef deferred failedState error onFailure
+      finishFailure pc events streamsRef inlineRef deferred failedState error onFailure
   | .needMore currentState remaining =>
-      match ← flushDeferredFailures pc executor pool hooks context handler events streamsRef
-          currentState deferred onFailure with
+      match ← flushDeferredFailures pc executor pool hooks context handler dispatch events streamsRef
+          inlineRef currentState deferred onFailure with
       | .error error =>
-          finishFailure pc events streamsRef deferred currentState error onFailure
+          finishFailure pc events streamsRef inlineRef deferred currentState error onFailure
       | .ok flushedState =>
-        match ← recvEvent events with
-        | none =>
-            finishFailure pc events streamsRef deferred flushedState (.transport .closed) onFailure
-        | some (.bytes chunk) =>
-            ownerLoop pc executor pool hooks context handler events streamsRef deferred flushedState
-              (remaining ++ chunk) onFailure
-        | some (.eof detail) =>
-            let error : Http.H2.Server.ServerError :=
-              .transport (match detail with
-                | none => .closed
-                | some text => .readFailed text)
-            finishFailure pc events streamsRef deferred flushedState error onFailure
-        | some event =>
-            match event with
-            | .responseFailed streamId detail false =>
-                match ← handleStreamFailure pc executor pool hooks context handler events streamsRef
-                    flushedState streamId detail onFailure with
-                | .deferred => do
-                    ownerIO pc (deferred.modify fun entries => entries.push (streamId, detail))
-                    ownerIO pc (retryPendingIO executor streamsRef)
-                    ownerLoop pc executor pool hooks context handler events streamsRef deferred
-                      flushedState remaining onFailure
-                | .failed error =>
-                    finishFailure pc events streamsRef deferred flushedState error onFailure
-                | .handled nextState => do
-                    ownerIO pc (retryPendingIO executor streamsRef)
-                    ownerLoop pc executor pool hooks context handler events streamsRef deferred
-                      nextState remaining onFailure
-            | _ =>
-                let decoded : Except Http.H2.Server.ServerError Http.H2.Server.Event :=
-                  match event with
-                  | .bodyConsumed streamId octets => .ok (.bodyConsumed streamId octets)
-                  | .responseHead streamId status headers endStream =>
-                      .ok (.responseHead streamId status headers endStream)
-                  | .responseChunk streamId piece last =>
-                      .ok (.responseChunk streamId piece last)
-                  | .responseFailed _ detail true => .error (.invalidEvent detail)
-                  | .bytes _ => .error (.invalidEvent "the byte event reached the handler dispatch")
-                  | .eof _ => .error (.invalidEvent
-                      "the end-of-stream event reached the handler dispatch")
-                  | .responseFailed _ _ false => .error (.invalidEvent
-                      "the pre-byte failure event reached the handler dispatch")
-                match decoded with
-                | .error error =>
-                    finishFailure pc events streamsRef deferred flushedState error onFailure
-                | .ok serverEvent =>
-                    match Http.H2.Server.step flushedState serverEvent with
-                    | .error error =>
-                        finishFailure pc events streamsRef deferred flushedState error onFailure
-                    | .ok (nextState, actions) =>
-                        match ← performActions pc executor pool hooks context handler events
-                            streamsRef nextState actions.toList with
-                        | some error =>
-                            finishFailure pc events streamsRef deferred nextState error onFailure
-                        | none => do
-                            ownerIO pc (retryPendingIO executor streamsRef)
-                            ownerLoop pc executor pool hooks context handler events streamsRef
-                              deferred nextState remaining onFailure
+        let drained : InlineProgress ←
+          match dispatch with
+          | .mailbox => pure (.done flushedState)
+          | .inline =>
+              drainInline pc executor pool hooks context handler dispatch events streamsRef
+                inlineRef deferred flushedState onFailure
+        match drained with
+        | .failed failedState error =>
+            finishFailure pc events streamsRef inlineRef deferred failedState error onFailure
+        | .done drainedState =>
+          match ← recvEvent events with
+          | none =>
+              finishFailure pc events streamsRef inlineRef deferred drainedState
+                (.transport .closed) onFailure
+          | some (.bytes chunk) =>
+              ownerLoop pc executor pool hooks context handler dispatch events streamsRef inlineRef
+                deferred drainedState (remaining ++ chunk) onFailure
+          | some (.eof detail) =>
+              let error : Http.H2.Server.ServerError :=
+                .transport (match detail with
+                  | none => .closed
+                  | some text => .readFailed text)
+              finishFailure pc events streamsRef inlineRef deferred drainedState error onFailure
+          | some event =>
+              match event with
+              | .responseFailed streamId detail false =>
+                  match ← handleStreamFailure pc executor pool hooks context handler dispatch events
+                      streamsRef inlineRef drainedState streamId detail onFailure with
+                  | .deferred => do
+                      ownerIO pc (deferred.modify fun entries => entries.push (streamId, detail))
+                      ownerIO pc (retryPendingIO executor streamsRef)
+                      ownerLoop pc executor pool hooks context handler dispatch events streamsRef
+                        inlineRef deferred drainedState remaining onFailure
+                  | .failed error =>
+                      finishFailure pc events streamsRef inlineRef deferred drainedState error
+                        onFailure
+                  | .handled nextState => do
+                      ownerIO pc (retryPendingIO executor streamsRef)
+                      ownerLoop pc executor pool hooks context handler dispatch events streamsRef
+                        inlineRef deferred nextState remaining onFailure
+              | _ =>
+                  let decoded : Except Http.H2.Server.ServerError Http.H2.Server.Event :=
+                    match event with
+                    | .bodyConsumed streamId octets => .ok (.bodyConsumed streamId octets)
+                    | .responseHead streamId status headers endStream =>
+                        .ok (.responseHead streamId status headers endStream)
+                    | .responseChunk streamId piece last =>
+                        .ok (.responseChunk streamId piece last)
+                    | .responseFailed _ detail true => .error (.invalidEvent detail)
+                    | .bytes _ => .error (.invalidEvent "the byte event reached the handler dispatch")
+                    | .eof _ => .error (.invalidEvent
+                        "the end-of-stream event reached the handler dispatch")
+                    | .responseFailed _ _ false => .error (.invalidEvent
+                        "the pre-byte failure event reached the handler dispatch")
+                  match decoded with
+                  | .error error =>
+                      finishFailure pc events streamsRef inlineRef deferred drainedState error
+                        onFailure
+                  | .ok serverEvent =>
+                      match Http.H2.Server.step drainedState serverEvent with
+                      | .error error =>
+                          finishFailure pc events streamsRef inlineRef deferred drainedState error
+                            onFailure
+                      | .ok (nextState, actions) =>
+                          match ← performActions pc executor pool hooks context handler dispatch events
+                              streamsRef inlineRef nextState actions.toList with
+                          | some error =>
+                              finishFailure pc events streamsRef inlineRef deferred nextState error
+                                onFailure
+                          | none => do
+                              ownerIO pc (retryPendingIO executor streamsRef)
+                              ownerLoop pc executor pool hooks context handler dispatch events
+                                streamsRef inlineRef deferred nextState remaining onFailure
 
 /-- Serve one accepted HTTP/2 connection on its owner lane: create the event channel and reader
 child, perform the handshake, and run the frame loop. -/
@@ -1080,16 +1585,17 @@ private def serveConnection {cap : Nat} {Context : Type}
   let hooks ← ownerIO pc LeanIn.Runtime.Hooks.new
   let events ← ownerIO pc (LeanIn.Task.Sync.Channel.new ServerEvent eventChannelCapacity)
   let streamsRef ← ownerIO pc (IO.mkRef (#[] : Array StreamRuntime))
+  let inlineRef ← ownerIO pc (IO.mkRef ({} : InlineState))
   let deferred ← ownerIO pc (IO.mkRef (#[] : Array (UInt32 × String)))
   let _ ← LeanIn.Runtime.Pinned.spawn (readerLoop pc events)
   match ← readHandshake pc events options.serverSettings ByteArray.empty with
   | .error error =>
       let state := Http.H2.Server.initialState options.serverSettings {}
-      finishFailure pc events streamsRef deferred state error onFailure
+      finishFailure pc events streamsRef inlineRef deferred state error onFailure
   | .ok (client, rest) =>
       let state := Http.H2.Server.initialState options.serverSettings client
-      ownerLoop pc executor pool hooks context handler events streamsRef deferred state rest
-        onFailure
+      ownerLoop pc executor pool hooks context handler options.dispatch events streamsRef inlineRef
+        deferred state rest onFailure
 
 end H2Internal
 
@@ -1098,12 +1604,18 @@ carriers of `executor`, and every accepted connection is a `PinnedConn` body own
 that accepted it. One connection owns the HTTP/2 protocol on its owner lane: it answers the
 client's connection preface and initial SETTINGS with the server's SETTINGS and SETTINGS
 acknowledgement, reads frames in wire order through the pure `Http.H2.Server` core, and writes
-every frame the core emits (only the owner writes). Each request stream's handler work is offered
-to that stream's bounded mailbox as an `H2WorkItem` implementing `Dispatch.MailboxJob`, with a
-single receiving computation per stream; the owner offers with `trySend` only, and a stalled
-worker's stream withholds its receive credit instead of parking the owner. Request body pieces
-carry the core's cumulative stream offsets and the body cursor asserts contiguity. A response body
-source's IO work runs on the route's blocking pool.
+every frame the core emits (only the owner writes). `options.dispatch` selects how each request
+stream's handler work runs. Under the default `.mailbox`, each request stream's handler work is
+offered to that stream's bounded mailbox as an `H2WorkItem` implementing `Dispatch.MailboxJob`,
+with a single receiving computation per stream; the owner offers with `trySend` only, and a
+stalled worker's stream withholds its receive credit instead of parking the owner. Under
+`.inline`, no per-stream mailbox channel, worker computation, or channel work item is created: the
+owner buffers the request body on its lane (reporting each buffered piece as consumed) and, once
+the request side is complete — immediately for a bodyless request — runs the handler computation
+on the connection's owner lane, so the next inline stream's handler starts only after the
+previous one returns. Request body pieces carry the core's cumulative stream offsets and the body
+cursor asserts contiguity. A response body source's IO work runs on the route's blocking pool
+under both selections.
 
 Failure policy: a handler or response-policy failure before any response byte is stream-local: it
 resets only that stream with `RST_STREAM(INTERNAL_ERROR)` and writes no response bytes for it

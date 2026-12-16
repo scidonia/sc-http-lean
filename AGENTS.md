@@ -169,21 +169,30 @@ zero.
   session.
 - `serveH2` serves h2c HTTP/2 over the same pinned group-carrier entrypoint: the caller supplies
   the executor, its own handler context, the carrier count, the address, an `H2Handler` and the
-  required `onFailure : H2Failure → IO Unit`, with `H2Options.serverSettings`, `count?`,
-  `forceHandoff` and `announce` as the route's controls and no admission bound. One accepted
-  `PinnedConn` owns the protocol on its owner lane: it answers the 24-octet client connection
-  preface and initial SETTINGS with the server's SETTINGS and the SETTINGS acknowledgement, reads
-  frames in wire order through the pure `Http.H2.Server` core, and writes every frame the core
-  emits (only the owner writes). Each request stream's handler work is offered to that stream's own
-  bounded mailbox with one receiving computation as an `H2WorkItem` implementing
-  `Dispatch.MailboxJob` in `HttpServerLeanin/H2.lean` (leaving `Dispatch.lean` unchanged); the
-  owner offers with `trySend` only and never parks on a mailbox, so a stalled worker withholds
-  that stream's receive credit instead — no `WINDOW_UPDATE` is written until the handler consumes
-  the body bytes, while sibling streams complete. Request body pieces carry the core's cumulative
-  stream offsets and the body cursor asserts contiguity; handler computations run as cooperative
-  async work on the executor, while a response body source's `openReader` and every `next` pull
-  run on `servePinned`'s blocking pool. A peer `RST_STREAM` drains and closes that stream's
-  mailbox so no queued work starts and a body cursor reports the reset instead of a queued piece.
+  required `onFailure : H2Failure → IO Unit`, with `H2Options.serverSettings`,
+  `H2Options.dispatch` (default `.mailbox`), `count?`, `forceHandoff` and `announce` as the
+  route's controls and no admission bound. One accepted `PinnedConn` owns the protocol on its
+  owner lane: it answers the 24-octet client connection preface and initial SETTINGS with the
+  server's SETTINGS and the SETTINGS acknowledgement, reads frames in wire order through the pure
+  `Http.H2.Server` core, and writes every frame the core emits (only the owner writes).
+  `H2Options.dispatch` selects how each request stream's handler computation runs. Under the
+  default `.mailbox`, each request stream's handler work is offered to that stream's own bounded
+  mailbox with one receiving computation as an `H2WorkItem` implementing `Dispatch.MailboxJob` in
+  `HttpServerLeanin/H2.lean` (leaving `Dispatch.lean` unchanged); the owner offers with `trySend`
+  only and never parks on a mailbox, so a stalled worker withholds that stream's receive credit
+  instead — no `WINDOW_UPDATE` is written until the handler consumes the body bytes, while
+  sibling streams complete. Under `.inline`, no per-stream mailbox channel is created, no
+  per-stream worker computation is spawned, and no `H2WorkItem` is offered through a channel: the
+  owner buffers the request body on its lane (reporting each buffered piece as consumed) and,
+  once the request side is complete — immediately for a bodyless request — runs the handler
+  computation on the connection's owner lane, so a later inline stream's handler starts only
+  after the previous one returns; a response body source's `openReader` and every `next` pull
+  still run on `servePinned`'s blocking pool. Request body pieces carry the core's cumulative
+  stream offsets and the body cursor asserts contiguity under both selections; under `.mailbox`
+  handler computations run as cooperative async work on the executor, while under `.inline` the
+  owner lane runs them. A peer `RST_STREAM` drains and closes that stream's mailbox, or retires
+  its inline stream with its reset flag set, so no queued work starts and a body cursor reports
+  the reset instead of a queued piece.
 - `serveH2`'s failure policy: a handler or response-policy failure before any response byte is
   stream-local — the route writes `RST_STREAM` INTERNAL_ERROR for that stream, writes no response
   bytes for it, retires it with its withheld connection credit returned, and keeps serving its
@@ -191,8 +200,8 @@ zero.
   not stream-local, and joins a malformed or oversized header block, a flow-control or frame
   refusal, and any other connection-inconsistent event: the route writes a GOAWAY carrying the
   failure's mapped RFC 9113 error code before closing, applies `failAll` so each active stream's
-  mailbox is closed and drained with its reset flag set, closes the event channel, and writes no
-  frame after the GOAWAY. Every failure reaches the required `onFailure` callback:
+  mailbox is closed and drained (or its inline stream reset and cleared) with its reset flag set,
+  closes the event channel, and writes no frame after the GOAWAY. Every failure reaches the required `onFailure` callback:
   `H2Failure.stream streamId detail` for a stream-local failure and for each active stream's
   `failAll` outcome, and one `H2Failure.connection detail` for the connection-level failure. The
   callback fires on every connection end — a transport-closed row plus one row per active stream
@@ -354,14 +363,16 @@ Run every command through the flake from the repository root.
     lake build http-server-leanin-h2-body-order-contract &&
     lake exe http-server-leanin-h2-body-order-contract &&
     lake build http-server-leanin-h2-failure-contract &&
-    timeout --kill-after=1s 40s lake exe http-server-leanin-h2-failure-contract'
+    timeout --kill-after=1s 40s lake exe http-server-leanin-h2-failure-contract &&
+    lake build http-server-leanin-h2-dispatch-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-h2-dispatch-contract'
   ```
   The `h2-server-core-contract` covers the pure `Http.H2.Server` entry points over values with no
   doubles: the handshake answer and typed preface/SETTINGS refusals, each request-head rule and
   fragmented/trailers outcome, DATA offset contiguity with `WINDOW_UPDATE` withheld until
   `bodyConsumed` releases the exact consumed octets plus padding, connection-level flow-control
   refusal with once-only `failAll` outcomes, and response DATA under the peer's send windows with
-  `END_STREAM` on the final frame. The five route contracts share the check-owned raw-HTTP/2
+  `END_STREAM` on the final frame. The six route contracts share the check-owned raw-HTTP/2
   loopback client and check-owned handler register, gates and callback register; their only doubles
   are scripted handlers, in-process gates and that register. The `h2-preface-contract` covers the
   preface answer and two requests framed on distinct streams: the server's SETTINGS and SETTINGS
@@ -375,8 +386,12 @@ Run every command through the flake from the repository root.
   piece, no late frame is written for it, and a sibling completes. The `h2-body-order-contract`
   covers offset-contiguous body delivery from fragmented padded and unpadded DATA frames equal to
   the sent octets, a byte-identical one-frame control, and the `.trailers` variant. The
-  `h2-failure-contract` covers the route's typed failure policy: a pre-response handler failure
-  writes `RST_STREAM(INTERNAL_ERROR)` and no response bytes with one stream-scoped callback while
+  `h2-dispatch-contract` covers the public `serveH2` dispatch selection: `.mailbox` and `.inline`
+  serve byte-identical responses for the same fixed body, inline handler execution is serialized
+  on the connection's owner lane, and a request with a body delivers the full buffered body to an
+  inline handler. The `h2-failure-contract` covers the route's typed failure policy: a pre-response
+  handler failure writes `RST_STREAM(INTERNAL_ERROR)` and no response bytes with one stream-scoped
+  callback while
   siblings and a third request keep serving; a flow-control-violating DATA frame and an oversized
   header block each write a GOAWAY carrying the mapped RFC 9113 error code before closing with one
   connection-scoped callback and one stream-scoped row per active stream's `failAll` outcome; and
