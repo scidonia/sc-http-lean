@@ -392,7 +392,7 @@ and everything else the in-memory mirror does not model.
 **Allocations:** not exposed: the Lean toolchain exposes no per-op allocation counter; no proxy
 is claimed.
 
-The instrument's caveat line reads `these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance`.
+The instrument's caveat line reads `these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance`, printed unconditionally as both existing drivers (the serving-matrix and dispatcher drivers) print theirs; on the leased reference instance the recorded figures are the canonical rows under the Reference-instance cadence.
 
 ## Recorded workstation development-loop baseline
 
