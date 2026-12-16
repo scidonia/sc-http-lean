@@ -5,7 +5,7 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the seven benchmark contract commands appears exactly once;
+# Outcome: each of the eight benchmark contract commands appears exactly once;
 # the advisory (non-gating) statement and the PERFORMANCE.md pointer are
 # present; the inventory's existing anchors (the Checks heading, the
 # Dependencies heading, and the last pre-existing check command) are intact;
@@ -27,6 +27,7 @@ for cmd in \
   bench/contracts/microbench-structure.sh \
   bench/contracts/serving-modes.sh \
   bench/contracts/serving-matrix-shape.sh \
+  bench/contracts/decomp-shape.sh \
   bench/contracts/anchor-servers.sh \
   bench/contracts/dispatcher-shape.sh \
   bench/contracts/performance-doc-shape.sh; do
@@ -37,7 +38,7 @@ for cmd in \
   fi
 done
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all seven bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all eight bench contract commands listed exactly once\n'
 fi
 
 require_fact() {

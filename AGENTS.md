@@ -835,6 +835,13 @@ not checks.
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
   ```
+- Decomposition shape: asserts the decomposition instrument builds natively and prints its keyed
+  meta lines, one validation line per component row, the six component rows in pipeline order over
+  two passes, and cycle, throughput, and remainder lines per pass against a loopback peer, with
+  figures never asserted:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/decomp-shape.sh
+  ```
 - Anchor servers: asserts each anchor announces its port, serves cleanly, serves the
   byte-identical fixed body (digest relation against `bench-serving`), and exits 0 on stdin EOF:
   ```bash

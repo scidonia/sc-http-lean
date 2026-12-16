@@ -72,3 +72,11 @@ lean_exe «bench-dispatcher» where
   root := `DispatcherBench
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The per-stream serving-cost decomposition executable: six component rows over the fixed
+bodyless GET / workload plus cycle, throughput, and remainder rows against a
+`bench-serving --mode h2-serve` peer. It links the same native libraries as `bench-serving`. -/
+@[default_target]
+lean_exe «bench-h2-decomp» where
+  root := `H2Decompose
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
