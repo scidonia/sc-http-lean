@@ -63,3 +63,12 @@ lean_exe «bench-serving» where
   root := `ServeBench
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The outbound HTTP/2 dispatcher executable: streams/sec and per-stream latency over one pinned
+connection to a `bench-serving --mode h2-serve` peer, with a baseline arm and a
+worker-0-contention arm alternating twice per run. It links the same native libraries as the
+`transport-leanin` outbound session check executable. -/
+@[default_target]
+lean_exe «bench-dispatcher» where
+  root := `DispatcherBench
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
