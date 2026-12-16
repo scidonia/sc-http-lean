@@ -471,10 +471,11 @@ Run every command through the flake from the repository root.
   executable under `packages/transport-leanin/check/`, built and run from the package directory
   against a loopback HTTP/2 peer the command compiles at run time into a temporary directory
   outside the repository — the tracked fixture peer for most contracts, and for the outbound
-  lane-release, connection-loss, reset-scoping, stream-signals and duplex contracts a package-local
-  peer; the peers bind only `127.0.0.1`,
+  lane-release, connection-loss, reset-scoping, stream-signals, duplex and profile contracts a
+  package-local peer; the peers bind only `127.0.0.1`,
   and the peer's path is handed to the executable through `TRANSPORT_LEANIN_PEER` or its first
-  argument. The `h2-carrier` contract pins one request over the owner-lane carrier bridge, the
+  argument (the profile-close contract takes its three peer paths as positional arguments). The
+  `h2-carrier` contract pins one request over the owner-lane carrier bridge, the
   `h2-session` contract pins `h2Pool` → `Pool.toTransport` → `Session.openStream` end to end, the
   `h2-two-streams` contract pins two concurrent session streams with the nghttp2 peer's own
   stream-identifier assertion (peer compiled with the flags `pkg-config --cflags --libs libnghttp2`
@@ -507,7 +508,30 @@ Run every command through the flake from the repository root.
   streamed request body still pulling while `DuplexHandle.read?` delivers response DATA pieces
   `early` then `late` before the handle's `await` reports the assembled 200/`earlylate` response
   at retirement, the sibling completing with its own 200/`ok` response, and the peer validating on
-  the wire that request DATA arrives after response DATA on the duplex stream. A pinned h2 check
+  the wire that request DATA arrives after response DATA on the duplex stream, the
+  `h2-outbound-profile-routing` contract pins two subscription streams opened before either is
+  awaited each delivering only their own stream's interleaved response DATA payloads in wire order
+  to their own dedicated off-owner worker and each `await` reporting its own assembled 200 response
+  while the package-local profile peer `check/H2OutboundProfilePeer.c` (compiled with `-pthread`
+  and no TLS library) validates the wire, the `h2-outbound-profile-fanout` contract pins one
+  subscription's consumer parked inside its `onMessage` callback while the lane keeps publishing
+  and a sibling subscription delivers both its payloads and awaits its own 200 response, then the
+  parked consumer draining its queued payloads in wire order after release while the package-local
+  profile peer `check/H2OutboundProfilePeer.c` (compiled with `-pthread` and no TLS library)
+  validates the wire, and the `h2-outbound-profile-close` contract pins a streamed-body
+  subscription's `complete` ending the request side with an empty DATA frame carrying END_STREAM
+  on the wire after the already-sent `req-alpha` piece, the peer serving its responses only after
+  that END_STREAM and every delivery arriving after `complete` returned, while a second `complete`
+  and a bodyless request's `complete` return `.ok ()`, a peer RST_STREAM carrying INTERNAL_ERROR
+  (2) failing a subscription typed `StreamFailure.transport` with the rendered
+  `ProtocolError.reset 2` detail while its sibling
+  completes, connection loss failing both subscriptions typed `StreamFailure.connectionLost`
+  matching `Session.close`'s `Error.receiveFailed` detail, and a caller cancel retiring only its
+  own stream with one RST_STREAM carrying the CANCEL code (8) and typed `StreamFailure.cancelled`
+  while its sibling completes, with the package-local profile peer `check/H2OutboundProfilePeer.c`,
+  loss peer `check/H2OutboundLossPeer.c`, and signal peer `check/H2OutboundSignalPeer.c` (all
+  compiled with `-pthread` and no TLS library and passed as the check's three positional arguments).
+  A pinned h2 check
   creates its loop with
   `Runtime.withCarrierLoop` on the calling thread, issues every operation through `Runtime.runOn`
   against that loop, and keeps the connection inside the continuation; a multi-row check gives
@@ -526,7 +550,10 @@ Run every command through the flake from the repository root.
              transport-leanin-h2-outbound-credit-contract \
              transport-leanin-h2-outbound-reset-scoping-contract \
              transport-leanin-h2-outbound-stream-signals-contract \
-             transport-leanin-h2-outbound-duplex-contract; do
+             transport-leanin-h2-outbound-duplex-contract \
+             transport-leanin-h2-outbound-profile-routing-contract \
+             transport-leanin-h2-outbound-profile-fanout-contract \
+             transport-leanin-h2-outbound-profile-close-contract; do
       lake build "$t" || exit 1
       artifacts=$(mktemp -d /tmp/transport-leanin-h2.XXXXXX)
       if [ "$t" = transport-leanin-h2-two-streams-contract ]; then
@@ -541,14 +568,33 @@ Run every command through the flake from the repository root.
         cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/H2OutboundSignalPeer.c || exit 1
       elif [ "$t" = transport-leanin-h2-outbound-duplex-contract ]; then
         cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/H2OutboundDuplexPeer.c || exit 1
+      elif [ "$t" = transport-leanin-h2-outbound-profile-routing-contract ] || [ "$t" = transport-leanin-h2-outbound-profile-fanout-contract ]; then
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/H2OutboundProfilePeer.c || exit 1
+      elif [ "$t" = transport-leanin-h2-outbound-profile-close-contract ]; then
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/profile-peer" check/H2OutboundProfilePeer.c || exit 1
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/loss-peer" check/H2OutboundLossPeer.c || exit 1
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/signal-peer" check/H2OutboundSignalPeer.c || exit 1
       else
         cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto || exit 1
       fi
-      TRANSPORT_LEANIN_PEER="$artifacts/peer" lake exe "$t" || exit 1
+      if [ "$t" = transport-leanin-h2-outbound-profile-close-contract ]; then
+        lake exe "$t" "$artifacts/profile-peer" "$artifacts/loss-peer" "$artifacts/signal-peer" || exit 1
+      else
+        TRANSPORT_LEANIN_PEER="$artifacts/peer" lake exe "$t" || exit 1
+      fi
       rm -rf "$artifacts"
     done'
   ```
 
+- `transport-leanin` opacity contract. Pins each public handle's generated eliminator as
+  unreachable from outside the package — `Connection`, `Stream`, `Takeover`, `Exchange`, and the
+  outbound dispatcher's `Session`, `StreamHandle`, `DuplexHandle`, and `SubscriptionHandle` —
+  with the public `Config` recursor control compiled beside each absence probe to establish the
+  environment the probe was compiled in; the documented public observations must still
+  elaborate.
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && bash check/contracts/verify-connection-opaque.sh'
+  ```
 - `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn
   fixtures directory; no public network. Its LeanIn deadline case is the third real-clock
   case (a 100 ms deadline under a 10 s outer ceiling), and the stop path is tested

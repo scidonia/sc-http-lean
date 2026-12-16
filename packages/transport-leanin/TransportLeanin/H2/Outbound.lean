@@ -131,6 +131,38 @@
   is the core's authoritative assembly, byte-identical to the delivered pieces plus any the
   reader did not consume.
 
+  `Session.openSubscription` opens one subscription stream from any thread with the same request
+  validation, non-blocking mailbox offer, body gate and streamed request-body path as
+  `Session.openStream`. The subscription's response DATA application payloads are routed by the
+  dispatcher's stream binding to a per-subscription delivery queue, and one dedicated per-
+  subscription worker pulls that queue in wire order and calls the caller's `onMessage` callback
+  per payload. The worker never runs on the connection lane and never signals it; a throwing
+  callback stops only that subscription's worker and exits, leaving the stream's lifecycle and
+  sibling subscriptions untouched. `SubscriptionHandle` is an opaque token over the embedded
+  stream handle: `await` reports the assembled authoritative `Response` at retirement, and
+  `cancel` and `deadline` ride the stream handle's signal behavior unchanged. This seam is
+  transport-flavored scope: operation routing is keyed on the dispatcher's stream binding, it
+  carries no GraphQL protocol semantics and no wire-level operation id, and the profile layer
+  belongs upstream of this package.
+
+  `SubscriptionHandle.complete` is the orderly client-side close. For a subscription opened with a
+  streamed `Request.bodySource`, it finishes the stream's body gate so the body worker stops
+  pulling and offers the core's existing `bodyEnd` command through the bounded mailbox, so the
+  request side ends through the core's END_STREAM stream lifecycle and the stream retires when the
+  peer completes its response side; `await` then reports the assembled response and the delivery
+  queue ends. Acceptance returns `.ok ()`, a full mailbox returns `StreamFailure.refused` and a
+  closed mailbox `StreamFailure.connectionLost`, mirroring the caller-signalled stream commands.
+  For a bodyless or buffered request the whole request side is already submitted to the core (a
+  buffered body is framed as credit allows), so `complete` returns `.ok ()` as a benign no-op
+  without a mailbox round-trip and offers nothing; the wire-visible END_STREAM, when the body
+  has one, comes from the core's own framing discipline. `complete` is idempotent: a
+  second call on an already-completed or retired subscription returns `.ok ()` and offers nothing,
+  and signaling a stream whose binding is gone does not error. The invalid arm is peer-initiated
+  and maps through the existing typed vocabulary: a peer reset or protocol refusal retires the
+  stream as `StreamFailure.transport` carrying the route's rendered refusal detail, and connection
+  loss retires it as `StreamFailure.connectionLost`; caller `cancel` and `deadline` keep their
+  typed constructors and wire behavior.
+
   This module is imported directly (`import TransportLeanin.H2.Outbound`); the package facade does
   not re-export it.
 -/
@@ -1533,6 +1565,120 @@ def read? (handle : DuplexHandle) : IO (Option Http.StreamPiece) :=
 
 end DuplexHandle
 
+/-! ## Subscription delivery worker -/
+
+/-- The dedicated per-subscription delivery worker: pull queued response DATA application
+payloads in wire order and call the caller's `onMessage` for each, ending when the queue ends.
+It runs on its own thread, never on the connection lane, and never signals the lane. -/
+private partial def subscriptionWorker (queue : DuplexQueue)
+    (onMessage : ByteArray → IO Unit) : IO Unit := do
+  match ← DuplexQueue.read? queue with
+  | none => pure ()
+  | some piece =>
+      match piece with
+      | .data bytes =>
+          onMessage bytes
+          subscriptionWorker queue onMessage
+      | .trailers _ =>
+          subscriptionWorker queue onMessage
+
+/-- Run one subscription's dedicated worker with its callback failure contained: a throwing
+`onMessage` stops this subscription's worker and exits, and the stream's lifecycle, the lane and
+sibling subscriptions are unaffected. -/
+private def runSubscriptionWorker (queue : DuplexQueue)
+    (onMessage : ByteArray → IO Unit) : IO Unit := do
+  try
+    subscriptionWorker queue onMessage
+  catch _ =>
+    pure ()
+
+/-! ## Subscription handle -/
+
+private structure SubscriptionHandleImpl where
+  stream : StreamHandle
+  core : Core
+  handleId : Nat
+
+namespace SubscriptionHandle
+
+/-- The operations behind a subscription handle, kept in a private spec so the public type has no
+public eliminator. -/
+private structure Spec where
+  ty : Type
+  ofImpl : SubscriptionHandleImpl → ty
+  toImpl : ty → SubscriptionHandleImpl
+
+private def specImpl : Spec where
+  ty := SubscriptionHandleImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end SubscriptionHandle
+
+/-- **One outbound HTTP/2 subscription stream.** A token rather than a record: the embedded
+stream handle's completion latch and the subscription's delivery queue are the private spec's.
+`await` returns the stream's assembled authoritative `Response` (or typed `StreamFailure`) at
+retirement with the same semantics as `StreamHandle.await`; `complete` is the orderly client-side
+close; `cancel` and `deadline` ride the embedded stream handle's caller-delivered signal behavior
+unchanged. Response DATA payloads are observed through the caller's `onMessage` callback. -/
+def SubscriptionHandle : Type := (SubscriptionHandle.spec).ty
+
+namespace SubscriptionHandle
+
+private def ofImpl (impl : SubscriptionHandleImpl) : SubscriptionHandle :=
+  (SubscriptionHandle.spec).ofImpl impl
+
+private def toImpl (handle : SubscriptionHandle) : SubscriptionHandleImpl :=
+  (SubscriptionHandle.spec).toImpl handle
+
+/-- Wait for this subscription stream's terminal assembled response or typed failure, with the
+same authoritative outcome and latch semantics as `StreamHandle.await`. -/
+def await (handle : SubscriptionHandle) : IO (Except StreamFailure Response) :=
+  StreamHandle.await (toImpl handle).stream
+
+/-- Orderly client-side close of this subscription. For a subscription opened with a streamed
+`Request.bodySource`, this finishes the stream's body gate so the body worker stops pulling and
+offers the core's `bodyEnd` command through the bounded mailbox, ending the request side through
+the core's END_STREAM stream lifecycle; the stream retires when the peer completes its response
+side, `await` reports the assembled response and the delivery queue ends. Acceptance returns
+`.ok ()`, a full mailbox returns `StreamFailure.refused` and a closed mailbox
+`StreamFailure.connectionLost`, mirroring `StreamHandle.cancel`. For a bodyless or buffered
+request the whole request side is already submitted to the core (a buffered body is framed as
+credit allows), so `complete` returns `.ok ()` as a benign no-op that offers nothing and without
+a mailbox round-trip; the wire-visible END_STREAM, when the body has one, comes from the core's
+own framing discipline. Calling `complete` again on an already-completed or retired subscription
+returns `.ok ()` and offers nothing, and signaling a stream whose binding is gone does not
+error. -/
+def complete (handle : SubscriptionHandle) : IO (Except StreamFailure Unit) := do
+  let impl := toImpl handle
+  match ← impl.core.findGate? impl.handleId with
+  | none => pure (.ok ())
+  | some _ =>
+      match ← impl.core.mailbox.offer (.bodyEnd impl.handleId) impl.core.push with
+      | .sent =>
+          impl.core.finishGate impl.handleId
+          pure (.ok ())
+      | .full =>
+          pure (.error (.refused
+            "the outbound HTTP/2 dispatcher command mailbox is full"))
+      | .closed =>
+          pure (.error (.connectionLost
+            "the outbound HTTP/2 session is closed"))
+
+/-- Cancel this subscription's stream from any thread, with the same command offer, wire signal
+and typed outcomes as `StreamHandle.cancel`. -/
+def cancel (handle : SubscriptionHandle) : IO (Except StreamFailure Unit) :=
+  StreamHandle.cancel (toImpl handle).stream
+
+/-- Deliver this subscription stream's deadline signal from any thread, with the same command
+offer, wire signal and typed outcomes as `StreamHandle.deadline`. -/
+def deadline (handle : SubscriptionHandle) : IO (Except StreamFailure Unit) :=
+  StreamHandle.deadline (toImpl handle).stream
+
+end SubscriptionHandle
+
 /-! ## Session -/
 
 private structure CloseState where
@@ -1708,6 +1854,34 @@ def openStreamDuplex (session : Session) (request : Request) :
       | none =>
           throw (IO.userError
             "TransportLeanin.H2.Outbound: openStreamDuplex built no response queue")
+
+/-- Open one subscription stream from any thread. The open performs the same request validation,
+header encoding, non-blocking mailbox offer, body gate and streamed request-body worker as
+`openStream`, and registers a per-subscription delivery queue that the lane publishes response
+DATA application payloads to. One dedicated off-lane worker per subscription pulls that queue in
+wire order and calls `onMessage` for each payload, ending when the queue ends at stream
+retirement or connection teardown. The worker never runs on the connection lane and never signals
+it; a throwing `onMessage` is contained to that subscription, whose worker stops and exits while
+the lane, the stream's lifecycle and sibling subscriptions are unaffected. A refused open spawns
+no worker and publishes nothing. -/
+def openSubscription (session : Session) (request : Request)
+    (onMessage : ByteArray → IO Unit) :
+    IO (Except StreamFailure SubscriptionHandle) := do
+  match ← openStreamInternal session request true with
+  | .error failure => pure (.error failure)
+  | .ok (handle, queue?) =>
+      match queue? with
+      | some queue =>
+          let _ ← IO.asTask (runSubscriptionWorker queue onMessage)
+            _root_.Task.Priority.dedicated
+          let streamImpl := StreamHandle.toImpl handle
+          pure (.ok (SubscriptionHandle.ofImpl
+            { stream := handle
+              core := streamImpl.core
+              handleId := streamImpl.handleId }))
+      | none =>
+          throw (IO.userError
+            "TransportLeanin.H2.Outbound: openSubscription built no delivery queue")
 
 /-- Close the session. The first caller closes the command mailbox, which wakes the lane, waits
 for the connection body to return and the connection to close, and reports `none` for a clean
