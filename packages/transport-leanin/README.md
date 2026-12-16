@@ -35,24 +35,51 @@ the connect body runs the h2c handshake and then the dispatcher lane on that lan
 performs the HTTP/2 protocol work. `Session.openStream` is callable from any thread, offers the
 stream command to the lane non-blockingly, and returns a per-stream handle; `StreamHandle.await`
 reports that stream's assembled response or a typed `StreamFailure` (`connectionLost`, `transport`,
-`refused`, `cancelled`, or `deadline`), and `Session.close` ends the session. A request body may be
-buffered or streamed from a `Request.bodySource` under credit: the off-lane body worker pulls at
-most one piece beyond the octets already written to the wire, and withheld body work resumes on a
-`WINDOW_UPDATE` or SETTINGS credit wake. The route's behavior is pinned by four contracts under
-`check/` — the session contract (`transport-leanin-h2-outbound-session-contract`: an owner-thread
-connect and bodyless stream end to end, an off-owner connect refusal, and a non-owner thread opening
-a stream without the owner driving the loop and awaiting its own response while the owner drives
-the loop), the lane-release contract (`transport-leanin-h2-outbound-lane-release-contract`: a stream
-awaited on the owner thread and one awaited on a non-owner thread both complete, and a sibling
-completes while another stream's consumer is parked before awaiting its handle), the loss contract
+`refused`, `cancelled`, or `deadline`), and `Session.close` ends the session. A peer `RST_STREAM`
+retires only its own stream: that stream's handle fails typed `StreamFailure.transport` carrying the
+route's rendered HTTP/2 protocol-refusal detail while sibling streams on the same session complete.
+`StreamHandle.deadline` and `StreamHandle.cancel` deliver caller-supplied per-stream signals to the
+lane through the mailbox: an accepted signal retires that stream alone with one `RST_STREAM`
+carrying the CANCEL code (8), its handle's `await` reports `StreamFailure.deadline` or
+`StreamFailure.cancelled`, and siblings complete untouched; signaling an already-settled handle is
+a benign no-op returning `.ok ()`. `Session.openStreamDuplex` returns an opaque `DuplexHandle`
+whose `read?` delivers response DATA pieces incrementally — one piece per response DATA frame's
+application payload — as the lane observes them off the wire while the request's streamed body
+source keeps pulling under the credit discipline, and whose `await` reports the authoritative
+assembled `Response` at retirement. The pure core publishes the decoded response head only at
+retirement, so `read?` is DATA-level only: the response status and headers arrive through `await`,
+and response trailers are not represented in `read?`. A request body may be buffered or streamed
+from a `Request.bodySource` under credit: the off-lane body worker pulls at most one piece beyond
+the octets already written to the wire, and withheld body work resumes on a `WINDOW_UPDATE` or
+SETTINGS credit wake. The route's behavior is pinned by seven contracts under `check/` — the
+session contract (`transport-leanin-h2-outbound-session-contract`: an owner-thread connect and
+bodyless stream end to end, an off-owner connect refusal, and a non-owner thread opening a stream
+without the owner driving the loop and awaiting its own response while the owner drives the loop),
+the lane-release contract (`transport-leanin-h2-outbound-lane-release-contract`: a stream awaited on
+the owner thread and one awaited on a non-owner thread both complete, and a sibling completes while
+another stream's consumer is parked before awaiting its handle), the loss contract
 (`transport-leanin-h2-outbound-loss-contract`: a peer GOAWAY, an end of input, and an abrupt reset
 each fail the active handles with `StreamFailure.connectionLost` carrying the cause while
 `Session.close` reports `Error.receiveFailed` with the same episode's detail, and closing during a
-parked await fails the handle typed while the close reports clean), and the credit contract
+parked await fails the handle typed while the close reports clean), the credit contract
 (`transport-leanin-h2-outbound-credit-contract`: zero-window streaming and buffered bodies wait for
 granted credit while the peer validates every DATA frame's stream, octets, credit, frame limit and
 END_STREAM, a failing `bodySource` ends its stream typed `refused`, and a refused post-close open
-pulls no source).
+pulls no source), the reset-scoping contract
+(`transport-leanin-h2-outbound-reset-scoping-contract`: a peer `RST_STREAM` with INTERNAL_ERROR (2)
+on one of two active streams fails that stream's own handle typed `StreamFailure.transport`
+carrying the refusal rendered for `ProtocolError.reset 2` while the sibling completes with its own
+200/`ok` response and `Session.close` reports clean), the stream-signals contract
+(`transport-leanin-h2-outbound-stream-signals-contract`: a deadline row and a cancel row each
+deliver the signal on one stream's handle, observe `StreamFailure.deadline` or
+`StreamFailure.cancelled` on that handle, confirm a second signal on the settled handle returns
+`.ok ()`, and observe the sibling's own 200/`ok` response while the peer validates on the wire that
+exactly one `RST_STREAM` carrying the CANCEL code (8) arrives on the signaled stream and no other
+stream is reset), and the duplex contract (`transport-leanin-h2-outbound-duplex-contract`: a gated
+streamed request body keeps pulling while `DuplexHandle.read?` delivers response DATA pieces
+`early` then `late` and then `none`, the handle completes with the assembled 200/`earlylate`
+response at retirement while the sibling completes its own 200/`ok` response, and the peer
+validates on the wire that request DATA arrives after response DATA on the duplex stream).
 
 ## Requirements
 
