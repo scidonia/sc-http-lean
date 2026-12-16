@@ -51,7 +51,27 @@ retirement, so `read?` is DATA-level only: the response status and headers arriv
 and response trailers are not represented in `read?`. A request body may be buffered or streamed
 from a `Request.bodySource` under credit: the off-lane body worker pulls at most one piece beyond
 the octets already written to the wire, and withheld body work resumes on a `WINDOW_UPDATE` or
-SETTINGS credit wake. The route's behavior is pinned by seven contracts under `check/` — the
+SETTINGS credit wake.
+
+Beside the stream and duplex handles, `Session.openSubscription` opens one subscription stream from
+any thread and delivers its response DATA application payloads to the caller's `onMessage` callback
+through a dedicated per-subscription worker. The seam is keyed on the dispatcher's stream binding
+and carries no GraphQL protocol semantics — no messages, no `subscribe`/`next`/`complete` protocol
+verbs, no operation types, and no wire-level operation id — so the GraphQL profile layer belongs
+upstream of this package as a future consumer of this seam. `SubscriptionHandle` is an opaque token
+over the embedded stream handle: `await` reports the assembled authoritative response at
+retirement, and `cancel` and `deadline` keep the stream handle's signal behavior and typed
+outcomes. `SubscriptionHandle.complete` is the orderly close: for a subscription opened with a
+streamed `Request.bodySource` it finishes the body gate so the body worker stops pulling and ends
+the request side through the core's END_STREAM lifecycle, retiring when the peer completes its
+response side so `await` reports the assembled response and the delivery queue ends; for a
+bodyless or buffered request the outgoing side is already fully sent, so `complete` is a benign
+`.ok ()` no-op; and `complete` is idempotent, returning `.ok ()` on an already-completed or
+retired subscription. The invalid arm is peer-initiated: a peer reset or protocol refusal retires
+the subscription typed `StreamFailure.transport` carrying the route's rendered refusal detail,
+connection loss retires it typed `StreamFailure.connectionLost`, and a caller `cancel` or
+`deadline` retires only its own stream with its typed outcome while siblings complete. The route's
+behavior is pinned by ten contracts under `check/` — the
 session contract (`transport-leanin-h2-outbound-session-contract`: an owner-thread connect and
 bodyless stream end to end, an off-owner connect refusal, and a non-owner thread opening a stream
 without the owner driving the loop and awaiting its own response while the owner drives the loop),
@@ -80,7 +100,23 @@ stream is reset), and the duplex contract (`transport-leanin-h2-outbound-duplex-
 streamed request body keeps pulling while `DuplexHandle.read?` delivers response DATA pieces
 `early` then `late` and then `none`, the handle completes with the assembled 200/`earlylate`
 response at retirement while the sibling completes its own 200/`ok` response, and the peer
-validates on the wire that request DATA arrives after response DATA on the duplex stream).
+validates on the wire that request DATA arrives after response DATA on the duplex stream), the
+profile-routing contract (`transport-leanin-h2-outbound-profile-routing-contract`: two
+subscriptions opened before either is awaited each deliver only their own stream's interleaved
+response DATA payloads in wire order to their own off-owner worker, each `await` reports its own
+assembled 200 response, and the package-local loopback peer validates the wire), the profile-fanout
+contract (`transport-leanin-h2-outbound-profile-fanout-contract`: one subscription's consumer parked
+inside its callback leaves the lane publishing, so a sibling subscription delivers both its
+payloads and awaits its own 200 response while the gate holds, and the parked consumer drains its
+queued payloads in wire order after release while the peer validates the wire), and the
+profile-close contract (`transport-leanin-h2-outbound-profile-close-contract`: a streamed-body
+subscription's `complete` ends its request side with END_STREAM on the wire only after the peer's
+required interleave while a second `complete` and a bodyless request's `complete` return `.ok ()`,
+a peer reset carrying INTERNAL_ERROR (2) fails that subscription typed `StreamFailure.transport`
+with the rendered `ProtocolError.reset 2` detail, connection loss fails both subscriptions typed
+`StreamFailure.connectionLost` matching `Session.close`'s `Error.receiveFailed` detail, and a
+caller cancel retires only its own stream with one `RST_STREAM` carrying the CANCEL code (8) and
+typed `StreamFailure.cancelled`, with siblings completing and the peer validating the wire).
 
 ## Requirements
 
