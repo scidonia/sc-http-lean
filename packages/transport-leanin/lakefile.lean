@@ -217,3 +217,16 @@ lean_exe «transport-leanin-h2-outbound-profile-fanout-contract» where
   root := `H2OutboundProfileFanoutContract
   srcDir := "check"
   moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 outbound profile close behavior contract: against the package-local profile
+loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) and the
+reused loss and signal peers, a subscription's orderly `complete` close ends a streamed request
+through the core's END_STREAM lifecycle while a bodyless or buffered subscription returns `.ok ()`
+without a wire write, a second `complete` is benign, and peer reset, connection loss and caller
+cancel retire subscriptions through the existing typed `StreamFailure` constructors while siblings
+complete. Its root module arrives with the check source; the executable links only the libuv
+archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-profile-close-contract» where
+  root := `H2OutboundProfileCloseContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]

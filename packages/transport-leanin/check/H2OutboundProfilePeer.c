@@ -1,5 +1,6 @@
 /*
-  A loopback HTTP/2 peer for the outbound profile-routing and profile-fanout behavior contracts.
+  A loopback HTTP/2 peer for the outbound profile-routing, profile-fanout and profile-close
+  behavior contracts.
 
   Usage: profile-peer <mode>
 
@@ -21,6 +22,16 @@
                      `alpha-one`, B DATA `beta-one`, B DATA `beta-two` with END_STREAM (B's
                      response side completes while A's tail is still unsent), A DATA `alpha-two`,
                      A DATA `alpha-three` with END_STREAM. Drain until the client closes.
+    profile-complete accept one connection, read the client preface, SETTINGS and the two request
+                     HEADERS recording their stream identifiers in arrival order (first = A's
+                     streamed request, second = B's bodyless request; distinct odd client streams).
+                     Validate that A's HEADERS carries no END_STREAM and B's carries END_STREAM;
+                     read A's request side: one DATA frame `req-alpha` without END_STREAM, then one
+                     empty DATA frame carrying the request-side END_STREAM; only after that
+                     END_STREAM push B's response HEADERS 200 + DATA `ok` with END_STREAM, then
+                     A's response HEADERS 200 without END_STREAM, DATA `resp-alpha-one` without
+                     END_STREAM and DATA `resp-alpha-two` with END_STREAM. Drain until the client
+                     closes.
 
   Any wire violation (an invalid or duplicate request stream identifier, a response frame naming a
   stream outside the two recorded ids, a response HEADERS beyond the two heads, a DATA octet or
@@ -152,6 +163,11 @@ static uint32_t frame_stream_id(const unsigned char header[9]) {
          ((uint32_t)header[7] << 8) | (uint32_t)header[8];
 }
 
+/* The payload length a frame header declares. */
+static size_t frame_length(const unsigned char header[9]) {
+  return ((size_t)header[0] << 16) | ((size_t)header[1] << 8) | (size_t)header[2];
+}
+
 /* Consume the client preface and its SETTINGS frame. */
 static int read_client_hello(int fd) {
   unsigned char preface[24];
@@ -219,10 +235,10 @@ static int send_once(int fd, const unsigned char *data, size_t length) {
 }
 
 /* Read frames until `count` request HEADERS have arrived, recording their stream identifiers in
- * arrival order. SETTINGS acknowledgements, PING and WINDOW_UPDATE frames between the handshake
- * and the requests are consumed; any other frame, an even/zero stream id, or a duplicate request
- * stream is a violation. */
-static int read_request_headers(int fd, uint32_t *ids, size_t count) {
+ * arrival order, and their flags when `flags` is not null. SETTINGS acknowledgements, PING and
+ * WINDOW_UPDATE frames between the handshake and the requests are consumed; any other frame, an
+ * even/zero stream id, or a duplicate request stream is a violation. */
+static int read_request_headers(int fd, uint32_t *ids, unsigned *flags, size_t count) {
   size_t found = 0;
   for (int index = 0; index < 64 && found < count; index++) {
     unsigned char header[9];
@@ -249,6 +265,8 @@ static int read_request_headers(int fd, uint32_t *ids, size_t count) {
           return -1;
         }
       }
+      if (flags != NULL)
+        flags[found] = header[4];
       ids[found++] = stream_id;
     } else if (type == FRAME_SETTINGS || type == FRAME_PING || type == FRAME_WINDOW_UPDATE) {
       /* handshake acknowledgement and connection control are consumed */
@@ -433,7 +451,164 @@ static int drain_after_response(int fd, const uint32_t ids[2]) {
   }
 }
 
+/* Serve the profile-close exchange: A's streamed request HEADERS carries no END_STREAM and B's
+ * bodyless request HEADERS carries END_STREAM; A's request side sends one DATA frame `req-alpha`
+ * without END_STREAM and then one empty DATA frame carrying the request-side END_STREAM. The peer
+ * serves the scripted responses only after that END_STREAM arrives: B's 200/`ok` with END_STREAM,
+ * then A's 200 head, DATA `resp-alpha-one` without END_STREAM, and DATA `resp-alpha-two` with
+ * END_STREAM. */
+static int serve_profile_complete(int fd) {
+  if (read_client_hello(fd) != 0)
+    return -1;
+  if (send_server_settings(fd) != 0) {
+    fprintf(stderr, "profile-peer: sending the server SETTINGS failed\n");
+    return -1;
+  }
+  uint32_t ids[2] = {0, 0};
+  unsigned header_flags[2] = {0, 0};
+  if (read_request_headers(fd, ids, header_flags, 2) != 0)
+    return -1;
+  if (ids[0] == 0 || ids[1] == 0 || (ids[0] & 1u) == 0 || (ids[1] & 1u) == 0 ||
+      ids[0] == ids[1]) {
+    fprintf(stderr,
+            "profile-peer: the two request streams are not distinct nonzero odd client streams "
+            "(A=%u, B=%u)\n",
+            ids[0], ids[1]);
+    return -1;
+  }
+  if ((header_flags[0] & FLAG_END_STREAM) != 0) {
+    fprintf(stderr,
+            "profile-peer: A's request HEADERS on stream %u carried END_STREAM, expected the "
+            "streamed request side open\n",
+            ids[0]);
+    return -1;
+  }
+  if ((header_flags[1] & FLAG_END_STREAM) == 0) {
+    fprintf(stderr,
+            "profile-peer: B's request HEADERS on stream %u lacked END_STREAM for the bodyless "
+            "request\n",
+            ids[1]);
+    return -1;
+  }
+
+  int saw_piece = 0;
+  int saw_end = 0;
+  for (int index = 0; index < 64 && !saw_end; index++) {
+    unsigned char header[9];
+    unsigned char *payload = NULL;
+    if (read_frame(fd, header, &payload) != 0) {
+      fprintf(stderr, "profile-peer: reading A's request body failed after piece=%d end=%d\n",
+              saw_piece, saw_end);
+      return -1;
+    }
+    unsigned type = header[3];
+    unsigned flags = header[4];
+    uint32_t stream_id = frame_stream_id(header);
+    size_t length = frame_length(header);
+    if (type == FRAME_SETTINGS || type == FRAME_PING || type == FRAME_WINDOW_UPDATE) {
+      if (stream_id != 0 && stream_id != ids[0] && stream_id != ids[1]) {
+        fprintf(stderr,
+                "profile-peer: connection control frame type %u arrived on stream %u outside "
+                "the recorded ids (A=%u, B=%u)\n",
+                type, stream_id, ids[0], ids[1]);
+        free(payload);
+        return -1;
+      }
+      free(payload);
+      continue;
+    }
+    if (stream_id != ids[0] && stream_id != ids[1]) {
+      fprintf(stderr, "profile-peer: frame type %u arrived on stream %u outside the recorded ids "
+                      "(A=%u, B=%u)\n",
+              type, stream_id, ids[0], ids[1]);
+      free(payload);
+      return -1;
+    }
+    if (stream_id == ids[1]) {
+      fprintf(stderr,
+              "profile-peer: unexpected frame type %u on the bodyless stream %u before the "
+              "response (no request DATA or other stream frame expected)\n",
+              type, stream_id);
+      free(payload);
+      return -1;
+    }
+    if (type == FRAME_RST_STREAM) {
+      fprintf(stderr, "profile-peer: unexpected RST_STREAM on stream %u before the response\n",
+              stream_id);
+      free(payload);
+      return -1;
+    }
+    if (type != FRAME_DATA) {
+      fprintf(stderr,
+              "profile-peer: unexpected frame type %u on stream %u while reading A's request "
+              "side\n",
+              type, stream_id);
+      free(payload);
+      return -1;
+    }
+    if (!saw_piece) {
+      static const char piece[] = "req-alpha";
+      if (length == sizeof piece - 1 && memcmp(payload, piece, sizeof piece - 1) == 0 &&
+          (flags & FLAG_END_STREAM) == 0) {
+        saw_piece = 1;
+      } else {
+        fprintf(stderr,
+                "profile-peer: the first request DATA frame on stream %u was not `req-alpha` "
+                "without END_STREAM (length=%zu flags=%u)\n",
+                stream_id, length, flags);
+        free(payload);
+        return -1;
+      }
+    } else {
+      if (length == 0 && (flags & FLAG_END_STREAM) != 0) {
+        saw_end = 1;
+      } else {
+        fprintf(stderr,
+                "profile-peer: the frame after `req-alpha` on stream %u did not carry the "
+                "request-side END_STREAM as an empty DATA frame (length=%zu flags=%u)\n",
+                stream_id, length, flags);
+        free(payload);
+        return -1;
+      }
+    }
+    free(payload);
+  }
+  if (!saw_piece || !saw_end) {
+    fprintf(stderr, "profile-peer: A's request side did not carry `req-alpha` followed by exactly "
+                    "one request-side END_STREAM (piece=%d end=%d)\n",
+            saw_piece, saw_end);
+    return -1;
+  }
+
+  static const unsigned char head_ok[] = {0x88};
+  static const unsigned char body_ok[] = "ok";
+  static const unsigned char body_one[] = "resp-alpha-one";
+  static const unsigned char body_two[] = "resp-alpha-two";
+  unsigned char frames[128];
+  size_t used = 0;
+  if (append_frame(frames, &used, FRAME_HEADERS, FLAG_END_HEADERS, ids[1], head_ok,
+                   sizeof head_ok) != 0 ||
+      append_frame(frames, &used, FRAME_DATA, FLAG_END_STREAM, ids[1], body_ok,
+                   sizeof body_ok - 1) != 0 ||
+      append_frame(frames, &used, FRAME_HEADERS, FLAG_END_HEADERS, ids[0], head_ok,
+                   sizeof head_ok) != 0 ||
+      append_frame(frames, &used, FRAME_DATA, 0, ids[0], body_one,
+                   sizeof body_one - 1) != 0 ||
+      append_frame(frames, &used, FRAME_DATA, FLAG_END_STREAM, ids[0], body_two,
+                   sizeof body_two - 1) != 0) {
+    fprintf(stderr, "profile-peer: building the scripted profile-close response failed\n");
+    return -1;
+  }
+  if (send_once(fd, frames, used) != 0) {
+    fprintf(stderr, "profile-peer: sending the scripted profile-close response failed\n");
+    return -1;
+  }
+  return drain_after_response(fd, ids);
+}
+
 static int serve_mode(int fd, const char *mode) {
+  if (strcmp(mode, "profile-complete") == 0)
+    return serve_profile_complete(fd);
   const Step *script;
   size_t script_length;
   int require_sibling_first;
@@ -458,7 +633,7 @@ static int serve_mode(int fd, const char *mode) {
   }
 
   uint32_t ids[2] = {0, 0};
-  if (read_request_headers(fd, ids, 2) != 0)
+  if (read_request_headers(fd, ids, NULL, 2) != 0)
     return -1;
   if (send_scripted_response(fd, ids, script, script_length, require_sibling_first) != 0)
     return -1;
