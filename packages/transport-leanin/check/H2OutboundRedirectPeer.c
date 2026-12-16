@@ -42,14 +42,25 @@
     redirect-source-dropped one listener: request 1 -> 302 Location /dropped-target after one
                              nonempty DATA frame; request 2 /dropped-target -> 200
                              `dropped-final`
+    early-response-single  one listener: request 1 -> 200 body `early-final` immediately at
+                             HEADERS, before reading any DATA
+    early-response-full    one listener: request 1 read to END_STREAM -> 200 body `full-final`
+    redirect-early-response
+                             one listener: request 1 -> 302 Location /early-final immediately at
+                             HEADERS, before reading any DATA; request 2 GET /early-final read to
+                             END_STREAM -> 200 body `early-final`
 
   The recording modes print `PORT <p1> <p2>` (two-listener modes) or `PORT <n>` (single-listener
   mode) and one `ACCEPT <ordinal>` line for each accepted connection before its `DONE` line, from
   a single poll-driven loop so the record preserves the order the connections were accepted and
-  ended. In the five tracked modes each request also prints `HEAD <conn> <ord> <method> <path>` at
+  ended. In the tracked modes each request also prints `HEAD <conn> <ord> <method> <path>` at
   HEADERS receipt and, when its request side reaches END_STREAM, `REQ <conn> <ord> <method> <path>
   <octets> <hex> :authority=... content-length=... transfer-encoding=... authorization=...
-  cookie=... proxy-authorization=...` with `-` for an absent watched field or empty body.
+  cookie=... proxy-authorization=...` with `-` for an absent watched field or empty body. In the
+  three early-response modes each responded stream prints one
+  `EARLY <conn> <ord> <request-data-frames> <post-response-data-frames>` line before the
+  connection's `DONE` line, counting nonempty DATA frames received before the response and after
+  the response until the connection ends.
 
   HPACK blocks are literal without indexing (or indexed for exact static entries), without Huffman
   coding; responses use the static status entries and a literal without indexing Location field.
@@ -657,12 +668,19 @@ static int new_mode_two_listener(const char *mode) {
          strcmp(mode, "redirect-credential-chain") == 0;
 }
 
+static int early_mode(const char *mode) {
+  return strcmp(mode, "early-response-single") == 0 ||
+         strcmp(mode, "early-response-full") == 0 ||
+         strcmp(mode, "redirect-early-response") == 0;
+}
+
 static int tracked_mode(const char *mode) {
   return strcmp(mode, "redirect-credential-chain") == 0 ||
          strcmp(mode, "redirect-replay-buffered") == 0 ||
          strcmp(mode, "redirect-source-replay") == 0 ||
          strcmp(mode, "redirect-source-blocked") == 0 ||
-         strcmp(mode, "redirect-source-dropped") == 0;
+         strcmp(mode, "redirect-source-dropped") == 0 ||
+         early_mode(mode);
 }
 
 static int new_mode_known(const char *mode) {
@@ -751,6 +769,8 @@ typedef struct {
   int req_printed;
   int responded;
   int data_frames;
+  size_t request_data_frames;
+  size_t post_response_data_frames;
 } TrackedStream;
 
 typedef struct {
@@ -774,6 +794,15 @@ typedef struct {
 #define MAX_NEW_CONNECTIONS 16
 
 static void new_connection_print_done(const NewConnection *connection) {
+  if (early_mode(connection->mode)) {
+    for (size_t index = 0; index < MAX_TRACKED_STREAMS; index++) {
+      const TrackedStream *stream = &connection->streams[index];
+      if (stream->used && stream->responded)
+        printf("EARLY %zu %zu %zu %zu\n", connection->ordinal, stream->ordinal,
+               stream->request_data_frames, stream->post_response_data_frames);
+    }
+    fflush(stdout);
+  }
   printf("DONE %zu %zu %zu", connection->ordinal, accepted_total, connection->path_count);
   for (size_t index = 0; index < connection->path_count; index++)
     printf(" %s", connection->paths[index]);
@@ -970,6 +999,28 @@ static int tracked_maybe_respond(NewConnection *connection, TrackedStream *strea
     stream->responded = 1;
     return tracked_send_scripted(connection, stream->stream_id, 200, NULL, "dropped-final");
   }
+  if (strcmp(mode, "early-response-single") == 0) {
+    if (stream->ordinal != 1)
+      return 0;
+    stream->responded = 1;
+    return tracked_send_scripted(connection, stream->stream_id, 200, NULL, "early-final");
+  }
+  if (strcmp(mode, "early-response-full") == 0) {
+    if (stream->ordinal != 1 || !stream->end_stream)
+      return 0;
+    stream->responded = 1;
+    return tracked_send_scripted(connection, stream->stream_id, 200, NULL, "full-final");
+  }
+  if (strcmp(mode, "redirect-early-response") == 0) {
+    if (stream->ordinal == 1) {
+      stream->responded = 1;
+      return tracked_send_scripted(connection, stream->stream_id, 302, "/early-final", "");
+    }
+    if (stream->ordinal != 2 || !stream->end_stream || strcmp(path, "/early-final") != 0)
+      return 0;
+    stream->responded = 1;
+    return tracked_send_scripted(connection, stream->stream_id, 200, NULL, "early-final");
+  }
   return 0;
 }
 
@@ -1011,6 +1062,10 @@ static int tracked_handle_data(NewConnection *connection, uint32_t stream_id,
     memcpy(stream->body + stream->body_used, payload, length);
     stream->body_used += length;
     stream->data_frames++;
+    if (stream->responded)
+      stream->post_response_data_frames++;
+    else
+      stream->request_data_frames++;
   }
   if ((flags & FLAG_END_STREAM) != 0) {
     stream->end_stream = 1;
@@ -1286,7 +1341,8 @@ int main(int argc, char **argv) {
                     "redirect-origin-rules|redirect-scheme-unsupported|"
                     "redirect-credential-chain|redirect-replay-buffered|"
                     "redirect-source-replay|redirect-source-blocked|"
-                    "redirect-source-dropped>\n", argv[0]);
+                    "redirect-source-dropped|early-response-single|early-response-full|"
+                    "redirect-early-response>\n", argv[0]);
     return 2;
   }
   signal(SIGPIPE, SIG_IGN);
@@ -1298,7 +1354,8 @@ int main(int argc, char **argv) {
                     "redirect-origin-rules|redirect-scheme-unsupported|"
                     "redirect-credential-chain|redirect-replay-buffered|"
                     "redirect-source-replay|redirect-source-blocked|"
-                    "redirect-source-dropped>\n", argv[0]);
+                    "redirect-source-dropped|early-response-single|early-response-full|"
+                    "redirect-early-response>\n", argv[0]);
     return 2;
   }
 

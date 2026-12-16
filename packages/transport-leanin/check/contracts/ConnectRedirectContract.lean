@@ -35,6 +35,24 @@
   * `redirect-control-plain-200`: against mode `redirect-control` (200 body `ok`), the route
     returns the response as-is, the peer records exactly one request, and the trace records a
     single `attempt(number 1)`.
+  * `early-response-await`: a Lean caller of `Outbound.connect` → `Outbound.Session.openStream` →
+    `Outbound.StreamHandle.await` on the carrier loop's owning thread posts a streamed gated body
+    source against mode `early-response-single` (200 body `early-final` immediately at request
+    HEADERS). `await` returns 200/`early-final` while the source latch is still closed and the
+    source `openReader` was called once; after the latch is released the peer records zero
+    nonempty DATA frames after the response. The in-run control against mode
+    `early-response-full` (request read to END_STREAM, then 200 body `full-final`) returns
+    200/`full-final`, the peer records the full body, and its DATA counter sees the request DATA
+    frames.
+  * `redirect-early-response-route`: a Lean caller of `Outbound.connectRedirecting` on the
+    carrier loop's owning thread posts a streamed gated body source to a peer in mode
+    `redirect-early-response` whose first request HEADERS are answered immediately with 302
+    `Location: /early-final` before any DATA and whose second request is a bodiless GET of
+    `/early-final` read to END_STREAM. The route returns 200/`early-final` while the source latch
+    is still closed and `openReader` was called once; after the latch is released the peer
+    records hop 1's HEAD (POST, no REQ) with zero nonempty DATA frames after the 302, hop 2's
+    bodiless GET `/early-final` REQ with no `content-length`, and a trace of `attempt(1)`,
+    `redirect(.resolved /early-final)`, `attempt(1)`.
 
   The check executable receives the compiled loopback peer as its first argument or through
   `TRANSPORT_LEANIN_PEER`, and refuses with a named setup failure when neither is set. From the
@@ -299,6 +317,21 @@ def checkRouteResponse (label : String) (expectedStatus : Nat) (expectedBody : B
         expectedStatus response.status.code
       let bodyOk ← checkEqBytes
         s!"{label}: the route response body is exactly {describeBytes expectedBody}"
+        expectedBody response.body
+      pure (statusOk && bodyOk)
+
+def checkStreamResponse (label : String) (expectedStatus : Nat) (expectedBody : ByteArray)
+    (outcome : Except StreamFailure Response) : IO Bool :=
+  match outcome with
+  | .error failure => do
+      reportFailure label
+        s!"expected the stream handle to return a response, got StreamFailure {reprStr failure}"
+      pure false
+  | .ok response => do
+      let statusOk ← checkEq s!"{label}: the await response status is {expectedStatus}"
+        expectedStatus response.status.code
+      let bodyOk ← checkEqBytes
+        s!"{label}: the await response body is exactly {describeBytes expectedBody}"
         expectedBody response.body
       pure (statusOk && bodyOk)
 
@@ -994,11 +1027,20 @@ structure RequestRecord where
   cookie : Option String
   proxyAuthorization : Option String
 
+/-- One early-response DATA count the peer printed before its `DONE` line: nonempty DATA frames
+received on the request's stream before the response and after the response until connection end. -/
+structure EarlyData where
+  connection : Nat
+  ordinal : Nat
+  requestDataFrames : Nat
+  postResponseDataFrames : Nat
+
 inductive TrackedEvent where
   | accept (ordinal : Nat)
   | done (record : PeerRecord)
   | head (head : RequestHead)
   | request (record : RequestRecord)
+  | earlyData (record : EarlyData)
 
 structure TrackedPeer where
   ports : Array Nat
@@ -1081,6 +1123,21 @@ def parseRequestLine (label line : String) : Except String RequestRecord := do
         proxyAuthorization := watchedValue proxyAuthorizationText }
   | _ => throw s!"{label}: the peer printed a malformed REQ line {reprStr line}"
 
+def parseEarlyLine (label line : String) : Except String EarlyData := do
+  match (line.splitOn " ").filter (fun token => !token.isEmpty) with
+  | ["EARLY", connectionText, ordinalText, requestText, postText] =>
+      let connection ← parseTrackedNat label "connection ordinal" connectionText
+      let ordinal ← parseTrackedNat label "request ordinal" ordinalText
+      let requestDataFrames ← parseTrackedNat label "request DATA frame count" requestText
+      let postResponseDataFrames ←
+        parseTrackedNat label "post-response DATA frame count" postText
+      pure {
+        connection := connection
+        ordinal := ordinal
+        requestDataFrames := requestDataFrames
+        postResponseDataFrames := postResponseDataFrames }
+  | _ => throw s!"{label}: the peer printed a malformed EARLY line {reprStr line}"
+
 def parseTrackedEvent (label line : String) : Except String TrackedEvent :=
   let text := line.trimAscii.toString
   if text.startsWith "HEAD " then
@@ -1095,6 +1152,10 @@ def parseTrackedEvent (label line : String) : Except String TrackedEvent :=
     match (text.drop 7).toString.toNat? with
     | some ordinal => pure (.accept ordinal)
     | none => throw s!"{label}: the peer printed a malformed ACCEPT line {reprStr text}"
+  else if text.startsWith "EARLY " then
+    match parseEarlyLine label text with
+    | .ok record => pure (.earlyData record)
+    | .error detail => throw detail
   else
     match parsePeerRecord text with
     | .ok record => pure (.done record)
@@ -1208,6 +1269,12 @@ def headEvents (events : Array TrackedEvent) : Array RequestHead :=
     | .head head => some head
     | _ => none)
 
+def earlyDataEvents (events : Array TrackedEvent) : Array EarlyData :=
+  events.filterMap (fun event =>
+    match event with
+    | .earlyData record => some record
+    | _ => none)
+
 def describeRequestRecord (record : RequestRecord) : String :=
   s!"REQ {record.connection} {record.ordinal} {record.method} {record.path} octets={record.octets}"
 
@@ -1305,6 +1372,9 @@ def SourceGate.wait (gate : SourceGate) : IO Unit :=
   gate.decided.atomicallyOnce gate.cv
     (pred := do pure (← get))
     (k := pure ())
+
+def SourceGate.isClosed (gate : SourceGate) : IO Bool :=
+  gate.decided.atomically do pure (!(← get))
 
 structure SourceCounters where
   openReaderCount : IO.Ref Nat
@@ -1731,6 +1801,220 @@ def checkSourceDroppedRow (lp : LeanIn.Runtime.Io.CarrierLoop)
       (some 307) observedBlocked
     pure (responseOk && hop2Ok && sourceOk && controlOk)
 
+/-- Row `early-response-await`: a streamed gated body source posts to the peer in mode
+`early-response-single`, whose response arrives at request HEADERS before any request DATA; the
+owner-thread `StreamHandle.await` returns the 200/`early-final` response while the source latch
+is still closed and the source was opened once, and the peer records zero nonempty DATA frames
+after the response once the latch is released. The in-run control in mode `early-response-full`
+reads the request to END_STREAM and answers 200/`full-final`, binding the full request body and the
+peer's DATA counter to the pieces the source delivered. -/
+def checkEarlyResponseAwaitRow (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Bool := do
+  let label := "early-response-await"
+  let pieces : Array ByteArray :=
+    #["first-early-piece".toUTF8, "second-early-piece".toUTF8]
+  let expectedFullBody := pieces.foldl (fun acc piece => acc ++ piece) ByteArray.empty
+  let config : Config := { clientKind := .pinned }
+  let singleOk ← withTrackedPeer executable "early-response-single" (label ++ " single") 1
+      fun peer => do
+    let port := peer.ports.toList.headD 0
+    let gate ← SourceGate.new
+    let (source, counters) ← countedBodySource (some gate) pieces
+    let request : Request := {
+      method := .post, url := routeUrl port "/early", bodySource := some source }
+    let controls ← freshControls executor
+    match ← TransportLeanin.H2.Outbound.connect config executor lp (pure controls)
+        (peerAddress port) with
+    | .error error => do
+        reportFailure (label ++ " single") s!"Outbound.connect returned {reprStr error}"
+        pure false
+    | .ok session => do
+        match ← TransportLeanin.H2.Outbound.Session.openStream session request with
+        | .error failure => do
+            let _ ← TransportLeanin.H2.Outbound.Session.close session
+            reportFailure (label ++ " single")
+              s!"Session.openStream returned {reprStr failure}"
+            pure false
+        | .ok handle => do
+            let outcome ← TransportLeanin.H2.Outbound.StreamHandle.await handle
+            let responseOk ← checkStreamResponse (label ++ " single") 200
+              "early-final".toUTF8 outcome
+            let latchClosed ← gate.isClosed
+            let latchOk ← checkThat
+              s!"{label} single: the source latch is still closed when await returns"
+              "the latch was already released when await returned" latchClosed
+            let openCount ← counters.openReaderCount.get
+            let openOk ← checkEq
+              s!"{label} single: the contract source openReader was called once when await returned"
+              1 openCount
+            gate.release
+            let note ← TransportLeanin.H2.Outbound.Session.close session
+            let closeOk ← checkThat s!"{label} single: Session.close returns none"
+              (match note with
+               | none => "the condition was false"
+               | some error => s!"expected none, got some {reprStr error}")
+              note.isNone
+            let events ← readEventsUntilDone (label ++ " single") peer 1
+            let early := earlyDataEvents events
+            let hop1 := early.filter fun record =>
+              record.connection == 1 && record.ordinal == 1
+            let dataOk ← match hop1.toList with
+              | [record] => do
+                  checkEq
+                    s!"{label} single: the peer recorded zero nonempty DATA frames after the response"
+                    0 record.postResponseDataFrames
+              | other => do
+                  reportFailure (label ++ " single: early DATA record")
+                    s!"expected exactly one EARLY record for connection 1 request 1; got {other.length}"
+                  pure false
+            pure (responseOk && latchOk && openOk && closeOk && dataOk)
+  let controlOk ← withTrackedPeer executable "early-response-full" (label ++ " control") 1
+      fun peer => do
+    let port := peer.ports.toList.headD 0
+    let (source, _counters) ← countedBodySource none pieces
+    let request : Request := {
+      method := .post, url := routeUrl port "/early-full", bodySource := some source }
+    let controls ← freshControls executor
+    match ← TransportLeanin.H2.Outbound.connect config executor lp (pure controls)
+        (peerAddress port) with
+    | .error error => do
+        reportFailure (label ++ " control") s!"Outbound.connect returned {reprStr error}"
+        pure false
+    | .ok session => do
+        match ← TransportLeanin.H2.Outbound.Session.openStream session request with
+        | .error failure => do
+            let _ ← TransportLeanin.H2.Outbound.Session.close session
+            reportFailure (label ++ " control")
+              s!"Session.openStream returned {reprStr failure}"
+            pure false
+        | .ok handle => do
+            let outcome ← TransportLeanin.H2.Outbound.StreamHandle.await handle
+            let responseOk ← checkStreamResponse (label ++ " control") 200
+              "full-final".toUTF8 outcome
+            let note ← TransportLeanin.H2.Outbound.Session.close session
+            let closeOk ← checkThat s!"{label} control: Session.close returns none"
+              (match note with
+               | none => "the condition was false"
+               | some error => s!"expected none, got some {reprStr error}")
+              note.isNone
+            let events ← readEventsUntilDone (label ++ " control") peer 1
+            let requestOk ← checkRequestExpectation events {
+              label := label ++ " control hop 1"
+              connection := 1
+              ordinal := 1
+              method := "POST"
+              path := "/early-full"
+              octets := some expectedFullBody.size
+              body := some expectedFullBody
+              contentLength := some (some (toString expectedFullBody.size)) }
+            let early := earlyDataEvents events
+            let hop1 := early.filter fun record =>
+              record.connection == 1 && record.ordinal == 1
+            let dataOk ← match hop1.toList with
+              | [record] => do
+                  let seenOk ← checkEq
+                    s!"{label} control: the peer's DATA counter recorded the request body DATA frames"
+                    pieces.size record.requestDataFrames
+                  let postOk ← checkEq
+                    s!"{label} control: the peer recorded zero nonempty DATA frames after the response"
+                    0 record.postResponseDataFrames
+                  pure (seenOk && postOk)
+              | other => do
+                  reportFailure (label ++ " control: early DATA record")
+                    s!"expected exactly one EARLY record for connection 1 request 1; got {other.length}"
+                  pure false
+            pure (responseOk && closeOk && requestOk && dataOk)
+  pure (singleOk && controlOk)
+
+/-- Row `redirect-early-response-route`: a streamed gated body source posts through
+`connectRedirecting` to a peer whose first request HEADERS receive an immediate 302 `Location:
+/early-final` before any DATA and whose second request is a bodiless GET of `/early-final` read to
+END_STREAM. The route returns 200/`early-final` while the source latch is still closed and the
+source was opened once; after release the peer records hop 1's HEAD (POST, no REQ) with zero
+nonempty DATA frames after the 302, hop 2's bodiless GET REQ without `content-length`, and the trace
+records `attempt(1)`, `redirect(.resolved /early-final)`, `attempt(1)` bound to their request URLs
+and responses. -/
+def checkRedirectEarlyResponseRow (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Bool := do
+  let label := "redirect-early-response-route"
+  let pieces : Array ByteArray :=
+    #["first-early-piece".toUTF8, "second-early-piece".toUTF8]
+  withTrackedPeer executable "redirect-early-response" label 1 fun peer => do
+    let port := peer.ports.toList.headD 0
+    let gate ← SourceGate.new
+    let (source, counters) ← countedBodySource (some gate) pieces
+    let initialUrl := routeUrl port "/early-source"
+    let finalUrl := routeUrl port "/early-final"
+    let request : Request := {
+      method := .post, url := initialUrl, bodySource := some source }
+    let (trace, outcome) ← redirectRoute lp executor port {} request
+    let responseOk ← checkRouteResponse label 200 "early-final".toUTF8 outcome
+    let latchClosed ← gate.isClosed
+    let latchOk ← checkThat
+      s!"{label}: the source latch is still closed when the route returns"
+      "the latch was already released when the route returned" latchClosed
+    let openCount ← counters.openReaderCount.get
+    let openOk ← checkEq
+      s!"{label}: the contract source openReader was called once by the time the route returns"
+      1 openCount
+    gate.release
+    let events ← readEventsUntilDone label peer 1
+    let heads := headEvents events
+    let head11 := heads.filter fun head =>
+      head.connection == 1 && head.ordinal == 1 && head.method == "POST"
+        && head.path == "/early-source"
+    let headOk ← checkEq s!"{label}: peer printed HEAD 1 1 POST /early-source"
+      1 head11.size
+    let requests := requestEvents events
+    let req11 := requests.filter fun record =>
+      record.connection == 1 && record.ordinal == 1
+    let req11Ok ← checkEq s!"{label}: peer printed no REQ 1 1 (early-response shape)"
+      0 req11.size
+    let hop2Ok ← checkRequestExpectation events {
+      label := label ++ " hop 2"
+      connection := 1
+      ordinal := 2
+      method := "GET"
+      path := "/early-final"
+      octets := some 0
+      body := some ByteArray.empty
+      contentLength := some none }
+    let early := earlyDataEvents events
+    let hop1Early := early.filter fun record =>
+      record.connection == 1 && record.ordinal == 1
+    let dataOk ← match hop1Early.toList with
+      | [record] => do
+          checkEq
+            s!"{label}: the peer recorded zero nonempty DATA frames after the 302 on hop 1"
+            0 record.postResponseDataFrames
+      | other => do
+          reportFailure (label ++ ": early DATA record")
+            s!"expected exactly one EARLY record for connection 1 request 1; got {other.length}"
+          pure false
+    let traceOk ← match trace.toList with
+      | [.attempt req1 n1 (.ok resp1),
+         .redirect rreq rresp loc (.resolved dest (.follow next)),
+         .attempt req2 n2 (.ok resp2)] => do
+          let e1 ← checkAttemptEvent s!"{label}: trace event 1" req1 n1 initialUrl
+          let s1 ← checkEq s!"{label}: trace event 1 response status is 302"
+            302 resp1.status.code
+          let r1 ← checkResolvedRedirect s!"{label}: trace event 2" rreq rresp loc dest
+            initialUrl "/early-final" finalUrl
+          let nextOk ← checkEq
+            s!"{label}: trace event 2 follow request URL is {finalUrl.render}"
+            finalUrl next.request.url
+          let e2 ← checkAttemptEvent s!"{label}: trace event 3" req2 n2 finalUrl
+          let s2 ← checkEq s!"{label}: trace event 3 response status is 200"
+            200 resp2.status.code
+          let b2 ← checkEqBytes s!"{label}: trace event 3 response body is early-final"
+            "early-final".toUTF8 resp2.body
+          pure (e1 && s1 && r1 && nextOk && e2 && s2 && b2)
+      | _ => do
+          reportFailure label
+            s!"expected attempt(1), redirect(.resolved /early-final), attempt(1); got {describeTrace trace}"
+          pure false
+    pure (responseOk && latchOk && openOk && headOk && req11Ok && hop2Ok && dataOk && traceOk)
+
 def run (args : List String) : IO UInt32 := do
   let executable? ←
     match args with
@@ -1777,10 +2061,14 @@ def run (args : List String) : IO UInt32 := do
           checkSourceBlockedRow lp e executable blockedStatus
         let sourceDroppedOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
           checkSourceDroppedRow lp e executable blockedStatus
+        let earlyAwaitOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
+          checkEarlyResponseAwaitRow lp e executable
+        let redirectEarlyOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
+          checkRedirectEarlyResponseRow lp e executable
         let ok := chainOk && capOk && asIsOk && unrepresentableOk && controlOk
           && crossOk && originOk && schemeOk && offOwnerOk
           && credentialsOk && replayBufferedOk && sourceReplayOk && sourceBlockedOk
-          && sourceDroppedOk
+          && sourceDroppedOk && earlyAwaitOk && redirectEarlyOk
         LeanIn.Runtime.Io.stop
         IO.println (if ok then
           "PASS transport-leanin-connect-redirect-contract: all cases passed"
