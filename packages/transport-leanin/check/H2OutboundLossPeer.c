@@ -18,6 +18,9 @@
                  connection close sends RST instead of FIN
     loss-stall   read the client preface and SETTINGS, send server SETTINGS, read one request
                  HEADERS, then hold the connection open sending nothing until the client closes
+    reset-scoping  read the client preface, SETTINGS and two request HEADERS, then send
+                 RST_STREAM with INTERNAL_ERROR (2) on the first-arrived stream while the
+                 second-arrived stream receives a complete 200 response with body `ok`, then drain
 */
 
 #define _GNU_SOURCE
@@ -40,6 +43,7 @@
 enum {
   FRAME_DATA = 0x0,
   FRAME_HEADERS = 0x1,
+  FRAME_RST_STREAM = 0x3,
   FRAME_SETTINGS = 0x4,
   FRAME_GOAWAY = 0x7
 };
@@ -164,8 +168,8 @@ static int append_frame(unsigned char *out, size_t *used, unsigned type, unsigne
   return 0;
 }
 
-/* Issue one send() for the whole buffer, so the GOAWAY frame leaves as a single contiguous
- * write. */
+/* Issue one send() for the whole buffer, so the peer's response frames leave as a single
+ * contiguous write. */
 static int send_once(int fd, const unsigned char *data, size_t length) {
   for (;;) {
     ssize_t sent = send(fd, data, length, MSG_NOSIGNAL);
@@ -217,7 +221,8 @@ static int serve_mode(int fd, const char *mode) {
   int eof = strcmp(mode, "loss-eof") == 0;
   int abrupt = strcmp(mode, "loss-abrupt") == 0;
   int stall = strcmp(mode, "loss-stall") == 0;
-  if (!goaway && !eof && !abrupt && !stall)
+  int reset_scoping = strcmp(mode, "reset-scoping") == 0;
+  if (!goaway && !eof && !abrupt && !stall && !reset_scoping)
     return -1;
 
   if (read_client_hello(fd) != 0)
@@ -234,6 +239,29 @@ static int serve_mode(int fd, const char *mode) {
   }
   if (read_request_ids(fd, ids, 2) != 0)
     return -1;
+
+  if (reset_scoping) {
+    /* The four-octet RST_STREAM payload is the error code: 2 = INTERNAL_ERROR. The first-arrived
+     * stream is reset while the second-arrived stream receives its own 200/`ok` response. */
+    static const unsigned char reset_error[] = {0x00, 0x00, 0x00, 0x02};
+    static const unsigned char head_ok[] = {0x88};
+    static const unsigned char body_ok[] = "ok";
+    unsigned char frames[64];
+    size_t used = 0;
+    if (append_frame(frames, &used, FRAME_RST_STREAM, 0, ids[0],
+                     reset_error, sizeof reset_error) != 0)
+      return -1;
+    if (append_frame(frames, &used, FRAME_HEADERS, FLAG_END_HEADERS, ids[1],
+                     head_ok, sizeof head_ok) != 0)
+      return -1;
+    if (append_frame(frames, &used, FRAME_DATA, FLAG_END_STREAM, ids[1],
+                     body_ok, sizeof body_ok - 1) != 0)
+      return -1;
+    if (send_once(fd, frames, used) != 0)
+      return -1;
+    drain(fd);
+    return 0;
+  }
 
   if (goaway) {
     if (send_goaway(fd) != 0)
