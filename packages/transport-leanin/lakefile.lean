@@ -144,6 +144,18 @@ lean_exe «transport-leanin-h2-outbound-loss-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv"]
 
+/-- The pinned HTTP/2 outbound reset-scoping behavior contract: against the package-local loss
+loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in mode
+`reset-scoping`, the first-arrived stream's handle reports the typed
+`StreamFailure.transport`/`Error.receiveFailed` refusal rendered for `ProtocolError.reset 2`,
+the sibling stream on the same session completes with its own 200/`ok` parsed response, and
+`Session.close` returns `none`. Its root module arrives with the check source; the executable
+links only the libuv archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-reset-scoping-contract» where
+  root := `H2OutboundResetScopingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
+
 /-- The pinned HTTP/2 outbound credit-bounded behavior contract: a streamed 70,000-octet upload
 and a bodyless sibling under a zero initial stream window validated frame by frame by the shared
 loopback peer in mode `zero-window-upload`, the same buffered upload as a guard, a streamed source
