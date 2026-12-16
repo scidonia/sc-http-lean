@@ -192,3 +192,16 @@ lean_exe «transport-leanin-h2-outbound-credit-contract» where
   root := `H2OutboundCreditContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 outbound profile-routing behavior contract: against the package-local
+profile loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in
+mode `profile-routing`, two subscription streams opened before either is awaited deliver each
+pushed response DATA payload to its own subscription's callback in wire order with no
+cross-subscription contamination, both off the owner thread, each `await` reporting its own
+assembled response while the peer validates the stream wiring on the wire. Its root module
+arrives with the check source; the executable links only the libuv archive LeanIn's carrier
+wraps. -/
+lean_exe «transport-leanin-h2-outbound-profile-routing-contract» where
+  root := `H2OutboundProfileRoutingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
