@@ -286,11 +286,15 @@ to cap the connect timeout by the remaining absolute budget: the pinned route ca
 live-clock connect at whole-millisecond resolution, while an injected clock does not interrupt an
 in-flight TCP/DNS connect. The unpinned route caps `LeanIn.Net.Tcp.connectHostWithClock`'s budget
 the same way and measures it on the caller's clock, so an injected clock decides the whole connect
-budget. A post-connect clock check runs only after a successful connection. The end-to-end DNS-inclusive
-timing and fallback across addresses have not been verified. Neither a plain request write nor the
-transport write of TLS ciphertext is preempted at the instant. A TLS request write can still need
-more protocol input; that carrier read uses the caller's `Controls`, so a stop or expired bound
-can end it while the write is in progress.
+budget. A post-connect clock check runs only after a successful connection. The contracts in
+`check/contracts/ConnectBudgetContract.lean` pin, through `Config.resolver`, that the pinned HTTP/2
+and ordinary HTTP/1.1 connects fail at the absolute DNS-inclusive budget on an injected clock, and
+that the default pinned HTTP/1.1 connect tries the resolver's addresses in order with failover to
+a serving second address; per-address budget accounting is out of scope here and belongs to
+LeanIn's PHC scenario. Neither a plain request write nor the transport write of TLS ciphertext is
+preempted at the instant. A TLS request write can still need more protocol input; that carrier
+read uses the caller's `Controls`, so a stop or expired bound can end it while the write is in
+progress.
 
 During response pumping, these signals pass through `ReadSignal.toEngineInput` as engine `.cancel`
 or `.deadline`. During the TLS handshake or a TLS write's protocol-input read, the same signal is
