@@ -10,7 +10,11 @@
   Modes: `h1-serve` drives `HttpServerLeanin.serve`, `h1-shared` drives `serveShared` on the
   caller-owned loop with a `ServerContext`, `h1-dispatched-1` and `h1-dispatched-n` drive
   `serveDispatched`'s inline selection on one and N carriers (`N = 4` by default, `--workers`
-  overrides it), and `h2-serve` drives the h2c `serveH2` route. Every mode binds `127.0.0.1` on an
+  overrides it), `h1-dispatched-mailbox` drives `serveDispatched`'s mailbox selection on one
+  carrier through a `RequestMailbox` whose defaults are one mailbox of capacity 64, `h2-serve`
+  drives the h2c `serveH2` route with its default mailbox dispatch on N carriers (`N = 1` by
+  default, `--workers` overrides it), and `h2-inline` drives `serveH2`'s inline dispatch selection
+  on one carrier. Every mode binds `127.0.0.1` on an
   ephemeral port, announces `PORT <n>` on stdout before serving, and answers every request with
   status 200, a fixed 200-byte body, an explicit `Content-Length` naming that body, and the route's
   keep-alive reuse policy.
@@ -96,6 +100,15 @@ def pinnedHandler : PinnedHandler HandlerContext :=
 def dispatchHandler : DispatchHandler HandlerContext :=
   fun context _request => pure context.response
 
+/-- The dispatched-route mailbox handler: ignores the buffered request and answers the fixed
+response. -/
+def mailboxHandler : MailboxHandler HandlerContext :=
+  fun context _request => pure context.response
+
+/-- Report one mailbox handler failure as a single stderr line. -/
+def mailboxFailureLine (error : IO.Error) : IO Unit :=
+  IO.eprintln s!"bench-serving mailbox handler failure: {error}"
+
 /-- The HTTP/2 route handler: ignores the request and answers the fixed response. -/
 def h2Handler : H2Handler HandlerContext :=
   fun context _request => pure context.response
@@ -122,7 +135,9 @@ inductive Mode where
   | h1Shared
   | h1Dispatched1
   | h1DispatchedN
+  | h1DispatchedMailbox
   | h2Serve
+  | h2Inline
 deriving BEq, Repr
 
 def Mode.name : Mode → String
@@ -130,28 +145,40 @@ def Mode.name : Mode → String
   | .h1Shared => "h1-shared"
   | .h1Dispatched1 => "h1-dispatched-1"
   | .h1DispatchedN => "h1-dispatched-n"
+  | .h1DispatchedMailbox => "h1-dispatched-mailbox"
   | .h2Serve => "h2-serve"
+  | .h2Inline => "h2-inline"
 
 def parseMode? : String → Option Mode
   | "h1-serve" => some .h1Serve
   | "h1-shared" => some .h1Shared
   | "h1-dispatched-1" => some .h1Dispatched1
   | "h1-dispatched-n" => some .h1DispatchedN
+  | "h1-dispatched-mailbox" => some .h1DispatchedMailbox
   | "h2-serve" => some .h2Serve
+  | "h2-inline" => some .h2Inline
   | _ => none
 
 /-- The default carrier count of the `h1-dispatched-n` arm. -/
 def defaultDispatchedWorkers : Nat := 4
 
-/-- The parsed command-line options: the required mode, the N-arm carrier count, and the optional
-accept bound mapping to the routes' `count?`. -/
+/-- The default carrier count of the `h2-serve` arm. -/
+def defaultH2Workers : Nat := 1
+
+/-- The parsed command-line options: the required mode, the optional carrier count (defaulting per
+mode), and the optional accept bound mapping to the routes' `count?`. -/
 structure Options where
   mode : Mode
-  workers : Nat := defaultDispatchedWorkers
+  workers : Option Nat := none
   count? : Option Nat := none
 
+/-- The carrier count for a mode whose default is `default`: `--workers` when given, otherwise
+`default`. -/
+def Options.workersOrDefault (options : Options) (default : Nat) : Nat :=
+  options.workers.getD default
+
 def usage : String :=
-  "usage: bench-serving --mode <h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h2-serve> [--workers N] [--count N]"
+  "usage: bench-serving --mode <h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline> [--workers N] [--count N]"
 
 private def parseNatural (flag value : String) : IO Nat := do
   match value.toNat? with
@@ -160,7 +187,7 @@ private def parseNatural (flag value : String) : IO Nat := do
       throw (IO.userError
         s!"{flag} expects a natural number, got {reprStr value}")
 
-private def parseArgsAux (args : List String) (mode? : Option Mode) (workers : Nat)
+private def parseArgsAux (args : List String) (mode? : Option Mode) (workers : Option Nat)
     (count? : Option Nat) : IO Options := do
   match args with
   | [] =>
@@ -176,7 +203,7 @@ private def parseArgsAux (args : List String) (mode? : Option Mode) (workers : N
             s!"unknown mode {reprStr value}\n{usage}")
   | "--workers" :: value :: rest => do
       let n ← parseNatural "--workers" value
-      parseArgsAux rest mode? n count?
+      parseArgsAux rest mode? (some n) count?
   | "--count" :: value :: rest => do
       let n ← parseNatural "--count" value
       parseArgsAux rest mode? workers (some n)
@@ -185,7 +212,7 @@ private def parseArgsAux (args : List String) (mode? : Option Mode) (workers : N
         s!"missing value or unexpected argument {reprStr arg}\n{usage}")
 
 def parseArgs (args : List String) : IO Options :=
-  parseArgsAux args none defaultDispatchedWorkers none
+  parseArgsAux args none none none
 
 /-! ## Shutdown on stdin EOF -/
 
@@ -334,15 +361,31 @@ def runH1Dispatched (p : Nat) (options : Options) (context : HandlerContext) (sh
   shutdown.stopExecutorOnce
   pure outcome
 
-/-- The h2c `serveH2` route on one carrier. -/
-def runH2Serve (options : Options) (context : HandlerContext) (shutdown : Shutdown)
+/-- The pinned `serveDispatched` route with the mailbox selection on one carrier, using the
+`RequestMailbox` defaults: one bounded mailbox of capacity 64. -/
+def runH1DispatchedMailbox (options : Options) (context : HandlerContext) (shutdown : Shutdown)
     (watchStdin : Bool) : IO (Except IO.Error Unit) := do
   let p := 1
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
   shutdown.registerExecutor executor.stop true
+  let mailbox ←
+    RequestMailbox.new HandlerContext executor mailboxHandler mailboxFailureLine
+  let selection : DispatchSelection HandlerContext := .mailbox mailbox
+  let (_carriers, outcome) ←
+    HttpServerLeanin.serveDispatched executor context p (LeanIn.Runtime.loopback 0) selection
+      (options := {}) (count? := options.count?)
+      (announce := announcePort shutdown watchStdin)
+  shutdown.stopExecutorOnce
+  pure outcome
+
+/-- The h2c `serveH2` route on `p` carriers with the given dispatch selection. -/
+def runH2Serve (p : Nat) (dispatch : H2Dispatch) (options : Options) (context : HandlerContext)
+    (shutdown : Shutdown) (watchStdin : Bool) : IO (Except IO.Error Unit) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
+  shutdown.registerExecutor executor.stop true
   let (_carriers, outcome) ←
     HttpServerLeanin.serveH2 executor context p (LeanIn.Runtime.loopback 0) h2Handler
-      h2FailureLine (options := {}) (count? := options.count?)
+      h2FailureLine (options := { dispatch := dispatch }) (count? := options.count?)
       (announce := announcePort shutdown watchStdin)
   shutdown.stopExecutorOnce
   pure outcome
@@ -360,8 +403,14 @@ def runMode (options : Options) : IO UInt32 := do
     | .h1Serve => runH1Serve options context shutdown watchStdin
     | .h1Shared => runH1Shared options response shutdown watchStdin
     | .h1Dispatched1 => runH1Dispatched 1 options context shutdown watchStdin
-    | .h1DispatchedN => runH1Dispatched options.workers options context shutdown watchStdin
-    | .h2Serve => runH2Serve options context shutdown watchStdin
+    | .h1DispatchedN =>
+        runH1Dispatched (options.workersOrDefault defaultDispatchedWorkers) options context
+          shutdown watchStdin
+    | .h1DispatchedMailbox => runH1DispatchedMailbox options context shutdown watchStdin
+    | .h2Serve =>
+        runH2Serve (options.workersOrDefault defaultH2Workers) .mailbox options context shutdown
+          watchStdin
+    | .h2Inline => runH2Serve 1 .inline options context shutdown watchStdin
   shutdown.stopExecutorOnce
   shutdown.awaitMonitor
   shutdown.stopRuntimeOnce
