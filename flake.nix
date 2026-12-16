@@ -110,6 +110,9 @@
               pkgs.nginx
               pkgs.websocat
               pythonWithWebsockets
+              pkgs.nodejs
+              pkgs.cargo
+              pkgs.rustc
               config.treefmt.build.wrapper
             ];
 
