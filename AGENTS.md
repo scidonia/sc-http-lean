@@ -424,16 +424,20 @@ Run every command through the flake from the repository root.
   a non-owner OS thread), and closes with `Outbound.Session.close`, while the route serves the
   scenario on its own executor. The only doubles are scripted handlers, a check-owned handler
   register recording each request's path and stream identifier, and an in-process one-shot gate
-  (mutex and condvar); no external network, peer process, model, clock, or fixture file is
-  involved. The check executable runs under an outer `timeout`. The gated-consumer scenario opens
-  stream A (`GET /parked`) and sibling stream C (`GET /released`) on one connection before
-  awaiting either and starts a non-owner thread T_A held by the gate before calling A's await; the
-  owner awaits C and pins C's scripted status, headers, body octets, and version major 2 on C's
-  own handle while the gate still holds T_A — the parked consumer's await does not occupy the
-  connection lane while the server completes the sibling — then releases the gate and T_A's await
-  on A returns A's own scripted status, headers, body octets, and version major 2 on A's own
-  handle; the handler register records both request paths as started and completed with distinct
-  peer stream identifiers 1 and 3 in some assignment, and `Session.close` returns none. The
+  shared between the check and the scripted `/parked` handler; no external network, peer process,
+  model, clock, or fixture file is involved. The check executable runs under an outer `timeout`.
+  The gated-consumer scenario opens stream A (`GET /parked`) and sibling stream C
+  (`GET /released`) on one connection before awaiting either; the route's scripted `/parked`
+  handler parks on the in-process gate before returning A's response, so the non-owner thread
+  T_A's await on A is outstanding with no response yet in existence; the owner pins C's scripted
+  status, headers, body octets, and version major 2 on C's own handle while the gate is still
+  closed and T_A's await is still unresolved — an outstanding parked client-side await does not
+  occupy the connection lane while the server completes the sibling — then releases the gate,
+  awaits A's own handle from the owner thread (driving the carrier loop that wakes T_A), and
+  T_A's await on A returns A's own scripted status, headers, body octets, and version major 2 on
+  A's own handle; the handler register records both request paths as started and completed with
+  distinct peer stream identifiers 1 and 3 in some assignment, and `Session.close` returns none.
+  The
   outbound seam contract must run after the server-contracts block below has built the `H2`
   contract modules: the route-checks block's import-closure check resolves every registered check
   module, including this seam module, so the block that builds the h2 server-contract modules
