@@ -67,9 +67,10 @@ granted credit while the peer validates every DATA frame's stream, octets, credi
 END_STREAM, a failing `bodySource` ends its stream typed `refused`, and a refused post-close open
 pulls no source), the reset-scoping contract
 (`transport-leanin-h2-outbound-reset-scoping-contract`: a peer `RST_STREAM` with INTERNAL_ERROR (2)
-on one of two active streams fails that stream's own handle typed `StreamFailure.transport`
-carrying the refusal rendered for `ProtocolError.reset 2` while the sibling completes with its own
-200/`ok` response and `Session.close` reports clean), the stream-signals contract
+on the first-arrived of two active streams fails that stream's own handle typed
+`StreamFailure.transport` carrying the refusal rendered for `ProtocolError.reset 2` while the
+sibling completes with its own 200/`ok` response and `Session.close` reports clean), the
+stream-signals contract
 (`transport-leanin-h2-outbound-stream-signals-contract`: a deadline row and a cancel row each
 deliver the signal on one stream's handle, observe `StreamFailure.deadline` or
 `StreamFailure.cancelled` on that handle, confirm a second signal on the settled handle returns
@@ -349,6 +350,7 @@ The package's checks stay here; the repository conformance suite does not collec
 
 ## Scope
 
-The HTTP/1.1 exchange runs one request per connection. The pinned HTTP/2 session route above is
-the HTTP/2 story; HPACK details, gRPC, proxy CONNECT, cookie jars, and compression negotiation
-are out of scope. `Accept-Encoding` is not sent and no decoding is performed.
+The HTTP/1.1 exchange runs one request per connection. The pinned HTTP/2 session route and the
+outbound dispatcher route above are the HTTP/2 story; HPACK details, gRPC, proxy CONNECT, cookie
+jars, and compression negotiation are out of scope. `Accept-Encoding` is not sent and no decoding
+is performed.
