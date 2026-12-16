@@ -437,12 +437,12 @@ private inductive HostResolution where
   /-- The connect's total budget expired before the lookup answered. -/
   | expired
 
-/-- Resolve the host once through the default resolver. The lookup runs under this computation's
-own cancellation token, so the connect's budget can withdraw it, and the completion is delivered
-on the route the connect's carrier owns. -/
-private def resolveHostStep (host : String) (port : UInt16) :
+/-- Resolve the host once through the configured resolver (`Config.resolver`). The lookup runs
+under this computation's own cancellation token, so the connect's budget can withdraw it, and the
+completion is delivered on the route the connect's carrier owns. -/
+private def resolveHostStep (resolver : LeanIn.Net.Resolver) (host : String) (port : UInt16) :
     LeanIn.Task.Async HostResolution := do
-  match ← LeanIn.Net.Resolver.default.resolve host port.toNat with
+  match ← resolver.resolve host port.toNat with
   | .ok records => pure (.addresses (records.map fun record => record.address))
   | .error (.failed message) => pure (.failed message)
   | .error (.local message) => pure (.local message)
@@ -562,25 +562,26 @@ private def ownerMatches (stored running : Option OwnerIdentity) : Bool :=
 
 /-- Connect to the URL's authority on a `PinnedClient`, preserving the established host connect.
 
-The lookup runs once through the default resolver and is raced against one live total-budget timer
-started before it; a lookup the budget cancels is a deadline, not a caller cancellation. A raw
-`IO.Error` from either racer settles as that child's value, so the race cancels the loser and the
-error is rethrown from this computation's step instead of escaping the worker that ran the child.
+The lookup runs once through the configured resolver (`Config.resolver`) and is raced against one
+live total-budget timer started before it; a lookup the budget cancels is a deadline, not a caller
+cancellation. A raw `IO.Error` from either racer settles as that child's value, so the race cancels
+the loser and the error is rethrown from this computation's step instead of escaping the worker
+that ran the child.
 The resolved addresses are then tried in resolver order, each with what is left of that same budget,
 and the address's own connect timer is the pinned connect's: a per-attempt expiry is a deadline,
 a refused attempt moves to the next address, and the last failure is what is reported when none
-connects. That budget and the resolver-order attempts are the adapter's intended implementation
-policy. The end-to-end outcome, including DNS-inclusive timing and fallback across addresses, has
-not been verified. The handle's owner is the carrier step that ran this connect, so every later
-read, write and close must come back to that same owner. -/
-private def connectPinnedHost (host : String) (port : UInt16)
+connects. The connect-order contracts pin that this route resolves through `Config.resolver` and
+tries the returned addresses in resolver order with failover to a serving address. Per-address
+budget accounting is LeanIn's PHC scenario. The handle's owner is the carrier step that ran this
+connect, so every later read, write and close must come back to that same owner. -/
+private def connectPinnedHost (resolver : LeanIn.Net.Resolver) (host : String) (port : UInt16)
     (timeout : Std.Time.Millisecond.Offset) :
     LeanIn.Task.EAsync LeanIn.Net.Error (LeanIn.Net.Tcp.PinnedClient × Option OwnerIdentity) := do
   let hooks ← liftNetIO LeanIn.Runtime.Hooks.new
   let started ← liftNetIO IO.monoNanosNow
   let requested := budgetMilliseconds timeout
   let total := requested * 1000000
-  let lookup := resolveHostStep host port
+  let lookup := resolveHostStep resolver host port
   let limit : LeanIn.Task.Async HostResolution := do
     let _ ← (LeanIn.Runtime.Clock.live hooks).sleep
       (Std.Time.Millisecond.Offset.ofNat requested)
@@ -618,14 +619,15 @@ private def connectPinnedHost (host : String) (port : UInt16)
 
 /-- Connect the URL's authority under the configured connect timeout, further bounded by the time
 left before the caller's absolute exchange deadline. The connect is not raced against the caller's
-stop token or read bound. It resolves once through the default resolver and tries the returned
-addresses in the resolver's order under one live total budget measured from before the lookup; the
-lookup's own race retires that budget's timer when it settles, so a caller-owned carrier loop
-carries no live wheel entry into a later harness-clock arm. A deadline already reached refuses
-the connect before it starts, and is checked once more after the carrier is open because the
-connect itself cannot be preempted. That arrangement is the adapter's intended implementation
-policy. The end-to-end outcome, including DNS-inclusive timing and fallback across addresses, has
-not been verified. -/
+stop token or read bound. It resolves once through the configured resolver (`Config.resolver`) and
+tries the returned addresses in the resolver's order under one live total budget measured from
+before the lookup; the lookup's own race retires that budget's timer when it settles, so a
+caller-owned carrier loop carries no live wheel entry into a later harness-clock arm. A deadline
+already reached refuses the connect before it starts, and is checked once more after the carrier
+is open because the connect itself cannot be preempted. That arrangement is the adapter's intended
+implementation policy. The connect-order contracts pin that this route resolves through
+`Config.resolver` and tries the returned addresses in resolver order with failover to a serving
+address. Per-address budget accounting is LeanIn's PHC scenario. -/
 private def connectClient (config : Config) (url : Url) (port : UInt16)
     (controls : Controls) : EA (LeanIn.Net.Tcp.PinnedClient × Option OwnerIdentity) := do
   match ← deadlineState controls with
@@ -636,7 +638,7 @@ private def connectClient (config : Config) (url : Url) (port : UInt16)
         | .absent => config.connectTimeout
         | .pending milliseconds => boundedTimeout config.connectTimeout milliseconds
         | .reached => config.connectTimeout -- refused by the branch above
-      match ← captureNet (connectPinnedHost url.host port timeout) with
+      match ← captureNet (connectPinnedHost config.resolver url.host port timeout) with
       | .error error => throw (netFailure "connect" error)
       | .ok (client, owner) =>
           match ← deadlineState controls with
@@ -668,7 +670,8 @@ private def connectClientUnpinned (config : Config) (url : Url) (port : UInt16)
         | .pending milliseconds => boundedTimeout config.connectTimeout milliseconds
         | .reached => config.connectTimeout -- refused by the branch above
       match ← captureNet
-          (LeanIn.Net.Tcp.connectHostWithClock url.host port controls.clock timeout) with
+          (LeanIn.Net.Tcp.connectHostWithClock url.host port controls.clock timeout
+            config.resolver) with
       | .error error => throw (netFailure "connect" error)
       | .ok client =>
           match ← deadlineState controls with

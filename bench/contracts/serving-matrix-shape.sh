@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Contract: the serving matrix driver runs every arm — ours and the anchors —
+# in alternating rounds and reports keyed structure only.
+#
+# Actor: a caller running the matrix driver from the repository root with small
+# honest parameters; the driver itself starts bench-serving, the anchor servers,
+# and h2load.
+# Boundary: the driver's stdout (meta and matrix lines), its exit status, and
+# the raw per-(arm, round) files it writes. Nothing inside the routes, the
+# anchors, the runtime, or the harness is reached.
+# Outcome: the driver exits 0 within a bounded wait and prints the keyed meta
+# lines (timestamp, h2load_version, git_head, uname, caveat, and the five
+# anchor-toolchain versions) plus exactly one summary line per (arm, round) of
+# the nine declared arms and round count, arms appearing in the declared order
+# within each round, each line matching `matrix <round> <arm> url_port=<digits>
+# req_s=<number> p50=<number+unit> p99=<number+unit>`, and a non-empty raw file
+# per (arm, round). Figure values are deliberately never asserted.
+# Run from the repository root.
+set -u
+
+fail=0
+rounds=2
+nrequests=200
+out_dir="$(mktemp -d "${TMPDIR:-/tmp}/bench-matrix-out.XXXXXX")"
+driver_log="$(mktemp "${TMPDIR:-/tmp}/bench-matrix-log.XXXXXX")"
+trap 'rm -rf "$out_dir" "$driver_log"' EXIT
+
+is_number() {
+  [[ $1 =~ ^[0-9]+(\.[0-9]+)?$ ]]
+}
+
+is_latency() {
+  [[ $1 =~ ^[0-9]+(\.[0-9]+)?(ns|us|ms|s)$ ]]
+}
+
+declare -A meta_seen=()
+declare -A cell_seen=()
+declare -A round_order=()
+
+# The pattern is a fixed program constant, not an expression of this shell.
+# shellcheck disable=SC2016
+matrix_line_re='^matrix ([1-9][0-9]*) (h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h2-serve|node-h1|node-h2|hyper-h1|hyper-h2) url_port=([0-9]+) req_s=([^ ]+) p50=([^ ]+) p99=([^ ]+)$'
+
+rc=0
+timeout --kill-after=10s 180s \
+  nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh \
+  --rounds "$rounds" --nrequests "$nrequests" --out "$out_dir" \
+  >"$driver_log" || rc=$?
+if [ "$rc" -ne 0 ]; then
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    printf 'FAIL driver: timed out within the 180s bound\n' >&2
+  else
+    printf 'FAIL driver: exited %d within the 180s bound\n' "$rc" >&2
+  fi
+  exit 1
+fi
+printf 'PASS driver: exit 0 within the bound\n'
+
+# Phase: meta lines, keyed — each required key exactly once with a non-empty
+# value; the caveat binds the steering's workstation-baseline requirement.
+while IFS= read -r line; do
+  case "$line" in
+  "matrix-meta "*)
+    key="${line#matrix-meta }"
+    key="${key%%=*}"
+    if [ -n "$key" ]; then
+      meta_seen[$key]=$((${meta_seen[$key]:-0} + 1))
+    fi
+    ;;
+  esac
+done <"$driver_log"
+for key in timestamp h2load_version git_head uname caveat \
+  node_version cargo_version rustc_version hyper_version tokio_version; do
+  if [ "${meta_seen[$key]:-0}" -ne 1 ]; then
+    printf 'FAIL meta: key %s present %s times, expected exactly 1\n' \
+      "$key" "${meta_seen[$key]:-0}" >&2
+    fail=1
+  fi
+done
+for key in node_version cargo_version rustc_version hyper_version tokio_version; do
+  if ! grep -q "^matrix-meta $key=.." "$driver_log"; then
+    printf 'FAIL meta: key %s has an empty value\n' "$key" >&2
+    fail=1
+  fi
+done
+if ! grep -q '^matrix-meta caveat=.*workstation development-loop baselines.*reference gcloud instance$' "$driver_log"; then
+  printf 'FAIL meta: caveat line does not carry the workstation-baseline requirement\n' >&2
+  fail=1
+fi
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS meta: required keys exactly once with values, caveat present\n'
+fi
+
+# Phase: matrix summary lines — shape, binding, per-round declared order.
+matrix_count=0
+while IFS= read -r line; do
+  if [[ $line =~ ${matrix_line_re} ]]; then
+    rnd="${BASH_REMATCH[1]}"
+    arm="${BASH_REMATCH[2]}"
+    req_s="${BASH_REMATCH[4]}"
+    p50="${BASH_REMATCH[5]}"
+    p99="${BASH_REMATCH[6]}"
+    if ! is_number "$req_s" || ! is_latency "$p50" || ! is_latency "$p99"; then
+      printf 'FAIL matrix: malformed values in %s\n' "$line" >&2
+      fail=1
+      continue
+    fi
+    matrix_count=$((matrix_count + 1))
+    cell_seen["$rnd:$arm"]=$((${cell_seen["$rnd:$arm"]:-0} + 1))
+    round_order[$rnd]="${round_order[$rnd]:-} $arm"
+  elif [ "${line#matrix }" != "$line" ]; then
+    printf 'FAIL matrix: malformed summary line %s\n' "$line" >&2
+    fail=1
+  fi
+done <"$driver_log"
+if [ "$matrix_count" -ne 18 ]; then
+  printf 'FAIL matrix: %d summary lines, expected exactly 18 (9 arms x 2 rounds)\n' "$matrix_count" >&2
+  fail=1
+fi
+expected_order=" h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h2-serve node-h2 hyper-h2"
+for rnd in 1 2; do
+  if [ "${round_order[$rnd]:-}" != "$expected_order" ]; then
+    printf 'FAIL matrix: round %s arm order %s, expected%s\n' \
+      "$rnd" "${round_order[$rnd]:-<none>}" "$expected_order" >&2
+    fail=1
+  fi
+done
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS matrix: 18 lines, declared order both rounds, shapes bound\n'
+fi
+
+# Phase: raw files — one non-empty file per (arm, round).
+for arm in h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h2-serve node-h2 hyper-h2; do
+  for rnd in 1 2; do
+    if [ "${cell_seen["$rnd:$arm"]:-0}" -ne 1 ]; then
+      printf 'FAIL cells: (round %s, arm %s) seen %s times, expected exactly 1\n' \
+        "$rnd" "$arm" "${cell_seen["$rnd:$arm"]:-0}" >&2
+      fail=1
+    fi
+    if ! [ -s "$out_dir/$arm-r$rnd.txt" ]; then
+      printf 'FAIL raw: %s missing or empty\n' "$out_dir/$arm-r$rnd.txt" >&2
+      fail=1
+    fi
+  done
+done
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS raw: 18 non-empty files under the scenario out dir\n'
+fi
+
+exit "$fail"
