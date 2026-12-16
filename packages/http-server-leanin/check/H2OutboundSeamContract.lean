@@ -3,8 +3,9 @@
   `serveH2` route over one real loopback TCP connection.
 
   Actor: a Lean caller of `TransportLeanin.H2.Outbound` — the owner thread inside
-  `LeanIn.Runtime.withCarrierLoop` for `connect` and its handle awaits, and a second OS thread
-  that never enters the loop for the parked consumer's `StreamHandle.await`.
+  `LeanIn.Runtime.withCarrierLoop` for `connect`, C's `StreamHandle.await`, A's handle await and
+  `Session.close`, and a second OS thread that never enters the loop for A's parked consumer
+  `StreamHandle.await`.
 
   Boundary: a real loopback TCP connection on `127.0.0.1` between the dispatched client stack
   (`Outbound.connect` → `Outbound.Session.openStream` → `Outbound.StreamHandle.await`, plus
@@ -13,26 +14,35 @@
 
   Given: each scenario starts `serveH2` on its own executor with default options, a scripted
   handler whose response heads and body sources are constructed by the check, a check-owned
-  handler register recording each request's path and stream identifier, and an in-process one-shot
-  gate (mutex and condvar) that can hold a non-owner consumer thread. The expected response bodies
-  are derived by draining the same scripted body sources the handler returns. The dispatched client
-  stack and the serving route are the repository's real code; the only doubles are the scripted
-  handlers, the check-owned register, and the gate. No external network, peer process, model,
-  clock, or fixture file is used.
+  handler register recording each request's path and stream identifier, a check-owned cell
+  recording the non-owner thread's await outcome, and an in-process one-shot gate shared between
+  the check's owner thread and the `/parked` handler, which parks on it before returning its
+  scripted response. The expected response bodies are derived by draining the same scripted body
+  sources the handler returns. The dispatched client stack and the serving route are the
+  repository's real code; the only doubles are the scripted handlers, the check-owned register
+  and await-outcome cell, and the gate. No external network, peer process, model, clock, or
+  fixture file is used.
 
   When:
   1. The owner thread connects over one loopback connection, opens stream A (`GET /parked`) and
-     stream C (`GET /released`) before awaiting either, and starts a non-owner thread T_A that is
-     held by the in-process gate before calling A's `StreamHandle.await`. The owner awaits C's
-     handle while the gate still holds T_A, then releases the gate; T_A calls A's
-     `StreamHandle.await`. The owner closes the session.
+     stream C (`GET /released`) before awaiting either, and starts a non-owner thread T_A that
+     calls A's `StreamHandle.await` directly and records its outcome in the check-owned cell; the
+     server-side `/parked` handler is held by the in-process gate before returning its response.
+  2. The owner awaits C's handle while the gate still holds the `/parked` handler and T_A's await
+     on A is outstanding; the owner asserts C's scripted response on C's own handle, observes that
+     the gate is still closed and that T_A's outcome cell is unresolved, and only then releases
+     the gate.
+  3. The owner releases the gate, awaits A's own handle to drive the carrier loop, joins T_A, and
+     closes the session.
 
   Then:
   1. C's own handle returns C's scripted status, headers, body octets, and version major 2 while
-     the gate still holds T_A; after release T_A's await on A returns A's own scripted status,
-     headers, body octets, and version major 2 on A's own handle; the server handler register
-     records both request paths as started and completed with distinct peer stream identifiers 1
-     and 3 in some assignment; `Session.close` returns none.
+     the server gate is still closed and T_A's await on A is still outstanding — the parked
+     client-side await does not occupy the connection lane while the server completes the sibling;
+     after the gate releases, A's own handle returns A's scripted status, headers, body octets,
+     and version major 2, and T_A's recorded outcome is that same scripted response; the server
+     handler register records both request paths as started and completed with distinct peer
+     stream identifiers 1 and 3 in some assignment; `Session.close` returns none.
 
   Why: the dispatched client and the serving route meet at the loopback TCP boundary, so the
   client-side property that a parked consumer's await releases the connection lane while the
@@ -151,31 +161,26 @@ def checkHandlerEntry (label : String) (path : String) (expectedId? : Option UIn
         expectedCompleted entry.completed
       pure (startedOk && idOk && completeOk)
 
-/-- One in-process gate shared by the gated consumer: closed until released, with a condvar
-waking waiters when it opens. The decision is one-shot, so a later wait observes an open gate
-without waiting again. -/
-structure Gate where
-  decided : Std.Mutex Bool
-  cv : Std.Condvar
+/-- Check-owned cell holding the non-owner thread's await outcome once it returns. While the cell
+still holds `none`, the thread's `StreamHandle.await` has not returned. -/
+structure AwaitCell where
+  outcome : Std.Mutex
+    (Option (Except TransportLeanin.H2.Outbound.StreamFailure Http.Response))
 
-def Gate.new : IO Gate := do
-  pure { decided := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+def AwaitCell.new : IO AwaitCell := do
+  let outcome ← Std.Mutex.new
+    (none : Option (Except TransportLeanin.H2.Outbound.StreamFailure Http.Response))
+  pure { outcome := outcome }
 
-/-- Open the gate and wake every waiter. -/
-def Gate.release (gate : Gate) : IO Unit :=
-  gate.decided.atomically do
-    set true
-    gate.cv.notifyAll
+/-- Record the non-owner thread's await outcome in the cell. -/
+def AwaitCell.record (cell : AwaitCell)
+    (value : Except TransportLeanin.H2.Outbound.StreamFailure Http.Response) : IO Unit :=
+  cell.outcome.atomically do set (some value)
 
-/-- Whether the gate has been released. -/
-def Gate.isReleased (gate : Gate) : IO Bool :=
-  gate.decided.atomically do pure (← get)
-
-/-- Block until the gate is released. No clock decides the wait. -/
-def Gate.wait (gate : Gate) : IO Unit :=
-  gate.decided.atomicallyOnce gate.cv
-    (pred := do pure (← get))
-    (k := do pure ())
+/-- Observe the cell without waiting: `none` means the non-owner await has not returned. -/
+def AwaitCell.snapshot (cell : AwaitCell) :
+    IO (Option (Except TransportLeanin.H2.Outbound.StreamFailure Http.Response)) :=
+  cell.outcome.atomically do pure (← get)
 
 /-! ## Loopback serveH2 harness -/
 
@@ -282,10 +287,17 @@ def releasedStatus : Nat := 201
 def parkedBodyBytes : ByteArray := "parked-consumer-response".toUTF8
 def releasedBodyBytes : ByteArray := "sibling-lane-release-response".toUTF8
 
-/-- Row `outbound-seam-gated-consumer`: a non-owner thread parked before awaiting stream A's
-handle does not occupy the connection lane; the server completes sibling C while the in-process
-gate still holds the parked consumer, then the gate releases and the parked handle returns A's
-own scripted response on A's own handle. -/
+/-- Row `outbound-seam-gated-consumer`: the check-owned shared gate parks the route's scripted
+`/parked` handler before it returns A's response, while non-owner thread T_A calls A's
+`StreamHandle.await` directly and records its outcome in the check-owned `AwaitCell`. The owner
+awaits C's handle and, before releasing the gate, asserts C's scripted response on C's own handle,
+that the server gate is still closed, and that T_A's await outcome is still unresolved — an
+outstanding parked client-side await does not occupy the connection lane while the server
+completes the sibling. The owner then releases the gate, awaits A's own handle to drive the
+carrier loop and asserts A's scripted response, joins T_A and asserts T_A's recorded outcome is
+that same scripted response; the handler register records both request paths as started and
+completed with distinct peer stream identifiers 1 and 3 in some assignment, and `Session.close`
+returns none. -/
 def runGatedConsumerScenario : IO Bool := do
   let label := "Outbound seam gated consumer"
   let parkedSource := finiteSource parkedBodyBytes
@@ -295,10 +307,12 @@ def runGatedConsumerScenario : IO Bool := do
   let parkedHeaders ← makeHeaders #[("x-outbound-seam", "parked")]
   let releasedHeaders ← makeHeaders #[("x-outbound-seam", "released")]
   let register ← Std.Mutex.new ({} : HandlerRegisterState)
+  let gate ← Gate.new
   let handler : HttpServerLeanin.H2Handler Unit :=
     fun _ request => do
       eio (recordHandlerStart register request.head.path request.streamId)
       if request.head.path == parkedPath then do
+        Gate.wait gate
         eio (recordHandlerComplete register parkedPath)
         pure { status := { code := parkedStatus }, headers := parkedHeaders,
                body := some parkedSource }
@@ -338,33 +352,50 @@ def runGatedConsumerScenario : IO Bool := do
             | .ok releasedHandle => do
                 IO.println s!"PASS {label}: Outbound.Session.openStream returns a handle for stream C"
                 IO.println s!"PASS {label}: both handles are open before either await"
-                let gate ← Gate.new
-                let parkedAwait : IO Bool := do
-                  Gate.wait gate
+                let awaitCell ← AwaitCell.new
+                let awaitStarted ← (IO.Promise.new : IO (IO.Promise Unit))
+                let parkedAwait : IO Unit := do
+                  IO.Promise.resolve () awaitStarted
                   let outcome ← TransportLeanin.H2.Outbound.StreamHandle.await parkedHandle
-                  checkResponseOutcome s!"{label}: parked A handle after gate release"
-                    parkedStatus parkedHeaders parkedExpected outcome
+                  AwaitCell.record awaitCell outcome
                 let thread ← IO.asTask parkedAwait _root_.Task.Priority.dedicated
+                let _ ← IO.wait (IO.Promise.result? awaitStarted)
                 let releasedOutcome ←
                   TransportLeanin.H2.Outbound.StreamHandle.await releasedHandle
                 let releasedOk ← checkResponseOutcome
-                  s!"{label}: sibling C handle while the gate holds the parked consumer"
+                  s!"{label}: sibling C handle while the server gate holds /parked"
                   releasedStatus releasedHeaders releasedExpected releasedOutcome
                 let releasedBeforeGate ← Gate.isReleased gate
-                let heldOk ← checkThat
-                  s!"{label}: sibling C's response was observed while the gate still held the parked consumer A"
-                  "the gate was already released before C's response was asserted"
-                  (!releasedBeforeGate)
+                let parkedSnapshot ← AwaitCell.snapshot awaitCell
+                let orderingOk ← checkThat
+                  s!"{label}: sibling C completed while the server gate was still closed and T_A's await on A was still outstanding"
+                  s!"the gate was released ({reprStr releasedBeforeGate}) or T_A's await had already returned ({reprStr parkedSnapshot.isSome}) before C's response was asserted"
+                  (!releasedBeforeGate && parkedSnapshot.isNone)
                 Gate.release gate
-                let _ ← TransportLeanin.H2.Outbound.StreamHandle.await parkedHandle
+                let parkedOutcome ←
+                  TransportLeanin.H2.Outbound.StreamHandle.await parkedHandle
+                let parkedOk ← checkResponseOutcome
+                  s!"{label}: parked A handle after gate release"
+                  parkedStatus parkedHeaders parkedExpected parkedOutcome
                 let parkedJoin ← IO.wait thread
-                let parkedOk ←
+                let parkedJoinOk ←
                   match parkedJoin with
                   | .error error => do
-                      reportFailure s!"{label}: parked A handle after gate release"
+                      reportFailure s!"{label}: parked T_A wait after gate release"
                         s!"the gated consumer thread threw: {error}"
                       pure false
-                  | .ok ok => pure ok
+                  | .ok () => pure true
+                let tOutcome? ← AwaitCell.snapshot awaitCell
+                let tOk ←
+                  match tOutcome? with
+                  | none => do
+                      reportFailure s!"{label}: T_A recorded outcome after gate release"
+                        "T_A's await outcome cell was still unresolved after the thread joined"
+                      pure false
+                  | some outcome =>
+                      checkResponseOutcome
+                        s!"{label}: T_A's recorded A handle outcome after gate release"
+                        parkedStatus parkedHeaders parkedExpected outcome
                 let state ← snapshotHandlerRegister register
                 let parkedEntryOk ← checkHandlerEntry label parkedPath none true state
                 let releasedEntryOk ← checkHandlerEntry label releasedPath none true state
@@ -390,8 +421,8 @@ def runGatedConsumerScenario : IO Bool := do
                    | none => "the condition was false"
                    | some error => s!"expected none, got some {reprStr error}")
                   note.isNone
-                pure (releasedOk && heldOk && parkedOk && parkedEntryOk &&
-                  releasedEntryOk && idsOk && closeOk)
+                pure (releasedOk && orderingOk && parkedOk && parkedJoinOk && tOk &&
+                  parkedEntryOk && releasedEntryOk && idsOk && closeOk)
   match outcome with
   | .error error => do
       reportFailure label s!"the route or client failed: {error}"
