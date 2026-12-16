@@ -654,6 +654,40 @@ Run every command through the flake from the repository root.
     cc -O2 -std=c11 -Wall -Wextra -o "$artifacts/peer" peer/peer.c -lssl -lcrypto &&
     TRANSPORT_LEANIN_PEER="$artifacts/peer" timeout --kill-after=1s 60s lake exe transport-leanin-connect-budget-contract'
   ```
+- `transport-leanin` connect-redirect contract. Pins the outbound HTTP/2 dispatcher's
+  redirect-following route `Outbound.connectRedirecting` end to end against the package-local
+  loopback h2c peer `check/H2OutboundRedirectPeer.c` (compiled with `-pthread` and no TLS
+  library, five-plus scripted modes, one listener or two, `PORT <n>` or `PORT <p1> <p2>`
+  readiness, `ACCEPT`/`HEAD`/`REQ`/`EARLY`/`DONE` record lines, loopback only): the
+  same-authority 302/302/200 chain on one accepted connection with the byte-equal final body and
+  the exact trace sequence (per-hop attempt numbering restarting at one, each resolved
+  destination bound to the next attempt's request URL), hop-cap exhaustion against the in-run
+  cap-3 control with the capped 302 carrying its own `Location`, the as-is 304/404 rows with no
+  redirect event, the typed unrepresentable `Location` derived from the shared `Url` model's
+  refusal, the plain-200 detector control, the cross-authority row (the peer's own second port
+  composed into the `Location`, the `ACCEPT 1, DONE 1, ACCEPT 2, DONE 2` interleaving binding
+  close-before-next-opens, the controlled resolver record binding host and served array), the
+  origin-rule phases (case-shifted scheme and host keep one connection with zero resolver
+  lookups, a differing port opens the next session), the https-`Location` refusal before any
+  resolution, the off-owner typed refusal beside its owner-thread control, the credential rows
+  (same-origin `Authorization`/`Cookie`/`Proxy-Authorization` retained byte-exact, cross-origin
+  stripped, `:authority` rebound per hop), the buffered replay matrix (302/303 drop the body with
+  framing removed, 303 keeps HEAD, 307/308 preserve method, body and framing), the gated-source
+  rows (not-started 307 replayed through a fresh cursor, started 307 blocked with exactly one
+  request and one `openReader` — pinned red against the pre-slice state — started 302 followed
+  bodiless), and the early-response rows (`await` reporting the response while the source's
+  cursor is still latched with zero post-response DATA after the latch release, the full-body
+  control, and the route's early 302 hop followed with the dropped source never reopened). The
+  check executable takes the compiled peer through `TRANSPORT_LEANIN_PEER`.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build transport-leanin-connect-redirect-contract &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-redirect.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/H2OutboundRedirectPeer.c &&
+    TRANSPORT_LEANIN_PEER="$artifacts/peer" timeout --kill-after=1s 60s lake exe transport-leanin-connect-redirect-contract'
+  ```
 - `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn
   fixtures directory; no public network. Its LeanIn deadline case is the third real-clock
   case (a 100 ms deadline under a 10 s outer ceiling), and the stop path is tested
