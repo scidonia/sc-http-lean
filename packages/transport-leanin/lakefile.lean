@@ -242,3 +242,15 @@ lean_exe «transport-leanin-connect-budget-contract» where
   root := `contracts.ConnectBudgetContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The pinned outbound HTTP/2 redirect-following behavior contract: against the package-local
+redirect loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in
+modes `redirect-chain`, `redirect-cap`, `redirect-asis`, `redirect-unrepresentable`, and
+`redirect-control`, the `Outbound.connectRedirecting` route follows same-authority chains on one
+accepted connection, returns capped or non-followable responses as-is, reports an unrepresentable
+`Location` carrying the raw peer value, and records structural trace events bound to the next
+attempt's request URL. Its root module arrives with the check source; the executable links only
+the libuv archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-connect-redirect-contract» where
+  root := `contracts.ConnectRedirectContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
