@@ -793,6 +793,48 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash tests/interop/ws/run.sh
   ```
 
+The benchmark surface has its own advisory (non-gating) checks, which assert the benches'
+observable structure and are not part of the gating set; the recorded figures and each bench's
+construction live in `docs/PERFORMANCE.md`, and the benchmarks themselves are measurement tools,
+not checks.
+
+- Dev-shell anchor toolchains: asserts the dev shell resolves `node`, `cargo`, and `rustc`
+  hermetically under `/nix/store` with `h2load` present; invoked with plain bash from the
+  repository root because the script shells out to the flake itself:
+  ```bash
+  bash bench/contracts/devshell-toolchains.sh
+  ```
+- Microbench structure: asserts the four microbench executables build natively and print
+  per-arm per-pass ns/op with arms alternating A B A B:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/microbench-structure.sh
+  ```
+- Serving modes: asserts every serving mode announces its port, serves a small h2load load
+  cleanly bound to the announced port, and exits 0 on stdin EOF:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
+  ```
+- Serving matrix shape: asserts the matrix driver executes all nine arms (ours and the anchors)
+  in alternating rounds with keyed summaries, version metadata, and raw files:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
+  ```
+- Anchor servers: asserts each anchor announces its port, serves cleanly, serves the
+  byte-identical fixed body (digest relation against `bench-serving`), and exits 0 on stdin EOF:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/anchor-servers.sh
+  ```
+- Dispatcher shape: asserts the dispatcher's two arms alternate A B A B with keyed meta and
+  summary lines against a loopback peer:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/dispatcher-shape.sh
+  ```
+- Performance doc shape: asserts `docs/PERFORMANCE.md` carries its construction, fairness,
+  cadence, and reproduction sections with the recorded facts and no process vocabulary:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
+  ```
+
 ## Dependencies
 
 The adapter and server packages pin their native dependencies. The suite requires them by path, so

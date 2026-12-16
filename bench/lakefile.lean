@@ -1,0 +1,74 @@
+import Lake
+open Lake DSL
+
+/-!
+The micro-benchmark package for the pure wire codecs: the HTTP/1.1 request-head parser, the
+HTTP/2 frame codec, and the HPACK encoder and decoder. Each executable drives one fixed
+in-memory workload on a native binary and prints two separately timed passes.
+
+The pure-codec executables need only the root `http` package and link no adapter native
+library; the serving-route executable drives the LeanIn adapter packages directly.
+-/
+
+package «bench» where
+  version := v!"0.1.0"
+  license := "Apache-2.0"
+  fixedToolchain := true
+
+/-- The pure package whose wire codecs the benchmarks drive directly. -/
+require http from ".."
+
+/-- The LeanIn HTTP/1.1 adapter whose shared pool the caller-owned `serveShared` route requires. -/
+require «transport-leanin» from "../packages/transport-leanin"
+
+/-- The serving routes the server executable drives. -/
+require «http-server-leanin» from "../packages/http-server-leanin"
+
+/-- The shared timing harness. A `lean_exe` compiles only its root module, so the modules the
+roots import are registered here as a library; the executable roots stay out of the library. -/
+@[default_target]
+lean_lib «bench-modules» where
+  srcDir := "."
+  roots := #[`Bench]
+
+/-- HTTP/1.1 request-head parsing. -/
+@[default_target]
+lean_exe «bench-h1-head-parse» where
+  root := `H1HeadParse
+  srcDir := "."
+
+/-- HTTP/2 frame header and frame decoding. -/
+@[default_target]
+lean_exe «bench-h2-frame-decode» where
+  root := `H2FrameDecode
+  srcDir := "."
+
+/-- HPACK header-list encoding. -/
+@[default_target]
+lean_exe «bench-hpack-encode» where
+  root := `HpackEncode
+  srcDir := "."
+
+/-- HPACK header-block decoding. -/
+@[default_target]
+lean_exe «bench-hpack-decode» where
+  root := `HpackDecode
+  srcDir := "."
+
+/-- The serving-route server executable: one mode per `{h1, h2} × {serve, serveShared,
+serveDispatched (1 and N workers)}` arm on loopback. It links the same native libraries as every
+`http-server-leanin` check executable. -/
+@[default_target]
+lean_exe «bench-serving» where
+  root := `ServeBench
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The outbound HTTP/2 dispatcher executable: streams/sec and per-stream latency over one pinned
+connection to a `bench-serving --mode h2-serve` peer, with a baseline arm and a
+worker-0-contention arm alternating twice per run. It links the same native libraries as the
+`transport-leanin` outbound session check executable. -/
+@[default_target]
+lean_exe «bench-dispatcher» where
+  root := `DispatcherBench
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

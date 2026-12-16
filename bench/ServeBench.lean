@@ -1,0 +1,394 @@
+/-
+  The serving-route server executable: one process per serving arm.
+
+  Actor: a benchmark driver that starts this executable, reads the announced port, drives requests
+  with an HTTP client, and closes the process's standard input to end the run.
+
+  Boundary: the executable's stdout (`PORT <n>`), its exit status, and the loopback listener it
+  binds through one public `http-server-leanin` route.
+
+  Modes: `h1-serve` drives `HttpServerLeanin.serve`, `h1-shared` drives `serveShared` on the
+  caller-owned loop with a `ServerContext`, `h1-dispatched-1` and `h1-dispatched-n` drive
+  `serveDispatched`'s inline selection on one and N carriers (`N = 4` by default, `--workers`
+  overrides it), and `h2-serve` drives the h2c `serveH2` route. Every mode binds `127.0.0.1` on an
+  ephemeral port, announces `PORT <n>` on stdout before serving, and answers every request with
+  status 200, a fixed 200-byte body, an explicit `Content-Length` naming that body, and the route's
+  keep-alive reuse policy.
+
+  Termination: the process serves until its standard input reaches EOF. A monitor thread reading
+  stdin calls `LeanIn.Runtime.Io.stop` on EOF, which aborts the route's parked accept; the route
+  then returns through its normal result path (the group result, then its `shutdownAndWait` pool
+  teardown) and the process exits 0. `--count <n>` maps to the routes' `count?` so a run can bound
+  accepts without a client and without the stdin monitor. SIGTERM and SIGINT keep their default
+  dispositions as the backstop.
+-/
+import Http.H1
+import Http.Server
+import Http.Session.Pool
+import HttpServerLeanin
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Clock
+import LeanIn.Runtime.Io
+import LeanIn.Runtime.Net
+import LeanIn.Sched.Executor
+import LeanIn.Task.Basic
+import TransportLeanin.Config
+import TransportLeanin.Pool
+
+open Http
+open HttpServerLeanin
+open HttpServerLeanin.Dispatch
+
+namespace ServeBench
+
+/-! ## The fixed response -/
+
+/-- The exact byte count of the fixed response body: 200 bytes. -/
+def fixedBodySize : Nat := 200
+
+/-- The fixed 200-byte body every mode serves, constructed from a prefix padded to the exact length. -/
+def fixedBody : ByteArray :=
+  let baseText := "sc-http-lean bench-serving fixed 200-byte response body "
+  (baseText ++ String.ofList (List.replicate (fixedBodySize - baseText.length) 'x')).toUTF8
+
+/-- A finite, in-memory body source: its reader yields the one piece and then reports the end.
+Each `openReader` starts a fresh cursor, so opening the source does not consume the response and
+concurrent requests each pull the same bytes. -/
+def onePieceReader (bytes : ByteArray) : IO BodyReader := do
+  let consumed ← IO.mkRef false
+  pure { next := do
+    let already ← consumed.modifyGet fun done => (done, true)
+    if already || bytes.isEmpty then pure .end
+    else pure (.piece bytes) }
+
+/-- Build the one response every route returns: status 200, the fixed 200-byte body with its exact
+declared length as `Content-Length`, and no connection-specific header so the route's keep-alive
+reuse policy leaves ordinary HTTP/1.1 connections reusable. -/
+def makeResponse : IO Http.Server.Response := do
+  if fixedBody.size != fixedBodySize then
+    throw (IO.userError
+      s!"the fixed body is {fixedBody.size} bytes, expected {fixedBodySize}")
+  let contentLength ←
+    match Http.Header.of? "Content-Length" (toString fixedBody.size) with
+    | .ok header => pure header
+    | .error error =>
+      throw (IO.userError
+        s!"the fixed Content-Length header is invalid: {reprStr error}")
+  pure
+    { status := { code := 200 }
+      headers := #[contentLength]
+      body := some
+        { length := some fixedBody.size
+          openReader := onePieceReader fixedBody } }
+
+/-- The caller's handler context: the prebuilt response each handler returns, ignoring the
+request. -/
+structure HandlerContext where
+  response : Http.Server.Response
+
+/-! ## Handlers -/
+
+/-- The pinned-route handler: ignores the request and answers the fixed response. -/
+def pinnedHandler : PinnedHandler HandlerContext :=
+  fun context _request => pure context.response
+
+/-- The dispatched-route inline handler: ignores the request and answers the fixed response. -/
+def dispatchHandler : DispatchHandler HandlerContext :=
+  fun context _request => pure context.response
+
+/-- The HTTP/2 route handler: ignores the request and answers the fixed response. -/
+def h2Handler : H2Handler HandlerContext :=
+  fun context _request => pure context.response
+
+/-- The caller-owned `serveShared` handler: the route supplies its `ServerContext` as the handler
+context; the response is fixed, so the context is ignored. -/
+def sharedHandler (response : Http.Server.Response) :
+    SharedHandler (ServerContext 256) :=
+  fun _context _request => pure response
+
+/-- Report one HTTP/2 failure as a single stderr line and return; connection disconnects are
+normal noise on this benchmark route. -/
+def h2FailureLine : H2Failure → IO Unit
+  | .stream streamId detail =>
+      IO.eprintln s!"bench-serving h2 stream {streamId} failure: {detail}"
+  | .connection detail =>
+      IO.eprintln s!"bench-serving h2 connection failure: {detail}"
+
+/-! ## Command line -/
+
+/-- The serving arm selected by `--mode`. -/
+inductive Mode where
+  | h1Serve
+  | h1Shared
+  | h1Dispatched1
+  | h1DispatchedN
+  | h2Serve
+deriving BEq, Repr
+
+def Mode.name : Mode → String
+  | .h1Serve => "h1-serve"
+  | .h1Shared => "h1-shared"
+  | .h1Dispatched1 => "h1-dispatched-1"
+  | .h1DispatchedN => "h1-dispatched-n"
+  | .h2Serve => "h2-serve"
+
+def parseMode? : String → Option Mode
+  | "h1-serve" => some .h1Serve
+  | "h1-shared" => some .h1Shared
+  | "h1-dispatched-1" => some .h1Dispatched1
+  | "h1-dispatched-n" => some .h1DispatchedN
+  | "h2-serve" => some .h2Serve
+  | _ => none
+
+/-- The default carrier count of the `h1-dispatched-n` arm. -/
+def defaultDispatchedWorkers : Nat := 4
+
+/-- The parsed command-line options: the required mode, the N-arm carrier count, and the optional
+accept bound mapping to the routes' `count?`. -/
+structure Options where
+  mode : Mode
+  workers : Nat := defaultDispatchedWorkers
+  count? : Option Nat := none
+
+def usage : String :=
+  "usage: bench-serving --mode <h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h2-serve> [--workers N] [--count N]"
+
+private def parseNatural (flag value : String) : IO Nat := do
+  match value.toNat? with
+  | some n => pure n
+  | none =>
+      throw (IO.userError
+        s!"{flag} expects a natural number, got {reprStr value}")
+
+private def parseArgsAux (args : List String) (mode? : Option Mode) (workers : Nat)
+    (count? : Option Nat) : IO Options := do
+  match args with
+  | [] =>
+      match mode? with
+      | some mode => pure { mode := mode, workers := workers, count? := count? }
+      | none =>
+          throw (IO.userError s!"--mode is required\n{usage}")
+  | "--mode" :: value :: rest => do
+      match parseMode? value with
+      | some mode => parseArgsAux rest (some mode) workers count?
+      | none =>
+          throw (IO.userError
+            s!"unknown mode {reprStr value}\n{usage}")
+  | "--workers" :: value :: rest => do
+      let n ← parseNatural "--workers" value
+      parseArgsAux rest mode? n count?
+  | "--count" :: value :: rest => do
+      let n ← parseNatural "--count" value
+      parseArgsAux rest mode? workers (some n)
+  | arg :: _ =>
+      throw (IO.userError
+        s!"missing value or unexpected argument {reprStr arg}\n{usage}")
+
+def parseArgs (args : List String) : IO Options :=
+  parseArgsAux args none defaultDispatchedWorkers none
+
+/-! ## Shutdown on stdin EOF -/
+
+/-- Why the process is shutting down. -/
+inductive StopCause where
+  | none
+  | stdinEof
+  | monitorFailed (error : IO.Error)
+
+/-- The process-wide shutdown state: the recorded cause, the executor teardown action (registered
+by the active route), whether that teardown already ran, whether it must run before
+`LeanIn.Runtime.Io.stop`, whether `Io.stop` already ran, and the monitor task handle. -/
+structure Shutdown where
+  cause : IO.Ref StopCause
+  executorStop : IO.Ref (Option (IO Unit))
+  executorStopped : IO.Ref Bool
+  stopExecutorFirst : IO.Ref Bool
+  ioStopped : IO.Ref Bool
+  monitor : IO.Ref (Option (_root_.Task (Except IO.Error Unit)))
+
+def Shutdown.new : IO Shutdown := do
+  pure
+    { cause := ← IO.mkRef .none
+      executorStop := ← IO.mkRef none
+      executorStopped := ← IO.mkRef false
+      stopExecutorFirst := ← IO.mkRef false
+      ioStopped := ← IO.mkRef false
+      monitor := ← IO.mkRef none }
+
+/-- Register the active route's executor teardown action. `stopExecutorFirst` selects whether the
+stdin-EOF monitor must run it before `LeanIn.Runtime.Io.stop`: the pinned group routes settle a
+parked accept through the executor's owner push, which is admitted from a foreign thread only once
+the executor is stopping, while `serveShared` runs on the caller-owned loop whose parked accept
+settles through the shared route. -/
+def Shutdown.registerExecutor (shutdown : Shutdown) (stop : IO Unit) (stopExecutorFirst : Bool) :
+    IO Unit := do
+  shutdown.executorStop.set (some stop)
+  shutdown.stopExecutorFirst.set stopExecutorFirst
+
+/-- Stop the registered executor once, whichever thread asks first. -/
+def Shutdown.stopExecutorOnce (shutdown : Shutdown) : IO Unit := do
+  let already ← shutdown.executorStopped.modifyGet fun stopped => (stopped, true)
+  unless already do
+    match ← shutdown.executorStop.get with
+    | some stop => stop
+    | none => pure ()
+
+/-- Stop the runtime's registered carrier loops and default loop once, whichever thread asks
+first. -/
+def Shutdown.stopRuntimeOnce (shutdown : Shutdown) : IO Unit := do
+  let already ← shutdown.ioStopped.modifyGet fun stopped => (stopped, true)
+  unless already do
+    LeanIn.Runtime.Io.stop
+
+/-- Read stdin to EOF, record the cause, and stop the runtime so the route's parked accept
+aborts and the route returns through its normal result path. -/
+private def stdinEofMonitor (shutdown : Shutdown) : IO Unit := do
+  let stdin ← IO.getStdin
+  try
+    let mut reading := true
+    while reading do
+      let chunk ← stdin.read 4096
+      if chunk.isEmpty then
+        reading := false
+    shutdown.cause.set .stdinEof
+  catch error =>
+    shutdown.cause.set (.monitorFailed error)
+    IO.eprintln s!"bench-serving: stdin monitor failed: {error}"
+  if ← shutdown.stopExecutorFirst.get then
+    shutdown.stopExecutorOnce
+  shutdown.stopRuntimeOnce
+
+/-- The `announce` callback every route takes: print the bound ephemeral port on stdout and flush
+it before serving starts, and on the first announcement start the stdin-EOF monitor when the run
+is not bounded by `--count`. -/
+def announcePort (shutdown : Shutdown) (watchStdin : Bool)
+    (address : Std.Net.SocketAddress) (_route : LeanIn.Runtime.ListenerRoute) : IO Unit := do
+  let port :=
+    match address with
+    | .v4 bound => bound.port.toNat
+    | .v6 bound => bound.port.toNat
+  IO.println s!"PORT {port}"
+  (← IO.getStdout).flush
+  if watchStdin then do
+    let task ← IO.asTask (stdinEofMonitor shutdown) _root_.Task.Priority.dedicated
+    shutdown.monitor.set (some task)
+
+/-- Wait for the stdin monitor to finish after a stdin-EOF shutdown so its `Io.stop` drain
+completes before the process exits. -/
+def Shutdown.awaitMonitor (shutdown : Shutdown) : IO Unit := do
+  match ← shutdown.cause.get with
+  | .none => pure ()
+  | _ =>
+      match ← shutdown.monitor.get with
+      | none => pure ()
+      | some task =>
+          match ← IO.wait task with
+          | .ok () => pure ()
+          | .error error =>
+              IO.eprintln s!"bench-serving: stdin monitor task failed: {error}"
+
+/-! ## The route runners -/
+
+/-- The pinned group-carrier `serve` route on one carrier. -/
+def runH1Serve (options : Options) (context : HandlerContext) (shutdown : Shutdown)
+    (watchStdin : Bool) : IO (Except IO.Error Unit) := do
+  let p := 1
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
+  shutdown.registerExecutor executor.stop true
+  let (_carriers, outcome) ←
+    HttpServerLeanin.serve executor context p (LeanIn.Runtime.loopback 0) pinnedHandler
+      (count? := options.count?) (announce := announcePort shutdown watchStdin)
+  shutdown.stopExecutorOnce
+  pure outcome
+
+/-- The caller-owned `serveShared` route on the calling thread's carrier loop, with the one
+`ServerContext` built over that loop and its executor. -/
+def runH1Shared (options : Options) (response : Http.Server.Response) (shutdown : Shutdown)
+    (watchStdin : Bool) : IO (Except IO.Error Unit) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  shutdown.registerExecutor executor.stop false
+  let outcome ← LeanIn.Runtime.withCarrierLoop fun loop => do
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let clock := LeanIn.Runtime.Clock.live hooks
+    let controls ← TransportLeanin.Controls.withoutStop hooks clock
+    let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
+      { maxIdlePerOrigin := 0, now := pure 0 }
+    let serverContext ←
+      HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
+    HttpServerLeanin.serveShared serverContext (LeanIn.Runtime.loopback 0) options.count?
+      (announcePort shutdown watchStdin) (sharedHandler response) {}
+      (fun error => IO.eprintln s!"bench-serving serveShared body failure: {error}")
+  shutdown.stopExecutorOnce
+  pure outcome
+
+/-- The pinned `serveDispatched` route with the inline selection on `p` carriers. -/
+def runH1Dispatched (p : Nat) (options : Options) (context : HandlerContext) (shutdown : Shutdown)
+    (watchStdin : Bool) : IO (Except IO.Error Unit) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
+  shutdown.registerExecutor executor.stop true
+  let selection : DispatchSelection HandlerContext := .inline dispatchHandler
+  let (_carriers, outcome) ←
+    HttpServerLeanin.serveDispatched executor context p (LeanIn.Runtime.loopback 0) selection
+      (options := {}) (count? := options.count?)
+      (announce := announcePort shutdown watchStdin)
+  shutdown.stopExecutorOnce
+  pure outcome
+
+/-- The h2c `serveH2` route on one carrier. -/
+def runH2Serve (options : Options) (context : HandlerContext) (shutdown : Shutdown)
+    (watchStdin : Bool) : IO (Except IO.Error Unit) := do
+  let p := 1
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
+  shutdown.registerExecutor executor.stop true
+  let (_carriers, outcome) ←
+    HttpServerLeanin.serveH2 executor context p (LeanIn.Runtime.loopback 0) h2Handler
+      h2FailureLine (options := {}) (count? := options.count?)
+      (announce := announcePort shutdown watchStdin)
+  shutdown.stopExecutorOnce
+  pure outcome
+
+/-! ## Entry point -/
+
+def runMode (options : Options) : IO UInt32 := do
+  let response ← makeResponse
+  let context : HandlerContext := { response := response }
+  let shutdown ← Shutdown.new
+  -- `--count` bounds the route's accepts directly, so stdin EOF must not abort it early.
+  let watchStdin := options.count?.isNone
+  let outcome ←
+    match options.mode with
+    | .h1Serve => runH1Serve options context shutdown watchStdin
+    | .h1Shared => runH1Shared options response shutdown watchStdin
+    | .h1Dispatched1 => runH1Dispatched 1 options context shutdown watchStdin
+    | .h1DispatchedN => runH1Dispatched options.workers options context shutdown watchStdin
+    | .h2Serve => runH2Serve options context shutdown watchStdin
+  shutdown.stopExecutorOnce
+  shutdown.awaitMonitor
+  shutdown.stopRuntimeOnce
+  match ← shutdown.cause.get with
+  | .stdinEof => pure 0
+  | .monitorFailed error => do
+      IO.eprintln s!"bench-serving: {options.mode.name}: {error}"
+      pure 1
+  | .none =>
+      match outcome with
+      | .ok () => pure 0
+      | .error error => do
+          IO.eprintln s!"bench-serving: {options.mode.name}: {error}"
+          pure 1
+
+end ServeBench
+
+open ServeBench
+
+def main (args : List String) : IO UInt32 := do
+  try
+    let options ← parseArgs args
+    let code ← runMode options
+    (← IO.getStdout).flush
+    (← IO.getStderr).flush
+    IO.Process.exit code.toUInt8
+  catch error =>
+    IO.eprintln s!"bench-serving: {error}"
+    (← IO.getStderr).flush
+    IO.Process.exit (1 : UInt8)
