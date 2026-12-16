@@ -198,7 +198,12 @@ occupy the connection lane while the server completes the sibling — and after 
 A's own handle (owner side and parked thread alike) returns A's own scripted status, headers,
 body octets, and version major 2. The handler register records both request paths as started and
 completed with distinct peer stream identifiers 1 and 3 in some assignment, and `Session.close`
-returns none.
+returns none. A second scenario, `outbound-seam-cancel-witness`, opens a request (`GET /held`)
+whose server-side scripted handler is held by a second in-process one-shot gate; the owner calls
+`StreamHandle.cancel` and it returns `.ok`, awaits that stream's own handle to drive the loop, and
+the parked non-owner consumer's recorded outcome is the typed `StreamFailure.cancelled` — an
+entered non-owner await receiving an owner-caused typed cancellation through the real pairing —
+before the gate releases and the session closes.
 
 ## Server-sent events
 
@@ -375,7 +380,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-h2-body-order-contract` | Check-owned loopback contract for `serveH2` body order: fragmented padded and unpadded DATA frames deliver contiguous offsets and the exact application octets, a one-frame control echo is byte-identical, and a trailers variant reports `.trailers` with the sent fields. |
 | `http-server-leanin-h2-failure-contract` | Check-owned loopback contract for `serveH2` failure policy: a pre-response handler failure writes `RST_STREAM(INTERNAL_ERROR)` and no response bytes with one stream-scoped callback, connection-level flow-control and oversized-head refusals write GOAWAY before closing with connection-scoped and per-active-stream callback rows, and a full mailbox delivers every body piece and trailers without loss while a sibling completes. |
 | `http-server-leanin-h2-seam-contract` | Check-owned loopback contract pairing the repository's HTTP/2 client stack with `serveH2` on one connection per scenario: a single stream returns the handler's scripted status, headers and body octets; two concurrent streams report distinct peer stream identifiers 1 and 3 in some assignment, each matching the handler's recorded stream identifier for its path, and each returns its own scripted response; and a pre-response handler failure yields a typed `StreamFailure.transport` carrying `TransportLeanin.Error.receiveFailed` with `RST_STREAM(INTERNAL_ERROR)` while the sibling completes. |
-| `http-server-leanin-h2-outbound-seam-contract` | Check-owned loopback contract pairing the dispatched client `TransportLeanin.H2.Outbound` with `serveH2` over one connection: an outstanding parked client-side handle await — parked because that stream's server-side scripted response is held by an in-process gate — does not occupy the connection lane; the sibling's own handle returns its scripted status, headers, body octets and version major 2 while the gate is still closed and the parked await is still unresolved, and after release the parked handle returns its own scripted response; the handler register records both paths as started and completed with distinct stream identifiers 1 and 3, and `Session.close` returns none. |
+| `http-server-leanin-h2-outbound-seam-contract` | Check-owned loopback contract pairing the dispatched client `TransportLeanin.H2.Outbound` with `serveH2` over one connection: an outstanding parked client-side handle await — parked because that stream's server-side scripted response is held by an in-process gate — does not occupy the connection lane; the sibling's own handle returns its scripted status, headers, body octets and version major 2 while the gate is still closed and the parked await is still unresolved, and after release the parked handle returns its own scripted response; the handler register records both paths as started and completed with distinct stream identifiers 1 and 3, and `Session.close` returns none. A second scenario opens `GET /held` whose server-side handler is held by a second gate, pins `StreamHandle.cancel` returning `.ok`, and pins the parked non-owner consumer's recorded outcome as the typed `StreamFailure.cancelled`. |
 | `http-server-leanin-sse-websocket-interleaving-contract` | Check-owned integration contract for the W2 SSE/REST/WebSocket interleaving assertions. |
 
 The package keeps its checks; the repository conformance suite does not collect them. The core
