@@ -156,6 +156,19 @@ lean_exe «transport-leanin-h2-outbound-reset-scoping-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv"]
 
+/-- The pinned HTTP/2 outbound stream-signals behavior contract: against the package-local signal
+loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in modes
+`signal-deadline` and `signal-cancel`, the signaled stream's handle reports the typed
+`StreamFailure.deadline` or `StreamFailure.cancelled` outcome, the sibling stream on the same
+session completes with its own 200/`ok` parsed response, the peer validates on the wire that
+exactly the signaled stream receives one RST_STREAM carrying the CANCEL code (8) and exits 0, and
+`Session.close` returns `none`. Its root module arrives with the check source; the executable
+links only the libuv archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-stream-signals-contract» where
+  root := `H2OutboundStreamSignalsContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
+
 /-- The pinned HTTP/2 outbound credit-bounded behavior contract: a streamed 70,000-octet upload
 and a bodyless sibling under a zero initial stream window validated frame by frame by the shared
 loopback peer in mode `zero-window-upload`, the same buffered upload as a guard, a streamed source

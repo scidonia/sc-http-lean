@@ -93,7 +93,15 @@
 
   This route's public surface is one request to one response per stream, and the handle's `await`
   returns the assembled `Http.Response` (version major 2, trailers not represented) or a typed
-  `StreamFailure`. A connection loss fails every live stream
+  `StreamFailure`. `StreamHandle.cancel` and `StreamHandle.deadline` deliver caller-signalled
+  per-stream cancellation: each enqueues its command on the bounded mailbox without blocking (a
+  full or closed mailbox returns `StreamFailure.refused` or `StreamFailure.connectionLost`),
+  finishes the stream's body gate so a streamed request worker stops pulling, and returns `.ok ()`.
+  The lane feeds the pure core's `Event.cancel` or `Event.deadline` for that handle's stream, so
+  the core writes one `RST_STREAM` carrying the CANCEL code (8) on that stream alone and the
+  handle's `await` reports `StreamFailure.cancelled` or `StreamFailure.deadline`; sibling streams
+  are untouched, and a signal on an already-completed stream is ignored with `await` still
+  returning the stream's terminal outcome. A connection loss fails every live stream
   with a typed outcome and ends the connection through the `connectPinned` `.lost` arm:
   connection-level causes — end of input, a read-arm or socket failure, a peer GOAWAY, a write-arm
   failure ending the connection, or teardown after an observed loss — fail every live stream with
@@ -354,6 +362,8 @@ private inductive Command where
   | bodyChunk (handleId : Nat) (piece : ByteArray)
   | bodyEnd (handleId : Nat)
   | bodyFailed (handleId : Nat) (detail : String)
+  | cancel (handleId : Nat)
+  | deadline (handleId : Nat)
 
 private inductive OfferResult where
   | sent
@@ -932,7 +942,30 @@ private def processBodyCommand (pc : LeanIn.Runtime.PinnedConn) (core : Core)
             | .error failure => pure (.error failure)
             | .ok (active', pending') => pure (.ok (next, active', pending'))
 
-/-- Process queued open and streamed-body commands in FIFO order. -/
+/-- Feed one caller-delivered signal command through the pure core for the stream bound to
+`handleId`, writing the core's actions. A command for a handle that is no longer active-bound is
+ignored. The core's own transition retires an active stream with one RST_STREAM carrying the
+CANCEL code and retires a queued submission without any wire write; it leaves a retired stream
+unchanged. -/
+private def processSignalCommand (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (state : Http.H2.Multiplexer.State) (active : List (UInt32 × Nat))
+    (pending : List (Nat × Completion)) (handleId : Nat)
+    (eventFor : UInt32 → Http.H2.Multiplexer.Event) :
+    LeanIn.Runtime.Pinned
+      (LaneResult
+        (Http.H2.Multiplexer.State × List (UInt32 × Nat) × List (Nat × Completion))) := do
+  match active.findSome?
+      (fun bound => if bound.2 == handleId then some bound.1 else none) with
+  | none => pure (.ok (state, active, pending))
+  | some streamId =>
+      match Http.H2.Multiplexer.step state (eventFor streamId) with
+      | .error error => pure (.error (error, state, active, pending))
+      | .ok (next, actions) =>
+          match ← performActions pc core next active pending actions with
+          | .error failure => pure (.error failure)
+          | .ok (active', pending') => pure (.ok (next, active', pending'))
+
+/-- Process queued open, streamed-body and signal commands in FIFO order. -/
 private partial def processCommands (pc : LeanIn.Runtime.PinnedConn) (core : Core)
     (state : Http.H2.Multiplexer.State) (active : List (UInt32 × Nat))
     (pending : List (Nat × Completion)) (commands : List Command) :
@@ -958,6 +991,16 @@ private partial def processCommands (pc : LeanIn.Runtime.PinnedConn) (core : Cor
   | .bodyFailed handleId detail :: rest =>
       match ← processBodyCommand pc core state active pending handleId
           (fun streamId => .bodyFailed streamId detail) with
+      | .error failure => pure (.error failure)
+      | .ok (next, active', pending') => processCommands pc core next active' pending' rest
+  | .cancel handleId :: rest =>
+      match ← processSignalCommand pc core state active pending handleId
+          (fun streamId => .cancel streamId) with
+      | .error failure => pure (.error failure)
+      | .ok (next, active', pending') => processCommands pc core next active' pending' rest
+  | .deadline handleId :: rest =>
+      match ← processSignalCommand pc core state active pending handleId
+          (fun streamId => .deadline streamId) with
       | .error failure => pure (.error failure)
       | .ok (next, active', pending') => processCommands pc core next active' pending' rest
 
@@ -1125,6 +1168,8 @@ private def sessionBody (pc : LeanIn.Runtime.PinnedConn) (core : Core)
 
 private structure StreamHandleImpl where
   completion : StreamLatch
+  core : Core
+  handleId : Nat
   isOwner : IO Bool
   awaitOnOwner : StreamLatch → IO Completion
 
@@ -1147,9 +1192,9 @@ private opaque spec : Spec := specImpl
 end StreamHandle
 
 /-- **One outbound HTTP/2 stream.** A token rather than a record: the completion latch and the
-driver closures are the private spec's, so a caller observes the stream through `await` and cannot
-reach the latch. `await` reports the stream's own response or its typed failure, and repeated
-awaits return the same terminal outcome. -/
+driver closures are the private spec's, so a caller observes the stream through `await`, signals
+it with `cancel` or `deadline`, and cannot reach the latch. `await` reports the stream's own
+response or its typed failure, and repeated awaits return the same terminal outcome. -/
 def StreamHandle : Type := (StreamHandle.spec).ty
 
 namespace StreamHandle
@@ -1175,6 +1220,45 @@ def await (handle : StreamHandle) : IO (Except StreamFailure Response) := do
         else
           Latch.awaitBlocking impl.completion
   pure (completionToOutcome completion)
+
+/-- Offer one caller-delivered signal command to the bounded mailbox without blocking. Acceptance
+finishes this stream's body gate so a streamed request worker stops pulling; a full or closed
+mailbox returns the route's typed refusal, mirroring `openStream`. -/
+private def offerSignal (handle : StreamHandle) (command : Command) :
+    IO (Except StreamFailure Unit) := do
+  let impl := toImpl handle
+  match ← impl.core.mailbox.offer command impl.core.push with
+  | .sent =>
+      impl.core.finishGate impl.handleId
+      pure (.ok ())
+  | .full =>
+      pure (.error (.refused
+        "the outbound HTTP/2 dispatcher command mailbox is full"))
+  | .closed =>
+      pure (.error (.connectionLost
+        "the outbound HTTP/2 session is closed"))
+
+/-- Cancel this stream from any thread. The command is offered non-blockingly to the lane's bounded
+mailbox; an accepted signal finishes the stream's body gate so a streamed request worker stops
+pulling, and the lane feeds the pure core's `Event.cancel` for this handle's stream. The core
+writes one `RST_STREAM` carrying the CANCEL code (8) on that stream alone and retires it with
+`StreamFailure.cancelled`, so `await` reports `.error .cancelled` and siblings are untouched. A
+full or closed mailbox refuses typed with `StreamFailure.refused` or
+`StreamFailure.connectionLost`. Signaling an already-completed stream is safe: the lane ignores
+the command and `await` keeps returning that stream's terminal outcome. -/
+def cancel (handle : StreamHandle) : IO (Except StreamFailure Unit) :=
+  offerSignal handle (.cancel (toImpl handle).handleId)
+
+/-- Deliver this stream's deadline signal from any thread. The command is offered non-blockingly
+to the lane's bounded mailbox; an accepted signal finishes the stream's body gate so a streamed
+request worker stops pulling, and the lane feeds the pure core's `Event.deadline` for this
+handle's stream. The core writes one `RST_STREAM` carrying the CANCEL code (8) on that stream
+alone and retires it with `StreamFailure.deadline`, so `await` reports `.error .deadline` and
+siblings are untouched. A full or closed mailbox refuses typed with `StreamFailure.refused` or
+`StreamFailure.connectionLost`. Signaling an already-completed stream is safe: the lane ignores
+the command and `await` keeps returning that stream's terminal outcome. -/
+def deadline (handle : StreamHandle) : IO (Except StreamFailure Unit) :=
+  offerSignal handle (.deadline (toImpl handle).handleId)
 
 end StreamHandle
 
@@ -1282,6 +1366,8 @@ def openStream (session : Session) (request : Request) :
               | .sent =>
                   let handleImpl : StreamHandleImpl :=
                     { completion := latch
+                      core := impl.core
+                      handleId := handleId
                       isOwner := impl.isOwner
                       awaitOnOwner := impl.awaitOnOwner }
                   let _ ← IO.asTask (bodyWorker impl.core gate handleId source)
@@ -1303,6 +1389,8 @@ def openStream (session : Session) (request : Request) :
               | .sent =>
                   let handleImpl : StreamHandleImpl :=
                     { completion := latch
+                      core := impl.core
+                      handleId := handleId
                       isOwner := impl.isOwner
                       awaitOnOwner := impl.awaitOnOwner }
                   pure (.ok (StreamHandle.ofImpl handleImpl))
