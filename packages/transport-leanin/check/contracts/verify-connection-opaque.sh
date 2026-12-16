@@ -2,10 +2,11 @@
 # Compile-time opaque-resource contract for the public transport handles.
 #
 # `Connection`, `Stream`, `Takeover`, and `Exchange` are tokens of the runtime facade, and
-# `TransportLeanin.H2.Outbound.Session` and `TransportLeanin.H2.Outbound.StreamHandle` are tokens of
-# the outbound dispatcher: the carrier, the engine state, the mutable disposition, the connection
-# lane, the command mailbox, the live stream set and the completion latch behind each live behind
-# a private spec, so no generated eliminator may be reachable from outside the package. The contract
+# `TransportLeanin.H2.Outbound.Session`, `TransportLeanin.H2.Outbound.StreamHandle` and
+# `TransportLeanin.H2.Outbound.DuplexHandle` are tokens of the outbound dispatcher: the carrier, the
+# engine state, the mutable disposition, the connection lane, the command mailbox, the live stream
+# set, the completion latch and the duplex response queue behind each live behind a private spec,
+# so no generated eliminator may be reachable from outside the package. The contract
 # compiles these consumers, each on its own as an ordinary source module, through one helper:
 #
 #   * `ConfigRecPresent.lean` resolves `TransportLeanin.Config.rec`, the generated recursor of a
@@ -14,9 +15,10 @@
 #     observing the environment it was compiled in, because a broken import, a mistyped namespace,
 #     or a `#check` that resolves no name at all would be refused just as well.
 #   * `ConnectionRecAbsent.lean`, `StreamRecAbsent.lean`, `TakeoverRecAbsent.lean`,
-#     `ExchangeRecAbsent.lean`, `OutboundSessionRecAbsent.lean`, and
-#     `OutboundHandleRecAbsent.lean` each resolve one handle's generated recursor and require that
-#     the name be unavailable. A representation that exposes the handle as a public structure
+#     `ExchangeRecAbsent.lean`, `OutboundSessionRecAbsent.lean`,
+#     `OutboundHandleRecAbsent.lean`, and `OutboundDuplexRecAbsent.lean` each resolve one handle's
+#     generated recursor and require that the name be unavailable. A representation that exposes
+#     the handle as a public structure
 #     resolves the name and the compiler accepts the module, which fails that probe.
 #   * `PublicObservers.lean` uses the documented read-only observations `Stream.response` and
 #     `Takeover.prefetched` at their current result types; it must compile, because opacity removes
@@ -58,6 +60,7 @@ targets=(
   "Exchange:TransportLeanin.Exchange"
   "OutboundSession:TransportLeanin.H2.Outbound.Session"
   "OutboundHandle:TransportLeanin.H2.Outbound.StreamHandle"
+  "OutboundDuplex:TransportLeanin.H2.Outbound.DuplexHandle"
 )
 
 # Strip only the compiler's `<path>:line:col: ` location prefix from each diagnostic's first line.

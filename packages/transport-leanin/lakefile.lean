@@ -169,6 +169,19 @@ lean_exe «transport-leanin-h2-outbound-stream-signals-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv"]
 
+/-- The pinned HTTP/2 outbound duplex-body behavior contract: against the package-local duplex
+loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in mode
+`duplex-interleave`, a gated streamed request body keeps pulling while `DuplexHandle.read?`
+delivers response DATA pieces `early` then `late` from the peer's interleaved exchange, the
+handle completes with its assembled 200/`earlylate` response, the sibling completes its own
+200/`ok` response, and the peer validates on the wire that request DATA arrived after response
+DATA on the duplex stream and exits 0. Its root module arrives with the check source; the
+executable links only the libuv archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-duplex-contract» where
+  root := `H2OutboundDuplexContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
+
 /-- The pinned HTTP/2 outbound credit-bounded behavior contract: a streamed 70,000-octet upload
 and a bodyless sibling under a zero initial stream window validated frame by frame by the shared
 loopback peer in mode `zero-window-upload`, the same buffered upload as a guard, a streamed source
