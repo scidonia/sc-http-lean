@@ -143,3 +143,14 @@ lean_exe «transport-leanin-h2-outbound-loss-contract» where
   root := `H2OutboundLossContract
   srcDir := "check"
   moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 outbound credit-bounded behavior contract: a streamed 70,000-octet upload
+and a bodyless sibling under a zero initial stream window validated frame by frame by the shared
+loopback peer in mode `zero-window-upload`, the same buffered upload as a guard, a streamed source
+failure observed as `StreamFailure.refused` with its pull-stop discipline, and a post-close
+bodySource refusal that pulls nothing. Its root module arrives with the check source, and the
+executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-outbound-credit-contract» where
+  root := `H2OutboundCreditContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
