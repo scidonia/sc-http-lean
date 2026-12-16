@@ -7,6 +7,7 @@
   refusal, never a silent downgrade.
 -/
 import Http.Wire.Types
+import LeanIn.Net.Resolver
 import LeanIn.Runtime.Clock
 import LeanIn.Task.Basic
 
@@ -42,6 +43,13 @@ structure Config where
   loop can carry an exchange through the pool without an owner-affine carrier. -/
   clientKind : ClientKind := .pinned
 
+  /-- The resolver the host connect uses to turn the URL's authority into the addresses it
+  tries, in the order the resolver returns them. The default is `LeanIn.Net.Resolver.default`,
+  the runtime's libuv-backed lookup, so every route that does not configure a resolver resolves
+  as before. The field is function-valued, so `Config` carries no derived `Repr` or `BEq`
+  instance. -/
+  resolver : LeanIn.Net.Resolver := LeanIn.Net.Resolver.default
+
   /-- A certificate-authority file added to the platform trust store. Verification itself cannot
   be turned off. -/
   caFile : Option String := none
@@ -62,7 +70,6 @@ structure Config where
   /-- The ALPN protocols offered on an `https` exchange, in preference order. The session sends
   them in this order and the adapter does not reorder them. -/
   tlsAlpn : Array String := #["http/1.1"]
-deriving Repr, BEq
 
 /-- The runtime seams, cancellation token, and bounds one exchange runs under.
 
