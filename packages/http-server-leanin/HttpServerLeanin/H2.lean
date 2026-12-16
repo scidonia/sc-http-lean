@@ -9,30 +9,36 @@
   handler completes while the client sends nothing further is framed and written without waiting
   for another client frame.
 
-  Each request stream gets one bounded mailbox channel with one receiving computation: the stream's
-  worker task, spawned on the shared executor. The owner offers the stream's typed work item and
-  every body piece or trailers block with the channel's non-blocking `trySend`; when a mailbox is
-  full the message stays in the owner's per-stream pending queue, and every delivery opportunity
-  re-offers the queue's head until the mailbox is full or the queue is empty, so a not-yet-started
-  stream's work item and a live stream's trailing block are delivered promptly. The pending queue is
-  bounded by the pure core's withheld receive credit, because no `bodyConsumed` event is reported
-  for octets the handler has not received from the mailbox. Body pieces carry the stream offset the
-  pure core assigned; the body cursor asserts each piece continues at the expected offset, so order
-  is established by the offset relation rather than by channel delivery order. The typed work item
-  implements `Dispatch.MailboxJob` here without touching `Dispatch.lean`, so the dispatch seam does
-  not depend on how a handler is authored.
+  Under the default `.mailbox` dispatch (`H2Options.dispatch`), each request stream gets one
+  bounded mailbox channel with one receiving computation: the stream's worker task, spawned on the
+  shared executor. The owner offers the stream's typed work item and every body piece or trailers
+  block with the channel's non-blocking `trySend`; when a mailbox is full the message stays in the
+  owner's per-stream pending queue, and every delivery opportunity re-offers the queue's head until
+  the mailbox is full or the queue is empty, so a not-yet-started stream's work item and a live
+  stream's trailing block are delivered promptly. The pending queue is bounded by the pure core's
+  withheld receive credit, because no `bodyConsumed` event is reported for octets the handler has
+  not received from the mailbox. Under `.inline`, no per-stream mailbox channel, worker task, or
+  channel work item is created: the owner buffers the request body on its lane (reporting each
+  buffered piece as consumed) and, once the request side is complete — immediately for a bodyless
+  request — runs the handler computation on the connection's owner lane. Body pieces carry the
+  stream offset the pure core assigned; the body cursor asserts each piece continues at the
+  expected offset, so order is established by the offset relation rather than by channel delivery
+  order under both selections, and under `.inline` the cursor reads the owner-buffered snapshot.
+  Under `.mailbox` the typed work item implements `Dispatch.MailboxJob` here without touching
+  `Dispatch.lean`, so the dispatch seam does not depend on how a handler is authored.
 
-  Handler response sources run on `servePinned`'s blocking pool (`BlockingPool`/`spawnBlockingE`)
-  through the pool the route's pinned entrypoint creates. A handler or response-policy failure
-  before any response byte is stream-local: the route writes `RST_STREAM(INTERNAL_ERROR)` for that
-  stream, writes no response byte, retires the stream with its withheld connection credit returned,
-  and keeps serving the other streams. A peer reset or a connection-level failure closes the
-  stream's mailbox after setting its reset flag; the stream's single receiver drains every buffered
-  message without starting work for a reset stream, and a handler's body cursor reports the reset
-  instead of delivering queued body pieces. A connection-level failure writes a GOAWAY carrying its
-  mapped RFC 9113 error code, applies `failAll`, closes every active stream's mailbox and the event
-  channel, and reports the failure and every `failAll` stream outcome through the required
-  `onFailure` callback.
+  Handler response sources run on `servePinned`'s blocking pool (`BlockingPool`) through the pool
+  the route's pinned entrypoint creates. A handler or response-policy failure before any response
+  byte is stream-local: the route writes `RST_STREAM(INTERNAL_ERROR)` for that stream, writes no
+  response byte, retires the stream with its withheld connection credit returned, and keeps
+  serving the other streams. A peer reset or a connection-level failure closes the stream's
+  mailbox after setting its reset flag, or retires its inline stream with its reset flag set; a
+  mailbox stream's single receiver drains every buffered message without starting work for a reset
+  stream, and a handler's body cursor reports the reset instead of delivering queued or buffered
+  body pieces. A connection-level failure writes a GOAWAY carrying its mapped RFC 9113 error code,
+  applies `failAll`, closes every active stream's mailbox or resets and clears its inline stream
+  with its reset flag set, closes the event channel, and reports the failure and every `failAll`
+  stream outcome through the required `onFailure` callback.
 -/
 import HttpServerLeanin.Dispatch
 import HttpServerLeanin.Server
@@ -74,8 +80,9 @@ inductive H2BodyRead where
   | error (detail : String)
   deriving BEq
 
-/-- A live cursor over one HTTP/2 request body. Each pull is a runtime computation over the
-stream's mailbox: the handler's body reader is the mailbox's single receiving computation. -/
+/-- A live cursor over one HTTP/2 request body. Each pull is a runtime computation: under
+`.mailbox` it is the stream mailbox's single receiving computation, while under `.inline` it
+reads the owner-buffered request body. -/
 structure H2BodyReader where
   /-- The next observation from the body. -/
   next : LeanIn.Task.EAsync IO.Error H2BodyRead
@@ -1624,8 +1631,9 @@ response head has started is connection-level, not stream-local. A failure after
 byte was produced, a malformed or oversized header block, a flow-control or frame refusal, or any
 other connection-inconsistent event ends the connection: the route writes a GOAWAY carrying the
 failure's mapped RFC 9113 error code before closing, applies `failAll` so each active stream's
-mailbox is closed and drained with its reset flag set, and closes the event channel. Every failure
-reaches the required `onFailure` callback: a stream-scoped `H2Failure.stream streamId detail` for
+mailbox is closed and drained (or its inline stream reset and cleared) with its reset flag set,
+and closes the event channel. Every failure reaches the required `onFailure` callback: a
+stream-scoped `H2Failure.stream streamId detail` for
 a stream-local failure and for each active stream's `failAll` outcome, and one
 `H2Failure.connection detail` for the connection-level failure. The route is h2c only, with no
 admission bound; `handlerContext` is the caller's own value, `count?`, `forceHandoff` and
