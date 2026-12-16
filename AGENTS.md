@@ -471,7 +471,8 @@ Run every command through the flake from the repository root.
   executable under `packages/transport-leanin/check/`, built and run from the package directory
   against a loopback HTTP/2 peer the command compiles at run time into a temporary directory
   outside the repository — the tracked fixture peer for most contracts, and for the outbound
-  lane-release and connection-loss contracts a package-local peer; the peers bind only `127.0.0.1`,
+  lane-release, connection-loss, reset-scoping, stream-signals and duplex contracts a package-local
+  peer; the peers bind only `127.0.0.1`,
   and the peer's path is handed to the executable through `TRANSPORT_LEANIN_PEER` or its first
   argument. The `h2-carrier` contract pins one request over the owner-lane carrier bridge, the
   `h2-session` contract pins `h2Pool` → `Pool.toTransport` → `Session.openStream` end to end, the
@@ -493,7 +494,21 @@ Run every command through the flake from the repository root.
   contract pins streamed and buffered bodies waiting for granted credit under a zero initial
   stream window while the peer validates every DATA frame's stream, octets, credit, frame limit
   and END_STREAM position, a failing `bodySource` ending its stream typed `refused`, and a refused
-  post-close open pulling no source. A pinned h2 check creates its loop with
+  post-close open pulling no source, the `h2-outbound-reset-scoping` contract pins a peer
+  RST_STREAM with INTERNAL_ERROR (2) on the first-arrived of two active streams failing that
+  stream's own handle typed `StreamFailure.transport` carrying the refusal rendered for
+  `ProtocolError.reset 2` while the sibling completes with its own 200/`ok` response and
+  `Session.close` reports clean, the `h2-outbound-stream-signals` contract pins a caller-delivered
+  deadline signal and a handle-cancel signal each retiring only its own stream with
+  `StreamFailure.deadline` or `StreamFailure.cancelled`, a second signal on the settled handle
+  returning `.ok ()`, and the sibling completing with its own 200/`ok` response while the peer
+  validates on the wire that exactly one RST_STREAM carrying the CANCEL code (8) arrives on the
+  signaled stream and no other stream is reset, and the `h2-outbound-duplex` contract pins a gated
+  streamed request body still pulling while `DuplexHandle.read?` delivers response DATA pieces
+  `early` then `late` before the handle's `await` reports the assembled 200/`earlylate` response
+  at retirement, the sibling completing with its own 200/`ok` response, and the peer validating on
+  the wire that request DATA arrives after response DATA on the duplex stream. A pinned h2 check
+  creates its loop with
   `Runtime.withCarrierLoop` on the calling thread, issues every operation through `Runtime.runOn`
   against that loop, and keeps the connection inside the continuation; a multi-row check gives
   each row its own
@@ -508,7 +523,10 @@ Run every command through the flake from the repository root.
              transport-leanin-h2-outbound-session-contract \
              transport-leanin-h2-outbound-lane-release-contract \
              transport-leanin-h2-outbound-loss-contract \
-             transport-leanin-h2-outbound-credit-contract; do
+             transport-leanin-h2-outbound-credit-contract \
+             transport-leanin-h2-outbound-reset-scoping-contract \
+             transport-leanin-h2-outbound-stream-signals-contract \
+             transport-leanin-h2-outbound-duplex-contract; do
       lake build "$t" || exit 1
       artifacts=$(mktemp -d /tmp/transport-leanin-h2.XXXXXX)
       if [ "$t" = transport-leanin-h2-two-streams-contract ]; then
@@ -517,6 +535,12 @@ Run every command through the flake from the repository root.
         cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/H2OutboundLaneReleasePeer.c || exit 1
       elif [ "$t" = transport-leanin-h2-outbound-loss-contract ]; then
         cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/H2OutboundLossPeer.c || exit 1
+      elif [ "$t" = transport-leanin-h2-outbound-reset-scoping-contract ]; then
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/H2OutboundLossPeer.c || exit 1
+      elif [ "$t" = transport-leanin-h2-outbound-stream-signals-contract ]; then
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/H2OutboundSignalPeer.c || exit 1
+      elif [ "$t" = transport-leanin-h2-outbound-duplex-contract ]; then
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/H2OutboundDuplexPeer.c || exit 1
       else
         cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto || exit 1
       fi
