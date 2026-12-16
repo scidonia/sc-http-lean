@@ -1,11 +1,12 @@
 # Performance
 
 This is the repository's performance record: the serving routes on loopback against Node and
-hyper anchors, the outbound HTTP/2 dispatcher on one pinned connection, and the pure-core wire
-codecs as native executables. Every figure below was observed in an executed run and is quoted as
-it was printed. The headline rows are the canonical figures from the leased reference gcloud
-instance run described under **Reference instance**; the workstation development-loop baselines
-remain recorded under **Recorded workstation development-loop baseline**.
+hyper anchors, the outbound HTTP/2 dispatcher on one pinned connection, the pure-core wire
+codecs as native executables, and the HTTP/2 serving-cost decomposition on the owner lane. Every
+figure below was observed in an executed run and is quoted as it was printed. The headline rows
+are the canonical figures from the leased reference gcloud instance run described under
+**Reference instance**; the workstation development-loop baselines remain recorded under
+**Recorded workstation development-loop baseline**.
 
 ## Construction
 
@@ -574,4 +575,5 @@ clang links a generic `/lib64` interpreter the image cannot start.
   nix develop "path:$PWD" -c bash bench/contracts/anchor-servers.sh
   nix develop "path:$PWD" -c bash bench/contracts/dispatcher-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/decomp-shape.sh
+  nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
   ```
