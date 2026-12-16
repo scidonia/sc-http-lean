@@ -469,17 +469,31 @@ Run every command through the flake from the repository root.
 
 - `transport-leanin` pinned HTTP/2 contracts. Each pinned h2 route contract is its own check
   executable under `packages/transport-leanin/check/`, built and run from the package directory
-  against the tracked loopback HTTP/2 fixture peer, which the command compiles at run time into a
-  temporary directory outside the repository; the peers bind only `127.0.0.1`, and the peer's path
-  is handed to the executable through `TRANSPORT_LEANIN_PEER` or its first argument. The
-  `h2-carrier` contract pins one request over the owner-lane carrier bridge, the `h2-session`
-  contract pins `h2Pool` → `Pool.toTransport` → `Session.openStream` end to end, the
+  against a loopback HTTP/2 peer the command compiles at run time into a temporary directory
+  outside the repository — the tracked fixture peer for most contracts, and for the outbound
+  lane-release and connection-loss contracts a package-local peer; the peers bind only `127.0.0.1`,
+  and the peer's path is handed to the executable through `TRANSPORT_LEANIN_PEER` or its first
+  argument. The `h2-carrier` contract pins one request over the owner-lane carrier bridge, the
+  `h2-session` contract pins `h2Pool` → `Pool.toTransport` → `Session.openStream` end to end, the
   `h2-two-streams` contract pins two concurrent session streams with the nghttp2 peer's own
   stream-identifier assertion (peer compiled with the flags `pkg-config --cflags --libs libnghttp2`
   reports), the `h2-failure-scoping` contract pins a mid-connection stream reset as a typed failure
   on its own stream while the sibling completes, and a peer GOAWAY as typed failures on both active
   handles, and the `h2-credit-row` contract pins request-body uploads whose DATA frames the peer
-  validates against every granted credit row. A pinned h2 check creates its loop with
+  validates against every granted credit row. The `h2-outbound-session` contract pins the outbound
+  dispatcher's owner-thread connect, bodyless stream and close end to end, an off-owner connect
+  refusal, and a non-owner thread opening and awaiting its own stream while the owner drives the
+  loop, the `h2-outbound-lane-release` contract pins a stream awaited on the owner thread and one
+  awaited on a non-owner thread each completing on its own handle, and a sibling completing while
+  another stream's consumer is parked before awaiting its handle, the `h2-outbound-loss` contract
+  pins a peer GOAWAY, an end of input, and an abrupt reset each failing both active handles with
+  `StreamFailure.connectionLost` carrying the cause while `Session.close` reports
+  `Error.receiveFailed` with the same episode's detail, and a non-owner close during a parked owner
+  await failing the handle typed while that close reports clean, and the `h2-outbound-credit`
+  contract pins streamed and buffered bodies waiting for granted credit under a zero initial
+  stream window while the peer validates every DATA frame's stream, octets, credit, frame limit
+  and END_STREAM position, a failing `bodySource` ending its stream typed `refused`, and a refused
+  post-close open pulling no source. A pinned h2 check creates its loop with
   `Runtime.withCarrierLoop` on the calling thread, issues every operation through `Runtime.runOn`
   against that loop, and keeps the connection inside the continuation; a multi-row check gives
   each row its own
@@ -490,11 +504,19 @@ Run every command through the flake from the repository root.
     lake build &&
     for t in transport-leanin-h2-carrier-contract transport-leanin-h2-session-contract \
              transport-leanin-h2-two-streams-contract transport-leanin-h2-failure-scoping-contract \
-             transport-leanin-h2-credit-row-contract; do
+             transport-leanin-h2-credit-row-contract \
+             transport-leanin-h2-outbound-session-contract \
+             transport-leanin-h2-outbound-lane-release-contract \
+             transport-leanin-h2-outbound-loss-contract \
+             transport-leanin-h2-outbound-credit-contract; do
       lake build "$t" || exit 1
       artifacts=$(mktemp -d /tmp/transport-leanin-h2.XXXXXX)
       if [ "$t" = transport-leanin-h2-two-streams-contract ]; then
         cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" ../../fixtures/h2/h2-nghttp2-peer.c $(pkg-config --cflags --libs libnghttp2) || exit 1
+      elif [ "$t" = transport-leanin-h2-outbound-lane-release-contract ]; then
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/H2OutboundLaneReleasePeer.c || exit 1
+      elif [ "$t" = transport-leanin-h2-outbound-loss-contract ]; then
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/H2OutboundLossPeer.c || exit 1
       else
         cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto || exit 1
       fi

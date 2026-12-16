@@ -106,3 +106,51 @@ lean_exe «transport-leanin-h2-credit-row-contract» where
   root := `H2CreditRowContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 outbound dispatcher behavior contract: owner-thread connect over a
+bodyless GET yields the parsed 200/`ok` major-2 response on the handle `Outbound.Session.openStream`
+returns and closes with `none`; an off-owner connect returns a typed error naming the carrier-loop
+owner-thread precondition; and the two-stream-interleaved peer binds an owner-opened stream to its
+own 200/`first-body` response while a non-owner OS thread opens and awaits the other stream to its
+own 201/`second` response. Its root module arrives with the check source, and the executable links
+the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-outbound-session-contract» where
+  root := `H2OutboundSessionContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 outbound lane-release behavior contract: the gated-consumer row keeps a
+stream's application work parked behind a one-shot gate while the sibling completes and then lets
+the gated consumer await its own handle; the owner-await row awaits one stream on the owner
+thread and then waits on a non-owner sibling's completion promise without driving the lane, each
+handle bound to its own parsed response, against the package-local lane-release loopback peer
+(plaintext h2c, compiled separately with `-pthread` and no TLS library). Its root module arrives
+with the check source; the executable links only the libuv archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-lane-release-contract» where
+  root := `H2OutboundLaneReleaseContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 outbound connection-loss behavior contract: against the package-local loss
+loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in modes
+`loss-goaway`, `loss-eof`, `loss-abrupt`, and `loss-stall`, both active handles report the typed
+`StreamFailure.connectionLost` constructor carrying the episode's cause detail, close reports the
+episode's typed `Error.receiveFailed` note once and again on a second close, and a non-owner close
+while the owner awaits a stalled stream fails the handle from the `.done` arm and returns `none`.
+Its root module arrives with the check source; the executable links only the libuv archive
+LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-loss-contract» where
+  root := `H2OutboundLossContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 outbound credit-bounded behavior contract: a streamed 70,000-octet upload
+and a bodyless sibling under a zero initial stream window validated frame by frame by the shared
+loopback peer in mode `zero-window-upload`, the same buffered upload as a guard, a streamed source
+failure observed as `StreamFailure.refused` with its pull-stop discipline, and a post-close
+bodySource refusal that pulls nothing. Its root module arrives with the check source, and the
+executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-outbound-credit-contract» where
+  root := `H2OutboundCreditContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

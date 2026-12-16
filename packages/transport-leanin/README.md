@@ -27,6 +27,33 @@ sibling completes; a peer GOAWAY fails both active handles typed), and credit ro
 DATA frames the peer validates against every granted credit row). The route speaks the shared
 `Http.Session` stream capability, not the HTTP/1.1 exchange.
 
+Beside that pool route, the module carries the outbound HTTP/2 dispatcher route: one session opens
+streams over a single long-lived pinned connection through `TransportLeanin.H2.Outbound` —
+`Outbound.connect`, `Session.openStream` from any thread, `StreamHandle.await`, and `Session.close`.
+`Outbound.connect` is issued on the carrier loop's owning thread inside `Runtime.withCarrierLoop`;
+the connect body runs the h2c handshake and then the dispatcher lane on that lane, where the lane
+performs the HTTP/2 protocol work. `Session.openStream` is callable from any thread, offers the
+stream command to the lane non-blockingly, and returns a per-stream handle; `StreamHandle.await`
+reports that stream's assembled response or a typed `StreamFailure` (`connectionLost`, `transport`,
+`refused`, `cancelled`, or `deadline`), and `Session.close` ends the session. A request body may be
+buffered or streamed from a `Request.bodySource` under credit: the off-lane body worker pulls at
+most one piece beyond the octets already written to the wire, and withheld body work resumes on a
+`WINDOW_UPDATE` or SETTINGS credit wake. The route's behavior is pinned by four contracts under
+`check/` — the session contract (`transport-leanin-h2-outbound-session-contract`: an owner-thread
+connect and bodyless stream end to end, an off-owner connect refusal, and a non-owner thread opening
+a stream without the owner driving the loop and awaiting its own response while the owner drives
+the loop), the lane-release contract (`transport-leanin-h2-outbound-lane-release-contract`: a stream
+awaited on the owner thread and one awaited on a non-owner thread both complete, and a sibling
+completes while another stream's consumer is parked before awaiting its handle), the loss contract
+(`transport-leanin-h2-outbound-loss-contract`: a peer GOAWAY, an end of input, and an abrupt reset
+each fail the active handles with `StreamFailure.connectionLost` carrying the cause while
+`Session.close` reports `Error.receiveFailed` with the same episode's detail, and closing during a
+parked await fails the handle typed while the close reports clean), and the credit contract
+(`transport-leanin-h2-outbound-credit-contract`: zero-window streaming and buffered bodies wait for
+granted credit while the peer validates every DATA frame's stream, octets, credit, frame limit and
+END_STREAM, a failing `bodySource` ends its stream typed `refused`, and a refused post-close open
+pulls no source).
+
 ## Requirements
 
 The package depends on the root `http` package and two pinned runtime dependencies:
