@@ -488,10 +488,12 @@ Run every command through the flake from the repository root.
   A check of the owner-lane `pooledCarrier`/`pooledPool` route must create its loop with
   `Runtime.withCarrierLoop` on the calling thread, issue every carrier operation through
   `Runtime.runOn` against that loop, and keep the pool and carriers inside the continuation. A
-  `sharedPooledPool` check must use a caller with no carrier loop, keep worker 0 and its owner loop
-  actively driven until calls finish, and avoid LeanIn carrier-task or nonzero-worker callers; the
-  wrapper starts no driver. Finish calls and close carriers on the owner lane before loop/executor
-  shutdown.
+  `sharedPooledPool` check may use either supported caller shape: the supplied-loop owner
+  (`sharedPooledPool` dispatches an owner caller on the owner lane through the owner-TID check and
+  `Runtime.runOn`) or a loopless non-carrier caller (dispatched to a worker), keeping worker 0 and
+  its owner loop actively driven until calls finish; a caller owning a *different* loop is refused,
+  and LeanIn carrier-task callers are avoided; the wrapper starts no driver. Finish calls and close
+  carriers on the owner lane before loop/executor shutdown.
   ```bash
   artifacts=$(mktemp -d /tmp/transport-leanin-check.XXXXXX)
   trap 'rm -rf "$artifacts"' EXIT
