@@ -203,7 +203,10 @@ whose server-side scripted handler is held by a second in-process one-shot gate;
 `StreamHandle.cancel` and it returns `.ok`, awaits that stream's own handle to drive the loop, and
 the parked non-owner consumer's recorded outcome is the typed `StreamFailure.cancelled` — an
 entered non-owner await receiving an owner-caused typed cancellation through the real pairing —
-before the gate releases and the session closes.
+before the gate releases and the session closes. The pinned property is the lane-release content
+plus this typed entered-await witness: when a parked consumer enters its await during the sibling
+window is not observable from the public API, so the contract states that limit rather than
+pinning the literal entry timing.
 
 ## Server-sent events
 
