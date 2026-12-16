@@ -6,8 +6,8 @@ The micro-benchmark package for the pure wire codecs: the HTTP/1.1 request-head 
 HTTP/2 frame codec, and the HPACK encoder and decoder. Each executable drives one fixed
 in-memory workload on a native binary and prints two separately timed passes.
 
-The package requires only the root `http` package, because the pure codecs need no adapter
-package and the executables link no adapter native library.
+The pure-codec executables need only the root `http` package and link no adapter native
+library; the serving-route executable drives the LeanIn adapter packages directly.
 -/
 
 package «bench» where
@@ -17,6 +17,12 @@ package «bench» where
 
 /-- The pure package whose wire codecs the benchmarks drive directly. -/
 require http from ".."
+
+/-- The LeanIn HTTP/1.1 adapter whose shared pool the caller-owned `serveShared` route requires. -/
+require «transport-leanin» from "../packages/transport-leanin"
+
+/-- The serving routes the server executable drives. -/
+require «http-server-leanin» from "../packages/http-server-leanin"
 
 /-- The shared timing harness. A `lean_exe` compiles only its root module, so the modules the
 roots import are registered here as a library; the executable roots stay out of the library. -/
@@ -48,3 +54,12 @@ lean_exe «bench-hpack-encode» where
 lean_exe «bench-hpack-decode» where
   root := `HpackDecode
   srcDir := "."
+
+/-- The serving-route server executable: one mode per `{h1, h2} × {serve, serveShared,
+serveDispatched (1 and N workers)}` arm on loopback. It links the same native libraries as every
+`http-server-leanin` check executable. -/
+@[default_target]
+lean_exe «bench-serving» where
+  root := `ServeBench
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
