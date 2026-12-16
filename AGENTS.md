@@ -811,10 +811,10 @@ its own manifest inherits the adapters' resolved pins.
   (`docs/releases/0.18.0.md`, section "`recvUntil`: delimiter-delimited reads (#184)"),
   `Runtime.connectPinned` for pinned outbound connect (section "Outbound pinned story
   (#179)"), and `Runtime.Pinned.race2` for the pinned two-arm race (section
-  "Stop-raced receive and the pinned two-arm race (#180)"). This repository deliberately does
-  not adopt any of them: no call site changes, and nothing outside the existing surfaces is
-  used. This note records the upstream additions and claims no behavior change for this
-  repository.
+  "Stop-raced receive and the pinned two-arm race (#180)"). Of the three, `recvUntil` remains
+  deliberately unadopted (the head scanning stays pure and theorem-backed); `connectPinned` and
+  `race2` are adopted by the outbound h2 dispatcher (`TransportLeanin/H2/Outbound.lean`),
+  whose contracts pin their use. This note records the upstream additions.
 
 ### LeanIn 0.10 follow-ups
 
