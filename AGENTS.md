@@ -423,9 +423,10 @@ Run every command through the flake from the repository root.
   awaits each per-stream `Outbound.StreamHandle.await` (one await from the owner thread, one from
   a non-owner OS thread), and closes with `Outbound.Session.close`, while the route serves the
   scenario on its own executor. The only doubles are scripted handlers, a check-owned handler
-  register recording each request's path and stream identifier, and an in-process one-shot gate
-  shared between the check and the scripted `/parked` handler; no external network, peer process,
-  model, clock, or fixture file is involved. The check executable runs under an outer `timeout`.
+  register recording each request's path and stream identifier, and in-process one-shot gates
+  shared between the check and the scripted `/parked` and `/held` handlers; no external network,
+  peer process, model, clock, or fixture file is involved. The check executable runs under an
+  outer `timeout`.
   The gated-consumer scenario opens stream A (`GET /parked`) and sibling stream C
   (`GET /released`) on one connection before awaiting either; the route's scripted `/parked`
   handler parks on the in-process gate before returning A's response, so the non-owner thread
@@ -437,7 +438,12 @@ Run every command through the flake from the repository root.
   T_A's await on A returns A's own scripted status, headers, body octets, and version major 2 on
   A's own handle; the handler register records both request paths as started and completed with
   distinct peer stream identifiers 1 and 3 in some assignment, and `Session.close` returns none.
-  The
+  A second scenario, `outbound-seam-cancel-witness`, opens `GET /held` whose server-side scripted
+  handler is held by a second in-process one-shot gate; the owner calls `StreamHandle.cancel` and
+  it returns `.ok`, awaits the stream's own handle to drive the loop, and the parked non-owner
+  consumer's recorded outcome is the typed `StreamFailure.cancelled` — a non-owner await
+  demonstrably entered and received an owner-caused typed cancellation through the real pairing —
+  before the gate releases and the session closes. The
   outbound seam contract must run after the server-contracts block below has built the `H2`
   contract modules: the route-checks block's import-closure check resolves every registered check
   module, including this seam module, so the block that builds the h2 server-contract modules
