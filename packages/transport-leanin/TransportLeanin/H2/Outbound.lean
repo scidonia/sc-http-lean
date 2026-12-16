@@ -1,0 +1,2070 @@
+/-
+  The outbound HTTP/2 dispatcher over one long-lived pinned connection.
+
+  This module adds a client-side dispatcher beside the owner-lane routes in
+  `TransportLeanin.H2.Carrier` and `TransportLeanin.H2.Pool`. One pinned connection is opened
+  with `LeanIn.Runtime.connectPinned`; the connect is issued on the carrier loop the caller owns
+  from `LeanIn.Runtime.withCarrierLoop`, on the lane that drives that loop, as `connectPinned`
+  requires. The connection's body is the session's lifetime loop: it performs the h2c
+  prior-knowledge handshake, sends and receives HTTP/2 frames through the pure `Http.H2` core, and
+  returns only when the session is closed or the connection is lost, closing the connection when
+  it returns.
+
+  ## Dispatcher lane, wake path and loop
+
+  The lane loop runs inside `connectPinned`'s body, on the verified owner lane of the caller's
+  executor worker 0. When it has no buffered complete frame and no queued command it parks on
+  `LeanIn.Runtime.Pinned.race2` racing the connection read arm against a wake arm:
+
+  * the read arm admits at most one `PinnedConn.recv` at a time. Its outcome is stashed in a
+    `Join` cell before the arm returns (`race2ReadArm`), so a wake-win never discards a completed
+    read's bytes. Across iterations the lane retains the outstanding read's cell and races an
+    await of that same cell until the read resolves; no second read is admitted while one is
+    outstanding, so a parked losing read is never reticketed and no bytes are dropped;
+  * the wake arm awaits the mailbox's current wake cell, which a cross-thread `openStream`
+    resolves after enqueuing its command. A wake cell is replaced only after the lane drains the
+    commands it signals, so a parked wake arm cannot consume a command meant for the lane.
+
+  `Session.openStream` is callable from any thread. It validates and HPACK-encodes the request
+  (`withoutIndexing`, so no connection-wide dynamic-table state is touched before the lane), adds
+  the stream's completion latch to the session's live set, and offers the command to the bounded
+  mailbox without blocking: a full or closed mailbox returns a typed refusal. It returns a
+  per-stream `StreamHandle`; `StreamHandle.await` yields the stream's own typed outcome.
+
+  ## The lane never blocks on application work
+
+  The lane executes only framing and protocol work: it feeds complete frames to the pure core,
+  writes the core's frame actions, and records the core's raw stream completions. A stream's
+  completion is signalled through its latch's wake path, which resumes an awaiting thread on that
+  thread's own route; response assembly (`resultToResponse`) and failure classification run in
+  `StreamHandle.await` on the awaiting thread, never on the lane. A stream whose caller has not
+  awaited its handle keeps only its latch; a stream whose consumer is stalled blocks only that
+  consumer. The lane's raw completions for an iteration are delivered after that iteration's
+  buffered frames and actions are processed, so an awaited stream's completion cannot stop the
+  loop driver before the rest of the received frames have been processed. On close or connection
+  loss the lane returns from its loop and the connection episode's teardown step fails every
+  remaining live stream and resolves the session exit, without the lane waiting for application
+  work to finish.
+
+  ## Driver discipline
+
+  The lane is a task on the caller's executor worker 0, progressed whenever the owning thread
+  drives the carrier loop through `LeanIn.Runtime.runOn`. `Outbound.connect`, `StreamHandle.await`,
+  `DuplexHandle.await`, `DuplexHandle.read?` and
+  `Session.close` drive the loop themselves when called from the loop's owning thread (the
+  thread inside `Runtime.withCarrierLoop`). On that owning thread `StreamHandle.await` and
+  `DuplexHandle.await` park a completion wait on the handle's latch and `DuplexHandle.read?` parks
+  a queue wait on the duplex queue's wake cell (a `runOn` program the loop driver pumps while the
+  lane's read and wake arms run), and `Session.close` parks on the session's exit while the loop
+  driver finishes teardown. On any other thread `StreamHandle.await`/`DuplexHandle.await` wait on
+  the handle's latch condvar, `DuplexHandle.read?` waits on the duplex queue's condvar, and
+  `Session.close` waits on the session's exit condvar; the owning thread must be driving the loop
+  concurrently (for example by awaiting another handle or closing the session), and
+  `Session.openStream`/`Session.openStreamDuplex` only enqueue and never need the lane to be
+  running.
+
+  ## Credit bounds, body sources and the credit wake
+
+  Request DATA is framed and debited by the pure `Http.H2.Multiplexer` core: buffered body bytes
+  beyond the peer's granted connection and stream send credit stay in the core and are framed only
+  when `WINDOW_UPDATE` or a SETTINGS change grants credit, so the dispatcher never writes DATA
+  beyond granted credit; every outbound DATA frame is one of the core's frame actions. Response
+  DATA is accumulated by the core and its receive credit returned as the core consumes it.
+
+  A request body may be buffered (`Request.body`) or streamed from the caller's `BodySource`. For a
+  streamed body, `Session.openStream` opens HEADERS without END_STREAM and carries the source's
+  declared length when it has one (the `content-length` field when the caller did not supply one,
+  and the core's declared-length accounting). The octets stay in the caller's source: one body
+  worker per stream runs off the lane (a dedicated thread, since a source may block on file or
+  network IO) and pulls one piece at a time. The lane admits the stream only after the core has
+  written its HEADERS and the stream is active, so no pull precedes the HEADERS write. After the
+  worker offers a piece through the mailbox it records the offered octets and waits for the lane
+  to report those same octets written on the wire before pulling the next piece; the writer is the
+  lane's `pinnedSend` of the core's DATA action. Only the one piece in flight is held by the
+  dispatcher, and the rest of the body waits in the caller's `BodySource`. The lane feeds each
+  offered piece into the pure core as `bodyChunk`, and the source's end or failure as `bodyEnd` or
+  `bodyFailed`, keeping octet order and END_STREAM placement the core's. A source failure ends the
+  stream typed through the core's own transition, and a stream retirement or connection teardown
+  marks the stream's body gate finished so the worker makes no further source pulls; a refused
+  `openStream` spawns no worker and pulls nothing.
+
+  The lane never busy-waits or parks on a full send window. Withheld body work resumes when a
+  `WINDOW_UPDATE` or SETTINGS frame arrives on the race2 read arm: the pure core frames the
+  now-credit-permitted DATA in the same iteration, the lane writes it and signals the stream's
+  body gate with the written octet count, and the woken worker pulls the next piece and offers it
+  through the mailbox, whose wake cell the lane's wake arm awaits. A credit wake is therefore an
+  off-lane gate signal followed by a wake-arm command, with no timer or poll.
+
+  This route's public surface is one request to one response per stream, and the handle's `await`
+  returns the assembled `Http.Response` (version major 2, trailers not represented) or a typed
+  `StreamFailure`. `StreamHandle.cancel` and `StreamHandle.deadline` deliver caller-signalled
+  per-stream cancellation: each enqueues its command on the bounded mailbox without blocking (a
+  full or closed mailbox returns `StreamFailure.refused` or `StreamFailure.connectionLost`),
+  finishes the stream's body gate so a streamed request worker stops pulling, and returns `.ok ()`.
+  The lane feeds the pure core's `Event.cancel` or `Event.deadline` for that handle's stream, so
+  the core writes one `RST_STREAM` carrying the CANCEL code (8) on that stream alone and the
+  handle's `await` reports `StreamFailure.cancelled` or `StreamFailure.deadline`; sibling streams
+  are untouched, and a signal on an already-completed stream is ignored with `await` still
+  returning the stream's terminal outcome. A connection loss fails every live stream
+  with a typed outcome and ends the connection through the `connectPinned` `.lost` arm:
+  connection-level causes — end of input, a read-arm or socket failure, a peer GOAWAY, a write-arm
+  failure ending the connection, or teardown after an observed loss — fail every live stream with
+  `StreamFailure.connectionLost` carrying the cause detail, while a stream-scoped refusal keeps the
+  adapter's existing failure mapping (that stream's protocol or compression refusal is
+  `StreamFailure.transport` with `Error.receiveFailed`, a request refusal is
+  `StreamFailure.refused`, and a cancelled or deadline signal keeps its own constructor).
+  `Session.close` reports a connection-level loss as `some Error.receiveFailed` carrying the cause
+  detail on its clean/lost distinction, and later `Session.openStream` calls refuse typed once the
+  mailbox closes. The per-stream request/body plumbing stays package-internal so a later
+  full-duplex surface can extend this module without changing these public types.
+
+  `Session.openStreamDuplex` returns a `DuplexHandle` for a request whose body streams while the
+  response body is delivered incrementally: `DuplexHandle.read?` yields `.data` pieces of response
+  DATA octets as the lane observes them off the wire, while the request `BodySource` keeps
+  pulling under its credit discipline, and `DuplexHandle.await` returns the assembled authoritative
+  `Http.Response` once the core retires the stream. The lane publishes each response DATA frame's
+  application payload (padding stripped) to the stream's queue after that iteration's frames are
+  processed, non-blockingly beside the completion latches, and ends the queue when the stream
+  retires so `read?` returns `none` after the queued pieces are drained. The decoded response head
+  is not available before retirement: the pure core publishes it only at retirement, so `read?`
+  is DATA-level only and the status and headers arrive through `await`. The body `await` returns
+  is the core's authoritative assembly, byte-identical to the delivered pieces plus any the
+  reader did not consume.
+
+  `Session.openSubscription` opens one subscription stream from any thread with the same request
+  validation, non-blocking mailbox offer, body gate and streamed request-body path as
+  `Session.openStream`. The subscription's response DATA application payloads are routed by the
+  dispatcher's stream binding to a per-subscription delivery queue, and one dedicated per-
+  subscription worker pulls that queue in wire order and calls the caller's `onMessage` callback
+  per payload. The worker never runs on the connection lane and never signals it; a throwing
+  callback stops only that subscription's worker and exits, leaving the stream's lifecycle and
+  sibling subscriptions untouched. `SubscriptionHandle` is an opaque token over the embedded
+  stream handle: `await` reports the assembled authoritative `Response` at retirement, and
+  `cancel` and `deadline` ride the stream handle's signal behavior unchanged. This seam is
+  transport-flavored scope: operation routing is keyed on the dispatcher's stream binding, it
+  carries no GraphQL protocol semantics and no wire-level operation id, and the profile layer
+  belongs upstream of this package.
+
+  `SubscriptionHandle.complete` is the orderly client-side close. For a subscription opened with a
+  streamed `Request.bodySource`, it finishes the stream's body gate so the body worker stops
+  pulling and offers the core's existing `bodyEnd` command through the bounded mailbox, so the
+  request side ends through the core's END_STREAM stream lifecycle and the stream retires when the
+  peer completes its response side; `await` then reports the assembled response and the delivery
+  queue ends. Acceptance returns `.ok ()`, a full mailbox returns `StreamFailure.refused` and a
+  closed mailbox `StreamFailure.connectionLost`, mirroring the caller-signalled stream commands.
+  For a bodyless or buffered request the whole request side is already submitted to the core (a
+  buffered body is framed as credit allows), so `complete` returns `.ok ()` as a benign no-op
+  without a mailbox round-trip and offers nothing; the wire-visible END_STREAM, when the body
+  has one, comes from the core's own framing discipline. `complete` is idempotent: a
+  second call on an already-completed or retired subscription returns `.ok ()` and offers nothing,
+  and signaling a stream whose binding is gone does not error. The invalid arm is peer-initiated
+  and maps through the existing typed vocabulary: a peer reset or protocol refusal retires the
+  stream as `StreamFailure.transport` carrying the route's rendered refusal detail, and connection
+  loss retires it as `StreamFailure.connectionLost`; caller `cancel` and `deadline` keep their
+  typed constructors and wire behavior.
+
+  This module is imported directly (`import TransportLeanin.H2.Outbound`); the package facade does
+  not re-export it.
+-/
+import Http.H2
+import Http.Value
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Io
+import LeanIn.Runtime.Net
+import LeanIn.Sched.Executor
+import LeanIn.Task.Basic
+import LeanIn.Task.Error
+import Std.Sync.Mutex
+import TransportLeanin.Config
+import TransportLeanin.Error
+
+namespace TransportLeanin.H2.Outbound
+
+open Http
+
+/-! ## Failure vocabulary -/
+
+/-- Why a dispatcher stream produced no response. -/
+inductive StreamFailure where
+  /-- A carrier or HTTP/2 failure for this stream, carried on the adapter's error channel. -/
+  | transport (error : Error)
+  /-- The dispatcher's connection ended before this stream produced a response. -/
+  | connectionLost (detail : String)
+  /-- The stream was cancelled by its handle. -/
+  | cancelled
+  /-- The stream reached its deadline. -/
+  | deadline
+  /-- The stream was refused locally before it was submitted. -/
+  | refused (detail : String)
+  deriving Repr, BEq
+
+/-- The text of a thrown `IO.Error`. -/
+private def causeText : IO.Error → String
+  | .userError message => message
+  | other => toString other
+
+/-- Map one connect refusal onto the adapter's error channel. -/
+private def connectFailureError : LeanIn.Runtime.Io.ConnectFailure → Error
+  | .timedOut => .connectFailed "connect: the deadline expired"
+  | .failed message => .connectFailed message
+  | .local message => .connectFailed s!"connect: {message}"
+
+/-- The adapter class for one HTTP/2 carrier failure. -/
+private def transportErrorToError : Http.H2.TransportError → Error
+  | .writeFailed detail => .sendFailed detail
+  | .readFailed detail => .receiveFailed detail
+  | .closed => .receiveFailed "the HTTP/2 connection closed"
+
+/-- Map one HTTP/2 exchange refusal onto the stream-failure vocabulary. -/
+private def streamFailureOfExchangeError : Http.H2.ExchangeError → StreamFailure
+  | .transport error =>
+      match error with
+      | .closed => .connectionLost "the HTTP/2 connection closed"
+      | other => .transport (transportErrorToError other)
+  | .protocol error => .transport (.receiveFailed s!"HTTP/2 protocol refusal: {reprStr error}")
+  | .hpack error => .transport (.receiveFailed s!"HTTP/2 header-compression refusal: {reprStr error}")
+  | .unsupportedRequest detail => .refused detail
+
+/-- Map one terminal HTTP/2 stream failure onto the stream-failure vocabulary. -/
+private def streamFailureOfStreamError : Http.H2.StreamError → StreamFailure
+  | .transport error =>
+      match error with
+      | .closed => .connectionLost "the HTTP/2 connection closed"
+      | .readFailed detail => .connectionLost detail
+      | other => .transport (transportErrorToError other)
+  | .protocol error => .transport (.receiveFailed s!"HTTP/2 protocol refusal: {reprStr error}")
+  | .hpack error => .transport (.receiveFailed s!"HTTP/2 header-compression refusal: {reprStr error}")
+  | .unsupportedRequest detail => .refused detail
+  | .cancelled => .cancelled
+  | .deadline => .deadline
+
+/-- The one-line detail a connection-ending stream error carries. -/
+private def streamErrorText : Http.H2.StreamError → String
+  | .transport error =>
+      match error with
+      | .writeFailed detail => s!"writing to the HTTP/2 connection failed: {detail}"
+      | .readFailed detail => detail
+      | .closed => "the HTTP/2 connection closed"
+  | .protocol error => s!"HTTP/2 protocol refusal: {reprStr error}"
+  | .hpack error => s!"HTTP/2 header-compression refusal: {reprStr error}"
+  | .unsupportedRequest detail => detail
+  | .cancelled => "the stream was cancelled"
+  | .deadline => "the stream reached its deadline"
+
+/-- The typed classification of one connection-ending episode: the outcome every live stream
+receives and the adapter error `Session.close` reports. -/
+private structure Loss where
+  /-- The outcome a live stream that produced no response receives. -/
+  streamFailure : StreamFailure
+  /-- The error `Session.close` reports for the lost connection. -/
+  error : Error
+
+/-- Classify a connection that ended without a response: every stream reports the cause detail on
+`StreamFailure.connectionLost`, and close reports the carrier read failure. -/
+private def connectionLostLoss (detail : String) : Loss :=
+  { streamFailure := .connectionLost detail
+    error := .receiveFailed detail }
+
+/-- Classify a connection-level error that ended the lane: the cause is the connection's, so every
+live stream receives `StreamFailure.connectionLost` carrying the cause detail even when the pure
+core classified the cause as a protocol or transport value. -/
+private def connectionLossOfError (error : Http.H2.StreamError) : Loss :=
+  connectionLostLoss (streamErrorText error)
+
+/-- Classify a connection episode whose `.lost` arm carried an unrecorded cause. -/
+private def lostCauseLoss (cause : IO.Error) : Loss :=
+  connectionLostLoss (causeText cause)
+
+/-- Assemble the whole response a handle reports from a completed HTTP/2 result.
+`Http.Response` has no trailer field, so `result.trailers` are not represented. -/
+private def resultToResponse (result : Http.H2.Result) : Response :=
+  { version := { major := 2, minor := none }
+    status := result.status
+    headers := result.headers
+    body := result.body }
+
+/-- One stream's raw completion, recorded by the lane and resolved into the public outcome by the
+awaiting thread. The lane records only what the pure core produced; response assembly and failure
+classification run in `StreamHandle.await`, never on the connection lane. -/
+private inductive Completion where
+  /-- The pure core retired the stream with this outcome. -/
+  | settled (outcome : Except Http.H2.StreamError Http.H2.Result)
+  /-- The request was refused before the core submitted a stream. -/
+  | exchangeRefused (error : Http.H2.ExchangeError)
+  /-- The connection or session ended before the stream produced a response, classified by the
+  episode's loss mapping. -/
+  | failed (failure : StreamFailure)
+
+/-- Resolve one raw completion into the public typed outcome. Runs on the awaiting thread. -/
+private def completionToOutcome : Completion → Except StreamFailure Response
+  | .settled (.ok result) => .ok (resultToResponse result)
+  | .settled (.error error) => .error (streamFailureOfStreamError error)
+  | .exchangeRefused error => .error (streamFailureOfExchangeError error)
+  | .failed failure => .error failure
+
+/-! ## Completion latch -/
+
+/-- One one-shot outcome cell with both a `Join` for the owner-await driver and a condvar for a
+waiting non-owner thread. -/
+private structure Latch (α : Type) where
+  state : Std.Mutex (Option α)
+  ready : Std.Condvar
+  cell : LeanIn.Task.Join α
+  token : LeanIn.Task.Cancel
+  push : LeanIn.Task.Item → BaseIO Unit
+
+namespace Latch
+
+private def new {α : Type} (push : LeanIn.Task.Item → BaseIO Unit) : IO (Latch α) := do
+  pure { state := ← Std.Mutex.new (none : Option α)
+         ready := ← Std.Condvar.new
+         cell := ← LeanIn.Task.Join.new
+         token := ← LeanIn.Task.Cancel.new
+         push }
+
+/-- Publish the first outcome; a later publication is ignored. -/
+private def publish {α : Type} (latch : Latch α) (value : α) : IO Unit := do
+  let first ← latch.state.atomically do
+    match ← get with
+    | some _ => pure false
+    | none =>
+        set (some value)
+        pure true
+  if first then
+    let _ ← LeanIn.Task.Join.resolveFirst? latch.cell latch.push value
+    latch.ready.notifyAll
+
+private def peek {α : Type} (latch : Latch α) : IO (Option α) :=
+  latch.state.atomically do pure (← get)
+
+private def awaitBlocking {α : Type} (latch : Latch α) : IO α :=
+  latch.state.atomicallyOnce latch.ready
+    (pred := do return (← get).isSome)
+    (k := do
+      match ← get with
+      | some value => pure value
+      | none => throw (IO.userError
+          "TransportLeanin.H2.Outbound: a completion latch woke with no outcome published"))
+
+private def awaitAsync {α : Type} (latch : Latch α) : LeanIn.Task.Async α :=
+  LeanIn.Task.Async.await (⟨latch.cell, latch.token⟩ : LeanIn.Task.Task α)
+
+end Latch
+
+/-! ## Pinned helpers -/
+
+/-- A `partial` definition needs an inhabitant for its nonterminating fallback; a failed pinned
+computation inhabits every pinned type. -/
+private instance : Inhabited (LeanIn.Runtime.Pinned α) :=
+  ⟨LeanIn.Runtime.Pinned.fail default⟩
+
+/-- Run one `IO` action on the connection's owner lane and resume the pinned step there. -/
+private def ownerIO {α : Type} (pc : LeanIn.Runtime.PinnedConn) (action : IO α) :
+    LeanIn.Runtime.Pinned α := do
+  let result ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
+    let outcome : Except IO.Error α ←
+      try pure (.ok (← action)) catch error => pure (.error error)
+    resume (match outcome with
+      | .ok value => .value value
+      | .error error => .error error)
+  match result with
+  | .value value => pure value
+  | .error error => throw error
+  | .abort error => throw error
+
+/-- Send bytes on the pinned connection and keep a failure as a value. -/
+private def pinnedSend (pc : LeanIn.Runtime.PinnedConn) (bytes : ByteArray) :
+    LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
+  LeanIn.Runtime.Pinned.handle
+    (show LeanIn.Runtime.Pinned (Except IO.Error Unit) from do
+      LeanIn.Runtime.PinnedConn.send pc bytes
+      pure (.ok ()))
+    (fun error => pure (.error error))
+
+/-- Receive up to `size` bytes on the pinned connection and keep a failure as a value. -/
+private def pinnedRecv (pc : LeanIn.Runtime.PinnedConn) (size : UInt64 := 65536) :
+    LeanIn.Runtime.Pinned (Except IO.Error (Option ByteArray)) :=
+  LeanIn.Runtime.Pinned.handle
+    (show LeanIn.Runtime.Pinned (Except IO.Error (Option ByteArray)) from do
+      let bytes ← LeanIn.Runtime.PinnedConn.recv pc size
+      pure (.ok bytes))
+    (fun error => pure (.error error))
+
+/-- Await a `Join` cell from inside a pinned computation. The task token is not consulted by
+`Task.Async.await`; one token per session is reused for this read-only wait handle. -/
+private def awaitJoinPinned {α : Type} (token : LeanIn.Task.Cancel)
+    (cell : LeanIn.Task.Join α) : LeanIn.Runtime.Pinned α := do
+  LeanIn.Runtime.Pinned.awaitShared
+    (LeanIn.Runtime.Shared.ofEAsync
+      (LeanIn.Task.EAsync.ofAsync
+        (LeanIn.Task.Async.await (⟨cell, token⟩ : LeanIn.Task.Task α))))
+
+/-! ## Command mailbox -/
+
+/-- One command a cross-thread `openStream` or an off-lane body worker hands to the lane. The
+request header block is already HPACK-encoded and the handle's completion is registered in the
+session's live set by its id. A streamed body arrives as `bodyChunk` (one non-empty piece, never
+the declared final piece: the core's `bodyEnd` ends the upload), `bodyEnd`, or `bodyFailed`. -/
+private inductive Command where
+  | open (handleId : Nat) (block : ByteArray) (endStream : Bool) (body : ByteArray)
+      (declared : Option Nat)
+  | bodyChunk (handleId : Nat) (piece : ByteArray)
+  | bodyEnd (handleId : Nat)
+  | bodyFailed (handleId : Nat) (detail : String)
+  | cancel (handleId : Nat)
+  | deadline (handleId : Nat)
+
+private inductive OfferResult where
+  | sent
+  | full
+  | closed
+
+private structure MailboxState where
+  front : List Command := []
+  back : List Command := []
+  count : Nat := 0
+  closed : Bool := false
+  wake : LeanIn.Task.Join Unit
+
+private structure CommandMailbox where
+  state : Std.Mutex MailboxState
+  /-- Signalled when a drain makes room or the mailbox closes, so an off-lane body worker
+  waiting to offer its one piece resumes without spinning. -/
+  space : Std.Condvar
+
+private def commandMailboxCapacity : Nat := 64
+
+namespace CommandMailbox
+
+private def new : IO CommandMailbox := do
+  let wake ← LeanIn.Task.Join.new
+  let state ← Std.Mutex.new ({ wake := wake } : MailboxState)
+  let space ← Std.Condvar.new
+  pure { state, space }
+
+/-- Offer one command without blocking. A full or closed mailbox refuses the command. -/
+private def offer (mailbox : CommandMailbox) (command : Command)
+    (push : LeanIn.Task.Item → BaseIO Unit) : IO OfferResult := do
+  let result : Except OfferResult (LeanIn.Task.Join Unit) ←
+    mailbox.state.atomically do
+      let st ← get
+      if st.closed then
+        pure (.error .closed)
+      else if st.count >= commandMailboxCapacity then
+        pure (.error .full)
+      else
+        set { st with back := command :: st.back, count := st.count + 1 }
+        pure (.ok st.wake)
+  match result with
+  | .error outcome => pure outcome
+  | .ok wake =>
+      let _ ← LeanIn.Task.Join.resolveFirst? wake push ()
+      pure .sent
+
+/-- Take every queued command in FIFO order and report whether the mailbox is closed. The wake
+cell is replaced only when commands were taken, so a parked wake arm stays on the cell a later
+offer resolves. -/
+private def drain (mailbox : CommandMailbox) : IO (List Command × Bool) := do
+  let (result, took) ← mailbox.state.atomically do
+    let st ← get
+    if st.count == 0 then
+      pure (([], st.closed), false)
+    else
+      let commands := st.front ++ st.back.reverse
+      let fresh ← LeanIn.Task.Join.new
+      set ({ front := [], back := [], count := 0, closed := st.closed, wake := fresh } :
+        MailboxState)
+      pure ((commands, st.closed), true)
+  if took then
+    mailbox.space.notifyAll
+  pure result
+
+/-- The wake cell the lane's wake arm awaits. -/
+private def currentWake (mailbox : CommandMailbox) : IO (LeanIn.Task.Join Unit) :=
+  mailbox.state.atomically do pure (← get).wake
+
+/-- Close the mailbox and wake the parked wake arm. Idempotent. -/
+private def close (mailbox : CommandMailbox)
+    (push : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
+  let wake? ← mailbox.state.atomically do
+    let st ← get
+    if st.closed then
+      pure none
+    else
+      set { st with closed := true }
+      pure (some st.wake)
+  mailbox.space.notifyAll
+  match wake? with
+  | none => pure ()
+  | some wake =>
+      let _ ← LeanIn.Task.Join.resolveFirst? wake push ()
+      pure ()
+
+/-- Offer one command, waiting for room when the mailbox is full. Used only by an off-lane body
+worker, whose offer may wait on a bounded mailbox; `openStream` keeps the non-blocking `offer`
+and its `.full` refusal. Returns `false` when the mailbox is closed. -/
+private partial def offerWaiting (mailbox : CommandMailbox) (command : Command)
+    (push : LeanIn.Task.Item → BaseIO Unit) : IO Bool := do
+  match ← offer mailbox command push with
+  | .sent => pure true
+  | .closed => pure false
+  | .full =>
+      mailbox.state.atomicallyOnce mailbox.space
+        (pred := do
+          let st ← get
+          return st.closed || st.count < commandMailboxCapacity)
+        (k := pure ())
+      offerWaiting mailbox command push
+
+end CommandMailbox
+
+/-! ## Body pull gate -/
+
+/-- The per-stream coordination between the lane and one off-lane body worker. `admitted` is set
+once the core has written the stream's HEADERS and the stream is active, so no source pull
+precedes the HEADERS write. `offered` counts octets the worker has handed to the lane and
+`written` counts octets the lane has written from the core's DATA actions; the worker pulls the
+next piece only when `written >= offered`, so at most one piece is in flight beyond the wire.
+`finished` is set when the stream retires or the connection tears down, stopping all pulls. -/
+private structure BodyGateState where
+  admitted : Bool := false
+  finished : Bool := false
+  offered : Nat := 0
+  written : Nat := 0
+
+private structure BodyGate where
+  state : Std.Mutex BodyGateState
+  ready : Std.Condvar
+
+namespace BodyGate
+
+private def new : IO BodyGate := do
+  pure { state := ← Std.Mutex.new ({} : BodyGateState), ready := ← Std.Condvar.new }
+
+/-- Mark the stream admitted on the wire and wake a waiting worker. -/
+private def admit (gate : BodyGate) : IO Unit := do
+  gate.state.atomically do
+    let st ← get
+    if !st.finished && !st.admitted then
+      set { st with admitted := true }
+  gate.ready.notifyAll
+
+/-- Mark the stream or connection finished and wake a waiting worker so it stops pulling. -/
+private def finish (gate : BodyGate) : IO Unit := do
+  gate.state.atomically do
+    let st ← get
+    if !st.finished then
+      set { st with finished := true }
+  gate.ready.notifyAll
+
+private def isFinished (gate : BodyGate) : IO Bool :=
+  gate.state.atomically do pure (← get).finished
+
+/-- Record octets the lane has written for this stream from the core's DATA actions. -/
+private def noteWritten (gate : BodyGate) (octets : Nat) : IO Unit := do
+  gate.state.atomically do
+    let st ← get
+    if !st.finished then
+      set { st with written := st.written + octets }
+  gate.ready.notifyAll
+
+/-- Record octets the worker has handed to the lane. -/
+private def noteOffered (gate : BodyGate) (octets : Nat) : IO Unit :=
+  gate.state.atomically do
+    let st ← get
+    set { st with offered := st.offered + octets }
+
+/-- Wait until the worker may pull: the stream is admitted and every previously offered octet has
+left the wire, or the stream is finished. Returns `false` when the stream finished. -/
+private def waitReady (gate : BodyGate) : IO Bool :=
+  gate.state.atomicallyOnce gate.ready
+    (pred := do
+      let st ← get
+      return st.finished || (st.admitted && st.written >= st.offered))
+    (k := do
+      let st ← get
+      return !st.finished)
+
+end BodyGate
+
+/-! ## Duplex response queue -/
+
+/-- One duplex stream's response-piece queue: the DATA pieces the lane has published, in wire
+order, and whether the stream has ended. `wake` is the `Join` cell a loop-owning reader awaits,
+resolved on each publication and replaced when the reader empties the queue, mirroring the
+command mailbox's wake discipline. -/
+private structure DuplexState where
+  front : List Http.StreamPiece := []
+  back : List Http.StreamPiece := []
+  ended : Bool := false
+  wake : LeanIn.Task.Join Unit
+
+private structure DuplexQueue where
+  state : Std.Mutex DuplexState
+  ready : Std.Condvar
+  push : LeanIn.Task.Item → BaseIO Unit
+  isOwner : IO Bool
+  awaitOnOwner : LeanIn.Task.Join Unit → IO Unit
+
+private inductive QueueStep where
+  | piece (piece : Http.StreamPiece)
+  | ended
+  | wait (wake : LeanIn.Task.Join Unit)
+
+namespace DuplexQueue
+
+private def new (push : LeanIn.Task.Item → BaseIO Unit) (isOwner : IO Bool)
+    (awaitOnOwner : LeanIn.Task.Join Unit → IO Unit) : IO DuplexQueue := do
+  let wake ← LeanIn.Task.Join.new
+  pure { state := ← Std.Mutex.new ({ wake := wake } : DuplexState)
+         ready := ← Std.Condvar.new
+         push, isOwner, awaitOnOwner }
+
+/-- Publish one response piece without blocking the lane: append it to the queue and resolve the
+queue's current wake cell. A queue that has already ended ignores the piece. -/
+private def append (queue : DuplexQueue) (piece : Http.StreamPiece) : IO Unit := do
+  let wake? ← queue.state.atomically do
+    let st ← get
+    if st.ended then
+      pure none
+    else
+      set { st with back := piece :: st.back }
+      pure (some st.wake)
+  match wake? with
+  | none => pure ()
+  | some wake =>
+      let _ ← LeanIn.Task.Join.resolveFirst? wake queue.push ()
+      queue.ready.notifyAll
+
+/-- End the queue: no further piece will be published and a waiting reader wakes to drain what is
+queued and observe `none`. Idempotent. -/
+private def finish (queue : DuplexQueue) : IO Unit := do
+  let wake? ← queue.state.atomically do
+    let st ← get
+    if st.ended then
+      pure none
+    else
+      set { st with ended := true }
+      pure (some st.wake)
+  match wake? with
+  | none => pure ()
+  | some wake =>
+      let _ ← LeanIn.Task.Join.resolveFirst? wake queue.push ()
+      queue.ready.notifyAll
+
+/-- Take the next queued piece without waiting, or report that the queue ended or that the
+reader must wait on the returned wake cell. When the reader empties a live queue the wake cell
+is replaced so a later append resolves a fresh cell. -/
+private def takeOrWait (queue : DuplexQueue) : IO QueueStep := do
+  queue.state.atomically do
+    let st ← get
+    match st.front with
+    | piece :: rest =>
+        let st' := { st with front := rest }
+        if rest.isEmpty && st.back.isEmpty && !st.ended then
+          let fresh ← LeanIn.Task.Join.new
+          set { st' with wake := fresh }
+        else
+          set st'
+        pure (.piece piece)
+    | [] =>
+        match st.back with
+        | [] =>
+            if st.ended then pure .ended else pure (.wait st.wake)
+        | _ =>
+            match st.back.reverse with
+            | [] =>
+                if st.ended then pure .ended else pure (.wait st.wake)
+            | piece :: rest =>
+                let st' := { st with front := rest, back := [] }
+                if rest.isEmpty && !st.ended then
+                  let fresh ← LeanIn.Task.Join.new
+                  set { st' with wake := fresh }
+                else
+                  set st'
+                pure (.piece piece)
+
+/-- Pull one response piece. Called on the carrier loop's owning thread, a wait parks on the
+queue's wake cell through the loop driver (`awaitOnOwner`); called on any other thread, it waits
+on the queue's condvar while the owning thread drives the loop. A completed stream returns `none`
+once the pieces already queued have been drained. -/
+private partial def readPiece (queue : DuplexQueue) : IO (Option Http.StreamPiece) := do
+  match ← queue.takeOrWait with
+  | .piece piece => pure (some piece)
+  | .ended => pure none
+  | .wait wake =>
+      if ← queue.isOwner then
+        queue.awaitOnOwner wake
+      else
+        queue.state.atomicallyOnce queue.ready
+          (pred := do
+            let st ← get
+            return st.ended || !st.front.isEmpty || !st.back.isEmpty)
+          (k := pure ())
+      readPiece queue
+
+private def read? (queue : DuplexQueue) : IO (Option Http.StreamPiece) :=
+  readPiece queue
+
+end DuplexQueue
+
+/-! ## Session core state -/
+
+/-- One stream's completion latch: the raw completion recorded by the lane, with a `Join` for the
+owner-await driver and a condvar for a waiting non-owner thread. -/
+private abbrev StreamLatch := Latch Completion
+
+/-- The shared session resources: the bounded command mailbox, the live stream latches keyed by
+handle id, the body gates of streamed-body streams keyed by handle id, the final raw completions
+and typed loss of a failing connection episode, and the owner-lane push and await token. -/
+private structure Core where
+  mailbox : CommandMailbox
+  live : Std.Mutex (List (Nat × StreamLatch))
+  gates : Std.Mutex (List (Nat × BodyGate))
+  duplexes : Std.Mutex (List (Nat × DuplexQueue))
+  pendingPieces : IO.Ref (List (DuplexQueue × ByteArray))
+  nextId : IO.Ref Nat
+  push : LeanIn.Task.Item → BaseIO Unit
+  cancelToken : LeanIn.Task.Cancel
+  finalPending : Std.Mutex (List (Nat × Completion))
+  loss : Std.Mutex (Option Loss)
+
+private def removeLiveEntry
+    (live : Std.Mutex (List (Nat × StreamLatch)))
+    (handleId : Nat) : IO Unit :=
+  live.atomically do
+    modify fun entries => entries.filter fun entry => entry.1 != handleId
+
+namespace Core
+
+private def takeLive (core : Core) (handleId : Nat) :
+    IO (Option StreamLatch) :=
+  core.live.atomically do
+    let entries ← get
+    match entries.findSome? (fun entry => if entry.1 == handleId then some entry.2 else none) with
+    | none => pure none
+    | some latch =>
+        set (entries.filter fun entry => entry.1 != handleId)
+        pure (some latch)
+
+/-- Associate one streamed-body stream's gate with its handle id. -/
+private def addGate (core : Core) (handleId : Nat) (gate : BodyGate) : IO Unit :=
+  core.gates.atomically do
+    modify fun entries => entries ++ [(handleId, gate)]
+
+private def findGate? (core : Core) (handleId : Nat) : IO (Option BodyGate) :=
+  core.gates.atomically do
+    pure ((← get).findSome? fun entry => if entry.1 == handleId then some entry.2 else none)
+
+/-- Mark a stream's body gate finished and drop it from the table. A later completion for the same
+handle finds no gate. -/
+private def finishGate (core : Core) (handleId : Nat) : IO Unit := do
+  let gate? ← core.gates.atomically do
+    let entries ← get
+    let found := entries.findSome? fun entry => if entry.1 == handleId then some entry.2 else none
+    set (entries.filter fun entry => entry.1 != handleId)
+    pure found
+  match gate? with
+  | some gate => gate.finish
+  | none => pure ()
+
+/-- Admit a stream's body gate once the core has written its HEADERS and the stream is active. -/
+private def admitGate (core : Core) (handleId : Nat) : IO Unit := do
+  match ← core.findGate? handleId with
+  | some gate => gate.admit
+  | none => pure ()
+
+/-- Admit every body gate whose stream is active in `state`, after the lane has processed the
+commands and frames that may have written a queued stream's HEADERS or admitted it. -/
+private def admitGatesFor (core : Core) (state : Http.H2.Multiplexer.State)
+    (active : List (UInt32 × Nat)) : IO Unit := do
+  let gates ← core.gates.atomically do pure (← get)
+  for gateEntry in gates do
+    match active.findSome?
+        (fun bound => if bound.2 == gateEntry.1 then some bound.1 else none) with
+    | some streamId =>
+        if Http.H2.Multiplexer.State.streamActive state streamId then
+          gateEntry.2.admit
+    | none => pure ()
+
+/-- Associate one duplex stream's response-piece queue with its handle id. -/
+private def addDuplex (core : Core) (handleId : Nat) (queue : DuplexQueue) : IO Unit :=
+  core.duplexes.atomically do
+    modify fun entries => entries ++ [(handleId, queue)]
+
+private def findDuplex? (core : Core) (handleId : Nat) : IO (Option DuplexQueue) :=
+  core.duplexes.atomically do
+    pure ((← get).findSome? fun entry => if entry.1 == handleId then some entry.2 else none)
+
+/-- End a duplex stream's queue and drop it from the table. A later completion for the same
+handle finds no queue. -/
+private def finishDuplex (core : Core) (handleId : Nat) : IO Unit := do
+  let queue? ← core.duplexes.atomically do
+    let entries ← get
+    let found := entries.findSome? fun entry => if entry.1 == handleId then some entry.2 else none
+    set (entries.filter fun entry => entry.1 != handleId)
+    pure found
+  match queue? with
+  | some queue => queue.finish
+  | none => pure ()
+
+/-- Stage one response DATA payload for a duplex handle. The lane delivers staged pieces after
+the iteration's frames are processed; a non-duplex stream's handle id has no queue and stages
+nothing. -/
+private def recordPiece (core : Core) (handleId : Nat) (bytes : ByteArray) : IO Unit := do
+  match ← core.findDuplex? handleId with
+  | none => pure ()
+  | some queue =>
+      core.pendingPieces.modify fun pending => pending ++ [(queue, bytes)]
+
+private def takePieces (core : Core) : IO (List (DuplexQueue × ByteArray)) :=
+  core.pendingPieces.modifyGet fun pending => (pending, [])
+
+/-- Deliver the iteration's staged response pieces to their duplex queues. Called before
+`deliverCompletions` so a DATA frame carrying END_STREAM publishes its octets before the same
+iteration's completion ends the queue. -/
+private def deliverPieces (_core : Core) (pieces : List (DuplexQueue × ByteArray)) : IO Unit := do
+  for entry in pieces do
+    entry.1.append (.data entry.2)
+
+/-- Record `octets` of DATA the lane has written for `handleId`'s stream, waking the body worker
+once all offered octets have left the wire. A buffered-body stream has no gate and is a no-op. -/
+private def noteWritten (core : Core) (handleId : Nat) (octets : Nat) : IO Unit := do
+  if octets == 0 then
+    pure ()
+  else
+    match ← core.findGate? handleId with
+    | some gate => gate.noteWritten octets
+    | none => pure ()
+
+/-- Record one completion for a live stream, consuming its live-set entry. The latch's wake path
+signals the waiter; the waiter's continuation runs on its own thread, never on the lane. -/
+private def publishCompletion (core : Core) (handleId : Nat) (completion : Completion) :
+    IO Unit := do
+  -- End the duplex queue before the completion becomes visible, so a caller that reads after
+  -- `await` returns observes the ended queue rather than blocking on a wake that never comes.
+  core.finishDuplex handleId
+  match ← core.takeLive handleId with
+  | some latch => latch.publish completion
+  | none => pure ()
+  core.finishGate handleId
+
+/-- Deliver a batch of raw stream completions to their latches. Called after the lane's protocol
+work for an iteration has finished, so a completion never stops the driver before the lane has
+processed the rest of the buffered frames. -/
+private def deliverCompletions (core : Core) (completions : List (Nat × Completion)) :
+    IO Unit := do
+  for entry in completions do
+    core.publishCompletion entry.1 entry.2
+
+/-- Hold raw completions produced on a failing connection path until the connection episode's
+teardown step publishes them, so the lane does not wake an awaiter before its own teardown. -/
+private def recordFinalPending (core : Core) (completions : List (Nat × Completion)) :
+    IO Unit :=
+  core.finalPending.atomically do
+    modify fun pending => pending ++ completions
+
+private def takeFinalPending (core : Core) : IO (List (Nat × Completion)) :=
+  core.finalPending.atomically do
+    let pending ← get
+    set ([] : List (Nat × Completion))
+    pure pending
+
+/-- Record the first typed classification of a failing connection episode. A later classification
+does not replace it. -/
+private def recordLoss (core : Core) (loss : Loss) : IO Unit :=
+  core.loss.atomically do
+    let current ← get
+    if current.isNone then
+      set (some loss)
+
+private def takeLoss (core : Core) : IO (Option Loss) :=
+  core.loss.atomically do
+    let loss ← get
+    set (none : Option Loss)
+    pure loss
+
+/-- Fail every live stream not already retired by a per-stream outcome, publishing its typed
+failure so the awaiting thread classifies nothing on the lane. -/
+private def failLive (core : Core) (failure : StreamFailure) : IO Unit := do
+  let entries ← core.live.atomically do
+    let entries ← get
+    set ([] : List (Nat × StreamLatch))
+    pure entries
+  for entry in entries do
+    core.finishDuplex entry.1
+    entry.2.publish (.failed failure)
+    core.finishGate entry.1
+
+end Core
+
+/-! ## Frame scanning and the pure-core driver helpers -/
+
+private inductive FrameScan where
+  | needMore
+  | malformed (error : Http.H2.Codec.FrameError)
+  | frame (frame : Http.H2.Codec.Frame) (rest : ByteArray)
+
+private def scanFrame (buffer : ByteArray) : FrameScan :=
+  match Http.H2.Codec.decode buffer 0 Http.H2.Codec.defaultMaxFrameSize with
+  | .ok (frame, consumed) => .frame frame (buffer.extract consumed buffer.size)
+  | .error (.incompleteHeader) => .needMore
+  | .error (.incompletePayload _ _) => .needMore
+  | .error error => .malformed error
+
+/-- One failure carried out of the lane's protocol processing: the core error, the connection state
+at the failure, the active stream bindings and the raw completions already accumulated for this
+iteration. The lane records the failAll outcomes and returns the body error so the teardown step
+publishes every completion without the lane waking an awaiter ahead of its own teardown. -/
+private abbrev LaneError :=
+  Http.H2.StreamError × Http.H2.Multiplexer.State × List (UInt32 × Nat) × List (Nat × Completion)
+
+private abbrev LaneResult (α : Type) := Except LaneError α
+
+/-- Map the pure core's `failAll` tokens through the active stream bindings and append them to the
+raw completions already accumulated for this iteration. The live streams not mapped here are failed
+by the teardown step's `failLive`. -/
+private def failAllCompletions (active : List (UInt32 × Nat))
+    (pending : List (Nat × Completion)) (state : Http.H2.Multiplexer.State)
+    (error : Http.H2.StreamError) : List (Nat × Completion) :=
+  let loss := connectionLossOfError error
+  let (_, tokens) := Http.H2.Multiplexer.failAll state error
+  let step (acc : List (Nat × Completion))
+      (entry : UInt32 × Except Http.H2.StreamError Http.H2.Result) :=
+    match active.findSome? (fun bound => if bound.1 == entry.1 then some bound.2 else none) with
+    | none => acc
+    | some handleId => acc ++ [(handleId, .failed loss.streamFailure)]
+  tokens.toList.foldl step pending
+
+/-! ## Handshake and lane loop -/
+
+/-- Send the client connection preface and initial SETTINGS. -/
+private def sendPreface (pc : LeanIn.Runtime.PinnedConn) :
+    LeanIn.Runtime.Pinned (Except Error Unit) := do
+  match Http.H2.Codec.Settings.frame Http.H2.clientSettings with
+  | .error error =>
+      pure (.error (.receiveFailed s!"the client SETTINGS are malformed: {reprStr error}"))
+  | .ok settingsFrame =>
+      match Http.H2.Codec.encode settingsFrame Http.H2.Codec.defaultMaxFrameSize with
+      | .error error =>
+          pure (.error (.receiveFailed s!"the client SETTINGS could not be encoded: {reprStr error}"))
+      | .ok settingsBytes =>
+          match ← pinnedSend pc (Http.H2.connectionPreface ++ settingsBytes) with
+          | .error ioError => pure (.error (.sendFailed (causeText ioError)))
+          | .ok () => pure (.ok ())
+
+/-- Read the server's initial SETTINGS, validate and acknowledge it, and return the derived
+settings beside any octets already read past it. -/
+private partial def readServerSettings (pc : LeanIn.Runtime.PinnedConn) (buffer : ByteArray) :
+    LeanIn.Runtime.Pinned (Except Error (Http.H2.ServerSettings × ByteArray)) := do
+  match scanFrame buffer with
+  | .needMore =>
+      match ← pinnedRecv pc 65536 with
+      | .error ioError =>
+          pure (.error (.receiveFailed
+            s!"reading the HTTP/2 server SETTINGS failed: {causeText ioError}"))
+      | .ok none =>
+          pure (.error (.receiveFailed
+            "the HTTP/2 connection closed before the server's initial SETTINGS"))
+      | .ok (some bytes) => readServerSettings pc (buffer ++ bytes)
+  | .malformed error =>
+      pure (.error (.receiveFailed
+        s!"the HTTP/2 server frame could not be decoded: {reprStr error}"))
+  | .frame frame rest =>
+      if frame.frameType == .goAway then
+        pure (.error (.receiveFailed
+          s!"the HTTP/2 server sent GOAWAY during the handshake: {reprStr (Http.H2.goAwayRefusal frame)}"))
+      else if frame.frameType != .settings then
+        pure (.error (.receiveFailed
+          s!"the HTTP/2 server's first frame was {reprStr frame.frameType}, not SETTINGS"))
+      else if Http.H2.Codec.Flags.has frame.flags Http.H2.Codec.Flags.ack then
+        pure (.error (.receiveFailed
+          "the HTTP/2 server's first SETTINGS frame was an acknowledgement"))
+      else
+        match Http.H2.Codec.Settings.decode frame with
+        | .error error =>
+            pure (.error (.receiveFailed
+              s!"the HTTP/2 server SETTINGS were malformed: {reprStr error}"))
+        | .ok settings =>
+            match Http.H2.forbiddenSetting? settings with
+            | some error =>
+                pure (.error (.receiveFailed
+                  s!"the HTTP/2 server SETTINGS carried a forbidden setting: {reprStr error}"))
+            | none =>
+                match Http.H2.Codec.encode Http.H2.Codec.Settings.ackFrame
+                    Http.H2.Codec.defaultMaxFrameSize with
+                | .error error =>
+                    pure (.error (.receiveFailed
+                      s!"the SETTINGS acknowledgement could not be encoded: {reprStr error}"))
+                | .ok ackBytes =>
+                    match ← pinnedSend pc ackBytes with
+                    | .error ioError => pure (.error (.sendFailed (causeText ioError)))
+                    | .ok () =>
+                        pure (.ok
+                          ({ maxFrameSize := Http.H2.maxFrameSizeOf settings
+                             initialWindowSize := Http.H2.initialWindowSizeOf settings
+                             maxConcurrentStreams := Http.H2.maxConcurrentStreamsOf settings },
+                           rest))
+
+/-- Perform the h2c prior-knowledge handshake: write the preface and client SETTINGS, read and
+acknowledge the server SETTINGS, and return the server's settings with the leftover bytes. -/
+private def handshake (pc : LeanIn.Runtime.PinnedConn) :
+    LeanIn.Runtime.Pinned (Except Error (Http.H2.ServerSettings × ByteArray)) := do
+  match ← sendPreface pc with
+  | .error error => pure (.error error)
+  | .ok () => readServerSettings pc ByteArray.empty
+
+/-- Read one chunk as the read arm's outcome, recording the outcome in the read cell before the
+arm returns so a wake-win cannot drop bytes that arrived with the race's completion. -/
+private def race2ReadArm (pc : LeanIn.Runtime.PinnedConn)
+    (resolve : Except IO.Error (Option ByteArray) → LeanIn.Runtime.Pinned Unit) :
+    LeanIn.Runtime.Pinned (Except IO.Error (Option ByteArray)) := do
+  let readOutcome : LeanIn.Runtime.Pinned (Except IO.Error (Option ByteArray)) := do
+    let bytes ← LeanIn.Runtime.PinnedConn.recv pc (65536 : UInt64)
+    pure (.ok bytes)
+  let outcome ← LeanIn.Runtime.Pinned.handle readOutcome
+    (fun error => pure (.error error))
+  resolve outcome
+  pure outcome
+
+/-- Encode and send one core frame action. -/
+private def writeFrame (pc : LeanIn.Runtime.PinnedConn)
+    (state : Http.H2.Multiplexer.State) (frame : Http.H2.Codec.Frame) :
+    LeanIn.Runtime.Pinned (Except Http.H2.StreamError Unit) := do
+  match Http.H2.Codec.encode frame (Http.H2.Multiplexer.State.maxFrameSize state) with
+  | .error error => pure (.error (.protocol (.malformedFrame error)))
+  | .ok bytes =>
+      match ← pinnedSend pc bytes with
+      | .error ioError => pure (.error (.transport (.writeFailed (causeText ioError))))
+      | .ok () => pure (.ok ())
+
+/-- Perform the core's actions in order: record raw stream completions and write frames. The
+completions stay in the pure pending list until the iteration's protocol work finishes; no
+response assembly or latch publication runs inside an action. A written DATA frame records its
+payload octets against the stream's body gate, waking an off-lane worker when the previously
+offered octets have left the wire. -/
+private partial def performActionsList (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (state : Http.H2.Multiplexer.State) (active : List (UInt32 × Nat))
+    (pending : List (Nat × Completion)) (actions : List Http.H2.Multiplexer.Action) :
+    LeanIn.Runtime.Pinned
+      (LaneResult (List (UInt32 × Nat) × List (Nat × Completion))) := do
+  match actions with
+  | [] => pure (.ok (active, pending))
+  | action :: rest =>
+      match action with
+      | .publish streamId outcome =>
+          match active.findSome?
+              (fun bound => if bound.1 == streamId then some bound.2 else none) with
+          | none => performActionsList pc core state active pending rest
+          | some handleId =>
+              performActionsList pc core state
+                (active.filter fun bound => bound.1 != streamId)
+                (pending ++ [(handleId, .settled outcome)]) rest
+      | .writeFrame frame =>
+          match ← writeFrame pc state frame with
+          | .error error => pure (.error (error, state, active, pending))
+          | .ok () =>
+              if frame.frameType == .data then
+                match active.findSome?
+                    (fun bound => if bound.1 == frame.streamId then some bound.2 else none) with
+                | some handleId =>
+                    let _ ← ownerIO pc (core.noteWritten handleId frame.payload.size)
+                    pure ()
+                | none => pure ()
+              performActionsList pc core state active pending rest
+
+private def performActions (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (state : Http.H2.Multiplexer.State) (active : List (UInt32 × Nat))
+    (pending : List (Nat × Completion)) (actions : Array Http.H2.Multiplexer.Action) :
+    LeanIn.Runtime.Pinned
+      (LaneResult (List (UInt32 × Nat) × List (Nat × Completion))) :=
+  performActionsList pc core state active pending actions.toList
+
+/-- Process every complete frame in `buffer` in wire order through the pure core, threading the
+active stream bindings and the raw completions accumulated for this iteration. -/
+private partial def processFrames (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (state : Http.H2.Multiplexer.State) (buffer : ByteArray)
+    (active : List (UInt32 × Nat)) (pending : List (Nat × Completion)) :
+    LeanIn.Runtime.Pinned
+      (LaneResult
+        (Http.H2.Multiplexer.State × ByteArray × List (UInt32 × Nat) ×
+          List (Nat × Completion))) := do
+  match scanFrame buffer with
+  | .needMore => pure (.ok (state, buffer, active, pending))
+  | .malformed error =>
+      let streamError : Http.H2.StreamError := .protocol (.malformedFrame error)
+      pure (.error (streamError, state, active, pending))
+  | .frame frame rest =>
+      let dataTarget? : Option Nat :=
+        if frame.frameType == .data then
+          active.findSome? (fun bound =>
+            if bound.1 == frame.streamId then some bound.2 else none)
+        else
+          none
+      let payloadOutcome : Except Http.H2.Codec.FrameError (Option (Nat × ByteArray)) :=
+        match dataTarget? with
+        | none => .ok none
+        | some handleId =>
+            match Http.H2.Codec.applicationPayload? frame with
+            | .ok bytes => .ok (some (handleId, bytes))
+            | .error error => .error error
+      match payloadOutcome with
+      | .error error =>
+          pure (.error (.protocol (.malformedFrame error), state, active, pending))
+      | .ok payload? =>
+          match Http.H2.Multiplexer.step state (.frame frame) with
+          | .error error => pure (.error (error, state, active, pending))
+          | .ok (next, actions) =>
+              match ← performActions pc core next active pending actions with
+              | .error failure => pure (.error failure)
+              | .ok (active', pending') =>
+                  match payload? with
+                  | some (handleId, bytes) =>
+                      if bytes.isEmpty then
+                        processFrames pc core next rest active' pending'
+                      else do
+                        let _ ← ownerIO pc (core.recordPiece handleId bytes)
+                        processFrames pc core next rest active' pending'
+                  | none =>
+                      processFrames pc core next rest active' pending'
+
+/-- Submit one opened stream into the pure core and write its initial actions. Refusals become raw
+completions in the pending list, resolved by the awaiting thread. -/
+private def processOpen (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (state : Http.H2.Multiplexer.State)
+    (active : List (UInt32 × Nat)) (pending : List (Nat × Completion))
+    (handleId : Nat) (block : ByteArray) (endStream : Bool) (body : ByteArray)
+    (declared : Option Nat) :
+    LeanIn.Runtime.Pinned
+      (LaneResult
+        (Http.H2.Multiplexer.State × List (UInt32 × Nat) × List (Nat × Completion))) := do
+  match Http.H2.Multiplexer.submitRefusal? state block with
+  | some exchangeError =>
+      pure (.ok (state, active, pending ++ [(handleId, .exchangeRefused exchangeError)]))
+  | none =>
+      let streamId := UInt32.ofNat (Http.H2.Multiplexer.State.nextClientStreamId state)
+      match Http.H2.Multiplexer.step state (.submit block endStream body declared) with
+      | .error error =>
+          -- A submission refusal is stream-local; the connection state is unchanged.
+          pure (.ok (state, active, pending ++ [(handleId, .settled (.error error))]))
+      | .ok (next, actions) =>
+          let active' := active ++ [(streamId, handleId)]
+          match ← performActions pc core next active' pending actions with
+          | .error failure => pure (.error failure)
+          | .ok (active'', pending') =>
+              -- The core has written the HEADERS action above; only an active (admitted)
+              -- stream may start body source pulls.
+              if Http.H2.Multiplexer.State.streamActive next streamId then
+                let _ ← ownerIO pc (core.admitGate handleId)
+                pure (.ok (next, active'', pending'))
+              else
+                pure (.ok (next, active'', pending'))
+
+/-- Feed one streamed-body command's core event through the pure core for the stream bound to
+`handleId`, writing the core's actions. A command for an already retired binding is ignored. -/
+private def processBodyCommand (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (state : Http.H2.Multiplexer.State) (active : List (UInt32 × Nat))
+    (pending : List (Nat × Completion)) (handleId : Nat)
+    (eventFor : UInt32 → Http.H2.Multiplexer.Event) :
+    LeanIn.Runtime.Pinned
+      (LaneResult
+        (Http.H2.Multiplexer.State × List (UInt32 × Nat) × List (Nat × Completion))) := do
+  match active.findSome?
+      (fun bound => if bound.2 == handleId then some bound.1 else none) with
+  | none => pure (.ok (state, active, pending))
+  | some streamId =>
+      if !Http.H2.Multiplexer.State.streamActive state streamId then
+        pure (.ok (state, active, pending))
+      else
+        match Http.H2.Multiplexer.step state (eventFor streamId) with
+        | .error error => pure (.error (error, state, active, pending))
+        | .ok (next, actions) =>
+            match ← performActions pc core next active pending actions with
+            | .error failure => pure (.error failure)
+            | .ok (active', pending') => pure (.ok (next, active', pending'))
+
+/-- Feed one caller-delivered signal command through the pure core for the stream bound to
+`handleId`, writing the core's actions. A command for a handle that is no longer active-bound is
+ignored. The core's own transition retires an active stream with one RST_STREAM carrying the
+CANCEL code and retires a queued submission without any wire write; it leaves a retired stream
+unchanged. -/
+private def processSignalCommand (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (state : Http.H2.Multiplexer.State) (active : List (UInt32 × Nat))
+    (pending : List (Nat × Completion)) (handleId : Nat)
+    (eventFor : UInt32 → Http.H2.Multiplexer.Event) :
+    LeanIn.Runtime.Pinned
+      (LaneResult
+        (Http.H2.Multiplexer.State × List (UInt32 × Nat) × List (Nat × Completion))) := do
+  match active.findSome?
+      (fun bound => if bound.2 == handleId then some bound.1 else none) with
+  | none => pure (.ok (state, active, pending))
+  | some streamId =>
+      match Http.H2.Multiplexer.step state (eventFor streamId) with
+      | .error error => pure (.error (error, state, active, pending))
+      | .ok (next, actions) =>
+          match ← performActions pc core next active pending actions with
+          | .error failure => pure (.error failure)
+          | .ok (active', pending') => pure (.ok (next, active', pending'))
+
+/-- Process queued open, streamed-body and signal commands in FIFO order. -/
+private partial def processCommands (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (state : Http.H2.Multiplexer.State) (active : List (UInt32 × Nat))
+    (pending : List (Nat × Completion)) (commands : List Command) :
+    LeanIn.Runtime.Pinned
+      (LaneResult
+        (Http.H2.Multiplexer.State × List (UInt32 × Nat) × List (Nat × Completion))) := do
+  match commands with
+  | [] => pure (.ok (state, active, pending))
+  | .open handleId block endStream body declared :: rest =>
+      match ← processOpen pc core state active pending handleId block endStream body declared with
+      | .error failure => pure (.error failure)
+      | .ok (next, active', pending') => processCommands pc core next active' pending' rest
+  | .bodyChunk handleId piece :: rest =>
+      match ← processBodyCommand pc core state active pending handleId
+          (fun streamId => .bodyChunk streamId piece false) with
+      | .error failure => pure (.error failure)
+      | .ok (next, active', pending') => processCommands pc core next active' pending' rest
+  | .bodyEnd handleId :: rest =>
+      match ← processBodyCommand pc core state active pending handleId
+          (fun streamId => .bodyEnd streamId) with
+      | .error failure => pure (.error failure)
+      | .ok (next, active', pending') => processCommands pc core next active' pending' rest
+  | .bodyFailed handleId detail :: rest =>
+      match ← processBodyCommand pc core state active pending handleId
+          (fun streamId => .bodyFailed streamId detail) with
+      | .error failure => pure (.error failure)
+      | .ok (next, active', pending') => processCommands pc core next active' pending' rest
+  | .cancel handleId :: rest =>
+      match ← processSignalCommand pc core state active pending handleId
+          (fun streamId => .cancel streamId) with
+      | .error failure => pure (.error failure)
+      | .ok (next, active', pending') => processCommands pc core next active' pending' rest
+  | .deadline handleId :: rest =>
+      match ← processSignalCommand pc core state active pending handleId
+          (fun streamId => .deadline streamId) with
+      | .error failure => pure (.error failure)
+      | .ok (next, active', pending') => processCommands pc core next active' pending' rest
+
+/-- Offer one body worker command to the bounded mailbox, waiting for room when it is full. A
+finished gate or a closed mailbox stops the worker without an offer. -/
+private partial def offerBodyCommand (core : Core) (gate : BodyGate) (command : Command) :
+    IO Bool := do
+  if ← gate.isFinished then
+    pure false
+  else
+    core.mailbox.offerWaiting command core.push
+
+/-- Pull pieces from the caller's body source, one at a time, feeding the lane through the
+mailbox. A piece is pulled only after the gate admits the stream and every previously offered
+octet has been written by the lane; after offering a piece the worker records its octets and
+waits for those octets to leave the wire before pulling again. Octets between pieces stay in the
+caller's source. -/
+private partial def pullBody (core : Core) (gate : BodyGate) (handleId : Nat)
+    (reader : Http.BodyReader) : IO Unit := do
+  if ← gate.waitReady then
+    let observation ← reader.next
+    match observation with
+    | .piece bytes =>
+        if bytes.isEmpty then
+          pullBody core gate handleId reader
+        else
+          if ← offerBodyCommand core gate (.bodyChunk handleId bytes) then
+            gate.noteOffered bytes.size
+            pullBody core gate handleId reader
+          else
+            pure ()
+    | .end =>
+        let _ ← offerBodyCommand core gate (.bodyEnd handleId)
+        pure ()
+    | .error detail =>
+        let _ ← offerBodyCommand core gate
+          (.bodyFailed handleId s!"the request body source failed: {detail}")
+        pure ()
+
+/-- The off-lane worker for one streamed request body. It opens the caller's source only after
+the lane admits the stream, pulls pieces under the gate's credit rule, and reports an open or
+pull failure through the lane's `bodyFailed` event. It never runs on the connection lane. -/
+private def bodyWorker (core : Core) (gate : BodyGate) (handleId : Nat)
+    (source : Http.BodySource) : IO Unit := do
+  try
+    if ← gate.waitReady then
+      let reader ← source.openReader
+      pullBody core gate handleId reader
+  catch error =>
+    let _ ← offerBodyCommand core gate
+      (.bodyFailed handleId s!"the request body source failed: {toString error}")
+    pure ()
+
+/-- End the body after a connection loss: record the episode's typed loss and return the body
+error so the teardown step closes the mailbox, fails every remaining live stream with that typed
+outcome and reports `.lost` on `connectPinned`. -/
+private def connectionLostEnd (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (detail : String) (loss : Loss) :
+    LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
+  let _ ← ownerIO pc (core.recordLoss loss)
+  pure (.error (.userError detail))
+
+/-- The lane's lifetime loop: drain commands, process complete frames through the pure core,
+deliver the iteration's raw completions to their latches, and otherwise park on `Pinned.race2`
+racing the single outstanding read against the wake cell. The lane never blocks on application
+work: the pure core produces raw completions, the latch wake path signals the awaiting thread, and
+teardown happens in the connection episode's own step. -/
+private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (state : Http.H2.Multiplexer.State) (buffer : ByteArray)
+    (outstandingRead? : Option (LeanIn.Task.Join (Except IO.Error (Option ByteArray))))
+    (active : List (UInt32 × Nat)) :
+    LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
+  let (commands, mailboxClosed) ← ownerIO pc core.mailbox.drain
+  if mailboxClosed then
+    -- The teardown step fails every live stream and closes the episode after the body returns;
+    -- the lane itself wakes no awaiter before its teardown has run.
+    pure (.ok ())
+  else
+    match ← processCommands pc core state active [] commands with
+    | .error (error, errorState, errorActive, errorPending) =>
+        let final := failAllCompletions errorActive errorPending errorState error
+        let _ ← ownerIO pc do
+          core.recordLoss (connectionLossOfError error)
+          core.recordFinalPending final
+        pure (.error (.userError (streamErrorText error)))
+    | .ok (stateAfterCommands, activeAfterCommands, pendingAfterCommands) =>
+        match ← processFrames pc core stateAfterCommands buffer activeAfterCommands
+            pendingAfterCommands with
+        | .error (error, errorState, errorActive, errorPending) =>
+            let final := failAllCompletions errorActive errorPending errorState error
+            let _ ← ownerIO pc do
+              core.recordLoss (connectionLossOfError error)
+              core.recordFinalPending final
+            pure (.error (.userError (streamErrorText error)))
+        | .ok (state', buffer', active', pending') =>
+            let _ ← ownerIO pc do
+              let pieces ← core.takePieces
+              core.deliverPieces pieces
+              if !pending'.isEmpty then core.deliverCompletions pending'
+              core.admitGatesFor state' active'
+            let wakeCell ← ownerIO pc core.mailbox.currentWake
+            match outstandingRead? with
+            | some readCell =>
+                let readArm : LeanIn.Runtime.Pinned (Except IO.Error (Option ByteArray)) :=
+                  awaitJoinPinned core.cancelToken readCell
+                let wakeArm : LeanIn.Runtime.Pinned Unit :=
+                  awaitJoinPinned core.cancelToken wakeCell
+                match ← LeanIn.Runtime.Pinned.race2 readArm wakeArm with
+                | .inl readOutcome =>
+                    match readOutcome with
+                    | .ok (some bytes) =>
+                        laneLoop pc core state' (buffer' ++ bytes) none active'
+                    | .ok none =>
+                        let detail := "the HTTP/2 peer closed the connection"
+                        connectionLostEnd pc core detail (connectionLostLoss detail)
+                    | .error ioError =>
+                        let detail :=
+                          s!"reading from the HTTP/2 connection failed: {causeText ioError}"
+                        connectionLostEnd pc core detail (connectionLostLoss detail)
+                | .inr () =>
+                    laneLoop pc core state' buffer' (some readCell) active'
+            | none =>
+                let readCell ← ownerIO pc
+                  (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except IO.Error (Option ByteArray))))
+                let resolveCell : Except IO.Error (Option ByteArray) → LeanIn.Runtime.Pinned Unit :=
+                  fun outcome => ownerIO pc do
+                    let _ ← LeanIn.Task.Join.resolveFirst? readCell core.push outcome
+                    pure ()
+                let readArm : LeanIn.Runtime.Pinned (Except IO.Error (Option ByteArray)) :=
+                  race2ReadArm pc resolveCell
+                let wakeArm : LeanIn.Runtime.Pinned Unit :=
+                  awaitJoinPinned core.cancelToken wakeCell
+                match ← LeanIn.Runtime.Pinned.race2 readArm wakeArm with
+                | .inl readOutcome =>
+                    match readOutcome with
+                    | .ok (some bytes) =>
+                        laneLoop pc core state' (buffer' ++ bytes) none active'
+                    | .ok none =>
+                        let detail := "the HTTP/2 peer closed the connection"
+                        connectionLostEnd pc core detail (connectionLostLoss detail)
+                    | .error ioError =>
+                        let detail :=
+                          s!"reading from the HTTP/2 connection failed: {causeText ioError}"
+                        connectionLostEnd pc core detail (connectionLostLoss detail)
+                | .inr () =>
+                    laneLoop pc core state' buffer' (some readCell) active'
+
+/-- The connection body: handshake, publish readiness, then run the lane loop for the
+connection's lifetime. A connection loss is returned as a body error so `connectPinned` reports
+its `.lost` arm; a session close returns normally. -/
+private def sessionBody (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (setup : Latch (Except Error Unit)) :
+    LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
+  match ← handshake pc with
+  | .error error =>
+      let _ ← ownerIO pc do
+        core.recordLoss
+          { streamFailure := .connectionLost (Error.toString error), error := error }
+        setup.publish (.error error)
+      pure (.error (.userError (Error.toString error)))
+  | .ok (server, rest) =>
+      let _ ← ownerIO pc (setup.publish (.ok ()))
+      let initial := Http.H2.Multiplexer.initialState server
+      laneLoop pc core initial rest none []
+
+/-! ## Typed public handles -/
+
+private structure StreamHandleImpl where
+  completion : StreamLatch
+  core : Core
+  handleId : Nat
+  isOwner : IO Bool
+  awaitOnOwner : StreamLatch → IO Completion
+
+namespace StreamHandle
+
+/-- The operations behind a stream handle, kept in a private spec so the public type has no public
+eliminator. -/
+private structure Spec where
+  ty : Type
+  ofImpl : StreamHandleImpl → ty
+  toImpl : ty → StreamHandleImpl
+
+private def specImpl : Spec where
+  ty := StreamHandleImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end StreamHandle
+
+/-- **One outbound HTTP/2 stream.** A token rather than a record: the completion latch and the
+driver closures are the private spec's, so a caller observes the stream through `await`, signals
+it with `cancel` or `deadline`, and cannot reach the latch. `await` reports the stream's own
+response or its typed failure, and repeated awaits return the same terminal outcome. -/
+def StreamHandle : Type := (StreamHandle.spec).ty
+
+namespace StreamHandle
+
+private def ofImpl (impl : StreamHandleImpl) : StreamHandle := (StreamHandle.spec).ofImpl impl
+
+private def toImpl (handle : StreamHandle) : StreamHandleImpl :=
+  (StreamHandle.spec).toImpl handle
+
+/-- Wait for this stream's terminal response or typed failure. Called from the carrier loop's
+owning thread, this parks a completion wait that the loop driver keeps pumping while the lane's
+read and wake arms run; called from any other thread, it waits on the completion latch's condvar
+while the owning thread keeps the loop driven. The raw completion's response assembly and failure
+classification run here, on the awaiting thread, never on the lane. -/
+def await (handle : StreamHandle) : IO (Except StreamFailure Response) := do
+  let impl := toImpl handle
+  let completion ←
+    match ← impl.completion.peek with
+    | some outcome => pure outcome
+    | none =>
+        if ← impl.isOwner then
+          impl.awaitOnOwner impl.completion
+        else
+          Latch.awaitBlocking impl.completion
+  pure (completionToOutcome completion)
+
+/-- Offer one caller-delivered signal command to the bounded mailbox without blocking. Acceptance
+finishes this stream's body gate so a streamed request worker stops pulling; a full or closed
+mailbox returns the route's typed refusal, mirroring `openStream`. -/
+private def offerSignal (handle : StreamHandle) (command : Command) :
+    IO (Except StreamFailure Unit) := do
+  let impl := toImpl handle
+  match ← impl.core.mailbox.offer command impl.core.push with
+  | .sent =>
+      impl.core.finishGate impl.handleId
+      pure (.ok ())
+  | .full =>
+      pure (.error (.refused
+        "the outbound HTTP/2 dispatcher command mailbox is full"))
+  | .closed =>
+      pure (.error (.connectionLost
+        "the outbound HTTP/2 session is closed"))
+
+/-- Cancel this stream from any thread. The command is offered non-blockingly to the lane's bounded
+mailbox; an accepted signal finishes the stream's body gate so a streamed request worker stops
+pulling, and the lane feeds the pure core's `Event.cancel` for this handle's stream. The core
+writes one `RST_STREAM` carrying the CANCEL code (8) on that stream alone and retires it with
+`StreamFailure.cancelled`, so `await` reports `.error .cancelled` and siblings are untouched. A
+full or closed mailbox refuses typed with `StreamFailure.refused` or
+`StreamFailure.connectionLost`. Signaling an already-completed stream is safe: the lane ignores
+the command and `await` keeps returning that stream's terminal outcome. -/
+def cancel (handle : StreamHandle) : IO (Except StreamFailure Unit) :=
+  offerSignal handle (.cancel (toImpl handle).handleId)
+
+/-- Deliver this stream's deadline signal from any thread. The command is offered non-blockingly
+to the lane's bounded mailbox; an accepted signal finishes the stream's body gate so a streamed
+request worker stops pulling, and the lane feeds the pure core's `Event.deadline` for this
+handle's stream. The core writes one `RST_STREAM` carrying the CANCEL code (8) on that stream
+alone and retires it with `StreamFailure.deadline`, so `await` reports `.error .deadline` and
+siblings are untouched. A full or closed mailbox refuses typed with `StreamFailure.refused` or
+`StreamFailure.connectionLost`. Signaling an already-completed stream is safe: the lane ignores
+the command and `await` keeps returning that stream's terminal outcome. -/
+def deadline (handle : StreamHandle) : IO (Except StreamFailure Unit) :=
+  offerSignal handle (.deadline (toImpl handle).handleId)
+
+end StreamHandle
+
+/-! ## Duplex handle -/
+
+private structure DuplexHandleImpl where
+  stream : StreamHandle
+  queue : DuplexQueue
+
+namespace DuplexHandle
+
+/-- The operations behind a duplex handle, kept in a private spec so the public type has no
+public eliminator. -/
+private structure Spec where
+  ty : Type
+  ofImpl : DuplexHandleImpl → ty
+  toImpl : ty → DuplexHandleImpl
+
+private def specImpl : Spec where
+  ty := DuplexHandleImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end DuplexHandle
+
+/-- **One outbound HTTP/2 stream whose response body is delivered incrementally.** A token rather
+than a record: the completion latch, the duplex response queue and the driver closures are the
+private spec's. `read?` yields `.data` pieces of response DATA octets as the lane observes them
+off the wire while the request body source keeps pulling, and `await` returns the stream's
+assembled authoritative `Response` (or typed `StreamFailure`) at retirement. The decoded response
+head is not available before retirement — the pure core publishes it only then — so `read?` is
+DATA-level only and the status and headers arrive through `await`. -/
+def DuplexHandle : Type := (DuplexHandle.spec).ty
+
+namespace DuplexHandle
+
+private def ofImpl (impl : DuplexHandleImpl) : DuplexHandle :=
+  (DuplexHandle.spec).ofImpl impl
+
+private def toImpl (handle : DuplexHandle) : DuplexHandleImpl :=
+  (DuplexHandle.spec).toImpl handle
+
+/-- Wait for this stream's terminal assembled response or typed failure, with the same
+authoritative outcome and latch semantics as `StreamHandle.await`. The response body is the pure
+core's assembly of every response DATA payload — byte-identical to the union of the pieces
+`read?` delivered plus any pieces the reader did not consume. -/
+def await (handle : DuplexHandle) : IO (Except StreamFailure Response) :=
+  StreamHandle.await (toImpl handle).stream
+
+/-- Pull the next response body piece: a `.data` piece carrying one response DATA frame's
+application payload as the lane observes it off the wire, or `none` once the stream has completed
+and the queued pieces are drained. Response trailers are not represented here; the assembled
+`await` result carries the core's authoritative response. Called on the carrier loop's owning
+thread, a wait parks a queue wait the loop driver pumps; called from any other thread, it waits on
+the queue's condvar while the owning thread drives the loop. Safe before, during, and after the
+stream's completion; a completed stream with an empty queue returns `none`. -/
+def read? (handle : DuplexHandle) : IO (Option Http.StreamPiece) :=
+  DuplexQueue.read? (toImpl handle).queue
+
+end DuplexHandle
+
+/-! ## Subscription delivery worker -/
+
+/-- The dedicated per-subscription delivery worker: pull queued response DATA application
+payloads in wire order and call the caller's `onMessage` for each, ending when the queue ends.
+It runs on its own thread, never on the connection lane, and never signals the lane. -/
+private partial def subscriptionWorker (queue : DuplexQueue)
+    (onMessage : ByteArray → IO Unit) : IO Unit := do
+  match ← DuplexQueue.read? queue with
+  | none => pure ()
+  | some piece =>
+      match piece with
+      | .data bytes =>
+          onMessage bytes
+          subscriptionWorker queue onMessage
+      | .trailers _ =>
+          subscriptionWorker queue onMessage
+
+/-- Run one subscription's dedicated worker with its callback failure contained: a throwing
+`onMessage` stops this subscription's worker and exits, and the stream's lifecycle, the lane and
+sibling subscriptions are unaffected. -/
+private def runSubscriptionWorker (queue : DuplexQueue)
+    (onMessage : ByteArray → IO Unit) : IO Unit := do
+  try
+    subscriptionWorker queue onMessage
+  catch _ =>
+    pure ()
+
+/-! ## Subscription handle -/
+
+private structure SubscriptionHandleImpl where
+  stream : StreamHandle
+  core : Core
+  handleId : Nat
+
+namespace SubscriptionHandle
+
+/-- The operations behind a subscription handle, kept in a private spec so the public type has no
+public eliminator. -/
+private structure Spec where
+  ty : Type
+  ofImpl : SubscriptionHandleImpl → ty
+  toImpl : ty → SubscriptionHandleImpl
+
+private def specImpl : Spec where
+  ty := SubscriptionHandleImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end SubscriptionHandle
+
+/-- **One outbound HTTP/2 subscription stream.** A token rather than a record: the embedded
+stream handle's completion latch and the subscription's delivery queue are the private spec's.
+`await` returns the stream's assembled authoritative `Response` (or typed `StreamFailure`) at
+retirement with the same semantics as `StreamHandle.await`; `complete` is the orderly client-side
+close; `cancel` and `deadline` ride the embedded stream handle's caller-delivered signal behavior
+unchanged. Response DATA payloads are observed through the caller's `onMessage` callback. -/
+def SubscriptionHandle : Type := (SubscriptionHandle.spec).ty
+
+namespace SubscriptionHandle
+
+private def ofImpl (impl : SubscriptionHandleImpl) : SubscriptionHandle :=
+  (SubscriptionHandle.spec).ofImpl impl
+
+private def toImpl (handle : SubscriptionHandle) : SubscriptionHandleImpl :=
+  (SubscriptionHandle.spec).toImpl handle
+
+/-- Wait for this subscription stream's terminal assembled response or typed failure, with the
+same authoritative outcome and latch semantics as `StreamHandle.await`. -/
+def await (handle : SubscriptionHandle) : IO (Except StreamFailure Response) :=
+  StreamHandle.await (toImpl handle).stream
+
+/-- Orderly client-side close of this subscription. For a subscription opened with a streamed
+`Request.bodySource`, this finishes the stream's body gate so the body worker stops pulling and
+offers the core's `bodyEnd` command through the bounded mailbox, ending the request side through
+the core's END_STREAM stream lifecycle; the stream retires when the peer completes its response
+side, `await` reports the assembled response and the delivery queue ends. Acceptance returns
+`.ok ()`, a full mailbox returns `StreamFailure.refused` and a closed mailbox
+`StreamFailure.connectionLost`, mirroring `StreamHandle.cancel`. For a bodyless or buffered
+request the whole request side is already submitted to the core (a buffered body is framed as
+credit allows), so `complete` returns `.ok ()` as a benign no-op that offers nothing and without
+a mailbox round-trip; the wire-visible END_STREAM, when the body has one, comes from the core's
+own framing discipline. Calling `complete` again on an already-completed or retired subscription
+returns `.ok ()` and offers nothing, and signaling a stream whose binding is gone does not
+error. -/
+def complete (handle : SubscriptionHandle) : IO (Except StreamFailure Unit) := do
+  let impl := toImpl handle
+  match ← impl.core.findGate? impl.handleId with
+  | none => pure (.ok ())
+  | some _ =>
+      match ← impl.core.mailbox.offer (.bodyEnd impl.handleId) impl.core.push with
+      | .sent =>
+          impl.core.finishGate impl.handleId
+          pure (.ok ())
+      | .full =>
+          pure (.error (.refused
+            "the outbound HTTP/2 dispatcher command mailbox is full"))
+      | .closed =>
+          pure (.error (.connectionLost
+            "the outbound HTTP/2 session is closed"))
+
+/-- Cancel this subscription's stream from any thread, with the same command offer, wire signal
+and typed outcomes as `StreamHandle.cancel`. -/
+def cancel (handle : SubscriptionHandle) : IO (Except StreamFailure Unit) :=
+  StreamHandle.cancel (toImpl handle).stream
+
+/-- Deliver this subscription stream's deadline signal from any thread, with the same command
+offer, wire signal and typed outcomes as `StreamHandle.deadline`. -/
+def deadline (handle : SubscriptionHandle) : IO (Except StreamFailure Unit) :=
+  StreamHandle.deadline (toImpl handle).stream
+
+end SubscriptionHandle
+
+/-! ## Session -/
+
+private structure CloseState where
+  started : Bool := false
+  done : Bool := false
+  note : Option Error := none
+
+private inductive CloseDecision where
+  | owner
+  | waiter
+  | done (note : Option Error)
+
+private structure SessionImpl where
+  core : Core
+  mailbox : CommandMailbox
+  live : Std.Mutex (List (Nat × StreamLatch))
+  nextId : IO.Ref Nat
+  push : LeanIn.Task.Item → BaseIO Unit
+  isOwner : IO Bool
+  awaitOnOwner : StreamLatch → IO Completion
+  awaitWakeOnOwner : LeanIn.Task.Join Unit → IO Unit
+  closeLane : IO (Option Error)
+
+namespace Session
+
+/-- The operations behind a session, kept in a private spec so the public type has no public
+eliminator: no `casesOn` can reach the connection lane, the command mailbox or the live set. -/
+private structure Spec where
+  ty : Type
+  ofImpl : SessionImpl → ty
+  toImpl : ty → SessionImpl
+
+private def specImpl : Spec where
+  ty := SessionImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque spec : Spec := specImpl
+
+end Session
+
+/-- **One outbound HTTP/2 dispatcher session over a single long-lived pinned connection.** A token
+rather than a record: the connection lane, its bounded command mailbox and the live stream set are
+  the private spec's. Callers open streams from any thread through `Session.openStream` (or
+  `Session.openStreamDuplex` for an incremental response body), await each handle through
+  `StreamHandle.await`/`DuplexHandle.await`, and end the session through `Session.close`. -/
+def Session : Type := (Session.spec).ty
+
+namespace Session
+
+private def ofImpl (impl : SessionImpl) : Session := (Session.spec).ofImpl impl
+
+private def toImpl (session : Session) : SessionImpl := (Session.spec).toImpl session
+
+/-- The internal open shared by `openStream` and `openStreamDuplex`. It validates the request,
+encodes its header block, registers the stream's completion latch, offers the open command
+non-blockingly, and for a streamed body adds its gate and spawns the off-lane worker. When
+`duplex` is set the stream also gains a response-piece queue that the lane publishes response
+DATA octets to. -/
+private def openStreamInternal (session : Session) (request : Request) (duplex : Bool) :
+    IO (Except StreamFailure (StreamHandle × Option DuplexQueue)) := do
+  let impl := toImpl session
+  match request.bodyConflict? with
+  | some detail => pure (.error (.refused detail))
+  | none =>
+      match Http.H2.validateRequestTarget request with
+      | .error error => pure (.error (streamFailureOfExchangeError error))
+      | .ok () =>
+          let hasSource := request.bodySource.isSome
+          let endStream := !hasSource && request.body.isEmpty
+          let body := if hasSource then ByteArray.empty else request.body
+          let declared :=
+            match request.bodySource with
+            | some source => source.length
+            | none => none
+          let fields := Http.H2.requestFields request
+          let fields :=
+            match declared with
+            | some length =>
+                if fields.any (fun field => field.name == "content-length".toUTF8) then
+                  fields
+                else
+                  fields.push ⟨"content-length".toUTF8, (toString length).toUTF8⟩
+            | none => fields
+          let block :=
+            (Http.H2.Codec.Hpack.encodeHeaderList fields
+              Http.H2.Codec.Hpack.DynamicTable.empty .withoutIndexing false).1
+          let latch ← Latch.new (α := Completion) impl.push
+          let handleId ← impl.nextId.modifyGet fun n => (n, n + 1)
+          impl.live.atomically do
+            modify fun entries => entries ++ [(handleId, latch)]
+          let queue? ←
+            if duplex then
+              let queue ←
+                DuplexQueue.new impl.push impl.isOwner impl.awaitWakeOnOwner
+              impl.core.addDuplex handleId queue
+              pure (some queue)
+            else
+              pure none
+          let handleImpl : StreamHandleImpl :=
+            { completion := latch
+              core := impl.core
+              handleId := handleId
+              isOwner := impl.isOwner
+              awaitOnOwner := impl.awaitOnOwner }
+          let abandon : IO Unit := do
+            impl.core.finishGate handleId
+            impl.core.finishDuplex handleId
+            removeLiveEntry impl.live handleId
+          match request.bodySource with
+          | some source =>
+              let gate ← BodyGate.new
+              impl.core.addGate handleId gate
+              match ← impl.mailbox.offer
+                  (.open handleId block endStream body declared) impl.push with
+              | .sent =>
+                  let _ ← IO.asTask (bodyWorker impl.core gate handleId source)
+                    _root_.Task.Priority.dedicated
+                  pure (.ok (StreamHandle.ofImpl handleImpl, queue?))
+              | .full =>
+                  abandon
+                  pure (.error (.refused
+                    "the outbound HTTP/2 dispatcher command mailbox is full"))
+              | .closed =>
+                  abandon
+                  pure (.error (.connectionLost
+                    "the outbound HTTP/2 session is closed"))
+          | none =>
+              match ← impl.mailbox.offer
+                  (.open handleId block endStream body declared) impl.push with
+              | .sent =>
+                  pure (.ok (StreamHandle.ofImpl handleImpl, queue?))
+              | .full =>
+                  abandon
+                  pure (.error (.refused
+                    "the outbound HTTP/2 dispatcher command mailbox is full"))
+              | .closed =>
+                  abandon
+                  pure (.error (.connectionLost
+                    "the outbound HTTP/2 session is closed"))
+
+/-- Open one stream from any thread. The request is validated and its header block encoded on the
+calling thread, then the command is offered non-blockingly to the lane's bounded mailbox; a full
+or closed mailbox returns a typed refusal and performs no source pull. The returned handle's
+`await` yields this stream's own response or typed failure.
+
+A request carries either buffered `Request.body` bytes, or a `Request.bodySource` streamed under
+the credit discipline: the stream opens its HEADERS without END_STREAM (carrying the declared
+length in `content-length` when the source knows it and the caller supplied no such field), and
+one off-lane worker pulls pieces from the source only after the lane has written the HEADERS and
+every previously offered piece has left the wire, offering each piece through the mailbox. The
+buffered path is unchanged. -/
+def openStream (session : Session) (request : Request) :
+    IO (Except StreamFailure StreamHandle) := do
+  match ← openStreamInternal session request false with
+  | .error failure => pure (.error failure)
+  | .ok (handle, _) => pure (.ok handle)
+
+/-- Open one stream with an incremental response body from any thread. The open performs the same
+request validation, header encoding, non-blocking mailbox offer, body gate and off-lane worker as
+`openStream`; the returned `DuplexHandle` additionally exposes `read?` for response DATA octets
+observed on the wire while the request `BodySource` streams, and `await` for the assembled
+authoritative response at retirement. A refused open performs no source pull and publishes no
+piece. -/
+def openStreamDuplex (session : Session) (request : Request) :
+    IO (Except StreamFailure DuplexHandle) := do
+  match ← openStreamInternal session request true with
+  | .error failure => pure (.error failure)
+  | .ok (handle, queue?) =>
+      match queue? with
+      | some queue =>
+          pure (.ok (DuplexHandle.ofImpl { stream := handle, queue := queue }))
+      | none =>
+          throw (IO.userError
+            "TransportLeanin.H2.Outbound: openStreamDuplex built no response queue")
+
+/-- Open one subscription stream from any thread. The open performs the same request validation,
+header encoding, non-blocking mailbox offer, body gate and streamed request-body worker as
+`openStream`, and registers a per-subscription delivery queue that the lane publishes response
+DATA application payloads to. One dedicated off-lane worker per subscription pulls that queue in
+wire order and calls `onMessage` for each payload, ending when the queue ends at stream
+retirement or connection teardown. The worker never runs on the connection lane and never signals
+it; a throwing `onMessage` is contained to that subscription, whose worker stops and exits while
+the lane, the stream's lifecycle and sibling subscriptions are unaffected. A refused open spawns
+no worker and publishes nothing. -/
+def openSubscription (session : Session) (request : Request)
+    (onMessage : ByteArray → IO Unit) :
+    IO (Except StreamFailure SubscriptionHandle) := do
+  match ← openStreamInternal session request true with
+  | .error failure => pure (.error failure)
+  | .ok (handle, queue?) =>
+      match queue? with
+      | some queue =>
+          let _ ← IO.asTask (runSubscriptionWorker queue onMessage)
+            _root_.Task.Priority.dedicated
+          let streamImpl := StreamHandle.toImpl handle
+          pure (.ok (SubscriptionHandle.ofImpl
+            { stream := handle
+              core := streamImpl.core
+              handleId := streamImpl.handleId }))
+      | none =>
+          throw (IO.userError
+            "TransportLeanin.H2.Outbound: openSubscription built no delivery queue")
+
+/-- Close the session. The first caller closes the command mailbox, which wakes the lane, waits
+for the connection body to return and the connection to close, and reports `none` for a clean
+close or `some error` for the first typed failure observed: a lost connection reported as
+`Error.receiveFailed` carrying the cause detail on the clean/lost distinction, or a teardown
+failure. The lane returns on the closed mailbox without waiting for any live stream's application
+work; teardown fails the live streams typed, and a later `openStream` returns a typed refusal.
+Later callers observe the same result and the connection is closed once. Called on the loop's
+owning thread, it drives the loop while waiting; called from another thread, it waits while the
+owning thread keeps the loop driven. -/
+def close (session : Session) : IO (Option Error) :=
+  (toImpl session).closeLane
+
+end Session
+
+/-! ## Connect -/
+
+/-- Reduce the configured connect timeout to the remaining absolute deadline, refusing before the
+connect when the deadline has already passed. -/
+private def connectTimeout (config : Config) (controls : Controls) :
+    IO (Except Error Std.Time.Millisecond.Offset) := do
+  match controls.deadlineAt with
+  | none => pure (.ok config.connectTimeout)
+  | some instant =>
+      let now ← controls.clock.now
+      if now >= instant then
+        pure (.error (.connectFailed "connect: the deadline expired"))
+      else
+        let remaining := (instant - now) / 1000000
+        if config.connectTimeout.toInt ≤ (remaining : Int) then
+          pure (.ok config.connectTimeout)
+        else
+          pure (.ok (Std.Time.Millisecond.Offset.ofNat remaining))
+
+/-- A millisecond offset as the `connectPinned` budget, clamped at zero and the `UInt32` range. -/
+private def timeoutMillis (timeout : Std.Time.Millisecond.Offset) : UInt32 :=
+  let requested := timeout.toInt
+  if requested <= 0 then 0 else UInt32.ofNat (requested.toNat.min 0xFFFFFFFF)
+
+/-- Connect one outbound HTTP/2 dispatcher session over a single long-lived pinned connection to
+`addr` (cleartext h2c prior-knowledge only). The caller must invoke this on the carrier loop's
+owning thread inside `LeanIn.Runtime.withCarrierLoop`: `connectPinned` verifies that the connect
+step fires on the supplied executor's owner lane and refuses a foreign or cross-executor call.
+The connect body runs the handshake and then the dispatcher's lifetime loop on that lane as a
+background task; the call returns once the handshake has completed, leaving the connection and
+lane alive until `Session.close` or connection loss. -/
+def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor cap)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (controls : IO Controls)
+    (addr : Std.Net.SocketAddress) : IO (Except Error Session) := do
+  if config.clientKind != .pinned then
+    return .error (.connectFailed
+      "the outbound HTTP/2 dispatcher requires Config.clientKind .pinned")
+  let ctrlOutcome : Except IO.Error Controls ←
+    try pure (.ok (← controls))
+    catch error => pure (.error error)
+  match ctrlOutcome with
+  | .error error =>
+      pure (.error (.connectFailed s!"preparing the outbound HTTP/2 dispatcher controls: {error}"))
+  | .ok ctrl => do
+      let timeoutOutcome : Except IO.Error (Except Error Std.Time.Millisecond.Offset) ←
+        try pure (.ok (← connectTimeout config ctrl))
+        catch error => pure (.error error)
+      match timeoutOutcome with
+      | .error error =>
+          pure (.error (.connectFailed s!"reading the connect deadline: {error}"))
+      | .ok (.error error) => pure (.error error)
+      | .ok (.ok timeout) => do
+          let isOwner : IO Bool := do
+            let tid := (← IO.getTID).toNat
+            match ← lp.ownerTid? with
+            | some owner => pure (owner == tid && (← LeanIn.Runtime.Io.ownsCarrierLoop))
+            | none => pure false
+          if !(← isOwner) then
+            return .error (.connectFailed
+              "the outbound HTTP/2 dispatcher connect must be issued on the carrier loop's owning thread inside Runtime.withCarrierLoop")
+          let mailbox ← CommandMailbox.new
+          let live ← Std.Mutex.new ([] : List (Nat × StreamLatch))
+          let gates ← Std.Mutex.new ([] : List (Nat × BodyGate))
+          let duplexes ← Std.Mutex.new ([] : List (Nat × DuplexQueue))
+          let pendingPieces ← IO.mkRef ([] : List (DuplexQueue × ByteArray))
+          let nextId ← IO.mkRef (0 : Nat)
+          let push : LeanIn.Task.Item → BaseIO Unit :=
+            fun item => LeanIn.Sched.Executor.pushPinnedRaw executor 0 item
+          let cancelToken ← LeanIn.Task.Cancel.new
+          let finalPending ← Std.Mutex.new ([] : List (Nat × Completion))
+          let loss ← Std.Mutex.new (none : Option Loss)
+          let core : Core :=
+            { mailbox := mailbox, live := live, gates := gates, duplexes := duplexes,
+              pendingPieces := pendingPieces, nextId := nextId, push := push,
+              cancelToken := cancelToken, finalPending := finalPending, loss := loss }
+          let setup ← Latch.new (α := Except Error Unit) push
+          let exit ← Latch.new (α := Except Error Unit) push
+          let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
+            fun pc => sessionBody pc core setup
+          let program :
+              LeanIn.Task.Async
+                (Except LeanIn.Runtime.Io.ConnectFailure (LeanIn.Runtime.PinnedBodyExit Unit)) :=
+            LeanIn.Runtime.connectPinned (α := Unit) executor addr (timeoutMillis timeout) body
+          let wrapped : LeanIn.Task.Async Unit := ⟨fun k ctx =>
+            program.step (fun outcome ctx' => do
+              match outcome with
+              | .ok (.done ()) =>
+                  CommandMailbox.close mailbox push
+                  core.failLive
+                    (.connectionLost
+                      "the outbound HTTP/2 session was closed before the stream completed")
+                  exit.publish (.ok ())
+              | .ok (.lost cause) =>
+                  CommandMailbox.close mailbox push
+                  let loss ←
+                    match ← core.takeLoss with
+                    | some loss => pure loss
+                    | none => pure (lostCauseLoss cause)
+                  let final ← core.takeFinalPending
+                  core.deliverCompletions final
+                  core.failLive loss.streamFailure
+                  setup.publish (.error loss.error)
+                  exit.publish (.error loss.error)
+              | .error failure =>
+                  let failureError := connectFailureError failure
+                  let detail := Error.toString failureError
+                  CommandMailbox.close mailbox push
+                  let final ← core.takeFinalPending
+                  core.deliverCompletions final
+                  core.failLive (.connectionLost detail)
+                  setup.publish (.error failureError)
+                  exit.publish (.error failureError)
+              k () ctx') ctx⟩
+          let _ ← LeanIn.Runtime.spawnCallerLane executor wrapped
+          let setupOutcome ← LeanIn.Runtime.runOn lp executor (Latch.awaitAsync setup)
+          match setupOutcome with
+          | .error error =>
+              let _ ← LeanIn.Runtime.runOn lp executor (Latch.awaitAsync exit)
+              pure (.error error)
+          | .ok () =>
+              let awaitOnOwnerLatch : StreamLatch → IO Completion :=
+                fun latch => LeanIn.Runtime.runOn lp executor (Latch.awaitAsync latch)
+              let awaitWakeOnOwner : LeanIn.Task.Join Unit → IO Unit :=
+                fun cell =>
+                  LeanIn.Runtime.runOn lp executor
+                    (LeanIn.Task.Async.await
+                      (⟨cell, cancelToken⟩ : LeanIn.Task.Task Unit))
+              let closeState ← Std.Mutex.new ({} : CloseState)
+              let closeReady ← Std.Condvar.new
+              let closeLane : IO (Option Error) := do
+                let decision ← closeState.atomically do
+                  let st ← get
+                  if st.done then
+                    return CloseDecision.done st.note
+                  else if st.started then
+                    return CloseDecision.waiter
+                  else
+                    set { st with started := true }
+                    return CloseDecision.owner
+                match decision with
+                | .done note => pure note
+                | .waiter =>
+                    closeState.atomicallyOnce closeReady
+                      (pred := do return (← get).done)
+                      (k := do return (← get).note)
+                | .owner =>
+                    let note ←
+                      try do
+                        CommandMailbox.close mailbox push
+                        let outcome ←
+                          if ← isOwner then
+                            LeanIn.Runtime.runOn lp executor (Latch.awaitAsync exit)
+                          else
+                            Latch.awaitBlocking exit
+                        match outcome with
+                        | .ok () => pure (none : Option Error)
+                        | .error error => pure (some error)
+                      catch error =>
+                        pure (some (.cleanupFailed
+                          s!"closing the outbound HTTP/2 session: {error}"))
+                    closeState.atomically do
+                      set { (← get) with done := true, note := note }
+                    closeReady.notifyAll
+                    pure note
+              let sessionImpl : SessionImpl :=
+                { core := core, mailbox := mailbox, live := live, nextId := nextId, push := push,
+                  isOwner := isOwner, awaitOnOwner := awaitOnOwnerLatch,
+                  awaitWakeOnOwner := awaitWakeOnOwner, closeLane := closeLane }
+              pure (.ok (Session.ofImpl sessionImpl))
+
+end TransportLeanin.H2.Outbound

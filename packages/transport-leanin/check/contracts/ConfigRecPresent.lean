@@ -1,8 +1,10 @@
 /-
-  The affirmative control for the four runtime-handle absence probes.
+  The affirmative control for the runtime-handle absence probes.
 
-  `ConnectionRecAbsent.lean`, `StreamRecAbsent.lean`, `TakeoverRecAbsent.lean`, and
-  `ExchangeRecAbsent.lean` each require that `#check TransportLeanin.<handle>.rec` be refused by
+  `ConnectionRecAbsent.lean`, `StreamRecAbsent.lean`, `TakeoverRecAbsent.lean`,
+  `ExchangeRecAbsent.lean`, `OutboundSessionRecAbsent.lean`,
+  `OutboundHandleRecAbsent.lean`, and `OutboundDuplexRecAbsent.lean` each require that
+  `#check TransportLeanin.<handle>.rec` be refused by
   exactly the unknown-constant diagnostic. That refusal is evidence only if the same `#check`
   resolution succeeds for a generated recursor that is present: a broken import, a mistyped
   namespace, or a resolution mechanism that resolves nothing would fail on a reachable name too.

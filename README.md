@@ -29,7 +29,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | --- | --- | --- |
 | root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
-| `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session streams over one long-lived connection |
+| `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session, outbound dispatcher, and subscription streams over one long-lived connection |
 | `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`, dispatched `serveDispatched`, caller-owned `serveShared` taking its address, `count?` bound, and `announce` callback; listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 route `serveH2` |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
@@ -133,6 +133,32 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   carrier, the end-to-end session stream, two concurrent streams, failure scoping (a mid-connection
   stream reset fails its own stream typed while the sibling completes; a peer GOAWAY fails both active
   handles), and credit rows.
+- The `TransportLeanin.H2.Outbound` module also carries an outbound HTTP/2 dispatcher route and its
+  subscription seam; a caller connects on the carrier loop's owning thread inside
+  `Runtime.withCarrierLoop` and opens
+  streams from any thread through `Session.openStream` or, for an incremental response body,
+  `Session.openStreamDuplex`. Each `StreamHandle` reports its own assembled response or a typed
+  `StreamFailure`: a peer `RST_STREAM` fails only its own stream typed `StreamFailure.transport`
+  while siblings complete, and `StreamHandle.cancel`/`StreamHandle.deadline` deliver a per-stream
+  signal that retires only that stream with one `RST_STREAM` carrying the CANCEL code (8); a signal
+  on an already-settled handle is a no-op returning `.ok ()`. A `DuplexHandle`'s `read?` yields
+  response DATA pieces as the lane observes them while the request body source keeps pulling under
+  credit, and its `await` returns the assembled authoritative response at retirement; the pure
+  core publishes the decoded response head only at retirement, so `read?` is DATA-level only and
+  response trailers are not represented there. For subscriptions the dispatcher exposes
+  `Session.openSubscription` from any thread, delivering each stream's response DATA application
+  payloads in wire order to the caller's `onMessage` callback on a dedicated per-subscription
+  worker; a `SubscriptionHandle`'s `await` reports its assembled response at retirement, `cancel`
+  and `deadline` deliver the stream signals, and `complete` is the orderly close that ends a
+  streamed-body subscription's request side through the core's END_STREAM lifecycle, is a benign
+  no-op for a bodyless or buffered request, and is idempotent; a peer reset or protocol refusal
+  retires the subscription typed `StreamFailure.transport` and connection loss typed
+  `StreamFailure.connectionLost`. The seam is keyed on the dispatcher's stream binding and carries
+  no GraphQL protocol semantics — no messages, no subscribe/next/complete protocol verbs, no
+  operation types, and no wire-level operation id — so the GraphQL profile layer belongs upstream
+  of this package as a future consumer of the seam. The route's behavior is pinned by the ten
+  outbound contracts registered in `AGENTS.md`, and the
+  [package README](packages/transport-leanin/README.md) documents the detailed route inventory.
 
 ### WebSocket clients
 
@@ -290,9 +316,9 @@ and event surfaces.
 
 ## Scope and limitations
 
-- The client adapters speak HTTP/1.1 over their exchange routes; the `transport-leanin` session also
-  opens HTTP/2 streams over one pinned connection. The server's routes speak HTTP/1.1 and its
-  `serveH2` route serves h2c HTTP/2. gRPC is not implemented.
+- The client adapters speak HTTP/1.1 over their exchange routes; the `transport-leanin` session and
+  outbound dispatcher also open HTTP/2 streams over one pinned connection. The server's routes speak
+  HTTP/1.1 and its `serveH2` route serves h2c HTTP/2. gRPC is not implemented.
 - Proxy `CONNECT`, cookie jars and S3 request signing are out of scope.
 - The library does not negotiate content coding: it does not send `Accept-Encoding` or select a
   coding automatically. A caller that advertises gzip can decode a complete response body through

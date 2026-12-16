@@ -1,20 +1,27 @@
 #!/usr/bin/env bash
-# Compile-time opaque-resource contract for the public `TransportLeanin` runtime handles.
+# Compile-time opaque-resource contract for the public transport handles.
 #
-# `Connection`, `Stream`, `Takeover`, and `Exchange` are tokens: the carrier, the engine state, and
-# the mutable disposition behind each live behind a private spec, so no generated eliminator may be
-# reachable from outside the package. The contract compiles these consumers, each on its own as an
-# ordinary source module, through one helper:
+# `Connection`, `Stream`, `Takeover`, and `Exchange` are tokens of the runtime facade, and
+# `TransportLeanin.H2.Outbound.Session`, `TransportLeanin.H2.Outbound.StreamHandle`,
+# `TransportLeanin.H2.Outbound.DuplexHandle` and `TransportLeanin.H2.Outbound.SubscriptionHandle`
+# are tokens of the outbound dispatcher: the carrier, the engine state, the mutable disposition,
+# the connection lane, the command mailbox, the live stream set, the completion latch, the duplex
+# response queue and the subscription delivery queue behind each live behind a private spec,
+# so no generated eliminator may be reachable from outside the package. The contract
+# compiles these consumers, each on its own as an ordinary source module, through one helper:
 #
 #   * `ConfigRecPresent.lean` resolves `TransportLeanin.Config.rec`, the generated recursor of a
 #     public structure, and must compile and print that name. It is compiled immediately before
 #     each absence probe below, in the same invocation: a probe is evidence only beside a control
 #     observing the environment it was compiled in, because a broken import, a mistyped namespace,
 #     or a `#check` that resolves no name at all would be refused just as well.
-#   * `ConnectionRecAbsent.lean`, `StreamRecAbsent.lean`, `TakeoverRecAbsent.lean`, and
-#     `ExchangeRecAbsent.lean` each resolve one handle's generated recursor and require that the
-#     name be unavailable. A representation that exposes the handle as a public structure resolves
-#     the name and the compiler accepts the module, which fails that probe.
+#   * `ConnectionRecAbsent.lean`, `StreamRecAbsent.lean`, `TakeoverRecAbsent.lean`,
+#     `ExchangeRecAbsent.lean`, `OutboundSessionRecAbsent.lean`,
+#     `OutboundHandleRecAbsent.lean`, `OutboundDuplexRecAbsent.lean`, and
+#     `OutboundSubscriptionRecAbsent.lean` each resolve one handle's
+#     generated recursor and require that the name be unavailable. A representation that exposes
+#     the handle as a public structure
+#     resolves the name and the compiler accepts the module, which fails that probe.
 #   * `PublicObservers.lean` uses the documented read-only observations `Stream.response` and
 #     `Takeover.prefetched` at their current result types; it must compile, because opacity removes
 #     eliminators and nothing else.
@@ -44,8 +51,20 @@ failures=0
 # resolution fails, the absence probe it precedes says nothing about the handle it names.
 pinned_control='TransportLeanin.Config.rec'
 
-# The public runtime handles whose generated recursors must be unreachable.
-targets=(Connection Stream Takeover Exchange)
+# The public handles whose generated recursors must be unreachable, as `<probe stem>:<recursor>`:
+# the stem names `<stem>RecAbsent.lean`, and the recursor is the full name that probe resolves.
+# The outbound dispatcher probes import `TransportLeanin.H2.Outbound` directly, since the facade
+# does not re-export it.
+targets=(
+  "Connection:TransportLeanin.Connection"
+  "Stream:TransportLeanin.Stream"
+  "Takeover:TransportLeanin.Takeover"
+  "Exchange:TransportLeanin.Exchange"
+  "OutboundSession:TransportLeanin.H2.Outbound.Session"
+  "OutboundHandle:TransportLeanin.H2.Outbound.StreamHandle"
+  "OutboundDuplex:TransportLeanin.H2.Outbound.DuplexHandle"
+  "OutboundSubscription:TransportLeanin.H2.Outbound.SubscriptionHandle"
+)
 
 # Strip only the compiler's `<path>:line:col: ` location prefix from each diagnostic's first line.
 # Continuation lines are compared byte for byte.
@@ -77,13 +96,28 @@ scaffolding_marker() {
   return 1
 }
 
+# LeanIn's `@[extern]` implementations live in its shared libraries. Importing a module that
+# imports LeanIn runs its imported initializers through the interpreter, which resolves those
+# externs only from libraries loaded into the process, so `lake build`'s LeanIn libraries are
+# loaded before each consumer is compiled.
+leanin_lib_dir="$package_root/.lake/packages/leanin/.lake/build/lib"
+dynlib_flags=()
+for lib in libnetuv.so libpinned_cell.so libleanin_LeanIn.so; do
+  if [[ ! -f "$leanin_lib_dir/$lib" ]]; then
+    printf 'FAIL opaque connection: missing LeanIn runtime library %s; build TransportLeanin first\n' \
+      "$leanin_lib_dir/$lib" >&2
+    exit 1
+  fi
+  dynlib_flags+=("--load-dynlib=$leanin_lib_dir/$lib")
+done
+
 # Compile one contract consumer with the package's environment. Sets consumer_output and
 # consumer_status.
 consumer_output=
 consumer_status=0
 compile_consumer() {
   local file=$1
-  consumer_output=$(lake env lean "$file" 2>&1)
+  consumer_output=$(lake env lean "${dynlib_flags[@]}" "$file" 2>&1)
   consumer_status=$?
 }
 
@@ -108,11 +142,12 @@ check_control() {
 # The absence probe for one handle: its generated recursor must be unavailable.
 check_refusal() {
   local target=$1
-  local pinned_refusal="error(lean.unknownIdentifier): Unknown constant \`TransportLeanin.${target}.rec\`"
+  local recursor=$2
+  local pinned_refusal="error(lean.unknownIdentifier): Unknown constant \`${recursor}.rec\`"
   compile_consumer "$contract_dir/${target}RecAbsent.lean"
   if [[ $consumer_status -eq 0 ]]; then
-    printf 'FAIL opaque connection: the generated recursor TransportLeanin.%s.rec resolved, so the %s handle is not opaque (exit 0):\n%s\n' \
-      "$target" "$target" "$consumer_output"
+    printf 'FAIL opaque connection: the generated recursor %s.rec resolved, so the %s handle is not opaque (exit 0):\n%s\n' \
+      "$recursor" "$target" "$consumer_output"
     failures=$((failures + 1))
   else
     local marker
@@ -138,9 +173,11 @@ check_refusal() {
 }
 
 # Every handle, each probe guarded by a control compiled in the same invocation just before it.
-for target in "${targets[@]}"; do
+for entry in "${targets[@]}"; do
+  target=${entry%%:*}
+  recursor=${entry#*:}
   check_control "$target"
-  check_refusal "$target"
+  check_refusal "$target" "$recursor"
 done
 
 # The positive consumer: the public observations must still elaborate.

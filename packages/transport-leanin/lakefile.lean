@@ -106,3 +106,127 @@ lean_exe «transport-leanin-h2-credit-row-contract» where
   root := `H2CreditRowContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 outbound dispatcher behavior contract: owner-thread connect over a
+bodyless GET yields the parsed 200/`ok` major-2 response on the handle `Outbound.Session.openStream`
+returns and closes with `none`; an off-owner connect returns a typed error naming the carrier-loop
+owner-thread precondition; and the two-stream-interleaved peer binds an owner-opened stream to its
+own 200/`first-body` response while a non-owner OS thread opens and awaits the other stream to its
+own 201/`second` response. Its root module arrives with the check source, and the executable links
+the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-outbound-session-contract» where
+  root := `H2OutboundSessionContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 outbound lane-release behavior contract: the gated-consumer row keeps a
+stream's application work parked behind a one-shot gate while the sibling completes and then lets
+the gated consumer await its own handle; the owner-await row awaits one stream on the owner
+thread and then waits on a non-owner sibling's completion promise without driving the lane, each
+handle bound to its own parsed response, against the package-local lane-release loopback peer
+(plaintext h2c, compiled separately with `-pthread` and no TLS library). Its root module arrives
+with the check source; the executable links only the libuv archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-lane-release-contract» where
+  root := `H2OutboundLaneReleaseContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 outbound connection-loss behavior contract: against the package-local loss
+loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in modes
+`loss-goaway`, `loss-eof`, `loss-abrupt`, and `loss-stall`, both active handles report the typed
+`StreamFailure.connectionLost` constructor carrying the episode's cause detail, close reports the
+episode's typed `Error.receiveFailed` note once and again on a second close, and a non-owner close
+while the owner awaits a stalled stream fails the handle from the `.done` arm and returns `none`.
+Its root module arrives with the check source; the executable links only the libuv archive
+LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-loss-contract» where
+  root := `H2OutboundLossContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 outbound reset-scoping behavior contract: against the package-local loss
+loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in mode
+`reset-scoping`, the first-arrived stream's handle reports the typed
+`StreamFailure.transport`/`Error.receiveFailed` refusal rendered for `ProtocolError.reset 2`,
+the sibling stream on the same session completes with its own 200/`ok` parsed response, and
+`Session.close` returns `none`. Its root module arrives with the check source; the executable
+links only the libuv archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-reset-scoping-contract» where
+  root := `H2OutboundResetScopingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 outbound stream-signals behavior contract: against the package-local signal
+loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in modes
+`signal-deadline` and `signal-cancel`, the signaled stream's handle reports the typed
+`StreamFailure.deadline` or `StreamFailure.cancelled` outcome, the sibling stream on the same
+session completes with its own 200/`ok` parsed response, the peer validates on the wire that
+exactly the signaled stream receives one RST_STREAM carrying the CANCEL code (8) and exits 0, and
+`Session.close` returns `none`. Its root module arrives with the check source; the executable
+links only the libuv archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-stream-signals-contract» where
+  root := `H2OutboundStreamSignalsContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 outbound duplex-body behavior contract: against the package-local duplex
+loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in mode
+`duplex-interleave`, a gated streamed request body keeps pulling while `DuplexHandle.read?`
+delivers response DATA pieces `early` then `late` from the peer's interleaved exchange, the
+handle completes with its assembled 200/`earlylate` response, the sibling completes its own
+200/`ok` response, and the peer validates on the wire that request DATA arrived after response
+DATA on the duplex stream and exits 0. Its root module arrives with the check source; the
+executable links only the libuv archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-duplex-contract» where
+  root := `H2OutboundDuplexContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 outbound credit-bounded behavior contract: a streamed 70,000-octet upload
+and a bodyless sibling under a zero initial stream window validated frame by frame by the shared
+loopback peer in mode `zero-window-upload`, the same buffered upload as a guard, a streamed source
+failure observed as `StreamFailure.refused` with its pull-stop discipline, and a post-close
+bodySource refusal that pulls nothing. Its root module arrives with the check source, and the
+executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-h2-outbound-credit-contract» where
+  root := `H2OutboundCreditContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned HTTP/2 outbound profile-routing behavior contract: against the package-local
+profile loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in
+mode `profile-routing`, two subscription streams opened before either is awaited deliver each
+pushed response DATA payload to its own subscription's callback in wire order with no
+cross-subscription contamination, both off the owner thread, each `await` reporting its own
+assembled response while the peer validates the stream wiring on the wire. Its root module
+arrives with the check source; the executable links only the libuv archive LeanIn's carrier
+wraps. -/
+lean_exe «transport-leanin-h2-outbound-profile-routing-contract» where
+  root := `H2OutboundProfileRoutingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 outbound profile fan-out behavior contract: against the package-local
+profile loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in
+mode `profile-fanout`, one subscription's consumer parked inside its delivery callback does not
+serialize at the connection lane: a sibling subscription's worker receives all its pushed messages
+and its `await` completes while the parked consumer holds, and after release the parked
+subscription receives its queued messages in wire order. Its root module arrives with the check
+source; the executable links only the libuv archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-profile-fanout-contract» where
+  root := `H2OutboundProfileFanoutContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 outbound profile close behavior contract: against the package-local profile
+loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) and the
+reused loss and signal peers, a subscription's orderly `complete` close ends a streamed request
+through the core's END_STREAM lifecycle while a bodyless or buffered subscription returns `.ok ()`
+without a wire write, a second `complete` is benign, and peer reset, connection loss and caller
+cancel retire subscriptions through the existing typed `StreamFailure` constructors while siblings
+complete. Its root module arrives with the check source; the executable links only the libuv
+archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-profile-close-contract» where
+  root := `H2OutboundProfileCloseContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]
