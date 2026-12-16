@@ -21,6 +21,20 @@
                              /missing -> 404 with Location /elsewhere and body `missing`
     redirect-unrepresentable /bad -> 302 with the unrepresentable Location `http://`
     redirect-control         any path -> 200 body `ok`
+    redirect-cross-authority two listeners: listener 1 /cross -> 302 Location
+                             `http://dest.test:<p2>/final`, listener 2 /final -> 200 body
+                             `cross-final`
+    redirect-origin-rules    two listeners: listener 1 /same -> 302 Location
+                             `HTTP://LOCALHOST:<p1>/next-same`, /next-same -> 200 body
+                             `same-final`, /port -> 302 Location
+                             `http://localhost:<p2>/next-port`; listener 2 /next-port -> 200 body
+                             `port-final`
+    redirect-scheme-unsupported /secure -> 302 Location `https://dest.test/final`
+
+  The three new modes print `PORT <p1> <p2>` (two-listener modes) or `PORT <n>` (single-listener
+  mode) and one `ACCEPT <ordinal>` line for each accepted connection before its `DONE` line, from
+  a single poll-driven loop so the record preserves the order the connections were accepted and
+  ended.
 
   HPACK blocks are literal without indexing (or indexed for exact static entries); responses use
   the static status entries and a literal without indexing Location field. No dynamic-table state
@@ -32,6 +46,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -411,6 +426,307 @@ static const ScriptedResponse *select_response(const char *mode, const char *pat
   return NULL;
 }
 
+static int new_mode_two_listener(const char *mode) {
+  return strcmp(mode, "redirect-cross-authority") == 0 ||
+         strcmp(mode, "redirect-origin-rules") == 0;
+}
+
+static int new_mode_known(const char *mode) {
+  return new_mode_two_listener(mode) ||
+         strcmp(mode, "redirect-scheme-unsupported") == 0;
+}
+
+static int select_new_response(const char *mode, int listener_index, const char *path,
+                               unsigned port1, unsigned port2, ScriptedResponse *out,
+                               char *location, size_t location_capacity) {
+  memset(out, 0, sizeof *out);
+  out->location = NULL;
+  if (strcmp(mode, "redirect-cross-authority") == 0) {
+    if (listener_index == 0 && strcmp(path, "/cross") == 0) {
+      snprintf(location, location_capacity, "http://dest.test:%u/final", port2);
+      out->path = "/cross";
+      out->status = 302;
+      out->location = location;
+      out->body = "cross";
+      return 0;
+    }
+    if (listener_index == 1 && strcmp(path, "/final") == 0) {
+      out->path = "/final";
+      out->status = 200;
+      out->body = "cross-final";
+      return 0;
+    }
+    return -1;
+  }
+  if (strcmp(mode, "redirect-origin-rules") == 0) {
+    if (listener_index == 0) {
+      if (strcmp(path, "/same") == 0) {
+        snprintf(location, location_capacity, "HTTP://LOCALHOST:%u/next-same", port1);
+        out->path = "/same";
+        out->status = 302;
+        out->location = location;
+        out->body = "same";
+        return 0;
+      }
+      if (strcmp(path, "/next-same") == 0) {
+        out->path = "/next-same";
+        out->status = 200;
+        out->body = "same-final";
+        return 0;
+      }
+      if (strcmp(path, "/port") == 0) {
+        snprintf(location, location_capacity, "http://localhost:%u/next-port", port2);
+        out->path = "/port";
+        out->status = 302;
+        out->location = location;
+        out->body = "port";
+        return 0;
+      }
+    } else if (listener_index == 1 && strcmp(path, "/next-port") == 0) {
+      out->path = "/next-port";
+      out->status = 200;
+      out->body = "port-final";
+      return 0;
+    }
+    return -1;
+  }
+  if (strcmp(mode, "redirect-scheme-unsupported") == 0) {
+    if (listener_index == 0 && strcmp(path, "/secure") == 0) {
+      out->path = "/secure";
+      out->status = 302;
+      out->location = "https://dest.test/final";
+      out->body = "secure";
+      return 0;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+typedef struct {
+  int fd;
+  size_t ordinal;
+  int listener_index;
+  const char *mode;
+  unsigned port1;
+  unsigned port2;
+  int preface_done;
+  int hello_done;
+  unsigned char buffer[8192];
+  size_t used;
+  char paths[64][256];
+  size_t path_count;
+} NewConnection;
+
+#define MAX_NEW_CONNECTIONS 16
+
+static void new_connection_print_done(const NewConnection *connection) {
+  printf("DONE %zu %zu %zu", connection->ordinal, accepted_total, connection->path_count);
+  for (size_t index = 0; index < connection->path_count; index++)
+    printf(" %s", connection->paths[index]);
+  printf("\n");
+  fflush(stdout);
+}
+
+/* Handler for one new-mode connection: append received bytes, consume the client preface and
+ * complete frames, and send each scripted response. Returns 0 to keep the connection, 1 when the
+ * peer ended it, and -1 on a malformed stream. */
+static int new_connection_drain(NewConnection *connection) {
+  int peer_closed = 0;
+  for (;;) {
+    unsigned char chunk[4096];
+    ssize_t received = recv(connection->fd, chunk, sizeof chunk, MSG_DONTWAIT);
+    if (received > 0) {
+      if (connection->used + (size_t)received > sizeof connection->buffer)
+        return -1;
+      memcpy(connection->buffer + connection->used, chunk, (size_t)received);
+      connection->used += (size_t)received;
+      continue;
+    }
+    if (received == 0) {
+      peer_closed = 1;
+      break;
+    }
+    if (errno == EINTR)
+      continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK)
+      break;
+    return -1;
+  }
+  if (!connection->preface_done) {
+    if (connection->used < 24)
+      return peer_closed ? 1 : 0;
+    memmove(connection->buffer, connection->buffer + 24, connection->used - 24);
+    connection->used -= 24;
+    connection->preface_done = 1;
+  }
+  size_t offset = 0;
+  while (connection->used - offset >= 9) {
+    const unsigned char *header = connection->buffer + offset;
+    size_t length = frame_length(header);
+    if (connection->used - offset < 9 + length)
+      break;
+    const unsigned char *payload = header + 9;
+    if (!connection->hello_done) {
+      if (header[3] != FRAME_SETTINGS)
+        return -1;
+      if (send_server_settings(connection->fd) != 0)
+        return -1;
+      connection->hello_done = 1;
+    } else if (header[3] == FRAME_HEADERS) {
+      char request_path[256];
+      if (decode_path(payload, length, request_path, sizeof request_path) == 0) {
+        if (connection->path_count < 64) {
+          snprintf(connection->paths[connection->path_count],
+                   sizeof connection->paths[connection->path_count], "%s", request_path);
+          connection->path_count++;
+        }
+        ScriptedResponse response;
+        char location[160];
+        if (select_new_response(connection->mode, connection->listener_index, request_path,
+                                connection->port1, connection->port2, &response, location,
+                                sizeof location) == 0)
+          (void)send_response(connection->fd, frame_stream_id(header), &response);
+      }
+    }
+    offset += 9 + length;
+  }
+  if (offset > 0) {
+    memmove(connection->buffer, connection->buffer + offset, connection->used - offset);
+    connection->used -= offset;
+  }
+  return peer_closed ? 1 : 0;
+}
+
+static int bind_new_listener(int *fd_out, unsigned *port_out) {
+  int listener = socket(AF_INET, SOCK_STREAM, 0);
+  if (listener < 0)
+    return -1;
+  int reuse = 1;
+  (void)setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse);
+  struct sockaddr_in address;
+  memset(&address, 0, sizeof address);
+  address.sin_family = AF_INET;
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  address.sin_port = 0;
+  if (bind(listener, (struct sockaddr *)&address, sizeof address) != 0 ||
+      listen(listener, 16) != 0) {
+    close(listener);
+    return -1;
+  }
+  socklen_t address_length = sizeof address;
+  if (getsockname(listener, (struct sockaddr *)&address, &address_length) != 0) {
+    close(listener);
+    return -1;
+  }
+  *fd_out = listener;
+  *port_out = (unsigned)ntohs(address.sin_port);
+  return 0;
+}
+
+static int run_new_server(const char *mode) {
+  int two_listeners = new_mode_two_listener(mode);
+  int listener_count = two_listeners ? 2 : 1;
+  int listeners[2] = {-1, -1};
+  unsigned ports[2] = {0, 0};
+  for (int index = 0; index < listener_count; index++) {
+    if (bind_new_listener(&listeners[index], &ports[index]) != 0) {
+      perror("redirect-peer: bind");
+      for (int prior = 0; prior < index; prior++)
+        close(listeners[prior]);
+      return 1;
+    }
+  }
+  if (two_listeners)
+    printf("PORT %u %u\n", ports[0], ports[1]);
+  else
+    printf("PORT %u\n", ports[0]);
+  fflush(stdout);
+
+  NewConnection connections[MAX_NEW_CONNECTIONS];
+  memset(connections, 0, sizeof connections);
+  for (int index = 0; index < MAX_NEW_CONNECTIONS; index++)
+    connections[index].fd = -1;
+
+  for (;;) {
+    struct pollfd poll_fds[2 + MAX_NEW_CONNECTIONS];
+    int poll_map[2 + MAX_NEW_CONNECTIONS];
+    int poll_count = 0;
+    for (int index = 0; index < listener_count; index++) {
+      poll_fds[poll_count].fd = listeners[index];
+      poll_fds[poll_count].events = POLLIN;
+      poll_fds[poll_count].revents = 0;
+      poll_map[poll_count] = -(index + 1);
+      poll_count++;
+    }
+    for (int index = 0; index < MAX_NEW_CONNECTIONS; index++) {
+      if (connections[index].fd < 0)
+        continue;
+      poll_fds[poll_count].fd = connections[index].fd;
+      poll_fds[poll_count].events = POLLIN;
+      poll_fds[poll_count].revents = 0;
+      poll_map[poll_count] = index;
+      poll_count++;
+    }
+    int ready = poll(poll_fds, (nfds_t)poll_count, -1);
+    if (ready < 0) {
+      if (errno == EINTR)
+        continue;
+      perror("redirect-peer: poll");
+      return 1;
+    }
+    /* Existing connections are drained before a new connection is accepted, so a connection the
+     * client closed before making its next connection reports its DONE line first, while a
+     * connection the client still holds open leaves the new ACCEPT line ahead of its DONE. */
+    for (int index = 0; index < poll_count; index++) {
+      int connection_index = poll_map[index];
+      if (connection_index < 0 || poll_fds[index].revents == 0)
+        continue;
+      NewConnection *connection = &connections[connection_index];
+      int status = new_connection_drain(connection);
+      if (status != 0) {
+        new_connection_print_done(connection);
+        close(connection->fd);
+        connection->fd = -1;
+      }
+    }
+    for (int index = 0; index < poll_count; index++) {
+      int listener_index = poll_map[index];
+      if (listener_index >= 0 || (poll_fds[index].revents & POLLIN) == 0)
+        continue;
+      int slot = -1;
+      for (int candidate = 0; candidate < MAX_NEW_CONNECTIONS; candidate++) {
+        if (connections[candidate].fd < 0) {
+          slot = candidate;
+          break;
+        }
+      }
+      int client = accept(listeners[-listener_index - 1], NULL, NULL);
+      if (client < 0) {
+        if (errno == EINTR)
+          continue;
+        perror("redirect-peer: accept");
+        continue;
+      }
+      if (slot < 0) {
+        close(client);
+        continue;
+      }
+      accepted_total++;
+      printf("ACCEPT %zu\n", accepted_total);
+      fflush(stdout);
+      NewConnection *connection = &connections[slot];
+      memset(connection, 0, sizeof *connection);
+      connection->fd = client;
+      connection->ordinal = accepted_total;
+      connection->listener_index = -listener_index - 1;
+      connection->mode = mode;
+      connection->port1 = ports[0];
+      connection->port2 = ports[1];
+    }
+  }
+}
+
 static void *handle_connection(void *raw) {
   ConnectionArgs *args = (ConnectionArgs *)raw;
   char paths[64][256];
@@ -459,12 +775,21 @@ static int known_mode(const char *mode) {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 2 || !known_mode(argv[1])) {
+  if (argc != 2) {
     fprintf(stderr, "usage: %s <redirect-chain|redirect-cap|redirect-asis|"
-                    "redirect-unrepresentable|redirect-control>\n", argv[0]);
+                    "redirect-unrepresentable|redirect-control|redirect-cross-authority|"
+                    "redirect-origin-rules|redirect-scheme-unsupported>\n", argv[0]);
     return 2;
   }
   signal(SIGPIPE, SIG_IGN);
+  if (new_mode_known(argv[1]))
+    return run_new_server(argv[1]);
+  if (!known_mode(argv[1])) {
+    fprintf(stderr, "usage: %s <redirect-chain|redirect-cap|redirect-asis|"
+                    "redirect-unrepresentable|redirect-control|redirect-cross-authority|"
+                    "redirect-origin-rules|redirect-scheme-unsupported>\n", argv[0]);
+    return 2;
+  }
 
   int listener = socket(AF_INET, SOCK_STREAM, 0);
   if (listener < 0) {

@@ -56,6 +56,7 @@ import Http.Policy.Redirect
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Io
+import LeanIn.Net.Resolver
 import LeanIn.Sched.Executor
 import LeanIn.Task.Basic
 import Std.Sync.Mutex
@@ -551,6 +552,423 @@ def checkControlPlain200Row (lp : LeanIn.Runtime.Io.CarrierLoop)
     let traceOk ← checkSingleAttemptTrace label url 200 "ok".toUTF8 trace
     pure (responseOk && recordOk && traceOk)
 
+/-! ## Recording peer, resolver record, and cross-authority rows -/
+
+inductive PeerEvent where
+  | accept (ordinal : Nat)
+  | done (record : PeerRecord)
+
+def describePeerEvent : PeerEvent → String
+  | .accept ordinal => s!"ACCEPT {ordinal}"
+  | .done record =>
+      s!"DONE {record.connection} {record.accepts} {record.paths.size}"
+        ++ (if record.paths.isEmpty then "" else " " ++ String.intercalate " " record.paths.toList)
+
+structure RecordingPeer where
+  ports : Array Nat
+  nextEvent : IO PeerEvent
+  stop : IO Unit
+
+def parsePortToken (text : String) : Option Nat :=
+  match text.toNat? with
+  | some port => if port == 0 || port > 65535 then none else some port
+  | none => none
+
+/-- Start the loopback redirect peer in a recording mode and read its readiness line (`PORT <n>`
+for a single listener or `PORT <p1> <p2>` for a two-listener mode). -/
+def startRecordingPeer (executable mode : String) (expectedPorts : Nat) : IO RecordingPeer := do
+  let child ← IO.Process.spawn {
+    cmd := executable
+    args := #[mode]
+    stdin := .null
+    stdout := .piped
+    stderr := .inherit }
+  let reap : IO Unit := do
+    try child.kill catch _ => pure ()
+    try
+      let _ ← child.wait
+      pure ()
+    catch _ => pure ()
+  try
+    let line ← readLineFrom child.stdout 128
+    let text := line.trimAscii.toString
+    let tokens := (text.splitOn " ").filter fun token => !token.isEmpty
+    let ports? : Option (Array Nat) :=
+      match tokens with
+      | ["PORT", p1] =>
+          match parsePortToken p1 with
+          | some port => some #[port]
+          | none => none
+      | ["PORT", p1, p2] =>
+          match parsePortToken p1, parsePortToken p2 with
+          | some first, some second => some #[first, second]
+          | _, _ => none
+      | _ => none
+    match ports? with
+    | some ports =>
+        if ports.size != expectedPorts then do
+          reap
+          throw (IO.userError
+            s!"the loopback redirect peer printed {reprStr text}, which reported {ports.size} port(s) instead of {expectedPorts}")
+        else do
+          let stopped ← Std.Mutex.new false
+          let stop : IO Unit := do
+            let first ← stopped.atomically do
+              let already ← get
+              if already then
+                return false
+              else do
+                set true
+                return true
+            if first then reap
+          let nextEvent : IO PeerEvent := do
+            let eventLine ← readLineFrom child.stdout 512
+            if eventLine.isEmpty then
+              throw (IO.userError
+                "the loopback redirect peer closed stdout before printing its next record line")
+            let trimmed := eventLine.trimAscii.toString
+            if trimmed.startsWith "ACCEPT " then
+              match (trimmed.drop 7).toString.toNat? with
+              | some ordinal => pure (.accept ordinal)
+              | none => throw (IO.userError s!"the peer printed a malformed ACCEPT line: {reprStr trimmed}")
+            else
+              match parsePeerRecord trimmed with
+              | .ok record => pure (.done record)
+              | .error detail => throw (IO.userError detail)
+          pure { ports := ports, nextEvent := nextEvent, stop := stop }
+    | none =>
+        reap
+        throw (IO.userError
+          s!"the loopback redirect peer printed {reprStr text} instead of a `PORT ...` readiness line")
+  catch error =>
+    reap
+    throw error
+
+/-- Run one scenario against a recording peer the check starts and stops. -/
+def withRecordingPeer (executable mode label : String) (portCount : Nat)
+    (body : RecordingPeer → IO Bool) : IO Bool := do
+  let peer? ←
+    try pure (some (← startRecordingPeer executable mode portCount))
+    catch error => do
+      IO.println s!"FAIL setup: starting the loopback redirect peer in mode {mode} failed: {error}"
+      pure none
+  match peer? with
+  | none => pure false
+  | some peer => do
+    let result ←
+      try body peer
+      catch error => do
+        reportFailure label s!"the scenario threw: {error}"
+        pure false
+    peer.stop
+    pure result
+
+/-- The controlled resolver's own record: how many lookups started, the host text each lookup was
+started for, and the exact address arrays each lookup served. -/
+structure ResolverLog where
+  started : Nat := 0
+  hosts : Array String := #[]
+  served : Array (Array LeanIn.Net.Resolved) := #[]
+
+def describeAddress : Std.Net.SocketAddress → String
+  | .v4 a =>
+    let octets := a.addr.octets.toList.map (fun b => toString b.toNat)
+    s!"{String.intercalate "." octets}:{a.port.toNat}"
+  | .v6 a => s!"v6:{a.port.toNat}"
+
+def describeResolved (record : LeanIn.Net.Resolved) : String :=
+  describeAddress record.address
+
+def describeResolvedArray (records : Array LeanIn.Net.Resolved) : String :=
+  "[" ++ String.intercalate ", " (records.toList.map describeResolved) ++ "]"
+
+def resolvedEq (a b : LeanIn.Net.Resolved) : Bool := decide (a = b)
+
+def resolvedArrayEq (a b : Array LeanIn.Net.Resolved) : Bool :=
+  a.size == b.size &&
+    (a.toList.zip b.toList).all (fun pair => resolvedEq pair.1 pair.2)
+
+/-- The resolver that records each lookup's host text and serves the configured array in order. -/
+def servingResolver (log : IO.Ref ResolverLog)
+    (records : Array LeanIn.Net.Resolved) : LeanIn.Net.Resolver :=
+  { resolve := fun host _port => do
+      let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
+        log.modify fun s => { s with
+          started := s.started + 1
+          hosts := s.hosts.push host })
+      let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO do
+        log.modify fun s => { s with served := s.served.push records })
+      pure records }
+
+def checkResolverZero (label : String) (state : ResolverLog) : IO Bool := do
+  let startedOk ← checkEq s!"{label}: resolver recorded zero started lookups" 0 state.started
+  let hostsOk ← checkEq s!"{label}: resolver recorded zero host texts" (#[] : Array String)
+    state.hosts
+  let servedOk ← checkThat s!"{label}: resolver recorded zero served arrays"
+    s!"served {state.served.size} array(s)" state.served.isEmpty
+  pure (startedOk && hostsOk && servedOk)
+
+def checkResolverLookup (label : String) (state : ResolverLog) (expectedHost : String)
+    (expectedRecords : Array LeanIn.Net.Resolved) : IO Bool := do
+  let startedOk ← checkEq s!"{label}: resolver recorded exactly one started lookup" 1
+    state.started
+  let hostsOk ← checkEq
+    s!"{label}: resolver recorded the lookup host text {reprStr expectedHost}"
+    #[expectedHost] state.hosts
+  let servedOk ← match state.served.toList with
+    | [only] =>
+        checkThat
+          s!"{label}: resolver served exactly {describeResolvedArray expectedRecords}"
+          s!"expected {describeResolvedArray expectedRecords}, got {describeResolvedArray only}"
+          (resolvedArrayEq only expectedRecords)
+    | other => do
+        reportFailure s!"{label}: resolver served exactly one address array"
+          s!"got {other.length} served array(s)"
+        pure false
+  pure (startedOk && hostsOk && servedOk)
+
+/-- Call the public redirect route once with a caller-supplied config and return its outcome
+alongside the trace events its `onTrace` callback recorded. -/
+def redirectRouteWithConfig (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (config : Config) (port : Nat)
+    (limits : Http.Policy.Redirect.Limits) (request : Request) :
+    IO (Array RedirectTrace × Except RedirectFailure Response) := do
+  let traceRef ← IO.mkRef (#[] : Array RedirectTrace)
+  let controls ← freshControls executor
+  let outcome ← TransportLeanin.H2.Outbound.connectRedirecting config executor lp
+    (pure controls) (peerAddress port) limits request
+    (fun event => traceRef.modify fun events => events.push event)
+  let trace ← traceRef.get
+  pure (trace, outcome)
+
+def checkAcceptEvent (label : String) (expected : Nat) (event : PeerEvent) : IO Bool :=
+  match event with
+  | .accept ordinal =>
+      checkEq s!"{label}: peer recorded ACCEPT {expected}" expected ordinal
+  | .done record => do
+      reportFailure label
+        s!"expected peer ACCEPT {expected}, got {describePeerEvent (.done record)}"
+      pure false
+
+def checkDoneEvent (label : String) (expectedConnection expectedAccepts : Nat)
+    (expectedPaths : Array String) (event : PeerEvent) : IO Bool :=
+  match event with
+  | .accept ordinal => do
+      reportFailure label
+        s!"expected peer DONE for connection {expectedConnection}, got ACCEPT {ordinal}"
+      pure false
+  | .done record => checkPeerRecord label record expectedConnection expectedAccepts expectedPaths
+
+/-- Bind a two-hop trace to its operands: the first attempt's request URL is the initial URL, the
+redirect event's raw Location and resolved destination are the peer's Location and its derived
+URL, the policy's next request targets that destination, and the second attempt's request URL is
+that same destination, with matching statuses and the final response body. -/
+def checkHopRedirectTrace (label : String) (initialUrl : Url) (initialStatus : Nat)
+    (expectedLocation : String) (expectedDestination : Url) (finalStatus : Nat)
+    (finalBody : ByteArray) (trace : Array RedirectTrace) : IO Bool := do
+  match trace.toList with
+  | [.attempt req1 n1 (.ok resp1),
+     .redirect rreq1 rresp1 loc1 (.resolved dest1 (.follow next)),
+     .attempt req2 n2 (.ok resp2)] => do
+      let u1Ok ← checkEq s!"{label}: trace event 1 request URL is {initialUrl.render}"
+        initialUrl req1.url
+      let n1Ok ← checkEq s!"{label}: trace event 1 attempt number is 1" 1 n1
+      let s1Ok ← checkEq s!"{label}: trace event 1 attempt status is {initialStatus}"
+        initialStatus resp1.status.code
+      let r1Ok ← checkEq s!"{label}: trace event 2 redirect request URL is {initialUrl.render}"
+        initialUrl rreq1.url
+      let rsOk ← checkEq s!"{label}: trace event 2 redirect status is {initialStatus}"
+        initialStatus rresp1.status.code
+      let locOk ← checkEq s!"{label}: trace event 2 raw Location is {reprStr expectedLocation}"
+        expectedLocation loc1
+      let destOk ← checkEq
+        s!"{label}: trace event 2 resolved destination equals the Location-derived URL"
+        expectedDestination dest1
+      let nextOk ← checkEq
+        s!"{label}: trace event 2 follow request URL equals the resolved destination"
+        expectedDestination next.request.url
+      let u2Ok ← checkEq
+        s!"{label}: trace event 3 attempt request URL equals the resolved destination"
+        expectedDestination req2.url
+      let n2Ok ← checkEq s!"{label}: trace event 3 attempt number is 1" 1 n2
+      let s2Ok ← checkEq s!"{label}: trace event 3 attempt status is {finalStatus}"
+        finalStatus resp2.status.code
+      let b2Ok ← checkEqBytes
+        s!"{label}: trace event 3 attempt body is exactly {describeBytes finalBody}"
+        finalBody resp2.body
+      pure (u1Ok && n1Ok && s1Ok && r1Ok && rsOk && locOk && destOk && nextOk
+        && u2Ok && n2Ok && s2Ok && b2Ok)
+  | _ => do
+      reportFailure label
+        s!"expected attempt(1), redirect(.resolved ... .follow next), attempt(1); got {describeTrace trace}"
+      pure false
+
+/-- Row `redirect-cross-authority`: a redirect from listener 1 to a cross-authority destination on
+listener 2 closes the first session, resolves `dest.test` through `Config.resolver`, opens a new
+session on listener 2, and returns that authority's 200/`cross-final`, with the peer's accept/end
+records interleaved close-before-open. -/
+def checkCrossAuthorityRow (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Bool := do
+  let label := "redirect-cross-authority"
+  let crossOk ← withRecordingPeer executable "redirect-cross-authority" label 2 fun peer => do
+    let p1 := peer.ports.toList.headD 0
+    let p2 := (peer.ports.toList.drop 1).headD 0
+    let log ← IO.mkRef ({} : ResolverLog)
+    let expectedRecords := #[LeanIn.Net.Resolved.ofAddress (peerAddress p2)]
+    let resolver := servingResolver log expectedRecords
+    let config : Config := { clientKind := .pinned, resolver := resolver }
+    let initialUrl := routeUrl p1 "/cross"
+    let request : Request := { method := .get, url := initialUrl }
+    let (trace, outcome) ← redirectRouteWithConfig lp executor config p1 {} request
+    let responseOk ← checkRouteResponse label 200 "cross-final".toUTF8 outcome
+    let accept1Ok ← checkAcceptEvent s!"{label}: peer event 1" 1 (← peer.nextEvent)
+    let done1Ok ← checkDoneEvent s!"{label}: peer event 2" 1 1 #["/cross"] (← peer.nextEvent)
+    let accept2Ok ← checkAcceptEvent s!"{label}: peer event 3" 2 (← peer.nextEvent)
+    let done2Ok ← checkDoneEvent s!"{label}: peer event 4" 2 2 #["/final"] (← peer.nextEvent)
+    let expectedLocation := s!"http://dest.test:{p2}/final"
+    let expectedDestination : Url :=
+      { scheme := "http", host := "dest.test", port := some p2, path := "/final" }
+    let traceOk ← checkHopRedirectTrace s!"{label}: trace" initialUrl 302 expectedLocation
+      expectedDestination 200 "cross-final".toUTF8 trace
+    let logState ← log.get
+    let resolverOk ← checkResolverLookup s!"{label}: resolver" logState "dest.test"
+      expectedRecords
+    pure (responseOk && accept1Ok && done1Ok && accept2Ok && done2Ok && traceOk && resolverOk)
+  let controlLabel := "redirect-cross-authority near-miss control"
+  let controlOk ← withPeer executable "redirect-control" controlLabel fun peer => do
+    let request := routeRequest peer.port "/near-miss"
+    let (_, outcome) ← redirectRoute lp executor peer.port {} request
+    let responseOk ← checkRouteResponse controlLabel 200 "ok".toUTF8 outcome
+    let record ← peer.nextRecord
+    let recordOk ← checkPeerRecord s!"{controlLabel}: peer" record 1 1 #["/near-miss"]
+    pure (responseOk && recordOk)
+  pure (crossOk && controlOk)
+
+/-- Row `redirect-origin-rules`: one peer process and one resolver instance across two phases.
+Phase 1 shifts only scheme and host case in `Location` and stays on one accepted connection with
+zero resolver lookups. Phase 2 changes the port, so the old session ends before the resolved
+second connection opens and the resolver records exactly one lookup for `localhost`. -/
+def checkOriginRulesRow (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Bool := do
+  let label := "redirect-origin-rules"
+  withRecordingPeer executable "redirect-origin-rules" label 2 fun peer => do
+    let p1 := peer.ports.toList.headD 0
+    let p2 := (peer.ports.toList.drop 1).headD 0
+    let log ← IO.mkRef ({} : ResolverLog)
+    let expectedRecords := #[LeanIn.Net.Resolved.ofAddress (peerAddress p2)]
+    let resolver := servingResolver log expectedRecords
+    let config : Config := { clientKind := .pinned, resolver := resolver }
+    -- Phase 1: case-shifted scheme and host on the same port stay same-origin.
+    let phase1Url : Url :=
+      { scheme := "http", host := "localhost", port := some p1, path := "/same" }
+    let (trace1, outcome1) ← redirectRouteWithConfig lp executor config p1 {}
+      { method := .get, url := phase1Url }
+    let response1Ok ← checkRouteResponse (label ++ " phase 1") 200 "same-final".toUTF8 outcome1
+    let accept1Ok ← checkAcceptEvent s!"{label}: phase 1 event 1" 1 (← peer.nextEvent)
+    let done1Ok ← checkDoneEvent s!"{label}: phase 1 event 2" 1 1
+      #["/same", "/next-same"] (← peer.nextEvent)
+    let phase1Location := s!"HTTP://LOCALHOST:{p1}/next-same"
+    let phase1Destination : Url :=
+      { scheme := "HTTP", host := "LOCALHOST", port := some p1, path := "/next-same" }
+    let trace1Ok ← checkHopRedirectTrace (label ++ " phase 1 trace") phase1Url 302
+      phase1Location phase1Destination 200 "same-final".toUTF8 trace1
+    let logAfterPhase1 ← log.get
+    let phase1ResolverOk ← checkResolverZero (label ++ " phase 1 resolver") logAfterPhase1
+    -- Phase 2: a port change crosses origins through the same resolver instance.
+    let phase2Url : Url :=
+      { scheme := "http", host := "localhost", port := some p1, path := "/port" }
+    let (trace2, outcome2) ← redirectRouteWithConfig lp executor config p1 {}
+      { method := .get, url := phase2Url }
+    let response2Ok ← checkRouteResponse (label ++ " phase 2") 200 "port-final".toUTF8 outcome2
+    let accept2Ok ← checkAcceptEvent s!"{label}: phase 2 event 1" 2 (← peer.nextEvent)
+    let done2Ok ← checkDoneEvent s!"{label}: phase 2 event 2" 2 2 #["/port"] (← peer.nextEvent)
+    let accept3Ok ← checkAcceptEvent s!"{label}: phase 2 event 3" 3 (← peer.nextEvent)
+    let done3Ok ← checkDoneEvent s!"{label}: phase 2 event 4" 3 3 #["/next-port"]
+      (← peer.nextEvent)
+    let phase2Location := s!"http://localhost:{p2}/next-port"
+    let phase2Destination : Url :=
+      { scheme := "http", host := "localhost", port := some p2, path := "/next-port" }
+    let trace2Ok ← checkHopRedirectTrace (label ++ " phase 2 trace") phase2Url 302
+      phase2Location phase2Destination 200 "port-final".toUTF8 trace2
+    let logAfterPhase2 ← log.get
+    let phase2ResolverOk ← checkResolverLookup (label ++ " phase 2 resolver") logAfterPhase2
+      "localhost" expectedRecords
+    pure (response1Ok && accept1Ok && done1Ok && trace1Ok && phase1ResolverOk
+      && response2Ok && accept2Ok && done2Ok && accept3Ok && done3Ok && trace2Ok
+      && phase2ResolverOk)
+
+/-- Row `redirect-scheme-unsupported`: an `https` destination is refused as the typed
+`.stream (.transport (.connectFailed ...))` naming the scheme, with one peer request and zero
+resolver lookups; the in-run cross-authority lookup is the affirmative control. -/
+def checkSchemeUnsupportedRow (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) (affirmativeControl : Bool) :
+    IO Bool := do
+  let label := "redirect-scheme-unsupported"
+  withRecordingPeer executable "redirect-scheme-unsupported" label 1 fun peer => do
+    let p1 := peer.ports.toList.headD 0
+    let log ← IO.mkRef ({} : ResolverLog)
+    let resolver := servingResolver log #[LeanIn.Net.Resolved.ofAddress (peerAddress p1)]
+    let config : Config := { clientKind := .pinned, resolver := resolver }
+    let request := routeRequest p1 "/secure"
+    let (_trace, outcome) ← redirectRouteWithConfig lp executor config p1 {} request
+    let errorOk ← match outcome with
+      | .error (.stream (.transport (.connectFailed detail))) => do
+          IO.println
+            s!"PASS {label}: the route returns RedirectFailure.stream (.transport (.connectFailed ...))"
+          checkThat
+            s!"{label}: the refusal detail names the unsupported scheme"
+            s!"the detail was {reprStr detail}"
+            (detail.contains "scheme" && detail.contains "https")
+      | other => do
+          reportFailure label
+            s!"expected RedirectFailure.stream (.transport (.connectFailed ...)) naming the scheme, got {describeRedirectOutcome other}"
+          pure false
+    let acceptOk ← checkAcceptEvent s!"{label}: peer event 1" 1 (← peer.nextEvent)
+    let doneOk ← checkDoneEvent s!"{label}: peer event 2" 1 1 #["/secure"] (← peer.nextEvent)
+    let logState ← log.get
+    let zeroOk ← checkResolverZero s!"{label}: resolver" logState
+    let controlOk ← checkThat
+      s!"{label}: affirmative control records a resolver lookup in the same run"
+      "the in-run redirect-cross-authority row did not report a passing resolver lookup"
+      affirmativeControl
+    pure (errorOk && acceptOk && doneOk && zeroOk && controlOk)
+
+/-- Row `redirect-off-owner-refused`: a plain OS thread that is not the carrier loop's owner calls
+the route and receives the typed owner-thread refusal, recording no connection on the peer; the
+owner thread then calls the route against the same peer and its DONE record arrives. -/
+def checkOffOwnerRefusedRow (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Bool := do
+  let label := "redirect-off-owner-refused"
+  withPeer executable "redirect-control" label fun peer => do
+    let config : Config := { clientKind := .pinned }
+    let offOwnerTask ← IO.asTask (do
+        let (_, outcome) ← redirectRouteWithConfig lp executor config peer.port {}
+          (routeRequest peer.port "/off-owner")
+        pure outcome) _root_.Task.Priority.dedicated
+    let joined ← IO.wait offOwnerTask
+    let offOwnerOk ← match joined with
+      | .error error => do
+          reportFailure s!"{label}: the off-owner call" s!"the off-owner route call threw: {error}"
+          pure false
+      | .ok (.error (.stream (.transport (.connectFailed detail)))) => do
+          IO.println
+            s!"PASS {label}: the off-owner route returns RedirectFailure.stream (.transport (.connectFailed ...))"
+          checkThat
+            s!"{label}: the refusal detail names the carrier-loop owner-thread precondition"
+            s!"the detail was {reprStr detail}"
+            (detail.contains "carrier loop" && detail.contains "owning thread"
+              && detail.contains "withCarrierLoop")
+      | .ok other => do
+          reportFailure label
+            s!"expected RedirectFailure.stream (.transport (.connectFailed ...)) naming the owner-thread precondition, got {describeRedirectOutcome other}"
+          pure false
+    let (_, ownerOutcome) ← redirectRouteWithConfig lp executor config peer.port {}
+      (routeRequest peer.port "/owner-control")
+    let ownerOk ← checkRouteResponse (label ++ " owner control") 200 "ok".toUTF8 ownerOutcome
+    let record ← peer.nextRecord
+    let recordOk ← checkPeerRecord s!"{label}: owner control peer" record 1 1 #["/owner-control"]
+    pure (offOwnerOk && ownerOk && recordOk)
+
 def run (args : List String) : IO UInt32 := do
   let executable? ←
     match args with
@@ -578,7 +996,16 @@ def run (args : List String) : IO UInt32 := do
           checkUnrepresentableLocationRow lp e executable
         let controlOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
           checkControlPlain200Row lp e executable
+        let crossOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
+          checkCrossAuthorityRow lp e executable
+        let originOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
+          checkOriginRulesRow lp e executable
+        let schemeOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
+          checkSchemeUnsupportedRow lp e executable crossOk
+        let offOwnerOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
+          checkOffOwnerRefusedRow lp e executable
         let ok := chainOk && capOk && asIsOk && unrepresentableOk && controlOk
+          && crossOk && originOk && schemeOk && offOwnerOk
         LeanIn.Runtime.Io.stop
         IO.println (if ok then
           "PASS transport-leanin-connect-redirect-contract: all cases passed"
