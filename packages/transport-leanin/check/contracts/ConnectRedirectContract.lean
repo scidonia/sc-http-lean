@@ -969,6 +969,768 @@ def checkOffOwnerRefusedRow (lp : LeanIn.Runtime.Io.CarrierLoop)
     let recordOk ← checkPeerRecord s!"{label}: owner control peer" record 1 1 #["/owner-control"]
     pure (offOwnerOk && ownerOk && recordOk)
 
+/-! ## Tracked peer request rows, resolver chains, and streamed-body sources -/
+
+/-- One HEAD event the peer printed on receiving an HTTP/2 request HEADERS frame. -/
+structure RequestHead where
+  connection : Nat
+  ordinal : Nat
+  method : String
+  path : String
+
+/-- One completed request the peer printed when the request side reached END_STREAM: the request
+line fields, the accumulated body octets, and the six watched fields (`none` when absent). -/
+structure RequestRecord where
+  connection : Nat
+  ordinal : Nat
+  method : String
+  path : String
+  octets : Nat
+  body : ByteArray
+  authority : Option String
+  contentLength : Option String
+  transferEncoding : Option String
+  authorization : Option String
+  cookie : Option String
+  proxyAuthorization : Option String
+
+inductive TrackedEvent where
+  | accept (ordinal : Nat)
+  | done (record : PeerRecord)
+  | head (head : RequestHead)
+  | request (record : RequestRecord)
+
+structure TrackedPeer where
+  ports : Array Nat
+  nextLine : IO String
+  stop : IO Unit
+
+def parseTrackedNat (label what text : String) : Except String Nat :=
+  match text.toNat? with
+  | some value => pure value
+  | none => throw s!"{label}: the peer printed a non-decimal {what} {reprStr text}"
+
+def splitPair (label marker text : String) : Except String (String × String) :=
+  match text.splitOn marker with
+  | [left, right] => pure (left, right)
+  | _ => throw s!"{label}: expected exactly one {reprStr marker} separator in {reprStr text}"
+
+def hexNibble (c : Char) : Option Nat :=
+  let n := c.toNat
+  if 48 ≤ n && n ≤ 57 then some (n - 48)
+  else if 97 ≤ n && n ≤ 102 then some (n - 87)
+  else if 65 ≤ n && n ≤ 70 then some (n - 55)
+  else none
+
+def decodeHexBody (label hex : String) : Except String ByteArray := do
+  if hex == "-" then pure ByteArray.empty
+  else
+    let chars := hex.toList
+    if chars.length % 2 != 0 then
+      throw s!"{label}: the peer printed an odd-length body hex {reprStr hex}"
+    let rec decode (remaining : List Char) (acc : Array UInt8) :
+        Except String (Array UInt8) :=
+      match remaining with
+      | [] => pure acc
+      | high :: low :: rest =>
+          match hexNibble high, hexNibble low with
+          | some h, some l => decode rest (acc.push (UInt8.ofNat (h * 16 + l)))
+          | _, _ => throw s!"{label}: the peer printed an invalid hex body {reprStr hex}"
+      | _ => throw s!"{label}: the peer printed an odd-length body hex {reprStr hex}"
+    let bytes ← decode chars #[]
+    pure (ByteArray.mk bytes)
+
+def watchedValue (text : String) : Option String :=
+  if text == "-" then none else some text
+
+def parseHeadLine (label line : String) : Except String RequestHead := do
+  match (line.splitOn " ").filter (fun token => !token.isEmpty) with
+  | ["HEAD", connectionText, ordinalText, method, path] =>
+      let connection ← parseTrackedNat label "connection ordinal" connectionText
+      let ordinal ← parseTrackedNat label "request ordinal" ordinalText
+      pure { connection := connection, ordinal := ordinal, method := method, path := path }
+  | _ => throw s!"{label}: the peer printed a malformed HEAD line {reprStr line}"
+
+def parseRequestLine (label line : String) : Except String RequestRecord := do
+  let (beforeAuthority, afterAuthority) ← splitPair label " :authority=" line
+  let tokens := (beforeAuthority.splitOn " ").filter (fun token => !token.isEmpty)
+  match tokens with
+  | ["REQ", connectionText, ordinalText, method, path, octetsText, hexText] =>
+      let connection ← parseTrackedNat label "connection ordinal" connectionText
+      let ordinal ← parseTrackedNat label "request ordinal" ordinalText
+      let octets ← parseTrackedNat label "request body octets" octetsText
+      let body ← decodeHexBody label hexText
+      let (authorityText, rest1) ← splitPair label " content-length=" afterAuthority
+      let (contentLengthText, rest2) ← splitPair label " transfer-encoding=" rest1
+      let (transferEncodingText, rest3) ← splitPair label " authorization=" rest2
+      let (authorizationText, rest4) ← splitPair label " cookie=" rest3
+      let (cookieText, proxyAuthorizationText) ←
+        splitPair label " proxy-authorization=" rest4
+      pure {
+        connection := connection
+        ordinal := ordinal
+        method := method
+        path := path
+        octets := octets
+        body := body
+        authority := watchedValue authorityText
+        contentLength := watchedValue contentLengthText
+        transferEncoding := watchedValue transferEncodingText
+        authorization := watchedValue authorizationText
+        cookie := watchedValue cookieText
+        proxyAuthorization := watchedValue proxyAuthorizationText }
+  | _ => throw s!"{label}: the peer printed a malformed REQ line {reprStr line}"
+
+def parseTrackedEvent (label line : String) : Except String TrackedEvent :=
+  let text := line.trimAscii.toString
+  if text.startsWith "HEAD " then
+    match parseHeadLine label text with
+    | .ok head => pure (.head head)
+    | .error detail => throw detail
+  else if text.startsWith "REQ " then
+    match parseRequestLine label text with
+    | .ok record => pure (.request record)
+    | .error detail => throw detail
+  else if text.startsWith "ACCEPT " then
+    match (text.drop 7).toString.toNat? with
+    | some ordinal => pure (.accept ordinal)
+    | none => throw s!"{label}: the peer printed a malformed ACCEPT line {reprStr text}"
+  else
+    match parsePeerRecord text with
+    | .ok record => pure (.done record)
+    | .error detail => throw s!"{label}: unrecognized peer line {reprStr text}: {detail}"
+
+def parsePortLine (text : String) : Option (Array Nat) :=
+  let tokens := ((text.splitOn " ").filter fun token => !token.isEmpty)
+  match tokens with
+  | ["PORT", p1] =>
+      match parsePortToken p1 with
+      | some port => some #[port]
+      | none => none
+  | ["PORT", p1, p2] =>
+      match parsePortToken p1, parsePortToken p2 with
+      | some first, some second => some #[first, second]
+      | _, _ => none
+  | _ => none
+
+/-- Start a peer in a tracked request-recording mode, reading its `PORT ...` readiness line and
+exposing its raw event lines. The peer is reaped on failure and on `stop`. -/
+def startTrackedPeer (executable mode : String) (expectedPorts : Nat) : IO TrackedPeer := do
+  let child ← IO.Process.spawn {
+    cmd := executable
+    args := #[mode]
+    stdin := .null
+    stdout := .piped
+    stderr := .inherit }
+  let reap : IO Unit := do
+    try child.kill catch _ => pure ()
+    try
+      let _ ← child.wait
+      pure ()
+    catch _ => pure ()
+  try
+    let line ← readLineFrom child.stdout 128
+    let text := line.trimAscii.toString
+    match parsePortLine text with
+    | some ports =>
+        if ports.size != expectedPorts then do
+          reap
+          throw (IO.userError
+            s!"the loopback redirect peer printed {reprStr text}, which reported {ports.size} port(s) instead of {expectedPorts}")
+        else do
+          let stopped ← Std.Mutex.new false
+          let stop : IO Unit := do
+            let first ← stopped.atomically do
+              let already ← get
+              if already then
+                return false
+              else do
+                set true
+                return true
+            if first then reap
+          pure { ports := ports, nextLine := readLineFrom child.stdout 4096, stop := stop }
+    | none =>
+        reap
+        throw (IO.userError
+          s!"the loopback redirect peer printed {reprStr text} instead of a `PORT ...` readiness line")
+  catch error =>
+    reap
+    throw error
+
+def withTrackedPeer (executable mode label : String) (portCount : Nat)
+    (body : TrackedPeer → IO Bool) : IO Bool := do
+  let peer? ←
+    try pure (some (← startTrackedPeer executable mode portCount))
+    catch error => do
+      IO.println s!"FAIL setup: starting the loopback redirect peer in mode {mode} failed: {error}"
+      pure none
+  match peer? with
+  | none => pure false
+  | some peer => do
+    let result ←
+      try body peer
+      catch error => do
+        reportFailure label s!"the scenario threw: {error}"
+        pure false
+    peer.stop
+    pure result
+
+partial def readEventsUntilDoneAux (label : String) (peer : TrackedPeer)
+    (events : Array TrackedEvent) (doneCount expectedDone : Nat) :
+    IO (Array TrackedEvent) := do
+  if doneCount >= expectedDone then pure events
+  else do
+    let line ← peer.nextLine
+    if line.isEmpty then
+      throw (IO.userError
+        s!"{label}: the peer closed stdout after {doneCount} DONE record(s), before {expectedDone}")
+    let event ← match parseTrackedEvent label line with
+      | .ok event => pure event
+      | .error detail => throw (IO.userError detail)
+    let nextDone ← match event with
+      | .done _ => pure (doneCount + 1)
+      | _ => pure doneCount
+    readEventsUntilDoneAux label peer (events.push event) nextDone expectedDone
+
+def readEventsUntilDone (label : String) (peer : TrackedPeer) (expectedDone : Nat) :
+    IO (Array TrackedEvent) :=
+  readEventsUntilDoneAux label peer #[] 0 expectedDone
+
+def requestEvents (events : Array TrackedEvent) : Array RequestRecord :=
+  events.filterMap (fun event =>
+    match event with
+    | .request record => some record
+    | _ => none)
+
+def headEvents (events : Array TrackedEvent) : Array RequestHead :=
+  events.filterMap (fun event =>
+    match event with
+    | .head head => some head
+    | _ => none)
+
+def describeRequestRecord (record : RequestRecord) : String :=
+  s!"REQ {record.connection} {record.ordinal} {record.method} {record.path} octets={record.octets}"
+
+def describeRequestRecords (records : List RequestRecord) : String :=
+  "[" ++ String.intercalate ", " (records.map describeRequestRecord) ++ "]"
+
+/-- The expected request-record fields for one peer `REQ` line; an outer `none` skips a field and
+`some none` asserts the watched field was absent. -/
+structure RequestExpectation where
+  label : String
+  connection : Nat
+  ordinal : Nat
+  method : String
+  path : String
+  octets : Option Nat := none
+  body : Option ByteArray := none
+  authority : Option (Option String) := none
+  contentLength : Option (Option String) := none
+  transferEncoding : Option (Option String) := none
+  authorization : Option (Option String) := none
+  cookie : Option (Option String) := none
+  proxyAuthorization : Option (Option String) := none
+
+def checkOptionalWatched (label name : String) (expected : Option (Option String))
+    (actual : Option String) : IO Bool :=
+  match expected with
+  | none => pure true
+  | some none =>
+      checkThat s!"{label}: watched {name} is absent"
+        s!"expected absent, got {reprStr actual}" actual.isNone
+  | some (some value) =>
+      checkEq s!"{label}: watched {name} is {reprStr value}" (some value) actual
+
+def checkRequestExpectation (events : Array TrackedEvent)
+    (expectation : RequestExpectation) : IO Bool := do
+  let label := expectation.label
+  let requests := requestEvents events
+  let matching := requests.filter fun record =>
+    record.connection == expectation.connection && record.ordinal == expectation.ordinal
+      && record.method == expectation.method && record.path == expectation.path
+  match matching.toList with
+  | [record] => do
+      let mut ok := true
+      match expectation.octets with
+      | some expected =>
+          ok := (← checkEq s!"{label}: REQ body octets is {expected}"
+            expected record.octets) && ok
+      | none => pure ()
+      match expectation.body with
+      | some expectedBody =>
+          ok := (← checkEqBytes s!"{label}: REQ body bytes are exactly the expected octets"
+            expectedBody record.body) && ok
+      | none => pure ()
+      ok := (← checkOptionalWatched label ":authority" expectation.authority
+        record.authority) && ok
+      ok := (← checkOptionalWatched label "content-length" expectation.contentLength
+        record.contentLength) && ok
+      ok := (← checkOptionalWatched label "transfer-encoding" expectation.transferEncoding
+        record.transferEncoding) && ok
+      ok := (← checkOptionalWatched label "authorization" expectation.authorization
+        record.authorization) && ok
+      ok := (← checkOptionalWatched label "cookie" expectation.cookie record.cookie) && ok
+      ok := (← checkOptionalWatched label "proxy-authorization"
+        expectation.proxyAuthorization record.proxyAuthorization) && ok
+      pure ok
+  | other => do
+      reportFailure label
+        s!"expected exactly one REQ line for connection {expectation.connection} request {expectation.ordinal} {expectation.method} {reprStr expectation.path}; got {other.length} matching among {describeRequestRecords requests.toList}"
+      pure false
+
+def requestHeaders (label : String) (pairs : List (String × String)) : IO (Array Header) := do
+  let mut headers : Array Header := #[]
+  for pair in pairs do
+    match Header.of? pair.1 pair.2 with
+    | .ok header => headers := headers.push header
+    | .error error =>
+        throw (IO.userError
+          s!"{label}: header {reprStr pair.1} is not constructible: {reprStr error}")
+  pure headers
+
+/-- A one-shot gate the contract's own body source waits on, released by the peer event reader. -/
+structure SourceGate where
+  decided : Std.Mutex Bool
+  cv : Std.Condvar
+
+def SourceGate.new : IO SourceGate := do
+  pure { decided := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+def SourceGate.release (gate : SourceGate) : IO Unit :=
+  gate.decided.atomically do
+    set true
+    gate.cv.notifyAll
+
+def SourceGate.wait (gate : SourceGate) : IO Unit :=
+  gate.decided.atomicallyOnce gate.cv
+    (pred := do pure (← get))
+    (k := pure ())
+
+structure SourceCounters where
+  openReaderCount : IO.Ref Nat
+  pullCount : IO.Ref Nat
+
+/-- A contract-owned body source over `pieces`, declaring their exact total length, whose
+`openReader` and `next` calls are counted. When `gate?` is present, each cursor's first pull
+waits on the gate until released. -/
+def countedBodySource (gate? : Option SourceGate) (pieces : Array ByteArray) :
+    IO (Http.BodySource × SourceCounters) := do
+  let openReaderCount ← IO.mkRef (0 : Nat)
+  let pullCount ← IO.mkRef (0 : Nat)
+  let total := pieces.foldl (fun acc piece => acc + piece.size) 0
+  let source : Http.BodySource :=
+    { length := some total
+      openReader := do
+        openReaderCount.modify (· + 1)
+        let cursor ← IO.mkRef (0 : Nat)
+        pure {
+          next := do
+            pullCount.modify (· + 1)
+            let index ← cursor.get
+            cursor.set (index + 1)
+            match pieces[index]? with
+            | some piece => do
+                match gate? with
+                | some gate => if index == 0 then gate.wait
+                | none => pure ()
+                pure (.piece piece)
+            | none => pure .end } }
+  pure (source, { openReaderCount := openReaderCount, pullCount := pullCount })
+
+structure PeerLogState where
+  lines : Array String := #[]
+  headCount : Nat := 0
+  doneCount : Nat := 0
+
+structure PeerLog where
+  state : Std.Mutex PeerLogState
+  cv : Std.Condvar
+
+def PeerLog.new : IO PeerLog := do
+  pure { state := ← Std.Mutex.new ({} : PeerLogState), cv := ← Std.Condvar.new }
+
+def PeerLog.recordLine (log : PeerLog) (line : String) : IO Nat :=
+  log.state.atomically do
+    let st ← get
+    let headCount := if line.startsWith "HEAD " then st.headCount + 1 else st.headCount
+    let doneCount := if line.startsWith "DONE " then st.doneCount + 1 else st.doneCount
+    set { st with
+      lines := st.lines.push line
+      headCount := headCount
+      doneCount := doneCount }
+    log.cv.notifyAll
+    pure headCount
+
+def PeerLog.waitDone (log : PeerLog) (expected : Nat) : IO Unit := do
+  let _ ← log.state.atomicallyOnce log.cv
+    (pred := do pure ((← get).doneCount >= expected))
+    (k := do pure ())
+  pure ()
+
+def PeerLog.lines (log : PeerLog) : IO (Array String) :=
+  log.state.atomically do pure (← get).lines
+
+/-- Read the peer's event stream until one `DONE` line, recording each line in `log` and
+releasing `gate` when the second `HEAD` line arrives. No clock participates. -/
+partial def peerLogReaderLoop (peer : TrackedPeer) (gate : SourceGate) (log : PeerLog) :
+    IO Unit := do
+  let line ← peer.nextLine
+  if line.isEmpty then pure ()
+  else do
+    let trimmed := line.trimAscii.toString
+    let headCount ← log.recordLine trimmed
+    if trimmed.startsWith "HEAD " && headCount == 2 then
+      gate.release
+    if trimmed.startsWith "DONE " then pure ()
+    else peerLogReaderLoop peer gate log
+
+def parseTrackedEvents (label : String) (lines : Array String) : IO (Array TrackedEvent) := do
+  let mut events : Array TrackedEvent := #[]
+  for line in lines do
+    match parseTrackedEvent label line with
+    | .ok event => events := events.push event
+    | .error detail => throw (IO.userError detail)
+  pure events
+
+def checkBlockedTrace (label : String) (initialUrl : Url) (rawReference : String)
+    (destination : Url) (trace : Array RedirectTrace) : IO Bool := do
+  match trace.toList with
+  | [.attempt req1 n1 (.ok resp1), .redirect rreq rresp loc (.blocked dest)] => do
+      let attemptUrlOk ← checkEq s!"{label}: trace event 1 attempt URL is {initialUrl.render}"
+        initialUrl req1.url
+      let attemptNumberOk ← checkEq s!"{label}: trace event 1 attempt number is 1" 1 n1
+      let attemptStatusOk ← checkEq s!"{label}: trace event 1 attempt status is 307"
+        307 resp1.status.code
+      let redirectUrlOk ← checkEq s!"{label}: trace event 2 request URL is {initialUrl.render}"
+        initialUrl rreq.url
+      let redirectStatusOk ← checkEq s!"{label}: trace event 2 response status is 307"
+        307 rresp.status.code
+      let locationOk ← checkEq s!"{label}: trace event 2 raw Location is {reprStr rawReference}"
+        rawReference loc
+      let destinationOk ← checkEq
+        s!"{label}: trace event 2 blocked destination equals the resolved target URL"
+        destination dest
+      pure (attemptUrlOk && attemptNumberOk && attemptStatusOk && redirectUrlOk
+        && redirectStatusOk && locationOk && destinationOk)
+  | _ => do
+      reportFailure label
+        s!"expected exactly attempt(number 1), redirect(.blocked {reprStr rawReference}) with no second attempt; got {describeTrace trace}"
+      pure false
+
+/-- Row `redirect-credentials`: a same-origin hop then a cross-authority hop through the
+controlled resolver carries all three credential fields on hop 2 and none on hop 3, with each
+hop's `:authority` derived from its destination URL. -/
+def checkCredentialRow (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Bool := do
+  let label := "redirect-credentials"
+  let authorizationValue := "Bearer tok-1"
+  let cookieValue := "k=v"
+  let proxyAuthorizationValue := "Basic p"
+  let hostValue := "original.test"
+  withTrackedPeer executable "redirect-credential-chain" label 2 fun peer => do
+    let p1 := peer.ports.toList.headD 0
+    let p2 := (peer.ports.toList.drop 1).headD 0
+    let log ← IO.mkRef ({} : ResolverLog)
+    let expectedRecords := #[LeanIn.Net.Resolved.ofAddress (peerAddress p2)]
+    let resolver := servingResolver log expectedRecords
+    let config : Config := { clientKind := .pinned, resolver := resolver }
+    let headers ← requestHeaders label [
+      ("Authorization", authorizationValue),
+      ("Cookie", cookieValue),
+      ("Proxy-Authorization", proxyAuthorizationValue),
+      ("Host", hostValue) ]
+    let initialUrl := routeUrl p1 "/cred"
+    let request : Request := { method := .get, url := initialUrl, headers := headers }
+    let (trace, outcome) ← redirectRouteWithConfig lp executor config p1 {} request
+    let responseOk ← checkRouteResponse label 200 "cred-final".toUTF8 outcome
+    let events ← readEventsUntilDone label peer 2
+    let midUrl := routeUrl p1 "/cred-mid"
+    let finalUrl : Url :=
+      { scheme := "http", host := "dest.test", port := some p2, path := "/cred-final" }
+    let midLocation := "/cred-mid"
+    let finalLocation := s!"http://dest.test:{p2}/cred-final"
+    let hop2Ok ← checkRequestExpectation events {
+      label := label ++ " hop 2"
+      connection := 1
+      ordinal := 2
+      method := "GET"
+      path := "/cred-mid"
+      authority := some (some s!"127.0.0.1:{p1}")
+      authorization := some (some authorizationValue)
+      cookie := some (some cookieValue)
+      proxyAuthorization := some (some proxyAuthorizationValue) }
+    let hop3Ok ← checkRequestExpectation events {
+      label := label ++ " hop 3"
+      connection := 2
+      ordinal := 1
+      method := "GET"
+      path := "/cred-final"
+      authority := some (some s!"dest.test:{p2}")
+      authorization := some none
+      cookie := some none
+      proxyAuthorization := some none }
+    let traceOk ← match trace.toList with
+      | [.attempt req1 n1 (.ok resp1),
+         .redirect rreq1 rresp1 loc1 (.resolved dest1 (.follow next1)),
+         .attempt req2 n2 (.ok resp2),
+         .redirect rreq2 rresp2 loc2 (.resolved dest2 (.follow next2)),
+         .attempt req3 n3 (.ok resp3)] => do
+          let e1 ← checkAttemptEvent s!"{label}: trace event 1" req1 n1 initialUrl
+          let s1 ← checkEq s!"{label}: trace event 1 response status is 302"
+            302 resp1.status.code
+          let r1 ← checkResolvedRedirect s!"{label}: trace event 2" rreq1 rresp1 loc1 dest1
+            initialUrl midLocation midUrl
+          let next1Ok ← checkEq s!"{label}: trace event 2 follow request URL is {midUrl.render}"
+            midUrl next1.request.url
+          let e2 ← checkAttemptEvent s!"{label}: trace event 3" req2 n2 midUrl
+          let s2 ← checkEq s!"{label}: trace event 3 response status is 302"
+            302 resp2.status.code
+          let r2 ← checkResolvedRedirect s!"{label}: trace event 4" rreq2 rresp2 loc2 dest2
+            midUrl finalLocation finalUrl
+          let next2Ok ← checkEq
+            s!"{label}: trace event 4 follow request URL is {finalUrl.render}"
+            finalUrl next2.request.url
+          let e3 ← checkAttemptEvent s!"{label}: trace event 5" req3 n3 finalUrl
+          let s3 ← checkEq s!"{label}: trace event 5 response status is 200"
+            200 resp3.status.code
+          let b3 ← checkEqBytes s!"{label}: trace event 5 response body is cred-final"
+            "cred-final".toUTF8 resp3.body
+          pure (e1 && s1 && r1 && next1Ok && e2 && s2 && r2 && next2Ok && e3 && s3 && b3)
+      | _ => do
+          reportFailure label
+            s!"expected attempt(1), redirect(.resolved /cred-mid), attempt(1), redirect(.resolved dest.test), attempt(1); got {describeTrace trace}"
+          pure false
+    let logState ← log.get
+    let resolverOk ← checkResolverLookup s!"{label}: resolver" logState "dest.test"
+      expectedRecords
+    pure (responseOk && hop2Ok && hop3Ok && traceOk && resolverOk)
+
+/-- Run one buffered-body redirect chain against `peer`: one route call, the expected final
+response, one connection's DONE line, and the expected per-hop request records. -/
+def runBufferedRedirectChain (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (peer : TrackedPeer) (port : Nat) (label : String)
+    (request : Request) (expectedStatus : Nat) (expectedBody : ByteArray)
+    (expectations : Array RequestExpectation) : IO Bool := do
+  let (_, outcome) ← redirectRoute lp executor port {} request
+  let responseOk ← checkRouteResponse label expectedStatus expectedBody outcome
+  let events ← readEventsUntilDone label peer 1
+  let mut expectationsOk := true
+  for expectation in expectations do
+    let ok ← checkRequestExpectation events expectation
+    expectationsOk := ok && expectationsOk
+  pure (responseOk && expectationsOk)
+
+/-- Row `redirect-replay-buffered`: five buffered-body chains in one peer process. 302 and 303
+drop the POST body and framing fields, 303 keeps HEAD, and 307 and 308 preserve method, body and
+explicit content-length. -/
+def checkReplayBufferedRow (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Bool := do
+  let label := "redirect-replay-buffered"
+  let postBody : ByteArray := "post-body".toUTF8
+  let contentLength := toString postBody.size
+  withTrackedPeer executable "redirect-replay-buffered" label 1 fun peer => do
+    let port := peer.ports.toList.headD 0
+    let postHeaders ← requestHeaders label [("Content-Length", contentLength)]
+    let authorityValue := s!"127.0.0.1:{port}"
+    let post302Request : Request := {
+      method := .post, url := routeUrl port "/post302", headers := postHeaders, body := postBody }
+    let post302Ok ← runBufferedRedirectChain lp executor peer port
+      (label ++ " /post302") post302Request 200 "final-302".toUTF8 #[
+        { label := label ++ " /post302 hop 1", connection := 1, ordinal := 1,
+          method := "POST", path := "/post302", octets := some postBody.size,
+          body := some postBody, contentLength := some (some contentLength),
+          authority := some (some authorityValue) },
+        { label := label ++ " /post302 hop 2", connection := 1, ordinal := 2,
+          method := "GET", path := "/post302-final", octets := some 0,
+          body := some ByteArray.empty, contentLength := some none,
+          transferEncoding := some none } ]
+    let post303Request : Request := {
+      method := .post, url := routeUrl port "/post303", headers := postHeaders, body := postBody }
+    let post303Ok ← runBufferedRedirectChain lp executor peer port
+      (label ++ " /post303") post303Request 200 "final-303".toUTF8 #[
+        { label := label ++ " /post303 hop 1", connection := 2, ordinal := 1,
+          method := "POST", path := "/post303", octets := some postBody.size,
+          body := some postBody, contentLength := some (some contentLength) },
+        { label := label ++ " /post303 hop 2", connection := 2, ordinal := 2,
+          method := "GET", path := "/post303-final", octets := some 0,
+          body := some ByteArray.empty, contentLength := some none,
+          transferEncoding := some none } ]
+    let head303Request : Request := {
+      method := .head, url := routeUrl port "/head303" }
+    let head303Ok ← runBufferedRedirectChain lp executor peer port
+      (label ++ " /head303") head303Request 200 ByteArray.empty #[
+        { label := label ++ " /head303 hop 2", connection := 3, ordinal := 2,
+          method := "HEAD", path := "/head303-final", octets := some 0 } ]
+    let post307Request : Request := {
+      method := .post, url := routeUrl port "/post307", headers := postHeaders, body := postBody }
+    let post307Ok ← runBufferedRedirectChain lp executor peer port
+      (label ++ " /post307") post307Request 200 "final-307".toUTF8 #[
+        { label := label ++ " /post307 hop 1", connection := 4, ordinal := 1,
+          method := "POST", path := "/post307", octets := some postBody.size,
+          body := some postBody, contentLength := some (some contentLength) },
+        { label := label ++ " /post307 hop 2", connection := 4, ordinal := 2,
+          method := "POST", path := "/post307-final", octets := some postBody.size,
+          body := some postBody, contentLength := some (some contentLength) } ]
+    let post308Request : Request := {
+      method := .post, url := routeUrl port "/post308", headers := postHeaders, body := postBody }
+    let post308Ok ← runBufferedRedirectChain lp executor peer port
+      (label ++ " /post308") post308Request 200 "final-308".toUTF8 #[
+        { label := label ++ " /post308 hop 1", connection := 5, ordinal := 1,
+          method := "POST", path := "/post308", octets := some postBody.size,
+          body := some postBody, contentLength := some (some contentLength) },
+        { label := label ++ " /post308 hop 2", connection := 5, ordinal := 2,
+          method := "POST", path := "/post308-final", octets := some postBody.size,
+          body := some postBody, contentLength := some (some contentLength) } ]
+    pure (post302Ok && post303Ok && head303Ok && post307Ok && post308Ok)
+
+/-- Row `redirect-source-replay`: a source-preserving 307 before any body pull follows and
+replays the fresh cursor's pieces on hop 2, while the peer's early-response shape shows only
+`HEAD 1 1` with no `REQ 1 1`. -/
+def checkSourceReplayRow (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Bool := do
+  let label := "redirect-source-replay"
+  let pieces : Array ByteArray :=
+    #["first-replay-piece".toUTF8, "second-replay-piece".toUTF8]
+  let expectedBody := pieces.foldl (fun acc piece => acc ++ piece) ByteArray.empty
+  withTrackedPeer executable "redirect-source-replay" label 1 fun peer => do
+    let port := peer.ports.toList.headD 0
+    let gate ← SourceGate.new
+    let (source, _counters) ← countedBodySource (some gate) pieces
+    let log ← PeerLog.new
+    let readerTask ← IO.asTask (peerLogReaderLoop peer gate log)
+      _root_.Task.Priority.dedicated
+    let initialUrl := routeUrl port "/source"
+    let request : Request := {
+      method := .post, url := initialUrl, bodySource := some source }
+    let (_, outcome) ← redirectRoute lp executor port {} request
+    log.waitDone 1
+    let joined ← IO.wait readerTask
+    let lines ← log.lines
+    let events ← match joined with
+      | .ok () => parseTrackedEvents label lines
+      | .error error => do
+          reportFailure label s!"the peer log reader threw: {error}"
+          pure #[]
+    let responseOk ← checkRouteResponse label 200 "replay-final".toUTF8 outcome
+    let hop2Ok ← checkRequestExpectation events {
+      label := label ++ " hop 2"
+      connection := 1
+      ordinal := 2
+      method := "POST"
+      path := "/replayed"
+      octets := some expectedBody.size
+      body := some expectedBody
+      contentLength := some (some (toString expectedBody.size))
+      authority := some (some s!"127.0.0.1:{port}") }
+    let heads := headEvents events
+    let head11 := heads.filter fun head =>
+      head.connection == 1 && head.ordinal == 1 && head.method == "POST"
+        && head.path == "/source"
+    let head11Ok ← checkEq s!"{label}: peer printed HEAD 1 1 POST /source"
+      1 head11.size
+    let requests := requestEvents events
+    let req11 := requests.filter fun record =>
+      record.connection == 1 && record.ordinal == 1
+    let req11Ok ← checkEq s!"{label}: peer printed no REQ 1 1 (early-response shape)"
+      0 req11.size
+    pure (responseOk && hop2Ok && head11Ok && req11Ok)
+
+/-- Row `redirect-source-blocked`: a started body source's 307 is returned as-is with the blocked
+trace event, one peer request, and one `openReader`; the row's observed status is recorded so the
+dropped row can bind the in-run status divergence. -/
+def checkSourceBlockedRow (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String)
+    (observedBlockedStatus : IO.Ref (Option Nat)) : IO Bool := do
+  let label := "redirect-source-blocked"
+  let targetPath := "/blocked-target"
+  let pieces : Array ByteArray :=
+    #["first-blocked-piece".toUTF8, "second-blocked-piece".toUTF8]
+  withTrackedPeer executable "redirect-source-blocked" label 1 fun peer => do
+    let port := peer.ports.toList.headD 0
+    let (source, counters) ← countedBodySource none pieces
+    let initialUrl := routeUrl port "/blocked-source"
+    let request : Request := {
+      method := .post, url := initialUrl, bodySource := some source }
+    let (trace, outcome) ← redirectRoute lp executor port {} request
+    match outcome with
+    | .ok response => observedBlockedStatus.set (some response.status.code)
+    | .error _ => observedBlockedStatus.set none
+    let events ← readEventsUntilDone label peer 1
+    let responseOk ← checkRouteResponse label 307 ByteArray.empty outcome
+    let locationOk ← match outcome with
+      | .ok response =>
+          checkEq s!"{label}: the returned 307 carries the peer Location header"
+            (some targetPath) (Http.Response.header? response "Location")
+      | .error failure => do
+          reportFailure s!"{label}: the returned redirect carries its Location header"
+            s!"got {describeRedirectOutcome (.error failure)}"
+          pure false
+    let destination := routeUrl port targetPath
+    let traceOk ← checkBlockedTrace label initialUrl targetPath destination trace
+    let heads := headEvents events
+    let headOk ← match heads.toList with
+      | [head] => do
+          let connectionOk ← checkEq
+            s!"{label}: peer recorded one HEAD on connection 1" 1 head.connection
+          let ordinalOk ← checkEq
+            s!"{label}: one HEAD with request ordinal 1" 1 head.ordinal
+          let methodOk ← checkEq
+            s!"{label}: the single request method is POST" "POST" head.method
+          let pathOk ← checkEq
+            s!"{label}: the single request path is /blocked-source" "/blocked-source"
+            head.path
+          pure (connectionOk && ordinalOk && methodOk && pathOk)
+      | other => do
+          reportFailure s!"{label}: peer recorded exactly one request HEAD"
+            s!"got {other.length} HEAD line(s)"
+          pure false
+    let requests := requestEvents events
+    let stray := requests.filter fun record =>
+      !(record.connection == 1 && record.ordinal == 1 && record.method == "POST"
+        && record.path == "/blocked-source")
+    let strayOk ← checkThat s!"{label}: peer recorded no request beyond the single first request"
+      s!"got stray request records {describeRequestRecords stray.toList}" stray.isEmpty
+    let openCount ← counters.openReaderCount.get
+    let sourceOk ← checkEq
+      s!"{label}: the contract body source openReader was called exactly once" 1 openCount
+    pure (responseOk && locationOk && traceOk && headOk && strayOk && sourceOk)
+
+/-- Row `redirect-source-dropped`: a body-dropping 302 after a body pull is followed as a
+bodiless GET without reopening the dropped source; the blocked row's 307 status is the in-run
+control that the two outcomes diverge by status. -/
+def checkSourceDroppedRow (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String)
+    (blockedStatus : IO.Ref (Option Nat)) : IO Bool := do
+  let label := "redirect-source-dropped"
+  let targetPath := "/dropped-target"
+  let pieces : Array ByteArray :=
+    #["first-dropped-piece".toUTF8, "second-dropped-piece".toUTF8]
+  withTrackedPeer executable "redirect-source-dropped" label 1 fun peer => do
+    let port := peer.ports.toList.headD 0
+    let (source, counters) ← countedBodySource none pieces
+    let request : Request := {
+      method := .post, url := routeUrl port "/dropped-source", bodySource := some source }
+    let (_, outcome) ← redirectRoute lp executor port {} request
+    let events ← readEventsUntilDone label peer 1
+    let responseOk ← checkRouteResponse label 200 "dropped-final".toUTF8 outcome
+    let hop2Ok ← checkRequestExpectation events {
+      label := label ++ " hop 2"
+      connection := 1
+      ordinal := 2
+      method := "GET"
+      path := targetPath
+      octets := some 0
+      body := some ByteArray.empty
+      contentLength := some none }
+    let openCount ← counters.openReaderCount.get
+    let sourceOk ← checkEq
+      s!"{label}: the contract body source openReader was called exactly once" 1 openCount
+    let observedBlocked ← blockedStatus.get
+    let controlOk ← checkEq
+      s!"{label}: in-run control — the blocked row returned status 307 while this row returned 200"
+      (some 307) observedBlocked
+    pure (responseOk && hop2Ok && sourceOk && controlOk)
+
 def run (args : List String) : IO UInt32 := do
   let executable? ←
     match args with
@@ -1004,8 +1766,21 @@ def run (args : List String) : IO UInt32 := do
           checkSchemeUnsupportedRow lp e executable crossOk
         let offOwnerOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
           checkOffOwnerRefusedRow lp e executable
+        let credentialsOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
+          checkCredentialRow lp e executable
+        let replayBufferedOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
+          checkReplayBufferedRow lp e executable
+        let sourceReplayOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
+          checkSourceReplayRow lp e executable
+        let blockedStatus ← IO.mkRef (none : Option Nat)
+        let sourceBlockedOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
+          checkSourceBlockedRow lp e executable blockedStatus
+        let sourceDroppedOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
+          checkSourceDroppedRow lp e executable blockedStatus
         let ok := chainOk && capOk && asIsOk && unrepresentableOk && controlOk
           && crossOk && originOk && schemeOk && offOwnerOk
+          && credentialsOk && replayBufferedOk && sourceReplayOk && sourceBlockedOk
+          && sourceDroppedOk
         LeanIn.Runtime.Io.stop
         IO.println (if ok then
           "PASS transport-leanin-connect-redirect-contract: all cases passed"

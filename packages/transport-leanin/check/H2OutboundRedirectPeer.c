@@ -30,15 +30,30 @@
                              `http://localhost:<p2>/next-port`; listener 2 /next-port -> 200 body
                              `port-final`
     redirect-scheme-unsupported /secure -> 302 Location `https://dest.test/final`
+    redirect-credential-chain two listeners: listener 1 /cred -> 302 Location /cred-mid and
+                             /cred-mid -> 302 Location `http://dest.test:<p2>/cred-final`,
+                             listener 2 /cred-final -> 200 body `cred-final`
+    redirect-replay-buffered one listener: /post302, /post303, /head303, /post307 and /post308
+                             redirect to their `-final` paths, whose responses are 200
+    redirect-source-replay  one listener: request 1 -> 307 Location /replayed immediately at
+                             HEADERS; completed request 2 /replayed -> 200 body `replay-final`
+    redirect-source-blocked one listener: request 1 -> 307 Location /blocked-target after one
+                             nonempty DATA frame; a followed request 2 -> 200 `blocked-followed`
+    redirect-source-dropped one listener: request 1 -> 302 Location /dropped-target after one
+                             nonempty DATA frame; request 2 /dropped-target -> 200
+                             `dropped-final`
 
-  The three new modes print `PORT <p1> <p2>` (two-listener modes) or `PORT <n>` (single-listener
+  The recording modes print `PORT <p1> <p2>` (two-listener modes) or `PORT <n>` (single-listener
   mode) and one `ACCEPT <ordinal>` line for each accepted connection before its `DONE` line, from
   a single poll-driven loop so the record preserves the order the connections were accepted and
-  ended.
+  ended. In the five tracked modes each request also prints `HEAD <conn> <ord> <method> <path>` at
+  HEADERS receipt and, when its request side reaches END_STREAM, `REQ <conn> <ord> <method> <path>
+  <octets> <hex> :authority=... content-length=... transfer-encoding=... authorization=...
+  cookie=... proxy-authorization=...` with `-` for an absent watched field or empty body.
 
-  HPACK blocks are literal without indexing (or indexed for exact static entries); responses use
-  the static status entries and a literal without indexing Location field. No dynamic-table state
-  is used.
+  HPACK blocks are literal without indexing (or indexed for exact static entries), without Huffman
+  coding; responses use the static status entries and a literal without indexing Location field.
+  No dynamic-table state is used.
 */
 
 #define _GNU_SOURCE
@@ -50,6 +65,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -315,6 +331,215 @@ static int decode_path(const unsigned char *block, size_t length, char *path_out
   return found ? 0 : -1;
 }
 
+typedef struct {
+  const char *name;
+  const char *value;
+} StaticHpackEntry;
+
+/* RFC 7541 Appendix A static table, 1-based when indexed. */
+static const StaticHpackEntry hpack_static_table[61] = {
+  {":authority", ""},
+  {":method", "GET"},
+  {":method", "POST"},
+  {":path", "/"},
+  {":path", "/index.html"},
+  {":scheme", "http"},
+  {":scheme", "https"},
+  {":status", "200"},
+  {":status", "204"},
+  {":status", "206"},
+  {":status", "304"},
+  {":status", "400"},
+  {":status", "404"},
+  {":status", "500"},
+  {"accept-charset", ""},
+  {"accept-encoding", "gzip, deflate"},
+  {"accept-language", ""},
+  {"accept-ranges", ""},
+  {"accept", ""},
+  {"access-control-allow-origin", ""},
+  {"age", ""},
+  {"allow", ""},
+  {"authorization", ""},
+  {"cache-control", ""},
+  {"content-disposition", ""},
+  {"content-encoding", ""},
+  {"content-language", ""},
+  {"content-length", ""},
+  {"content-location", ""},
+  {"content-range", ""},
+  {"content-type", ""},
+  {"cookie", ""},
+  {"date", ""},
+  {"etag", ""},
+  {"expect", ""},
+  {"expires", ""},
+  {"from", ""},
+  {"host", ""},
+  {"if-match", ""},
+  {"if-modified-since", ""},
+  {"if-none-match", ""},
+  {"if-range", ""},
+  {"if-unmodified-since", ""},
+  {"last-modified", ""},
+  {"link", ""},
+  {"location", ""},
+  {"max-forwards", ""},
+  {"proxy-authenticate", ""},
+  {"proxy-authorization", ""},
+  {"range", ""},
+  {"referer", ""},
+  {"refresh", ""},
+  {"retry-after", ""},
+  {"server", ""},
+  {"set-cookie", ""},
+  {"strict-transport-security", ""},
+  {"transfer-encoding", ""},
+  {"user-agent", ""},
+  {"vary", ""},
+  {"via", ""},
+  {"www-authenticate", ""}
+};
+
+typedef struct {
+  char method[32];
+  int has_method;
+  char path[256];
+  int has_path;
+  char authority[256];
+  int has_authority;
+  char content_length[128];
+  int has_content_length;
+  char transfer_encoding[128];
+  int has_transfer_encoding;
+  char authorization[256];
+  int has_authorization;
+  char cookie[256];
+  int has_cookie;
+  char proxy_authorization[256];
+  int has_proxy_authorization;
+} RequestFields;
+
+static int header_name_equals(const char *literal, const unsigned char *name, size_t length) {
+  size_t literal_length = strlen(literal);
+  if (literal_length != length)
+    return 0;
+  for (size_t index = 0; index < length; index++) {
+    unsigned char a = (unsigned char)literal[index];
+    unsigned char b = name[index];
+    if (a >= 'A' && a <= 'Z')
+      a = (unsigned char)(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z')
+      b = (unsigned char)(b - 'A' + 'a');
+    if (a != b)
+      return 0;
+  }
+  return 1;
+}
+
+static int copy_field_once(char *destination, size_t capacity, int *present,
+                           const unsigned char *value, size_t length) {
+  if (*present)
+    return 0;
+  if (copy_literal(destination, capacity, value, length) != 0)
+    return -1;
+  *present = 1;
+  return 0;
+}
+
+static int apply_request_field(RequestFields *fields, const unsigned char *name,
+                               size_t name_length, const unsigned char *value,
+                               size_t value_length) {
+  if (header_name_equals(":method", name, name_length))
+    return copy_field_once(fields->method, sizeof fields->method, &fields->has_method,
+                           value, value_length);
+  if (header_name_equals(":path", name, name_length))
+    return copy_field_once(fields->path, sizeof fields->path, &fields->has_path,
+                           value, value_length);
+  if (header_name_equals(":authority", name, name_length))
+    return copy_field_once(fields->authority, sizeof fields->authority,
+                           &fields->has_authority, value, value_length);
+  if (header_name_equals("content-length", name, name_length))
+    return copy_field_once(fields->content_length, sizeof fields->content_length,
+                           &fields->has_content_length, value, value_length);
+  if (header_name_equals("transfer-encoding", name, name_length))
+    return copy_field_once(fields->transfer_encoding, sizeof fields->transfer_encoding,
+                           &fields->has_transfer_encoding, value, value_length);
+  if (header_name_equals("authorization", name, name_length))
+    return copy_field_once(fields->authorization, sizeof fields->authorization,
+                           &fields->has_authorization, value, value_length);
+  if (header_name_equals("cookie", name, name_length))
+    return copy_field_once(fields->cookie, sizeof fields->cookie, &fields->has_cookie,
+                           value, value_length);
+  if (header_name_equals("proxy-authorization", name, name_length))
+    return copy_field_once(fields->proxy_authorization, sizeof fields->proxy_authorization,
+                           &fields->has_proxy_authorization, value, value_length);
+  return 0;
+}
+
+static int decode_literal_request_field(const unsigned char *block, size_t length,
+                                        size_t *position, unsigned prefix_bits,
+                                        RequestFields *fields) {
+  size_t name_index = 0;
+  if (read_integer(block, length, position, prefix_bits, &name_index) != 0)
+    return -1;
+  if (name_index == 0) {
+    const unsigned char *name_bytes = NULL;
+    size_t name_length = 0;
+    if (read_string(block, length, position, &name_bytes, &name_length) != 0)
+      return -1;
+    const unsigned char *value_bytes = NULL;
+    size_t value_length = 0;
+    if (read_string(block, length, position, &value_bytes, &value_length) != 0)
+      return -1;
+    return apply_request_field(fields, name_bytes, name_length, value_bytes, value_length);
+  }
+  if (name_index > 61)
+    return -1;
+  const char *name = hpack_static_table[name_index - 1].name;
+  const unsigned char *value_bytes = NULL;
+  size_t value_length = 0;
+  if (read_string(block, length, position, &value_bytes, &value_length) != 0)
+    return -1;
+  return apply_request_field(fields, (const unsigned char *)name, strlen(name),
+                             value_bytes, value_length);
+}
+
+/* Decode one client request HEADERS block (literal without indexing, static indexed entries, no
+ * Huffman coding) into the watched fields. Returns 0 on success. */
+static int decode_request_fields(const unsigned char *block, size_t length,
+                                 RequestFields *fields) {
+  memset(fields, 0, sizeof *fields);
+  size_t position = 0;
+  while (position < length) {
+    unsigned char first = block[position];
+    if ((first & 0x80u) != 0) {
+      size_t index = 0;
+      if (read_integer(block, length, &position, 7, &index) != 0)
+        return -1;
+      if (index == 0 || index > 61)
+        return -1;
+      const char *name = hpack_static_table[index - 1].name;
+      const char *value = hpack_static_table[index - 1].value;
+      if (apply_request_field(fields, (const unsigned char *)name, strlen(name),
+                              (const unsigned char *)value, strlen(value)) != 0)
+        return -1;
+    } else if ((first & 0x40u) != 0) {
+      if (decode_literal_request_field(block, length, &position, 6, fields) != 0)
+        return -1;
+    } else if ((first & 0x20u) != 0) {
+      size_t table_size = 0;
+      if (read_integer(block, length, &position, 5, &table_size) != 0)
+        return -1;
+      (void)table_size;
+    } else {
+      if (decode_literal_request_field(block, length, &position, 4, fields) != 0)
+        return -1;
+    }
+  }
+  return 0;
+}
+
 /* Append a string literal to an HPACK block. */
 static int append_string(unsigned char *out, size_t *used, size_t capacity, const char *text) {
   size_t length = strlen(text);
@@ -428,12 +653,22 @@ static const ScriptedResponse *select_response(const char *mode, const char *pat
 
 static int new_mode_two_listener(const char *mode) {
   return strcmp(mode, "redirect-cross-authority") == 0 ||
-         strcmp(mode, "redirect-origin-rules") == 0;
+         strcmp(mode, "redirect-origin-rules") == 0 ||
+         strcmp(mode, "redirect-credential-chain") == 0;
+}
+
+static int tracked_mode(const char *mode) {
+  return strcmp(mode, "redirect-credential-chain") == 0 ||
+         strcmp(mode, "redirect-replay-buffered") == 0 ||
+         strcmp(mode, "redirect-source-replay") == 0 ||
+         strcmp(mode, "redirect-source-blocked") == 0 ||
+         strcmp(mode, "redirect-source-dropped") == 0;
 }
 
 static int new_mode_known(const char *mode) {
   return new_mode_two_listener(mode) ||
-         strcmp(mode, "redirect-scheme-unsupported") == 0;
+         strcmp(mode, "redirect-scheme-unsupported") == 0 ||
+         tracked_mode(mode);
 }
 
 static int select_new_response(const char *mode, int listener_index, const char *path,
@@ -503,6 +738,21 @@ static int select_new_response(const char *mode, int listener_index, const char 
   return -1;
 }
 
+#define MAX_TRACKED_STREAMS 8
+
+typedef struct {
+  int used;
+  uint32_t stream_id;
+  size_t ordinal;
+  RequestFields fields;
+  unsigned char body[2048];
+  size_t body_used;
+  int end_stream;
+  int req_printed;
+  int responded;
+  int data_frames;
+} TrackedStream;
+
 typedef struct {
   int fd;
   size_t ordinal;
@@ -516,6 +766,9 @@ typedef struct {
   size_t used;
   char paths[64][256];
   size_t path_count;
+  int tracked;
+  size_t request_count;
+  TrackedStream streams[MAX_TRACKED_STREAMS];
 } NewConnection;
 
 #define MAX_NEW_CONNECTIONS 16
@@ -526,6 +779,247 @@ static void new_connection_print_done(const NewConnection *connection) {
     printf(" %s", connection->paths[index]);
   printf("\n");
   fflush(stdout);
+}
+
+static void tracked_print_head(const NewConnection *connection, const TrackedStream *stream) {
+  printf("HEAD %zu %zu %s %s\n", connection->ordinal, stream->ordinal,
+         stream->fields.has_method ? stream->fields.method : "-",
+         stream->fields.has_path ? stream->fields.path : "-");
+  fflush(stdout);
+}
+
+static const char *joined_or_dash(int present, const char *value) {
+  return present ? value : "-";
+}
+
+static void tracked_print_req(const NewConnection *connection, const TrackedStream *stream) {
+  char hex[2 * 2048 + 1];
+  if (stream->body_used == 0) {
+    hex[0] = '-';
+    hex[1] = '\0';
+  } else {
+    static const char digits[] = "0123456789abcdef";
+    for (size_t index = 0; index < stream->body_used; index++) {
+      unsigned char octet = stream->body[index];
+      hex[index * 2] = digits[octet >> 4];
+      hex[index * 2 + 1] = digits[octet & 0x0fu];
+    }
+    hex[stream->body_used * 2] = '\0';
+  }
+  printf("REQ %zu %zu %s %s %zu %s :authority=%s content-length=%s transfer-encoding=%s "
+         "authorization=%s cookie=%s proxy-authorization=%s\n",
+         connection->ordinal, stream->ordinal,
+         stream->fields.has_method ? stream->fields.method : "-",
+         stream->fields.has_path ? stream->fields.path : "-",
+         stream->body_used, hex,
+         joined_or_dash(stream->fields.has_authority, stream->fields.authority),
+         joined_or_dash(stream->fields.has_content_length, stream->fields.content_length),
+         joined_or_dash(stream->fields.has_transfer_encoding, stream->fields.transfer_encoding),
+         joined_or_dash(stream->fields.has_authorization, stream->fields.authorization),
+         joined_or_dash(stream->fields.has_cookie, stream->fields.cookie),
+         joined_or_dash(stream->fields.has_proxy_authorization,
+                        stream->fields.proxy_authorization));
+  fflush(stdout);
+}
+
+static TrackedStream *tracked_find_stream(NewConnection *connection, uint32_t stream_id) {
+  for (size_t index = 0; index < MAX_TRACKED_STREAMS; index++)
+    if (connection->streams[index].used &&
+        connection->streams[index].stream_id == stream_id)
+      return &connection->streams[index];
+  return NULL;
+}
+
+static TrackedStream *tracked_new_stream(NewConnection *connection, uint32_t stream_id) {
+  for (size_t index = 0; index < MAX_TRACKED_STREAMS; index++) {
+    if (!connection->streams[index].used) {
+      TrackedStream *stream = &connection->streams[index];
+      memset(stream, 0, sizeof *stream);
+      stream->used = 1;
+      stream->stream_id = stream_id;
+      stream->ordinal = ++connection->request_count;
+      return stream;
+    }
+  }
+  return NULL;
+}
+
+static int tracked_send_scripted(NewConnection *connection, uint32_t stream_id,
+                                 int status, const char *location, const char *body) {
+  ScriptedResponse response;
+  memset(&response, 0, sizeof response);
+  response.status = status;
+  response.location = location;
+  response.body = body != NULL ? body : "";
+  return send_response(connection->fd, stream_id, &response);
+}
+
+static int tracked_content_length_matches(const TrackedStream *stream) {
+  if (!stream->fields.has_content_length)
+    return 1;
+  const char *text = stream->fields.content_length;
+  if (text[0] == '\0')
+    return 0;
+  size_t value = 0;
+  for (size_t index = 0; text[index] != '\0'; index++) {
+    if (text[index] < '0' || text[index] > '9')
+      return 0;
+    value = value * 10 + (size_t)(text[index] - '0');
+  }
+  return value == stream->body_used;
+}
+
+static int select_replay_buffered(const char *path, int *status, const char **location,
+                                  const char **body) {
+  static const ScriptedResponse table[] = {
+    {"/post302", 302, "/post302-final", "r302"},
+    {"/post302-final", 200, NULL, "final-302"},
+    {"/post303", 303, "/post303-final", "r303"},
+    {"/post303-final", 200, NULL, "final-303"},
+    {"/head303", 303, "/head303-final", "rhead"},
+    {"/head303-final", 200, NULL, ""},
+    {"/post307", 307, "/post307-final", "r307"},
+    {"/post307-final", 200, NULL, "final-307"},
+    {"/post308", 308, "/post308-final", "r308"},
+    {"/post308-final", 200, NULL, "final-308"},
+    {NULL, 0, NULL, NULL}
+  };
+  for (size_t index = 0; table[index].path != NULL; index++) {
+    if (strcmp(table[index].path, path) == 0) {
+      *status = table[index].status;
+      *location = table[index].location;
+      *body = table[index].body;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Choose and send the scripted response for one tracked request when its mode's trigger holds.
+ * Returns 0 on success (whether or not a response was sent). */
+static int tracked_maybe_respond(NewConnection *connection, TrackedStream *stream) {
+  if (stream->responded)
+    return 0;
+  const char *mode = connection->mode;
+  const char *path = stream->fields.has_path ? stream->fields.path : "";
+  if (strcmp(mode, "redirect-credential-chain") == 0) {
+    if (connection->listener_index == 0 && strcmp(path, "/cred") == 0) {
+      stream->responded = 1;
+      return tracked_send_scripted(connection, stream->stream_id, 302, "/cred-mid", "cred");
+    }
+    if (connection->listener_index == 0 && strcmp(path, "/cred-mid") == 0) {
+      char location[160];
+      snprintf(location, sizeof location, "http://dest.test:%u/cred-final", connection->port2);
+      stream->responded = 1;
+      return tracked_send_scripted(connection, stream->stream_id, 302, location, "cred-mid");
+    }
+    if (connection->listener_index == 1 && strcmp(path, "/cred-final") == 0) {
+      stream->responded = 1;
+      return tracked_send_scripted(connection, stream->stream_id, 200, NULL, "cred-final");
+    }
+    return 0;
+  }
+  if (strcmp(mode, "redirect-replay-buffered") == 0) {
+    if (!stream->end_stream)
+      return 0;
+    int status = 0;
+    const char *location = NULL;
+    const char *body = NULL;
+    if (!select_replay_buffered(path, &status, &location, &body))
+      return 0;
+    stream->responded = 1;
+    return tracked_send_scripted(connection, stream->stream_id, status, location, body);
+  }
+  if (strcmp(mode, "redirect-source-replay") == 0) {
+    if (stream->ordinal == 1) {
+      stream->responded = 1;
+      return tracked_send_scripted(connection, stream->stream_id, 307, "/replayed", "");
+    }
+    if (!stream->end_stream || strcmp(path, "/replayed") != 0)
+      return 0;
+    int valid = stream->body_used > 0 && tracked_content_length_matches(stream);
+    stream->responded = 1;
+    if (valid)
+      return tracked_send_scripted(connection, stream->stream_id, 200, NULL, "replay-final");
+    return tracked_send_scripted(connection, stream->stream_id, 400, NULL, "invalid-replay");
+  }
+  if (strcmp(mode, "redirect-source-blocked") == 0) {
+    if (stream->ordinal == 1) {
+      if (stream->data_frames >= 1 && stream->body_used >= 1) {
+        stream->responded = 1;
+        return tracked_send_scripted(connection, stream->stream_id, 307, "/blocked-target", "");
+      }
+      return 0;
+    }
+    if (!stream->end_stream)
+      return 0;
+    stream->responded = 1;
+    return tracked_send_scripted(connection, stream->stream_id, 200, NULL,
+                                 "blocked-followed");
+  }
+  if (strcmp(mode, "redirect-source-dropped") == 0) {
+    if (stream->ordinal == 1) {
+      if (stream->data_frames >= 1 && stream->body_used >= 1) {
+        stream->responded = 1;
+        return tracked_send_scripted(connection, stream->stream_id, 302, "/dropped-target", "");
+      }
+      return 0;
+    }
+    if (!stream->end_stream || strcmp(path, "/dropped-target") != 0)
+      return 0;
+    stream->responded = 1;
+    return tracked_send_scripted(connection, stream->stream_id, 200, NULL, "dropped-final");
+  }
+  return 0;
+}
+
+static int tracked_handle_headers(NewConnection *connection, uint32_t stream_id,
+                                  const unsigned char *payload, size_t length, unsigned flags) {
+  if (tracked_find_stream(connection, stream_id) != NULL)
+    return 0;
+  RequestFields fields;
+  if (decode_request_fields(payload, length, &fields) != 0)
+    return -1;
+  TrackedStream *stream = tracked_new_stream(connection, stream_id);
+  if (stream == NULL)
+    return -1;
+  stream->fields = fields;
+  if (fields.has_path && connection->path_count < 64) {
+    snprintf(connection->paths[connection->path_count],
+             sizeof connection->paths[connection->path_count], "%s", fields.path);
+    connection->path_count++;
+  }
+  tracked_print_head(connection, stream);
+  if ((flags & FLAG_END_STREAM) != 0) {
+    stream->end_stream = 1;
+    if (!stream->req_printed) {
+      tracked_print_req(connection, stream);
+      stream->req_printed = 1;
+    }
+  }
+  return tracked_maybe_respond(connection, stream);
+}
+
+static int tracked_handle_data(NewConnection *connection, uint32_t stream_id,
+                               const unsigned char *payload, size_t length, unsigned flags) {
+  TrackedStream *stream = tracked_find_stream(connection, stream_id);
+  if (stream == NULL)
+    return 0;
+  if (length > 0) {
+    if (stream->body_used + length > sizeof stream->body)
+      return -1;
+    memcpy(stream->body + stream->body_used, payload, length);
+    stream->body_used += length;
+    stream->data_frames++;
+  }
+  if ((flags & FLAG_END_STREAM) != 0) {
+    stream->end_stream = 1;
+    if (!stream->req_printed) {
+      tracked_print_req(connection, stream);
+      stream->req_printed = 1;
+    }
+  }
+  return tracked_maybe_respond(connection, stream);
 }
 
 /* Handler for one new-mode connection: append received bytes, consume the client preface and
@@ -573,6 +1067,16 @@ static int new_connection_drain(NewConnection *connection) {
       if (send_server_settings(connection->fd) != 0)
         return -1;
       connection->hello_done = 1;
+    } else if (connection->tracked) {
+      int status = 0;
+      if (header[3] == FRAME_HEADERS)
+        status = tracked_handle_headers(connection, frame_stream_id(header), payload, length,
+                                        header[4]);
+      else if (header[3] == FRAME_DATA)
+        status = tracked_handle_data(connection, frame_stream_id(header), payload, length,
+                                     header[4]);
+      if (status != 0)
+        return status;
     } else if (header[3] == FRAME_HEADERS) {
       char request_path[256];
       if (decode_path(payload, length, request_path, sizeof request_path) == 0) {
@@ -723,6 +1227,7 @@ static int run_new_server(const char *mode) {
       connection->mode = mode;
       connection->port1 = ports[0];
       connection->port2 = ports[1];
+      connection->tracked = tracked_mode(mode);
     }
   }
 }
@@ -778,7 +1283,10 @@ int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s <redirect-chain|redirect-cap|redirect-asis|"
                     "redirect-unrepresentable|redirect-control|redirect-cross-authority|"
-                    "redirect-origin-rules|redirect-scheme-unsupported>\n", argv[0]);
+                    "redirect-origin-rules|redirect-scheme-unsupported|"
+                    "redirect-credential-chain|redirect-replay-buffered|"
+                    "redirect-source-replay|redirect-source-blocked|"
+                    "redirect-source-dropped>\n", argv[0]);
     return 2;
   }
   signal(SIGPIPE, SIG_IGN);
@@ -787,7 +1295,10 @@ int main(int argc, char **argv) {
   if (!known_mode(argv[1])) {
     fprintf(stderr, "usage: %s <redirect-chain|redirect-cap|redirect-asis|"
                     "redirect-unrepresentable|redirect-control|redirect-cross-authority|"
-                    "redirect-origin-rules|redirect-scheme-unsupported>\n", argv[0]);
+                    "redirect-origin-rules|redirect-scheme-unsupported|"
+                    "redirect-credential-chain|redirect-replay-buffered|"
+                    "redirect-source-replay|redirect-source-blocked|"
+                    "redirect-source-dropped>\n", argv[0]);
     return 2;
   }
 

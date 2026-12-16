@@ -177,8 +177,18 @@
   followed hop: a same-origin hop opens a new stream on the same session using the policy's next
   request, while a cross-authority hop resolves the destination authority through
   `Config.resolver` (with the HTTP/2 route's `http`-only and 1..65535 port rules) and opens a new
-  session to the resolved address on the same owner lane before sending the next stream there. The
-  hop cap returns the last redirect response as-is when it is exhausted. A non-followable status
+  session to the resolved address on the same owner lane before sending the next stream there.
+  Every followed hop sends the policy's next request unmodified, so the shared policy owns the
+  hop's credential stripping (`Authorization`, `Cookie`, `Proxy-Authorization` on a cross-origin
+  hop), `Host` removal on every hop (the request fields derive `:authority` from the destination
+  URL), framing-field removal when the body is dropped, and the method, body and `bodySource`
+  adjustment the status prescribes: 301 and 302 replay a `POST` as a bodiless `GET`, 303 becomes a
+  bodiless `GET` with `HEAD` kept, and 307 and 308 preserve method, body and source. A redirect
+  that would preserve a request body source whose pull already delivered body octets is not
+  followed: the started source cannot be replayed, so the redirect response is returned as it is
+  and the trace records `RedirectTraceResult.blocked` with the resolved destination. A redirect
+  that drops the body is still followed, and the dropped source is never reopened. The hop cap
+  returns the last redirect response as-is when it is exhausted. A non-followable status
   or a followable response with no `Location` is returned as-is without reading `Location`, an
   unrepresentable `Location` reports `RedirectFailure.unsupportedLocation` carrying the raw value,
   and a resolver, scheme, port or connect refusal on a cross-authority hop reports
@@ -2408,19 +2418,23 @@ private def connectRedirectDestination {cap : Nat} (config : Config)
 redirects already followed and `remaining` bounds the recursion structurally from the caller's
 limit. A non-followable status is returned as the response it is without reading `Location`.
 For a followable status with a present `Location`, the value is resolved and passed once to
-`Http.Policy.Redirect.decide`; the actual decision is reported to `onTrace` before the next hop
-is sent or the terminal response is returned. Only a `.follow` sends: a same-origin destination
-opens a new stream on the same session, while a cross-authority destination closes the current
-session, resolves and connects the new authority on the owner lane, opens the next stream on the
-new session, and continues the chain there; every session opened is added to `sessions` so the
-route closes it before returning. A policy `.hopLimit` decision returns the last redirect
-response as it is. -/
+`Http.Policy.Redirect.decide`. A `.follow` whose next request still carries a body source after
+`started` observed a pull delivering body octets is blocked: the source cannot be replayed, so
+the redirect response is returned as it is and the trace reports `.blocked` with the resolved
+destination rather than the decision. Otherwise the decision is reported to `onTrace` as
+`.resolved` before the next hop is sent or the terminal response is returned. Only a `.follow`
+sends, using the policy's next request unmodified: a same-origin destination opens a new stream
+on the same session, while a cross-authority destination closes the current session, resolves
+and connects the new authority on the owner lane, opens the next stream on the new session, and
+continues the chain there; every session opened is added to `sessions` so the route closes it
+before returning. A policy `.hopLimit` decision returns the last redirect response as it is. -/
 private partial def followRedirects {cap : Nat}
     (config : Config) (executor : LeanIn.Runtime.Executor cap)
     (lp : LeanIn.Runtime.Io.CarrierLoop) (controls : IO Controls)
     (sessions : IO.Ref (List Session))
     (limits : Http.Policy.Redirect.Limits)
-    (onTrace : RedirectTrace → IO Unit) (sent : Request) (hops remaining : Nat)
+    (onTrace : RedirectTrace → IO Unit) (started : IO.Ref Bool)
+    (sent : Request) (hops remaining : Nat)
     (session : Session) (response : Response) :
     IO (Except RedirectFailure Response) := do
   if !Http.Policy.Redirect.isFollowable response.status then
@@ -2436,30 +2450,39 @@ private partial def followRedirects {cap : Nat}
       | some destination => do
         let decision :=
           Http.Policy.Redirect.decide limits hops sent response.status destination
-        onTrace (.redirect sent response reference (.resolved destination decision))
-        match decision with
-        | .notFollowed _ => pure (.ok response)
-        | .follow next =>
-          match remaining with
-          | 0 => pure (.ok response)
-          | remaining + 1 =>
-            if next.crossOrigin then do
-              let _ ← Session.close session
-              match ← connectRedirectDestination config executor lp controls destination with
-              | .error failure => pure (.error failure)
-              | .ok nextSession => do
-                  sessions.modify fun opened => nextSession :: opened
-                  match ← sendRedirectHop nextSession next.request onTrace with
-                  | .error failure => pure (.error failure)
-                  | .ok nextResponse =>
-                      followRedirects config executor lp controls sessions limits onTrace
-                        next.request next.followed remaining nextSession nextResponse
-            else do
-              match ← sendRedirectHop session next.request onTrace with
-              | .error failure => pure (.error failure)
-              | .ok nextResponse =>
-                  followRedirects config executor lp controls sessions limits onTrace
-                    next.request next.followed remaining session nextResponse
+        let retainsSource ←
+          match decision with
+          | .follow next =>
+              if next.request.bodySource.isSome then started.get else pure false
+          | .notFollowed _ => pure false
+        if retainsSource then do
+          onTrace (.redirect sent response reference (.blocked destination))
+          pure (.ok response)
+        else do
+          onTrace (.redirect sent response reference (.resolved destination decision))
+          match decision with
+          | .notFollowed _ => pure (.ok response)
+          | .follow next =>
+            match remaining with
+            | 0 => pure (.ok response)
+            | remaining + 1 =>
+              if next.crossOrigin then do
+                let _ ← Session.close session
+                match ← connectRedirectDestination config executor lp controls destination with
+                | .error failure => pure (.error failure)
+                | .ok nextSession => do
+                    sessions.modify fun opened => nextSession :: opened
+                    match ← sendRedirectHop nextSession next.request onTrace with
+                    | .error failure => pure (.error failure)
+                    | .ok nextResponse =>
+                        followRedirects config executor lp controls sessions limits onTrace
+                          started next.request next.followed remaining nextSession nextResponse
+              else do
+                match ← sendRedirectHop session next.request onTrace with
+                | .error failure => pure (.error failure)
+                | .ok nextResponse =>
+                    followRedirects config executor lp controls sessions limits onTrace
+                      started next.request next.followed remaining session nextResponse
 
 /-- Follow a redirect chain over outbound HTTP/2 sessions and return the final response or a
 typed `RedirectFailure`. The route is exchange-shaped and owns every session it opens: called on
@@ -2479,7 +2502,17 @@ followed same-origin hop opens a new stream on the same session on the same lane
 and a cross-authority hop closes the current session, resolves the destination authority through
 `Config.resolver` with the cleartext h2c route's `http`-only and 1..65535 port rules, connects a
 new session to the resolved address on the owner lane, and sends the next stream there; the hop
-cap counts every followed redirect and its exhaustion returns the last redirect response as-is. A
+cap counts every followed redirect and its exhaustion returns the last redirect response as-is.
+Every followed hop sends the policy's next request unmodified, so the shared policy removes
+`Authorization`, `Cookie` and `Proxy-Authorization` on a cross-origin hop, removes a
+caller-supplied `Host` field on every hop (the request fields derive `:authority` from the
+destination URL), removes `Content-Length` and `Transfer-Encoding` when the body is dropped, and
+adjusts method, body and `bodySource` as the status prescribes: 301 and 302 replay a `POST` as a
+bodiless `GET`, 303 becomes a bodiless `GET` with `HEAD` kept, and 307 and 308 preserve method,
+body and source. A redirect that would preserve a request body source whose pull already
+delivered body octets is not followed: its trace event reports `RedirectTraceResult.blocked` with
+the resolved destination and the redirect response is returned as it is, while a redirect that
+drops the body is still followed and the dropped source is never reopened. A
 cross-authority resolver, scheme, port or connect refusal reports `RedirectFailure.stream
 (.transport …)` with the adapter's error class before any second request is sent on that hop,
 and every close note from the sessions the route closes is diagnostic only: a complete response
@@ -2489,7 +2522,8 @@ events in h/1.1 order: one `attempt` event per hop numbered from one on every ho
 `redirect` event after resolution and decision and before the next hop is sent or the terminal
 return; an exception the hook raises propagates unchanged after every opened session is closed. A
 request `BodySource` is wrapped privately so a pull that delivers body octets is observed across
-hops; the wrapper preserves the source's length and order and adds no public accessor. -/
+hops; the wrapper preserves the source's length and order, gates the blocked rule, and adds no
+public accessor. -/
 def connectRedirecting {cap : Nat} (config : Config)
     (executor : LeanIn.Runtime.Executor cap)
     (lp : LeanIn.Runtime.Io.CarrierLoop)
@@ -2522,7 +2556,7 @@ def connectRedirecting {cap : Nat} (config : Config)
           | .error failure => pure (.ok (.error failure))
           | .ok response =>
               pure (.ok (← followRedirects config executor lp controls sessions limits onTrace
-                initialRequest 0 limits.maxRedirects session response))
+                started initialRequest 0 limits.maxRedirects session response))
         catch error => pure (.error error)
       let opened ← sessions.get
       for openedSession in opened do
