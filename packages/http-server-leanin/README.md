@@ -183,6 +183,21 @@ stream's `failAll` outcome, and one `H2Failure.connection detail` for the connec
 failure. It fires on every connection end — a transport-closed row plus one row per active stream
 on a normal disconnect — so callers do not treat disconnect noise as faults.
 
+`serveH2` is paired with the repository's dispatched HTTP/2 client, `TransportLeanin.H2.Outbound`,
+by the outbound seam contract: the client opens one session to a `serveH2` listener over a single
+loopback `127.0.0.1` TCP connection with `Outbound.connect` on the carrier-loop owning thread,
+opens streams with `Outbound.Session.openStream` on that thread before awaiting either, awaits
+each stream's own handle with `Outbound.StreamHandle.await` (the owner awaits C; a non-owner thread
+awaits A), and closes with `Outbound.Session.close`. In the pinned scenario, stream A
+(`GET /parked`) and sibling stream C (`GET /released`) are opened on that connection before
+awaiting either; the non-owner thread's await on A is held by an in-process gate while the owner
+awaits C, so C's handle returns its scripted status, headers, body octets, and version major 2
+while the gate still holds — the parked consumer's await does not occupy the connection lane while
+the server completes the sibling — and after the gate releases the parked handle returns A's own
+scripted status, headers, body octets, and version major 2. The handler register records both
+request paths as started and completed with distinct peer stream identifiers 1 and 3 in some
+assignment, and `Session.close` returns none.
+
 ## Server-sent events
 
 `HttpServerLeanin.Sse` supplies the transport-facing half of an event stream and serialises
@@ -269,12 +284,13 @@ Run the build and the package checks from the repository root through the root d
 target is a default target and none takes arguments. The C3–C12 route checks, the W2 upgrade
 contract, the C2 pinned-upgrade contract, and the five HTTP/2 route contracts each bind a listener
 on `127.0.0.1` with a check-owned client; the HTTP/2 seam contract binds one `127.0.0.1` listener
-per scenario and drives it with the repository's own HTTP/2 client stack; each exits nonzero after
-printing its pass or fail summary line; the SSE/WebSocket interleaving contract binds one
-`serveUpgrade` listener and drives it the same way; the pure
-`http-server-leanin-h2-server-core-contract` binds nothing and
-drives the public pure server core; the import-closure check binds no listener and instead
-resolves every package library and check module with `Lean.importModules`. No external network,
+per scenario and drives it with the repository's own HTTP/2 client stack, and the HTTP/2 outbound
+seam contract pairs that stack's dispatched client `TransportLeanin.H2.Outbound` with one `serveH2`
+listener per scenario; each exits nonzero after printing its pass or fail summary line; the
+SSE/WebSocket interleaving contract binds one `serveUpgrade` listener and drives it the same way;
+the pure `http-server-leanin-h2-server-core-contract` binds nothing and drives the public pure
+server core; the import-closure check binds no listener and instead resolves every package library
+and check module with `Lean.importModules`. No external network,
 external peer process, or fixture file is involved; `lake` may fetch the pinned LeanIn and
 `sc_tls` dependencies on first use, so the build is not necessarily offline.
 
@@ -330,7 +346,9 @@ nix develop "path:$PWD" -c bash -c '
   lake build http-server-leanin-h2-failure-contract &&
   timeout --kill-after=1s 40s lake exe http-server-leanin-h2-failure-contract &&
   lake build http-server-leanin-h2-seam-contract &&
-  timeout --kill-after=1s 40s lake exe http-server-leanin-h2-seam-contract'
+  timeout --kill-after=1s 40s lake exe http-server-leanin-h2-seam-contract &&
+  lake build http-server-leanin-h2-outbound-seam-contract &&
+  timeout --kill-after=1s 40s lake exe http-server-leanin-h2-outbound-seam-contract'
 ```
 
 | Target | What it checks |
@@ -355,6 +373,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-h2-body-order-contract` | Check-owned loopback contract for `serveH2` body order: fragmented padded and unpadded DATA frames deliver contiguous offsets and the exact application octets, a one-frame control echo is byte-identical, and a trailers variant reports `.trailers` with the sent fields. |
 | `http-server-leanin-h2-failure-contract` | Check-owned loopback contract for `serveH2` failure policy: a pre-response handler failure writes `RST_STREAM(INTERNAL_ERROR)` and no response bytes with one stream-scoped callback, connection-level flow-control and oversized-head refusals write GOAWAY before closing with connection-scoped and per-active-stream callback rows, and a full mailbox delivers every body piece and trailers without loss while a sibling completes. |
 | `http-server-leanin-h2-seam-contract` | Check-owned loopback contract pairing the repository's HTTP/2 client stack with `serveH2` on one connection per scenario: a single stream returns the handler's scripted status, headers and body octets; two concurrent streams report distinct peer stream identifiers 1 and 3 in some assignment, each matching the handler's recorded stream identifier for its path, and each returns its own scripted response; and a pre-response handler failure yields a typed `StreamFailure.transport` carrying `TransportLeanin.Error.receiveFailed` with `RST_STREAM(INTERNAL_ERROR)` while the sibling completes. |
+| `http-server-leanin-h2-outbound-seam-contract` | Check-owned loopback contract pairing the dispatched client `TransportLeanin.H2.Outbound` with `serveH2` over one connection: a non-owner thread's handle await held by an in-process gate does not occupy the connection lane, the sibling's own handle returns its scripted status, headers, body octets and version major 2 while the gate holds, and after release the parked handle returns its own scripted response; the handler register records both paths as started and completed with distinct stream identifiers 1 and 3, and `Session.close` returns none. |
 | `http-server-leanin-sse-websocket-interleaving-contract` | Check-owned integration contract for the W2 SSE/REST/WebSocket interleaving assertions. |
 
 The package keeps its checks; the repository conformance suite does not collect them. The core
