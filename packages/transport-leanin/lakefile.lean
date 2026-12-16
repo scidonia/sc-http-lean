@@ -205,3 +205,15 @@ lean_exe «transport-leanin-h2-outbound-profile-routing-contract» where
   root := `H2OutboundProfileRoutingContract
   srcDir := "check"
   moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 outbound profile fan-out behavior contract: against the package-local
+profile loopback peer (plaintext h2c, compiled separately with `-pthread` and no TLS library) in
+mode `profile-fanout`, one subscription's consumer parked inside its delivery callback does not
+serialize at the connection lane: a sibling subscription's worker receives all its pushed messages
+and its `await` completes while the parked consumer holds, and after release the parked
+subscription receives its queued messages in wire order. Its root module arrives with the check
+source; the executable links only the libuv archive LeanIn's carrier wraps. -/
+lean_exe «transport-leanin-h2-outbound-profile-fanout-contract» where
+  root := `H2OutboundProfileFanoutContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv"]

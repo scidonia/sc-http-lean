@@ -1,5 +1,5 @@
 /*
-  A loopback HTTP/2 peer for the outbound profile-routing behavior contract.
+  A loopback HTTP/2 peer for the outbound profile-routing and profile-fanout behavior contracts.
 
   Usage: profile-peer <mode>
 
@@ -14,6 +14,13 @@
                      the scripted interleaved response: A HEADERS 200, B HEADERS 200, A DATA
                      `alpha-one`, B DATA `beta-one`, A DATA `alpha-two`, A DATA `alpha-three` with
                      END_STREAM, B DATA `beta-two` with END_STREAM. Drain until the client closes.
+    profile-fanout   accept one connection, read the client preface, SETTINGS and the two request
+                     HEADERS recording their stream identifiers in arrival order (first = A's
+                     subscription, second = B's subscription; distinct odd client streams). Push
+                     the scripted sibling-completion response: A HEADERS 200, B HEADERS 200, A DATA
+                     `alpha-one`, B DATA `beta-one`, B DATA `beta-two` with END_STREAM (B's
+                     response side completes while A's tail is still unsent), A DATA `alpha-two`,
+                     A DATA `alpha-three` with END_STREAM. Drain until the client closes.
 
   Any wire violation (an invalid or duplicate request stream identifier, a response frame naming a
   stream outside the two recorded ids, a response HEADERS beyond the two heads, a DATA octet or
@@ -77,6 +84,18 @@ static const Step response_script[7] = {
   {0, 1, 1, 0},
   {0, 1, 2, 1},
   {1, 1, 1, 1}
+};
+
+/* The fan-out push script: B's END_STREAM (`beta-two`) precedes A's remaining DATA, so the sibling
+ * response side completes on the wire while A's consumer is parked on its first delivery. */
+static const Step fanout_script[7] = {
+  {0, 0, -1, 0},
+  {1, 0, -1, 0},
+  {0, 1, 0, 0},
+  {1, 1, 0, 0},
+  {1, 1, 1, 1},
+  {0, 1, 1, 0},
+  {0, 1, 2, 1}
 };
 
 static int send_all(int fd, const void *data, size_t length) {
@@ -253,8 +272,10 @@ static int read_request_headers(int fd, uint32_t *ids, size_t count) {
  * every response frame in one contiguous write. Every response frame's stream id must be one of
  * the recorded ids; the DATA sequence must match the script in stream, order and payload octets;
  * END_STREAM appears only on each stream's final DATA frame; the only HEADERS are the two response
- * heads. */
-static int send_scripted_response(int fd, const uint32_t ids[2]) {
+ * heads. When `require_sibling_first` is set, the script must place the sibling's END_STREAM before
+ * the first stream's remaining DATA. */
+static int send_scripted_response(int fd, const uint32_t ids[2], const Step *script,
+                                  size_t script_length, int require_sibling_first) {
   if (ids[0] == 0 || ids[1] == 0 || (ids[0] & 1u) == 0 || (ids[1] & 1u) == 0 ||
       ids[0] == ids[1]) {
     fprintf(stderr,
@@ -270,8 +291,27 @@ static int send_scripted_response(int fd, const uint32_t ids[2]) {
   size_t next_data[2] = {0, 0};
   int headers_seen[2] = {0, 0};
   int ended[2] = {0, 0};
-  for (size_t index = 0; index < sizeof response_script / sizeof response_script[0]; index++) {
-    const Step *step = &response_script[index];
+  if (require_sibling_first) {
+    size_t sibling_end = SIZE_MAX;
+    size_t remaining_tail = SIZE_MAX;
+    for (size_t index = 0; index < script_length; index++) {
+      const Step *step = &script[index];
+      if (!step->is_data)
+        continue;
+      if (step->slot == 1 && step->end_stream != 0 && sibling_end == SIZE_MAX)
+        sibling_end = index;
+      if (step->slot == 0 && step->payload_index >= 1 && remaining_tail == SIZE_MAX)
+        remaining_tail = index;
+    }
+    if (sibling_end == SIZE_MAX || remaining_tail == SIZE_MAX || sibling_end >= remaining_tail) {
+      fprintf(stderr,
+              "profile-peer: the fan-out script does not place the sibling's END_STREAM before the "
+              "first stream's remaining DATA\n");
+      return -1;
+    }
+  }
+  for (size_t index = 0; index < script_length; index++) {
+    const Step *step = &script[index];
     if (step->slot < 0 || step->slot > 1) {
       fprintf(stderr, "profile-peer: response script step %zu names invalid stream slot %d\n",
               index, step->slot);
@@ -394,7 +434,18 @@ static int drain_after_response(int fd, const uint32_t ids[2]) {
 }
 
 static int serve_mode(int fd, const char *mode) {
-  if (strcmp(mode, "profile-routing") != 0) {
+  const Step *script;
+  size_t script_length;
+  int require_sibling_first;
+  if (strcmp(mode, "profile-routing") == 0) {
+    script = response_script;
+    script_length = sizeof response_script / sizeof response_script[0];
+    require_sibling_first = 0;
+  } else if (strcmp(mode, "profile-fanout") == 0) {
+    script = fanout_script;
+    script_length = sizeof fanout_script / sizeof fanout_script[0];
+    require_sibling_first = 1;
+  } else {
     fprintf(stderr, "profile-peer: unknown mode %s\n", mode);
     return -1;
   }
@@ -409,7 +460,7 @@ static int serve_mode(int fd, const char *mode) {
   uint32_t ids[2] = {0, 0};
   if (read_request_headers(fd, ids, 2) != 0)
     return -1;
-  if (send_scripted_response(fd, ids) != 0)
+  if (send_scripted_response(fd, ids, script, script_length, require_sibling_first) != 0)
     return -1;
   return drain_after_response(fd, ids);
 }
