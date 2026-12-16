@@ -34,6 +34,12 @@
      the gate.
   3. The owner releases the gate, awaits A's own handle to drive the carrier loop, joins T_A, and
      closes the session.
+  4. A second scenario opens stream P (`GET /held`), whose server-side scripted handler is held by
+     a second in-process one-shot gate before any response; a non-owner thread T_P resolves an
+     entry-intent promise immediately before calling P's `StreamHandle.await` directly and records
+     its outcome in its own check-owned cell. The owner waits the entry-intent promise, calls
+     P's `StreamHandle.cancel`, awaits P's own handle to drive the carrier loop, observes T_P's
+     recorded outcome, releases the second gate, and closes the session.
 
   Then:
   1. C's own handle returns C's scripted status, headers, body octets, and version major 2 while
@@ -43,6 +49,10 @@
      and version major 2, and T_A's recorded outcome is that same scripted response; the server
      handler register records both request paths as started and completed with distinct peer
      stream identifiers 1 and 3 in some assignment; `Session.close` returns none.
+  2. P's cancel returns `.ok ()`, P's own handle returns exactly the typed
+     `StreamFailure.cancelled`, and T_P's recorded outcome is that same typed cancellation — an
+     entered non-owner await receives the owner's typed cancellation as its terminal outcome, with
+     the second gate guaranteeing the cancellation took effect rather than being ignored.
 
   Why: the dispatched client and the serving route meet at the loopback TCP boundary, so the
   client-side property that a parked consumer's await releases the connection lane while the
@@ -278,7 +288,24 @@ def checkResponseOutcome (label : String) (expectedStatus : Nat)
         2 response.version.major
       pure (statusOk && headersOk && bodyOk && versionOk)
 
-/-! ## Scenario — a parked consumer's await releases the connection lane -/
+/-- Assert an await outcome is exactly the typed `StreamFailure.cancelled` constructor, never by
+rendered text. -/
+def checkCancelledOutcome (label : String)
+    (outcome : Except TransportLeanin.H2.Outbound.StreamFailure Http.Response) : IO Bool :=
+  match outcome with
+  | .error .cancelled => do
+      reportPass s!"{label}: outcome is the typed StreamFailure.cancelled"
+      pure true
+  | .error other => do
+      reportFailure s!"{label}: outcome is the typed StreamFailure.cancelled"
+        s!"expected StreamFailure.cancelled, got StreamFailure {reprStr other}"
+      pure false
+  | .ok response => do
+      reportFailure s!"{label}: outcome is the typed StreamFailure.cancelled"
+        s!"expected StreamFailure.cancelled, got ok with status {response.status.code}"
+      pure false
+
+/-! ## Scenario 1 — a parked consumer's await releases the connection lane -/
 
 def parkedPath : String := "/parked"
 def releasedPath : String := "/released"
@@ -429,8 +456,112 @@ def runGatedConsumerScenario : IO Bool := do
       pure false
   | .ok ok => pure ok
 
+/-! ## Scenario 2 — an entered non-owner await receives the owner's typed cancellation -/
+
+def heldPath : String := "/held"
+def heldStatus : Nat := 200
+def heldBodyBytes : ByteArray := "held-handler-response".toUTF8
+
+/-- Row `outbound-seam-cancel-witness`: the second check-owned one-shot gate parks the route's
+scripted `/held` handler before any response, so stream P cannot complete while the gate is closed.
+Non-owner thread T_P resolves an entry-intent promise immediately before calling P's
+`StreamHandle.await` directly and records its outcome in its own check-owned `AwaitCell`. The
+owner waits the entry-intent promise, calls `P.cancel` and asserts it returns `.ok ()`, awaits P's
+own handle to drive the carrier loop — processing the cancel and retiring the stream — and asserts
+P's own outcome is exactly the typed `StreamFailure.cancelled`; T_P's recorded outcome is the same
+typed cancellation. This pins an entered non-owner await receiving the owner's typed cancellation
+as its terminal outcome, with the gate guaranteeing the cancellation took effect rather than being
+ignored; it does not claim the await was in flight at the cancel instant. The owner releases the
+gate so the parked handler returns and the count-bounded route can drain, then closes the
+session. -/
+def runCancelWitnessScenario : IO Bool := do
+  let label := "Outbound seam cancel witness"
+  let heldSource := finiteSource heldBodyBytes
+  let heldHeaders ← makeHeaders #[("x-outbound-seam", "held")]
+  let register ← Std.Mutex.new ({} : HandlerRegisterState)
+  let gate ← Gate.new
+  let handler : HttpServerLeanin.H2Handler Unit :=
+    fun _ request => do
+      eio (recordHandlerStart register request.head.path request.streamId)
+      if request.head.path == heldPath then do
+        Gate.wait gate
+        eio (recordHandlerComplete register heldPath)
+        pure { status := { code := heldStatus }, headers := heldHeaders,
+               body := some heldSource }
+      else
+        throw (IO.userError s!"unexpected request path {request.head.path}")
+  let outcome ← withServedH2 handler fun port loop clientExecutor => do
+    let controls ← freshControls clientExecutor
+    let config : TransportLeanin.Config := { clientKind := .pinned }
+    match ← TransportLeanin.H2.Outbound.connect config clientExecutor loop (pure controls)
+        (loopbackAddress port) with
+    | .error error => do
+        reportFailure label
+          s!"Outbound.connect on the owner thread returned a typed error: {reprStr error}"
+        pure false
+    | .ok session => do
+        IO.println s!"PASS {label}: Outbound.connect on the owner thread returns .ok session"
+        match ← TransportLeanin.H2.Outbound.Session.openStream session
+            (streamRequest port heldPath) with
+        | .error failure => do
+            let _ ← TransportLeanin.H2.Outbound.Session.close session
+            reportFailure label
+              s!"Outbound.Session.openStream for stream P returned a typed failure: {reprStr failure}"
+            pure false
+        | .ok heldHandle => do
+            IO.println s!"PASS {label}: Outbound.Session.openStream returns a handle for stream P"
+            let awaitCell ← AwaitCell.new
+            let awaitStarted ← (IO.Promise.new : IO (IO.Promise Unit))
+            let heldAwait : IO Unit := do
+              IO.Promise.resolve () awaitStarted
+              let outcome ← TransportLeanin.H2.Outbound.StreamHandle.await heldHandle
+              AwaitCell.record awaitCell outcome
+            let thread ← IO.asTask heldAwait _root_.Task.Priority.dedicated
+            let _ ← IO.wait (IO.Promise.result? awaitStarted)
+            let cancelOutcome ← TransportLeanin.H2.Outbound.StreamHandle.cancel heldHandle
+            let cancelOk ←
+              match cancelOutcome with
+              | .ok () => do
+                  reportPass s!"{label}: StreamHandle.cancel returns .ok ()"
+                  pure true
+              | .error failure => do
+                  reportFailure s!"{label}: StreamHandle.cancel returns .ok ()"
+                    s!"expected .ok (), got typed failure {reprStr failure}"
+                  pure false
+            let ownerOutcome ← TransportLeanin.H2.Outbound.StreamHandle.await heldHandle
+            let ownerOk ← checkCancelledOutcome s!"{label}: P handle await on owner thread"
+              ownerOutcome
+            let heldJoin ← IO.wait thread
+            let joinOk ←
+              match heldJoin with
+              | .error error => do
+                  reportFailure s!"{label}: T_P recorded outcome"
+                    s!"the parked consumer thread threw: {error}"
+                  pure false
+              | .ok () => pure true
+            let tOutcome? ← AwaitCell.snapshot awaitCell
+            let tOk ←
+              match tOutcome? with
+              | none => do
+                  reportFailure s!"{label}: T_P recorded outcome"
+                    "T_P's await outcome cell was still unresolved after the thread joined"
+                  pure false
+              | some outcome =>
+                  checkCancelledOutcome
+                    s!"{label}: T_P's recorded P handle outcome" outcome
+            Gate.release gate
+            let _ ← TransportLeanin.H2.Outbound.Session.close session
+            pure (cancelOk && ownerOk && joinOk && tOk)
+  match outcome with
+  | .error error => do
+      reportFailure label s!"the route or client failed: {error}"
+      pure false
+  | .ok ok => pure ok
+
 def run : IO Bool := do
-  runGatedConsumerScenario
+  let gated ← runGatedConsumerScenario
+  let cancelWitness ← runCancelWitnessScenario
+  pure (gated && cancelWitness)
 
 end H2OutboundSeamContract
 
