@@ -196,11 +196,20 @@ def readToEnd (client : LeanIn.Net.Tcp.Client) : LeanIn.Task.EAsync IO.Error Byt
   pure wire
 
 /-- One external connection to the route's announced port: connect, send the fixed downstream
-request, and read the response until the connection ends. -/
+request, and read the response until the connection ends. The native client closes on every path
+out of this helper: after a completed read, and after a send or receive failure, so a failed
+exchange never leaves its socket open. -/
 def exchange (port : Nat) : LeanIn.Task.EAsync IO.Error ByteArray := do
   let client ← liftNet (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
-  LeanIn.Net.Tcp.send client c5Request
-  readToEnd client
+  let outcome : Except IO.Error ByteArray ← try do
+      let _ ← LeanIn.Net.Tcp.send client c5Request
+      let wire ← readToEnd client
+      pure (.ok wire)
+    catch error => pure (.error error)
+  LeanIn.Net.Tcp.close client
+  match outcome with
+  | .ok wire => pure wire
+  | .error error => throw error
 
 /-! ## The route's startup handshake -/
 
