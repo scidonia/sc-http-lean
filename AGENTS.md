@@ -652,7 +652,7 @@ Run every command through the flake from the repository root.
     artifacts=$(mktemp -d /tmp/transport-leanin-connect-budget.XXXXXX) &&
     trap "rm -rf \"$artifacts\"" EXIT &&
     cc -O2 -std=c11 -Wall -Wextra -o "$artifacts/peer" peer/peer.c -lssl -lcrypto &&
-    TRANSPORT_LEANIN_PEER="$artifacts/peer" lake exe transport-leanin-connect-budget-contract'
+    TRANSPORT_LEANIN_PEER="$artifacts/peer" timeout --kill-after=1s 60s lake exe transport-leanin-connect-budget-contract'
   ```
 - `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn
   fixtures directory; no public network. Its LeanIn deadline case is the third real-clock
