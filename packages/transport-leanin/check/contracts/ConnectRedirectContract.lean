@@ -28,6 +28,10 @@
     `/missing` 404 with a `Location`), each response is returned as-is with its bound status and
     body, each route records exactly one peer request, and each trace records a single
     `attempt(number 1)` with no redirect event.
+  * `redirect-missing-location`: against mode `redirect-asis` at `/no-location` (a followable 302
+    with no `Location` field and body `no-location`), the route returns the 302 as-is with its
+    bound status and body, the peer records exactly one request, and the trace records a single
+    `attempt(number 1)` with no redirect event.
   * `redirect-unrepresentable-location`: against mode `redirect-unrepresentable` (a 302 whose raw
     `Location` is `http://`, which the shared `Url` model refuses), the route returns
     `.error (.unsupportedLocation "http://")` with the error reference bound to the raw value, the
@@ -548,6 +552,22 @@ def checkAsIsRow (lp : LeanIn.Runtime.Io.CarrierLoop)
     let trace2Ok ← checkSingleAttemptTrace (label ++ " 404 trace") missingUrl 404
       "missing".toUTF8 trace2
     pure (response1Ok && record1Ok && trace1Ok && response2Ok && record2Ok && trace2Ok)
+
+/-- Row `redirect-missing-location`: a followable 302 response carrying no `Location` field is
+returned as-is with its bound status and body, one peer request is recorded, and the trace is a
+single attempt event with no redirect. -/
+def checkMissingLocationRow (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : CheckExecutor) (executable : String) : IO Bool := do
+  let label := "redirect-missing-location"
+  withPeer executable "redirect-asis" label fun peer => do
+    let url := routeUrl peer.port "/no-location"
+    let request : Request := { method := .get, url := url }
+    let (trace, outcome) ← redirectRoute lp executor peer.port {} request
+    let responseOk ← checkRouteResponse label 302 "no-location".toUTF8 outcome
+    let record ← peer.nextRecord
+    let recordOk ← checkPeerRecord s!"{label}: peer" record 1 1 #["/no-location"]
+    let traceOk ← checkSingleAttemptTrace label url 302 "no-location".toUTF8 trace
+    pure (responseOk && recordOk && traceOk)
 
 /-- Row `redirect-unrepresentable-location`: a followable 302 whose Location `http://` the shared
 `Url` model refuses returns `.error (.unsupportedLocation "http://")`, traces a redirect with the
@@ -1378,15 +1398,13 @@ def SourceGate.isClosed (gate : SourceGate) : IO Bool :=
 
 structure SourceCounters where
   openReaderCount : IO.Ref Nat
-  pullCount : IO.Ref Nat
 
 /-- A contract-owned body source over `pieces`, declaring their exact total length, whose
-`openReader` and `next` calls are counted. When `gate?` is present, each cursor's first pull
-waits on the gate until released. -/
+`openReader` calls are counted. When `gate?` is present, each cursor's first pull waits on the
+gate until released. -/
 def countedBodySource (gate? : Option SourceGate) (pieces : Array ByteArray) :
     IO (Http.BodySource × SourceCounters) := do
   let openReaderCount ← IO.mkRef (0 : Nat)
-  let pullCount ← IO.mkRef (0 : Nat)
   let total := pieces.foldl (fun acc piece => acc + piece.size) 0
   let source : Http.BodySource :=
     { length := some total
@@ -1395,7 +1413,6 @@ def countedBodySource (gate? : Option SourceGate) (pieces : Array ByteArray) :
         let cursor ← IO.mkRef (0 : Nat)
         pure {
           next := do
-            pullCount.modify (· + 1)
             let index ← cursor.get
             cursor.set (index + 1)
             match pieces[index]? with
@@ -1405,7 +1422,7 @@ def countedBodySource (gate? : Option SourceGate) (pieces : Array ByteArray) :
                 | none => pure ()
                 pure (.piece piece)
             | none => pure .end } }
-  pure (source, { openReaderCount := openReaderCount, pullCount := pullCount })
+  pure (source, { openReaderCount := openReaderCount })
 
 structure PeerLogState where
   lines : Array String := #[]
@@ -2038,6 +2055,8 @@ def run (args : List String) : IO UInt32 := do
           checkHopCapRow lp e executable
         let asIsOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
           checkAsIsRow lp e executable
+        let missingLocationOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
+          checkMissingLocationRow lp e executable
         let unrepresentableOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
           checkUnrepresentableLocationRow lp e executable
         let controlOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
@@ -2065,8 +2084,8 @@ def run (args : List String) : IO UInt32 := do
           checkEarlyResponseAwaitRow lp e executable
         let redirectEarlyOk ← LeanIn.Runtime.withCarrierLoop fun lp =>
           checkRedirectEarlyResponseRow lp e executable
-        let ok := chainOk && capOk && asIsOk && unrepresentableOk && controlOk
-          && crossOk && originOk && schemeOk && offOwnerOk
+        let ok := chainOk && capOk && asIsOk && missingLocationOk && unrepresentableOk
+          && controlOk && crossOk && originOk && schemeOk && offOwnerOk
           && credentialsOk && replayBufferedOk && sourceReplayOk && sourceBlockedOk
           && sourceDroppedOk && earlyAwaitOk && redirectEarlyOk
         LeanIn.Runtime.Io.stop

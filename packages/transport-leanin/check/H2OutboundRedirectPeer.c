@@ -18,7 +18,8 @@
     redirect-cap             /a -> 302 Location /b, /b -> 302 Location /c,
                              /c -> 302 Location /d, /d -> 200 body `cap-final`
     redirect-asis            /not-modified -> 304 with Location /elsewhere,
-                             /missing -> 404 with Location /elsewhere and body `missing`
+                             /missing -> 404 with Location /elsewhere and body `missing`,
+                             /no-location -> 302 with no Location and body `no-location`
     redirect-unrepresentable /bad -> 302 with the unrepresentable Location `http://`
     redirect-control         any path -> 200 body `ok`
     redirect-cross-authority two listeners: listener 1 /cross -> 302 Location
@@ -635,6 +636,7 @@ static const ScriptedResponse *select_response(const char *mode, const char *pat
   static const ScriptedResponse asis_script[] = {
     {"/not-modified", 304, "/elsewhere", NULL},
     {"/missing", 404, "/elsewhere", "missing"},
+    {"/no-location", 302, NULL, "no-location"},
     {NULL, 0, NULL, NULL}
   };
   static const ScriptedResponse unrepresentable_script[] = {

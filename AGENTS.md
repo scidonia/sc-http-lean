@@ -674,8 +674,8 @@ Run every command through the flake from the repository root.
   stripped, `:authority` rebound per hop), the buffered replay matrix (302/303 drop the body with
   framing removed, 303 keeps HEAD, 307/308 preserve method, body and framing), the gated-source
   rows (not-started 307 replayed through a fresh cursor, started 307 blocked with exactly one
-  request and one `openReader` — pinned red against the pre-slice state — started 302 followed
-  bodiless), and the early-response rows (`await` reporting the response while the source's
+  request and one `openReader`, started 302 followed bodiless), and the early-response rows
+  (`await` reporting the response while the source's
   cursor is still latched with zero post-response DATA after the latch release, the full-body
   control, and the route's early 302 hop followed with the dropped source never reopened). The
   check executable takes the compiled peer through `TRANSPORT_LEANIN_PEER`.
