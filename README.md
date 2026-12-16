@@ -134,8 +134,10 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   stream reset fails its own stream typed while the sibling completes; a peer GOAWAY fails both active
   handles), and credit rows.
 - The `TransportLeanin.H2.Outbound` module also carries an outbound HTTP/2 dispatcher route and its
-  subscription seam; a caller connects on the carrier loop's owning thread inside
-  `Runtime.withCarrierLoop` and opens
+  subscription seam; a caller connects either on the carrier loop's owning thread inside
+  `Runtime.withCarrierLoop` (homed on worker 0's lane, returning after the h2c handshake) or from
+  a task on a driven lane of the same executor (homed on that task's own lane, returning once the
+  connect is issued before the handshake), and opens
   streams from any thread through `Session.openStream` or, for an incremental response body,
   `Session.openStreamDuplex`. Each `StreamHandle` reports its own assembled response or a typed
   `StreamFailure`: a peer `RST_STREAM` fails only its own stream typed `StreamFailure.transport`
@@ -157,7 +159,8 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   no GraphQL protocol semantics — no messages, no subscribe/next/complete protocol verbs, no
   operation types, and no wire-level operation id — so the GraphQL profile layer belongs upstream
   of this package as a future consumer of the seam. The route's behavior is pinned by the ten
-  outbound contracts registered in `AGENTS.md`, and the
+  outbound contracts registered in `AGENTS.md` and the driven-lane connect-placement contract
+  under `packages/transport-leanin/check/contracts/`, and the
   [package README](packages/transport-leanin/README.md) documents the detailed route inventory.
 
 ### WebSocket clients

@@ -230,3 +230,15 @@ lean_exe «transport-leanin-h2-outbound-profile-close-contract» where
   root := `H2OutboundProfileCloseContract
   srcDir := "check"
   moreLinkArgs := #["-luv"]
+
+/-- The pinned HTTP/2 connect-placement behavior contract: a connect issued from a task on
+driven lane 1 of a 3-carrier executor returns `.ok session`, streams opened from sibling
+placements complete with each handle's own bound response against the loopback peer in mode
+`two-stream-interleaved`, and `Session.close` returns `none`, while lane 0 is held for the whole
+episode by the bootstrap `Runtime.connectPinned` body so a session homed on a non-issuing lane
+fails the timeout guard. Its root module arrives with the check source, and the executable links
+the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-connect-placement-contract» where
+  root := `ConnectPlacementContract
+  srcDir := "check/contracts"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

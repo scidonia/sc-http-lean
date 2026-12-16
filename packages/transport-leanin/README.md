@@ -30,9 +30,14 @@ DATA frames the peer validates against every granted credit row). The route spea
 Beside that pool route, the module carries the outbound HTTP/2 dispatcher route: one session opens
 streams over a single long-lived pinned connection through `TransportLeanin.H2.Outbound` —
 `Outbound.connect`, `Session.openStream` from any thread, `StreamHandle.await`, and `Session.close`.
-`Outbound.connect` is issued on the carrier loop's owning thread inside `Runtime.withCarrierLoop`;
-the connect body runs the h2c handshake and then the dispatcher lane on that lane, where the lane
-performs the HTTP/2 protocol work. `Session.openStream` is callable from any thread, offers the
+`Outbound.connect` is issued either on the carrier loop's owning thread inside
+`Runtime.withCarrierLoop` (homing the session on worker 0's lane and returning once the h2c
+handshake completes) or from a task on a driven lane of the same executor (homing the session on
+that task's own lane and returning once the connect is issued, before the handshake, whose outcome
+surfaces through the session's typed surfaces); a caller in neither placement is refused with a
+typed `.connectFailed`. The connect body runs the h2c handshake and then the dispatcher lane on
+that lane, where the lane performs the HTTP/2 protocol work.
+`Session.openStream` is callable from any thread, offers the
 stream command to the lane non-blockingly, and returns a per-stream handle; `StreamHandle.await`
 reports that stream's assembled response or a typed `StreamFailure` (`connectionLost`, `transport`,
 `refused`, `cancelled`, or `deadline`), and `Session.close` ends the session. A peer `RST_STREAM`
@@ -72,10 +77,15 @@ subscription. A peer reset or protocol refusal retires the subscription typed
 `StreamFailure.transport` carrying the route's rendered refusal detail, and connection loss
 retires it typed `StreamFailure.connectionLost`; a caller `cancel` or `deadline` retires only its
 own stream with its typed outcome while siblings complete. The route's
-behavior is pinned by ten contracts under `check/` — the
+behavior is pinned by eleven contracts under `check/` — the
 session contract (`transport-leanin-h2-outbound-session-contract`: an owner-thread connect and
 bodyless stream end to end, an off-owner connect refusal, and a non-owner thread opening a stream
 without the owner driving the loop and awaiting its own response while the owner drives the loop),
+the connect-placement contract (`transport-leanin-connect-placement-contract`: a connect issued
+from a task on driven lane 1 of a three-carrier executor returns `.ok session` and homes the
+session on lane 1, the lane-1 task's stream and a sibling stream opened on lane 2 report their own
+distinct 200/`first-body` and 201/`second` responses with version major 2 while lane 0 and lane 2
+are both held, and `Session.close` returns `none`),
 the lane-release contract (`transport-leanin-h2-outbound-lane-release-contract`: a stream awaited on
 the owner thread and one awaited on a non-owner thread both complete, and a sibling completes while
 another stream's consumer is parked before awaiting its handle), the loss contract
