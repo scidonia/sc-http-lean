@@ -415,6 +415,49 @@ Run every command through the flake from the repository root.
     lake build http-server-leanin-h2-seam-contract &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-h2-seam-contract'
   ```
+- `http-server-leanin` HTTP/2 outbound seam contract. The outbound seam contract pairs the
+  repository's dispatched HTTP/2 client with the public `serveH2` route over one real loopback
+  `127.0.0.1` TCP connection, with per-stream dispatch on the client side: a Lean caller opens a
+  session with `TransportLeanin.H2.Outbound.connect` on the owner thread inside the
+  `Runtime.withCarrierLoop` continuation, issues `Outbound.Session.openStream` for each stream,
+  awaits each per-stream `Outbound.StreamHandle.await` (one await from the owner thread, one from
+  a non-owner OS thread), and closes with `Outbound.Session.close`, while the route serves the
+  scenario on its own executor. The only doubles are scripted handlers, a check-owned handler
+  register recording each request's path and stream identifier, and in-process one-shot gates
+  shared between the check and the scripted `/parked` and `/held` handlers; no external network,
+  peer process, model, clock, or fixture file is involved. The check executable runs under an
+  outer `timeout`.
+  The gated-consumer scenario opens stream A (`GET /parked`) and sibling stream C
+  (`GET /released`) on one connection before awaiting either; the route's scripted `/parked`
+  handler parks on the in-process gate before returning A's response, so the non-owner thread
+  T_A's await on A is outstanding with no response yet in existence; the owner pins C's scripted
+  status, headers, body octets, and version major 2 on C's own handle while the gate is still
+  closed and T_A's await is still unresolved — an outstanding parked client-side await does not
+  occupy the connection lane while the server completes the sibling — then releases the gate,
+  awaits A's own handle from the owner thread (driving the carrier loop that wakes T_A), and
+  T_A's await on A returns A's own scripted status, headers, body octets, and version major 2 on
+  A's own handle; the handler register records both request paths as started and completed with
+  distinct peer stream identifiers 1 and 3 in some assignment, and `Session.close` returns none.
+  A second scenario, `outbound-seam-cancel-witness`, opens `GET /held` whose server-side scripted
+  handler is held by a second in-process one-shot gate; the owner calls `StreamHandle.cancel` and
+  it returns `.ok`, awaits the stream's own handle to drive the loop, and the parked non-owner
+  consumer's recorded outcome is the typed `StreamFailure.cancelled` — a non-owner await
+  demonstrably entered and received an owner-caused typed cancellation through the real pairing —
+  before the gate releases and the session closes. The
+  outbound seam contract must run after the server-contracts block below has built the `H2`
+  contract modules: the route-checks block's import-closure check resolves every registered check
+  module, including this seam module, so the block that builds the h2 server-contract modules
+  (including this new target) must precede any block whose import-closure check runs after the
+  outbound seam module is registered. A standalone run of the route-checks block reproduces the
+  ordering defect: the import-closure check fails with `unknown module prefix
+  'H2OutboundSeamContract'` until the server-contracts block has built the module.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/http-server-leanin &&
+    lake build http-server-leanin-h2-server-core-contract &&
+    lake build http-server-leanin-h2-outbound-seam-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-h2-outbound-seam-contract'
+  ```
 - `transport-std` base and runtime checks. The runtime check compiles the pinned TLS peer on
   loopback and generates temporary localhost certificates, so `cc` and `openssl` must be on
   `PATH`; it uses no public network. It also drives TLS 1.3 post-handshake authentication
