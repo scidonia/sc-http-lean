@@ -10,19 +10,28 @@ remain recorded under **Recorded workstation development-loop baseline**.
 ## Construction
 
 The machine and toolchain for the canonical rows are the ones the drivers report in their
-metadata: the reference-instance serving-matrix run of `2026-12-16T19:23:51Z` and the dispatcher
-run of `2026-12-16T19:28:55Z` recorded `uname` `Linux 6.18.64` (x86_64), Lean `4.35.0` (commit
-`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), `h2load nghttp2/1.70.0`, Node `v24.21.0`, `cargo 1.98.0`, `rustc 1.98.1`, and the hyper anchor lockfile's `hyper 1.13.1` and `tokio 1.54.2`. Both
-invocations recorded git head `a2f047e`; the microbenchmark executables ran on the same machine
-and toolchain immediately after the dispatcher measurement.
+metadata: the serving-matrix run of `2026-12-16T21:55:34Z` at git head `817a454` and the dispatcher
+run of `2026-12-16T19:28:55Z` at git head `a2f047e` recorded `uname` `Linux 6.18.64` (x86_64), Lean `4.35.0` (commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), `h2load nghttp2/1.70.0`, Node `v24.21.0`, `cargo 1.98.0`, `rustc 1.98.1`, and the hyper anchor lockfile's `hyper 1.13.1` and `tokio 1.54.2`. The
+microbenchmark executables ran on the same machine and toolchain immediately after the dispatcher
+measurement, at git head `a2f047e`.
 
 What is measured, and what every row carries in common:
 
 - **Serving matrix rows (req/s).** Every arm is driven by `h2load` from the dev shell over
   loopback `127.0.0.1` on a fresh ephemeral port, one fresh server process per (arm, round), with
-  `-n 10000 -c 4`. HTTP/1.1 arms use `--h1`. HTTP/2 arms use `-p h2c -m 8`: four client
-  connections with up to eight concurrent streams each (at most 32 outstanding requests), the
-  protocol's multiplexing behavior stated explicitly rather than pinned to one request in flight.
+  `-n 10000 -c 4`. HTTP/1.1 arms (`h1-serve`, `h1-shared`, `h1-dispatched-1`, `h1-dispatched-n`,
+  `h1-dispatched-mailbox`, `node-h1`, `hyper-h1`) use `--h1`. HTTP/2 arms use `-p h2c -m 8`:
+  four client connections with up to eight concurrent streams each (at most 32 outstanding
+  requests), the protocol's multiplexing behavior stated explicitly rather than pinned to one
+  request in flight. Four matched-concurrency variants — `h2-serve-m1`, `h2-inline-m1`,
+  `node-h2-m1`, and `hyper-h2-m1` — drive the same server mode or anchor as their `-m 8` twin at
+  `-p h2c -m 1 -c 4`: four client connections with one concurrent stream each (at most 4
+  outstanding requests), matching the h1 arms' `-c 4`; `h2-serve-4` is `-m 8`-only and runs
+  `bench-serving --mode h2-serve --workers 4` (4 carriers). `h1-dispatched-n` runs 4 carriers,
+  `h1-dispatched-mailbox` runs 1 carrier and 1 mailbox of capacity 64, and every other Lean arm
+  runs 1 carrier. The driver states the matched-concurrency construction in its meta line
+  `matched_concurrency=matched -m 1 beside -m 8 for h2 arms at 4 clients; h1 arms --h1 at 4 clients`.
   One discard warmup round of 1000 requests runs against `h1-serve` before round 1. Connections
   are keep-alive, each request is a bodyless `GET /`, and `h2load` is the sole request generator.
   Rounds are shown raw and never averaged; the headline is the median across the three rounds with
@@ -53,7 +62,7 @@ What is measured, and what every row carries in common:
 - **Payload.** Every arm on every server returns status 200, keep-alive, an explicit
   `Content-Length`, and the same fixed 200-byte body: the repeated prefix `sc-http-lean bench-serving fixed 200-byte response body ` padded with `x`, whose SHA-256 digest is
   `9b91e8309abf484f604c37fc6794310bb18cd8e554d45a26316104d903e312e2`. The body is byte-identical
-  across every arm: all five bench-serving modes and both anchors on both protocols.
+  across every arm: all seven bench-serving modes and both anchors on both protocols.
   `bench/contracts/anchor-servers.sh` compares each anchor's served body digest against the
   bench-serving reference digest.
 
@@ -61,13 +70,13 @@ What is measured, and what every row carries in common:
 
 The canonical figures come from a leased reference gcloud instance with a fixed machine shape, no
 background noise, no user-profile inheritance, and a reproducible environment others can
-re-measure against: the run of `2026-12-16T19:23:51Z` (serving matrix) and `2026-12-16T19:28:55Z`
-(dispatcher) on a spot `c4-highcpu-8` (8 vCPU, 16 GB) in `europe-west9-a`, booted from the
-`nixos-x86-64` image with kernel `Linux 6.18.64` (x86_64), at git head `a2f047e` (v0.22.0). The
-machine has no desktop session or background load; the Lean toolchain was provided from a copied
-Nix store closure, the bench package's git dependencies were materialized from a local checkout,
-and executables were linked with `LEAN_CC` pointing at the dev shell's gcc wrapper so they carry
-the Nix store glibc interpreter.
+re-measure against: the serving-matrix run of `2026-12-16T21:55:34Z` at git head `817a454` and the
+dispatcher run of `2026-12-16T19:28:55Z` at git head `a2f047e` (v0.22.0), both on a spot
+`c4-highcpu-8` (8 vCPU, 16 GB) in `europe-west9-a`, booted from the `nixos-x86-64` image with
+kernel `Linux 6.18.64` (x86_64). The machine has no desktop session or background load; the Lean
+toolchain was provided from a copied Nix store closure, the bench package's git dependencies were
+materialized from a local checkout, and executables were linked with `LEAN_CC` pointing at the dev
+shell's gcc wrapper so they carry the Nix store glibc interpreter.
 
 The workstation development-loop baselines are retained under **Recorded workstation
 development-loop baseline**. They are workstation development-loop baselines, with the caveat
@@ -83,41 +92,12 @@ Per headline row, the event that produces its re-measurement is whichever comes 
    baselines as the canonical rows (the workstation figures remain recorded here as the
    development-loop baseline with this caveat).
 
-## Fairness
+### Superseded 9-arm serving matrix (2026-12-16T19:23:51Z)
 
-- **Paired same-session rule.** Arms are measured inside the same driver invocation on the same
-  machine and toolchain, alternating inside that invocation. Serving-matrix rounds run the nine
-  arms in the declared order `h1-serve`, `node-h1`, `h1-shared`, `hyper-h1`, `h1-dispatched-1`,
-  `h1-dispatched-n`, `h2-serve`, `node-h2`, `hyper-h2` in each of three rounds; dispatcher passes
-  alternate baseline and worker0-contention; microbenchmark arms alternate A B A B. Rounds are
-  visible in every table, never averaged into a single number, and each headline is the median
-  with min–max.
-- **Verified `TCP_NODELAY` symmetry.** The anchors and our Lean routes run with Nagle disabled:
-  the hyper anchor sets `stream.set_nodelay(true)` explicitly on every accepted connection,
-  justified by the measured Nagle artifact on loopback where a multi-segment response waits on
-  the peer's delayed ACK; Node's sockets default to `noDelay`; and the Lean routes receive it from
-  LeanIn's own accept and connect path, which calls `uv_tcp_nodelay(&c->handle, 1)` in the accept
-  callback at `netuv.c:2459` with the delayed-ACK comment: Nagle off, because a response written
-  as more than one segment otherwise waits on the peer's delayed ACK, tens of milliseconds on
-  loopback. The socket options are therefore verified identical across arms.
-- **Identical generator; idiomatic baselines.** The same `h2load` generator, payload, loopback
-  path, and keep-alive behavior are used against every serving arm, so the fairness discipline
-  bites on the anchor implementations themselves: each stack runs in its idiomatic
-  configuration, which is the fair baseline for comparing route implementations.
-- **Anchor framing.** hyper 1.x on Tokio is a compiled, non-garbage-collected library embedded in
-  a host application and is the closest structural comparison to our routes, but it has no
-  garbage collector and no runtime interpreter. The absolute gap against hyper therefore measures
-  Lean's runtime model (GC and the interpreter on non-compiled paths), not HTTP work itself. The
-  anchors are for scale, not targets, and no rivalry is claimed; because the socket options are
-  verified identical (`netuv.c:2459`), reading the gap is unconfounded by Nagle or delayed-ACK
-  asymmetry.
-
-## Headline rows
-
-Informative comparisons are our Lean arms against each other; the Node and hyper anchors are for
-scale, not targets.
-
-### Serving routes
+The earlier reference-instance serving run of `2026-12-16T19:23:51Z` at git head `a2f047e`
+recorded the nine-arm table below under a mixed-concurrency construction: h2 arms at `-p h2c -m 8`
+without matched `-m 1` rows. It is kept as recorded and is superseded by the 16-arm run of
+`2026-12-16T21:55:34Z` whose canonical rows are under **Headline rows**.
 
 Headline: median req/s across three rounds with min–max. All rows: `h2load -n 10000 -c 4`,
 keep-alive, loopback, fixed 200-byte body, one discard 1000-request warmup on `h1-serve`.
@@ -165,6 +145,132 @@ Per-round raw h2load figures bound to the same runs:
 | 3 | `node-h2` | 53584.54 | 446us | 1.93ms |
 | 3 | `hyper-h1` | 140722.19 | 26us | 46us |
 | 3 | `hyper-h2` | 236961.21 | 99us | 355us |
+
+## Fairness
+
+- **Paired same-session rule.** Arms are measured inside the same driver invocation on the same
+  machine and toolchain, alternating inside that invocation. Serving-matrix rounds run the sixteen
+  declared arms in the order `h1-serve`, `node-h1`, `h1-shared`, `hyper-h1`, `h1-dispatched-1`,
+  `h1-dispatched-n`, `h1-dispatched-mailbox`, `h2-serve`, `h2-serve-m1`, `h2-serve-4`,
+  `h2-inline`, `h2-inline-m1`, `node-h2`, `node-h2-m1`, `hyper-h2`, `hyper-h2-m1` in each of
+  three rounds, and each matched arm's `-m 8` and `-m 1` runs alternate inside the same invocation
+  within each round; dispatcher passes alternate baseline and worker0-contention; microbenchmark
+  arms alternate A B A B. Rounds are visible in every table, never averaged into a single number,
+  and each headline is the median with min–max.
+- **Verified `TCP_NODELAY` symmetry.** The anchors and our Lean routes run with Nagle disabled:
+  the hyper anchor sets `stream.set_nodelay(true)` explicitly on every accepted connection,
+  justified by the measured Nagle artifact on loopback where a multi-segment response waits on
+  the peer's delayed ACK; Node's sockets default to `noDelay`; and the Lean routes receive it from
+  LeanIn's own accept and connect path, which calls `uv_tcp_nodelay(&c->handle, 1)` in the accept
+  callback at `netuv.c:2459` with the delayed-ACK comment: Nagle off, because a response written
+  as more than one segment otherwise waits on the peer's delayed ACK, tens of milliseconds on
+  loopback. The socket options are therefore verified identical across arms.
+- **Identical generator; idiomatic baselines.** The same `h2load` generator, payload, loopback
+  path, and keep-alive behavior are used against every serving arm, so the fairness discipline
+  bites on the anchor implementations themselves: each stack runs in its idiomatic
+  configuration, which is the fair baseline for comparing route implementations.
+- **Anchor framing.** hyper 1.x on Tokio is a compiled, non-garbage-collected library embedded in
+  a host application and is the closest structural comparison to our routes, but it has no
+  garbage collector and no runtime interpreter. The absolute gap against hyper therefore measures
+  Lean's runtime model (GC and the interpreter on non-compiled paths), not HTTP work itself. The
+  anchors are for scale, not targets, and no rivalry is claimed; because the socket options are
+  verified identical (`netuv.c:2459`), reading the gap is unconfounded by Nagle or delayed-ACK
+  asymmetry.
+
+## Headline rows
+
+Informative comparisons are our Lean arms against each other; the Node and hyper anchors are for
+scale, not targets.
+
+### Serving routes
+
+Headline: median req/s across three rounds with min–max. All rows: `h2load -n 10000 -c 4`,
+keep-alive, loopback, fixed 200-byte body, one discard 1000-request warmup on `h1-serve`.
+
+| Row | Median req/s (min–max) | Round 1 | Round 2 | Round 3 | Construction delta |
+| --- | --- | --- | --- | --- | --- |
+| `h1-serve` | 9824.68 (9791.38–10155.57) | 9791.38 | 9824.68 | 10155.57 | `HttpServerLeanin.serve`, pinned group carriers, 1 carrier; `--h1` |
+| `node-h1` | 51966.68 (49294.59–53408.53) | 53408.53 | 51966.68 | 49294.59 | anchor: `node:http`, Node v24.21.0; `--h1` |
+| `h1-shared` | 22203.67 (22173.24–22542.68) | 22173.24 | 22542.68 | 22203.67 | `serveShared` on the caller-owned carrier loop with `ServerContext`, 1 carrier; `--h1` |
+| `hyper-h1` | 140922.48 (140692.49–145511.69) | 140692.49 | 145511.69 | 140922.48 | anchor: hyper 1.13.1 on Tokio 1.54.2; `--h1` |
+| `h1-dispatched-1` | 9874.61 (9522.54–10010.63) | 9522.54 | 10010.63 | 9874.61 | `serveDispatched` inline selection, 1 carrier; `--h1` |
+| `h1-dispatched-n` | 9227.91 (9015.84–13791.71) | 9015.84 | 9227.91 | 13791.71 | `serveDispatched` inline selection, 4 carriers (default N); `--h1` |
+| `h1-dispatched-mailbox` | 8335.36 (8233.48–8618.78) | 8335.36 | 8233.48 | 8618.78 | `serveDispatched` mailbox selection on 1 carrier and 1 mailbox (capacity 64); `--h1` |
+| `h2-serve` | 5679.67 (5650.63–5876.16) | 5650.63 | 5876.16 | 5679.67 | `serveH2` h2c route, per-stream mailbox dispatch, 1 carrier; `-p h2c -m 8` |
+| `h2-serve-m1` | 6168.19 (5760.29–6343.98) | 5760.29 | 6343.98 | 6168.19 | `serveH2` h2c route, per-stream mailbox dispatch, 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+| `h2-serve-4` | 3949.01 (3528.10–4565.30) | 3949.01 | 3528.10 | 4565.30 | `serveH2` per-stream mailbox dispatch, 4 carriers (`bench-serving --mode h2-serve --workers 4`); `-p h2c -m 8` |
+| `h2-inline` | 8696.91 (8583.69–8850.53) | 8583.69 | 8696.91 | 8850.53 | `serveH2` inline selection (no per-stream mailbox), 1 carrier; `-p h2c -m 8` |
+| `h2-inline-m1` | 7837.25 (7612.54–7841.46) | 7612.54 | 7837.25 | 7841.46 | `serveH2` inline selection (no per-stream mailbox), 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+| `node-h2` | 52635.18 (51694.28–52838.20) | 51694.28 | 52635.18 | 52838.20 | anchor: `node:http2`, Node v24.21.0; `-p h2c -m 8` |
+| `node-h2-m1` | 36094.57 (33561.89–36828.34) | 36094.57 | 33561.89 | 36828.34 | anchor: `node:http2`, Node v24.21.0; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+| `hyper-h2` | 288176.13 (285046.46–293849.73) | 285046.46 | 293849.73 | 288176.13 | anchor: hyper 1.13.1 on Tokio 1.54.2; `-p h2c -m 8` |
+| `hyper-h2-m1` | 117005.59 (114420.40–122583.57) | 122583.57 | 114420.40 | 117005.59 | anchor: hyper 1.13.1 on Tokio 1.54.2; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+
+Per-round raw h2load figures bound to the same runs:
+
+| Round | Arm | req/s | p50 | p99 |
+| --- | --- | --- | --- | --- |
+| 1 | `h1-serve` | 9791.38 | 406us | 456us |
+| 1 | `node-h1` | 53408.53 | 50us | 246us |
+| 1 | `h1-shared` | 22173.24 | 179us | 203us |
+| 1 | `hyper-h1` | 140692.49 | 26us | 48us |
+| 1 | `h1-dispatched-1` | 9522.54 | 415us | 540us |
+| 1 | `h1-dispatched-n` | 9015.84 | 336us | 637us |
+| 1 | `h1-dispatched-mailbox` | 8335.36 | 477us | 551us |
+| 1 | `h2-serve` | 5650.63 | 5.58ms | 6.75ms |
+| 1 | `h2-serve-m1` | 5760.29 | 683us | 835us |
+| 1 | `h2-serve-4` | 3949.01 | 5.69ms | 13.23ms |
+| 1 | `h2-inline` | 8583.69 | 3.71ms | 3.98ms |
+| 1 | `h2-inline-m1` | 7612.54 | 520us | 643us |
+| 1 | `node-h2` | 51694.28 | 463us | 2.30ms |
+| 1 | `node-h2-m1` | 36094.57 | 68us | 416us |
+| 1 | `hyper-h2` | 285046.46 | 87us | 159us |
+| 1 | `hyper-h2-m1` | 122583.57 | 24us | 47us |
+| 2 | `h1-serve` | 9824.68 | 405us | 471us |
+| 2 | `node-h1` | 51966.68 | 48us | 244us |
+| 2 | `h1-shared` | 22542.68 | 177us | 200us |
+| 2 | `hyper-h1` | 145511.69 | 25us | 47us |
+| 2 | `h1-dispatched-1` | 10010.63 | 399us | 451us |
+| 2 | `h1-dispatched-n` | 9227.91 | 330us | 634us |
+| 2 | `h1-dispatched-mailbox` | 8233.48 | 484us | 564us |
+| 2 | `h2-serve` | 5876.16 | 5.42ms | 6.38ms |
+| 2 | `h2-serve-m1` | 6343.98 | 630us | 713us |
+| 2 | `h2-serve-4` | 3528.10 | 7.54ms | 13.89ms |
+| 2 | `h2-inline` | 8696.91 | 3.69ms | 4.02ms |
+| 2 | `h2-inline-m1` | 7837.25 | 508us | 614us |
+| 2 | `node-h2` | 52635.18 | 452us | 2.32ms |
+| 2 | `node-h2-m1` | 33561.89 | 79us | 390us |
+| 2 | `hyper-h2` | 293849.73 | 84us | 156us |
+| 2 | `hyper-h2-m1` | 114420.40 | 26us | 48us |
+| 3 | `h1-serve` | 10155.57 | 395us | 439us |
+| 3 | `node-h1` | 49294.59 | 56us | 264us |
+| 3 | `h1-shared` | 22203.67 | 179us | 201us |
+| 3 | `hyper-h1` | 140922.48 | 26us | 50us |
+| 3 | `h1-dispatched-1` | 9874.61 | 404us | 453us |
+| 3 | `h1-dispatched-n` | 13791.71 | 285us | 373us |
+| 3 | `h1-dispatched-mailbox` | 8618.78 | 467us | 529us |
+| 3 | `h2-serve` | 5679.67 | 5.55ms | 7.11ms |
+| 3 | `h2-serve-m1` | 6168.19 | 639us | 754us |
+| 3 | `h2-serve-4` | 4565.30 | 6.85ms | 9.23ms |
+| 3 | `h2-inline` | 8850.53 | 3.59ms | 4.18ms |
+| 3 | `h2-inline-m1` | 7841.46 | 507us | 633us |
+| 3 | `node-h2` | 52838.20 | 420us | 2.50ms |
+| 3 | `node-h2-m1` | 36828.34 | 68us | 379us |
+| 3 | `hyper-h2` | 288176.13 | 85us | 165us |
+| 3 | `hyper-h2-m1` | 117005.59 | 25us | 48us |
+
+On the product question recorded on issue #107 — whether a trivial h2 handler pays a mailbox hop —
+the inline selection's row sits beside `h2-serve`'s on this machine. `h2-inline` runs
+`serveH2` with `H2Options.dispatch := .inline`, where no per-stream mailbox channel is created,
+no per-stream worker computation is spawned, and no `H2WorkItem` is offered; the connection's owner
+lane runs the handler computation. `h2-serve` runs the same route with the default `.mailbox`
+dispatch, offering each stream's `H2WorkItem` to a per-stream bounded mailbox received by a
+per-stream worker. Handshake, pure-core feeding, event channel, blocking pool, and response framing
+are shared; the dispatch selection is the difference. On this machine the inline selection is
+faster than the per-stream mailbox in both the `-m 8` and matched `-m 1` pairs: at `-p h2c -m 8`,
+`h2-inline` median 8696.91 req/s (8583.69–8850.53) against `h2-serve` median 5679.67 req/s
+(5650.63–5876.16); at `-p h2c -m 1 -c 4`, `h2-inline-m1` median 7837.25 req/s (7612.54–7841.46)
+against `h2-serve-m1` median 6168.19 req/s (5760.29–6343.98).
 
 ### Outbound dispatcher
 
@@ -319,7 +425,7 @@ IPv4 route to the forge; the Lean toolchain was provided from a copied store clo
 `LEAN_CC` was exported as the dev shell's `gcc` wrapper before building, because the bundled
 clang links a generic `/lib64` interpreter the image cannot start.
 
-- Serving matrix (defaults: 3 rounds, 10000 requests, all 9 arms, warmup on `h1-serve`):
+- Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-serve`):
 
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh
