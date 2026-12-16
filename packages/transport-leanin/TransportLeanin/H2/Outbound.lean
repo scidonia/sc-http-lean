@@ -152,8 +152,10 @@
   peer completes its response side; `await` then reports the assembled response and the delivery
   queue ends. Acceptance returns `.ok ()`, a full mailbox returns `StreamFailure.refused` and a
   closed mailbox `StreamFailure.connectionLost`, mirroring the caller-signalled stream commands.
-  For a bodyless or buffered request the outgoing side is already fully sent, so `complete`
-  returns `.ok ()` as a benign no-op without a mailbox round-trip. `complete` is idempotent: a
+  For a bodyless or buffered request the whole request side is already submitted to the core (a
+  buffered body is framed as credit allows), so `complete` returns `.ok ()` as a benign no-op
+  without a mailbox round-trip and offers nothing; the wire-visible END_STREAM, when the body
+  has one, comes from the core's own framing discipline. `complete` is idempotent: a
   second call on an already-completed or retired subscription returns `.ok ()` and offers nothing,
   and signaling a stream whose binding is gone does not error. The invalid arm is peer-initiated
   and maps through the existing typed vocabulary: a peer reset or protocol refusal retires the
@@ -1642,10 +1644,13 @@ offers the core's `bodyEnd` command through the bounded mailbox, ending the requ
 the core's END_STREAM stream lifecycle; the stream retires when the peer completes its response
 side, `await` reports the assembled response and the delivery queue ends. Acceptance returns
 `.ok ()`, a full mailbox returns `StreamFailure.refused` and a closed mailbox
-`StreamFailure.connectionLost`, mirroring `StreamHandle.cancel`. A bodyless or buffered request
-already sent its outgoing side, so `complete` returns `.ok ()` without a mailbox round-trip.
-Calling `complete` again on an already-completed or retired subscription returns `.ok ()` and
-offers nothing, and signaling a stream whose binding is gone does not error. -/
+`StreamFailure.connectionLost`, mirroring `StreamHandle.cancel`. For a bodyless or buffered
+request the whole request side is already submitted to the core (a buffered body is framed as
+credit allows), so `complete` returns `.ok ()` as a benign no-op that offers nothing and without
+a mailbox round-trip; the wire-visible END_STREAM, when the body has one, comes from the core's
+own framing discipline. Calling `complete` again on an already-completed or retired subscription
+returns `.ok ()` and offers nothing, and signaling a stream whose binding is gone does not
+error. -/
 def complete (handle : SubscriptionHandle) : IO (Except StreamFailure Unit) := do
   let impl := toImpl handle
   match ← impl.core.findGate? impl.handleId with

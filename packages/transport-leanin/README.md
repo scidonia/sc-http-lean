@@ -65,12 +65,13 @@ outcomes. `SubscriptionHandle.complete` is the orderly close: for a subscription
 streamed `Request.bodySource` it finishes the body gate so the body worker stops pulling and ends
 the request side through the core's END_STREAM lifecycle, retiring when the peer completes its
 response side so `await` reports the assembled response and the delivery queue ends; for a
-bodyless or buffered request the outgoing side is already fully sent, so `complete` is a benign
-`.ok ()` no-op; and `complete` is idempotent, returning `.ok ()` on an already-completed or
-retired subscription. The invalid arm is peer-initiated: a peer reset or protocol refusal retires
-the subscription typed `StreamFailure.transport` carrying the route's rendered refusal detail,
-connection loss retires it typed `StreamFailure.connectionLost`, and a caller `cancel` or
-`deadline` retires only its own stream with its typed outcome while siblings complete. The route's
+bodyless or buffered request the whole request side is already submitted to the core (a buffered
+body is framed under credit), so `complete` is a benign `.ok ()` no-op without a mailbox
+round-trip; and `complete` is idempotent, returning `.ok ()` on an already-completed or retired
+subscription. A peer reset or protocol refusal retires the subscription typed
+`StreamFailure.transport` carrying the route's rendered refusal detail, and connection loss
+retires it typed `StreamFailure.connectionLost`; a caller `cancel` or `deadline` retires only its
+own stream with its typed outcome while siblings complete. The route's
 behavior is pinned by ten contracts under `check/` — the
 session contract (`transport-leanin-h2-outbound-session-contract`: an owner-thread connect and
 bodyless stream end to end, an off-owner connect refusal, and a non-owner thread opening a stream
@@ -110,8 +111,10 @@ inside its callback leaves the lane publishing, so a sibling subscription delive
 payloads and awaits its own 200 response while the gate holds, and the parked consumer drains its
 queued payloads in wire order after release while the peer validates the wire), and the
 profile-close contract (`transport-leanin-h2-outbound-profile-close-contract`: a streamed-body
-subscription's `complete` ends its request side with END_STREAM on the wire only after the peer's
-required interleave while a second `complete` and a bodyless request's `complete` return `.ok ()`,
+subscription's `complete` ends its request side with an empty DATA frame carrying END_STREAM on
+the wire after the already-sent `req-alpha` piece, the peer serves its responses only after that
+END_STREAM and every delivery arrives after `complete` returned, while a second `complete` and a
+bodyless request's `complete` return `.ok ()`,
 a peer reset carrying INTERNAL_ERROR (2) fails that subscription typed `StreamFailure.transport`
 with the rendered `ProtocolError.reset 2` detail, connection loss fails both subscriptions typed
 `StreamFailure.connectionLost` matching `Session.close`'s `Error.receiveFailed` detail, and a

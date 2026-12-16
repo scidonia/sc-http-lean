@@ -474,7 +474,8 @@ Run every command through the flake from the repository root.
   lane-release, connection-loss, reset-scoping, stream-signals, duplex and profile contracts a
   package-local peer; the peers bind only `127.0.0.1`,
   and the peer's path is handed to the executable through `TRANSPORT_LEANIN_PEER` or its first
-  argument. The `h2-carrier` contract pins one request over the owner-lane carrier bridge, the
+  argument (the profile-close contract takes its three peer paths as positional arguments). The
+  `h2-carrier` contract pins one request over the owner-lane carrier bridge, the
   `h2-session` contract pins `h2Pool` → `Pool.toTransport` → `Session.openStream` end to end, the
   `h2-two-streams` contract pins two concurrent session streams with the nghttp2 peer's own
   stream-identifier assertion (peer compiled with the flags `pkg-config --cflags --libs libnghttp2`
@@ -518,10 +519,12 @@ Run every command through the flake from the repository root.
   parked consumer draining its queued payloads in wire order after release while the package-local
   profile peer `check/H2OutboundProfilePeer.c` (compiled with `-pthread` and no TLS library)
   validates the wire, and the `h2-outbound-profile-close` contract pins a streamed-body
-  subscription's `complete` ending the request side with END_STREAM on the wire only after the
-  peer's required interleave while a second `complete` and a bodyless request's `complete` return
-  `.ok ()`, a peer RST_STREAM carrying INTERNAL_ERROR (2) failing a subscription typed
-  `StreamFailure.transport` with the rendered `ProtocolError.reset 2` detail while its sibling
+  subscription's `complete` ending the request side with an empty DATA frame carrying END_STREAM
+  on the wire after the already-sent `req-alpha` piece, the peer serving its responses only after
+  that END_STREAM and every delivery arriving after `complete` returned, while a second `complete`
+  and a bodyless request's `complete` return `.ok ()`, a peer RST_STREAM carrying INTERNAL_ERROR
+  (2) failing a subscription typed `StreamFailure.transport` with the rendered
+  `ProtocolError.reset 2` detail while its sibling
   completes, connection loss failing both subscriptions typed `StreamFailure.connectionLost`
   matching `Session.close`'s `Error.receiveFailed` detail, and a caller cancel retiring only its
   own stream with one RST_STREAM carrying the CANCEL code (8) and typed `StreamFailure.cancelled`
@@ -583,6 +586,15 @@ Run every command through the flake from the repository root.
     done'
   ```
 
+- `transport-leanin` opacity contract. Pins each public handle's generated eliminator as
+  unreachable from outside the package — `Connection`, `Stream`, `Takeover`, `Exchange`, and the
+  outbound dispatcher's `Session`, `StreamHandle`, `DuplexHandle`, and `SubscriptionHandle` —
+  with the public `Config` recursor control compiled beside each absence probe to establish the
+  environment the probe was compiled in; the documented public observations must still
+  elaborate.
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && bash check/contracts/verify-connection-opaque.sh'
+  ```
 - `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn
   fixtures directory; no public network. Its LeanIn deadline case is the third real-clock
   case (a 100 ms deadline under a 10 s outer ceiling), and the stop path is tested
