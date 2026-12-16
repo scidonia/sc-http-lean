@@ -29,7 +29,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | --- | --- | --- |
 | root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
-| `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session, outbound dispatcher, and subscription streams over one long-lived connection |
+| `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session, outbound dispatcher and redirect-following route, and subscription streams over one long-lived connection |
 | `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`, dispatched `serveDispatched`, caller-owned `serveShared` taking its address, `count?` bound, and `announce` callback; listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 route `serveH2` |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
@@ -156,8 +156,16 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   `StreamFailure.connectionLost`. The seam is keyed on the dispatcher's stream binding and carries
   no GraphQL protocol semantics — no messages, no subscribe/next/complete protocol verbs, no
   operation types, and no wire-level operation id — so the GraphQL profile layer belongs upstream
-  of this package as a future consumer of the seam. The route's behavior is pinned by the ten
-  outbound contracts registered in `AGENTS.md`, and the
+  of this package as a future consumer of the seam. Beside the stream handles, the exchange-shaped
+  `Outbound.connectRedirecting` route follows redirects over cleartext h2c with the h/1.1
+  semantics: same-origin hops open new streams on the same session, cross-origin hops open new
+  sessions per the origin rules with credentials stripped and a fresh resolution through
+  `Config.resolver`, each hop's method and body follow the shared redirect policy (including the
+  blocked rule for an already-started body source), a hop cap returns the last redirect as-is,
+  unrepresentable `Location` values report typed `RedirectFailure.unsupportedLocation`, and the
+  additive `onTrace` callback reports `RedirectTrace` events in h/1.1 order; early responses
+  surface through `StreamHandle.await` with the body gate finished. The route's behavior is pinned
+  by the eleven outbound contracts registered in `AGENTS.md`, and the
   [package README](packages/transport-leanin/README.md) documents the detailed route inventory.
 
 ### WebSocket clients
@@ -317,8 +325,10 @@ and event surfaces.
 ## Scope and limitations
 
 - The client adapters speak HTTP/1.1 over their exchange routes; the `transport-leanin` session and
-  outbound dispatcher also open HTTP/2 streams over one pinned connection. The server's routes speak
-  HTTP/1.1 and its `serveH2` route serves h2c HTTP/2. gRPC is not implemented.
+  outbound dispatcher also open HTTP/2 streams over one pinned connection, and the outbound
+  dispatcher's redirect route follows redirect chains over cleartext h2c sessions (opening a new
+  session across origins; TLS and retry integration are not part of that route). The server's
+  routes speak HTTP/1.1 and its `serveH2` route serves h2c HTTP/2. gRPC is not implemented.
 - Proxy `CONNECT`, cookie jars and S3 request signing are out of scope.
 - The library does not negotiate content coding: it does not send `Accept-Encoding` or select a
   coding automatically. A caller that advertises gzip can decode a complete response body through
