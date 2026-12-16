@@ -829,8 +829,9 @@ not checks.
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
   ```
-- Serving matrix shape: asserts the matrix driver executes all nine arms (ours and the anchors)
-  in alternating rounds with keyed summaries, version metadata, and raw files:
+- Serving matrix shape: asserts the matrix driver executes all sixteen arms (ours and the anchors,
+  including the matched `-m 1` h2 arms) in alternating rounds with keyed summaries, version
+  metadata, and raw files:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
   ```
