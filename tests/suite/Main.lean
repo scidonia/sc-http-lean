@@ -28,6 +28,7 @@ import H2Cases
 import PoolCases
 import PoolPeer
 import WebSocketCases
+import TracePair
 import TransportStd.Pool
 import TransportLeanin.Pool
 
@@ -536,6 +537,7 @@ def runAll : IO Bool := do
     ok := (← SuitePool.w3NoReuseCase) && ok
     ok := (← SuiteWebSocket.run executor) && ok
     ok := (← SuiteH2.run) && ok
+    ok := (← TracePair.run) && ok
     pure ok) #[
     ("fixture peer", peer.stop),
     ("LeanIn runtime", LeanIn.Runtime.Io.stop)]
@@ -671,6 +673,9 @@ def main (args : List String) : IO UInt32 :=
   | ["--pool-stream-std-case"] => SuiteMain.runPoolStreamStdCase
   | ["--pool-stream-gap-case"] => SuiteMain.runPoolStreamGapCase
   | ["--run-fresh-closed"] => SuiteMain.runFreshClosedCase
+  | ["--trace-pair-case"] => do
+    let ok ← TracePair.run
+    pure (if ok then 0 else 1)
   | _ => do
     try
       let ok ← SuiteMain.runAll

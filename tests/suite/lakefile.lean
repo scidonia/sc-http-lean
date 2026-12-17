@@ -43,7 +43,7 @@ the root imports are registered here as a library; without this the executable c
 lean_lib «http-suite-modules» where
   srcDir := "."
   roots := #[`SuiteReport, `Peer, `EngineCases, `StdCases, `LeaninCases,
-    `H2Cases, `PoolPeer, `PoolCases, `WebSocketCases]
+    `H2Cases, `PoolPeer, `PoolCases, `WebSocketCases, `TracePair]
 
 /-- The suite executable. `-luv` is LeanIn's libuv shim; `-lssl -lcrypto` are the OpenSSL
 libraries the shared TLS bridge wraps. The suite compiles and starts its C fixture peer itself,
@@ -55,6 +55,13 @@ lean_exe «http-suite» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 lean_exe «http-session-check» where
   root := `SessionCheck
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The focused M1 shape-oracle contract: the dispatcher lane-park pairing control, the divergent
+rejection, the non-triviality witness rejection, and the pairing theorem's axiom report. -/
+lean_exe «http-tracepair-contract» where
+  root := `TracePairContract
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
