@@ -873,7 +873,7 @@ def client (gate : EventGate)
       LeanIn.Task.EAsync IO.Error Unit)
     readResponse sse first (fun read => read.ended))
   let startedOk ← try
-      let _ ← (LeanIn.Runtime.awaitPromiseE clientHooks started :
+      let _ ← (LeanIn.Runtime.Leaf.awaitPromiseE clientHooks started :
         LeanIn.Task.EAsync IO.Error Unit)
       liftCheck do
         reportPass "C4: the next SSE read task started its socket read"
