@@ -42,18 +42,33 @@ structure Socket where
 
 namespace Socket
 
-/-- Lift a `BaseIO` action into the view's error channel. -/
+/-- Lift a `BaseIO` action into the view's error channel.
+
+Mapping note: the lift is the library `EAsync.ofAsync (Async.ofIO (BaseIO.toIO action))` form; it
+steps the action in the caller's `Task.Ctx` verbatim and wraps its result in the channel's `ok`,
+with no `awaitOp` context synthesized, so the step's cancellation token and routes stay the
+caller's own. An `IO.Error` thrown by the action propagates out of the step as before, not into the
+`StreamError` channel. -/
 private def liftBase {α : Type} (action : BaseIO α) :
     LeanIn.Task.EAsync StreamError α :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (BaseIO.toIO action))
 
 /-- Thread one message-level computation onto the view's `StreamError` channel, mapping a failure
-through `Error.toStreamError` and leaving a value untouched. -/
+through `Error.toStreamError` and leaving a value untouched.
+
+Mapping note: the hand-written CPS constructor
+`⟨fun k ctx => action.step (fun result ctx' => k (match result with ...) ctx') ctx⟩` is replaced
+by the library's `EAsync.ofAsync` lift and a do-block that maps the inner result: `ofAsync action`
+steps the message-level action in the caller's `Task.Ctx` verbatim and wraps the `Except Error α`
+as the outer value, and the match maps a `.error error` through `Error.toStreamError`. The library
+lift is used rather than a machine `awaitOp` because the action may reach owner-bound carrier
+operations (`PinnedClient` steps compare the step's owner capability and identity) and `awaitOp`
+synthesizes an ownerless context. -/
 private def mapError {α : Type} (action : EA α) :
-    LeanIn.Task.EAsync StreamError α :=
-  ⟨fun k ctx => action.step (fun result ctx' => k (match result with
-    | .ok value => .ok value
-    | .error error => .error (Error.toStreamError error)) ctx') ctx⟩
+    LeanIn.Task.EAsync StreamError α := do
+  match ← LeanIn.Task.EAsync.ofAsync action with
+  | .ok value => pure value
+  | .error error => throw (Error.toStreamError error)
 
 /-- The largest payload one complete binary data message carries through this view. A write larger
 than this is split across several complete data messages in order, because peers and intermediaries

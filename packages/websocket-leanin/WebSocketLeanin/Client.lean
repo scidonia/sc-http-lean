@@ -96,14 +96,30 @@ structure Client where
 
 /-! ## Small lifts and state transitions -/
 
+/-- Lift an `IO` action into this client's error channel.
+
+Mapping note: the lift is the library `EAsync.ofAsync (Async.ofIO action)` form; it steps the `IO`
+action in the caller's `Task.Ctx` verbatim and wraps its result in the channel's `ok`, with no
+`awaitOp` context synthesized, so the step's cancellation token and routes stay the caller's own. An
+`IO.Error` thrown by the action propagates out of the step as before, not into the typed `Error`
+channel. -/
 private def liftIO {α : Type} (action : IO α) : EA α :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
 
-/-- Run one carrier operation and keep its own typed constructor below `.transport`. -/
-private def liftTransport {α : Type} (action : TransportLeanin.EA α) : EA α :=
-  ⟨fun k ctx => action.step (fun result ctx' => k (match result with
-    | .ok value => .ok value
-    | .error cause => .error (.transport cause)) ctx') ctx⟩
+/-- Run one carrier operation and keep its own typed constructor below `.transport`.
+
+Mapping note: the hand-written CPS constructor
+`⟨fun k ctx => action.step (fun result ctx' => k (match result with ...) ctx') ctx⟩` is replaced
+by the library's `EAsync.ofAsync` lift and a do-block that maps the inner result: `ofAsync action`
+steps the carrier action in the caller's `Task.Ctx` verbatim and wraps the
+`Except TransportLeanin.Error α` as the outer value, and the match maps a `.error cause` onto
+`.error (.transport cause)`. The library lift is used rather than a machine `awaitOp` because the
+carrier operations may be owner-bound (`PinnedClient` steps compare the step's owner capability
+and identity) and `awaitOp` synthesizes an ownerless context. -/
+private def liftTransport {α : Type} (action : TransportLeanin.EA α) : EA α := do
+  match ← LeanIn.Task.EAsync.ofAsync action with
+  | .ok value => pure value
+  | .error cause => throw (.transport cause)
 
 private def readState (client : Client) : IO State := client.state.atomically do
   return (← get)

@@ -263,3 +263,13 @@ lean_exe «transport-leanin-send-admission-contract» where
   root := `SendAdmissionContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned shared-pool raw-`IO.Error` rethrow behavior contract: through the public
+`sharedPooledPool` entry, a caller-supplied resolver program throws a raw `IO.Error` and the
+caller observes that exact error rethrown unchanged on its own channel. Its root module
+arrives with the check source, and the executable links the same system libraries as
+`transport-leanin-check`. -/
+lean_exe «transport-leanin-pool-wait-contract» where
+  root := `PoolWaitContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

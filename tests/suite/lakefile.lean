@@ -83,6 +83,24 @@ lean_exe «http-sendtrace-contract» where
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The focused shared-pool real-execution trace contract: the injected resolver program's
+callbacks and the public `sharedPooledPool` entry produce live value-returning and raw-error
+crossing traces, paired by the M1 shape oracle against the frozen base-execution reference
+traces, with a constructed divergent control rejected. -/
+lean_exe «http-pooltrace-contract» where
+  root := `PoolTraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The focused WebSocket error-mapping real-execution trace contract: one scripted-carrier
+session produces a live successful-receive and mapped-transport-failure crossing trace, paired
+by the M1 shape oracle against the frozen base-execution reference trace, with a constructed
+divergent control rejected. -/
+lean_exe «http-wstrace-contract» where
+  root := `WsTraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The focused HTTP/2 check: every H2 case, the one-shot and multiplexer loopback rows included,
 plus the verified TLS route cases, without the rest of the suite. -/
 lean_exe «http-h2-check» where
