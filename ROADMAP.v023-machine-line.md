@@ -677,6 +677,11 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
   and the pins; declares `DISPATCH-LOOP`.
 - **W2 — Defunctionalization (Assurance).** The held pass, now with the M1 oracle: 12 files plus
   the fixture driver, shape-paired per surface, purity gate re-verified. Declares `CPS-SEAMS`.
+  Scope deviation (conductor-approved): interim CPS retention at `recvEvent`/`sendEventPinned`
+  because the machine composition exposed leanin#217's pinned-connection waiter misdelivery;
+  the flip condition is leanin#217 in a pin bump (W5). The bench pair caught that regression
+  (`h2-serve` multi-carrier hang) and the instrument was folded in (stage analyzer, dormant by
+  default).
 - **W3 — Connect ownership (Assurance).** #97/#87 revived on migrated surfaces; the shelved
   branch is the design record. Consumes the dispatcher and the migrated seams.
 - **W4 — Drain adoption (Standard).** #89's combinator move, typed outcomes preserved. Consumes
