@@ -115,9 +115,11 @@ producer may wait indefinitely between pieces — a kept-open event stream is th
 its `openReader` and every `next` pull run on a pool thread and the carrier that would otherwise be
 parked inside the producer stays free for the next connection. Several unknown-length streams may
 be waiting on their producers at the same time, so the width is more than one: one blocked provider
-must not hold up another streaming body. The pool is the route's, created with the route and shut
-down after the group call finishes; `shutdownAndWait` waits for every pool worker to exit and drain
-its queue, so a job that never returns makes this wait unbounded. The three pinned routes (`serve`,
+must not hold up another streaming body. The pool is the route's, created with the route;
+`serve` and `serveUpgrade` shut it down after the group call returns, and `serveDispatched` closes
+it in its teardown report's `closeBlockingPool` step; `shutdownAndWait` waits for every pool
+worker to exit and drain its queue, so a job that never returns makes this wait unbounded. The
+three pinned routes (`serve`,
 `serveUpgrade`, and `serveDispatched`) send every response body source's IO work through the pool
 whatever its framing — the mailbox selection sends response-source work through the pool the same
 way — so no producer's blocking IO parks its connection's owner lane. -/
@@ -2505,14 +2507,23 @@ Every dispatched request holds one ticket in the route handler drain from admiss
 response write or no-response close decision. Teardown is claimed first-wins by the optional
 `options.stop?` token, an actual inline handler failure, or natural group return; the route then
 stops accepting handlers, closes the handler drain under `options.teardown` (`.settle` waits
-every ticket without cancelling), shuts the mailbox down when the selection is `.mailbox`, shuts
-the blocking pool down and waits for it, and observes the group's own connection drain at group
-return. `options.stop?` stops route admission and handlers, not LeanIn's listener: a connection
+every ticket without cancelling, `.abort` requests cancellation once, and `.cancelAfter` cancels
+at the caller-supplied `Clock`'s deadline without reading a live clock), shuts the mailbox down
+when the selection is `.mailbox`, shuts the blocking pool down and waits for it, and observes the
+group's own connection drain at group return. The returned `DispatchReport` carries the terminal
+`CloseOutcome`, one `StepRecord` per teardown step in fixed order, the group and handler drain
+reports, first-wins handler outcome counts, generated refused-connection count, and `mailbox?` —
+the `MailboxCloseReport` for a clean `.mailbox` close, `none` for inline or a failed
+`closeMailboxes` step. A per-request `cancel?` token is fired with `Task.Cancel.cancel` for a
+running handler, and a running mailbox handler's task is also cancelled with `Task.Task.cancel`.
+`options.stop?` stops route admission and handlers, not LeanIn's listener: a connection
 LeanIn accepts after stop is closed at the route boundary with zero request bytes read and zero
 response bytes written, counted in `refusedConnections`, and a request read on an accepted
-keep-alive connection after stop is refused with zero response bytes. Handlers that ignore
-cancellation keep their ticket unsettled and close waits for it; a blocking-pool response-body
-producer that never returns keeps its response write and the pool wait open.
+keep-alive connection after stop is refused with zero response bytes, counted in
+`handlerOutcomes.refused`. Handlers that ignore cancellation keep their ticket unsettled and
+close waits for it; an idle keep-alive connection parked in a request read is not interrupted;
+and a blocking-pool response-body producer that never returns keeps its response write and the
+pool wait open.
 
 `options.admission?` bounds the connections currently being served on both selection branches:
 `some n` refuses a connection accepted while `n` connections are already being served — the
