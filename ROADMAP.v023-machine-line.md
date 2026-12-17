@@ -926,6 +926,15 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
   W2 retained with flip condition leanin#205 (H2/Server/Exchange) move onto the v0.21.0 compiled
   bracket/finalizer/spawn composition. Follows W5, W4 and W8 (same files).
 
+**W9 disposition (accepted partial, 2026-12-17):** LeanIn v0.21.0's #205 ships compiled
+`finally`/`finallyWith`/`Process.reapMachine` but no spawn-shell API, no item guard over raw
+throws, and no machine-awaitable plain pinned receive. Eight of the eleven shells flipped (H2
+`pumpBody`, `deliverResponse`, `streamWorker`; Server `serveShared`, `mailboxJobWithState`;
+Exchange `wakeOn`, `startStopWatcher`, `spawnSendStep`); three stayed on the keep-list with
+accurate notes and their blockers: H2 `readerLoop` + `serveConnection` (awaitable plain pinned
+receive, leanin#224, and #119) and Exchange `settleAsData` (item guard over raw throws,
+leanin#223). #117 stays open for those three sites.
+
 The width-one chain W1 → W2 → {W5} → {W3, W4, W6, W7, W8} → W9 is intentional: W1 is forced and
 reshapes the surface W2 migrates; W5 moves the pins and flips the two retained awaits so the
 followers build on the bumped, machine-line tree; the followers share migrated surfaces and
