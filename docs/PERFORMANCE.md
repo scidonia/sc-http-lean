@@ -85,6 +85,28 @@ What is measured, and what every row carries in common:
   across every arm: all seven bench-serving modes and both anchors on both protocols.
   `bench/contracts/anchor-servers.sh` compares each anchor's served body digest against the
   bench-serving reference digest.
+- **Carrier snapshot rows (diagnostic, never asserted).** `bench-serving`, `bench-dispatcher`,
+  and `run-serving-matrix.sh` read `Executor.carrierSnapshot`/`Executor.carrierSnapshots` from the
+  plain-executor snapshot API (LeanIn `v0.21.0`, upstream #212) per carrier alongside the
+  headline figures: `bench-serving` prints `serve-carrier` rows, `bench-dispatcher` prints
+  `dispatcher-carrier` rows, and `run-serving-matrix.sh` forwards the server's rows beside each
+  measured Lean arm's `matrix` row as `matrix-carrier` rows. Each row carries `carrier`,
+  `worker_index`, `park_count`, `unpark_count`, `queue_depth`, and `pinned_depth`, bound by
+  `mode`, `arm`, `pass`, and `round` as the row class requires, and states `metered=true|false`
+  and its cadence. Snapshot reads are read-only and taken from the executor, every field an
+  independent approximate read at snapshot time — two atomic boundary counts, the pool in-flight
+  depth under its lock, and the pinned-lane atomic depth — not one atomic view; no clock is read,
+  and the snapshot is available on plain and metered executors alike, where on a metered run it
+  leaves the metered `Metrics.carriers` counters untouched. Rows are emitted on plain and metered
+  runs and are never confined to a metered-only run; they are diagnostic corroboration of CPU
+  burn versus parked waiting per carrier, never headline throughput, and their values are never
+  asserted. `bench-serving` reads them after the route returns and before the executor stops
+  (`cadence=after-route-return-before-executor-stop`); `bench-dispatcher` reads them after each
+  pass returns and before the executor stops, including the discard warmup baseline pass 0
+  (`cadence=after-pass-before-executor-stop`), with each measured pass's carrier row printed
+  immediately before its `dispatcher <arm> <pass>` summary line; `run-serving-matrix.sh` prints
+  each measured Lean arm's `matrix-carrier` rows immediately after that arm's `matrix` row, and
+  anchors and warmup rounds emit none.
 
 ## Reference instance
 
