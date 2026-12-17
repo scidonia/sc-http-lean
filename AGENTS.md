@@ -527,14 +527,15 @@ Run every command through the flake from the repository root.
   necessarily offline. The check executable runs under a 60-second process-group timeout because a
   stalled peer/alert readiness or case must not hang the check; compiler and build steps are un-timed.
   A check of the owner-lane `pooledCarrier`/`pooledPool` route must create its loop with
-  `Runtime.withCarrierLoop` on the calling thread, issue every carrier operation through
-  `Runtime.runOn` against that loop, and keep the pool and carriers inside the continuation. A
-  `sharedPooledPool` check may use either supported caller shape: the supplied-loop owner
-  (`sharedPooledPool` dispatches an owner caller on the owner lane through the owner-TID check and
-  `Runtime.runOn`) or a loopless non-carrier caller (dispatched to a worker), keeping worker 0 and
-  its owner loop actively driven until calls finish; a caller owning a *different* loop is refused,
-  and LeanIn carrier-task callers are avoided; the wrapper starts no driver. Finish calls and close
-  carriers on the owner lane before loop/executor shutdown.
+  `Runtime.withCarrierLoop` on the calling thread, call every pool operation from that owner thread
+  inside the continuation, and keep the pool and carriers inside the continuation; the pool submits
+  each operation's root on worker 0's pinned lane and `Runtime.runOn` drives worker 0 and the loop
+  only for the wait. A `sharedPooledPool` check may use either supported caller shape: the
+  supplied-loop owner (`sharedPooledPool` dispatches an owner caller on the owner lane through the
+  owner-TID check and `Runtime.runOn`) or a loopless non-carrier caller (dispatched to a worker),
+  keeping worker 0 and its owner loop actively driven until calls finish; a caller owning a
+  *different* loop is refused, and LeanIn carrier-task callers are avoided; the wrapper starts no
+  driver. Finish calls and close carriers on the owner lane before loop/executor shutdown.
   ```bash
   artifacts=$(mktemp -d /tmp/transport-leanin-check.XXXXXX)
   trap 'rm -rf "$artifacts"' EXIT
@@ -746,6 +747,54 @@ Run every command through the flake from the repository root.
     trap "rm -rf \"$artifacts\"" EXIT &&
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/H2OutboundRedirectPeer.c &&
     TRANSPORT_LEANIN_PEER="$artifacts/peer" timeout --kill-after=1s 60s lake exe transport-leanin-connect-redirect-contract'
+  ```
+- `transport-leanin` connect-placement standalone contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after `lake build
+  TransportLeanin`; its peer is the tracked `fixtures/h2/h2-peer.c` compiled with `-pthread` and the
+  TLS libraries into a temporary directory. A lane-1 task on a three-carrier executor, with lane
+  0's carrier thread held from the B-open wait through `Session.close` and lane 2 held across both
+  stream outcomes, gets `.ok session` homed on lane 1, streams A and B complete with their own
+  responses (200/`first-body` and 201/`second`, version major 2), and `Session.close` returns
+  `none`.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build TransportLeanin &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-connect-placement.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
+    timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectPlacementContract.lean "$artifacts/h2-peer"'
+  ```
+- `transport-leanin` connect-wake-key standalone contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after `lake build
+  TransportLeanin`; its peer is the tracked `fixtures/h2/h2-peer.c` compiled with `-pthread` and the
+  TLS libraries into a temporary directory. It drives the same public route with the tracked
+  `fixtures/h2/h2-peer.c` and the same lane-0 and lane-2 holds, pinning that the command wake and
+  completion pushes reach owner lane 1.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build TransportLeanin &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-connect-wake-key.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
+    timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectWakeKeyContract.lean "$artifacts/h2-peer"'
+  ```
+- `transport-leanin` owner-affinity-pool standalone contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after `lake build
+  TransportLeanin`; its peer is the tracked `peer/peer.c` compiled into a temporary directory and
+  started in mode `reuse-distinct-response`. It pins the owner-affinity `pooledPool` route: two
+  path-distinct requests `/caller-a` and `/caller-b` return `first` and `other` on one reused
+  carrier under a live competing carrier 1 and worker-0 pump controls, with the carrier-1 gate task
+  held and the sweep reporting no close failure.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build TransportLeanin &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-owner-affinity-pool.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -o "$artifacts/peer" peer/peer.c -lssl -lcrypto &&
+    timeout --kill-after=1s 30s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/OwnerAffinityContract.lean "$artifacts/peer"'
   ```
 - `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn
   fixtures directory; no public network. Its LeanIn deadline case is the third real-clock

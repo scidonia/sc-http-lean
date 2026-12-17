@@ -30,9 +30,18 @@ DATA frames the peer validates against every granted credit row). The route spea
 Beside that pool route, the module carries the outbound HTTP/2 dispatcher route: one session opens
 streams over a single long-lived pinned connection through `TransportLeanin.H2.Outbound` —
 `Outbound.connect`, `Session.openStream` from any thread, `StreamHandle.await`, and `Session.close`.
-`Outbound.connect` is issued on the carrier loop's owning thread inside `Runtime.withCarrierLoop`;
-the connect body runs the h2c handshake and then the dispatcher lane on that lane, where the lane
-performs the HTTP/2 protocol work. `Session.openStream` is callable from any thread, offers the
+`Outbound.connect` accepts two placements. Called on the carrier loop's owning thread inside
+`Runtime.withCarrierLoop`, it issues the connect on worker 0's lane and returns after the h2c
+handshake completes, with the connect body running the handshake and then the dispatcher lane
+there; the lane performs the HTTP/2 protocol work. Called from a task on any driven lane k of the
+same executor, it issues the connect on lane k, homes the session there, and returns once the root
+task is accepted, before the handshake; the handshake outcome then surfaces through the session's
+typed surfaces: the `Session.close` note, typed `openStream` refusals, and per-handle failures.
+Any other caller returns typed `.connectFailed`. The session's wake and completion push is keyed to
+its owner lane (worker 0 or lane k), not to a literal worker 0. A task mid-step on lane k must not
+synchronously await a result that only lane k's progress can produce; the loop-owning thread
+drives and awaits through `Runtime.runOn` while the carrier drives lane k, and off-lane threads use
+condvar waits. `Session.openStream` is callable from any thread, offers the
 stream command to the lane non-blockingly, and returns a per-stream handle; `StreamHandle.await`
 reports that stream's assembled response or a typed `StreamFailure` (`connectionLost`, `transport`,
 `refused`, `cancelled`, or `deadline`), and `Session.close` ends the session. A peer `RST_STREAM`
@@ -56,8 +65,10 @@ the octets already written to the wire, and withheld body work resumes on a `WIN
 SETTINGS credit wake.
 
 The module also exposes the exchange-shaped redirect-following route
-`Outbound.connectRedirecting`, cleartext h2c prior-knowledge like `Outbound.connect` and issued on
-the carrier loop's owning thread inside `Runtime.withCarrierLoop`; it owns every session it opens
+`Outbound.connectRedirecting`, cleartext h2c prior-knowledge like `Outbound.connect`. It remains
+owner-thread-only on worker 0's lane, issued on the carrier loop's owning thread inside
+`Runtime.withCarrierLoop`, because its synchronous stream awaits cannot run from a mid-step driven
+lane; it owns every session it opens
 and closes them all before returning the final `Response` or a typed `RedirectFailure` (`stream` or
 `unsupportedLocation`). Each followable redirect's `Location` is resolved as an RFC 3986 reference
 against the request's URL and decided by `Http.Policy.Redirect.decide` against the caller's
@@ -216,20 +227,21 @@ call `Http.Session.Pool.sweep`.
 | `pooledPool` | `{cap : Nat} (poolConfig : Http.Session.Pool.Config Error) (config : Config) (executor : LeanIn.Runtime.Executor cap) (lp : LeanIn.Runtime.Io.CarrierLoop) (controls : IO Controls) : IO (Http.Session.Pool Connection Error)` |
 | `sharedPooledPool` | Same signature and result as `pooledPool`; explicit shared-call route. |
 
-`pooledPool` is the owner-lane default. It and `pooledCarrier` submit every carrier operation with
-`Runtime.runOn` against the caller's loop and matching executor, and they intend the owner lane:
-worker affinity is not promised while a competing worker is active, and a `PinnedClient` step that
-lands on a foreign worker is refused. Create the loop with `Runtime.withCarrierLoop` on its owning
-thread; create and use the pool and every carrier it hands out inside that same continuation.
-Neither the pool nor its carriers may outlive the loop.
+`pooledPool` is the owner-lane default. It and `pooledCarrier` submit every operation's root on
+worker 0's pinned lane of the supplied executor and pin every resumed step there, so operations
+and `PinnedClient` carriers stay on worker 0's lane while another worker is active. A
+`PinnedClient` step that lands on a foreign worker is refused. Create the loop with
+`Runtime.withCarrierLoop` on its owning thread; create and use the pool and every carrier it hands
+out inside that same continuation. Neither the pool nor its carriers may outlive the loop.
 
 `sharedPooledPool` supports the supplied-loop owner and a loopless non-carrier caller. A caller
-owning a different loop is refused, and a LeanIn carrier-task caller is unsupported. On the supplied-
-loop owner thread, `Runtime.runOn` drives worker 0 and the loop until the reply arrives. A loopless
-caller dispatches owner-sensitive work on worker 0 and waits; it must keep worker 0 and its owner
-loop actively driven while calls are outstanding; this
-wrapper starts no driver and has no nonzero-worker route. Complete every call and close carriers on
-the owner lane before shutting down the loop and executor.
+owning a different loop is refused, and a LeanIn carrier-task caller is unsupported. On the
+supplied-loop owner thread, the call passes the owner-TID check, dispatches pinned to worker 0, and
+`Runtime.runOn` drives worker 0 and the loop only for the wait. A loopless caller dispatches
+owner-sensitive work on worker 0 and blocks; it must keep worker 0 and its owner loop actively
+driven while calls are outstanding; this wrapper starts no driver and has no nonzero-worker route.
+Complete every call and close carriers on the owner lane before shutting down the loop and
+executor.
 
 ## Carrier and engine
 
@@ -372,14 +384,15 @@ repository requires to contain neither LeanIn nor `Std.Async`, is unchanged.
 Run the build and check from the repository root through the root dev shell. The artifact
 directory holds both peer binaries and copies of the tracked server certificate fixtures; the
 check generates client identity and malformed-load inputs beneath it. A check of the owner-lane
-`pooledCarrier`/`pooledPool` route must create its loop with `Runtime.withCarrierLoop`, issue every
-carrier operation through `Runtime.runOn` on that loop, and keep the pool and carriers on that
-thread inside the continuation. A `sharedPooledPool` owner-thread check runs on the thread owning
+`pooledCarrier`/`pooledPool` route must create its loop with `Runtime.withCarrierLoop` on the
+calling thread and call every pool operation on that owning thread inside the continuation; the
+pool submits each operation's root on worker 0's pinned lane and `Runtime.runOn` drives worker 0
+and the loop only for the wait. A `sharedPooledPool` owner-thread check runs on the thread owning
 its supplied loop; `Runtime.runOn` drives worker 0 and the loop until completion. A caller owning a
 different loop is refused. A loopless non-carrier check must keep worker 0 and the owner loop
-actively driven until calls finish; the wrapper starts no
-driver and supports no nonzero worker. Close carriers on the owner lane before loop/executor
-shutdown. Build artifacts stay outside the package tree:
+actively driven until calls finish; the wrapper starts no driver and supports no nonzero worker.
+Close carriers on the owner lane before loop/executor shutdown. Build artifacts stay outside the
+package tree:
 
 ```bash
 artifacts=$(mktemp -d /tmp/transport-leanin-check.XXXXXX)
@@ -456,6 +469,50 @@ nix develop "path:$PWD" -c bash -c '
   lake exe transport-leanin-send-admission-contract &&
   lake build transport-leanin-pool-wait-contract &&
   lake exe transport-leanin-pool-wait-contract'
+```
+
+Three standalone contracts carry their run commands in their file headers and have no `lake_exe`
+target, so each runs through `lake env lean ... --run` with the three LeanIn library
+`--load-dynlib` flags after `lake build TransportLeanin` and a peer compiled into a temporary
+directory outside the repository; each wraps its Lean program in a process timeout.
+`check/contracts/ConnectPlacementContract.lean` pins a driven-lane `Outbound.connect`: a lane-1
+task on a three-carrier executor, with lane 0's carrier thread held from the B-open wait through
+`Session.close` and lane 2 held across both stream outcomes, gets `.ok session` homed on lane 1,
+streams A and B complete with their own responses (200/`first-body` and 201/`second`, version
+major 2), and `Session.close` returns `none`; its peer is the tracked
+`fixtures/h2/h2-peer.c` compiled with `-pthread` and the TLS libraries.
+`check/contracts/ConnectWakeKeyContract.lean` drives the same public route with the tracked
+`fixtures/h2/h2-peer.c` and the same lane-0 and lane-2 holds, pinning that the command wake and
+completion pushes reach owner lane 1. `check/contracts/OwnerAffinityContract.lean` pins the
+owner-affinity `pooledPool` route against `peer/peer.c` in mode `reuse-distinct-response`: two
+path-distinct requests `/caller-a` and `/caller-b` return `first` and `other` on one reused
+carrier under a live competing carrier 1 and worker-0 pump controls, with the carrier-1 gate task
+held and the sweep reporting no close failure.
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build TransportLeanin &&
+  artifacts=$(mktemp -d /tmp/transport-leanin-connect-placement.XXXXXX) &&
+  trap "rm -rf \"$artifacts\"" EXIT &&
+  cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
+  timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectPlacementContract.lean "$artifacts/h2-peer"'
+
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build TransportLeanin &&
+  artifacts=$(mktemp -d /tmp/transport-leanin-connect-wake-key.XXXXXX) &&
+  trap "rm -rf \"$artifacts\"" EXIT &&
+  cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
+  timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectWakeKeyContract.lean "$artifacts/h2-peer"'
+
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build TransportLeanin &&
+  artifacts=$(mktemp -d /tmp/transport-leanin-owner-affinity-pool.XXXXXX) &&
+  trap "rm -rf \"$artifacts\"" EXIT &&
+  cc -O2 -std=c11 -Wall -Wextra -o "$artifacts/peer" peer/peer.c -lssl -lcrypto &&
+  timeout --kill-after=1s 30s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/OwnerAffinityContract.lean "$artifacts/peer"'
 ```
 
 ## Scope
