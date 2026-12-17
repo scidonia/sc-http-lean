@@ -1257,10 +1257,10 @@ private def openStreamIO {Context : Type} {cap : Nat}
         s!"HttpServerLeanin.serveH2: stream {streamId} already has a dispatcher")
   | none => pure ()
   let push := LeanIn.Runtime.sharedPush executor
-  let decodeNs ← IO.monoNanosNow
   let ticket ← match stage? with
     | none => pure 0
     | some stage =>
+        let decodeNs ← IO.monoNanosNow
         let readNs ← stage.readNs.get
         stage.instrument.sampleRequest stage.connectionId streamId.toNat
           stage.acceptNs readNs decodeNs decodeNs
@@ -1358,10 +1358,10 @@ private def openInlineStreamIO (inlineRef : IO.Ref InlineState)
   if state.streams.any fun runtime => runtime.streamId == streamId then
     throw (IO.userError
       s!"HttpServerLeanin.serveH2: stream {streamId} already has a dispatcher")
-  let decodeNs ← IO.monoNanosNow
   let ticket ← match stage? with
     | none => pure 0
     | some stage =>
+        let decodeNs ← IO.monoNanosNow
         let readNs ← stage.readNs.get
         stage.instrument.sampleRequest stage.connectionId streamId.toNat
           stage.acceptNs readNs decodeNs decodeNs
