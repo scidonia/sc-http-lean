@@ -313,17 +313,25 @@ Run every command through the flake from the repository root.
   `http-tracepair-contract` checks the pairing oracle, its non-triviality witness and axiom
   cleanliness and starts no peer; `http-racetrace-contract`, `http-sendtrace-contract` and
   `http-pooltrace-contract` start the tracked suite fixture peer; `http-wstrace-contract` uses
-  its scripted carrier; and `http-h1trace-contract` and `http-h2trace-contract` bind loopback
-  sockets. The six per-seam contracts (`http-racetrace-contract`, `http-sendtrace-contract`,
+  its scripted carrier; `http-spawnshelltrace-contract` pairs Exchange send admission, watcher
+  and retirement crossings over the tracked suite fixture peer and a check-owned loopback
+  listener; `http-pumptrace-contract` pairs public `serveH2` response delivery, body-pump and
+  stream-worker crossings over loopback; and `http-servershell-trace-contract` pairs
+  `serveShared` containment and mailbox dispatch/cancellation/failure crossings over loopback.
+  Each per-seam contract pairs its live crossings with frozen base-execution reference traces;
+  `http-h1trace-contract` and `http-h2trace-contract` also bind loopback sockets. The nine
+  per-seam contracts (`http-racetrace-contract`, `http-sendtrace-contract`,
   `http-pooltrace-contract`, `http-wstrace-contract`, `http-h1trace-contract`,
-  `http-h2trace-contract`) accept `--emit-trace` to print their live traces;
+  `http-h2trace-contract`, `http-spawnshelltrace-contract`, `http-pumptrace-contract`,
+  `http-servershell-trace-contract`) accept `--emit-trace` to print their live traces;
   `http-tracepair-contract` takes no flag.
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd tests/suite &&
     for t in http-tracepair-contract http-racetrace-contract http-sendtrace-contract \
              http-pooltrace-contract http-wstrace-contract http-h1trace-contract \
-             http-h2trace-contract; do
+             http-h2trace-contract http-spawnshelltrace-contract http-pumptrace-contract \
+             http-servershell-trace-contract; do
       lake build "$t" &&
       lake exe "$t" || exit 1
     done'
@@ -1168,18 +1176,37 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   package's HTTP/2 route now runs its two pinned-route event awaits (`recvEvent` and
   `sendEventPinned` in `HttpServerLeanin/H2.lean`) on the machine line through the
   connection route's owner-lane machine-await; the interim CPS retention comment and its flip
-  condition are retired, while the #205 spawn-shell keep-list entries remain. The `v0.21.0`
-  `ConnectedStream.recv?` field is advertised by `packages/websocket-leanin`'s `Socket.stream`
+  condition are retired. The compiled-machine/finalizer work (#205) is now adopted for the
+  response-delivery, per-stream worker, server-shell, Exchange watcher and Exchange send shells:
+  `pumpBody` and `deliverResponse` run as compiled machines whose blocking-pool awaits go through
+  `LeanIn.Async.awaitOp` on the route's shared push; `streamWorker` is a compiled machine
+  launched through `spawnShared` with the ordinary join/withdrawal task handle; `serveShared`
+  runs a compiled per-connection body over `handleConnectionBuffered` through the required
+  `Shared.ofEAsync` constructor and `mailboxJobWithState` offers a compiled job through the
+  `Task.Async Unit` mailbox seam; and Exchange `wakeOn` and `startStopWatcher` are compiled
+  machine children started through `Task.Async.spawn`, with `spawnSendStep` a compiled machine
+  whose top-level `finally do` finalizer closes the exactly-once admission announcement. The
+  retained sites name their real remaining prerequisites: H2 `readerLoop` and its
+  `serveConnection` `Pinned.spawn` stay on the pinned producer path because `PinnedConn.recv`
+  is pinned-only, the only machine-awaitable pinned receive in `v0.21.0` is
+  `PinnedConn.recvWith?` (which requires a `Clock` and is tracked as #119), and no
+  machine-awaitable plain pinned receive exists; Exchange `settleAsData` keeps its item guard
+  because raw IO step throws remain outside compiled finalizers and caller-supplied resolver
+  children can throw, so its prerequisite is a compiled item-guard/finalizer covering raw step
+  throws or a changed caller-child contract; and `spawnSendStep`'s raw `pool.submit` throw
+  remains outside the finalizer guarantee, an unreachable path after pool shutdown on the
+  public entries. The `v0.21.0` `ConnectedStream.recv?` field is advertised by
+  `packages/websocket-leanin`'s `Socket.stream`
   over `Socket.readWith?`, carrying each receive's stop token and relative deadline through
   `ReceiveControls` — outer `none` for a caller stop, `some none` for end of stream,
   `some (some bytes)` for data, and the typed `StreamError.deadline` on expiry — pinned by
   `check/SocketStreamRecvContract.lean`. `PinnedConn.recvWith?` itself (#209) and the
-  out-of-owned `PinnedConn.recv` read sites remain unadopted follow-up scope; the other
+  out-of-owned `PinnedConn.recv` read sites remain unadopted follow-up scope; the remaining
   `v0.21.0` additions are not adopted in this change and remain follow-up scope: the
-  heterogeneous-awaitable select idiom documentation (#211), compiled
-  `finally`/bracket finalization (#205), the listener abort flake fix (#207), and the lane-handoff
-  common core with SPSC/MPSC handoffs (#214/#215). `serveDispatched` adopts `Runtime.Drain` as its
-  route-level handler and group teardown episode, composed with `Task.Cancel` cooperation for its
+  heterogeneous-awaitable select idiom documentation (#211), the listener abort flake fix
+  (#207), and the lane-handoff common core with SPSC/MPSC handoffs (#214/#215). `serveDispatched`
+  adopts `Runtime.Drain` as its route-level handler and group teardown episode, composed with
+  `Task.Cancel` cooperation for its
   handlers (#197 narrow ownership; #208 teardown ordering and refusal remedy): a stop token stops
   route admission and handlers, not LeanIn's listener, and inline handlers that ignore cancellation
   keep its close waiting; those limits are recorded in the package README. The benchmark drivers adopt the
