@@ -1,0 +1,217 @@
+# The machine-line wave
+
+Adopting LeanIn v0.20.0 and migrating sc-http-lean onto the machine runtime line: the forced
+dispatcher race-loop migration, the held defunctionalization pass over the CPS seams, the
+connect-ownership revival on the migrated surfaces, and the drain adoption. The wave's bench
+re-run is the designed before/after experiment for the substrate change.
+
+The wave bases on `main` at `85d0e5e` (v0.22.0 plus the benchmark-attribution work). LeanIn
+pins move `v0.18.0` (`1fabec3`) to `v0.20.0` (`b9ec88b`).
+
+## Decisions and scope
+
+- The bump is forced, not optional: LeanIn v0.20.0 retires `Pinned.race2` (the M5 cutover), and
+  `packages/transport-leanin/TransportLeanin/H2/Outbound.lean` — the released outbound dispatcher —
+  races its read arm against its wake arm through `Pinned.race2`. The migration target is the M4
+  machine-await composition (machine-await in pinned bodies with owner-lane delivery) plus M3A's
+  native-transport-abort preservation, replacing the hand-simulated loser-cell discipline where
+  the machine substrate now provides it.
+- The defunctionalization pass covers the 12 non-check source files carrying `Task.EAsync`
+  (the `EA` monad and the `Fx` fixture driver), migrating them to the machine line under the M1
+  shape oracle: `tracePair` verifies each migrated surface against its reference-CPS shape. The
+  pure `Http/` core is untouched — it holds no effects and the purity gate stays as delivered.
+- Connect ownership (#97) and owner affinity (#87) revive after the dispatcher migration so the
+  placement work is written once, on the migrated surfaces: `Runtime.placeOn`
+  (`Net.lean:1100`) and `connectPinnedChecked` (keyed by the registering step's owner) are the
+  substrate; the shelved branch `wi/outbound-placement` (@ `f12dab3`) is the design record and its
+  race2-based parts are rewritten, not ported.
+- The drain adoption (#89) moves `serveDispatched` teardown onto the A197 episode `drain`
+  combinator (`Async/Service.lean`), composed with A189 handler cancellation, keeping the typed
+  per-task outcomes that distinguish clean close from failure — the recorded consumer requirement.
+- The bench re-measure cadence fires with the bump: the substrate sits under every canonical row
+  in `docs/PERFORMANCE.md`, so the 0.18-era figures are re-run at 0.20.0 on the same matrix and
+  contract shape. The pair is the designed before/after experiment for the machine VM's effect on
+  the surfaces sc-http-lean ships.
+- What stays blocked, unchanged: #15 and #14 (their blocker is Lean core `Std.Async`, unfiled
+  upstream — leanin 0.20.0 does not touch it) and #70 (provisioning decision, ours).
+
+## Interfaces
+
+Interfaces this wave consumes or moves are declared in the JSON block below: the dispatcher's
+wake/await composition (rewritten by W1, consumed by W3), the `Fx` fixture driver and `EA`
+composition (moved by W2), and the drain combinator's adoption surface (W4).
+
+## Not in this wave
+
+- `transport-std` cancellation and deterministic close (#15, #14) — blocked upstream on Lean core
+  `Std.Async`, unchanged by leanin 0.20.0.
+- Autobahn provisioning (#70) — our own decision, still unmade.
+- New protocol work: no gRPC, no GraphQL, no new public routes. The wave is adoption,
+  migration, and revival.
+
+```json
+{
+  "version": 2,
+  "collector": "dag/v023-machine-line",
+  "base": "85d0e5effed7c99a1b0bf4981fbd3e4066d8bac4",
+  "merge": "merge",
+  "delivery": "pr",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run \"$f\"; done && cd tests/suite && lake build && lake exe http-suite'",
+  "interfaces": [
+    {
+      "id": "DISPATCH-LOOP",
+      "name": "outbound dispatcher wake/await composition",
+      "owner": "W1",
+      "surface": ["packages/transport-leanin/TransportLeanin/H2/Outbound.lean"]
+    },
+    {
+      "id": "CPS-SEAMS",
+      "name": "EA composition and Fx fixture driver",
+      "owner": "W2",
+      "surface": ["packages/transport-leanin/TransportLeanin/Exchange.lean", "packages/websocket-leanin/WebSocketLeanin/Socket.lean"]
+    },
+    {
+      "id": "DRAIN-ADOPTION",
+      "name": "serveDispatched teardown via the episode drain combinator",
+      "owner": "W4",
+      "surface": ["packages/http-server-leanin/HttpServerLeanin/Dispatch.lean"]
+    }
+  ],
+  "items": [
+    {
+      "id": "W1",
+      "title": "Bump to LeanIn v0.20.0 and migrate the dispatcher off race2",
+      "outcome": "All five LeanIn pins read back v0.20.0 (b9ec88b); the outbound dispatcher's race loop runs on the M4 machine-await composition with M3A abort preservation, the loser-cell hand simulation retired where the substrate provides it; the full check gate is green at the new pin; and docs/PERFORMANCE.md's canonical rows are re-run at 0.20.0 on the same matrix and contract shape, recording the 0.18-vs-0.20 pair.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+        "packages/transport-leanin/TransportLeanin/H2/Carrier.lean",
+        "bench/",
+        "docs/PERFORMANCE.md",
+        "AGENTS.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "manifest rev read-back against the tag commit at both pin steps",
+        "the dispatcher's race-loop migration red-first: the retired race2 compile failure at base recorded as the base observation, green on final bytes",
+        "the full check gate green at v0.20.0 including the h2 route blocks and the conformance suite",
+        "the bench re-run: same matrix, same contract shape, 0.18/0.20 pair recorded in docs/PERFORMANCE.md with construction stated",
+        "split final review with planner sign-off"
+      ],
+      "commit": "leanin: pin v0.20.0 and run the dispatcher race loop on the machine line"
+    },
+    {
+      "id": "W2",
+      "title": "Defunctionalization pass over the CPS seams",
+      "outcome": "The 12 non-check source files carrying Task.EAsync run on the machine line under the M1 shape oracle: each migrated surface's tracePair record pairs against its reference-CPS shape, the EA composition and the Fx fixture driver move with them, the purity gate still reports an effect-free Http/ core, and the full check gate plus the complete contract suite stay green on the migrated bytes.",
+      "dependsOn": ["W1"],
+      "consumes": ["DISPATCH-LOOP"],
+      "ownedPaths": [
+        "packages/transport-leanin/TransportLeanin.lean",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/transport-leanin/TransportLeanin/Refinement.lean",
+        "packages/transport-leanin/TransportLeanin/Config.lean",
+        "packages/transport-leanin/TransportLeanin/Error.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Client.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Compat.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+        "packages/http-server-leanin/HttpServerLeanin/H1.lean",
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/HttpServerLeanin/StdHandler.lean",
+        "tests/"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "per-surface tracePair shape pairing: each migrated file's machine form pairs against its reference-CPS shape under the M1 oracle",
+        "the purity gate still reports an effect-free Http/ core on the migrated bytes",
+        "the full check gate plus the complete contract suite green on the migrated tree",
+        "the Fx fixture driver migrated and its contracts green",
+        "split final review with planner sign-off"
+      ],
+      "commit": "machine: migrate the CPS seams to the async-def machine line"
+    },
+    {
+      "id": "W3",
+      "title": "Connect ownership and owner affinity on the migrated surfaces",
+      "outcome": "A task running on any driven lane can open an outbound h2 connection placed on its own lane (the isOwner preflight relaxed to the keyed composition), the wake push keys to connectPinnedChecked's returned owner index, and the discriminating contract pins owner == k with siblings opening streams over it; #87's owner-affinity client follows on the same surface.",
+      "dependsOn": ["W2"],
+      "consumes": ["DISPATCH-LOOP", "CPS-SEAMS"],
+      "ownedPaths": [
+        "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+        "packages/transport-leanin/TransportLeanin/H2/Pool.lean",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Client.lean",
+        "packages/transport-leanin/TransportLeanin/Config.lean",
+        "packages/transport-leanin/check/contracts/",
+        "packages/websocket-leanin/peer/peer.c",
+        "packages/websocket-leanin/check/",
+        "packages/transport-leanin/README.md",
+        "AGENTS.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "the placement contract red-first: the isOwner preflight refusal at base recorded as the base observation against current bytes, green after the relax",
+        "the wake-key contract: the push keys to the returned owner index, owner == k, siblings open streams over the connection",
+        "#87's owner-affinity client green on the same surface",
+        "the shelved wi/outbound-placement design record carried forward with its race2-based parts rewritten",
+        "split final review with planner sign-off"
+      ],
+      "commit": "transport-leanin: connect ownership and owner affinity on the machine line"
+    },
+    {
+      "id": "W4",
+      "title": "Adopt the episode drain combinator in serveDispatched teardown",
+      "outcome": "serveDispatched's teardown runs on the A197 drain combinator composed with A189 handler cancellation: stop accepting, drain or cancel in-flight handlers, close, with typed per-task outcomes distinguishing clean close from failure at every step, and the drain contract pinning the lossless property on the group route.",
+      "dependsOn": ["W2"],
+      "consumes": ["CPS-SEAMS", "DRAIN-ADOPTION"],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/check/contracts/",
+        "packages/http-server-leanin/README.md",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the drain contract red-first on current bytes: the hand-rolled teardown's observable behavior captured, then the combinator's lossless property pinned",
+        "typed outcomes at every teardown step, verified against the A189 cancellation surface",
+        "the package's dispatch contracts green on the adopted bytes",
+        "review with planner sign-off"
+      ],
+      "commit": "http-server-leanin: serveDispatched teardown on the episode drain combinator"
+    }
+  ]
+}
+```
+
+## Item summaries
+
+- **W1 — Bump + dispatcher migration (Assurance).** The forced item: five pins to `v0.20.0`, the
+  dispatcher's race loop onto the M4/M3A composition, the bench pair recorded. Owns the dispatcher
+  and the pins; declares `DISPATCH-LOOP`.
+- **W2 — Defunctionalization (Assurance).** The held pass, now with the M1 oracle: 12 files plus
+  the fixture driver, shape-paired per surface, purity gate re-verified. Declares `CPS-SEAMS`.
+- **W3 — Connect ownership (Assurance).** #97/#87 revived on migrated surfaces; the shelved
+  branch is the design record. Consumes the dispatcher and the migrated seams.
+- **W4 — Drain adoption (Standard).** #89's combinator move, typed outcomes preserved. Consumes
+  the migrated seams and declares `DRAIN-ADOPTION`.
+
+The width-one chain W1 → W2 → {W3, W4} is intentional: W1 is forced and reshapes the surface W2
+migrates; W3 and W4 both touch migrated surfaces and are serialized after W2 to keep one writer
+per path. The bench re-run rides W1's gate.
