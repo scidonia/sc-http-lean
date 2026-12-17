@@ -2,17 +2,19 @@
 
 This is the repository's performance record: the serving routes on loopback against Node and
 hyper anchors, the outbound HTTP/2 dispatcher on one pinned connection, the pure-core wire
-codecs as native executables, and the HTTP/2 serving-cost decomposition on the owner lane. Every
-figure below was observed in an executed run and is quoted as it was printed. The headline rows
-are the canonical figures from the leased reference gcloud instance run described under
-**Reference instance**; the workstation development-loop baselines remain recorded under
-**Recorded workstation development-loop baseline**, a workstation development-loop run at
-LeanIn `v0.20.0` paired against that baseline is recorded under
-**Recorded workstation development-loop run at LeanIn v0.20.0**, and a workstation
-development-loop run at LeanIn `v0.21.0` paired against the `v0.20.0` seam-migration row-set is
-recorded under **Recorded workstation development-loop run at LeanIn v0.21.0**, and a same-session
-paired `h2-serve-4` run at LeanIn `v0.20.0` versus `v0.21.0` is recorded under **Paired
-workstation run: h2-serve-4 (LeanIn v0.20.0 vs v0.21.0)**.
+codecs as native executables, the HTTP/2 serving-cost decomposition on the owner lane, and the
+HTTP/1.1 serving-cost decomposition on a warm loopback connection. Every figure below was
+observed in an executed run and is quoted as it was printed. The headline rows are the
+canonical figures from the leased reference gcloud instance run described under **Reference
+instance**; the workstation development-loop baselines remain recorded under **Recorded
+workstation development-loop baseline**, a workstation development-loop run at LeanIn `v0.20.0`
+paired against that baseline is recorded under **Recorded workstation development-loop run at
+LeanIn v0.20.0**, and a workstation development-loop run at LeanIn `v0.21.0` paired against the
+`v0.20.0` seam-migration row-set is recorded under **Recorded workstation development-loop run
+at LeanIn v0.21.0**, and a same-session paired `h2-serve-4` run at LeanIn `v0.20.0` versus
+`v0.21.0` is recorded under **Paired workstation run: h2-serve-4 (LeanIn v0.20.0 vs
+v0.21.0)**, and a recorded workstation development-loop HTTP/1.1 serving-cost decomposition is
+recorded under **Recorded workstation development-loop HTTP/1.1 serving-cost decomposition**.
 
 ## Construction
 
@@ -98,6 +100,20 @@ What is measured, and what every row carries in common:
   nanoseconds minus the sum of the six component rows' ns/op values from the same pass. Passes
   are shown raw and never averaged; the headline is the median across the two passes (the
   midpoint of the two values) with min–max.
+- **HTTP/1.1 serving-cost decomposition rows (ns/op, p50/p99 latency, and small-allocs/op).**
+  The `bench-h1-decomp` instrument mirrors four component rows in memory on one thread —
+  `parse-head`, `handler`, `response-encode`, and a one-way loopback `socket-write` — at 10000
+  calls per pass in two separately timed passes; every timed call is checked and folded into a
+  checksum that must equal 10000, and each row's output is validated against the fixed workload
+  by a precondition before each timed pass. The cycle row is a single warm persistent keep-alive
+  connection to a `bench-serving --mode h1-shared` peer, with 10 discard warmup requests
+  excluded and 1000 timed sequential requests, reporting mean ns/op and nearest-rank p50/p99;
+  connect/accept and close are excluded. The remainder is computed per pass as that pass's
+  cycle ns/op minus the same pass's in-memory `parse-head`, `handler`, and `response-encode`
+  ns/op values; `socket-write` is reported alongside and not subtracted. `small-allocs/op` is
+  the `IO.getNumHeartbeats` per-thread small-object allocation event count read outside the
+  timed intervals. Passes are shown raw and never averaged; the headline is the median across
+  the two passes (the midpoint of the two values) with min–max.
 - **Payload.** Every arm on every server returns status 200, keep-alive, an explicit
   `Content-Length`, and the same fixed 200-byte body: the repeated prefix `sc-http-lean bench-serving fixed 200-byte response body ` padded with `x`, whose SHA-256 digest is
   `9b91e8309abf484f604c37fc6794310bb18cd8e554d45a26316104d903e312e2`. The body is byte-identical
@@ -1122,6 +1138,91 @@ Per-pass raw dispatcher figures:
 | 2 | `worker0-contention` | 1 | 553.56 | 6.979ms | 8.288ms |
 | 2 | `worker0-contention` | 2 | 577.10 | 6.933ms | 7.313ms |
 
+## Recorded workstation development-loop HTTP/1.1 serving-cost decomposition
+
+This is a workstation development-loop run, carrying the caveat: these are workstation
+development-loop baselines; canonical figures come from the leased reference instance. The
+canonical reference-instance rows and the historical sections above are unchanged; no cross-run
+causal attribution is claimed.
+
+Construction: recorded by `bench-h1-decomp` run `2026-12-17T21:29:22Z` at git head `7d21fb4`
+against a `bench-serving --mode h1-shared` peer (1 carrier, fixed 200-byte body) on loopback
+with FIFO-held stdin; the instrument exited 0 and the peer exited 0 after stdin EOF. Host
+facts: `uname` `Linux 6.18.67 #1-NixOS SMP PREEMPT_DYNAMIC @1796515771 x86_64 GNU/Linux`, CPU
+AMD Ryzen 9 7950X3D 16-Core Processor, `nproc=32`, governor `performance`, Lean `4.35.0`
+(commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), load average (`/proc/loadavg`, first
+field) before 2.54 and after 2.73.
+
+The four component rows are in-memory mirrors over public surfaces over the fixed workload: a
+bodyless `GET /` with the four fixed request headers (`Host`, `User-Agent`, `Accept`,
+`Connection`) and the fixed 200-byte `bench-serving` response. Each component row times 10000
+calls per pass in two separately timed passes, with the iteration index selecting the input
+where an input varies, every timed call checked and folded into a checksum that must equal
+10000, and a precondition validating each row's output against the fixed workload before each
+timed pass. Each row also reports `small-allocs/op` from `IO.getNumHeartbeats` reads taken
+outside the timed intervals. Passes are shown raw and never averaged; the headline is the
+median across the two passes (the midpoint of the two values) with min–max.
+
+| Row | Median ns/op (min–max) | Pass 1 | Pass 2 | Small-allocs/op (Pass 1 / Pass 2) | Construction delta |
+| --- | --- | --- | --- | --- | --- |
+| `parse-head` | 4742.5 (4658–4827) | 4827 | 4658 | 311.00 / 311.00 | `Http.H1.parseRequestHead` with default `Http.Wire.Limits` over the four fixed in-memory GET request heads (4 headers each), rotated by iteration index, one parse per op — the same workload as `bench-h1-head-parse` |
+| `handler` | 52.5 (52–53) | 53 | 52 | 5.00 / 5.00 | the trivial fixed-response handler shaped like `serveShared`'s handler: ignores context and request and returns the prebuilt fixed 200 response |
+| `response-encode` | 1790 (1764–1816) | 1816 | 1764 | 128.00 / 128.00 | a bench-side mirror of the private `HttpServerLeanin.Server.writeResponseBuffered` path over public `Http.Server.Response`, `Http.Header`, and `Http.H1.encodeResponseHead`, isolated from the socket: refuses informational statuses and any `Transfer-Encoding` field, applies the 204 and 205 branches, and on the ordinary branch parses one unique decimal `Content-Length`, drains the body fully, rejects a declared-length mismatch, adds an absent `Content-Length`, removes handler `Connection` fields, adds `Connection: close` only when not persistent, and encodes the head; excludes the socket send and the route's connection-reuse decision |
+| `socket-write` | 19852.5 (19758–19947) | 19758 | 19947 | 230.99 / 230.99 | the prepared fixed response bytes (head plus 200-byte body) written once per iteration over one-way loopback TCP to a draining peer opened once per pass (LeanIn listener plus outbound connect inside the executable; the pass validates total drained octets equal `iterations × responseBytes.size`) |
+
+The cycle is client-observed through the repository's public persistent HTTP/1.1 carrier
+(`TransportLeanin.Exchange`): one warm persistent keep-alive connection to the same
+`bench-serving --mode h1-shared` peer, with 10 discard warmup requests excluded before the
+timed requests, then 1000 timed requests strictly one at a time on that same warm connection.
+TCP connect/accept and connection close are excluded from timing. For each timed request the
+instrument records per-request duration from before `Connection.start` until the response body
+is fully read, reports the mean per-request `ns/op` and nearest-rank p50/p99 latency, and reads
+`IO.getNumHeartbeats` outside the timed interval for `small-allocs/op`. The remainder is
+computed per pass as that pass's cycle `ns/op` minus the same pass's in-memory `parse-head`,
+`handler`, and `response-encode` `ns/op` values; the `socket-write` row is reported alongside
+and is not subtracted.
+
+| Pass | Cycle ns/op | p50 | p99 | Small-allocs/op | In-memory component sum ns | Socket-write ns/op | Remainder ns |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 136958 | 133.795us | 195.853us | 1836.85 | 6696 | 19758 | 130262 |
+| 2 | 138825 | 134.747us | 182.247us | 1835.83 | 6474 | 19947 | 132351 |
+
+**Baseline provenance:** the issue #96 rider's `39.3us/request` baseline and `~4.8us` / `~12%`
+parse share refer to the recorded workstation development-loop baseline rows in this document:
+`h1-shared` at `25421.62` req/s (`1e6 / 25421.62 = 39.34us/request`, under **Recorded
+workstation development-loop baseline**, Serving routes) and `bench-h1-head-parse` at `4810`
+ns/op (`4.81us`; `4.81 / 39.34 = 12.2%`, under **Recorded workstation development-loop
+baseline**, Pure-core microbenchmarks). The reference-instance canonical rows — `h1-shared`
+`22203.67` req/s (`~45.0us/request`) under **Headline rows**, Serving routes, and
+`bench-h1-head-parse` `8235.5` ns/op (`~18.3%` of `45.04us`) under **Headline rows**,
+Pure-core microbenchmarks — come from a different machine and run and are not mixed with the
+rider percentages. The new instrument's own paired per-pass measurements attribute its own
+measured cycle: the same-pass `parse-head` plus `handler` plus `response-encode` sum is
+subtracted per pass and the remainder is printed, while these cycle latencies are not the
+throughput-derived `39.34us/request` baseline.
+
+**Limits:** the cycle is a single warm persistent keep-alive connection with one outstanding
+sequential client request at a time; it excludes connection accept/connect, connection close,
+and the warmup requests. It is not the four-client `h2load` serving-matrix construction, so its
+cycle latency is not a throughput-derived wall/request figure. The component rows are in-memory
+mirrors and the route itself is not instrumented. The `response-encode` row mirrors the private
+`writeResponseBuffered` validation, filtering, drain, and encode path over public surfaces and
+excludes the socket send and the route's connection-reuse decision. The `parse-head` row uses
+the four-header microbenchmark heads while the cycle's rendered request head differs. The
+`socket-write` row is a one-way loopback response write reported alongside and not subtracted
+from the cycle. The remainder names the client request encode/write and response read/decode,
+the server route read/framing/body/reuse dispatch and `ServerContext`/blocking-pool crossings,
+the kernel loopback round trips, executor scheduling and event/channel crossings, GC and
+allocator work, and everything else the mirror does not model.
+
+**Allocations:** `small-allocs/op` is the `IO.getNumHeartbeats` per-thread small-object
+allocation event count (the Lean heartbeat counter), read outside the timed intervals and
+reported raw per pass. It excludes `lean_alloc_object` allocations (arrays, strings, byte
+arrays, closures) and exposes no allocation bytes; no complete allocation count and no proxy is
+claimed. The `Allocations` statement in the HTTP/2 decomposition sections above — that the
+Lean toolchain exposes no per-op allocation counter — remains accurate for a complete per-op
+allocation count and for allocation bytes.
+
 ## Paired workstation run: h2-serve-4 (LeanIn v0.20.0 vs v0.21.0)
 
 This is a workstation development-loop run, carrying the caveat: these are workstation
@@ -1262,6 +1363,28 @@ flake.
   The instrument prints `decomp-meta ...` lines, keyed `decomp validation`, `decomp component`,
   `decomp cycle`, `decomp throughput`, and `decomp remainder` lines.
 
+- HTTP/1.1 serving-cost decomposition, against a `bench-serving --mode h1-shared` peer started
+  with FIFO-held stdin:
+
+  ```bash
+  peer_out="$(mktemp)"
+  peer_fifo="$(mktemp -u)"
+  mkfifo "$peer_fifo"
+  nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h1-shared' \
+    <"$peer_fifo" >"$peer_out" 2>&1 &
+  peer_pid=$!
+  exec 3>"$peer_fifo"
+  until grep -q '^PORT [0-9]' "$peer_out"; do sleep 0.1; done
+  port="$(sed -n 's/^PORT \([0-9]\{1,5\}\)$/\1/p' "$peer_out" | head -n 1)"
+  nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-h1-decomp --port "$1"' _ "$port"
+  exec 3>&-
+  wait "$peer_pid"
+  rm -f "$peer_fifo" "$peer_out"
+  ```
+
+  The instrument prints `h1-decomp-meta ...` lines, keyed `h1-decomp validation`,
+  `h1-decomp component`, `h1-decomp cycle`, and `h1-decomp remainder` lines.
+
 - Stage decomposition-v2 (the route's `H2_STAGE_INSTRUMENT` dump plus the raw `h2load` output,
   analyzed by `bench-h2-stage`):
 
@@ -1309,5 +1432,6 @@ flake.
   nix develop "path:$PWD" -c bash bench/contracts/anchor-servers.sh
   nix develop "path:$PWD" -c bash bench/contracts/dispatcher-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/decomp-shape.sh
+  nix develop "path:$PWD" -c bash bench/contracts/h1-decomp-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
   ```

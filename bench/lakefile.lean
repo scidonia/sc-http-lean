@@ -80,6 +80,15 @@ lean_exe «bench-h2-decomp» where
   root := `H2Decompose
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The HTTP/1.1 serving-cost decomposition executable: four component rows (`parse-head`,
+`handler`, `response-encode`, `socket-write`) over the fixed bodyless `GET /` workload plus a warm
+persistent keep-alive cycle and per-pass remainder rows against a
+`bench-serving --mode h1-shared` peer. It links the same native libraries as `bench-serving`. -/
+@[default_target]
+lean_exe «bench-h1-decomp» where
+  root := `H1Decompose
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 /-- The bench-side stage analysis executable: parses the route's single-line stage dump and the raw
 `h2load` output, reports per-stage p50/p99 and per-request crossing counts, and folds them into
 the decomposition-v2 rows with their provenance labels. -/

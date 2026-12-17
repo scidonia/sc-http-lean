@@ -5,13 +5,14 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the nine benchmark contract commands appears exactly once;
+# Outcome: each of the ten benchmark contract commands (including the h1
+# decomposition shape command) appears exactly once;
 # the advisory (non-gating) statement and the PERFORMANCE.md pointer are
 # present; the inventory's existing anchors (the Checks heading, the
 # Dependencies heading, and the last pre-existing check command) are intact;
 # and the appended block carries no process vocabulary.
 # Run from the repository root; an optional first argument names an alternative
-# document (the red reconstruction points it at the pre-item-start AGENTS.md).
+# document.
 set -u
 
 fail=0
@@ -31,7 +32,8 @@ for cmd in \
   bench/contracts/anchor-servers.sh \
   bench/contracts/dispatcher-shape.sh \
   bench/contracts/performance-doc-shape.sh \
-  bench/contracts/paired-h2-serve-4-shape.sh; do
+  bench/contracts/paired-h2-serve-4-shape.sh \
+  bench/contracts/h1-decomp-shape.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times, expected exactly 1\n' "$cmd" "$n" >&2
@@ -45,8 +47,14 @@ if [ "${block_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: paired-h2-serve-4-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${block_command_count:-0}" >&2
   fail=1
 fi
+# shellcheck disable=SC2016
+h1_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/h1-decomp-shape.sh' || true)"
+if [ "${h1_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: h1-decomp-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${h1_block_command_count:-0}" >&2
+  fail=1
+fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all nine bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all ten bench contract commands listed exactly once\n'
 fi
 
 require_fact() {
