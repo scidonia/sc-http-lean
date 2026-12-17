@@ -476,10 +476,13 @@ item calls it with the context re-bound at the worker that fired the item. Eithe
 first-wins without setting the child's cancellation flag. The typed resolver outcomes are untouched: they stay
 in the `ok` value, which is the existing channel.
 
-Kept in CPS form: it rewrites the context's `resume`, `routeAt`, `resumeShared`, and `ownerWake` around
-every item a spawned program enqueues — scheduler-context surgery that no machine-form primitive composes
-at this LeanIn version, and the send-side pool step's `spawnSendStep` child relies on the
-same guard. Flip when LeanIn #205 lands an item-guard/finalizer composition over machine bodies. -/
+Retained in its item-guarded form: a raw throw from any item of a caller-supplied `Task.Async`
+computation (for example a configured resolver) must still settle the child's handle before the race's
+select can return, while LeanIn v0.21.0's compiled finalizers explicitly exclude raw IO step throws
+(`LeanIn/Net/Process.lean:356-358`, `LeanIn/Task/Basic.lean:1095-1111`) and add no item guard, so the
+failure boundary remains the item. Moving this guard to compiled form requires a compiled
+item-guard/finalizer covering raw step throws, or a changed caller-child contract that rules raw throws
+out of the spawned children. -/
 private def settleAsData {α : Type} (program : LeanIn.Task.Async α) :
     LeanIn.Task.EAsync IO.Error α :=
   ⟨fun k ctx => do
@@ -2116,7 +2119,7 @@ private structure SendSession where
   activeStop : IO.Ref (Option (LeanIn.Task.Task Unit))
   /-- The exchange's one caller-stop watcher, kept so it can be cancelled when the source side
   ends; `none` once retired. -/
-  stopWatcher : IO.Ref (Option (LeanIn.Task.Task Unit))
+  stopWatcher : IO.Ref (Option (LeanIn.Task.Task (Except IO.Error Unit)))
   /-- The source reported its end. -/
   ended : IO.Ref Bool
 
@@ -2142,6 +2145,51 @@ private def pullStep (reader : Http.BodyReader) : IO (Except Error SendStep) := 
       pure (.error (.sendFailed s!"the request body source failed: {detail}"))
   | .error error => pure (.error error)
 
+/-- The pool job's machine body: announces admission from the pool job before invoking the source
+callback, and lets the top-level finalizer announce `false` when the job completes without having
+announced. -/
+private async def spawnSendStepMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
+    (callerToken : LeanIn.Task.Cancel) (terminal : IO.Ref Bool) (abandoned : IO.Ref Bool)
+    (admission : IO.Ref (Option Bool))
+    (admissionSignal : IO.Promise (Except IO.Error Unit))
+    (action : IO (Except Error SendStep)) : Except Error SendStep := do
+  finally do
+    let admissionState : Option Bool :=
+      await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO admission.get))
+    match admissionState with
+    | some _ => return ()
+    | none =>
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO do
+          admission.set (some false)
+          IO.Promise.resolve (.ok ()) admissionSignal))
+        return ()
+  let _unused := u
+  let job : IO (Except Error SendStep) := do
+    if ← terminal.get then do
+      admission.set (some false)
+      IO.Promise.resolve (.ok ()) admissionSignal
+      pure (.error (.sendFailed "the exchange ended before the request body source started"))
+    else if ← BaseIO.toIO (LeanIn.Task.Cancel.isSet callerToken) then do
+      admission.set (some false)
+      IO.Promise.resolve (.ok ()) admissionSignal
+      pure (.error (.protocolFailed .cancelled))
+    else if ← abandoned.get then do
+      admission.set (some false)
+      IO.Promise.resolve (.ok ()) admissionSignal
+      pure (.error (.sendFailed "the request body source was abandoned before it started"))
+    else do
+      admission.set (some true)
+      IO.Promise.resolve (.ok ()) admissionSignal
+      action
+  let result : Except IO.Error (Except Error SendStep) :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.spawnBlockingE pool hooks job))
+  match result with
+  | .ok value => return value
+  | .error error =>
+      return .error (.sendFailed s!"submitting the request body source: {error}")
+
 /-- Submit one source action to the pool and return its handle. The action runs on a pool thread,
 so a blocked callback never occupies the carrier; its completion is delivered through the runtime's
 shared route. `spawnBlockingE`'s own channel reports only a refused submission, mapped here to the
@@ -2158,55 +2206,50 @@ preempted; the pump awaits admission before reading the response, so a later hea
 another step, and any result from an already-admitted step is discarded if the head wins. The pool
 serves a queued job even after `shutdown`, which is why admission is decided inside the job.
 
-Kept in CPS form: the pool job must announce admission exactly once even when the job throws before its
-first step — an exactly-once announce bracket over a blocking-pool job that the machine composition does
-not express at this LeanIn version. Flip when LeanIn #205 lands bracket/finalizer semantics
-on the machine composition for blocking-pool jobs. -/
+Mapping note: the pool job runs in the compiled `spawnSendStepMachine`, whose top-level `finally do`
+finalizer writes `admission := some false` and resolves `admissionSignal` when a job that has not
+announced reaches completion, failure or abort, so the exactly-once announce bracket spans the job;
+the four admission branches stay inline in the job with the same typed results and error text, and
+the pool submission is awaited through `LeanIn.Async.awaitOp` on the exchange's shared push. A raw
+IO step throw from the pool submission (`BlockingPool.submit`, which throws only once the pool is
+shutting down) lies outside the compiled finalizer guarantee because LeanIn's finalizer lowering does
+not wrap a raw step throw, so that path escapes without the finalizer's false announcement. No public
+exchange entry reaches it: every `pool.shutdown` call site sets `sourceAbandoned` or `ended` before
+shutting down, and `startSourceStep` runs only from `sendingStep` when both flags are false. -/
 private def spawnSendStep (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
     (callerToken : LeanIn.Task.Cancel) (terminal : IO.Ref Bool) (abandoned : IO.Ref Bool)
     (admission : IO.Ref (Option Bool))
     (admissionSignal : IO.Promise (Except IO.Error Unit))
-    (action : IO (Except Error SendStep)) : EA (LeanIn.Task.Task (Except Error SendStep)) :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn ⟨fun k ctx => do
-    let announce (entered : Bool) : IO Unit := do
-      admission.set (some entered)
-      IO.Promise.resolve (.ok ()) admissionSignal
-    try
-      let job : IO (Except Error SendStep) := do
-        if ← terminal.get then do
-          announce false
-          pure (.error (.sendFailed "the exchange ended before the request body source started"))
-        else if ← BaseIO.toIO (LeanIn.Task.Cancel.isSet callerToken) then do
-          announce false
-          pure (.error (.protocolFailed .cancelled))
-        else if ← abandoned.get then do
-          announce false
-          pure (.error (.sendFailed "the request body source was abandoned before it started"))
-        else do
-          announce true
-          action
-      (LeanIn.Runtime.spawnBlockingE pool hooks job).step
-        (fun result ctx' => k (match result with
-          | .ok value => value
-          | .error error => .error (.sendFailed
-              s!"submitting the request body source: {error}")) ctx') ctx
-    catch error =>
-      announce false
-      k (.error (.sendFailed s!"submitting the request body source: {error}")) ctx⟩)
+    (action : IO (Except Error SendStep)) : EA (LeanIn.Task.Task (Except Error SendStep)) := do
+  let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.resumeShared
+  let program : LeanIn.Task.Async (Except Error SendStep) := do
+    match ← spawnSendStepMachine () push pool hooks callerToken terminal abandoned
+        admission admissionSignal action with
+    | .ok value => pure value
+    | .error error =>
+        pure (.error (.sendFailed s!"submitting the request body source: {error}"))
+  let handle ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn program)
+  pure handle
 
-/-- Resolve `stop` once `watched` completes. The watcher is a computation of its own, so the
-resolution uses its own step's route rather than a captured one.
+/-- The watcher body: waits for `watched` and then cancels `stop` with the caller's shared push. -/
+private async def wakeOnMachine (u : Unit) (push : LeanIn.Task.Item → BaseIO Unit)
+    (α : Type) (watched : LeanIn.Task.Task α) (stop : LeanIn.Task.Task Unit) : Unit := do
+  let _unused := u
+  let _watched : α := await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.await watched))
+  await (LeanIn.Async.awaitOp push
+    (LeanIn.Task.Async.ofIO (LeanIn.Task.Task.cancel stop push ())))
+  return ()
 
-Kept in CPS form: the watcher is a spawned task whose completion resolves `stop` — a spawn-and-cancel
-shell whose handle is discarded, which the machine composition does not express with join/withdrawal
-semantics at this LeanIn version. Flip when LeanIn #205 lands spawn-shell composition so a
-spawned watcher is a machine child with join/withdrawal semantics. -/
+/-- Resolve `stop` once `watched` completes.
+
+Mapping note: the watcher body is the compiled `wakeOnMachine`, started through
+`Task.Async.spawn` as a machine child whose handle is discarded as before. Its awaits go through
+`LeanIn.Async.awaitOp` on the caller's shared push, and it cancels `stop` with that same push. -/
 private def wakeOn {α : Type} (watched : LeanIn.Task.Task α)
     (stop : LeanIn.Task.Task Unit) : EA Unit := do
-  let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (do
-    let _ ← LeanIn.Task.Async.await watched
-    let push ← LeanIn.Task.Async.push
-    LeanIn.Task.Task.cancel stop push ()))
+  let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.resumeShared
+  let _ ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.spawn (wakeOnMachine () push α watched stop))
   pure ()
 
 /-- Resolve a read's stop handle from the carrier step, through its own route. `recv?` reports the
@@ -2216,16 +2259,20 @@ private def resolveStop (stop : LeanIn.Task.Task Unit) : EA Unit := do
   let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.push
   liftIO (LeanIn.Task.Task.cancel stop push ())
 
-/-- Cancel the exchange's caller-stop watcher. Its cell is resolved by the task layer and its token
-is set, so a caller stop that arrives later is delivered as an item `Item.fire` skips; the
-registration it leaves in that stop's cell is the stock `Join` waiter the task layer clears when the
-stop resolves. Called once; a second call finds no handle. -/
+/-- Cancel the exchange's caller-stop watcher and clear its session slot. The cancellation value is
+private and never observed. The slot is cleared before the cancellation, so a caller-stop resolution
+that delivers the watcher's already-registered continuation finds `stopWatcher` as `none` and
+returns without cancelling an armed read. Called once; a second call finds no handle. -/
+private def resolveWatcher (watcher : LeanIn.Task.Task (Except IO.Error Unit)) : EA Unit := do
+  let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.resumeShared
+  liftIO (LeanIn.Task.Task.cancel watcher push (.ok ()))
+
 private def retireStopWatcher (session : SendSession) : EA Unit := do
   match ← liftIO session.stopWatcher.get with
   | none => pure ()
   | some watcher =>
       liftIO (session.stopWatcher.set none)
-      resolveStop watcher
+      resolveWatcher watcher
 
 /-- The representation of one early exchange handle: the carrier and the claim it holds, the
 exchange's controls, the engine state and queued actions, the deferred request body and its
@@ -2453,13 +2500,36 @@ private def Exchange.adoptSend (exchange : Exchange) (source : Http.BodySource) 
   let written ← liftIO (IO.mkRef 0)
   let step ← liftIO (IO.mkRef (none : Option SendStepState))
   let activeStop ← liftIO (IO.mkRef (none : Option (LeanIn.Task.Task Unit)))
-  let stopWatcher ← liftIO (IO.mkRef (none : Option (LeanIn.Task.Task Unit)))
+  let stopWatcher ← liftIO (IO.mkRef (none : Option (LeanIn.Task.Task (Except IO.Error Unit))))
   let ended ← liftIO (IO.mkRef false)
   let session : SendSession :=
     { pool, hooks, source, reader, declared := source.length, written, step, activeStop,
       stopWatcher, ended }
   liftIO (exchange.send.set (some session))
   pure session
+
+/-- The caller-stop watcher body: waits for the caller's stop, then cancels the armed read's stop
+handle unless the watcher has been retired from the session. -/
+private async def startStopWatcherMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (callerStop : LeanIn.Task.Task Unit)
+    (activeStop : IO.Ref (Option (LeanIn.Task.Task Unit)))
+    (stopWatcher : IO.Ref (Option (LeanIn.Task.Task (Except IO.Error Unit)))) : Unit := do
+  let _unused := u
+  let _callerStop : Unit := await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.await callerStop))
+  let watcherState : Option (LeanIn.Task.Task (Except IO.Error Unit)) :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO stopWatcher.get))
+  match watcherState with
+  | none => return ()
+  | some _ =>
+      let activeState : Option (LeanIn.Task.Task Unit) :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO activeStop.get))
+      match activeState with
+      | some stop =>
+          await (LeanIn.Async.awaitOp push
+            (LeanIn.Task.Async.ofIO (LeanIn.Task.Task.cancel stop push ())))
+      | none => pure ()
+      return ()
 
 /-- Watch the caller's stop once for the whole exchange. While a read is armed beside the source,
 a cancelled caller stop resolves that read's own stop handle, so a stop does not wait for the next
@@ -2468,17 +2538,17 @@ the re-check in `Exchange.readBesideSource` closes the gap between storing the h
 watcher reading it. The handle is kept in the session so the watcher can be retired when the
 source side ends, rather than staying parked on a caller stop that may never arrive.
 
-Kept in CPS form: the caller-stop watcher has the same spawn-shell shape as `wakeOn`, with its handle
-retained in the session for later retirement. Flip when LeanIn #205 lands spawn-shell
-composition so a spawned watcher is a machine child with join/withdrawal semantics. -/
+Mapping note: the watcher body is the compiled `startStopWatcherMachine`, started through
+`Task.Async.spawn` as a machine child whose handle is retained in the session for retirement. Its
+awaits go through `LeanIn.Async.awaitOp` on the exchange's shared push; after the caller stop
+resolves, the machine re-reads the session's `stopWatcher` slot and does not cancel an armed read
+once `retireStopWatcher` has cleared it, so a retired watcher's late continuation is a no-op. -/
 private def Exchange.startStopWatcher (exchange : Exchange) (session : SendSession) : EA Unit := do
+  let push ← LeanIn.Task.EAsync.ofAsync LeanIn.Task.Async.resumeShared
   let callerStop := exchange.controls.stop
-  let watcher ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (do
-    let _ ← LeanIn.Task.Async.await callerStop
-    let push ← LeanIn.Task.Async.push
-    match ← session.activeStop.get with
-    | some stop => LeanIn.Task.Task.cancel stop push ()
-    | none => pure ()))
+  let watcher ← LeanIn.Task.EAsync.ofAsync
+    (LeanIn.Task.Async.spawn
+      (startStopWatcherMachine () push callerStop session.activeStop session.stopWatcher))
   liftIO (session.stopWatcher.set (some watcher))
 
 /-- Start the next source action on the pool: the source is opened first, then the opened reader
