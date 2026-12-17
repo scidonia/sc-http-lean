@@ -10,7 +10,9 @@ are the canonical figures from the leased reference gcloud instance run describe
 LeanIn `v0.20.0` paired against that baseline is recorded under
 **Recorded workstation development-loop run at LeanIn v0.20.0**, and a workstation
 development-loop run at LeanIn `v0.21.0` paired against the `v0.20.0` seam-migration row-set is
-recorded under **Recorded workstation development-loop run at LeanIn v0.21.0**.
+recorded under **Recorded workstation development-loop run at LeanIn v0.21.0**, and a same-session
+paired `h2-serve-4` run at LeanIn `v0.20.0` versus `v0.21.0` is recorded under **Paired
+workstation run: h2-serve-4 (LeanIn v0.20.0 vs v0.21.0)**.
 
 ## Construction
 
@@ -43,7 +45,24 @@ What is measured, and what every row carries in common:
   One discard warmup round of 1000 requests runs against `h1-serve` before round 1. Connections
   are keep-alive, each request is a bodyless `GET /`, and `h2load` is the sole request generator.
   Rounds are shown raw and never averaged; the headline is the median across the three rounds with
-  min–max.
+  min–max. The two-column `h2-serve-4` pair recorded in the LeanIn `v0.20.0`/`v0.21.0` sections
+  comes from separate runs and is historical; the current paired `h2-serve-4` result is recorded
+  under **Paired workstation run: h2-serve-4 (LeanIn v0.20.0 vs v0.21.0)**.
+- **Paired h2-serve-4 rows (req/s).** Two exported repository trees — arm A at commit
+  `397cca4896bb801d9da01a222d12e454639e60c8` with LeanIn pin `b9ec88b8493b9e88fd1b176dc33f65e44a869aac`
+  (`v0.20.0`, interim scoped CPS retention at `recvEvent`/`sendEventPinned`) and arm B at commit
+  `028bf276b7141a1f05ea0bdd4460bb70129289a7` with LeanIn pin
+  `65072940b3526cebdc3ae7163676362059f760ce` (`v0.21.0`, pinned-route event awaits on the
+  connection route machine line), both with `sc_tls` at
+  `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` — are exported outside the repository with
+  `git archive` and each built with its own flake (`nix develop path:$TREE -c bash -c 'cd bench && lake build bench-serving'`). One session alternates A then B for three rounds (A B A B A B) on
+  the same host, with one discard 1000-request warmup on each arm before round 1. Every measured
+  run starts a fresh server process `bench-serving --mode h2-serve --workers 4` (4 carriers) and
+  drives it with `h2load -n 4000 -p h2c -m 8 -c 4` on loopback; no CPU pinning is used. The host
+  load average (`/proc/loadavg`, first field) is read before and after every run and recorded with
+  the per-run row. Rounds are shown raw and never averaged; each arm's headline is the median
+  across the three rounds with min–max, and the figures are workstation development-loop baselines
+  whose values are never asserted.
 - **Dispatcher rows (streams/s and per-stream latency).** One pass submits 200 bodyless `GET /`
   requests over one freshly connected pinned HTTP/2 session to a `bench-serving --mode h2-serve`
   peer serving the same fixed body. Submission is made from four dedicated non-owner OS threads,
@@ -984,10 +1003,11 @@ This section records the `v0.21.0` pin (`65072940b3526cebdc3ae7163676362059f760c
 `sendEventPinned`) on the connection route's machine line, beside the recorded `v0.20.0`
 seam-migration row-set above and its separately recorded `h2-serve-4` measured row. The two sides
 are two recorded workstation row-sets from separate runs: the `v0.20.0` side is the fifteen-arm
-seam-migration matrix at git head `a83d079` on `v0.20.0` (`b9ec88b`) plus the separately recorded
-`h2-serve-4` row (`7450.125` req/s, `7128.55–7771.70`; git head `8474fef` plus the interim seam
-retention bytes), and the `v0.21.0` side is the sixteen-arm matrix below on the machine-line
-bytes. No causal attribution beyond the recorded numbers is claimed across the pair.
+seam-migration matrix at git head `a83d079` on `v0.20.0` (`b9ec88b`), and the `v0.21.0` side is
+the sixteen-arm matrix below on the machine-line bytes. The earlier cross-run `h2-serve-4` pair
+recorded from those separate runs is historical and is superseded by the same-session paired
+result under **Paired workstation run: h2-serve-4 (LeanIn v0.20.0 vs v0.21.0)**; for the remaining
+fifteen arms, no causal attribution beyond the recorded numbers is claimed across the pair.
 
 This is a workstation development-loop run, carrying the caveat: these are workstation
 development-loop baselines; canonical figures come from the leased reference instance. The
@@ -1010,9 +1030,11 @@ run recorded load average `4.60–5.26` (`4.74` at each invocation).
 Headline: median req/s across the two rounds with min–max. All rows: `h2load -n 4000 -c 4`,
 keep-alive, loopback, fixed 200-byte body, one discard 1000-request warmup on `h1-serve`; arms run
 in the declared matrix order in each round. The `v0.20.0` column is the recorded seam-migration
-row-set above (fifteen arms in two interleaved rounds of 4000 requests) together with its
-separately recorded `h2-serve-4` measured row; the `v0.21.0` column and its raw rounds are the
-sixteen-arm matrix on the machine-line bytes.
+row-set above (fifteen arms in two interleaved rounds of 4000 requests); the `v0.21.0` column and
+its raw rounds are the sixteen-arm matrix on the machine-line bytes. The `h2-serve-4` row is
+omitted from this cross-run table: its earlier cross-run pair is historical and is superseded by
+the same-session paired result under **Paired workstation run: h2-serve-4 (LeanIn v0.20.0 vs
+v0.21.0)**.
 
 | Row | LeanIn v0.20.0 median req/s (min–max) | LeanIn v0.21.0 median req/s (min–max) | v0.21.0 Round 1 | v0.21.0 Round 2 | Construction delta |
 | --- | --- | --- | --- | --- | --- |
@@ -1025,7 +1047,6 @@ sixteen-arm matrix on the machine-line bytes.
 | `h1-dispatched-mailbox` | 8686.57 (8382.60–8990.54) | 8761.05 (8681.84–8840.25) | 8840.25 | 8681.84 | `serveDispatched` mailbox selection on 1 carrier and 1 mailbox (capacity 64); `--h1` |
 | `h2-serve` | 6026.28 (5948.08–6104.48) | 6034.65 (5776.62–6292.69) | 5776.62 | 6292.69 | `serveH2` h2c route, per-stream mailbox dispatch, 1 carrier; `-p h2c -m 8` |
 | `h2-serve-m1` | 5791.17 (5584.01–5998.32) | 5706.37 (5659.31–5753.43) | 5659.31 | 5753.43 | `serveH2` h2c route, per-stream mailbox dispatch, 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
-| `h2-serve-4` | 7450.125 (7128.55–7771.70) | 4183.57 (3631.57–4735.56) | 4735.56 | 3631.57 | `serveH2` per-stream mailbox dispatch, 4 carriers (`--workers 4`), pinned-route event awaits on the machine line (`v0.21.0`) / interim scoped CPS retention at `recvEvent`/`sendEventPinned` (`v0.20.0` measured row); `-p h2c -m 8` |
 | `h2-inline` | 8415.00 (8403.91–8426.09) | 8609.10 (8389.82–8828.39) | 8828.39 | 8389.82 | `serveH2` inline selection (no per-stream mailbox), 1 carrier; `-p h2c -m 8` |
 | `h2-inline-m1` | 7171.48 (6968.24–7374.71) | 7331.43 (6737.09–7925.77) | 7925.77 | 6737.09 | `serveH2` inline selection (no per-stream mailbox), 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
 | `node-h2` | 52459.91 (50747.90–54171.91) | 53915.85 (53528.89–54302.82) | 53528.89 | 54302.82 | anchor: `node:http2`, Node v24.21.0; `-p h2c -m 8` |
@@ -1033,7 +1054,15 @@ sixteen-arm matrix on the machine-line bytes.
 | `hyper-h2` | 380412.77 (340657.47–420168.07) | 380916.94 (355618.78–406215.09) | 355618.78 | 406215.09 | anchor: hyper 1.13.1 on Tokio 1.54.2; `-p h2c -m 8` |
 | `hyper-h2-m1` | 128730.81 (126008.06–131453.55) | 129381.26 (127040.59–131721.93) | 131721.93 | 127040.59 | anchor: hyper 1.13.1 on Tokio 1.54.2; matched `-p h2c -m 1 -c 4` (4 outstanding) |
 
-The `h2-serve-4` row on the `v0.21.0` side runs on the flipped machine-line bytes: the
+Historical note: the earlier cross-run `h2-serve-4` pair — 7450.125 req/s (7128.55–7771.70) on
+`v0.20.0` at `397cca4` (interim scoped CPS retention at `recvEvent`/`sendEventPinned`, LeanIn
+`b9ec88b8493b9e88fd1b176dc33f65e44a869aac`) and 4183.57 req/s (3631.57–4735.56) on `v0.21.0` at
+`028bf27` (pinned-route event awaits on the connection route machine line, LeanIn
+`65072940b3526cebdc3ae7163676362059f760ce`) — comes from two separate runs and is superseded by
+the same-session paired result in **Paired workstation run: h2-serve-4 (LeanIn v0.20.0 vs
+v0.21.0)**.
+
+The historical `h2-serve-4` row on the `v0.21.0` side runs on the flipped machine-line bytes: the
 pinned-route event awaits (`recvEvent`, `sendEventPinned`) compose on the connection route's
 machine line instead of the interim CPS retention recorded with the `v0.20.0` measured row. The
 10 s-bound repro matrix — `bench-serving --mode h2-serve --workers N` under
@@ -1093,6 +1122,49 @@ Per-pass raw dispatcher figures:
 | 2 | `worker0-contention` | 1 | 553.56 | 6.979ms | 8.288ms |
 | 2 | `worker0-contention` | 2 | 577.10 | 6.933ms | 7.313ms |
 
+## Paired workstation run: h2-serve-4 (LeanIn v0.20.0 vs v0.21.0)
+
+This is a workstation development-loop run, carrying the caveat: these are workstation
+development-loop baselines; canonical figures come from the leased reference instance. The
+canonical reference-instance rows and the historical sections above are unchanged.
+
+Construction: one session at `2026-12-17T20:46:56Z` on the same host, alternating A then B for
+three rounds (A B A B A B), with no CPU pinning. Host facts: `uname` `Linux 6.18.67`, CPU AMD
+Ryzen 9 7950X3D 16-Core Processor, `nproc=32`, governor `performance`, Lean `4.35.0` (commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), `h2load nghttp2/1.70.0`. Arm A is commit
+`397cca4896bb801d9da01a222d12e454639e60c8` with LeanIn pin
+`b9ec88b8493b9e88fd1b176dc33f65e44a869aac` (`v0.20.0`, interim scoped CPS retention at
+`recvEvent`/`sendEventPinned` over `Pinned.awaitShared`); arm B is commit
+`028bf276b7141a1f05ea0bdd4460bb70129289a7` with LeanIn pin
+`65072940b3526cebdc3ae7163676362059f760ce` (`v0.21.0`, pinned-route event awaits on the
+connection route machine line). Both trees pin `sc_tls` at
+`bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; each tree's `bench/lake-manifest.json` was verified
+against its `bench/.lake/packages/leanin` HEAD, and both trees were exported outside the
+repository with `git archive` and built with their own flake (`nix develop path:$TREE -c bash -c 'cd bench && lake build bench-serving'`, 298 and 322 build jobs, both exit 0). Each measured run
+starts a fresh server process `bench-serving --mode h2-serve --workers 4` (4 carriers) and drives
+it with `h2load -n 4000 -p h2c -m 8 -c 4`; one discard 1000-request warmup runs on each arm
+before round 1. The host load average (`/proc/loadavg`, first field) is recorded as load
+before/after each measured run and listed below. All six measured runs completed 4000 succeeded of
+4000 with 0 failed, 0 errored and 0 timeout, with server exit 0.
+
+Headline: median req/s across the three rounds with min–max. Arm A recorded the higher req/s in
+all three rounds; no causal attribution beyond the recorded paired numbers is claimed.
+
+| Row | Arm A (v0.20.0) median req/s (min–max) | Arm B (v0.21.0) median req/s (min–max) | Construction delta |
+| --- | --- | --- | --- |
+| `h2-serve-4` | 8693.72 (6017.65–10763.02) | 4863.56 (4265.93–7123.72) | A: `serveH2` per-stream mailbox dispatch, 4 carriers (`--workers 4`), interim scoped CPS retention at `recvEvent`/`sendEventPinned`; B: pinned-route event awaits on the machine line; 4 carriers, `-p h2c -m 8`; same-session alternating A/B |
+
+Per-round raw h2load figures bound to the same runs:
+
+| Round | Arm | req/s | p50 | p99 | Load before | Load after |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | A | 10763.02 | 2.84ms | 4.48ms | 0.97 | 0.97 |
+| 1 | B | 7123.72 | 4.18ms | 8.74ms | 0.97 | 0.97 |
+| 2 | A | 6017.65 | 4.38ms | 9.64ms | 0.97 | 1.21 |
+| 2 | B | 4863.56 | 4.35ms | 14.83ms | 1.21 | 1.21 |
+| 3 | A | 8693.72 | 2.99ms | 7.35ms | 1.21 | 1.21 |
+| 3 | B | 4265.93 | 5.97ms | 16.93ms | 1.21 | 1.21 |
+
 ## Reproducing
 
 Run every command through the flake from the repository root. Raw benchmark output under
@@ -1115,6 +1187,28 @@ was verified materialized under `bench/.lake/packages/leanin` at
 `65072940b3526cebdc3ae7163676362059f760ce` (`v0.21.0`) and `sc_tls` at `bc21224` (`v0.7.0`),
 matching the bench manifest, before measuring; the commands ran inside the dev shell through the
 flake.
+
+- Paired `h2-serve-4` run (two trees exported outside the repository with
+  `git archive <rev> | tar -x -C "$TREE"` at their commits, each with
+  `bench/.lake/packages/leanin` materialized at its manifest pin and `bench/.lake/packages/sc_tls`
+  at `bc21224`, and each built with
+  `nix develop "path:$TREE" -c bash -c 'cd bench && lake build bench-serving'`; the driver
+  alternates the two server binaries A then B for each round with a fresh server per run, one
+  discard warmup per arm, `bench-serving --mode h2-serve --workers 4` and
+  `h2load -n 4000 -p h2c -m 8 -c 4`, and prints `paired-meta` lines, one `paired` line per run
+  with load before and after, and raw files under the output directory):
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serve-4.sh \
+    --server-a "$TREE_A/bench/.lake/build/bin/bench-serving" \
+    --server-b "$TREE_B/bench/.lake/build/bin/bench-serving" \
+    --git-head-a 397cca4896bb801d9da01a222d12e454639e60c8 \
+    --git-head-b 028bf276b7141a1f05ea0bdd4460bb70129289a7 \
+    --leanin-a b9ec88b8493b9e88fd1b176dc33f65e44a869aac \
+    --leanin-b 65072940b3526cebdc3ae7163676362059f760ce \
+    --rounds 3 --nrequests 4000 --warmup 1000 \
+    --out bench/results/paired-h2-serve-4
+  ```
 
 - Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-serve`;
   `--rounds N` and `--nrequests N` select other sizes and `--skip-arm NAME` omits one declared arm,
@@ -1211,6 +1305,7 @@ flake.
   nix develop "path:$PWD" -c bash bench/contracts/microbench-structure.sh
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
+  nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serve-4-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/anchor-servers.sh
   nix develop "path:$PWD" -c bash bench/contracts/dispatcher-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/decomp-shape.sh

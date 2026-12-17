@@ -5,7 +5,7 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the eight benchmark contract commands appears exactly once;
+# Outcome: each of the nine benchmark contract commands appears exactly once;
 # the advisory (non-gating) statement and the PERFORMANCE.md pointer are
 # present; the inventory's existing anchors (the Checks heading, the
 # Dependencies heading, and the last pre-existing check command) are intact;
@@ -30,15 +30,23 @@ for cmd in \
   bench/contracts/decomp-shape.sh \
   bench/contracts/anchor-servers.sh \
   bench/contracts/dispatcher-shape.sh \
-  bench/contracts/performance-doc-shape.sh; do
+  bench/contracts/performance-doc-shape.sh \
+  bench/contracts/paired-h2-serve-4-shape.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times, expected exactly 1\n' "$cmd" "$n" >&2
     fail=1
   fi
 done
+block="$(sed -n '/^The benchmark surface has its own advisory/,/^## Dependencies$/{/^## Dependencies$/d;p}' "$doc")"
+# shellcheck disable=SC2016
+block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serve-4-shape.sh' || true)"
+if [ "${block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: paired-h2-serve-4-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${block_command_count:-0}" >&2
+  fail=1
+fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all eight bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all nine bench contract commands listed exactly once\n'
 fi
 
 require_fact() {
@@ -71,7 +79,6 @@ fi
 # Vocabulary guard, scoped to the appended advisory block (lead-in line through
 # the Dependencies heading).
 if grep -qF 'The benchmark surface has its own advisory' "$doc"; then
-  block="$(sed -n '/^The benchmark surface has its own advisory$/,/^## Dependencies$/{/^## Dependencies$/d;p}' "$doc")"
   if printf '%s\n' "$block" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal)\b'; then
     printf 'FAIL vocabulary: process vocabulary in the appended block\n' >&2
     fail=1
