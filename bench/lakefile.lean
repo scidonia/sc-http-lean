@@ -80,3 +80,17 @@ lean_exe «bench-h2-decomp» where
   root := `H2Decompose
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The bench-side stage analysis executable: parses the route's single-line stage dump and the raw
+`h2load` output, reports per-stage p50/p99 and per-request crossing counts, and folds them into
+the decomposition-v2 rows with their provenance labels. -/
+@[default_target]
+lean_exe «bench-h2-stage» where
+  root := `H2StageAnalyze
+  srcDir := "."
+/-- The socket-write path micro-driver: times the same encoded fixed-response write stream to a
+real draining loopback peer and to a draining peer on the host's non-loopback interface address. -/
+@[default_target]
+lean_exe «bench-socket-write» where
+  root := `SocketWriteBench
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

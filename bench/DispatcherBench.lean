@@ -129,13 +129,15 @@ def Arm.name : Arm → String
 
 def arms : Array Arm := #[.baseline, .worker0Contention]
 
-/-- The parsed command-line options: the required peer port and the per-pass stream count. -/
+/-- The parsed command-line options: the required peer port, the per-pass stream count, and the
+diagnostic metered-executor mode. -/
 structure Options where
   port : Nat
   streams : Nat := defaultStreams
+  metered : Bool := false
 
 def usage : String :=
-  "usage: bench-dispatcher --port <n> [--streams <n>]"
+  "usage: bench-dispatcher --port <n> [--streams <n>] [--metered]"
 
 private def parseNatural (flag value : String) : IO Nat := do
   match value.toNat? with
@@ -144,26 +146,28 @@ private def parseNatural (flag value : String) : IO Nat := do
       throw (IO.userError
         s!"{flag} expects a natural number, got {reprStr value}")
 
-private def parseArgsAux (args : List String) (port? : Option Nat) (streams : Nat) :
-    IO Options := do
+private def parseArgsAux (args : List String) (port? : Option Nat) (streams : Nat)
+    (metered : Bool) : IO Options := do
   match args with
   | [] =>
       match port? with
-      | some port => pure { port := port, streams := streams }
+      | some port => pure { port := port, streams := streams, metered := metered }
       | none =>
           throw (IO.userError s!"--port is required\n{usage}")
   | "--port" :: value :: rest => do
       let port ← parseNatural "--port" value
-      parseArgsAux rest (some port) streams
+      parseArgsAux rest (some port) streams metered
   | "--streams" :: value :: rest => do
       let streams ← parseNatural "--streams" value
-      parseArgsAux rest port? streams
+      parseArgsAux rest port? streams metered
+  | "--metered" :: rest =>
+      parseArgsAux rest port? streams true
   | arg :: _ =>
       throw (IO.userError
         s!"missing value or unexpected argument {reprStr arg}\n{usage}")
 
 def parseArgs (args : List String) : IO Options := do
-  let options ← parseArgsAux args none defaultStreams
+  let options ← parseArgsAux args none defaultStreams false
   if options.port == 0 || options.port > 65535 then
     throw (IO.userError
       s!"--port expects a port in 1..65535, got {options.port}")
@@ -206,6 +210,18 @@ def formatLatencyNanos (nanos : Nat) : String :=
     let seconds := nanos / 1_000_000_000
     let fraction := (nanos % 1_000_000_000) / 1_000_000
     s!"{seconds}.{padLeft3 fraction}s"
+
+private def padLeft6 (n : Nat) : String :=
+  let text := toString n
+  if text.length >= 6 then text
+  else String.ofList (List.replicate (6 - text.length) '0') ++ text
+
+/-- A ratio as a decimal with six fractional digits. -/
+def formatFraction6 (numerator denominator : Nat) : String :=
+  if denominator == 0 then "0.000000"
+  else
+    let scaled := (numerator * 1_000_000) / denominator
+    s!"{scaled / 1_000_000}.{padLeft6 (scaled % 1_000_000)}"
 
 /-- Nearest-rank percentile over an ascending-sorted array of nanosecond samples. -/
 def percentile (sorted : Array Nat) (percent : Nat) : Nat :=
@@ -507,7 +523,11 @@ def measurePass (arm : Arm) (passNumber : Nat) (label : String) (options : Optio
     (contentionHead : ByteArray) :
     IO (Except IO.Error PassResult) := do
   LeanIn.Runtime.withCarrierLoop fun lp => do
-    let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let executor ←
+      if options.metered then
+        LeanIn.Sched.Executor.newMetered LeanIn.Task.Item 256 1
+      else
+        LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
     let hooks ← LeanIn.Runtime.Hooks.new
     let clock := LeanIn.Runtime.Clock.live hooks
     let controls ← TransportLeanin.Controls.withoutStop hooks clock
@@ -522,6 +542,24 @@ def measurePass (arm : Arm) (passNumber : Nat) (label : String) (options : Optio
         | .ok session =>
             runConnectedPass arm passNumber label options lp executor session contentionHead
       catch error => pure (.error error)
+    if options.metered then
+      let (ready, parked) ← LeanIn.Sched.Executor.observe executor
+      let counters? ← LeanIn.Sched.Executor.metrics executor
+      let durationNanos :=
+        match outcome with
+        | .ok result => result.durationNanos
+        | .error _ => 0
+      let carrierCount := match counters? with
+        | some counters => toString counters.length
+        | none => "none"
+      IO.println s!"dispatcher-metrics arm={arm.name} pass={passNumber} ready={ready} parked={parked} carrier_count={carrierCount} metered=true cadence=after-pass-before-executor-stop"
+      match counters? with
+      | some counters =>
+          let mut index := 0
+          for counter in counters do
+            IO.println s!"dispatcher-metrics arm={arm.name} pass={passNumber} carrier={index} tid={counter.tid} fired={counter.fired} busy_nanos={counter.busyNanos} busy_fraction={formatFraction6 counter.busyNanos durationNanos}"
+            index := index + 1
+      | none => pure ()
     executor.stop
     pure outcome
 

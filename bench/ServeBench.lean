@@ -171,6 +171,7 @@ structure Options where
   mode : Mode
   workers : Option Nat := none
   count? : Option Nat := none
+  metered : Bool := false
 
 /-- The carrier count for a mode whose default is `default`: `--workers` when given, otherwise
 `default`. -/
@@ -188,31 +189,34 @@ private def parseNatural (flag value : String) : IO Nat := do
         s!"{flag} expects a natural number, got {reprStr value}")
 
 private def parseArgsAux (args : List String) (mode? : Option Mode) (workers : Option Nat)
-    (count? : Option Nat) : IO Options := do
+    (count? : Option Nat) (metered : Bool) : IO Options := do
   match args with
   | [] =>
       match mode? with
-      | some mode => pure { mode := mode, workers := workers, count? := count? }
+      | some mode =>
+          pure { mode := mode, workers := workers, count? := count?, metered := metered }
       | none =>
           throw (IO.userError s!"--mode is required\n{usage}")
   | "--mode" :: value :: rest => do
       match parseMode? value with
-      | some mode => parseArgsAux rest (some mode) workers count?
+      | some mode => parseArgsAux rest (some mode) workers count? metered
       | none =>
           throw (IO.userError
             s!"unknown mode {reprStr value}\n{usage}")
   | "--workers" :: value :: rest => do
       let n ← parseNatural "--workers" value
-      parseArgsAux rest mode? (some n) count?
+      parseArgsAux rest mode? (some n) count? metered
   | "--count" :: value :: rest => do
       let n ← parseNatural "--count" value
-      parseArgsAux rest mode? workers (some n)
+      parseArgsAux rest mode? workers (some n) metered
+  | "--metered" :: rest =>
+      parseArgsAux rest mode? workers count? true
   | arg :: _ =>
       throw (IO.userError
         s!"missing value or unexpected argument {reprStr arg}\n{usage}")
 
 def parseArgs (args : List String) : IO Options :=
-  parseArgsAux args none none none
+  parseArgsAux args none none none false
 
 /-! ## Shutdown on stdin EOF -/
 
@@ -381,12 +385,35 @@ def runH1DispatchedMailbox (options : Options) (context : HandlerContext) (shutd
 /-- The h2c `serveH2` route on `p` carriers with the given dispatch selection. -/
 def runH2Serve (p : Nat) (dispatch : H2Dispatch) (options : Options) (context : HandlerContext)
     (shutdown : Shutdown) (watchStdin : Bool) : IO (Except IO.Error Unit) := do
-  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
+  let executor ←
+    if options.metered then
+      LeanIn.Sched.Executor.newMetered LeanIn.Task.Item 256 p
+    else
+      LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
   shutdown.registerExecutor executor.stop true
-  let (_carriers, outcome) ←
+  let (carriers, outcome) ←
     HttpServerLeanin.serveH2 executor context p (LeanIn.Runtime.loopback 0) h2Handler
       h2FailureLine (options := { dispatch := dispatch }) (count? := options.count?)
       (announce := announcePort shutdown watchStdin)
+  if options.metered then
+    let metrics ← LeanIn.Runtime.Carriers.metrics carriers
+    let carrierCount := match metrics.carriers with
+      | some counters => toString counters.length
+      | none => "none"
+    IO.println s!"serve-metrics mode=h2-serve ready={metrics.ready} parked={metrics.parked} carrier_count={carrierCount} metered=true cadence=after-route-return-before-executor-stop"
+    match metrics.carriers with
+    | some counters =>
+        let mut index := 0
+        for counter in counters do
+          IO.println s!"serve-metrics mode=h2-serve carrier={index} tid={counter.tid} fired={counter.fired} busy_nanos={counter.busyNanos}"
+          index := index + 1
+    | none => pure ()
+    let observations ← LeanIn.Runtime.Carriers.loopObservations carriers
+    for observation in observations do
+      let ownerTid := match observation.ownerTid with
+        | some tid => toString tid
+        | none => "none"
+      IO.println s!"serve-metrics mode=h2-serve loop_worker_index={observation.workerIndex} owner_tid={ownerTid} native_handle={observation.nativeHandle} poll_count={observation.pollCount} signal_waiter={reprStr observation.signalWaiter}"
   shutdown.stopExecutorOnce
   pure outcome
 
