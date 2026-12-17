@@ -240,3 +240,11 @@ lean_exe «http-server-leanin-h2-outbound-seam-contract» where
   root := `H2OutboundSeamContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The H1 machine-seam contract: the scheduled `recvTimed` branch at the public H1 route over
+check-owned loopback sockets under a non-swept harness clock, and the `Server.liftIO`
+IO-exception capture at the public buffered route with a scripted throwing response body source.
+It is not a default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h1-machine-contract» where
+  root := `H1MachineContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

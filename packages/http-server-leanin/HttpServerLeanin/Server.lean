@@ -94,13 +94,21 @@ private def wire (requestLimits : RequestLimits) : Http.Wire.Limits :=
 end RequestLimits
 
 /-- Lift one `IO` action into the route's failing task effect: an exception becomes the
-computation's error value rather than escaping the carrier. -/
-private def liftIO {α : Type} (action : IO α) : LeanIn.Task.EAsync IO.Error α :=
-  ⟨fun k ctx => do
-    let result ← EIO.catchExceptions (Except.ok <$> action)
+computation's error value rather than escaping the carrier.
+
+Mapping note: the hand-written CPS constructor is replaced by the library lift
+`EAsync.ofAsync (Async.ofIO …)` over an action that catches `IO` exceptions with
+`EIO.catchExceptions`, followed by the `EAsync` monad's error match. The action runs in the caller's
+`Task.Ctx` verbatim and no `awaitOp` context is synthesized; a caught exception is returned as the
+computation's error value and never escapes the carrier. -/
+private def liftIO {α : Type} (action : IO α) : LeanIn.Task.EAsync IO.Error α := do
+  let result ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
+    (EIO.catchExceptions (Except.ok <$> action)
       (fun (error : IO.Error) =>
-        (pure (Except.error error) : BaseIO (Except IO.Error α)))
-    k result ctx⟩
+        (pure (Except.error error) : BaseIO (Except IO.Error α)))))
+  match result with
+  | .ok value => pure value
+  | .error error => throw error
 
 /-- The width of a route's blocking pool, which serves an unknown-length response body: such a
 producer may wait indefinitely between pieces — a kept-open event stream is the ordinary case — so

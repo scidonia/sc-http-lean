@@ -36,6 +36,9 @@ require «websocket-leanin» from "../../packages/websocket-leanin"
 /-- The RFC 6455 client over the `std` carrier, and its shared check cases. -/
 require «websocket-std» from "../../packages/websocket-std"
 
+/-- The LeanIn HTTP/1.1 server routes, exercised over loopback with a harness clock. -/
+require «http-server-leanin» from "../../packages/http-server-leanin"
+
 /-- The suite's own source modules. A `lean_exe` compiles only its root module, so the modules
 the root imports are registered here as a library; without this the executable cannot resolve
 `SuiteReport` or the case modules. `Main` stays the executable's root and is not a library root. -/
@@ -98,6 +101,14 @@ by the M1 shape oracle against the frozen base-execution reference trace, with a
 divergent control rejected. -/
 lean_exe «http-wstrace-contract» where
   root := `WsTraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The focused H1 machine-seam real-execution trace contract: the scheduled-branch rows and
+the buffered-route IO-throw capture produce live crossing traces at the injectable clock,
+client, handler and source boundaries, paired by the M1 shape oracle against the frozen
+base-execution reference traces, with a constructed divergent control rejected. -/
+lean_exe «http-h1trace-contract» where
+  root := `H1TraceContract
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
