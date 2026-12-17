@@ -738,6 +738,34 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "full check gate and the h2/websocket contract blocks green"
       ],
       "commit": "transport-leanin: adopt the machine-form cancelable receive in the read paths"
+    },
+    {
+      "id": "W9",
+      "title": "Flip the remaining compiled-bracket keep-list shells onto the machine line",
+      "outcome": "The eleven CPS keep-list shells retained by W2 with flip condition leanin#205 (H2.lean producer/reader spawn and bracket shells, Server.lean serveShared finalizer and mailboxJob spawn shells, Exchange.lean guard/finalizer and spawn shells) run on the v0.21.0 compiled bracket/finalizer/spawn composition, with behavior preserved and pinned against their reference CPS shapes, the keep-list comments retired, and the full check gate plus the h2/transport/websocket contract blocks green (#117).",
+      "dependsOn": [
+        "W5",
+        "W4",
+        "W8"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/check/",
+        "packages/http-server-leanin/check/",
+        "tests/",
+        "AGENTS.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "per-site trace-pair shape pairing against the reference CPS shape under the M1 oracle (or a recorded base observation where the boundary is genuinely absent)",
+        "the keep-list comments retired and replaced with repository-sentence mapping notes",
+        "the full check gate plus the h2, transport-leanin and websocket-leanin contract blocks green",
+        "split final review with planner sign-off"
+      ],
+      "commit": "machine: flip the compiled-bracket keep-list shells onto the machine line"
     }
   ]
 }
@@ -769,8 +797,11 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
 - **W8 — Cancelable receive adoption (Standard).** #112: the read paths adopt leanin#209's
   machine-form cancelable receive over PinnedConn (per-call deadline and stop, typed outcomes).
   Follows W3 and W7 (same files).
+- **W9 — Remaining compiled-bracket keep-list flips (Assurance).** #117: the eleven CPS shells
+  W2 retained with flip condition leanin#205 (H2/Server/Exchange) move onto the v0.21.0 compiled
+  bracket/finalizer/spawn composition. Follows W5, W4 and W8 (same files).
 
-The width-one chain W1 → W2 → {W5} → {W3, W4, W6, W7, W8} is intentional: W1 is forced and
+The width-one chain W1 → W2 → {W5} → {W3, W4, W6, W7, W8} → W9 is intentional: W1 is forced and
 reshapes the surface W2 migrates; W5 moves the pins and flips the two retained awaits so the
 followers build on the bumped, machine-line tree; the followers share migrated surfaces and
 serialize after W2/W5 (and their own overlaps) to keep one writer per path. The bench re-run
