@@ -32,6 +32,18 @@ pins move `v0.18.0` (`1fabec3`) to `v0.20.0` (`b9ec88b`).
   in `docs/PERFORMANCE.md`, so the 0.18-era figures are re-run at 0.20.0 on the same matrix and
   contract shape. The pair is the designed before/after experiment for the machine VM's effect on
   the surfaces sc-http-lean ships.
+- The v0.21.0 bump and the flip of the two retained pinned-route awaits (W5): LeanIn v0.21.0
+  ships the awaited-pinned-connection waiter-delivery fix (leanin#217) on the connection route's
+  owner push, plus `PinnedConn.recvWith?` (#209), the documented heterogeneous select idiom
+  (#211), the plain-executor carrier snapshot (#212), compiled `finally`/bracket finalization
+  (#205), teardown ordering and `Runtime.Drain`/`Service.drainWith` (#208/#197), the listener
+  abort-flake fix (#207), and the SPSC/MPSC handoff cores (#214/#215). W2's interim CPS retention
+  at `recvEvent`/`sendEventPinned` names leanin#217 and the pin bump as its flip condition, so
+  W5 pins all five manifests to `v0.21.0` (`65072940...`), flips those two awaits to the machine
+  line, re-measures `h2-serve` at workers=4 with the >=10-consecutive-clean bar, records the
+  0.20.0/0.21.0 bench pair, and posts the result and keep-list update on leanin#217. The other
+  0.21.0 adoptions (#112 recvWith?, #113 select idiom, #114 snapshot, #89 drain) follow in their
+  own items/slices after the bump.
 - What stays blocked, unchanged: #15 and #14 (their blocker is Lean core `Std.Async`, unfiled
   upstream — leanin 0.20.0 does not touch it) and #70 (provisioning decision, ours).
 
@@ -553,11 +565,50 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
       "commit": "machine: migrate the CPS seams to the async-def machine line"
     },
     {
+      "id": "W5",
+      "title": "Bump to LeanIn v0.21.0 and flip the retained pinned-route awaits",
+      "outcome": "All five LeanIn pins move to v0.21.0 with manifest revisions verified against the tag commit (65072940...); the two pinned-route awaits W2 retained in CPS (recvEvent, sendEventPinned in HttpServerLeanin/H2.lean) return to the machine line now that the awaited-pinned-connection waiter delivery fix (leanin#217) is in the release, with the flip-condition keep-list entries updated; the full check gate and the h2 contract blocks stay green at the new pin; h2-serve at --workers 4 is re-measured on the reference instance (>=10 consecutive clean runs) with the 0.20.0/0.21.0 bench pair recorded in docs/PERFORMANCE.md and the measured result and keep-list update posted on leanin#217.",
+      "dependsOn": [
+        "W2"
+      ],
+      "consumes": [
+        "CPS-SEAMS"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "tests/suite/lakefile.lean",
+        "tests/suite/lake-manifest.json",
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "bench/",
+        "docs/PERFORMANCE.md",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "all five manifests resolve v0.21.0 with the rev read back to the tag commit 65072940b3526cebdc3ae7163676362059f760ce",
+        "the two retained pinned-route awaits (recvEvent, sendEventPinned) on the machine line; the flip-condition keep-list entries updated",
+        "the h2-serve multi-carrier repro green: >=10 consecutive clean runs at --workers 4 on the reference instance",
+        "the 0.20.0/0.21.0 bench pair recorded in docs/PERFORMANCE.md with construction stated",
+        "full check gate and h2 contract blocks green at the new pin",
+        "the measured result and keep-list update posted on leanin#217"
+      ],
+      "commit": "leanin: pin v0.21.0 and flip the pinned-route awaits to the machine line"
+    },
+    {
       "id": "W3",
       "title": "Connect ownership and owner affinity on the migrated surfaces",
       "outcome": "A task running on any driven lane can open an outbound h2 connection placed on its own lane (the isOwner preflight relaxed to the keyed composition), the wake push keys to connectPinnedChecked's returned owner index, and the discriminating contract pins owner == k with siblings opening streams over it; #87's owner-affinity client follows on the same surface.",
       "dependsOn": [
-        "W2"
+        "W2",
+        "W5"
       ],
       "consumes": [
         "DISPATCH-LOOP",
@@ -591,7 +642,8 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
       "title": "Adopt the episode drain combinator in serveDispatched teardown",
       "outcome": "serveDispatched's teardown runs on the A197 drain combinator composed with A189 handler cancellation: stop accepting, drain or cancel in-flight handlers, close, with typed per-task outcomes distinguishing clean close from failure at every step, and the drain contract pinning the lossless property on the group route.",
       "dependsOn": [
-        "W2"
+        "W2",
+        "W5"
       ],
       "consumes": [
         "CPS-SEAMS",
@@ -629,7 +681,11 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
   branch is the design record. Consumes the dispatcher and the migrated seams.
 - **W4 — Drain adoption (Standard).** #89's combinator move, typed outcomes preserved. Consumes
   the migrated seams and declares `DRAIN-ADOPTION`.
+- **W5 — LeanIn 0.21.0 bump and locked flip (Standard).** Five pins to `v0.21.0`, the two
+  retained pinned-route awaits back on the machine line (leanin#217), the h2-serve-4 re-measure
+  with the >=10-clean bar, the 0.20.0/0.21.0 bench pair, and the result posted on leanin#217.
 
-The width-one chain W1 → W2 → {W3, W4} is intentional: W1 is forced and reshapes the surface W2
-migrates; W3 and W4 both touch migrated surfaces and are serialized after W2 to keep one writer
-per path. The bench re-run rides W1's gate.
+The width-one chain W1 → W2 → {W5} → {W3, W4} is intentional: W1 is forced and reshapes the
+surface W2 migrates; W5 moves the pins and flips the two retained awaits so W3 and W4 build on
+the bumped, machine-line tree; W3 and W4 both touch migrated surfaces and serialize after W2/W5
+to keep one writer per path. The bench re-run rides W1's gate; W5 re-measures h2-serve-4.
