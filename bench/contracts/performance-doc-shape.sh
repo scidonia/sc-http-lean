@@ -11,9 +11,11 @@
 # headings and facts (the byte-identical body digest, the verified TCP_NODELAY
 # symmetry citation, the reference-instance cadence, the hyper runtime-model
 # gap framing, the workstation-baseline caveat, the carrier-snapshot
-# Construction corroboration and cadence), names the real reproduction
-# commands, contains no superseded busy-spin figures, and contains no process
-# vocabulary.
+# Construction corroboration and cadence), carries the paired workstation
+# section heading and its construction facts, names the real reproduction
+# commands including both paired commands, keeps the historical cross-run note
+# with its old figures and commits, contains no superseded busy-spin figures,
+# no process vocabulary, and no cross-run two-column h2-serve-4 headline row.
 # Run from the repository root.
 set -u
 
@@ -47,6 +49,7 @@ require_heading serving '### Serving routes'
 require_heading dispatcher '### Outbound dispatcher'
 require_heading micro '### Pure-core microbenchmarks'
 require_heading reproducing '## Reproducing'
+require_heading paired '## Paired workstation run: h2-serve-4 (LeanIn v0.20.0 vs v0.21.0)'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS headings: all required headings present\n'
 fi
@@ -97,6 +100,31 @@ if [ "$fail" -eq 0 ]; then
   printf 'PASS facts: required construction facts present\n'
 fi
 
+paired_section="$(sed -n '/^## Paired workstation run: h2-serve-4 (LeanIn v0\.20\.0 vs v0\.21\.0)$/,/^## Reproducing$/{/^## Reproducing$/d;p}' "$doc")"
+require_paired_fact() {
+  if ! printf '%s\n' "$paired_section" | grep -qF -- "$2"; then
+    printf 'FAIL paired-facts: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_paired_fact paired-commit-a '397cca4896bb801d9da01a222d12e454639e60c8'
+require_paired_fact paired-commit-b '028bf276b7141a1f05ea0bdd4460bb70129289a7'
+require_paired_fact paired-leanin-pin-a 'b9ec88b8493b9e88fd1b176dc33f65e44a869aac'
+require_paired_fact paired-leanin-pin-b '65072940b3526cebdc3ae7163676362059f760ce'
+require_paired_fact paired-sctls-pin 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_paired_fact paired-same-session 'Construction: one session'
+require_paired_fact paired-alternation 'on the same host, alternating A then B'
+require_paired_fact paired-rounds 'three rounds (A B A B A B)'
+require_paired_fact paired-h2load 'h2load -n 4000 -p h2c -m 8 -c 4'
+require_paired_fact paired-warmup 'one discard 1000-request warmup runs on each arm'
+require_paired_fact paired-loadavg '`/proc/loadavg`, first field'
+require_paired_fact paired-load-columns '| Load before | Load after |'
+require_paired_fact paired-higher-arm 'Arm A recorded the higher req/s in'
+require_paired_fact paired-higher-all-rounds-no-causal 'all three rounds; no causal attribution beyond the recorded paired numbers is claimed.'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS paired-facts: paired heading and construction facts present\n'
+fi
+
 require_command() {
   if ! grep -qF -- "$2" "$doc"; then
     printf 'FAIL reproducing: missing %s\n' "$1" >&2
@@ -120,6 +148,18 @@ if [ "$fail" -eq 0 ]; then
   printf 'PASS reproducing: real invocations named\n'
 fi
 
+require_reproducing_command() {
+  if ! sed -n '/^## Reproducing$/,$p' "$doc" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-paired: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_reproducing_command paired-driver 'bench/scripts/run-paired-h2-serve-4.sh'
+require_reproducing_command contract-paired 'bench/contracts/paired-h2-serve-4-shape.sh'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS reproducing-paired: paired driver and contract named\n'
+fi
+
 if grep -qi 'busy-spin' "$doc"; then
   printf 'FAIL supersession: busy-spin construction or figures present\n' >&2
   fail=1
@@ -130,6 +170,31 @@ if grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal)\b' "$doc"; the
 fi
 if [ "$fail" -eq 0 ]; then
   printf 'PASS guards: no superseded figures, no process vocabulary\n'
+fi
+
+require_historical_fact() {
+  if ! grep -qF -- "$2" "$doc"; then
+    printf 'FAIL historical: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_historical_fact historical-label 'Historical note: the earlier cross-run `h2-serve-4` pair'
+require_historical_fact historical-v020-figure '7450.125 req/s (7128.55–7771.70)'
+require_historical_fact historical-v021-figure '4183.57 req/s (3631.57–4735.56)'
+require_historical_fact historical-v020-commit ' at `397cca4`'
+require_historical_fact historical-v021-commit '`028bf27` (pinned-route event awaits'
+
+if grep -qF '| `h2-serve-4` | 7450.125 (7128.55–7771.70) | 4183.57' "$doc"; then
+  printf 'FAIL supersession: cross-run two-column h2-serve-4 row present as headline\n' >&2
+  fail=1
+fi
+v021_section="$(sed -n '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/,/^## Paired workstation run:/{/^## Paired workstation run:/d;p}' "$doc")"
+if printf '%s\n' "$v021_section" | grep -qE '^\| `h2-serve-4` \|'; then
+  printf 'FAIL supersession: v0.21.0 section still carries a headline h2-serve-4 row\n' >&2
+  fail=1
+fi
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS paired-guards: historical note present, cross-run two-column row absent\n'
 fi
 
 exit "$fail"

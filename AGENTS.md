@@ -1032,6 +1032,12 @@ not checks.
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
   ```
+- Paired `h2-serve-4` driver shape: asserts the paired driver prints keyed metadata and
+  alternating A/B paired lines with load before and after, clean counts, and raw files, with
+  values never asserted:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serve-4-shape.sh
+  ```
 - Decomposition shape: asserts the decomposition instrument builds natively and prints its keyed
   meta lines, one validation line per component row, the six component rows in pipeline order over
   two passes, and cycle, throughput, and remainder lines per pass against a loopback peer, with
