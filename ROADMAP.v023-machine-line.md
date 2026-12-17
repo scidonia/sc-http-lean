@@ -609,8 +609,7 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
       "title": "Connect ownership and owner affinity on the migrated surfaces",
       "outcome": "A task running on any driven lane can open an outbound h2 connection placed on its own lane (the isOwner preflight relaxed to the keyed composition), the wake push keys to connectPinnedChecked's returned owner index, and the discriminating contract pins owner == k with siblings opening streams over it; #87's owner-affinity client follows on the same surface.",
       "dependsOn": [
-        "W2",
-        "W5"
+        "W2"
       ],
       "consumes": [
         "DISPATCH-LOOP",
