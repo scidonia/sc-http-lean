@@ -386,6 +386,17 @@ def printPassResult (result : PassResult) : IO Unit := do
   IO.println s!"dispatcher {result.arm.name} {result.pass} streams_s={formatRate result.streams result.durationNanos} p50={formatLatencyNanos result.p50Nanos} p99={formatLatencyNanos result.p99Nanos}"
   (← IO.getStdout).flush
 
+/-- Print one carrier snapshot row per worker, in worker order, read from the pass's executor
+after the pass returns and before executor stop. Each field is an independent approximate read;
+no value is part of the pass's measurement. -/
+def printCarrierSnapshots (arm : Arm) (passNumber : Nat) (metered : Bool)
+    (executor : BenchExecutor) : IO Unit := do
+  let snapshots ← LeanIn.Sched.Executor.carrierSnapshots executor
+  let mut index := 0
+  for snapshot in snapshots do
+    IO.println s!"dispatcher-carrier arm={arm.name} pass={passNumber} carrier={index} worker_index={snapshot.workerIndex} park_count={snapshot.parkCount} unpark_count={snapshot.unparkCount} queue_depth={snapshot.queueDepth} pinned_depth={snapshot.pinnedDepth} metered={metered} cadence=after-pass-before-executor-stop"
+    index := index + 1
+
 /-- Close the pass's session from a non-owner thread while the owner keeps the loop driven,
 bounded by `timeoutMs`. -/
 def awaitCloseBounded (session : TransportLeanin.H2.Outbound.Session)
@@ -560,6 +571,7 @@ def measurePass (arm : Arm) (passNumber : Nat) (label : String) (options : Optio
             IO.println s!"dispatcher-metrics arm={arm.name} pass={passNumber} carrier={index} tid={counter.tid} fired={counter.fired} busy_nanos={counter.busyNanos} busy_fraction={formatFraction6 counter.busyNanos durationNanos}"
             index := index + 1
       | none => pure ()
+    printCarrierSnapshots arm passNumber options.metered executor
     executor.stop
     pure outcome
 

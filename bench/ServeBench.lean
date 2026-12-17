@@ -318,6 +318,17 @@ def Shutdown.awaitMonitor (shutdown : Shutdown) : IO Unit := do
           | .error error =>
               IO.eprintln s!"bench-serving: stdin monitor task failed: {error}"
 
+/-- Print one carrier snapshot row per worker, in worker order, read from the active route's
+executor after the route returns and before executor stop. Each field is an independent
+approximate read; no value is part of the route's measurement. -/
+def printCarrierSnapshots {cap : Nat} (mode : Mode) (metered : Bool)
+    (executor : LeanIn.Sched.Executor LeanIn.Task.Item cap) : IO Unit := do
+  let snapshots ← LeanIn.Sched.Executor.carrierSnapshots executor
+  let mut index := 0
+  for snapshot in snapshots do
+    IO.println s!"serve-carrier mode={mode.name} carrier={index} worker_index={snapshot.workerIndex} park_count={snapshot.parkCount} unpark_count={snapshot.unparkCount} queue_depth={snapshot.queueDepth} pinned_depth={snapshot.pinnedDepth} metered={metered} cadence=after-route-return-before-executor-stop"
+    index := index + 1
+
 /-! ## The route runners -/
 
 /-- The pinned group-carrier `serve` route on one carrier. -/
@@ -329,6 +340,7 @@ def runH1Serve (options : Options) (context : HandlerContext) (shutdown : Shutdo
   let (_carriers, outcome) ←
     HttpServerLeanin.serve executor context p (LeanIn.Runtime.loopback 0) pinnedHandler
       (count? := options.count?) (announce := announcePort shutdown watchStdin)
+  printCarrierSnapshots options.mode options.metered executor
   shutdown.stopExecutorOnce
   pure outcome
 
@@ -349,6 +361,7 @@ def runH1Shared (options : Options) (response : Http.Server.Response) (shutdown 
     HttpServerLeanin.serveShared serverContext (LeanIn.Runtime.loopback 0) options.count?
       (announcePort shutdown watchStdin) (sharedHandler response) {}
       (fun error => IO.eprintln s!"bench-serving serveShared body failure: {error}")
+  printCarrierSnapshots options.mode options.metered executor
   shutdown.stopExecutorOnce
   pure outcome
 
@@ -362,6 +375,7 @@ def runH1Dispatched (p : Nat) (options : Options) (context : HandlerContext) (sh
     HttpServerLeanin.serveDispatched executor context p (LeanIn.Runtime.loopback 0) selection
       (options := {}) (count? := options.count?)
       (announce := announcePort shutdown watchStdin)
+  printCarrierSnapshots options.mode options.metered executor
   shutdown.stopExecutorOnce
   pure outcome
 
@@ -379,6 +393,7 @@ def runH1DispatchedMailbox (options : Options) (context : HandlerContext) (shutd
     HttpServerLeanin.serveDispatched executor context p (LeanIn.Runtime.loopback 0) selection
       (options := {}) (count? := options.count?)
       (announce := announcePort shutdown watchStdin)
+  printCarrierSnapshots options.mode options.metered executor
   shutdown.stopExecutorOnce
   pure outcome
 
@@ -414,6 +429,7 @@ def runH2Serve (p : Nat) (dispatch : H2Dispatch) (options : Options) (context : 
         | some tid => toString tid
         | none => "none"
       IO.println s!"serve-metrics mode=h2-serve loop_worker_index={observation.workerIndex} owner_tid={ownerTid} native_handle={observation.nativeHandle} poll_count={observation.pollCount} signal_waiter={reprStr observation.signalWaiter}"
+  printCarrierSnapshots options.mode options.metered executor
   shutdown.stopExecutorOnce
   pure outcome
 

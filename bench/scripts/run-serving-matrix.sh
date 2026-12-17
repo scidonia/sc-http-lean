@@ -417,7 +417,8 @@ run_measurement() {
   local label="round=$round arm=$arm"
   local capture port rc parse_result load_out detail proto
   local req_s p50 p99 succeeded failed errored timed_out
-  local -a load_args=()
+  local carrier_row
+  local -a load_args=() carrier_rows=()
 
   capture="$(mktemp "${TMPDIR:-/tmp}/bench-matrix-server.XXXXXX")" ||
     fail "$label: mktemp failed for server capture"
@@ -477,6 +478,10 @@ run_measurement() {
   if [ "$rc" -ne 0 ]; then
     fail "$label: $arm exited $rc after stdin EOF (port $port)"
   fi
+  carrier_rows=()
+  while IFS= read -r carrier_row; do
+    carrier_rows+=("$carrier_row")
+  done < <(grep '^serve-carrier ' "$capture" 2>/dev/null || true)
   cleanup_current
 
   parse_result="$(parse_h2load_summary "$load_out")"
@@ -500,6 +505,12 @@ run_measurement() {
   if [ "$emit" -eq 1 ]; then
     printf 'matrix %s %s url_port=%s req_s=%s p50=%s p99=%s\n' \
       "$round" "$arm" "$port" "$req_s" "$p50" "$p99"
+    if [ "${#carrier_rows[@]}" -gt 0 ]; then
+      for carrier_row in "${carrier_rows[@]}"; do
+        printf 'matrix-carrier round=%s arm=%s %s\n' \
+          "$round" "$arm" "${carrier_row#serve-carrier }"
+      done
+    fi
   fi
 }
 
