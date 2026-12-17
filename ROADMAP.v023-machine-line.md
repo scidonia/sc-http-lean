@@ -58,12 +58,18 @@ pins move `v0.18.0` (`1fabec3`) to `v0.20.0` (`b9ec88b`).
   the current pin, but the production swaps land on the `v0.22.0` tag (no pinning the moving release
   branch) and #229 must be fixed or bounded with MPSC stress evidence before the `CommandMailbox`
   swap lands; the conductor holds dispatch until the gate clears.
-- The h2-serve-4 regression bisect (W14, issue #123, leanin#231): W10's same-session paired run recorded arm A
-  (v0.20.0 pin + interim retention) at 8693.72 req/s against arm B (v0.21.0 pin + machine-line flip) at
-  4863.56 req/s, A higher in all three rounds. The pair also carries the v0.21.0 pin bump and the W2
-  merge tail, so W14 runs a 2x2 factorial (pin x flip) paired run to attribute it, and if the pin bump
-  is implicated narrows it with a measurement-only LeanIn variant and posts the numbers on leanin#231.
-  It follows W12 because both edit bench/ and docs/PERFORMANCE.md.
+- The h2-serve-4 machine-line regression fix (W14, issue #124, attribution on #123): W10's same-session
+  paired run recorded arm A (v0.20.0 pin + interim retention) at 8693.72 req/s against arm B (v0.21.0
+  pin + machine-line flip) at 4863.56 req/s, A higher in all three rounds. A scratch 2x2 factorial
+  (pin x flip, arms A 397cca4 / B b09aa43 / C a90b7cb / D 028bf27) attributed the drop to the flip
+  itself (C vs D: D slower in 9/9 rounds across three sessions, median drop ~35% / ~23% / ~26%; pin
+  bump and ownerPush exonerated, leanin#231 closed as not-LeanIn).
+  The fix is the larger machine, not a CPS revert: replace the per-event mini-machines in H2.lean's
+  connection event loop with one long-lived compiled machine per connection that recurses over events
+  and machine-calls the receive/send machines directly (#124), one route.run per connection. W14
+  records the factorial and a same-session paired pre-fix vs fix h2-serve-4 measurement in
+  docs/PERFORMANCE.md, matching or beating the CPS-retention baseline at workers=4 with at least 10
+  consecutive clean runs. It follows W11 and W12 (shared H2/Server/bench/docs paths).
 - What stays blocked, unchanged: #15 and #14 (their blocker is Lean core `Std.Async`, unfiled
   upstream — leanin 0.20.0 does not touch it) and #70 (provisioning decision, ours).
 
@@ -460,6 +466,58 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
             "bench/scripts/run-cpu-split.sh"
           ],
           "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 7,
+      "source": "#user",
+      "reason": "user directed: the fix for the h2-serve-4 machine-line regression is the long-lived compiled event-loop machine (#124), not a CPS-retention revert; outcome/evidence/ownership retargeted accordingly (W12's bench/docs and W11's H2/Server paths added)",
+      "changes": [
+        {
+          "item": "W14",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "bench",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/check",
+            "tests/suite",
+            "bench",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "W14",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "2x2 factorial paired h2-serve-4 runs alternating in one session (four combo trees built outside the repo by git archive + patch, no repo source change), raw rounds and host load recorded",
+            "docs/PERFORMANCE.md records the attribution and construction",
+            "bench shape contracts and full gate green",
+            "if the pin bump is implicated: measurement-only ownerPush-revert variant run and the result posted on scidonia/leanin#231"
+          ],
+          "to": [
+            "the connection event loop is one compiled PinnedConn-carried machine (one route.run per connection, not one per event), with existing H2 contracts, W3/W4/W5 trace contracts and the 40/40 multi-carrier repro green on the final bytes",
+            "same-session paired h2-serve-4 measurement of the fix against the CPS-retention baseline and the pre-fix flip arm (alternating arms, raw rounds, host load, p50/p99; >=10 consecutive clean runs at workers=4)",
+            "docs/PERFORMANCE.md records the 2x2 factorial attribution and the paired fix measurement with construction and limits",
+            "bench shape contracts and the full check gate green; #124 closes with the merge",
+            "if profiling shows the residual is in LeanIn's route/await rather than our conversion: anchors/repro posted on #123 and sent to the leanin conductor"
+          ]
+        },
+        {
+          "item": "W14",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "A 2x2 factorial paired measurement on h2-serve-4 (v0.20.0 pin vs v0.21.0 pin x retention vs machine-line flip) in one alternating session attributes the ~44% regression recorded at W10 to the pin bump, the two-await flip, or their interaction, recorded in docs/PERFORMANCE.md with raw rounds, host load and the p50/p99 rows; if the pin bump is implicated, a measurement-only variant (e.g. reverting only leanin#217's ownerPush routing in the pin checkout) narrows it and the paired numbers and owner-lane/shared delivery counts are posted on scidonia/leanin#231.",
+          "to": "The W10 h2-serve-4 regression (~44%, attributed by the paired 2x2 factorial to the v0.20.0->v0.21.0 machine-line flip: 8693.72 vs 4863.56 req/s, pin bump and ownerPush exonerated) is fixed by replacing the per-event mini-machines in H2.lean's connection event loop with ONE long-lived compiled machine per connection that recurses over events and machine-calls the receive/send machines directly (scidonia/sc-http-leanin#124), one route.run per connection rather than one per event. The moved loop keeps the existing semantics (W3/W4/W5 contracts and 40/40 multi-carrier repro green). docs/PERFORMANCE.md records the factorial attribution and a same-session paired pre-fix vs fix h2-serve-4 measurement with raw rounds, host load and p50/p99 rows; the fix matches or beats the CPS-retention baseline (a90b7cb) at workers=4 with >=10 consecutive clean runs. If profiling shows the residual cost lives in LeanIn's compiled pinned route/machine-lowered await rather than our conversion, anchors and repro are posted on scidonia/sc-http-lean#123 (and the leanin conductor)."
         }
       ]
     }
@@ -872,23 +930,29 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
     },
     {
       "id": "W14",
-      "title": "Bisect the paired h2-serve-4 regression: pin bump vs await flip",
-      "outcome": "A 2x2 factorial paired measurement on h2-serve-4 (v0.20.0 pin vs v0.21.0 pin x retention vs machine-line flip) in one alternating session attributes the ~44% regression recorded at W10 to the pin bump, the two-await flip, or their interaction, recorded in docs/PERFORMANCE.md with raw rounds, host load and the p50/p99 rows; if the pin bump is implicated, a measurement-only variant (e.g. reverting only leanin#217's ownerPush routing in the pin checkout) narrows it and the paired numbers and owner-lane/shared delivery counts are posted on scidonia/leanin#231.",
+      "title": "Fold the h2 connection event loop into one long-lived compiled machine (fixes the h2-serve-4 machine-line regression)",
+      "outcome": "The W10 h2-serve-4 regression (~44%, attributed by the paired 2x2 factorial to the v0.20.0->v0.21.0 machine-line flip: 8693.72 vs 4863.56 req/s, pin bump and ownerPush exonerated) is fixed by replacing the per-event mini-machines in H2.lean's connection event loop with ONE long-lived compiled machine per connection that recurses over events and machine-calls the receive/send machines directly (scidonia/sc-http-leanin#124), one route.run per connection rather than one per event. The moved loop keeps the existing semantics (W3/W4/W5 contracts and 40/40 multi-carrier repro green). docs/PERFORMANCE.md records the factorial attribution and a same-session paired pre-fix vs fix h2-serve-4 measurement with raw rounds, host load and p50/p99 rows; the fix matches or beats the CPS-retention baseline (a90b7cb) at workers=4 with >=10 consecutive clean runs. If profiling shows the residual cost lives in LeanIn's compiled pinned route/machine-lowered await rather than our conversion, anchors and repro are posted on scidonia/sc-http-lean#123 (and the leanin conductor).",
       "dependsOn": [
+        "W11",
         "W12"
       ],
       "ownedPaths": [
-        "bench/",
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/check",
+        "tests/suite",
+        "bench",
         "docs/PERFORMANCE.md",
         "AGENTS.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "2x2 factorial paired h2-serve-4 runs alternating in one session (four combo trees built outside the repo by git archive + patch, no repo source change), raw rounds and host load recorded",
-        "docs/PERFORMANCE.md records the attribution and construction",
-        "bench shape contracts and full gate green",
-        "if the pin bump is implicated: measurement-only ownerPush-revert variant run and the result posted on scidonia/leanin#231"
+        "the connection event loop is one compiled PinnedConn-carried machine (one route.run per connection, not one per event), with existing H2 contracts, W3/W4/W5 trace contracts and the 40/40 multi-carrier repro green on the final bytes",
+        "same-session paired h2-serve-4 measurement of the fix against the CPS-retention baseline and the pre-fix flip arm (alternating arms, raw rounds, host load, p50/p99; >=10 consecutive clean runs at workers=4)",
+        "docs/PERFORMANCE.md records the 2x2 factorial attribution and the paired fix measurement with construction and limits",
+        "bench shape contracts and the full check gate green; #124 closes with the merge",
+        "if profiling shows the residual is in LeanIn's route/await rather than our conversion: anchors/repro posted on #123 and sent to the leanin conductor"
       ],
       "commit": "bench: bisect the paired h2-serve-4 regression"
     }
