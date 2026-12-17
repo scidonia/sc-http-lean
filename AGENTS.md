@@ -860,8 +860,10 @@ not checks.
 
 ## Dependencies
 
-The adapter and server packages pin their native dependencies. The suite requires them by path, so
-its own manifest inherits the adapters' resolved pins.
+The adapter and server packages pin their native dependencies. The suite and bench require them by
+path, so their manifests inherit the adapters' resolved pins; the nested
+`http-server-leanin/check/contracts` package carries its own LeanIn requirement at the same
+`v0.20.0` tag.
 
 - `sc_tls` is pinned to the `v0.7.0` release tag (`bc21224`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -891,12 +893,12 @@ its own manifest inherits the adapters' resolved pins.
   from the effective trust file or those bundles is refused as `setup` before the handshake, and
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.18.0`
-  release tag (`1fabec3`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.20.0`
+  release tag (`b9ec88b`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
   `deadline` (`v0.15.0` re-typed the `ConnectedStream` error channel from `IO.Error` to
   `Net.Error`); the carrier failure mapping keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.18.0` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.20.0` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -936,9 +938,27 @@ its own manifest inherits the adapters' resolved pins.
   `Runtime.connectPinned` for pinned outbound connect (section "Outbound pinned story
   (#179)"), and `Runtime.Pinned.race2` for the pinned two-arm race (section
   "Stop-raced receive and the pinned two-arm race (#180)"). Of the three, `recvUntil` remains
-  deliberately unadopted (the head scanning stays pure and theorem-backed); `connectPinned` and
-  `race2` are adopted by the outbound h2 dispatcher (`TransportLeanin/H2/Outbound.lean`),
-  whose contracts pin their use. This note records the upstream additions.
+  deliberately unadopted (the head scanning stays pure and theorem-backed); `connectPinned` is
+  adopted by the outbound h2 dispatcher (`TransportLeanin/H2/Outbound.lean`), whose contracts
+  pin its use, and `race2` was adopted there until the `v0.20.0` note below superseded it.
+  This note records the upstream additions.
+
+  LeanIn `v0.20.0` retires `Runtime.Pinned.race2`: the machine-target cutover deletes the
+  transitional combinator together with its `tcpClient pinnedrace2` mode and `PRS2` scenario,
+  and the replacement selection API is `LeanIn.Runtime.select` over `SelectArm` cell and
+  timer arms, pinned by `tests/select-contract.md` and `tests/persistent-read-probe.md`
+  (`docs/releases/0.20.0.md`, section "Machine target (M1–M5)", item M5 "migrated-surface
+  cutover and `Pinned.race2` retirement"). The outbound h2 dispatcher
+  (`TransportLeanin/H2/Outbound.lean`) adopts the replacement: its lane park awaits
+  `LeanIn.Runtime.select` over the connection read cell and the mailbox wake cell through the
+  connection route's machine-await (`PinnedConn.route`), which delivers the resumed lane step
+  on the owner lane and registers the parked await under the connection's owner stop, so a
+  stop while parked aborts the await once with the route's closed settlement error and a late
+  cell completion runs no lane continuation (composition in `docs/design/12-machine-spec.md`,
+  sections "Spawn, select, and timer forms", "Composition: machine-to-machine call as
+  semantics", and "The await story: context-independence and delivery"). The `v0.18.0`
+  `race2` adoption noted above is therefore superseded. This note records the upstream
+  retirement and the dispatcher's adoption.
 
 ### LeanIn 0.10 follow-ups
 
