@@ -215,6 +215,7 @@ import LeanIn.Async
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Io
 import LeanIn.Runtime.Net
+import LeanIn.Runtime.Time
 import LeanIn.Sched.Executor
 import LeanIn.Task.Basic
 import LeanIn.Task.Error
@@ -2381,7 +2382,7 @@ private def resolveDestinationHost {cap : Nat} (config : Config)
         | .error (.local message) => pure (.error (.io message))
       let program : LeanIn.Task.EAsync Error (Array LeanIn.Net.Resolved) := do
         match ← LeanIn.Task.EAsync.ofAsync
-            (LeanIn.Runtime.withDeadline controls.hooks controls.clock timeout resolution) with
+            (LeanIn.Runtime.Time.withDeadline controls.hooks controls.clock timeout resolution) with
         | none => throw (.connectFailed "connect: the deadline expired")
         | some (.ok records) => pure records
         | some (.error error) => throw (netFailure "connect" error)
