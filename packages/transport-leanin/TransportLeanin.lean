@@ -88,9 +88,11 @@ def main : IO Unit := do
   let controls ← Controls.withoutStop hooks clock
   -- The executor and the carrier loop belong to the caller, and the one loop spans every
   -- operation on the streams it opened: each `Task.EAsync` operation is dispatched through
-  -- `Runtime.runOn` on that same loop and executor. Carrier seams inside the operation await on
-  -- the machine-await composition through `awaitOp` on the caller's shared push, while the kept
-  -- spawn and guard shells still run as `Task.EAsync` steps on the same loop.
+  -- `Runtime.runOn` on that same loop and executor. Inside an operation, a seam that awaits an
+  -- awaitable operation runs on the machine-await composition through `awaitOp` on the caller's
+  -- shared push, while a seam that runs a carrier or IO action in the caller's context uses the
+  -- library lift `EAsync.ofAsync`; kept spawn and guard shells remain `Task.EAsync` steps on the
+  -- same loop.
   let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   LeanIn.Runtime.withCarrierLoop fun lp => do
     let stream ←
