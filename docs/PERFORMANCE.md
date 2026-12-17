@@ -6,7 +6,9 @@ codecs as native executables, and the HTTP/2 serving-cost decomposition on the o
 figure below was observed in an executed run and is quoted as it was printed. The headline rows
 are the canonical figures from the leased reference gcloud instance run described under
 **Reference instance**; the workstation development-loop baselines remain recorded under
-**Recorded workstation development-loop baseline**.
+**Recorded workstation development-loop baseline**, and a workstation development-loop run at
+LeanIn `v0.20.0` paired against that baseline is recorded under
+**Recorded workstation development-loop run at LeanIn v0.20.0**.
 
 ## Construction
 

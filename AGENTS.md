@@ -860,8 +860,10 @@ not checks.
 
 ## Dependencies
 
-The adapter and server packages pin their native dependencies. The suite requires them by path, so
-its own manifest inherits the adapters' resolved pins.
+The adapter and server packages pin their native dependencies. The suite and bench require them by
+path, so their manifests inherit the adapters' resolved pins; the nested
+`http-server-leanin/check/contracts` package carries its own LeanIn requirement at the same
+`v0.20.0` tag.
 
 - `sc_tls` is pinned to the `v0.7.0` release tag (`bc21224`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
