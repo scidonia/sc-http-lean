@@ -50,13 +50,23 @@ response module.
 
 | Entry point | Route |
 | --- | --- |
-| `HttpServerLeanin.serve` | Pinned group-carrier route. The group binds the caller's address on the executor's carriers and delivers each accepted connection as a `PinnedConn`; the handler is a `PinnedHandler Context` whose request body pulls and later work are pinned operations on that connection's owner lane, and whose optional response body source the route streams with every `openReader`/`next` on its blocking pool. |
-| `HttpServerLeanin.serveUpgrade` | Pinned group-carrier route that may hand a connection over. It runs the same accepted-connection path as `serve`, with the handler a `PinnedUpgradeHandler Context (UpgradeChannel cap)` whose `PinnedHandlerResult` is an ordinary response or a `PinnedHandover`; a handover's pinned continuation receives the bytes already read past the request head and an `UpgradeChannel` over the same accepted `PinnedConn`. An ordinary response is written exactly as `serve` writes it; a valid handover leaves the HTTP request loop for that connection. The required `onRefusal : HandoverRefusal → IO Unit` receives every refused handover. |
+| `HttpServerLeanin.serve` | Pinned group-carrier route. The group binds the caller's address on the executor's carriers and delivers each accepted connection as a `PinnedConn`; the handler is a `PinnedHandler Context` whose request body pulls and later work are pinned operations on that connection's owner lane, and whose optional response body source the route streams with every `openReader`/`next` on its blocking pool. The route reads each connection through `PinnedConn.recvWith?` under an optional trailing `(readControls : PinnedReadControls := {})`. |
+| `HttpServerLeanin.serveUpgrade` | Pinned group-carrier route that may hand a connection over. It runs the same accepted-connection path as `serve`, with the handler a `PinnedUpgradeHandler Context (UpgradeChannel cap)` whose `PinnedHandlerResult` is an ordinary response or a `PinnedHandover`; a handover's pinned continuation receives the bytes already read past the request head and an `UpgradeChannel` over the same accepted `PinnedConn`. An ordinary response is written exactly as `serve` writes it; a valid handover leaves the HTTP request loop for that connection. The required `onRefusal : HandoverRefusal → IO Unit` receives every refused handover. It takes the same trailing `readControls` parameter as `serve` and carries the route's resolved clock and controls on the accepted `UpgradeChannel`. |
 | `HttpServerLeanin.serveShared` | Caller-owned route. The caller creates the loop and executor with `Runtime.withCarrierLoop` and calls this route on that owning thread; it binds `address` on the context's loop, announces the bound address, and places each admitted connection's body and completion on the caller's worker-0 lane. `count?` bounds the accepts, `announce` reports readiness, and the required `onBodyFailure` callback receives a contained per-connection body failure (a failure the callback raises is the route's error). The handler is a `HttpServerLeanin.SharedHandler (ServerContext cap)`, the complete request body is read before dispatch and handed over as a `BodyReader`, and the handler's response body is drained before the head declares its size. |
-| `HttpServerLeanin.serveDispatched` | Pinned group-carrier dispatch route. It serves through a `DispatchSelection`: `.inline` gives a `DispatchHandler Context` the connection's owner lane and `serve`'s pipeline, refusal, limits, framing, reuse and handler-error behavior; `.mailbox` buffers each request body on the owner lane and offers the handler computation to a `RequestMailbox`'s bounded `Mailbox`, suspending the connection in `PinnedConn.awaitLeaf` until the outcome returns so a full mailbox withholds that connection without parking its lane. A failed mailbox handler computation closes only its connection without a response byte, calls the required `onHandlerFailure` callback, and leaves the route serving. `DispatchOptions.admission?` bounds the connections currently being served at the accept boundary (occupancy released when an admitted connection ends; `none` admits every connection), and `DispatchRequest.lane?`/`BufferedRequest.lane?` carry the serving lane's `PinnedConn.acceptedLoopId?` identity, constant across a keep-alive session. Each dispatched request holds one teardown ticket through its response write or no-response close decision; `DispatchOptions.teardown` selects the route handler drain policy (`.settle` lossless default, `.abort`, or `.cancelAfter` on the caller's clock), `DispatchOptions.stop?` and the per-request `cancel?` tokens drive route and handler cancellation, and `serveDispatchedWithReport` returns the route's typed `DispatchReport`. |
+| `HttpServerLeanin.serveDispatched` | Pinned group-carrier dispatch route. It serves through a `DispatchSelection`: `.inline` gives a `DispatchHandler Context` the connection's owner lane and `serve`'s pipeline, refusal, limits, framing, reuse and handler-error behavior; `.mailbox` buffers each request body on the owner lane and offers the handler computation to a `RequestMailbox`'s bounded `Mailbox`, suspending the connection in `PinnedConn.awaitLeaf` until the outcome returns so a full mailbox withholds that connection without parking its lane. A failed mailbox handler computation closes only its connection without a response byte, calls the required `onHandlerFailure` callback, and leaves the route serving. `DispatchOptions.admission?` bounds the connections currently being served at the accept boundary (occupancy released when an admitted connection ends; `none` admits every connection), and `DispatchRequest.lane?`/`BufferedRequest.lane?` carry the serving lane's `PinnedConn.acceptedLoopId?` identity, constant across a keep-alive session. Each dispatched request holds one teardown ticket through its response write or no-response close decision; `DispatchOptions.teardown` selects the route handler drain policy (`.settle` lossless default, `.abort`, or `.cancelAfter` on the caller's clock), `DispatchOptions.stop?` and the per-request `cancel?` tokens drive route and handler cancellation, and `serveDispatchedWithReport` returns the route's typed `DispatchReport`. Both `serveDispatched` and `serveDispatchedWithReport` take an optional trailing `(readControls : PinnedReadControls := {})` for their connection reads, and `DispatchOptions.stop?` remains route teardown only. |
 | `HttpServerLeanin.StdHandler.serve` | `Std.Http`-shaped streaming route. The handler has the `Std.Http.Server` request and response shape, and its `onContinue` decides `100-continue`; request head, framing, keep-alive, and interim decisions stay with the package-local streaming driver on the pinned v0.9.2 behavior, and a generated `Date` is added when the response carries none. |
 | `HttpServerLeanin.Compat.serve` | Buffered stock-handler route. It serves a `Std.Http.Server.Handler σ` value after the whole request body has been read, generates no `Date`, and never consults the stock `onContinue` or `onFailure` hooks. |
-| `HttpServerLeanin.serveH2` | Pinned group-carrier h2c HTTP/2 route. One accepted `PinnedConn` owns the protocol on its owner lane: it answers the client connection preface and initial SETTINGS with the server's SETTINGS and SETTINGS acknowledgement, frames request streams on distinct identifiers through the pure `Http.H2.Server` core, and writes every frame the core emits. `H2Options.dispatch` selects how each stream's handler work runs: the default `.mailbox` offers the stream's work to its own bounded mailbox with one receiving computation and `trySend`-only offers, so a stalled worker withholds that stream's receive credit while sibling streams complete, while `.inline` buffers the request body on the owner lane and runs the handler on the connection's owner lane with no per-stream mailbox channel or worker; body pieces carry cumulative stream offsets, and response body sources' IO runs on the route's blocking pool. A stream-local failure before any response byte resets only that stream (`RST_STREAM` INTERNAL_ERROR); connection-level failures write a GOAWAY with the mapped RFC 9113 error code before closing. The required `onFailure : H2Failure → IO Unit` receives every failure, including on every connection end. The handler is an `H2Handler Context` over an `H2Request` and `H2BodyReader`; `H2Options.serverSettings` configures the advertised SETTINGS; the route is h2c only with no admission bound. |
+| `HttpServerLeanin.serveH2` | Pinned group-carrier h2c HTTP/2 route. One accepted `PinnedConn` owns the protocol on its owner lane: it answers the client connection preface and initial SETTINGS with the server's SETTINGS and SETTINGS acknowledgement, frames request streams on distinct identifiers through the pure `Http.H2.Server` core, and writes every frame the core emits. `H2Options.dispatch` selects how each stream's handler work runs: the default `.mailbox` offers the stream's work to its own bounded mailbox with one receiving computation and `trySend`-only offers, so a stalled worker withholds that stream's receive credit while sibling streams complete, while `.inline` buffers the request body on the owner lane and runs the handler on the connection's owner lane with no per-stream mailbox channel or worker; body pieces carry cumulative stream offsets, and response body sources' IO runs on the route's blocking pool. A stream-local failure before any response byte resets only that stream (`RST_STREAM` INTERNAL_ERROR); connection-level failures write a GOAWAY with the mapped RFC 9113 error code before closing. The required `onFailure : H2Failure → IO Unit` receives every failure, including on every connection end. The handler is an `H2Handler Context` over an `H2Request` and `H2BodyReader`; `H2Options.serverSettings` configures the advertised SETTINGS; `H2Options.readControls` (default `{}`) governs the connection reader's `PinnedConn.recvWith?` reads; the route is h2c only with no admission bound. |
+
+`PinnedReadControls` carries optional `clock?`, `stop?` and `readDeadline?` fields for the pinned
+routes' connection reads; its empty default uses the route's own live clock with no per-call
+deadline and no stop arm, preserving the existing read behavior. `serve`, `serveUpgrade`,
+`serveDispatchedWithReport` and `serveDispatched` accept it as an optional trailing
+`(readControls : PinnedReadControls := {})`, and `serveH2` accepts it as `H2Options.readControls`.
+Each pinned connection is read through `PinnedConn.recvWith?` under the route's resolved clock and
+per-call controls: on the server routes they govern the request-head read, the live request-body
+pull and `UpgradeChannel.recv`; on `serveH2` they govern the connection reader. `DispatchOptions.stop?`
+remains route teardown only and is not a connection-read control.
 
 The group binds the caller's address on its carriers for the pinned `serve`, `serveUpgrade`,
 `serveDispatched` and `serveH2` routes. On `serve` and `serveUpgrade`, LeanIn stops accepting
@@ -83,9 +93,10 @@ request on an existing connection is refused with zero response bytes and counte
 `handlerOutcomes.refused`, and LeanIn's listener ends only on `count?` exhaustion, a first handler
 error, or executor stop, so an unbounded stop-token run keeps serving refused connections until
 executor stop. An inline handler that ignores cancellation keeps its ticket unsettled and close
-waits; an idle keep-alive connection parked in a request read is not interrupted; and a
-blocking-pool response-body producer that never returns keeps its response write, ticket and
-pool wait open.
+waits; with the default `readControls`, an idle keep-alive connection parked in a request read is
+not interrupted (a supplied `readControls.stop?` or `readControls.readDeadline?` applies to those
+reads); and a blocking-pool response-body producer that never returns keeps its response write,
+ticket and pool wait open.
 `serveShared` binds its own listener on the caller's loop,
 stops accepting when `count?` is reached or an accept failure stops it, and returns with
 its serving result. A per-connection body failure is contained: the connection closes,
@@ -173,11 +184,16 @@ An admitted handover writes the handler's `101` head and nothing else: the statu
 field line, `Connection: Upgrade` included, are the handler's, and the route adds or rewrites no
 field. The continuation receives the exact bytes the route had already read past the request head —
 the new protocol's first bytes, not an HTTP body remainder — and an `UpgradeChannel` the route
-builds over the same accepted `PinnedConn`; the channel's `recv` and `send` are pinned operations
-on that connection's owner lane, the same lane the live request body uses, with no caller-loop
-`Runtime.runOn` bridge. The continuation runs inside the accepted connection's pinned body, the
-group closes the connection when it returns, and no further request head is parsed on that
-connection.
+builds over the same accepted `PinnedConn`; the channel's `recv`, `recvWith?` and `send` are pinned
+operations on that connection's owner lane, the same lane the live request body uses, with no
+caller-loop `Runtime.runOn` bridge. `recv` applies the route's resolved clock and per-call controls
+(with the requested size) and throws named user errors for an expired, stopped or closed receive;
+the additive `recvWith?` takes per-call `LeanIn.Runtime.PinnedRecvControls` (default `{}`) on the
+channel's route clock and returns the typed receive outcome
+`Pinned (Except LeanIn.Net.Error (Option (Option ByteArray)))` unchanged. Both default to
+preserving the existing receive behavior. The continuation runs inside the accepted connection's
+pinned body, the group closes the connection when it returns, and no further request head is parsed
+on that connection.
 
 `RequestLimits`, an optional argument to every core HTTP/1.1 route, bounds `maxHeadBytes` and
 `maxHeaderFields` (both defaulting to the `Http.Wire.Limits` values) and `maxBodyBytes`
@@ -195,13 +211,17 @@ reports the cap error.
 `serveH2` serves h2c HTTP/2 over LeanIn's pinned group-carrier entrypoint, with the same executor,
 caller handler context, carrier count, address and `count?`/`forceHandoff`/`announce` startup
 controls as `serve`, plus `H2Options.serverSettings` (the advertised SETTINGS),
-`H2Options.dispatch` (default `.mailbox`), and the required `onFailure : H2Failure → IO Unit`
-callback. The route is h2c only and takes no admission bound. One accepted `PinnedConn` owns the
-protocol on its owner lane: it answers the 24-octet client connection preface and initial
-SETTINGS with the server's own SETTINGS and the acknowledgement of the client's SETTINGS, reads
-frames in wire order through the pure `Http.H2.Server` core, and writes every frame the core
-emits. Request streams are framed on distinct stream identifiers under receive-side flow control:
-credit is withheld until the handler consumes the body bytes. `H2Options.dispatch` selects how
+`H2Options.dispatch` (default `.mailbox`), `H2Options.readControls` (default `{}`, the
+`PinnedReadControls` governing the connection reader's `PinnedConn.recvWith?` reads), and the
+required `onFailure : H2Failure → IO Unit` callback. The route is h2c only and takes no admission
+bound. One accepted `PinnedConn` owns the protocol on its owner lane: it answers the 24-octet
+client connection preface and initial SETTINGS with the server's own SETTINGS and the
+acknowledgement of the client's SETTINGS, reads frames in wire order through the pure
+`Http.H2.Server` core, and writes every frame the core emits. The connection reader reads through
+`PinnedConn.recvWith?` under `H2Options.readControls`; the default empty controls preserve the
+route's live clock, no per-call deadline and no stop arm. Request streams are framed on distinct
+stream identifiers under receive-side flow control: credit is withheld until the handler consumes
+the body bytes. `H2Options.dispatch` selects how
 each stream's handler work runs. Under the default `.mailbox`, each stream's handler work goes
 through its own bounded mailbox with one receiving computation (an `H2WorkItem` implementing
 `Dispatch.MailboxJob` in the h2 module, leaving `Dispatch.lean` unchanged). The owner offers with
@@ -349,20 +369,21 @@ claimed.
 
 Run the build and the package checks from the repository root through the root dev shell. No check
 target is a default target and none takes arguments. The C3–C12 route checks, the W2 upgrade
-contract, the C2 pinned-upgrade contract, the H1 machine-seam contract, and the six HTTP/2 route
-contracts each bind a listener on `127.0.0.1` with a check-owned client; the HTTP/2 seam contract
-binds one `127.0.0.1` listener per scenario and drives it with the repository's own HTTP/2 client
-stack, and the HTTP/2 outbound seam contract pairs that stack's dispatched client
-`TransportLeanin.H2.Outbound` with one `serveH2`
+contract, the C2 pinned-upgrade contract, the H1 machine-seam contract, the six HTTP/2 route
+contracts, and the two pinned-receive contracts under `check/contracts/` each bind a loopback
+listener with a check-owned client; the HTTP/2 seam contract binds one `127.0.0.1` listener per
+scenario and drives it with the repository's own HTTP/2 client stack, and the HTTP/2 outbound seam
+contract pairs that stack's dispatched client `TransportLeanin.H2.Outbound` with one `serveH2`
 listener per scenario; each exits nonzero after printing its pass or fail summary line; the
 SSE/WebSocket interleaving contract binds one `serveUpgrade` listener and drives it the same way;
 the pure `http-server-leanin-h2-server-core-contract` binds nothing and drives the public pure
 server core; the H1 machine-seam contract pins the scheduled `recvTimed` route branches under a
 non-swept harness clock and the buffered route's `Server.liftIO` IO-exception capture with a
 scripted throwing response body source; the dispatch contracts under `check/contracts/` each bind
-a loopback listener, and D1 drives `.cancelAfter` with `HarnessClock` only; the import-closure
-check binds no listener and instead resolves every package library and check module with
-`Lean.importModules`. Because it resolves
+a loopback listener, D1 drives `.cancelAfter` with `HarnessClock` only, and the pinned-receive
+contracts use loopback-only clients and a wrapped non-swept `HarnessClock` for their deadline
+rows; the import-closure check binds no listener and instead resolves every package library and
+check module with `Lean.importModules`. Because it resolves
 every check module, the block below builds every check target before it, including
 `http-server-leanin-h1-machine-contract` and `http-server-leanin-c12-check`. No external network,
 external peer process, or fixture file is involved; `lake` may fetch the pinned LeanIn and
@@ -447,6 +468,8 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-h1-machine-contract` | Check-owned contract for the scheduled `HttpServerLeanin.H1.serveConn` route over check-owned loopback sockets under a non-swept harness clock: deadline expiry, bytes, and end-of-stream branches; and the buffered `serveShared` route's `Server.liftIO` IO-exception capture with a scripted throwing response body source (control response intact, throwing connection zero response bytes, route result `.ok ()`, `onBodyFailure` receives the exact thrown `IO.Error`). |
 | `http-server-leanin-w2-upgrade-contract` | Check-owned contract for pinned handover bytes, refusal paths, bare-101 behavior, and the `serveDispatched` alternate-route exclusion pins. |
 | `http-server-leanin-d1-drain-contract` | Check-owned loopback contract for the dispatched route's teardown report: stop-token refusal with accepted and settled group connections, fixed step order, lossless `.settle` handler and mailbox close, typed `.abort` and `HarnessClock`-driven `.cancelAfter` cancellation outcomes, inline failure propagation with cooperative sibling cancellation, mailbox failure containment, pre-carrier startup-error cleanup at `p = 0` with post-close offer refusal, the already-set stop-token startup path, and `DispatchReport.mailbox?` bound to `Mailbox.counts`/`waitFor` observations. |
+| `http-server-leanin-server-pinned-recv-contract` | Check-owned loopback contract for the server and upgrade-channel pinned receive controls: `serve`'s request-head read stop and deadline with default-control serving; `request.body.next` stop and deadline with each handler response still parsing on the wire; the inline selection on `serveDispatchedWithReport` observing the head and body stop and deadline bounds, `serveDispatched` forwarding the trailing controls, and a default-control keep-alive pair; `UpgradeChannel.recvWith?` typed data, clean end of stream, per-call stop and per-call deadline outcomes beside `UpgradeChannel.recv`'s named user errors for a stopped or expired receive. |
+| `http-server-leanin-h2-pinned-recv-contract` | Check-owned loopback contract for `serveH2`'s `H2Options.readControls`: a pre-fired route stop and a harness-clock deadline expiry each settle the connection reader with the typed `H2Failure.connection` detail (`"the HTTP/2 connection read was stopped"` or `"the HTTP/2 connection read expired"`) and no stream failure, handler invocation or frame, with a `.ok ()` route outcome; default controls serve the handshake and one bodyless request with parsed 200 status and scripted body bytes. |
 | `http-server-leanin-h2-server-core-contract` | Check-owned pure contract for `Http.H2.Server`: the handshake answer and typed preface/SETTINGS refusals, each request-head rule and trailers handling, DATA offset contiguity with credit withheld until `bodyConsumed` releases it, connection-level flow-control refusal with once-only `failAll` outcomes, and response DATA under the send windows with `END_STREAM` on the final frame. |
 | `http-server-leanin-h2-preface-contract` | Check-owned loopback contract for `serveH2`: the server's SETTINGS and SETTINGS ACK answer the preface, two requests frame on distinct streams with exact parsed heads, both responses arrive, and a third request completes on the still-serving connection. |
 | `http-server-leanin-h2-credit-contract` | Check-owned loopback contract for `serveH2` receive credit: a gated stream worker receives no `WINDOW_UPDATE` while its gate holds, a sibling completes, and after release the stream increments total the constructed wire payload (consumed application octets plus released padding) and the handler gets the exact application octets. |
@@ -458,14 +481,21 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-h2-outbound-seam-contract` | Check-owned loopback contract pairing the dispatched client `TransportLeanin.H2.Outbound` with `serveH2` over one connection: an outstanding parked client-side handle await — parked because that stream's server-side scripted response is held by an in-process gate — does not occupy the connection lane; the sibling's own handle returns its scripted status, headers, body octets and version major 2 while the gate is still closed and the parked await is still unresolved, and after release the parked handle returns its own scripted response; the handler register records both paths as started and completed with distinct stream identifiers 1 and 3, and `Session.close` returns none. A second scenario opens `GET /held` whose server-side handler is held by a second gate, pins `StreamHandle.cancel` returning `.ok`, and pins the parked non-owner consumer's recorded outcome as the typed `StreamFailure.cancelled`. |
 | `http-server-leanin-sse-websocket-interleaving-contract` | Check-owned integration contract for the W2 SSE/REST/WebSocket interleaving assertions. |
 
-The dispatch contracts are a nested Lake package under `check/contracts/`; each contract is its
-own executable built and run from that directory, linking the same native libraries as the route
+The contracts under `check/contracts/` are a nested Lake package; each contract is its own
+executable built and run from that directory, linking the same native libraries as the route
 checks. The D1 drain contract exercises the dispatched route's public teardown report, lossless
 `.settle` close, typed `.abort` and `.cancelAfter` cancellation, inline failure propagation with
 cooperative sibling cancellation, mailbox failure containment, the pre-carrier startup-error
 cleanup with post-close offer refusal, and the already-set stop-token startup path over loopback
 connections and a harness clock, with the pre-carrier case calling the route directly; no external
-network, peer process or fixture file is involved.
+network, peer process or fixture file is involved. The two pinned-receive contracts cover the
+additive pinned-route read controls: `server-pinned-recv-contract` drives the public `serve`,
+`serveUpgrade`, `serveDispatchedWithReport` and `serveDispatched` routes and the
+`UpgradeChannel` operations with loopback-only check-owned clients, scripted handlers and gates,
+and a wrapped non-swept `HarnessClock` for its deadline rows; `h2-pinned-recv-contract` drives the
+public `serveH2` route's connection reader through `H2Options.readControls` with a raw loopback
+HTTP/2 client and the same wrapped harness clock; no external network, peer process or fixture
+file is involved, and each executable runs under an outer timeout.
 
 ```bash
 nix develop "path:$PWD" -c bash -c '
@@ -479,7 +509,11 @@ nix develop "path:$PWD" -c bash -c '
   lake build http-server-leanin-c4-admission-contract &&
   timeout --kill-after=1s 40s lake exe http-server-leanin-c4-admission-contract &&
   lake build http-server-leanin-d1-drain-contract &&
-  timeout --kill-after=1s 40s lake exe http-server-leanin-d1-drain-contract'
+  timeout --kill-after=1s 40s lake exe http-server-leanin-d1-drain-contract &&
+  lake build http-server-leanin-server-pinned-recv-contract &&
+  timeout --kill-after=1s 40s lake exe http-server-leanin-server-pinned-recv-contract &&
+  lake build http-server-leanin-h2-pinned-recv-contract &&
+  timeout --kill-after=1s 40s lake exe http-server-leanin-h2-pinned-recv-contract'
 ```
 
 The package keeps its checks; the repository conformance suite does not collect them. The core

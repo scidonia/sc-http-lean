@@ -37,7 +37,22 @@ there; the lane performs the HTTP/2 protocol work. Called from a task on any dri
 same executor, it issues the connect on lane k, homes the session there, and returns once the root
 task is accepted, before the handshake; the handshake outcome then surfaces through the session's
 typed surfaces: the `Session.close` note, typed `openStream` refusals, and per-handle failures.
-Any other caller returns typed `.connectFailed`. The session's wake and completion push is keyed to
+Any other caller returns typed `.connectFailed`. `Outbound.connect` reads the h2c handshake's
+server SETTINGS and the dispatcher lane's connection frames through `PinnedConn.recvWith?` under
+the caller's `Controls`: `clock`, `stop`, `readDeadline` and `deadlineAt` apply to the handshake and
+every lane connection read. Each read's relative bound is `readDeadline` reduced by the
+whole-millisecond remainder of `deadlineAt` on `clock`, floored, whichever ends sooner; a boundary
+already at or past the absolute instant, or a reduced bound of zero, fails as `.error .deadline`
+before a read is submitted, and a fired `stop` is the read's stop arm. A pre-fired stop makes
+connect return `.error (.receiveFailed "the HTTP/2 server SETTINGS read was stopped")`, and a spent
+zero read deadline makes it return
+`.error (.receiveFailed "the HTTP/2 server SETTINGS read reached its deadline")`; after a clean
+handshake, a stop or deadline retires the active handle as
+`.error (.connectionLost "the HTTP/2 connection read was stopped")` or
+`.error (.connectionLost "the HTTP/2 connection read reached its deadline")` and surfaces through
+`Session.close` as `some (.receiveFailed …)` with the same detail. The default
+`Controls.withoutStop hooks clock` — a never-set stop token, no read deadline and no absolute
+deadline — preserves the existing read behavior. The session's wake and completion push is keyed to
 its owner lane (worker 0 or lane k), not to a literal worker 0. A task mid-step on lane k must not
 synchronously await a result that only lane k's progress can produce; the loop-owning thread
 drives and awaits through `Runtime.runOn` while the carrier drives lane k, and off-lane threads use
@@ -176,7 +191,8 @@ keep one connection; a differing port opens the next session), same-origin crede
 cross-origin credentials stripped with `:authority` rebound per hop, the buffered and streamed
 replay matrix including a started source's blocked 307 returned as-is and a body-dropping 302
 followed without reopening the source, and the early-response rows), plus the standalone
-connect-placement and wake-key contracts under `check/contracts/` described under Build and check.
+connect-placement, wake-key, owner-affinity and pinned-receive contracts under `check/contracts/`
+described under Build and check.
 
 ## Requirements
 
@@ -209,7 +225,7 @@ socket and feeds the session, which performs no transport I/O of its own.
 | `Stream.read? : Stream → Task.EAsync Error (Option Http.StreamPiece)` | Pull one body chunk or the trailer section; `none` after completion. |
 | `Stream.close : Stream → Task.EAsync Error Unit` | Release the carrier early. Idempotent. |
 | `Config` | The engine's `Limits`, TLS read size and connect timeout (capped by `Controls.deadlineAt`), the carrier's `clientKind` (`.pinned` by default, or `.ordinary` for the ordinary `LeanIn.Net.Tcp.Client`), the host resolver (`resolver`, `LeanIn.Net.Resolver.default` by default), CA trust anchor (`caFile`), optional paired client certificate/key (`tlsClientCertFile`/`tlsClientKeyFile`, both `none` by default), and ALPN offer. `Config` derives no `Repr` or `BEq` instance because `resolver` is function-valued. |
-| `Controls` | The caller's runtime `hooks` and `clock`, its stop token, the relative `readDeadline` bound for each carrier read, and the absolute `deadlineAt` instant, in nanoseconds on `clock.now`, for the whole exchange. `Controls.withoutStop hooks clock` makes a never-set token with neither bound. |
+| `Controls` | The caller's runtime `hooks` and `clock`, its stop token, the relative `readDeadline` bound for each carrier read, and the absolute `deadlineAt` instant, in nanoseconds on `clock.now`, for the whole exchange; `Outbound.connect` applies `clock`, `stop`, `readDeadline` and `deadlineAt` to its handshake and dispatcher-lane connection reads. `Controls.withoutStop hooks clock` makes a never-set token with neither bound. |
 | `Error` | URL/scheme refusals, resolve/connect/send/receive failures, a typed `Tls.Error`, an unsupported negotiated ALPN, an invalid TLS read geometry, the engine's typed `Failure`, and cleanup failure. A connect refused because the absolute deadline had already passed is `.connectFailed`; an expired TLS handshake or response read is `.protocolFailed .deadlineExpired`. |
 
 `Stream.read?` delivers `Http.StreamPiece.data` and `Http.StreamPiece.trailers` in engine order. The
@@ -472,7 +488,7 @@ nix develop "path:$PWD" -c bash -c '
   lake exe transport-leanin-pool-wait-contract'
 ```
 
-Three standalone contracts carry their run commands in their file headers and have no `lake_exe`
+Four standalone contracts carry their run commands in their file headers and have no `lake_exe`
 target, so each runs through `lake env lean ... --run` with the three LeanIn library
 `--load-dynlib` flags after `lake build TransportLeanin` and a peer compiled into a temporary
 directory outside the repository; each wraps its Lean program in a process timeout.
@@ -488,7 +504,23 @@ completion pushes reach owner lane 1. `check/contracts/OwnerAffinityContract.lea
 owner-affinity `pooledPool` route against `peer/peer.c` in mode `reuse-distinct-response`: two
 path-distinct requests `/caller-a` and `/caller-b` return `first` and `other` on one reused
 carrier under a live competing carrier 1 and worker-0 pump controls, with the carrier-1 gate task
-held and the sweep reporting no close failure.
+held and the sweep reporting no close failure. `check/contracts/OutboundPinnedRecvContract.lean`
+pins the outbound dispatcher's pinned receive controls through the public `Outbound.connect`,
+`Session.openStream`, `StreamHandle.await` and `Session.close` entries and the public `Controls`
+record against the tracked loopback h2c peer `check/contracts/OutboundPinnedRecvPeer.c` compiled
+with `-pthread` and no TLS library: its five rows cover the default fresh-stop handshake and
+bodyless GET with `Session.close` returning `none`, a pre-fired stop failing connect with
+`.error (.receiveFailed "the HTTP/2 server SETTINGS read was stopped")`, a spent zero read deadline
+failing connect with `.error (.receiveFailed "the HTTP/2 server SETTINGS read reached its deadline")`,
+a stop fired after a clean handshake failing the awaited handle with
+`.error (.connectionLost "the HTTP/2 connection read was stopped")` and `Session.close` reporting
+`some (.receiveFailed "the HTTP/2 connection read was stopped")`, and a harness-clock advance to
+the absolute deadline before a bodyless GET failing the handle with
+`.error (.connectionLost "the HTTP/2 connection read reached its deadline")` and `Session.close`
+reporting `some (.receiveFailed "the HTTP/2 connection read reached its deadline")`. Each row runs
+on the carrier loop's owner thread with an executor that starts no background carriers, so the
+lane is driven only by `StreamHandle.await` and `Session.close` without sleeping; the compiled peer
+is passed as the first argument or through `TRANSPORT_LEANIN_PEER`.
 
 ```bash
 nix develop "path:$PWD" -c bash -c '
@@ -514,6 +546,18 @@ nix develop "path:$PWD" -c bash -c '
   trap "rm -rf \"$artifacts\"" EXIT &&
   cc -O2 -std=c11 -Wall -Wextra -o "$artifacts/peer" peer/peer.c -lssl -lcrypto &&
   timeout --kill-after=1s 30s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/OwnerAffinityContract.lean "$artifacts/peer"'
+
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build TransportLeanin &&
+  artifacts=$(mktemp -d /tmp/transport-leanin-pinned-recv.XXXXXX) &&
+  trap "rm -rf \"$artifacts\"" EXIT &&
+  cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundPinnedRecvPeer.c &&
+  timeout --kill-after=1s 60s lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+    --run check/contracts/OutboundPinnedRecvContract.lean "$artifacts/peer"'
 ```
 
 ## Scope

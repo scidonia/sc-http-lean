@@ -2772,7 +2772,8 @@ and a connection's slot is released when its keep-alive session ends. The traili
 supplies the per-call controls for the route's request-head and request-body reads; its default
 preserves the existing read behavior, and `options.stop?` remains route teardown only, so an idle
 keep-alive read is not interrupted unless the caller supplies `readControls.stop?`. `serve` and
-`serveUpgrade` are untouched. -/
+`serveUpgrade` take no `DispatchOptions`; both accept the same trailing `readControls` parameter
+for their request reads. -/
 def serveDispatchedWithReport {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress)
@@ -2907,8 +2908,8 @@ def serveDispatchedWithReport {cap : Nat} {Context : Type}
 interface. Same parameters and pair result as `serveDispatchedWithReport`, which it calls and
 whose observational report it discards; `options.admission?` bounds connections currently being
 served on both selection branches, the trailing `readControls` is forwarded to
-`serveDispatchedWithReport` for the route's connection reads, and `serve` and `serveUpgrade` are
-untouched. -/
+`serveDispatchedWithReport` for the route's connection reads; `serve` and `serveUpgrade` take no
+`DispatchOptions` and accept their own trailing `readControls`. -/
 def serveDispatched {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress)
