@@ -270,6 +270,103 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
           ]
         }
       ]
+    },
+    {
+      "revision": 5,
+      "source": "#steering",
+      "reason": "W1 census addendum (surfaced when the S2 coder built the outbound profile contracts): three more orphan files owned by nobody carry the retired LeanIn.Runtime.awaitPromiseE - packages/transport-leanin/check/H2OutboundProfileRoutingContract.lean:282, H2OutboundProfileFanoutContract.lean:297, H2OutboundProfileCloseContract.lean:312. All are mechanical namespace moves to LeanIn.Runtime.Leaf.awaitPromiseE with hooks in scope; they block the profile contracts' build+run in the S2 slice-scoped verification. Granted to both items on the same terms as revisions 3 and 4: W1 applies the mechanical fixes with a claim list, W2 re-owns during its migration pass. Boundary basis: no in-flight item owned any of the three.",
+      "changes": [
+        {
+          "item": "W1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Carrier.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/http-server-leanin/check/SseWebSocketInterleavingContract.lean",
+            "bench",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "packages/transport-leanin/check/Main.lean"
+          ],
+          "to": [
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Carrier.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/http-server-leanin/check/SseWebSocketInterleavingContract.lean",
+            "bench",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "packages/transport-leanin/check/Main.lean",
+            "packages/transport-leanin/check/H2OutboundProfileRoutingContract.lean",
+            "packages/transport-leanin/check/H2OutboundProfileFanoutContract.lean",
+            "packages/transport-leanin/check/H2OutboundProfileCloseContract.lean"
+          ]
+        },
+        {
+          "item": "W2",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "packages/transport-leanin/TransportLeanin.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/transport-leanin/TransportLeanin/Refinement.lean",
+            "packages/transport-leanin/TransportLeanin/Config.lean",
+            "packages/transport-leanin/TransportLeanin/Error.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Client.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Compat.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H1.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/HttpServerLeanin/StdHandler.lean",
+            "packages/http-server-leanin/check/SseWebSocketInterleavingContract.lean",
+            "tests",
+            "packages/transport-leanin/check/Main.lean"
+          ],
+          "to": [
+            "packages/transport-leanin/TransportLeanin.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/transport-leanin/TransportLeanin/Refinement.lean",
+            "packages/transport-leanin/TransportLeanin/Config.lean",
+            "packages/transport-leanin/TransportLeanin/Error.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Client.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Compat.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H1.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/HttpServerLeanin/StdHandler.lean",
+            "packages/http-server-leanin/check/SseWebSocketInterleavingContract.lean",
+            "tests",
+            "packages/transport-leanin/check/Main.lean",
+            "packages/transport-leanin/check/H2OutboundProfileRoutingContract.lean",
+            "packages/transport-leanin/check/H2OutboundProfileFanoutContract.lean",
+            "packages/transport-leanin/check/H2OutboundProfileCloseContract.lean"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/v023-machine-line",
@@ -327,7 +424,10 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "bench",
         "docs/PERFORMANCE.md",
         "AGENTS.md",
-        "packages/transport-leanin/check/Main.lean"
+        "packages/transport-leanin/check/Main.lean",
+        "packages/transport-leanin/check/H2OutboundProfileRoutingContract.lean",
+        "packages/transport-leanin/check/H2OutboundProfileFanoutContract.lean",
+        "packages/transport-leanin/check/H2OutboundProfileCloseContract.lean"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
@@ -367,7 +467,10 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "packages/http-server-leanin/HttpServerLeanin/StdHandler.lean",
         "packages/http-server-leanin/check/SseWebSocketInterleavingContract.lean",
         "tests",
-        "packages/transport-leanin/check/Main.lean"
+        "packages/transport-leanin/check/Main.lean",
+        "packages/transport-leanin/check/H2OutboundProfileRoutingContract.lean",
+        "packages/transport-leanin/check/H2OutboundProfileFanoutContract.lean",
+        "packages/transport-leanin/check/H2OutboundProfileCloseContract.lean"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
