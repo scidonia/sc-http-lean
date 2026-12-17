@@ -58,6 +58,12 @@ pins move `v0.18.0` (`1fabec3`) to `v0.20.0` (`b9ec88b`).
   the current pin, but the production swaps land on the `v0.22.0` tag (no pinning the moving release
   branch) and #229 must be fixed or bounded with MPSC stress evidence before the `CommandMailbox`
   swap lands; the conductor holds dispatch until the gate clears.
+- The h2-serve-4 regression bisect (W14, issue #123, leanin#231): W10's same-session paired run recorded arm A
+  (v0.20.0 pin + interim retention) at 8693.72 req/s against arm B (v0.21.0 pin + machine-line flip) at
+  4863.56 req/s, A higher in all three rounds. The pair also carries the v0.21.0 pin bump and the W2
+  merge tail, so W14 runs a 2x2 factorial (pin x flip) paired run to attribute it, and if the pin bump
+  is implicated narrows it with a measurement-only LeanIn variant and posts the numbers on leanin#231.
+  It follows W12 because both edit bench/ and docs/PERFORMANCE.md.
 - What stays blocked, unchanged: #15 and #14 (their blocker is Lean core `Std.Async`, unfiled
   upstream — leanin 0.20.0 does not touch it) and #70 (provisioning decision, ours).
 
@@ -863,6 +869,28 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "full gate and the h2/transport/serve contracts"
       ],
       "commit": "transport/http-server: adopt LaneHandoff for the dispatch and outbound crossings"
+    },
+    {
+      "id": "W14",
+      "title": "Bisect the paired h2-serve-4 regression: pin bump vs await flip",
+      "outcome": "A 2x2 factorial paired measurement on h2-serve-4 (v0.20.0 pin vs v0.21.0 pin x retention vs machine-line flip) in one alternating session attributes the ~44% regression recorded at W10 to the pin bump, the two-await flip, or their interaction, recorded in docs/PERFORMANCE.md with raw rounds, host load and the p50/p99 rows; if the pin bump is implicated, a measurement-only variant (e.g. reverting only leanin#217's ownerPush routing in the pin checkout) narrows it and the paired numbers and owner-lane/shared delivery counts are posted on scidonia/leanin#231.",
+      "dependsOn": [
+        "W12"
+      ],
+      "ownedPaths": [
+        "bench/",
+        "docs/PERFORMANCE.md",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "2x2 factorial paired h2-serve-4 runs alternating in one session (four combo trees built outside the repo by git archive + patch, no repo source change), raw rounds and host load recorded",
+        "docs/PERFORMANCE.md records the attribution and construction",
+        "bench shape contracts and full gate green",
+        "if the pin bump is implicated: measurement-only ownerPush-revert variant run and the result posted on scidonia/leanin#231"
+      ],
+      "commit": "bench: bisect the paired h2-serve-4 regression"
     }
   ]
 }
