@@ -1144,6 +1144,13 @@ not checks.
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/decomp-shape.sh
   ```
+- H1 decomposition shape: asserts the HTTP/1.1 decomposition instrument builds natively and
+  prints its keyed meta lines, one validation line per component row, the four component rows in
+  pipeline order over two passes, and cycle and remainder lines per pass against a
+  `bench-serving --mode h1-shared` loopback peer, with figures never asserted:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/h1-decomp-shape.sh
+  ```
 - Anchor servers: asserts each anchor announces its port, serves cleanly, serves the
   byte-identical fixed body (digest relation against `bench-serving`), and exits 0 on stdin EOF:
   ```bash

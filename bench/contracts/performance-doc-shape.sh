@@ -197,4 +197,94 @@ if [ "$fail" -eq 0 ]; then
   printf 'PASS paired-guards: historical note present, cross-run two-column row absent\n'
 fi
 
+require_heading h1-decomp '## Recorded workstation development-loop HTTP/1.1 serving-cost decomposition'
+
+h1_section="$(awk '/^## Recorded workstation development-loop HTTP\/1\.1 serving-cost decomposition$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+require_h1_fact() {
+  if ! printf '%s\n' "$h1_section" | grep -qF -- "$2"; then
+    printf 'FAIL h1-facts: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_h1_fact h1-caveat-no-attribution 'canonical reference-instance rows and the historical sections above are unchanged; no cross-run'
+require_h1_fact h1-construction 'Construction: recorded by `bench-h1-decomp` run'
+require_h1_fact h1-peer 'against a `bench-serving --mode h1-shared` peer (1 carrier, fixed 200-byte body) on loopback'
+require_h1_fact h1-peer-exit 'the instrument exited 0 and the peer exited 0 after stdin EOF.'
+require_h1_fact h1-inmemory-mirror 'The four component rows are in-memory mirrors over public surfaces over the fixed workload: a'
+require_h1_fact h1-request-workload 'bodyless `GET /` with the four fixed request headers (`Host`, `User-Agent`, `Accept`,'
+require_h1_fact h1-small-allocs-heartbeat 'Each row also reports `small-allocs/op` from `IO.getNumHeartbeats` reads taken'
+require_h1_fact h1-cycle-carrier "The cycle is client-observed through the repository's public persistent HTTP/1.1 carrier"
+require_h1_fact h1-warm-connection 'one warm persistent keep-alive connection to the same'
+require_h1_fact h1-warmup-excluded 'discard warmup requests excluded before the'
+require_h1_fact h1-timed-sequential 'timed requests, then 1000 timed requests strictly one at a time on that same warm connection.'
+require_h1_fact h1-connect-excluded 'TCP connect/accept and connection close are excluded from timing. For each timed request the'
+require_h1_fact h1-remainder-computation "computed per pass as that pass's cycle \`ns/op\` minus the same pass's in-memory \`parse-head\`,"
+require_h1_fact h1-remainder-socket '`handler`, and `response-encode` `ns/op` values; the `socket-write` row is reported alongside'
+require_h1_fact h1-response-encode-mirror-public 'a bench-side mirror of the private `HttpServerLeanin.Server.writeResponseBuffered` path over public `Http.Server.Response`, `Http.Header`, and `Http.H1.encodeResponseHead`, isolated from the socket:'
+require_h1_fact h1-limits-single-connection '**Limits:** the cycle is a single warm persistent keep-alive connection with one outstanding'
+require_h1_fact h1-limits-exclusions 'sequential client request at a time; it excludes connection accept/connect, connection close,'
+require_h1_fact h1-not-h2load-matrix 'It is not the four-client `h2load` serving-matrix construction, so its'
+require_h1_fact h1-mirror-not-route 'mirrors and the route itself is not instrumented. The `response-encode` row mirrors the private'
+require_h1_fact h1-response-encode-limits '`writeResponseBuffered` validation, filtering, drain, and encode path over public surfaces and'
+require_h1_fact h1-response-encode-excludes "excludes the socket send and the route's connection-reuse decision."
+require_h1_fact h1-parse-head-limit "the four-header microbenchmark heads while the cycle's rendered request head differs. The"
+require_h1_fact h1-socket-write-alongside '`socket-write` row is a one-way loopback response write reported alongside and not subtracted'
+require_h1_fact h1-remainder-contents 'the server route read/framing/body/reuse dispatch and `ServerContext`/blocking-pool crossings,'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS h1-facts: h1 decomposition section facts present\n'
+fi
+
+baseline_para="$(printf '%s\n' "$h1_section" | awk '/^\*\*Baseline provenance:\*\*/ {on=1} on && /^$/ {exit} on')"
+require_baseline_fact() {
+  if ! printf '%s\n' "$baseline_para" | grep -qF -- "$2"; then
+    printf 'FAIL h1-baseline: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_baseline_fact baseline-workstation-rows 'parse share refer to the recorded workstation development-loop baseline rows in this document:'
+require_baseline_fact baseline-h1-shared '`h1-shared`'
+require_baseline_fact baseline-h1-head-parse '`bench-h1-head-parse`'
+require_baseline_fact baseline-reference-rows 'reference-instance canonical rows'
+require_baseline_fact baseline-not-mixed 'Pure-core microbenchmarks — come from a different machine and run and are not mixed with the'
+require_baseline_fact baseline-own-attribution "The new instrument's own paired per-pass measurements attribute its own"
+require_baseline_fact baseline-not-throughput 'while these cycle latencies are not the'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS h1-baseline: baseline provenance facts present\n'
+fi
+
+require_h1_alloc_fact() {
+  if ! printf '%s\n' "$h1_section" | grep -qF -- "$2"; then
+    printf 'FAIL h1-allocations: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_h1_alloc_fact allocations-heading '**Allocations:** `small-allocs/op` is the `IO.getNumHeartbeats` per-thread small-object'
+require_h1_alloc_fact allocations-excludes 'It excludes `lean_alloc_object` allocations (arrays, strings, byte'
+require_h1_alloc_fact allocations-no-bytes 'arrays, closures) and exposes no allocation bytes; no complete allocation count and no proxy is'
+require_h1_alloc_fact allocations-h2-scope 'Lean toolchain exposes no per-op allocation counter — remains accurate for a complete per-op'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS h1-allocations: allocation statement facts present\n'
+fi
+
+require_fact h1-construction-bullet '**HTTP/1.1 serving-cost decomposition rows (ns/op, p50/p99 latency, and small-allocs/op).**'
+require_fact h1-intro 'recorded under **Recorded workstation development-loop HTTP/1.1 serving-cost decomposition**.'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS h1-doc-facts: construction bullet and intro mention present\n'
+fi
+
+require_command h1-decomp 'lake exe bench-h1-decomp'
+require_command h1-contract 'bench/contracts/h1-decomp-shape.sh'
+require_reproducing_h1_command() {
+  if ! sed -n '/^## Reproducing$/,$p' "$doc" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-h1: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_reproducing_h1_command h1-peer 'lake exe bench-serving --mode h1-shared'
+require_reproducing_h1_command h1-decomp-run 'lake exe bench-h1-decomp --port'
+require_reproducing_h1_command h1-contract 'bench/contracts/h1-decomp-shape.sh'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS reproducing-h1: h1 peer, instrument, and contract named\n'
+fi
+
 exit "$fail"
