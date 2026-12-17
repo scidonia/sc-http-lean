@@ -65,3 +65,8 @@ lean_exe «http-server-leanin-c4-admission-contract» where
   root := `C4AdmissionContract
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+lean_exe «http-server-leanin-d1-drain-contract» where
+  root := `D1DispatchDrainContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
