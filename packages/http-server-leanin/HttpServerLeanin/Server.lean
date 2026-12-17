@@ -1341,6 +1341,29 @@ def serveUpgrade {cap : Nat} {Context : Type}
       (fun head cursor => handler handlerContext { head := head, body := { next := cursor.next } })
       (finishUpgradePinned pc pool onRefusal) requestLimits pc ByteArray.empty)
 
+/-- The per-connection body of `serveShared`: awaits the buffered connection handler through
+`LeanIn.Async.awaitOp` on the route's shared push, and reports a handler failure to
+`onBodyFailure` while keeping a callback failure as the machine's own failure. -/
+private async def serveSharedConnectionMachine
+    (client : LeanIn.Runtime.Conn) (cap : Nat) (context : ServerContext cap)
+    (hooks : LeanIn.Runtime.Hooks) (handler : SharedHandler (ServerContext cap))
+    (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do
+  let outcome : Except IO.Error Unit :=
+    await (LeanIn.Async.awaitOp push
+      (handleConnectionBuffered context hooks handler requestLimits client ByteArray.empty))
+  match outcome with
+  | .ok () => return ()
+  | .error error0 =>
+      let error : IO.Error := error0
+      -- The connection already holds its refusal (or got nothing) and `Conn.serveBody`
+      -- closes it; reporting here contains the failure to that connection.
+      let reported : Except IO.Error Unit :=
+        await (LeanIn.Async.awaitOp push (liftIO (onBodyFailure error)))
+      match reported with
+      | .ok () => return ()
+      | .error callbackError => throw callbackError
+
 /-- Serve on the caller-owned loop with the caller's `ServerContext`. The route binds `address` on
 `context.loop`, announces the bound address and the listener route through `announce`, and places
 every admitted connection's body — and its accepted-`Conn` completion — on the calling thread's
@@ -1377,10 +1400,11 @@ the call reports it as the route's error. This is this adapter's compatibility
 behavior, and it differs from upstream `Runtime.serveShared`, which stops accepting on the first
 admitted-body failure and reports it as the call's error. Upstream's fail-stop is available only
 by not using this adapter route.
-Kept in CPS form: the buffered handler body is handed to the runtime entry wrapped in
-`Shared.ofEAsync` — a finalizer-style entry shell around the caller's handler, which the machine
-composition does not express at this LeanIn version. Flip when LeanIn #205 lands finalizer
-composition over machine bodies. -/
+Mapping note: the per-connection body is the compiled `serveSharedConnectionMachine`, which awaits
+`handleConnectionBuffered` through `LeanIn.Async.awaitOp` on the route's shared push;
+`Shared.ofEAsync` remains because it is the required public `Shared` constructor. A handler failure
+still reaches `onBodyFailure` and is contained to that connection, and a failure raised by the
+callback itself propagates as the route's error. -/
 def serveShared {cap : Nat} (context : ServerContext cap)
     (address : Std.Net.SocketAddress) (count? : Option Nat := none)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
@@ -1390,14 +1414,11 @@ def serveShared {cap : Nat} (context : ServerContext cap)
     (onBodyFailure : IO.Error → IO Unit) :
     IO (Except IO.Error Unit) := do
   let hooks ← LeanIn.Runtime.Hooks.new
+  let push := LeanIn.Runtime.sharedPush context.executor
   let body : LeanIn.Runtime.Conn → LeanIn.Runtime.Shared (Except IO.Error Unit) :=
-    fun client => LeanIn.Runtime.Shared.ofEAsync (do
-      try
-        handleConnectionBuffered context hooks handler requestLimits client ByteArray.empty
-      catch error =>
-        -- The connection already holds its refusal (or got nothing) and `Conn.serveBody`
-        -- closes it; reporting here contains the failure to that connection.
-        liftIO (onBodyFailure error))
+    fun client => LeanIn.Runtime.Shared.ofEAsync
+      (serveSharedConnectionMachine client cap context hooks handler requestLimits
+        onBodyFailure push)
   LeanIn.Runtime.serveShared context.loop context.executor hooks address count? announce body
 
 
@@ -2255,51 +2276,83 @@ private def dispatchInlineRequest {cap : Nat} {Context : Type}
                   route.coordinator.awaitCleanup pc
                   throw error
 
+/-- The compiled mailbox job body: check the request state before starting (a job cancelled while
+queued or withheld skips the handler entirely), spawn the handler computation on the shared
+executor, record the task handle and cancel it if cancellation was granted before the handle was
+stored, await it, then classify by the request state. A cancelled running handler delivers
+`cancelledRunning` with no response and no failure callback; an actual handler failure calls
+`onHandlerFailure` once and delivers `handlerFailed`. -/
+private async def mailboxJobMachine (u : Unit) (cap : Nat) (Context : Type)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (executor : LeanIn.Runtime.Executor cap) (counts : DispatchCounts)
+    (mailbox : RequestMailbox Context) (context : Context)
+    (request : BufferedRequest) (state : RequestState) : Unit := do
+  let _unused := u
+  let started : Bool :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO state.tryStart))
+  match started with
+  | Bool.false => return ()
+  | Bool.true =>
+      let handlerTask : LeanIn.Task.Task (Except IO.Error Http.Server.Response) :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO
+          (LeanIn.Runtime.spawnShared executor (mailbox.handler context request))))
+      let shouldCancel : Bool :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO
+          (state.setMailboxTaskAndCheckCancel handlerTask)))
+      match shouldCancel with
+      | Bool.true =>
+          -- The cancel action ran between `running` and the handle being stored and had no task
+          -- to cancel; cancel it here. A cleanup error from cancellation must not terminate the
+          -- drain loop: the task's token is already set and the wrapper's task result classifies
+          -- cancellation from the request state.
+          let _cancelled : Unit :=
+            await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO do
+              try
+                LeanIn.Task.Task.cancel handlerTask push (.error handlerCancellationError)
+              catch _ => pure ()))
+          pure ()
+      | Bool.false => pure ()
+      let outcome : Except IO.Error Http.Server.Response :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.await handlerTask))
+      match outcome with
+      | .ok response0 =>
+          let response : Http.Server.Response := response0
+          await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO do
+            match ← state.mailboxAfterSuccess counts with
+            | .served => state.deliver (.served response)
+            | .cancelled => state.deliver .cancelledRunning
+            | _ => pure ()))
+          return ()
+      | .error error0 =>
+          let error : IO.Error := error0
+          await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO do
+            match ← state.mailboxAfterFailure counts error with
+            | .cancelled => state.deliver .cancelledRunning
+            | .failed =>
+                mailbox.onHandlerFailure error
+                state.deliver (.handlerFailed error)
+            | _ => pure ()))
+          return ()
+
 /-- Build one mailbox job for a buffered request: check the request state before starting (a job
 cancelled while queued or withheld skips the handler entirely), spawn the handler computation on
 the shared executor, record the task handle and cancel it if cancellation was granted before the
 handle was stored, await it, then classify by the request state. A cancelled running handler
 delivers `cancelledRunning` with no response and no failure callback; an actual handler failure
 calls `onHandlerFailure` once and delivers `handlerFailed`. The ticket stays open for the
-connection body's no-response/close path. -/
+connection body's no-response/close path.
+
+Mapping note: the job body is the compiled `mailboxJobMachine`, offered through this
+`Task.Async Unit` mailbox job seam; it spawns the handler on the shared executor through
+`spawnShared` and keeps the returned task handle for cancellation and await. -/
 private def mailboxJobWithState {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (push : LeanIn.Task.Item → BaseIO Unit)
     (counts : DispatchCounts) (mailbox : RequestMailbox Context)
     (context : Context) (request : BufferedRequest) (state : RequestState) :
     LeanIn.Task.Async Unit := do
-  let started ← LeanIn.Task.Async.ofIO state.tryStart
-  if !started then
-    pure ()
-  else do
-    let handlerTask ← LeanIn.Task.Async.ofIO
-      (LeanIn.Runtime.spawnShared executor (mailbox.handler context request))
-    let shouldCancel ← LeanIn.Task.Async.ofIO
-      (state.setMailboxTaskAndCheckCancel handlerTask)
-    if shouldCancel then
-      LeanIn.Task.Async.ofIO do
-        -- The cancel action ran between `running` and the handle being stored and had no task
-        -- to cancel; cancel it here. A cleanup error from cancellation must not terminate the
-        -- drain loop: the task's token is already set and the wrapper's task result classifies
-        -- cancellation from the request state.
-        try
-          LeanIn.Task.Task.cancel handlerTask push (.error handlerCancellationError)
-        catch _ => pure ()
-    let outcome ← LeanIn.Task.Async.await handlerTask
-    match outcome with
-    | .ok response =>
-        LeanIn.Task.Async.ofIO do
-          match ← state.mailboxAfterSuccess counts with
-          | .served => state.deliver (.served response)
-          | .cancelled => state.deliver .cancelledRunning
-          | _ => pure ()
-    | .error error =>
-        LeanIn.Task.Async.ofIO do
-          match ← state.mailboxAfterFailure counts error with
-          | .cancelled => state.deliver .cancelledRunning
-          | .failed =>
-              mailbox.onHandlerFailure error
-              state.deliver (.handlerFailed error)
-          | _ => pure ()
+  match ← mailboxJobMachine () cap Context push executor counts mailbox context request state with
+  | .ok () => pure ()
+  | .error error => LeanIn.Task.Async.ofIO (throw error)
 
 /-- Dispatch one mailbox request: buffer the body, register the resume callback and admit the
 ticket atomically before offering the job inside `PinnedConn.awaitLeaf`, and return the typed

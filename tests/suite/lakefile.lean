@@ -154,3 +154,13 @@ lean_exe «http-pumptrace-contract» where
   root := `PumpTraceContract
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The focused server-shell real-execution trace contract: the contained serveShared failure
+with continued service, the serveShared callback error as the route error, the cancelled running
+mailbox handler and the contained mailbox handler failure produce live crossing traces at the
+public wire, handler, callback, route and report boundaries, paired by the M1 shape oracle against
+the frozen base-execution reference traces, with a constructed divergent control rejected. -/
+lean_exe «http-servershell-trace-contract» where
+  root := `ServerShellTraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
