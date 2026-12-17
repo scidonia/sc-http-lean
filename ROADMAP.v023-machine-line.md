@@ -46,6 +46,14 @@ pins move `v0.18.0` (`1fabec3`) to `v0.20.0` (`b9ec88b`).
   plain-executor carrier snapshot in the bench drivers (#114), W7 the documented heterogeneous
   select idiom in the websocket socket view (#113), W8 the machine-form cancelable receive over
   PinnedConn (#112), and W4 the drain adoption (#89).
+- The LaneHandoff adoption (W13, issue #121): leanin v0.21.0 ships `LeanIn.Runtime.LaneHandoff`
+  (SPSC #214, MPSC + control ring #215, wake adapters). It replaces the hand-rolled
+  `Std.Mutex`/`Std.Condvar` `CommandMailbox` in the outbound seam and the `Channel`-based
+  `Dispatch.Mailbox` pool with MPSC and the wake adapters, keeping the observable offer/withheld/
+  shutdown/counts semantics. It depends on W11 because it shares `Outbound.lean` and `check/`.
+  The handoff campaign's fixed-worker rows do not show MPSC beating the native-core Channel in
+  leanin's driver, so the item decides the `Dispatch.Mailbox` swap on a paired measurement and
+  treats the hand-rolled `CommandMailbox` as the primary candidate.
 - What stays blocked, unchanged: #15 and #14 (their blocker is Lean core `Std.Async`, unfiled
   upstream — leanin 0.20.0 does not touch it) and #70 (provisioning decision, ours).
 
@@ -828,6 +836,29 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "full check gate green"
       ],
       "commit": "bench: h1 cycle decomposition arms"
+    },
+    {
+      "id": "W13",
+      "title": "Adopt LaneHandoff Mpsc/SPSC for the dispatch and outbound crossings",
+      "outcome": "The outbound CommandMailbox and the Dispatch mailbox pool run on LeanIn.Runtime.LaneHandoff (Mpsc with the wake adapters) instead of a hand-rolled Mutex/Condvar queue and Task.Sync.Channel, with the offer/full/closed/withheld/shutdown semantics and observable counts unchanged and a paired bench recorded.",
+      "dependsOn": [
+        "W11"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+        "packages/transport-leanin/check/",
+        "packages/http-server-leanin/check/",
+        "AGENTS.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "evidence": [
+        "red-first contracts pinning offer/full/closed/withheld ordering, wake cell, shutdown report and MailboxCounts at both crossings",
+        "paired bench before/after (h2-serve, dispatcher, outbound arms) recorded in docs/PERFORMANCE.md",
+        "full gate and the h2/transport/serve contracts"
+      ],
+      "commit": "transport/http-server: adopt LaneHandoff for the dispatch and outbound crossings"
     }
   ]
 }
