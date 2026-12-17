@@ -10,7 +10,7 @@ resolver order, deterministically verified), #99 (h2 redirects and early respons
 - The outbound h2 client keeps the dispatched variant (v0.21.0 ruling). #97 widens it: a
   connection may be opened from any driven lane, homed on the issuing step's owner, with the
   wake push keyed to the owner index `connectPinnedChecked` returns — not the literal worker 0.
-- #88's two halves both verify through seams that already exist in the pin (0.18.0):
+- #88's two halves both verify through seams that already exist in the pin (0.20.0):
   `PinnedClient.connectHostWithClock` (clock, already wired at `H2/Carrier.lean:472`) and the
   `resolver : Resolver` parameter (to be plumbed through `Config`). Per-address budget accounting
   is explicitly out of scope — LeanIn's PHC scenario owns it (co-owned with #88 as requirement
