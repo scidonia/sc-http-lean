@@ -367,6 +367,69 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
           ]
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#proposal",
+      "reason": "W2 wiki stage found doc gaps: 11 new check targets absent from AGENTS.md check inventory and import-closure build order, READMEs missing the new seam/h1-machine contracts, and two CLI usage strings omitting parsed flags (bench/ServeBench.lean --metered, bench/scripts/run-cpu-split.sh --server-bin/--git-head). Grant W2 a doc slice on the wiki-identified paths so the item's record is complete at report; comment/doc wording only, no behavior change.",
+      "changes": [
+        {
+          "item": "W2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/TransportLeanin.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/transport-leanin/TransportLeanin/Refinement.lean",
+            "packages/transport-leanin/TransportLeanin/Config.lean",
+            "packages/transport-leanin/TransportLeanin/Error.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Client.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Compat.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H1.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/HttpServerLeanin/StdHandler.lean",
+            "packages/http-server-leanin/check/SseWebSocketInterleavingContract.lean",
+            "tests",
+            "packages/transport-leanin/check/Main.lean",
+            "packages/transport-leanin/check/H2OutboundProfileRoutingContract.lean",
+            "packages/transport-leanin/check/H2OutboundProfileFanoutContract.lean",
+            "packages/transport-leanin/check/H2OutboundProfileCloseContract.lean"
+          ],
+          "to": [
+            "packages/transport-leanin/TransportLeanin.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/transport-leanin/TransportLeanin/Refinement.lean",
+            "packages/transport-leanin/TransportLeanin/Config.lean",
+            "packages/transport-leanin/TransportLeanin/Error.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Client.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Compat.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H1.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/HttpServerLeanin/StdHandler.lean",
+            "packages/http-server-leanin/check/SseWebSocketInterleavingContract.lean",
+            "tests",
+            "packages/transport-leanin/check/Main.lean",
+            "packages/transport-leanin/check/H2OutboundProfileRoutingContract.lean",
+            "packages/transport-leanin/check/H2OutboundProfileFanoutContract.lean",
+            "packages/transport-leanin/check/H2OutboundProfileCloseContract.lean",
+            "AGENTS.md",
+            "README.md",
+            "packages/http-server-leanin/README.md",
+            "packages/transport-leanin/README.md",
+            "bench/ServeBench.lean",
+            "bench/scripts/run-cpu-split.sh"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/v023-machine-line",
@@ -470,7 +533,13 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "packages/transport-leanin/check/Main.lean",
         "packages/transport-leanin/check/H2OutboundProfileRoutingContract.lean",
         "packages/transport-leanin/check/H2OutboundProfileFanoutContract.lean",
-        "packages/transport-leanin/check/H2OutboundProfileCloseContract.lean"
+        "packages/transport-leanin/check/H2OutboundProfileCloseContract.lean",
+        "AGENTS.md",
+        "README.md",
+        "packages/http-server-leanin/README.md",
+        "packages/transport-leanin/README.md",
+        "bench/ServeBench.lean",
+        "bench/scripts/run-cpu-split.sh"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
