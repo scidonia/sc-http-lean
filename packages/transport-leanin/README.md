@@ -117,7 +117,7 @@ subscription. A peer reset or protocol refusal retires the subscription typed
 `StreamFailure.transport` carrying the route's rendered refusal detail, and connection loss
 retires it typed `StreamFailure.connectionLost`; a caller `cancel` or `deadline` retires only its
 own stream with its typed outcome while siblings complete. The route's
-behavior is pinned by eleven contracts under `check/` — the
+behavior is pinned by eleven route contracts under `check/` — the
 session contract (`transport-leanin-h2-outbound-session-contract`: an owner-thread connect and
 bodyless stream end to end, an off-owner connect refusal, and a non-owner thread opening a stream
 without the owner driving the loop and awaiting its own response while the owner drives the loop),
@@ -175,7 +175,8 @@ resolver record binding host and served array, the origin-rule rows (case-shifte
 keep one connection; a differing port opens the next session), same-origin credentials retained and
 cross-origin credentials stripped with `:authority` rebound per hop, the buffered and streamed
 replay matrix including a started source's blocked 307 returned as-is and a body-dropping 302
-followed without reopening the source, and the early-response rows).
+followed without reopening the source, and the early-response rows), plus the standalone
+connect-placement and wake-key contracts under `check/contracts/` described under Build and check.
 
 ## Requirements
 
