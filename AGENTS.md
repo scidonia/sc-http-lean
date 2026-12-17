@@ -49,10 +49,11 @@ zero.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
   ```
-  One invocation runs the pure engine and policy cases and the `std` and `leanin` public
-  routes. Every case prints exactly one `PASS`, `FAIL`, or `GAP` line; a `GAP` names a behavior the
-  public surface cannot observe and is never a pass; the process exits nonzero when any assertion
-  fails. The suite invocation itself is not wrapped in a timeout; each stalled-peer deadline case
+  One invocation runs the pure engine and policy cases, the trace-pair oracle case, and the
+  `std` and `leanin` public routes. Every case prints exactly one `PASS`, `FAIL`, or `GAP` line;
+  a `GAP` names a behavior the public surface cannot observe and is never a pass; the process
+  exits nonzero when any assertion fails. The suite invocation itself is not wrapped in a timeout;
+  each stalled-peer deadline case
   is run as a guarded child under `timeout --kill-after=1s 10s`, so a hang in one of those cases
   fails that case rather than outliving it.
 - The suite compiles `fixtures/suite/peer.c` into a temporary directory outside the repository
@@ -268,9 +269,29 @@ Run every command through the flake from the repository root.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
   ```
+- Suite trace contracts. Each target builds and runs from `tests/suite` on its own: the pure
+  `http-tracepair-contract` checks the pairing oracle, its non-triviality witness and axiom
+  cleanliness and starts no peer; `http-racetrace-contract`, `http-sendtrace-contract` and
+  `http-pooltrace-contract` start the tracked suite fixture peer; `http-wstrace-contract` uses
+  its scripted carrier; and `http-h1trace-contract` and `http-h2trace-contract` bind loopback
+  sockets. The six per-seam contracts (`http-racetrace-contract`, `http-sendtrace-contract`,
+  `http-pooltrace-contract`, `http-wstrace-contract`, `http-h1trace-contract`,
+  `http-h2trace-contract`) accept `--emit-trace` to print their live traces;
+  `http-tracepair-contract` takes no flag.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd tests/suite &&
+    for t in http-tracepair-contract http-racetrace-contract http-sendtrace-contract \
+             http-pooltrace-contract http-wstrace-contract http-h1trace-contract \
+             http-h2trace-contract; do
+      lake build "$t" &&
+      lake exe "$t" || exit 1
+    done'
+  ```
 - `http-server-leanin` server routes. The build, the C3–C12 route checks, the C2 pinned-upgrade
-  contract, the W2 upgrade contract, the SSE/WebSocket interleaving contract, and the
-  import-closure check run from the package directory; each route check binds `127.0.0.1` and
+  contract, the W2 upgrade contract, the SSE/WebSocket interleaving contract, the H1
+  machine-seam contract, and the import-closure check run from the package directory; each route
+  check binds `127.0.0.1` and
   drives the route with a check-owned TCP client, while the import-closure check binds nothing and
   resolves every package library and check module with `Lean.importModules`. No external network,
   peer process, or fixture file is involved. `lake` may fetch the pinned LeanIn and `sc_tls`
@@ -289,6 +310,8 @@ Run every command through the flake from the repository root.
       lake build "http-server-leanin-$n" &&
       lake exe "http-server-leanin-$n" || exit 1
     done &&
+    lake build http-server-leanin-h1-machine-contract &&
+    lake exe http-server-leanin-h1-machine-contract &&
     lake build http-server-leanin-c12-check &&
     lake build http-server-leanin-import-closure-check &&
     lake exe http-server-leanin-import-closure-check'
@@ -301,10 +324,13 @@ Run every command through the flake from the repository root.
   pinned-upgrade contract covers the pinned `serveUpgrade` handover; the W2 contract covers its
   refusal paths, bare-101 behavior, and the alternate-route exclusion pins naming
   `serveDispatched`; and the SSE/WebSocket interleaving contract covers its interleaving
-  behavior. The import-closure check verifies that no package library or check module reaches a
-  `LeanIn.Http` module; it resolves every check module with `Lean.importModules`, so it runs
-  after every other check target is built, and the block above builds `c12`'s check module for it
-  without running it. The `c12` event-stream check then runs on its own under an outer `timeout`,
+  behavior. The H1 machine-seam contract pins the scheduled `recvTimed` route branches under a
+  non-swept harness clock over check-owned loopback sockets and the buffered route's IO-exception
+  capture with a scripted throwing response body source. The import-closure check verifies that
+  no package library or check module reaches a `LeanIn.Http` module; it resolves every check
+  module with `Lean.importModules`, so it runs after every other check target is built, and the
+  block above builds the H1 machine-seam contract and `c12`'s check module for it without running
+  it. The `c12` event-stream check then runs on its own under an outer `timeout`,
   because its own ten-second watchdog releases the gated producer and the guard ends a route that
   stalls outside that watchdog:
   ```bash
@@ -668,6 +694,25 @@ Run every command through the flake from the repository root.
     trap "rm -rf \"$artifacts\"" EXIT &&
     cc -O2 -std=c11 -Wall -Wextra -o "$artifacts/peer" peer/peer.c -lssl -lcrypto &&
     TRANSPORT_LEANIN_PEER="$artifacts/peer" timeout --kill-after=1s 60s lake exe transport-leanin-connect-budget-contract'
+  ```
+- `transport-leanin` seam contracts. Three targets run from the package directory: the
+  connect-race contract drives the public `TransportLeanin.connect` resolution race with a
+  recording resolver, binds only a check-owned `127.0.0.1` listener in its lookup-win row, and
+  opens no peer process; the send-admission contract drives the public exchange send-pump
+  admission against the tracked `fixtures/suite/peer.c` fixture peer, which it compiles with `cc`
+  into a temporary directory outside the repository and starts on loopback; and the pool-wait
+  contract drives the public `sharedPooledPool` raw-`IO.Error` rethrow through an injected
+  resolver and opens no peer process or listener. The checks use loopback only and no external
+  network.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build transport-leanin-connect-race-contract &&
+    lake exe transport-leanin-connect-race-contract &&
+    lake build transport-leanin-send-admission-contract &&
+    lake exe transport-leanin-send-admission-contract &&
+    lake build transport-leanin-pool-wait-contract &&
+    lake exe transport-leanin-pool-wait-contract'
   ```
 - `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn
   fixtures directory; no public network. Its LeanIn deadline case is the third real-clock

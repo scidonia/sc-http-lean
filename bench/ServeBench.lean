@@ -179,7 +179,7 @@ def Options.workersOrDefault (options : Options) (default : Nat) : Nat :=
   options.workers.getD default
 
 def usage : String :=
-  "usage: bench-serving --mode <h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline> [--workers N] [--count N]"
+  "usage: bench-serving --mode <h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline> [--workers N] [--count N] [--metered]"
 
 private def parseNatural (flag value : String) : IO Nat := do
   match value.toNat? with

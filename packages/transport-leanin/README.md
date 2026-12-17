@@ -391,6 +391,28 @@ All paths name artifact copies, never generated paths in the package tree.
 
 The package's checks stay here; the repository conformance suite does not collect them.
 
+Three additional behavior contracts run from the package directory as their own executables:
+`transport-leanin-connect-race-contract` drives the public `TransportLeanin.connect` resolution
+race with a caller-supplied recording resolver and opens a check-owned `127.0.0.1` listener only
+in its lookup-win row (no peer process); `transport-leanin-send-admission-contract` drives the
+send-pump admission at the public `openExchange`/`Exchange.nextEventWhileSending` entries
+against the tracked `fixtures/suite/peer.c` fixture peer, which it compiles with `cc` into a
+temporary directory outside the repository and starts on loopback; and
+`transport-leanin-pool-wait-contract` drives the public `sharedPooledPool` raw-`IO.Error`
+rethrow through an injected resolver and opens no peer or listener. The checks use loopback only
+and no external network, and each executable exits nonzero on an assertion failure.
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build transport-leanin-connect-race-contract &&
+  lake exe transport-leanin-connect-race-contract &&
+  lake build transport-leanin-send-admission-contract &&
+  lake exe transport-leanin-send-admission-contract &&
+  lake build transport-leanin-pool-wait-contract &&
+  lake exe transport-leanin-pool-wait-contract'
+```
+
 ## Scope
 
 The HTTP/1.1 exchange runs one request per connection. The pinned HTTP/2 session route and the

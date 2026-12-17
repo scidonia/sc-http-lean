@@ -787,10 +787,16 @@ Per-pass raw dispatcher figures:
 
 #### HTTP/2 stage decomposition-v2
 
-The route's environment-gated stage instrument (`H2_STAGE_INSTRUMENT=<dump>|1`, one single-line
-record per sampled request, ring capacity 1024) ran on the `bench-serving --mode h2-serve` arm
-(1 carrier, fixed 200-byte body) at `2026-12-17T12:35:28Z`, load average 4.61, with `h2load -n 800 -p h2c -m 1 -c 1` (idle-connection single-request construction) in two passes; each pass wrote an
-800-record dump and a raw `h2load` file. `bench-h2-stage` parsed the records and reported per-stage
+The route's stage instrument is dormant unless `H2_STAGE_INSTRUMENT` is set; an empty value uses
+`/tmp/h2-stage-instrument.dump`, and a value is the dump path optionally followed by `|N` to sample
+one request in `N` (default 64; the first request of each cycle is sampled). When enabled it keeps
+a bounded ring of 1024 request records (oldest overwritten) and writes one single-line record per
+sampled request at route end; it is a diagnostic, never headline throughput. This measurement ran
+with `H2_STAGE_INSTRUMENT=<dump>|1`, sampling every request, on the
+`bench-serving --mode h2-serve` arm (1 carrier, fixed 200-byte body, no CPU pinning) at
+`2026-12-17T12:35:28Z`, load average 4.61, with `h2load -n 800 -p h2c -m 1 -c 1`
+(idle-connection single-request construction) in two passes; each pass wrote an 800-record dump and
+a raw `h2load` file. `bench-h2-stage` parsed the records and reported per-stage
 nearest-rank p50/p99 with min–max, per-request crossing counts, and the decomposition-v2 rows. The
 connection `accept` timestamp is taken once per connection, so per-request stages measure from
 `read` onward; the accept-to-first-read interval is reported separately as `connection-setup`
@@ -826,10 +832,10 @@ below and superseded by the measured route stages and the socket-write resolutio
 The `bench-socket-write` micro-driver timed the same encoded fixed-response frame payload (225
 octets) written through `Conn.send` to a real draining peer: a loopback peer on `127.0.0.1` and a
 peer bound to the host's non-loopback interface address `10.64.10.10` (same host, different path;
-no second host was available) at 2000 iterations per run, two runs at 12:35:46Z and 12:36:00Z,
-load average 4.33 and 4.04. Each write's own `Conn.send` duration was recorded, together with the
-connection setup (`Io.connect` completion), the first write, and the elapsed time from the first
-write until the peer read every octet and returned its one-octet completion ack.
+no second host was available), unpinned, at 2000 iterations per run, two runs at 12:35:46Z and
+12:36:00Z, load average 4.33 and 4.04. Each write's own `Conn.send` duration was recorded, together
+with the connection setup (`Io.connect` completion), the first write, and the elapsed time from the
+first write until the peer read every octet and returned its one-octet completion ack.
 
 | Peer | Run | Setup ns | First write ns | Write p50 / p99 | Write total ns | Drain total ns | Write share |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -876,7 +882,12 @@ at the tip and 2.25–2.26 s at base for 12000 requests. `context-switches` and 
 0 under the user-only counter mode the workstation permits.
 
 LeanIn counters corroborate the split and are diagnostic only: `Executor.newMetered` adds per-item
-clock/lock work and is never headline throughput. On the dispatcher's worker0-contention arm the
+clock/lock work and is never headline throughput. The metered diagnostics run through
+`bench/scripts/run-metered-diagnostics.sh`, with the server on CPU 2 and `h2load` or the dispatcher
+on CPUs 4–7: `h2load -n 2000 -p h2c -m 8 -c 4` against
+`bench-serving --mode h2-serve --workers 1 --metered`, then
+`bench-dispatcher --streams 200 --metered` against a `bench-serving --mode h2-serve` peer. On the
+dispatcher's worker0-contention arm the
 metered per-carrier busy fraction (`Executor.metrics`, read after each pass before
 `executor.stop`; component-wise reading, not an atomic snapshot) is 0.638–0.644 on the two
 baseline passes and 0.992–0.993 on the two worker0-contention passes (`fired` 7533–7653 baseline,
@@ -910,8 +921,9 @@ two interleaved rounds of 4000 requests on the retained bytes (git head `8474fef
 seam retention as uncommitted working-tree bytes at recording time, committed as the following
 commit; h2load nghttp2/1.70.0, Linux 6.18.67, same caveat line as above:
 these are workstation development-loop baselines and canonical figures come from the leased
-reference instance). The 10 s-bound headline repro matrix passed 10/10 runs at each of `--workers`
-1, 2, 4 and 8 on the same bytes. Both `h2-serve-4` raw rounds completed 4000 of 4000 requests with
+reference instance). The 10 s-bound repro matrix — `bench-serving --mode h2-serve --workers N`
+under `h2load -n 200 -p h2c -m 8 -c 4` — passed 10/10 runs at each of `--workers` 1, 2, 4 and 8 on
+the same bytes. Both `h2-serve-4` raw rounds completed 4000 of 4000 requests with
 0 failed, 0 errored and 0 timeout.
 
 | Row | Median req/s (min–max) | Round 1 | Round 2 | Construction delta |
@@ -942,7 +954,9 @@ was verified materialized under `bench/.lake/packages/leanin` at `b9ec88b` (`v0.
 `sc_tls` at `bc21224` (`v0.7.0`), matching the bench manifest, before measuring; the commands ran
 inside the dev shell through the flake.
 
-- Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-serve`):
+- Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-serve`;
+  `--rounds N` and `--nrequests N` select other sizes and `--skip-arm NAME` omits one declared arm,
+  recorded as `skipped_arms` in the matrix metadata; the seam-migration runs used `--rounds 2 --nrequests 4000`, with `--skip-arm h2-serve-4` for the head that recorded that arm separately):
 
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh

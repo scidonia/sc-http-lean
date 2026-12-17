@@ -24,7 +24,7 @@ server_bin_override=""
 git_head_override=""
 
 usage() {
-  printf 'usage: bash bench/scripts/run-cpu-split.sh [--runs N] [--requests N] [--warmup N] [--mode MODE] [--workers N] [--server-cpu N] [--client-cpus LIST] [--out DIR]\n' >&2
+  printf 'usage: bash bench/scripts/run-cpu-split.sh [--runs N] [--requests N] [--warmup N] [--mode MODE] [--workers N] [--server-cpu N] [--client-cpus LIST] [--out DIR] [--server-bin PATH] [--git-head REV]\n' >&2
 }
 
 while [ "$#" -gt 0 ]; do

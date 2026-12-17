@@ -341,15 +341,15 @@ nix develop "path:$PWD" -c lake build
 
 `lake build` builds the `Http` library, the default target. Each adapter package builds separately
 from its directory. The conformance suite is its own package and drives the pure engine and policy
-cases plus the `std` and `leanin` public routes and the WebSocket cases:
+cases, the trace-pair oracle case, the `std` and `leanin` public routes, and the WebSocket cases:
 
 ```bash
 nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
 ```
 
 The linked package READMEs describe their APIs and configuration; see [Further reading](#further-reading).
-`AGENTS.md` documents each package's build and check commands, including the `websocket-leanin`
-check.
+`AGENTS.md` documents the repository and each package's build and check commands, including the
+suite trace contracts, the package seam contracts, and the `websocket-leanin` check.
 
 The root package has no dependencies. The client adapters pin the shared TLS session `sc_tls` at
 `v0.7.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin` and
