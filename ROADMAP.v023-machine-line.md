@@ -54,6 +54,10 @@ pins move `v0.18.0` (`1fabec3`) to `v0.20.0` (`b9ec88b`).
   The handoff campaign's fixed-worker rows do not show MPSC beating the native-core Channel in
   leanin's driver, so the item decides the `Dispatch.Mailbox` swap on a paired measurement and
   treats the hand-rolled `CommandMailbox` as the primary candidate.
+  Gated on the leanin `v0.22.0` tag and leanin#229: the contract and prototype may be prepared on
+  the current pin, but the production swaps land on the `v0.22.0` tag (no pinning the moving release
+  branch) and #229 must be fixed or bounded with MPSC stress evidence before the `CommandMailbox`
+  swap lands; the conductor holds dispatch until the gate clears.
 - What stays blocked, unchanged: #15 and #14 (their blocker is Lean core `Std.Async`, unfiled
   upstream — leanin 0.20.0 does not touch it) and #70 (provisioning decision, ours).
 
