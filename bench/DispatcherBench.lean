@@ -390,8 +390,8 @@ def awaitCloseBounded (session : TransportLeanin.H2.Outbound.Session)
       (Option TransportLeanin.Error))) ←
     try
       pure (.ok (← LeanIn.Runtime.runOn lp executor
-        (LeanIn.Runtime.withTimeout clock timeout
-          (LeanIn.Runtime.awaitPromiseE hooks done))))
+        (LeanIn.Runtime.Time.withTimeout clock timeout
+          (LeanIn.Runtime.Leaf.awaitPromiseE hooks done))))
     catch error => pure (.error error)
   match waited with
   | .error error => pure (.error error)
@@ -461,8 +461,8 @@ def runConnectedPass (arm : Arm) (passNumber : Nat) (label : String) (options : 
   let waited : Except IO.Error (Option (Except IO.Error Unit)) ←
     try
       pure (.ok (← LeanIn.Runtime.runOn lp executor
-        (LeanIn.Runtime.withTimeout waitClock timeout
-          (LeanIn.Runtime.awaitPromiseE waitHooks passDone))))
+        (LeanIn.Runtime.Time.withTimeout waitClock timeout
+          (LeanIn.Runtime.Leaf.awaitPromiseE waitHooks passDone))))
     catch error => pure (.error error)
   stopSaturator.set true
   match waited with
