@@ -242,3 +242,14 @@ lean_exe «transport-leanin-connect-budget-contract» where
   root := `contracts.ConnectBudgetContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned connect-side resolution-race behavior contract: a parked resolver over the public
+`TransportLeanin.connect` entry fails with the typed connect-deadline refusal without a socket, a
+resolver delivering one loopback listener address completes the connect with a live pinned
+connection, and the cancelled resolution child's cancellation and settlement are observed before
+the typed deadline failure returns. Its root module arrives with the check source, and the
+executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-connect-race-contract» where
+  root := `ConnectResolutionRaceContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

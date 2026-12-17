@@ -65,6 +65,15 @@ lean_exe «http-tracepair-contract» where
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The focused connect-side resolution-race real-execution trace contract: the recording resolver
+and public connect entry produce live traces for the deadline-expiry and lookup-win rows, paired
+by the M1 shape oracle against the frozen base-execution reference traces, with a constructed
+divergent control rejected. -/
+lean_exe «http-racetrace-contract» where
+  root := `RaceTraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The focused HTTP/2 check: every H2 case, the one-shot and multiplexer loopback rows included,
 plus the verified TLS route cases, without the rest of the suite. -/
 lean_exe «http-h2-check» where
