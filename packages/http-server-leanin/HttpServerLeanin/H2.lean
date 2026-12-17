@@ -588,7 +588,7 @@ retention, not a completed machine migration.
 Kept in CPS form: the machine route-await's owner-lane resumption exposes the leanin waiter
 misdelivery — an awaited pinned recv/send waiter flushed from the owner worker's LIFO slot to the
 shared inject fires on a sibling carrier, where `PinnedConnRoute.requireOwner` refuses. Flip when
-leanin routes pinned-connection awaited waiters through the connection's owner push and this
+leanin #217 routes pinned-connection awaited waiters through the connection's owner push and this
 package's leanin pin moves to that release. -/
 private def recvEvent (pc : LeanIn.Runtime.PinnedConn)
     (events : LeanIn.Task.Sync.Channel ServerEvent)
@@ -611,7 +611,7 @@ retention, not a completed machine migration.
 Kept in CPS form: the machine route-await's owner-lane resumption exposes the leanin waiter
 misdelivery — an awaited pinned recv/send waiter flushed from the owner worker's LIFO slot to the
 shared inject fires on a sibling carrier, where `PinnedConnRoute.requireOwner` refuses. Flip when
-leanin routes pinned-connection awaited waiters through the connection's owner push and this
+leanin #217 routes pinned-connection awaited waiters through the connection's owner push and this
 package's leanin pin moves to that release. -/
 private def sendEventPinned (events : LeanIn.Task.Sync.Channel ServerEvent)
     (event : ServerEvent) : LeanIn.Runtime.Pinned LeanIn.Task.Sync.SendResult := do

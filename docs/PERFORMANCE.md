@@ -901,7 +901,7 @@ migrated pinned route awaits: an awaited pinned recv/send waiter flushed from th
 LIFO slot to the shared inject fires on a sibling carrier, where `PinnedConnRoute.requireOwner`
 refuses. The interim correction retains the two pinned-route awaits (`recvEvent`/`sendEventPinned`)
 in CPS form over `Pinned.awaitShared` and leaves the rest of the route on the machine line; the
-flip condition is leanin routing pinned-connection awaited waiters through the connection's owner
+flip condition is leanin #217 routing pinned-connection awaited waiters through the connection's owner
 push and this package's leanin pin moving to that release. The figure below is recorded on those
 retained bytes.
 
