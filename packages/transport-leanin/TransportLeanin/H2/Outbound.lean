@@ -13,15 +13,20 @@
   ## Dispatcher lane, wake path and loop
 
   The lane loop runs inside `connectPinned`'s body, on the verified owner lane of the caller's
-  executor worker 0. When it has no buffered complete frame and no queued command it parks on
-  `LeanIn.Runtime.Pinned.race2` racing the connection read arm against a wake arm:
+  executor worker 0. When it has no buffered complete frame and no queued command it parks on a
+  `LeanIn.Runtime.select` over the connection read cell and the mailbox wake cell, awaited through
+  the connection route's machine-await (`PinnedConn.route`), which delivers the resumed lane step
+  on the owner lane and registers the parked await under the connection's owner stop, so a stop
+  while parked aborts the await once with the route's closed settlement error and a late cell
+  completion runs no lane continuation:
 
-  * the read arm admits at most one `PinnedConn.recv` at a time. Its outcome is stashed in a
-    `Join` cell before the arm returns (`race2ReadArm`), so a wake-win never discards a completed
-    read's bytes. Across iterations the lane retains the outstanding read's cell and races an
-    await of that same cell until the read resolves; no second read is admitted while one is
-    outstanding, so a parked losing read is never reticketed and no bytes are dropped;
-  * the wake arm awaits the mailbox's current wake cell, which a cross-thread `openStream`
+  * the read arm admits at most one `PinnedConn.recv` at a time, run by a spawned pinned child
+    that resolves a caller-owned `Join` cell through the connection's owner-lane push before it
+    returns, so a wake-win never discards a completed read's bytes. Across iterations the lane
+    retains the outstanding read's cell and selects on that same cell until the read resolves; no
+    second read is admitted while one is outstanding, so a parked losing read is never reticketed
+    and no bytes are dropped;
+  * the wake arm observes the mailbox's current wake cell, which a cross-thread `openStream`
     resolves after enqueuing its command. A wake cell is replaced only after the lane drains the
     commands it signals, so a parked wake arm cannot consume a command meant for the lane.
 
@@ -89,7 +94,7 @@
   `openStream` spawns no worker and pulls nothing.
 
   The lane never busy-waits or parks on a full send window. Withheld body work resumes when a
-  `WINDOW_UPDATE` or SETTINGS frame arrives on the race2 read arm: the pure core frames the
+  `WINDOW_UPDATE` or SETTINGS frame arrives on the connection read arm: the pure core frames the
   now-credit-permitted DATA in the same iteration, the lane writes it and signals the stream's
   body gate with the written octet count, and the woken worker pulls the next piece and offers it
   through the mailbox, whose wake cell the lane's wake arm awaits. A credit wake is therefore an
@@ -168,6 +173,7 @@
 -/
 import Http.H2
 import Http.Value
+import LeanIn.Async
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Io
 import LeanIn.Runtime.Net
@@ -389,15 +395,6 @@ private def pinnedRecv (pc : LeanIn.Runtime.PinnedConn) (size : UInt64 := 65536)
       let bytes ← LeanIn.Runtime.PinnedConn.recv pc size
       pure (.ok bytes))
     (fun error => pure (.error error))
-
-/-- Await a `Join` cell from inside a pinned computation. The task token is not consulted by
-`Task.Async.await`; one token per session is reused for this read-only wait handle. -/
-private def awaitJoinPinned {α : Type} (token : LeanIn.Task.Cancel)
-    (cell : LeanIn.Task.Join α) : LeanIn.Runtime.Pinned α := do
-  LeanIn.Runtime.Pinned.awaitShared
-    (LeanIn.Runtime.Shared.ofEAsync
-      (LeanIn.Task.EAsync.ofAsync
-        (LeanIn.Task.Async.await (⟨cell, token⟩ : LeanIn.Task.Task α))))
 
 /-! ## Command mailbox -/
 
@@ -1014,18 +1011,58 @@ private def handshake (pc : LeanIn.Runtime.PinnedConn) :
   | .error error => pure (.error error)
   | .ok () => readServerSettings pc ByteArray.empty
 
-/-- Read one chunk as the read arm's outcome, recording the outcome in the read cell before the
-arm returns so a wake-win cannot drop bytes that arrived with the race's completion. -/
-private def race2ReadArm (pc : LeanIn.Runtime.PinnedConn)
-    (resolve : Except IO.Error (Option ByteArray) → LeanIn.Runtime.Pinned Unit) :
-    LeanIn.Runtime.Pinned (Except IO.Error (Option ByteArray)) := do
-  let readOutcome : LeanIn.Runtime.Pinned (Except IO.Error (Option ByteArray)) := do
-    let bytes ← LeanIn.Runtime.PinnedConn.recv pc (65536 : UInt64)
-    pure (.ok bytes)
-  let outcome ← LeanIn.Runtime.Pinned.handle readOutcome
-    (fun error => pure (.error error))
-  resolve outcome
-  pure outcome
+/-- One parked lane step's outcome: the read cell settled with its read outcome, or the mailbox
+wake cell signalled. -/
+private inductive ParkOutcome where
+  | read (outcome : Except IO.Error (Option ByteArray))
+  | wake
+
+/-- The pinned-body machine for one lane park: awaits `Runtime.select` over the outstanding read
+cell and the mailbox wake cell through the route's owner-lane machine-await, so the resumed lane
+step is delivered on the owner lane and a stop while parked aborts the await once with the route's
+closed error. -/
+private async def parkMachine (pc : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (readCell : LeanIn.Task.Join (Except IO.Error (Option ByteArray)))
+    (wakeCell : LeanIn.Task.Join Unit) :
+    ParkOutcome := do
+  let chosen : ParkOutcome :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.select
+        (LeanIn.Runtime.SelectArm.cell readCell (fun outcome => ParkOutcome.read outcome))
+        [LeanIn.Runtime.SelectArm.cell wakeCell (fun _ => ParkOutcome.wake)]))
+  return chosen
+
+/-- Run one park step through the connection's owner-lane route: the machine's done and typed-fail
+channels settle the route body, while an owner stop aborts the machine once and the route's own
+closed settlement returns the connection's closed error to the lane without running any machine
+continuation after the abort. -/
+private def parkStep (pc : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (readCell : LeanIn.Task.Join (Except IO.Error (Option ByteArray)))
+    (wakeCell : LeanIn.Task.Join Unit) :
+    LeanIn.Runtime.Pinned (Except IO.Error ParkOutcome) := do
+  let route := LeanIn.Runtime.PinnedConn.route pc
+  let body : LeanIn.Runtime.PinnedConn → LeanIn.Task.EAsync IO.Error ParkOutcome :=
+    fun pc' =>
+      ⟨fun k ctx => do
+        parkMachine.runWithAbort pc' push readCell wakeCell
+          ({ done := fun outcome => k (.ok outcome) ctx
+             fail := fun error => k (.error error) ctx } :
+            LeanIn.Async.CompletionOf IO.Error ParkOutcome)
+          (fun _ => pure ())
+      ⟩
+  route.run body
+
+/-- The outstanding read's producer: one pinned receive whose outcome is resolved into the
+caller-owned read cell through the connection's owner-lane push before the child returns, so a
+wake-win never drops bytes and the same read is never reticketed while it is outstanding. -/
+private def readChild (pc : LeanIn.Runtime.PinnedConn)
+    (readCell : LeanIn.Task.Join (Except IO.Error (Option ByteArray)))
+    (push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Runtime.Pinned Unit := do
+  let outcome ← pinnedRecv pc 65536
+  let _ ← ownerIO pc (LeanIn.Task.Join.resolveFirst? readCell push outcome)
+  pure ()
 
 /-- Encode and send one core frame action. -/
 private def writeFrame (pc : LeanIn.Runtime.PinnedConn)
@@ -1305,10 +1342,11 @@ private def connectionLostEnd (pc : LeanIn.Runtime.PinnedConn) (core : Core)
   pure (.error (.userError detail))
 
 /-- The lane's lifetime loop: drain commands, process complete frames through the pure core,
-deliver the iteration's raw completions to their latches, and otherwise park on `Pinned.race2`
-racing the single outstanding read against the wake cell. The lane never blocks on application
-work: the pure core produces raw completions, the latch wake path signals the awaiting thread, and
-teardown happens in the connection episode's own step. -/
+deliver the iteration's raw completions to their latches, and otherwise park on a
+`LeanIn.Runtime.select` over the read cell and the wake cell, awaited through the connection
+route's machine-await. The lane never blocks on application work: the pure core produces raw
+completions, the latch wake path signals the awaiting thread, and teardown happens in the
+connection episode's own step. -/
 private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
     (state : Http.H2.Multiplexer.State) (buffer : ByteArray)
     (outstandingRead? : Option (LeanIn.Task.Join (Except IO.Error (Option ByteArray))))
@@ -1343,51 +1381,31 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
               if !pending'.isEmpty then core.deliverCompletions pending'
               core.admitGatesFor state' active'
             let wakeCell ← ownerIO pc core.mailbox.currentWake
-            match outstandingRead? with
-            | some readCell =>
-                let readArm : LeanIn.Runtime.Pinned (Except IO.Error (Option ByteArray)) :=
-                  awaitJoinPinned core.cancelToken readCell
-                let wakeArm : LeanIn.Runtime.Pinned Unit :=
-                  awaitJoinPinned core.cancelToken wakeCell
-                match ← LeanIn.Runtime.Pinned.race2 readArm wakeArm with
-                | .inl readOutcome =>
-                    match readOutcome with
-                    | .ok (some bytes) =>
-                        laneLoop pc core state' (buffer' ++ bytes) none active'
-                    | .ok none =>
-                        let detail := "the HTTP/2 peer closed the connection"
-                        connectionLostEnd pc core detail (connectionLostLoss detail)
-                    | .error ioError =>
-                        let detail :=
-                          s!"reading from the HTTP/2 connection failed: {causeText ioError}"
-                        connectionLostEnd pc core detail (connectionLostLoss detail)
-                | .inr () =>
-                    laneLoop pc core state' buffer' (some readCell) active'
-            | none =>
-                let readCell ← ownerIO pc
-                  (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except IO.Error (Option ByteArray))))
-                let resolveCell : Except IO.Error (Option ByteArray) → LeanIn.Runtime.Pinned Unit :=
-                  fun outcome => ownerIO pc do
-                    let _ ← LeanIn.Task.Join.resolveFirst? readCell core.push outcome
-                    pure ()
-                let readArm : LeanIn.Runtime.Pinned (Except IO.Error (Option ByteArray)) :=
-                  race2ReadArm pc resolveCell
-                let wakeArm : LeanIn.Runtime.Pinned Unit :=
-                  awaitJoinPinned core.cancelToken wakeCell
-                match ← LeanIn.Runtime.Pinned.race2 readArm wakeArm with
-                | .inl readOutcome =>
-                    match readOutcome with
-                    | .ok (some bytes) =>
-                        laneLoop pc core state' (buffer' ++ bytes) none active'
-                    | .ok none =>
-                        let detail := "the HTTP/2 peer closed the connection"
-                        connectionLostEnd pc core detail (connectionLostLoss detail)
-                    | .error ioError =>
-                        let detail :=
-                          s!"reading from the HTTP/2 connection failed: {causeText ioError}"
-                        connectionLostEnd pc core detail (connectionLostLoss detail)
-                | .inr () =>
-                    laneLoop pc core state' buffer' (some readCell) active'
+            let readCell ←
+              match outstandingRead? with
+              | some readCell => pure readCell
+              | none =>
+                  let readCell ← ownerIO pc
+                    (LeanIn.Task.Join.new :
+                      IO (LeanIn.Task.Join (Except IO.Error (Option ByteArray))))
+                  let _ ← LeanIn.Runtime.Pinned.spawn (readChild pc readCell core.push)
+                  pure readCell
+            match ← parkStep pc core.push readCell wakeCell with
+            | .error routeError =>
+                pure (.error routeError)
+            | .ok (ParkOutcome.read readOutcome) =>
+                match readOutcome with
+                | .ok (some bytes) =>
+                    laneLoop pc core state' (buffer' ++ bytes) none active'
+                | .ok none =>
+                    let detail := "the HTTP/2 peer closed the connection"
+                    connectionLostEnd pc core detail (connectionLostLoss detail)
+                | .error ioError =>
+                    let detail :=
+                      s!"reading from the HTTP/2 connection failed: {causeText ioError}"
+                    connectionLostEnd pc core detail (connectionLostLoss detail)
+            | .ok ParkOutcome.wake =>
+                laneLoop pc core state' buffer' (some readCell) active'
 
 /-- The connection body: handshake, publish readiness, then run the lane loop for the
 connection's lifetime. A connection loss is returned as a body error so `connectPinned` reports
