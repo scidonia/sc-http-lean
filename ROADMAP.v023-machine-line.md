@@ -765,6 +765,69 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "split final review with planner sign-off"
       ],
       "commit": "machine: flip the compiled-bracket keep-list shells onto the machine line"
+    },
+    {
+      "id": "W10",
+      "title": "Paired v0.20.0/v0.21.0 h2-serve-4 measurement",
+      "outcome": "The v0.20.0 interim-retention and v0.21.0 flipped-machine-line h2-serve-4 arms are re-measured in one comparable setup (same session, alternating arms or the leased reference instance with both trees built and load conditions recorded), and docs/PERFORMANCE.md records the paired result in place of the cross-run numbers (#120).",
+      "dependsOn": [],
+      "ownedPaths": [
+        "bench/",
+        "docs/PERFORMANCE.md",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "both trees built and measured in one setup with recorded load conditions and alternating arms",
+        "docs/PERFORMANCE.md updated with the paired h2-serve-4 rows and construction",
+        "bench shape contracts green"
+      ],
+      "commit": "bench: paired v0.20.0/v0.21.0 h2-serve-4 measurement"
+    },
+    {
+      "id": "W11",
+      "title": "Adopt PinnedConn.recvWith? at the remaining pinned-conn read sites",
+      "outcome": "The remaining pinned-conn read sites outside the W8 owned paths (H2.lean, Server.lean, Outbound.lean) use the v0.21.0 cancelable PinnedConn.recvWith? (leanin#209) with per-call stop/deadline controls and typed outcome shapes preserved (#119).",
+      "dependsOn": [
+        "W9"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+        "packages/transport-leanin/check/",
+        "packages/http-server-leanin/check/",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "per-call stop/deadline/typed-outcome contract for the adopted read sites, red-first at the pre-change bytes",
+        "full check gate plus h2/transport-leanin contract blocks green"
+      ],
+      "commit": "transport/http-server: adopt PinnedConn.recvWith? at remaining pinned-conn read sites"
+    },
+    {
+      "id": "W12",
+      "title": "h1 cycle decomposition rider: response-encode, warm full-cycle, allocations",
+      "outcome": "#96's decomposition rider is implemented: response-encode isolated from the socket, full-cycle on a warm connection, and allocation counts, with the resulting attribution recorded in docs/PERFORMANCE.md against the h1-shared 39.3us/request baseline (the pure-core parse is ~12%, the remainder named).",
+      "dependsOn": [
+        "W10"
+      ],
+      "ownedPaths": [
+        "bench/",
+        "docs/PERFORMANCE.md",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "new decomposition arms behind the bench shape contracts (shape pinned, values not)",
+        "docs/PERFORMANCE.md records the decomposition with construction and limits",
+        "full check gate green"
+      ],
+      "commit": "bench: h1 cycle decomposition arms"
     }
   ]
 }
