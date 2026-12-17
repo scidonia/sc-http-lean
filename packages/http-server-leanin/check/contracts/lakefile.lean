@@ -70,3 +70,24 @@ lean_exe «http-server-leanin-d1-drain-contract» where
   root := `D1DispatchDrainContract
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The server and upgrade-channel pinned receive contract: loopback exchanges through the public
+`serve`, `serveUpgrade`, `serveDispatchedWithReport` and `serveDispatched` routes and their
+`UpgradeChannel` operations observe the typed head and body read outcomes, the route-carried
+stop and deadline bounds on the public handler and channel surfaces, and the typed
+`UpgradeChannel.recvWith?` outcomes. It is not a default target and links the same native
+libraries. -/
+lean_exe «http-server-leanin-server-pinned-recv-contract» where
+  root := `ServerPinnedRecvContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H2 route pinned receive contract: loopback raw HTTP/2 exchanges through the public
+`serveH2` route observe the route reader's per-call stop and deadline bounds through
+`H2Options.readControls`, the typed `H2Failure` connection details delivered to the required
+`onFailure` callback, and the default controls serving the handshake and one request on the wire.
+It is not a default target and links the same native libraries. -/
+lean_exe «http-server-leanin-h2-pinned-recv-contract» where
+  root := `H2PinnedRecvContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

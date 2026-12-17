@@ -122,6 +122,7 @@ namespace W2UpgradeContract
     optParam (Option Nat) none → optParam Bool false →
     optParam (Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
       (fun _ _ => pure ()) →
+    optParam HttpServerLeanin.PinnedReadControls {} →
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
 
 #check (@HttpServerLeanin.serve :
@@ -133,6 +134,7 @@ namespace W2UpgradeContract
     optParam (Option Nat) none → optParam Bool false →
     optParam (Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
       (fun _ _ => pure ()) →
+    optParam HttpServerLeanin.PinnedReadControls {} →
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
 
 #check (@HttpServerLeanin.serveShared :
@@ -165,6 +167,7 @@ namespace W2UpgradeContract
     optParam (Option Nat) none → optParam Bool false →
     optParam (Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
       (fun _ _ => pure ()) →
+    optParam HttpServerLeanin.PinnedReadControls {} →
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
 
 /-! ## Reporting -/

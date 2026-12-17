@@ -46,6 +46,7 @@ import Http.H2
 import LeanIn.Async
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Blocking
+import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
 import LeanIn.Task.Error
 import LeanIn.Task.Sync
@@ -109,12 +110,18 @@ abbrev H2Handler (Context : Type) :=
 
 /-- The HTTP/2 route's options. `serverSettings` is what the server advertises in its initial
 SETTINGS frame and applies to inbound frames; `dispatch` selects how each request stream's handler
-computation is dispatched. -/
+computation is dispatched; `readControls` supplies the per-call controls for the connection
+reader's reads. -/
 structure H2Options where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
   /-- How each request stream's handler computation is dispatched. Defaults to `.mailbox`. -/
   dispatch : H2Dispatch := .mailbox
+  /-- Per-call controls for the connection reader's reads: the clock for per-call deadlines
+  (default the route's live clock), an optional relative deadline and an optional caller-owned
+  stop arm. The default empty value preserves the route's read behavior: live clock, no deadline
+  and no stop arm. -/
+  readControls : PinnedReadControls := {}
 
 /-- One failure observation `serveH2` reports through its required `onFailure` callback. A
 stream-scoped failure is local to one stream and leaves the connection serving its siblings; a
@@ -637,32 +644,72 @@ private def sendEventPinned (pc : LeanIn.Runtime.PinnedConn)
   | .ok result => pure result
   | .error error => throw error
 
+/-- The text of one carrier network error, without re-classifying it. -/
+private def netMessage : LeanIn.Net.Error → String
+  | .connect message => message
+  | .dns message => message
+  | .deadline => "the carrier deadline expired"
+  | .cancelled => "the carrier operation was cancelled"
+  | .busy => "the carrier is already busy with another operation"
+  | .closed => "the carrier is closed"
+  | .io message => message
+
+/-- The compiled pinned-body machine for the connection reader: awaits one controlled receive
+through the connection route's owner-lane machine-await, maps its typed outcome to an event,
+sends the event through the same owner-lane await, and recurses only after a data chunk was
+delivered. -/
+private async def readerLoopMachine (pc : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls) : Unit := do
+  let outcome : Except LeanIn.Net.Error (Option (Option ByteArray)) :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.PinnedConn.recvWith? pc clock controls))
+  let event : ServerEvent :=
+    match outcome with
+    | .ok (some (some bytes)) => .bytes bytes
+    | .ok (some none) => .eof none
+    | .ok none => .eof (some "the HTTP/2 connection read expired")
+    | .error .deadline => .eof (some "the HTTP/2 connection read expired")
+    | .error .cancelled => .eof (some "the HTTP/2 connection read was stopped")
+    | .error .closed => .eof (some "the HTTP/2 connection is closed")
+    | .error (.io message) => .eof (some message)
+    | .error other => .eof (some (netMessage other))
+  let terminal : Bool :=
+    match outcome with
+    | .ok (some (some _)) => Bool.false
+    | _ => Bool.true
+  let result : LeanIn.Task.Sync.SendResult :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Sync.Channel.send events event))
+  match result with
+  | .sent =>
+      match terminal with
+      | Bool.false => recurse
+      | Bool.true => return ()
+  | .closed => return ()
+  | .full => return ()
+
 /-- The connection's reader: one pinned child on the owner lane that parks on the connection's
 receive and forwards each chunk to the event channel. It stops when the connection ends or the
 event channel closes.
-The reader stays a `Pinned.spawn` owner-lane producer: its receive is the pinned-only
-`PinnedConn.recv`, the only machine-awaitable pinned receive in LeanIn v0.21.0 is
-`PinnedConn.recvWith?`, which requires a `Clock` and is tracked as #119 for controlled pinned
-receive, and no public `Pinned → Task.Async` bridge exists. -/
-private partial def readerLoop (pc : LeanIn.Runtime.PinnedConn)
-    (events : LeanIn.Task.Sync.Channel ServerEvent) : LeanIn.Runtime.Pinned Unit := do
-  let read : Except IO.Error (Option ByteArray) ←
-    try
-      pure (.ok (← LeanIn.Runtime.PinnedConn.recv pc (65536 : UInt64)))
-    catch error =>
-      pure (.error error)
-  match read with
-  | .error error => do
-      let _ ← sendEventPinned pc events (.eof (some (toString error)))
-      pure ()
-  | .ok none => do
-      let _ ← sendEventPinned pc events (.eof none)
-      pure ()
-  | .ok (some bytes) => do
-      match ← sendEventPinned pc events (.bytes bytes) with
-      | .sent => readerLoop pc events
-      | .closed => pure ()
-      | .full => pure ()
+The receive is the compiled pinned-body machine `readerLoopMachine` awaited through the
+connection route's owner-lane machine-await using `PinnedConn.recvWith?` with the route's clock
+and per-call controls: a data chunk becomes `.bytes` and continues, clean end of stream becomes
+`.eof none`, an expired read becomes `.eof (some "the HTTP/2 connection read expired")`, a
+stopped read becomes `.eof (some "the HTTP/2 connection read was stopped")`, a closed connection
+becomes `.eof (some "the HTTP/2 connection is closed")`, and a read failure becomes `.eof (some
+message)`; each terminal outcome is forwarded once and ends the reader. The reader stays a
+`Pinned.spawn` owner-lane producer because it must feed the event channel while the connection's
+framing loop runs, and the route's `run` wrapper keeps its settlement on the owner lane. -/
+private def readerLoop (pc : LeanIn.Runtime.PinnedConn)
+    (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls) : LeanIn.Runtime.Pinned Unit := do
+  match ← runPinnedMachine pc (fun pc' done abort =>
+      readerLoopMachine.runWithAbort pc' (ownerPush pc') events clock controls done abort) with
+  | .ok () => pure ()
+  | .error _ => pure ()
 
 /-! ## The body cursor -/
 
@@ -2371,10 +2418,17 @@ private def serveConnection {cap : Nat} {Context : Type}
   let streamsRef ← ownerIO pc (IO.mkRef (#[] : Array StreamRuntime))
   let inlineRef ← ownerIO pc (IO.mkRef ({} : InlineState))
   let deferred ← ownerIO pc (IO.mkRef (#[] : Array (UInt32 × String)))
-  -- The reader stays a `Pinned.spawn` owner-lane producer: `PinnedConn.recv` is pinned-only, the
-  -- machine-awaitable `PinnedConn.recvWith?` requires a `Clock` and is tracked as #119, and no
-  -- public `Pinned → Task.Async` bridge exists.
-  let _ ← LeanIn.Runtime.Pinned.spawn (readerLoop pc events)
+  let clock := options.readControls.clock?.getD (LeanIn.Runtime.Clock.live hooks)
+  let readControls : LeanIn.Runtime.PinnedRecvControls :=
+    { size := 65536
+      deadline := options.readControls.readDeadline?
+      stop := options.readControls.stop? }
+  -- The reader's receive is the compiled pinned-body machine `readerLoopMachine`, awaited through
+  -- the connection route's owner-lane machine-await using `PinnedConn.recvWith?` with the route's
+  -- clock and per-call controls (default live clock, no deadline, no stop arm). `Pinned.spawn`
+  -- remains because the reader is an owner-lane producer that must feed the event channel while
+  -- the framing loop runs, and the route's `run` wrapper keeps its settlement on the owner lane.
+  let _ ← LeanIn.Runtime.Pinned.spawn (readerLoop pc events clock readControls)
   match ← readHandshake pc events stage? options.serverSettings ByteArray.empty with
   | .error error =>
       let state := Http.H2.Server.initialState options.serverSettings {}

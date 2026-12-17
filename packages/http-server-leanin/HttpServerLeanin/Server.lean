@@ -93,6 +93,91 @@ private def wire (requestLimits : RequestLimits) : Http.Wire.Limits :=
 
 end RequestLimits
 
+/-- Per-call controls for the pinned routes' connection reads. Default empty preserves the
+route's existing read behavior: the route's own live clock, no per-call deadline and no stop arm. -/
+structure PinnedReadControls where
+  /-- Caller-supplied clock for per-call read deadlines; `none` uses the route's live clock. -/
+  clock? : Option LeanIn.Runtime.Clock := none
+  /-- Caller-owned stop arm observed by parked reads; `none` arms no stop. -/
+  stop? : Option (LeanIn.Task.Task Unit) := none
+  /-- Relative bound for each connection read; `none` applies no per-read bound. -/
+  readDeadline? : Option Std.Time.Millisecond.Offset := none
+
+/-- Resolve the route's clock and per-call receive controls once from its hooks and the caller's
+read controls: an absent clock falls back to the route's live clock, and an absent deadline or stop
+leaves that control unarmed. -/
+private def resolveReadControls (hooks : LeanIn.Runtime.Hooks)
+    (readControls : PinnedReadControls) :
+    LeanIn.Runtime.Clock × LeanIn.Runtime.PinnedRecvControls :=
+  (readControls.clock?.getD (LeanIn.Runtime.Clock.live hooks),
+   { size := 65536, deadline := readControls.readDeadline?, stop := readControls.stop? })
+
+/-- The text of one carrier network error, without re-classifying it. -/
+private def netMessage : LeanIn.Net.Error → String
+  | .connect message => message
+  | .dns message => message
+  | .deadline => "the carrier deadline expired"
+  | .cancelled => "the carrier operation was cancelled"
+  | .busy => "the carrier is already busy with another operation"
+  | .closed => "the carrier is closed"
+  | .io message => message
+
+/-- The foreign-safe owner-lane push a compiled pinned body uses as the operation context's source
+route. -/
+private def ownerPush (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Task.Item → BaseIO Unit :=
+  fun item => do
+    let _ ← (LeanIn.Runtime.PinnedConn.route pc).admissionPush item
+    pure ()
+
+/-- Run one compiled pinned-body machine through the connection's owner-lane route: the machine's
+done and fail channels settle the route body, and a transport abort is left to the route's own
+closed settlement. -/
+private def runPinnedMachine {α : Type} (pc : LeanIn.Runtime.PinnedConn)
+    (start : LeanIn.Runtime.PinnedConn → LeanIn.Async.CompletionOf IO.Error α →
+      LeanIn.Async.AbortDestination → IO Unit) :
+    LeanIn.Runtime.Pinned (Except IO.Error α) := do
+  let route := LeanIn.Runtime.PinnedConn.route pc
+  let body : LeanIn.Runtime.PinnedConn → LeanIn.Task.EAsync IO.Error α :=
+    fun pc' =>
+      ⟨fun k ctx => do
+        start pc'
+          ({ done := fun value => k (.ok value) ctx,
+             fail := fun error => k (.error error) ctx } :
+            LeanIn.Async.CompletionOf IO.Error α)
+          (fun _ => pure ())
+      ⟩
+  route.run body
+
+/-- The pinned-body machine for one controlled receive: awaits `PinnedConn.recvWith?` through the
+connection route's owner-lane machine-await and returns its typed outcome unchanged. -/
+private async def recvWithMachine (pc : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls) :
+    Except LeanIn.Net.Error (Option (Option ByteArray)) := do
+  let outcome : Except LeanIn.Net.Error (Option (Option ByteArray)) :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.PinnedConn.recvWith? pc clock controls))
+  return outcome
+
+/-- Receive up to `controls.size` bytes on the pinned connection under the per-call controls and
+keep the typed outcome. The receive runs as the compiled pinned-body machine `recvWithMachine`
+through the connection route's owner-lane machine-await; the route's closed settlement is reported
+as `.error .closed` and any other route placement failure as `.error (.io ...)`. -/
+private def pinnedRecvWith? (pc : LeanIn.Runtime.PinnedConn)
+    (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option (Option ByteArray))) := do
+  match ← runPinnedMachine pc (fun pc' done abort =>
+      recvWithMachine.runWithAbort pc' (ownerPush pc') clock controls done abort) with
+  | .ok outcome => pure outcome
+  | .error routeError =>
+      if toString routeError ==
+          toString (LeanIn.Runtime.PinnedConn.route pc).closedError then
+        pure (.error .closed)
+      else
+        pure (.error (.io (toString routeError)))
+
 /-- Lift one `IO` action into the route's failing task effect: an exception becomes the
 computation's error value rather than escaping the carrier.
 
@@ -645,6 +730,10 @@ owns. Every channel operation is a pinned effect on that connection's owner lane
 private structure UpgradeChannelImpl where
   /-- The accepted connection the continuation owns. -/
   pc : LeanIn.Runtime.PinnedConn
+  /-- The clock the route applies to each connection read. -/
+  clock : LeanIn.Runtime.Clock
+  /-- The route's per-call controls for connection reads. -/
+  controls : LeanIn.Runtime.PinnedRecvControls
 
 namespace UpgradeChannel
 
@@ -669,25 +758,52 @@ end UpgradeChannel
 
 /-- **A connection an upgrade continuation owns.** A token rather than the connection itself: the
 accepted `PinnedConn` behind it is the private spec's, so only this route builds one, and a
-continuation holds it and issues every connection operation through `recv` and `send`. -/
+continuation holds it and issues every connection operation through `recv`, `recvWith?` and
+`send`. -/
 def UpgradeChannel (cap : Nat) : Type := (UpgradeChannel.spec cap).ty
 
 namespace UpgradeChannel
 
 /-- Build the channel over the connection this route has just accepted, for its continuation.
 Private: only the handover site in this module constructs one. -/
-private def ofConn {cap : Nat} (pc : LeanIn.Runtime.PinnedConn) : UpgradeChannel cap :=
-  (UpgradeChannel.spec cap).ofImpl ⟨pc⟩
+private def ofConn {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
+    (clock : LeanIn.Runtime.Clock) (controls : LeanIn.Runtime.PinnedRecvControls) :
+    UpgradeChannel cap :=
+  (UpgradeChannel.spec cap).ofImpl ⟨pc, clock, controls⟩
 
 /-- The representation behind a channel, for this module's operations. -/
 private def toImpl {cap : Nat} (channel : UpgradeChannel cap) : UpgradeChannelImpl :=
   (UpgradeChannel.spec cap).toImpl channel
 
-/-- Receive up to `size` bytes on the connection, a pinned operation on its owner lane. `none` is
-the peer's end of stream, which is not a failure. -/
+/-- Receive up to `size` bytes on the connection under the route's read controls, a pinned
+operation on its owner lane. `none` is the peer's end of stream, which is not a failure. Data and
+end of stream keep their shape and each read failure throws a named user error. -/
 def recv {cap : Nat} (channel : UpgradeChannel cap) (size : UInt64 := 65536) :
-    LeanIn.Runtime.Pinned (Option ByteArray) :=
-  LeanIn.Runtime.PinnedConn.recv (UpgradeChannel.toImpl channel).pc size
+    LeanIn.Runtime.Pinned (Option ByteArray) := do
+  let impl := UpgradeChannel.toImpl channel
+  match ← pinnedRecvWith? impl.pc impl.clock { impl.controls with size := size } with
+  | .ok (some (some bytes)) => pure (some bytes)
+  | .ok (some none) => pure none
+  | .ok none =>
+      throw (.userError "UpgradeChannel.recv: the receive expired")
+  | .error .deadline =>
+      throw (.userError "UpgradeChannel.recv: the receive expired")
+  | .error .cancelled =>
+      throw (.userError "UpgradeChannel.recv: the receive was stopped")
+  | .error .closed =>
+      throw (.userError "UpgradeChannel.recv: the connection is closed")
+  | .error (.io message) => throw (.userError message)
+  | .error error => throw (.userError (netMessage error))
+
+/-- Receive up to the per-call controls' size on the connection under the caller's controls, a
+pinned operation on its owner lane. The typed outcome is returned unchanged: `.ok (some (some
+bytes))` is data, `.ok (some none)` is clean end of stream, `.ok none` is a per-call deadline, and
+each error is the transport's typed failure. -/
+def recvWith? {cap : Nat} (channel : UpgradeChannel cap)
+    (controls : LeanIn.Runtime.PinnedRecvControls := {}) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option (Option ByteArray))) :=
+  let impl := UpgradeChannel.toImpl channel
+  pinnedRecvWith? impl.pc impl.clock controls
 
 /-- Send one buffer on the connection, a pinned operation on its owner lane. -/
 def send {cap : Nat} (channel : UpgradeChannel cap) (bytes : ByteArray) :
@@ -721,9 +837,12 @@ def handoverRefusal? (framing : Http.Wire.RequestFraming)
   of its own: the group does, and the routes never receive a `ServerContext` or a caller-loop pool.
 
   A pinned body cannot lift `IO` directly (`Pinned` has no `MonadLift IO`), and the accepted
-  connection is not a `Conn`. The published operations are used instead: `PinnedConn.recv`/`send`
-  read and write the connection on its owner lane, and `PinnedConn.awaitLeaf` runs one `IO` action
-  and resumes the pinned step on that owner. The pinned routes' handlers are `PinnedHandler` and
+  connection is not a `Conn`. The published operations are used instead: `PinnedConn.recvWith?`
+  reads and `PinnedConn.send` writes the connection on its owner lane, and `PinnedConn.awaitLeaf`
+  runs one `IO` action and resumes the pinned step on that owner. Each route resolves its read
+  controls once from its hooks and the caller's optional `PinnedReadControls`: by default the
+  route uses its own live clock with no per-call deadline and no stop arm. The pinned routes'
+  handlers are `PinnedHandler` and
   `PinnedUpgradeHandler`, and the dispatched route adds `DispatchHandler`, whose request body is
   live on the owner lane, and `MailboxHandler`, whose request body the route buffered before the
   offer. The pinned handlers' request-body pulls and their own work are pinned computations on the
@@ -731,8 +850,9 @@ def handoverRefusal? (framing : Http.Wire.RequestFraming)
 
   The request body stays lazy on the pinned routes' inline path (the mailbox selection buffers it
   before the offer): `PinnedRequest.body.next` decodes the bytes already available and calls
-  `PinnedConn.recv` only when the decoder needs more, so the peer's bytes are read by the handler's
-  own pull rather than ahead of it. On the inline path, after the handler returns, the route drains
+  `PinnedConn.recvWith?` with the route's clock and per-call controls only when the decoder needs
+  more, so the peer's bytes are read by the handler's own pull rather than ahead of it. On the
+  inline path, after the handler returns, the route drains
   the remainder on the owner lane before deciding reuse, so the next request starts at the
   decoder's exact rest bytes and a body-cap or trailer-field crossing is still observed and
   suppresses the response. A body that fails or is truncated hands the handler the received prefix
@@ -800,8 +920,10 @@ private def pinnedBlocking {α : Type} (pc : LeanIn.Runtime.PinnedConn)
 
 /-- Read one request head on the accepted connection's owner lane. The semantics are the
 buffered route's: a clean end between requests, a head over the configured head-byte or
-field-count bound, or a parsed head with the bytes after it. -/
+field-count bound, or a parsed head with the bytes after it. Each receive uses the route's clock
+and per-call controls through `PinnedConn.recvWith?`. -/
 private partial def readHeadPinned (pc : LeanIn.Runtime.PinnedConn)
+    (clock : LeanIn.Runtime.Clock) (controls : LeanIn.Runtime.PinnedRecvControls)
     (requestLimits : RequestLimits) (input : ByteArray) :
     LeanIn.Runtime.Pinned HeadRead := do
   match Http.H1.parseRequestHead requestLimits.wire input with
@@ -811,11 +933,24 @@ private partial def readHeadPinned (pc : LeanIn.Runtime.PinnedConn)
       | .headTooLarge _ => pure .limit
       | .tooManyHeaderFields _ => pure .limit
       | .headIncomplete =>
-          match ← LeanIn.Runtime.PinnedConn.recv pc (65536 : UInt64) with
-          | none =>
+          match ← pinnedRecvWith? pc clock controls with
+          | .ok (some (some bytes)) =>
+              readHeadPinned pc clock controls requestLimits (input ++ bytes)
+          | .ok (some none) =>
               if input.isEmpty then pure .endOfConnection
               else throw (.userError "the peer closed before a complete request head arrived")
-          | some bytes => readHeadPinned pc requestLimits (input ++ bytes)
+          | .ok none =>
+              throw (.userError "the request head read expired")
+          | .error .deadline =>
+              throw (.userError "the request head read expired")
+          | .error .cancelled =>
+              throw (.userError "the request head read was stopped")
+          | .error .closed =>
+              throw (.userError "the connection is closed")
+          | .error (.io message) =>
+              throw (.userError message)
+          | .error error =>
+              throw (.userError (netMessage error))
       | _ => throw (.userError s!"malformed request head: {reprStr error}")
 
 /-- The cap error the handler's reader reports after the admitted octets. -/
@@ -828,6 +963,10 @@ completed body, and the caps and observations the route reports after the handle
 private structure PinnedBodyCursor where
   /-- The accepted connection the body is read from. -/
   pc : LeanIn.Runtime.PinnedConn
+  /-- The clock the route applies to each connection read. -/
+  clock : LeanIn.Runtime.Clock
+  /-- The route's per-call controls for connection reads. -/
+  readControls : LeanIn.Runtime.PinnedRecvControls
   /-- The wire bounds the decoder applies: the head-line and trailer-field caps. -/
   limits : Http.Wire.Limits
   /-- The decoded request-entity byte cap, or `none` for an unbounded body. -/
@@ -852,7 +991,9 @@ private structure PinnedBodyCursor where
   trailerLimited : IO.Ref Bool
 
 /-- A cursor at the start of a request body whose first input is the head's remainder. -/
-private def PinnedBodyCursor.new (pc : LeanIn.Runtime.PinnedConn) (limits : Http.Wire.Limits)
+private def PinnedBodyCursor.new (pc : LeanIn.Runtime.PinnedConn)
+    (clock : LeanIn.Runtime.Clock) (readControls : LeanIn.Runtime.PinnedRecvControls)
+    (limits : Http.Wire.Limits)
     (maxBodyBytes : Option Nat) (state : Http.Wire.RequestBody.State) (pending : ByteArray) :
     IO PinnedBodyCursor := do
   let decoder ← IO.mkRef state
@@ -863,7 +1004,8 @@ private def PinnedBodyCursor.new (pc : LeanIn.Runtime.PinnedConn) (limits : Http
   let received ← IO.mkRef 0
   let overflowed ← IO.mkRef false
   let trailerLimited ← IO.mkRef false
-  pure { pc := pc, limits := limits, maxBodyBytes := maxBodyBytes, decoder := decoder
+  pure { pc := pc, clock := clock, readControls := readControls, limits := limits
+         maxBodyBytes := maxBodyBytes, decoder := decoder
          pending := pendingRef, finished := finished, failure := failure, rest := rest
          received := received, overflowed := overflowed, trailerLimited := trailerLimited }
 
@@ -945,24 +1087,19 @@ private def PinnedBodyCursor.step (cursor : PinnedBodyCursor) : IO PinnedBodySte
 
 /-- The next observation from the live request body, on the accepted connection's owner lane. The
 decoder's data and completion outcomes are returned to the handler; when the decoder needs more
-bytes, this pull reads the connection with `PinnedConn.recv` and continues. End of input is
-completed through `RequestBody.endOfInput` only when the framing is complete, and a malformed or
-truncated body is a typed error. -/
+bytes, this pull reads the connection with `PinnedConn.recvWith?` under the cursor's route clock
+and per-call controls and continues. End of input is completed through `RequestBody.endOfInput`
+only when the framing is complete, and a malformed or truncated body is a typed error. -/
 private partial def PinnedBodyCursor.next (cursor : PinnedBodyCursor) :
     LeanIn.Runtime.Pinned Http.BodyRead := do
   match ← pinnedLiftIO cursor.pc cursor.step with
   | .answer read => pure read
   | .needMore nextState =>
-      let read : Except IO.Error (Option ByteArray) ←
-        try
-          pure (.ok (← LeanIn.Runtime.PinnedConn.recv cursor.pc (65536 : UInt64)))
-        catch error =>
-          pure (.error error)
-      match read with
-      | .error error =>
-          pinnedLiftIO cursor.pc
-            (cursor.fail s!"the connection failed while reading the request body: {error}")
-      | .ok none =>
+      match ← pinnedRecvWith? cursor.pc cursor.clock cursor.readControls with
+      | .ok (some (some bytes)) =>
+          pinnedLiftIO cursor.pc (cursor.pending.set bytes)
+          cursor.next
+      | .ok (some none) =>
           pinnedLiftIO cursor.pc (do
             match Http.Wire.RequestBody.endOfInput nextState with
             | .completed bytes _trailers rest =>
@@ -973,9 +1110,21 @@ private partial def PinnedBodyCursor.next (cursor : PinnedBodyCursor) :
                 cursor.fail s!"request body framing refused: {reprStr error}"
             | _ =>
                 cursor.fail "the request body decoder did not complete at end of input")
-      | .ok (some bytes) =>
-          pinnedLiftIO cursor.pc (cursor.pending.set bytes)
-          cursor.next
+      | .ok none =>
+          pinnedLiftIO cursor.pc (cursor.fail "the request body read expired")
+      | .error .deadline =>
+          pinnedLiftIO cursor.pc (cursor.fail "the request body read expired")
+      | .error .cancelled =>
+          pinnedLiftIO cursor.pc (cursor.fail "the request body read was stopped")
+      | .error .closed =>
+          pinnedLiftIO cursor.pc
+            (cursor.fail "the request body read found the connection closed")
+      | .error (.io message) =>
+          pinnedLiftIO cursor.pc
+            (cursor.fail s!"the connection failed while reading the request body: {message}")
+      | .error error =>
+          pinnedLiftIO cursor.pc
+            (cursor.fail s!"the connection failed while reading the request body: {netMessage error}")
 
 /-- Pull the request body cursor to its completion after the response, so the bytes beyond the
 body are the next request's rather than this one's. `none` means the body did not complete: its
@@ -1156,7 +1305,9 @@ beyond it are the next request's, suppress the handler's response when the body 
 its trailer section crossed the field cap, and write the response with the route's reuse policy.
 Returns the next request's already-read bytes when the connection stays in HTTP dispatch. -/
 private def finishResponsePinned (pc : LeanIn.Runtime.PinnedConn)
-    (pool : LeanIn.Runtime.BlockingPool) (head : Http.H1.RequestHead) (_afterHead : ByteArray)
+    (pool : LeanIn.Runtime.BlockingPool) (_clock : LeanIn.Runtime.Clock)
+    (_controls : LeanIn.Runtime.PinnedRecvControls)
+    (head : Http.H1.RequestHead) (_afterHead : ByteArray)
     (cursor : PinnedBodyCursor) (response : Http.Server.Response) :
     LeanIn.Runtime.Pinned (Option ByteArray) := do
   -- The body must complete before the response's connection field is decided: a response that
@@ -1189,7 +1340,9 @@ same accepted connection. A refused handover is delivered to `onRefusal` as its 
 any response byte; the connection then closes without a response and the route keeps serving. The
 continuation receives the bytes read past the request head, never a drained HTTP body. -/
 private def handOverPinned {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
-    (pool : LeanIn.Runtime.BlockingPool) (onRefusal : HandoverRefusal → IO Unit)
+    (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls)
+    (onRefusal : HandoverRefusal → IO Unit)
     (head : Http.H1.RequestHead)
     (afterHead : ByteArray) (handover : PinnedHandover (UpgradeChannel cap)) :
     LeanIn.Runtime.Pinned Unit := do
@@ -1201,20 +1354,23 @@ private def handOverPinned {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
       | some refusal => pinnedBlocking pc pool (onRefusal refusal)
       | none => do
           writeHandoverHead pc handover.response
-          handover.continuation afterHead (UpgradeChannel.ofConn pc)
+          handover.continuation afterHead (UpgradeChannel.ofConn pc clock controls)
 
 /-- Finish one result of a pinned upgrade handler: an ordinary response follows the ordinary
 response policy, while a handover writes its head and runs its pinned continuation. A connection a
 handover took over parses no further HTTP request. -/
 private def finishUpgradePinned {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
-    (pool : LeanIn.Runtime.BlockingPool) (onRefusal : HandoverRefusal → IO Unit)
+    (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls)
+    (onRefusal : HandoverRefusal → IO Unit)
     (head : Http.H1.RequestHead) (afterHead : ByteArray) (cursor : PinnedBodyCursor)
     (result : PinnedHandlerResult (UpgradeChannel cap)) :
     LeanIn.Runtime.Pinned (Option ByteArray) :=
   match result with
-  | .response response => finishResponsePinned pc pool head afterHead cursor response
+  | .response response =>
+      finishResponsePinned pc pool clock controls head afterHead cursor response
   | .handover handover => do
-      handOverPinned pc pool onRefusal head afterHead handover
+      handOverPinned pc pool clock controls onRefusal head afterHead handover
       pure none
 
 /-- Serve one accepted connection on a pinned route: read one request head, hand the route's
@@ -1225,14 +1381,15 @@ handler runs, so a contradictory request never reaches it. A handler that raises
 response byte and ends the connection, which is the handler-error behavior of `serve`,
 `serveUpgrade`, and `serveDispatched`'s inline selection. -/
 private partial def handleConnectionPinned {Result : Type}
-    (pool : LeanIn.Runtime.BlockingPool)
+    (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls)
     (handle : Http.H1.RequestHead → PinnedBodyCursor → LeanIn.Runtime.Pinned Result)
     (finish : Http.H1.RequestHead → ByteArray → PinnedBodyCursor → Result →
       LeanIn.Runtime.Pinned (Option ByteArray))
     (requestLimits : RequestLimits)
     (pc : LeanIn.Runtime.PinnedConn) (pending : ByteArray) :
     LeanIn.Runtime.Pinned Unit := do
-  match ← readHeadPinned pc requestLimits pending with
+  match ← readHeadPinned pc clock controls requestLimits pending with
   | .endOfConnection => pure ()
   | .limit => do
       let _ ← writeResponsePinned pc pool .get false headLimitRefusal
@@ -1257,38 +1414,53 @@ private partial def handleConnectionPinned {Result : Type}
               | .error error =>
                   throw (.userError s!"request body framing refused: {reprStr error}")
             let cursor ← pinnedLiftIO pc
-              (PinnedBodyCursor.new pc requestLimits.wire requestLimits.maxBodyBytes decoder
-                afterHead)
+              (PinnedBodyCursor.new pc clock controls requestLimits.wire requestLimits.maxBodyBytes
+                decoder afterHead)
             let result ← handle head cursor
             match ← finish head afterHead cursor result with
             | some rest =>
-                handleConnectionPinned pool handle finish requestLimits pc rest
+                handleConnectionPinned pool clock controls handle finish requestLimits pc rest
             | none => pure ()
 
-/-- Run a pinned route on LeanIn's group-carrier entrypoint: create the route's hooks and
-blocking pool, start the group, and shut the pool down once the group returns. LeanIn stops
+/-- Run a pinned route on LeanIn's group-carrier entrypoint with the route's per-call read
+controls: create the route's hooks and blocking pool, resolve the clock and receive controls once
+from those hooks, start the group, and shut the pool down once the group returns. LeanIn stops
 accepting after the first handler error and reports it as a typed error in the inner
 `Except`; it makes no promise whether bodies already accepted finish or are cancelled before the
 group result returns. Each pinned connection closes on its own owner when its body or handover
 returns, with no foreign close or cancel. The route then waits for the pool: `shutdownAndWait`
 waits for every worker, unbounded if a job never returns. A failing group start also shuts the
 pool down before the failure leaves the route. -/
-def servePinned {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (p : Nat)
+private def servePinnedWithControls {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (p : Nat)
     (address : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
-    (body : LeanIn.Runtime.BlockingPool → LeanIn.Runtime.PinnedConn →
+    (readControls : PinnedReadControls)
+    (body : LeanIn.Runtime.BlockingPool → LeanIn.Runtime.Clock →
+      LeanIn.Runtime.PinnedRecvControls → LeanIn.Runtime.PinnedConn →
       LeanIn.Runtime.Pinned Unit) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
   let hooks ← LeanIn.Runtime.Hooks.new
   let pool ← LeanIn.Runtime.BlockingPool.new streamingPoolWidth
+  let (clock, recvControls) := resolveReadControls hooks readControls
   try
     let result ← LeanIn.Runtime.serveGroupCarriers executor hooks p address
-      count? forceHandoff announce (body pool)
+      count? forceHandoff announce (body pool clock recvControls)
     pool.shutdownAndWait
     pure result
   catch error => do
     pool.shutdownAndWait
     throw error
+
+/-- Run a pinned route on LeanIn's group-carrier entrypoint with the default read controls: the
+route's own live clock, no per-call read deadline and no stop arm. -/
+def servePinned {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (p : Nat)
+    (address : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
+    (body : LeanIn.Runtime.BlockingPool → LeanIn.Runtime.PinnedConn →
+      LeanIn.Runtime.Pinned Unit) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  servePinnedWithControls executor p address count? forceHandoff announce {}
+    (fun pool _clock _controls pc => body pool pc)
 
 /-- Serve ordinary HTTP responses on LeanIn's pinned group-carrier route. The group binds
 `address` on `p` carriers of `executor`, and every accepted connection is a `PinnedConn` body
@@ -1299,19 +1471,24 @@ pool is not exposed while the pinned Context work is blocked. `count?` bounds th
 and `forceHandoff` selects its single-acceptor fallback, both LeanIn startup controls; `announce`
 reports the bound address and the listener route that bound it. The handler is a
 `PinnedHandler Context` invoked once per parsed request, whose body pulls are the accepted
-connection's owner-lane operations and whose optional response body source the route streams. -/
+connection's owner-lane operations and whose optional response body source the route streams.
+`readControls` supplies the route clock, stop arm and per-read deadline for the route's request
+head and body reads; its default uses the route's own live clock, no per-call deadline and no stop
+arm. -/
 def serve {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress) (handler : PinnedHandler Context)
     (requestLimits : RequestLimits := {})
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
-      fun _ _ => pure ()) :
+      fun _ _ => pure ())
+    (readControls : PinnedReadControls := {}) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
-  servePinned executor p address count? forceHandoff announce (fun pool pc =>
-    handleConnectionPinned pool
-      (fun head cursor => handler handlerContext { head := head, body := { next := cursor.next } })
-      (finishResponsePinned pc pool) requestLimits pc ByteArray.empty)
+  servePinnedWithControls executor p address count? forceHandoff announce readControls
+    (fun pool clock recvControls pc =>
+      handleConnectionPinned pool clock recvControls
+        (fun head cursor => handler handlerContext { head := head, body := { next := cursor.next } })
+        (finishResponsePinned pc pool clock recvControls) requestLimits pc ByteArray.empty)
 
 /-- Serve upgrade-capable results on LeanIn's pinned group-carrier route. An ordinary response is
 written exactly as `serve` writes it, with the response body source's IO work on the route's
@@ -1325,7 +1502,8 @@ never dropped. This is the only route that executes a handover: `serveDispatched
 `PinnedUpgradeHandler Context (UpgradeChannel cap)` invoked once per parsed request. The group
 binds `address` on `p` carriers of `executor`; `handlerContext` is the caller's own value, never
 `ServerContext`, and `count?`, `forceHandoff` and `announce` are the same LeanIn startup controls
-`serve` exposes. -/
+`serve` exposes. `readControls` supplies the same per-call read controls as `serve`, and the
+accepted `UpgradeChannel` carries the route's resolved clock and controls. -/
 def serveUpgrade {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress)
@@ -1334,12 +1512,14 @@ def serveUpgrade {cap : Nat} {Context : Type}
     (requestLimits : RequestLimits := {})
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
-      fun _ _ => pure ()) :
+      fun _ _ => pure ())
+    (readControls : PinnedReadControls := {}) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
-  servePinned executor p address count? forceHandoff announce (fun pool pc =>
-    handleConnectionPinned pool
-      (fun head cursor => handler handlerContext { head := head, body := { next := cursor.next } })
-      (finishUpgradePinned pc pool onRefusal) requestLimits pc ByteArray.empty)
+  servePinnedWithControls executor p address count? forceHandoff announce readControls
+    (fun pool clock recvControls pc =>
+      handleConnectionPinned pool clock recvControls
+        (fun head cursor => handler handlerContext { head := head, body := { next := cursor.next } })
+        (finishUpgradePinned pc pool clock recvControls onRefusal) requestLimits pc ByteArray.empty)
 
 /-- The per-connection body of `serveShared`: awaits the buffered connection handler through
 `LeanIn.Async.awaitOp` on the route's shared push, and reports a handler failure to
@@ -2210,6 +2390,10 @@ private structure DispatchedRoute (cap : Nat) (Context : Type) where
   handlers : LeanIn.Runtime.Drain
   coordinator : TeardownCoordinator
   counts : DispatchCounts
+  /-- The route clock applied to each connection read. -/
+  clock : LeanIn.Runtime.Clock
+  /-- The route's per-call controls for connection reads. -/
+  recvControls : LeanIn.Runtime.PinnedRecvControls
 
 /-- One response awaiting its owner-lane write: inline response still drains its request body
 through the live cursor, mailbox response carries the buffered body's rest bytes. -/
@@ -2451,7 +2635,7 @@ private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
       LeanIn.Runtime.Pinned (Option (RequestState × PendingResponse)))
     (pc : LeanIn.Runtime.PinnedConn) (pending : ByteArray) :
     LeanIn.Runtime.Pinned Unit := do
-  match ← readHeadPinned pc route.requestLimits pending with
+  match ← readHeadPinned pc route.clock route.recvControls route.requestLimits pending with
   | .endOfConnection => pure ()
   | .limit => do
       if ← pinnedLiftIO pc route.coordinator.isStopped then
@@ -2482,8 +2666,8 @@ private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
                 | .error error =>
                     throw (.userError s!"request body framing refused: {reprStr error}")
               let cursor ← pinnedLiftIO pc
-                (PinnedBodyCursor.new pc route.requestLimits.wire
-                  route.requestLimits.maxBodyBytes decoder afterHead)
+                (PinnedBodyCursor.new pc route.clock route.recvControls
+                  route.requestLimits.wire route.requestLimits.maxBodyBytes decoder afterHead)
               let turn? ← dispatch pc head cursor
               match turn? with
               | none => pure ()
@@ -2494,7 +2678,8 @@ private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
                       let rest? ←
                         match pendingResponse with
                         | .inline cursor response =>
-                            finishResponsePinned pc route.pool head afterHead cursor response
+                            finishResponsePinned pc route.pool route.clock route.recvControls
+                              head afterHead cursor response
                         | .mailbox rest response => do
                             let reusable ← writeResponsePinned pc route.pool head.method
                               (reusableConnection head response) response
@@ -2583,8 +2768,12 @@ write and the pool wait open.
 connection is closed at the accept boundary on its own owner without a request byte read or a
 response byte written, and the route keeps serving the connections it admitted — while `none`
 admits every accepted connection. The count is occupancy, so a refused connection frees no slot
-and a connection's slot is released when its keep-alive session ends. `serve` and
-`serveUpgrade` are untouched. -/
+and a connection's slot is released when its keep-alive session ends. The trailing `readControls`
+supplies the per-call controls for the route's request-head and request-body reads; its default
+preserves the existing read behavior, and `options.stop?` remains route teardown only, so an idle
+keep-alive read is not interrupted unless the caller supplies `readControls.stop?`. `serve` and
+`serveUpgrade` take no `DispatchOptions`; both accept the same trailing `readControls` parameter
+for their request reads. -/
 def serveDispatchedWithReport {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress)
@@ -2593,12 +2782,14 @@ def serveDispatchedWithReport {cap : Nat} {Context : Type}
     (requestLimits : RequestLimits := {})
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
-      fun _ _ => pure ()) :
+      fun _ _ => pure ())
+    (readControls : PinnedReadControls := {}) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit × DispatchReport) := do
   let gate? ← match options.admission? with
     | some bound => some <$> AdmissionGate.new bound
     | none => pure none
   let hooks ← LeanIn.Runtime.Hooks.new
+  let (clock, recvControls) := resolveReadControls hooks readControls
   let pool ← LeanIn.Runtime.BlockingPool.new streamingPoolWidth
   let handlers ← LeanIn.Runtime.Drain.new
   let mailbox? : Option (Mailbox (LeanIn.Task.Async Unit)) :=
@@ -2611,7 +2802,8 @@ def serveDispatchedWithReport {cap : Nat} {Context : Type}
   let route : DispatchedRoute cap Context :=
     { executor := executor, push := push, handlerContext := handlerContext,
       requestLimits := requestLimits, pool := pool, gate? := gate?, handlers := handlers,
-      coordinator := coordinator, counts := counts }
+      coordinator := coordinator, counts := counts, clock := clock,
+      recvControls := recvControls }
   let connectionBody : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
     match selection with
     | .inline handler =>
@@ -2715,7 +2907,9 @@ def serveDispatchedWithReport {cap : Nat} {Context : Type}
 /-- Serve ordinary HTTP responses on the pinned group-carrier route through the one dispatch
 interface. Same parameters and pair result as `serveDispatchedWithReport`, which it calls and
 whose observational report it discards; `options.admission?` bounds connections currently being
-served on both selection branches, and `serve` and `serveUpgrade` are untouched. -/
+served on both selection branches, the trailing `readControls` is forwarded to
+`serveDispatchedWithReport` for the route's connection reads; `serve` and `serveUpgrade` take no
+`DispatchOptions` and accept their own trailing `readControls`. -/
 def serveDispatched {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress)
@@ -2724,11 +2918,12 @@ def serveDispatched {cap : Nat} {Context : Type}
     (requestLimits : RequestLimits := {})
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
-      fun _ _ => pure ()) :
+      fun _ _ => pure ())
+    (readControls : PinnedReadControls := {}) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
   let (carriers, outcome, _report) ←
     serveDispatchedWithReport executor handlerContext p address selection options
-      requestLimits count? forceHandoff announce
+      requestLimits count? forceHandoff announce readControls
   pure (carriers, outcome)
 
 end HttpServerLeanin

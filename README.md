@@ -203,7 +203,19 @@ address, and each accepted connection is a `PinnedConn` whose request pulls, han
 socket writes — and, on `serveUpgrade`, a handover continuation — stay on that connection's owner
 lane. A response body source's `openReader`
 and `next` instead run on the route-owned blocking pool, while HTTP framing and socket writes stay
-pinned. `serveShared` is the caller-owned route: it is called on the caller's `withCarrierLoop`
+pinned. Pinned connections are read through `PinnedConn.recvWith?` under the route's clock and
+per-call controls: `serve`, `serveUpgrade`, `serveDispatchedWithReport` and `serveDispatched` take
+an optional trailing `(readControls : PinnedReadControls := {})`, and `serveH2` takes
+`H2Options.readControls` of the same type. `PinnedReadControls` carries optional `clock?`, `stop?`
+and `readDeadline?` fields, and its empty default uses the route's own live clock with no per-call
+deadline and no stop arm, preserving the existing read behavior. On the server routes they govern
+the request-head read, the live request-body pull and `UpgradeChannel.recv`; `UpgradeChannel.recv`
+uses the route's resolved clock and controls and throws named user errors for an expired, stopped
+or closed receive, and the additive `UpgradeChannel.recvWith?` takes per-call
+`LeanIn.Runtime.PinnedRecvControls` (default `{}`) on the channel's route clock and returns the
+typed receive outcome unchanged. On `serveH2` they govern the connection reader, and
+`DispatchOptions.stop?` remains route teardown only and is not a connection-read control.
+`serveShared` is the caller-owned route: it is called on the caller's `withCarrierLoop`
 thread, binds and announces its own listener, places each admitted connection's body and completion
 on that caller lane, reads the whole request body before dispatch, and drains the response body
 before the head declares its size. A refusal while serving one connection is contained to that
@@ -243,14 +255,17 @@ exhaustion, a first handler error or executor stop. `DispatchRequest.cancel?` an
 per-request cooperative token minted per handler dispatch, observed with `Task.Cancel.isSet` or
 `Task.Cancel.watch`; the route fires it with `Task.Cancel.cancel` and also cancels a running
 mailbox handler's task with `Task.Task.cancel`. Inline handlers that ignore cancellation keep
-their ticket unsettled and close waits for it; an idle keep-alive connection parked in a request
-read is not interrupted; and a blocking-pool response-body producer that never returns keeps its
-response write, ticket and pool wait open.
+their ticket unsettled and close waits for it; with the default `readControls`, an idle keep-alive
+connection parked in a request read is not interrupted (a supplied `readControls.stop?` or
+`readControls.readDeadline?` applies to those reads); and a blocking-pool response-body producer
+that never returns keeps its response write, ticket and pool wait open.
 
 `serveH2` serves h2c HTTP/2 on LeanIn's pinned group-carrier entrypoint. One accepted `PinnedConn`
 owns the protocol on its owner lane: it answers the client connection preface and initial SETTINGS
-with the server's SETTINGS and a SETTINGS acknowledgement, reads frames in wire order through the
-pure `Http.H2.Server` core, and writes every frame the core emits. Each stream's handler work is dispatched per `H2Options.dispatch`: under the default
+with the server's SETTINGS and a SETTINGS acknowledgement, reads its connection bytes through
+`PinnedConn.recvWith?` under `H2Options.readControls` (default `{}`, the same `PinnedReadControls`
+fields) and routes frames in wire order through the pure `Http.H2.Server` core, and writes every
+frame the core emits. Each stream's handler work is dispatched per `H2Options.dispatch`: under the default
 `.mailbox`, it goes through its own bounded mailbox with one receiving computation and
 `trySend`-only offers — a stalled worker withholds that stream's receive credit while sibling
 streams complete; under `.inline`, the handler computation runs on the connection's owner lane

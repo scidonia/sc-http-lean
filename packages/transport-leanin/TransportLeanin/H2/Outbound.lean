@@ -25,8 +25,9 @@
   await once with the route's closed settlement error and a late cell completion runs no lane
   continuation:
 
-  * the read arm admits at most one `PinnedConn.recv` at a time, run by a spawned pinned child
-    that resolves a caller-owned `Join` cell through the connection's owner-lane push before it
+  * the read arm admits at most one controlled `PinnedConn.recvWith?` at a time under the
+    caller's `Controls` (`clock`, `stop` and read deadline), run by a spawned pinned child that
+    resolves a caller-owned `Join` cell through the connection's owner-lane push before it
     returns, so a wake-win never discards a completed read's bytes. Across iterations the lane
     retains the outstanding read's cell and selects on that same cell until the read resolves; no
     second read is admitted while one is outstanding, so a parked losing read is never reticketed
@@ -509,14 +510,61 @@ private def pinnedSend (pc : LeanIn.Runtime.PinnedConn) (bytes : ByteArray) :
       pure (.ok ()))
     (fun error => pure (.error error))
 
-/-- Receive up to `size` bytes on the pinned connection and keep a failure as a value. -/
-private def pinnedRecv (pc : LeanIn.Runtime.PinnedConn) (size : UInt64 := 65536) :
-    LeanIn.Runtime.Pinned (Except IO.Error (Option ByteArray)) :=
-  LeanIn.Runtime.Pinned.handle
-    (show LeanIn.Runtime.Pinned (Except IO.Error (Option ByteArray)) from do
-      let bytes ← LeanIn.Runtime.PinnedConn.recv pc size
-      pure (.ok bytes))
-    (fun error => pure (.error error))
+/-- The foreign-safe owner-lane push a compiled pinned body uses as the operation context's source
+route. -/
+private def ownerPush (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Task.Item → BaseIO Unit :=
+  fun item => do
+    let _ ← (LeanIn.Runtime.PinnedConn.route pc).admissionPush item
+    pure ()
+
+/-- Run one compiled pinned-body machine through the connection's owner-lane route: the machine's
+done and fail channels settle the route body, and a transport abort is left to the route's own
+closed settlement. -/
+private def runPinnedMachine {α : Type} (pc : LeanIn.Runtime.PinnedConn)
+    (start : LeanIn.Runtime.PinnedConn → LeanIn.Async.CompletionOf IO.Error α →
+      LeanIn.Async.AbortDestination → IO Unit) :
+    LeanIn.Runtime.Pinned (Except IO.Error α) := do
+  let route := LeanIn.Runtime.PinnedConn.route pc
+  let body : LeanIn.Runtime.PinnedConn → LeanIn.Task.EAsync IO.Error α :=
+    fun pc' =>
+      ⟨fun k ctx => do
+        start pc'
+          ({ done := fun value => k (.ok value) ctx,
+             fail := fun error => k (.error error) ctx } :
+            LeanIn.Async.CompletionOf IO.Error α)
+          (fun _ => pure ())
+      ⟩
+  route.run body
+
+/-- The pinned-body machine for one controlled receive: awaits `PinnedConn.recvWith?` through the
+connection route's owner-lane machine-await and returns its typed outcome unchanged. -/
+private async def recvWithMachine (pc : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls) :
+    Except LeanIn.Net.Error (Option (Option ByteArray)) := do
+  let outcome : Except LeanIn.Net.Error (Option (Option ByteArray)) :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.PinnedConn.recvWith? pc clock controls))
+  return outcome
+
+/-- Receive up to `controls.size` bytes on the pinned connection under the per-call controls and
+keep the typed outcome. The receive runs as the compiled pinned-body machine `recvWithMachine`
+through the connection route's owner-lane machine-await; the route's closed settlement is
+reported as `.error .closed` and any other route placement failure as `.error (.io ...)`. -/
+private def pinnedRecvWith? (pc : LeanIn.Runtime.PinnedConn)
+    (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls) :
+    LeanIn.Runtime.Pinned (Except LeanIn.Net.Error (Option (Option ByteArray))) := do
+  match ← runPinnedMachine pc (fun pc' done abort =>
+      recvWithMachine.runWithAbort pc' (ownerPush pc') clock controls done abort) with
+  | .ok outcome => pure outcome
+  | .error routeError =>
+      if toString routeError ==
+          toString (LeanIn.Runtime.PinnedConn.route pc).closedError then
+        pure (.error .closed)
+      else
+        pure (.error (.io (toString routeError)))
 
 /-! ## Command mailbox -/
 
@@ -848,6 +896,10 @@ private structure Core where
   cancelToken : LeanIn.Task.Cancel
   finalPending : Std.Mutex (List (Nat × Completion))
   loss : Std.Mutex (Option Loss)
+  clock : LeanIn.Runtime.Clock
+  stop : LeanIn.Task.Task Unit
+  readDeadline : Option Std.Time.Millisecond.Offset
+  deadlineAt : Option Nat
 
 private def removeLiveEntry
     (live : Std.Mutex (List (Nat × StreamLatch)))
@@ -1018,6 +1070,41 @@ private def failLive (core : Core) (failure : StreamFailure) : IO Unit := do
 
 end Core
 
+/-- The relative bound for one connection read: the caller's `readDeadline` reduced by the
+whole-millisecond remainder of `deadlineAt` on the session clock, floored. A boundary already at
+or past the absolute instant, or a reduced bound of zero, is `.error .deadline` and fails the
+read before it is submitted. -/
+private def effectiveRecvDeadline (core : Core) :
+    IO (Except LeanIn.Net.Error (Option Std.Time.Millisecond.Offset)) := do
+  let absolute : Except LeanIn.Net.Error (Option Std.Time.Millisecond.Offset) ←
+    match core.deadlineAt with
+    | none => pure (.ok none)
+    | some instant =>
+        let now ← core.clock.now
+        if now >= instant then
+          pure (.error .deadline)
+        else
+          let remaining := (instant - now) / 1000000
+          if remaining == 0 then
+            pure (.error .deadline)
+          else
+            pure (.ok (some (Std.Time.Millisecond.Offset.ofNat remaining)))
+  match absolute with
+  | .error error => pure (.error error)
+  | .ok absoluteDeadline =>
+      let deadline : Option Std.Time.Millisecond.Offset :=
+        match core.readDeadline, absoluteDeadline with
+        | none, none => none
+        | some relative, none => some relative
+        | none, some bound => some bound
+        | some relative, some bound =>
+            if relative.toInt ≤ bound.toInt then some relative else some bound
+      match deadline with
+      | none => pure (.ok none)
+      | some bound =>
+          if bound.toInt ≤ 0 then pure (.error .deadline)
+          else pure (.ok (some bound))
+
 /-! ## Frame scanning and the pure-core driver helpers -/
 
 private inductive FrameScan where
@@ -1074,19 +1161,49 @@ private def sendPreface (pc : LeanIn.Runtime.PinnedConn) :
           | .ok () => pure (.ok ())
 
 /-- Read the server's initial SETTINGS, validate and acknowledge it, and return the derived
-settings beside any octets already read past it. -/
-private partial def readServerSettings (pc : LeanIn.Runtime.PinnedConn) (buffer : ByteArray) :
+settings beside any octets already read past it. Each connection receive uses the session's
+caller-supplied controls and fails a spent read boundary before submitting a read. -/
+private partial def readServerSettings (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (buffer : ByteArray) :
     LeanIn.Runtime.Pinned (Except Error (Http.H2.ServerSettings × ByteArray)) := do
   match scanFrame buffer with
   | .needMore =>
-      match ← pinnedRecv pc 65536 with
-      | .error ioError =>
+      let deadlineOutcome ← ownerIO pc (effectiveRecvDeadline core)
+      match deadlineOutcome with
+      | .error _ =>
           pure (.error (.receiveFailed
-            s!"reading the HTTP/2 server SETTINGS failed: {causeText ioError}"))
-      | .ok none =>
-          pure (.error (.receiveFailed
-            "the HTTP/2 connection closed before the server's initial SETTINGS"))
-      | .ok (some bytes) => readServerSettings pc (buffer ++ bytes)
+            "the HTTP/2 server SETTINGS read reached its deadline"))
+      | .ok effective =>
+          match ← pinnedRecvWith? pc core.clock
+              { size := 65536, deadline := effective, stop := some core.stop } with
+          | .ok (some (some bytes)) => readServerSettings pc core (buffer ++ bytes)
+          | .ok (some none) =>
+              pure (.error (.receiveFailed
+                "the HTTP/2 connection closed before the server's initial SETTINGS"))
+          | .ok none =>
+              pure (.error (.receiveFailed
+                "the HTTP/2 server SETTINGS read reached its deadline"))
+          | .error .deadline =>
+              pure (.error (.receiveFailed
+                "the HTTP/2 server SETTINGS read reached its deadline"))
+          | .error .cancelled =>
+              pure (.error (.receiveFailed
+                "the HTTP/2 server SETTINGS read was stopped"))
+          | .error .closed =>
+              pure (.error (.receiveFailed
+                "the HTTP/2 connection closed before the server's initial SETTINGS"))
+          | .error .busy =>
+              pure (.error (.receiveFailed
+                "the HTTP/2 server SETTINGS read was refused as busy"))
+          | .error (.io message) =>
+              pure (.error (.receiveFailed
+                s!"reading the HTTP/2 server SETTINGS failed: {message}"))
+          | .error (.connect message) =>
+              pure (.error (.receiveFailed
+                s!"reading the HTTP/2 server SETTINGS failed: {message}"))
+          | .error (.dns message) =>
+              pure (.error (.receiveFailed
+                s!"reading the HTTP/2 server SETTINGS failed: {message}"))
   | .malformed error =>
       pure (.error (.receiveFailed
         s!"the HTTP/2 server frame could not be decoded: {reprStr error}"))
@@ -1128,16 +1245,16 @@ private partial def readServerSettings (pc : LeanIn.Runtime.PinnedConn) (buffer 
 
 /-- Perform the h2c prior-knowledge handshake: write the preface and client SETTINGS, read and
 acknowledge the server SETTINGS, and return the server's settings with the leftover bytes. -/
-private def handshake (pc : LeanIn.Runtime.PinnedConn) :
+private def handshake (pc : LeanIn.Runtime.PinnedConn) (core : Core) :
     LeanIn.Runtime.Pinned (Except Error (Http.H2.ServerSettings × ByteArray)) := do
   match ← sendPreface pc with
   | .error error => pure (.error error)
-  | .ok () => readServerSettings pc ByteArray.empty
+  | .ok () => readServerSettings pc core ByteArray.empty
 
 /-- One parked lane step's outcome: the read cell settled with its read outcome, or the mailbox
 wake cell signalled. -/
 private inductive ParkOutcome where
-  | read (outcome : Except IO.Error (Option ByteArray))
+  | read (outcome : Except LeanIn.Net.Error (Option (Option ByteArray)))
   | wake
 
 /-- The pinned-body machine for one lane park: awaits `Runtime.select` over the outstanding read
@@ -1146,7 +1263,7 @@ step is delivered on the owner lane and a stop while parked aborts the await onc
 closed error. -/
 private async def parkMachine (pc : LeanIn.Runtime.PinnedConn)
     (push : LeanIn.Task.Item → BaseIO Unit)
-    (readCell : LeanIn.Task.Join (Except IO.Error (Option ByteArray)))
+    (readCell : LeanIn.Task.Join (Except LeanIn.Net.Error (Option (Option ByteArray))))
     (wakeCell : LeanIn.Task.Join Unit) :
     ParkOutcome := do
   let chosen : ParkOutcome :=
@@ -1162,7 +1279,7 @@ closed settlement returns the connection's closed error to the lane without runn
 continuation after the abort. -/
 private def parkStep (pc : LeanIn.Runtime.PinnedConn)
     (push : LeanIn.Task.Item → BaseIO Unit)
-    (readCell : LeanIn.Task.Join (Except IO.Error (Option ByteArray)))
+    (readCell : LeanIn.Task.Join (Except LeanIn.Net.Error (Option (Option ByteArray))))
     (wakeCell : LeanIn.Task.Join Unit) :
     LeanIn.Runtime.Pinned (Except IO.Error ParkOutcome) := do
   let route := LeanIn.Runtime.PinnedConn.route pc
@@ -1177,14 +1294,25 @@ private def parkStep (pc : LeanIn.Runtime.PinnedConn)
       ⟩
   route.run body
 
-/-- The outstanding read's producer: one pinned receive whose outcome is resolved into the
+/-- The outstanding read's producer: one controlled receive whose outcome is resolved into the
 caller-owned read cell through the session's lane push before the child returns, so a
-wake-win never drops bytes and the same read is never reticketed while it is outstanding. -/
+wake-win never drops bytes and the same read is never reticketed while it is outstanding. A
+spent read boundary resolves the cell with `.error .deadline` without starting a read. -/
 private def readChild (pc : LeanIn.Runtime.PinnedConn)
-    (readCell : LeanIn.Task.Join (Except IO.Error (Option ByteArray)))
-    (push : LeanIn.Task.Item → BaseIO Unit) : LeanIn.Runtime.Pinned Unit := do
-  let outcome ← pinnedRecv pc 65536
-  let _ ← ownerIO pc (LeanIn.Task.Join.resolveFirst? readCell push outcome)
+    (readCell : LeanIn.Task.Join (Except LeanIn.Net.Error (Option (Option ByteArray))))
+    (core : Core) : LeanIn.Runtime.Pinned Unit := do
+  let deadlineOutcome ← ownerIO pc (effectiveRecvDeadline core)
+  let outcome : Except LeanIn.Net.Error (Option (Option ByteArray)) ←
+    match deadlineOutcome with
+    | .error _ => pure (.error .deadline)
+    | .ok effective =>
+        match ← pinnedRecvWith? pc core.clock
+            { size := 65536, deadline := effective, stop := some core.stop } with
+        | .ok (some (some bytes)) => pure (.ok (some (some bytes)))
+        | .ok (some none) => pure (.ok (some none))
+        | .ok none => pure (.error .deadline)
+        | .error error => pure (.error error)
+  let _ ← ownerIO pc (LeanIn.Task.Join.resolveFirst? readCell core.push outcome)
   pure ()
 
 /-- Encode and send one core frame action. -/
@@ -1472,7 +1600,8 @@ completions, the latch wake path signals the awaiting thread, and teardown happe
 connection episode's own step. -/
 private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
     (state : Http.H2.Multiplexer.State) (buffer : ByteArray)
-    (outstandingRead? : Option (LeanIn.Task.Join (Except IO.Error (Option ByteArray))))
+    (outstandingRead? :
+      Option (LeanIn.Task.Join (Except LeanIn.Net.Error (Option (Option ByteArray)))))
     (active : List (UInt32 × Nat)) :
     LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
   let (commands, mailboxClosed) ← ownerIO pc core.mailbox.drain
@@ -1510,22 +1639,33 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
               | none =>
                   let readCell ← ownerIO pc
                     (LeanIn.Task.Join.new :
-                      IO (LeanIn.Task.Join (Except IO.Error (Option ByteArray))))
-                  let _ ← LeanIn.Runtime.Pinned.spawn (readChild pc readCell core.push)
+                      IO (LeanIn.Task.Join
+                        (Except LeanIn.Net.Error (Option (Option ByteArray)))))
+                  let _ ← LeanIn.Runtime.Pinned.spawn (readChild pc readCell core)
                   pure readCell
             match ← parkStep pc core.push readCell wakeCell with
             | .error routeError =>
                 pure (.error routeError)
             | .ok (ParkOutcome.read readOutcome) =>
                 match readOutcome with
-                | .ok (some bytes) =>
+                | .ok (some (some bytes)) =>
                     laneLoop pc core state' (buffer' ++ bytes) none active'
-                | .ok none =>
+                | .ok (some none) =>
                     let detail := "the HTTP/2 peer closed the connection"
                     connectionLostEnd pc core detail (connectionLostLoss detail)
-                | .error ioError =>
+                | .ok none =>
+                    let detail := "the HTTP/2 connection read reached its deadline"
+                    connectionLostEnd pc core detail (connectionLostLoss detail)
+                | .error error =>
                     let detail :=
-                      s!"reading from the HTTP/2 connection failed: {causeText ioError}"
+                      match error with
+                      | .deadline => "the HTTP/2 connection read reached its deadline"
+                      | .cancelled => "the HTTP/2 connection read was stopped"
+                      | .closed => "the HTTP/2 connection closed"
+                      | .io message =>
+                          s!"reading from the HTTP/2 connection failed: {message}"
+                      | other =>
+                          s!"reading from the HTTP/2 connection failed: {netMessage other}"
                     connectionLostEnd pc core detail (connectionLostLoss detail)
             | .ok ParkOutcome.wake =>
                 laneLoop pc core state' buffer' (some readCell) active'
@@ -1536,7 +1676,7 @@ its `.lost` arm; a session close returns normally. -/
 private def sessionBody (pc : LeanIn.Runtime.PinnedConn) (core : Core)
     (setup : Latch (Except Error Unit)) :
     LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
-  match ← handshake pc with
+  match ← handshake pc core with
   | .error error =>
       let _ ← ownerIO pc do
         core.recordLoss
@@ -2135,7 +2275,9 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
           let core : Core :=
             { mailbox := mailbox, live := live, gates := gates, duplexes := duplexes,
               pendingPieces := pendingPieces, nextId := nextId, push := push,
-              cancelToken := cancelToken, finalPending := finalPending, loss := loss }
+              cancelToken := cancelToken, finalPending := finalPending, loss := loss,
+              clock := ctrl.clock, stop := ctrl.stop, readDeadline := ctrl.readDeadline,
+              deadlineAt := ctrl.deadlineAt }
           let setup ← Latch.new (α := Except Error Unit) push
           let exit ← Latch.new (α := Except Error Unit) push
           let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
