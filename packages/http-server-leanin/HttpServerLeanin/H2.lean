@@ -581,63 +581,43 @@ private def runPinnedMachine {α : Type} (pc : LeanIn.Runtime.PinnedConn)
       ⟩
   route.run body
 
-/-- The pinned-body machine for one event receive: awaits the event channel receive through the
-connection route's owner-lane machine-await and notes the monotonic read instant. -/
-private async def recvEventMachine (pc : LeanIn.Runtime.PinnedConn)
-    (push : LeanIn.Task.Item → BaseIO Unit)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (stage? : Option StageConnection) : Option ServerEvent := do
-  let _unused := pc
-  let result : LeanIn.Task.Sync.RecvResult ServerEvent :=
-    await (LeanIn.Async.awaitOp push (LeanIn.Task.Sync.Channel.recv events))
-  stageNoteRead stage?
-  match result with
-  | .value event => return (some event)
-  | .closed => return none
-  | .empty => return none
-
-/-- Receive one event on the owner lane.
-Mapping note: the hand-written pinned bridge
-`Pinned.awaitShared (Shared.ofEAsync (EAsync.ofAsync (Channel.recv events)))` is replaced by the
-compiled pinned-body machine `recvEventMachine`, awaited through `PinnedConn.route.run` so its
-operation context is the bound owner-lane context and the resumed continuation is committed onto
-the owner lane under the connection's stop registration. The channel receive result mapping is
-unchanged: `.value` is `some`, `.closed` and `.empty` are `none`; a stop while parked settles the
-route with the connection's closed error. -/
+/-- Receive one event on the owner lane. The event channel's completion crosses from the shared
+route to the pinned owner through `Pinned.awaitShared`.
+Mapping note: this seam stays in hand-written CPS form on `Pinned.awaitShared` as an interim
+retention, not a completed machine migration.
+Kept in CPS form: the machine route-await's owner-lane resumption exposes the leanin waiter
+misdelivery — an awaited pinned recv/send waiter flushed from the owner worker's LIFO slot to the
+shared inject fires on a sibling carrier, where `PinnedConnRoute.requireOwner` refuses. Flip when
+leanin routes pinned-connection awaited waiters through the connection's owner push and this
+package's leanin pin moves to that release. -/
 private def recvEvent (pc : LeanIn.Runtime.PinnedConn)
     (events : LeanIn.Task.Sync.Channel ServerEvent)
     (stage? : Option StageConnection) :
     LeanIn.Runtime.Pinned (Option ServerEvent) := do
-  match ← runPinnedMachine pc (fun pc' done abort =>
-      recvEventMachine.runWithAbort pc' (ownerPush pc') events stage? done abort) with
-  | .ok event => pure event
-  | .error error => throw error
+  let result ← LeanIn.Runtime.Pinned.awaitShared
+    (LeanIn.Runtime.Shared.ofEAsync
+      (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv events)))
+  match stage? with
+  | none => pure ()
+  | some _ => ownerIO pc (stageNoteRead stage?)
+  match result with
+  | .value event => pure (some event)
+  | .closed => pure none
+  | .empty => pure none
 
-/-- The pinned-body machine for one event send: awaits the event channel send through the route's
-owner-lane machine-await and returns its delivery result. -/
-private async def sendEventMachine (pc : LeanIn.Runtime.PinnedConn)
-    (push : LeanIn.Task.Item → BaseIO Unit)
-    (events : LeanIn.Task.Sync.Channel ServerEvent) (event : ServerEvent) :
-    LeanIn.Task.Sync.SendResult := do
-  let _unused := pc
-  let result : LeanIn.Task.Sync.SendResult :=
-    await (LeanIn.Async.awaitOp push (LeanIn.Task.Sync.Channel.send events event))
-  return result
-
-/-- Send one event from a pinned computation.
-Mapping note: the hand-written pinned bridge
-`Pinned.awaitShared (Shared.ofEAsync (EAsync.ofAsync (Channel.send events event)))` is replaced by
-the compiled pinned-body machine `sendEventMachine`, awaited through `PinnedConn.route.run`; the
-route's operation context is the connection's bound owner-lane context and the continuation is
-committed onto the owner lane under the connection's stop registration. The send result is
-returned unchanged (`.sent`, `.closed`, `.full`). -/
-private def sendEventPinned (pc : LeanIn.Runtime.PinnedConn)
-    (events : LeanIn.Task.Sync.Channel ServerEvent) (event : ServerEvent) :
-    LeanIn.Runtime.Pinned LeanIn.Task.Sync.SendResult := do
-  match ← runPinnedMachine pc (fun pc' done abort =>
-      sendEventMachine.runWithAbort pc' (ownerPush pc') events event done abort) with
-  | .ok result => pure result
-  | .error error => throw error
+/-- Send one event from a pinned computation through the shared route.
+Mapping note: this seam stays in hand-written CPS form on `Pinned.awaitShared` as an interim
+retention, not a completed machine migration.
+Kept in CPS form: the machine route-await's owner-lane resumption exposes the leanin waiter
+misdelivery — an awaited pinned recv/send waiter flushed from the owner worker's LIFO slot to the
+shared inject fires on a sibling carrier, where `PinnedConnRoute.requireOwner` refuses. Flip when
+leanin routes pinned-connection awaited waiters through the connection's owner push and this
+package's leanin pin moves to that release. -/
+private def sendEventPinned (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (event : ServerEvent) : LeanIn.Runtime.Pinned LeanIn.Task.Sync.SendResult := do
+  LeanIn.Runtime.Pinned.awaitShared
+    (LeanIn.Runtime.Shared.ofEAsync
+      (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.send events event)))
 
 /-- The connection's reader: one pinned child on the owner lane that parks on the connection's
 receive and forwards each chunk to the event channel. It stops when the connection ends or the
@@ -655,13 +635,13 @@ private partial def readerLoop (pc : LeanIn.Runtime.PinnedConn)
       pure (.error error)
   match read with
   | .error error => do
-      let _ ← sendEventPinned pc events (.eof (some (toString error)))
+      let _ ← sendEventPinned events (.eof (some (toString error)))
       pure ()
   | .ok none => do
-      let _ ← sendEventPinned pc events (.eof none)
+      let _ ← sendEventPinned events (.eof none)
       pure ()
   | .ok (some bytes) => do
-      match ← sendEventPinned pc events (.bytes bytes) with
+      match ← sendEventPinned events (.bytes bytes) with
       | .sent => readerLoop pc events
       | .closed => pure ()
       | .full => pure ()

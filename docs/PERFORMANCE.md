@@ -708,14 +708,15 @@ figures come from the leased reference instance. Arms inside each invocation are
 stated; passes are shown raw and never averaged, and each headline is the median with min–max. The
 serving-matrix run of `2026-12-17T12:48:30Z` ran the fifteen arms below in two interleaved rounds
 of 4000 requests; the
-`h2-serve-4` arm is recorded as blocked by an observed multi-carrier defect at this head (the
-measurement section below records the blocker without a benchmark figure).
+`h2-serve-4` arm was blocked at that head by an observed multi-carrier defect and is recorded as
+a measured row on the retained bytes below.
 
 #### Serving routes
 
 Headline: median req/s across the two rounds with min–max. All rows: `h2load -n 4000 -c 4`,
 keep-alive, loopback, fixed 200-byte body, one discard 1000-request warmup on `h1-serve`; arms run
-in the declared matrix order in each round, with `h2-serve-4` skipped under its blocker.
+in the declared matrix order in each round, with `h2-serve-4` skipped at that blocked head and
+recorded separately on the retained bytes below.
 
 | Row | Median req/s (min–max) | Round 1 | Round 2 | Construction delta |
 | --- | --- | --- | --- | --- |
@@ -887,26 +888,42 @@ carrier 0 `tid=1229205 fired=67545 busy_nanos=319109821` over the 387.89 ms h2lo
 under `perf stat` for both metered arms recorded 659.61 ms task-clock, 2688372595 cycles, and
 8150263808 instructions.
 
-#### Blocked row: `h2-serve-4`
+#### Measured row: `h2-serve-4`
 
 The `h2-serve-4` arm (`bench-serving --mode h2-serve --workers 4`, `h2load -p h2c -m 8 -c 4`)
-is recorded as blocked by an observed multi-carrier defect at `a83d079`, so no benchmark number is
-recorded for it. Observed commands and counts: at `a83d079`, `h2load -n 200 -p h2c -m 8 -c 4`
-timed out at 10 s in 2 of 3 runs (the full matrix invocation with `-n 4000` also timed out at
-120 s on this arm after `h2-serve` and `h2-serve-m1` completed); carrier sweep at
-`-n 200 -c 4 -m 8`: `--workers 1` 3/3 pass, `--workers 2` 0/3, `--workers 4` 1/3, `--workers 8`
-1/3; sequence sweep at `--workers 4`: `-c 4 -m 1` 3/3 pass, `-c 1 -m 8` 3/3 pass, `-c 2 -m 8`
-2/3 pass, `-c 4 -m 8` 1/3 pass. Paired control on the isolated base
-`b6a84f6a4a6e32c28b96f211af7488f9d7244019`: `--workers 2`, `4`, and `8` each passed 3/3 under the
-same `-n 200 -c 4 -m 8` command. The instrumented tip run with `H2_STAGE_INSTRUMENT=<dump>|1`
-during one hang wrote 158 of 200 records when the server's stdin was closed (route exit 0): three
-connections each had 50 complete records and one connection had 8 complete records, every one of
-its timestamps nonzero and ordered through `write-complete`; the remaining 42 streams on that
-connection never reached decode/stream-open, and its read timestamp stayed fixed across its last
-four records while the other connections progressed ~19 ms further. No partial record
-(`handler-start` without `handler-done`) and no zero-sample connection was present; the stall is
-before the next event receive/decode on one connection of a multi-carrier route. The row will be
-measured only on bytes where the headline arm runs clean.
+was blocked at `a83d079` by an observed multi-carrier defect: `h2load -n 200 -p h2c -m 8 -c 4`
+timed out at 10 s in 2 of 3 runs, the `-n 4000` matrix arm timed out at 120 s after `h2-serve` and
+`h2-serve-m1` completed, the paired base control `b6a84f6a4a6e32c28b96f211af7488f9d7244019`
+passed 3/3 at `--workers 2`, `4` and `8`, and the instrumented hang dump had one connection's
+`read` timestamp fixed across its last four records while siblings progressed before its next
+event receive/decode. The defect is the pre-existing leanin waiter-misdelivery exposed by the
+migrated pinned route awaits: an awaited pinned recv/send waiter flushed from the owner worker's
+LIFO slot to the shared inject fires on a sibling carrier, where `PinnedConnRoute.requireOwner`
+refuses. The interim correction retains the two pinned-route awaits (`recvEvent`/`sendEventPinned`)
+in CPS form over `Pinned.awaitShared` and leaves the rest of the route on the machine line; the
+flip condition is leanin routing pinned-connection awaited waiters through the connection's owner
+push and this package's leanin pin moving to that release. The figure below is recorded on those
+retained bytes.
+
+A serving-matrix invocation of `2026-12-17T14:00:07Z` ran all sixteen arms in the declared order in
+two interleaved rounds of 4000 requests on the retained bytes (git head `8474fef` plus the interim
+seam retention as uncommitted working-tree bytes at recording time, committed as the following
+commit; h2load nghttp2/1.70.0, Linux 6.18.67, same caveat line as above:
+these are workstation development-loop baselines and canonical figures come from the leased
+reference instance). The 10 s-bound headline repro matrix passed 10/10 runs at each of `--workers`
+1, 2, 4 and 8 on the same bytes. Both `h2-serve-4` raw rounds completed 4000 of 4000 requests with
+0 failed, 0 errored and 0 timeout.
+
+| Row | Median req/s (min–max) | Round 1 | Round 2 | Construction delta |
+| --- | --- | --- | --- | --- |
+| `h2-serve-4` | 7450.125 (7128.55–7771.70) | 7128.55 | 7771.70 | `serveH2` per-stream mailbox dispatch, 4 carriers (`--workers 4`), interim scoped CPS retention at `recvEvent`/`sendEventPinned`; `-p h2c -m 8` |
+
+Per-round raw h2load figures bound to the same run:
+
+| Round | Arm | req/s | p50 | p99 |
+| --- | --- | --- | --- | --- |
+| 1 | `h2-serve-4` | 7128.55 | 3.11ms | 9.61ms |
+| 2 | `h2-serve-4` | 7771.70 | 3.02ms | 6.01ms |
 
 ## Reproducing
 
