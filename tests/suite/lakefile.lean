@@ -36,6 +36,9 @@ require «websocket-leanin» from "../../packages/websocket-leanin"
 /-- The RFC 6455 client over the `std` carrier, and its shared check cases. -/
 require «websocket-std» from "../../packages/websocket-std"
 
+/-- The LeanIn HTTP/1.1 server routes, exercised over loopback with a harness clock. -/
+require «http-server-leanin» from "../../packages/http-server-leanin"
+
 /-- The suite's own source modules. A `lean_exe` compiles only its root module, so the modules
 the root imports are registered here as a library; without this the executable cannot resolve
 `SuiteReport` or the case modules. `Main` stays the executable's root and is not a library root. -/
@@ -43,7 +46,7 @@ the root imports are registered here as a library; without this the executable c
 lean_lib «http-suite-modules» where
   srcDir := "."
   roots := #[`SuiteReport, `Peer, `EngineCases, `StdCases, `LeaninCases,
-    `H2Cases, `PoolPeer, `PoolCases, `WebSocketCases]
+    `H2Cases, `PoolPeer, `PoolCases, `WebSocketCases, `TracePair]
 
 /-- The suite executable. `-luv` is LeanIn's libuv shim; `-lssl -lcrypto` are the OpenSSL
 libraries the shared TLS bridge wraps. The suite compiles and starts its C fixture peer itself,
@@ -55,6 +58,67 @@ lean_exe «http-suite» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 lean_exe «http-session-check» where
   root := `SessionCheck
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The focused M1 shape-oracle contract: the dispatcher lane-park pairing control, the divergent
+rejection, the non-triviality witness rejection, and the pairing theorem's axiom report. -/
+lean_exe «http-tracepair-contract» where
+  root := `TracePairContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The focused connect-side resolution-race real-execution trace contract: the recording resolver
+and public connect entry produce live traces for the deadline-expiry and lookup-win rows, paired
+by the M1 shape oracle against the frozen base-execution reference traces, with a constructed
+divergent control rejected. -/
+lean_exe «http-racetrace-contract» where
+  root := `RaceTraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The focused send-side admission real-execution trace contract: the gated source callbacks
+and public exchange entry produce a live send-side crossing trace, paired by the M1 shape oracle
+against the frozen base-execution reference trace, with a constructed divergent control
+rejected. -/
+lean_exe «http-sendtrace-contract» where
+  root := `SendTraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The focused shared-pool real-execution trace contract: the injected resolver program's
+callbacks and the public `sharedPooledPool` entry produce live value-returning and raw-error
+crossing traces, paired by the M1 shape oracle against the frozen base-execution reference
+traces, with a constructed divergent control rejected. -/
+lean_exe «http-pooltrace-contract» where
+  root := `PoolTraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The focused WebSocket error-mapping real-execution trace contract: one scripted-carrier
+session produces a live successful-receive and mapped-transport-failure crossing trace, paired
+by the M1 shape oracle against the frozen base-execution reference trace, with a constructed
+divergent control rejected. -/
+lean_exe «http-wstrace-contract» where
+  root := `WsTraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The focused H1 machine-seam real-execution trace contract: the scheduled-branch rows and
+the buffered-route IO-throw capture produce live crossing traces at the injectable clock,
+client, handler and source boundaries, paired by the M1 shape oracle against the frozen
+base-execution reference traces, with a constructed divergent control rejected. -/
+lean_exe «http-h1trace-contract» where
+  root := `H1TraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The focused HTTP/2 route real-execution trace contract: the interleaved concurrent streams,
+the fragmented DATA gated pull under `.mailbox`, the `.inline` handler delivery, and the
+stream-local pre-response failure produce live crossing traces at the client, handler, body-cursor
+and failure-callback boundaries, paired by the M1 shape oracle against the frozen base-execution
+reference traces, with a constructed divergent control rejected. -/
+lean_exe «http-h2trace-contract» where
+  root := `H2TraceContract
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 

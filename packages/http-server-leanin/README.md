@@ -175,7 +175,12 @@ instead of a queued piece. Request body pieces carry the core's cumulative strea
 the body cursor asserts contiguity under both selections; under `.mailbox` handler computations
 run as cooperative async work on the executor, while under `.inline` the owner lane runs them,
 and a response body source's `openReader` and every `next` pull run on `servePinned`'s blocking
-pool.
+pool. The route also reads the diagnostic environment variable `H2_STAGE_INSTRUMENT` once when
+it starts: an absent value leaves the stage instrument dormant with no clock read or ring
+touch, while its value names a dump path optionally followed by `|N` to sample one request in
+`N` (default 64; an empty path uses `/tmp/h2-stage-instrument.dump`), keeps a bounded ring of
+1024 request records (oldest overwritten), and writes one single-line record per sampled
+request at route end; no request or option field is added to the public surface.
 
 `serveH2`'s failure policy: a handler or response-policy failure before any response byte is
 stream-local: the route writes `RST_STREAM(INTERNAL_ERROR)` for that stream, writes no response
@@ -301,15 +306,20 @@ claimed.
 
 Run the build and the package checks from the repository root through the root dev shell. No check
 target is a default target and none takes arguments. The C3–C12 route checks, the W2 upgrade
-contract, the C2 pinned-upgrade contract, and the six HTTP/2 route contracts each bind a listener
-on `127.0.0.1` with a check-owned client; the HTTP/2 seam contract binds one `127.0.0.1` listener
-per scenario and drives it with the repository's own HTTP/2 client stack, and the HTTP/2 outbound
-seam contract pairs that stack's dispatched client `TransportLeanin.H2.Outbound` with one `serveH2`
+contract, the C2 pinned-upgrade contract, the H1 machine-seam contract, and the six HTTP/2 route
+contracts each bind a listener on `127.0.0.1` with a check-owned client; the HTTP/2 seam contract
+binds one `127.0.0.1` listener per scenario and drives it with the repository's own HTTP/2 client
+stack, and the HTTP/2 outbound seam contract pairs that stack's dispatched client
+`TransportLeanin.H2.Outbound` with one `serveH2`
 listener per scenario; each exits nonzero after printing its pass or fail summary line; the
 SSE/WebSocket interleaving contract binds one `serveUpgrade` listener and drives it the same way;
 the pure `http-server-leanin-h2-server-core-contract` binds nothing and drives the public pure
-server core; the import-closure check binds no listener and instead resolves every package library
-and check module with `Lean.importModules`. No external network,
+server core; the H1 machine-seam contract pins the scheduled `recvTimed` route branches under a
+non-swept harness clock and the buffered route's `Server.liftIO` IO-exception capture with a
+scripted throwing response body source; the import-closure check binds no listener and instead
+resolves every package library and check module with `Lean.importModules`. Because it resolves
+every check module, the block below builds every check target before it, including
+`http-server-leanin-h1-machine-contract` and `http-server-leanin-c12-check`. No external network,
 external peer process, or fixture file is involved; `lake` may fetch the pinned LeanIn and
 `sc_tls` dependencies on first use, so the build is not necessarily offline.
 
@@ -326,12 +336,15 @@ nix develop "path:$PWD" -c bash -c '
   done &&
   lake build http-server-leanin-c2-pinned-upgrade-contract &&
   lake exe http-server-leanin-c2-pinned-upgrade-contract &&
-  lake build http-server-leanin-import-closure-check &&
-  lake exe http-server-leanin-import-closure-check &&
   for n in w2-upgrade-contract sse-websocket-interleaving-contract; do
     lake build "http-server-leanin-$n" &&
     lake exe "http-server-leanin-$n" || exit 1
-  done'
+  done &&
+  lake build http-server-leanin-h1-machine-contract &&
+  lake exe http-server-leanin-h1-machine-contract &&
+  lake build http-server-leanin-c12-check &&
+  lake build http-server-leanin-import-closure-check &&
+  lake exe http-server-leanin-import-closure-check'
 ```
 
 The `c12` event-stream check runs on its own under an outer `timeout`: the check's own 10-second
@@ -386,6 +399,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-c11-check` | The buffered stock-handler route with a `Std.Http.Server.Handler` value. |
 | `http-server-leanin-c12-check` | `serve` writes an event stream: the head fields, chunked framing, one complete chunk per piece and the terminal chunk, and a REST response on another connection while the event producer is still blocked. |
 | `http-server-leanin-import-closure-check` | Every package library and check module resolves without any `LeanIn.Http` module in its compiler-resolved import closure. |
+| `http-server-leanin-h1-machine-contract` | Check-owned contract for the scheduled `HttpServerLeanin.H1.serveConn` route over check-owned loopback sockets under a non-swept harness clock: deadline expiry, bytes, and end-of-stream branches; and the buffered `serveShared` route's `Server.liftIO` IO-exception capture with a scripted throwing response body source (control response intact, throwing connection zero response bytes, route result `.ok ()`, `onBodyFailure` receives the exact thrown `IO.Error`). |
 | `http-server-leanin-w2-upgrade-contract` | Check-owned contract for pinned handover bytes, refusal paths, bare-101 behavior, and the `serveDispatched` alternate-route exclusion pins. |
 | `http-server-leanin-h2-server-core-contract` | Check-owned pure contract for `Http.H2.Server`: the handshake answer and typed preface/SETTINGS refusals, each request-head rule and trailers handling, DATA offset contiguity with credit withheld until `bodyConsumed` releases it, connection-level flow-control refusal with once-only `failAll` outcomes, and response DATA under the send windows with `END_STREAM` on the final frame. |
 | `http-server-leanin-h2-preface-contract` | Check-owned loopback contract for `serveH2`: the server's SETTINGS and SETTINGS ACK answer the preface, two requests frame on distinct streams with exact parsed heads, both responses arrive, and a third request completes on the still-serving connection. |

@@ -94,13 +94,21 @@ private def wire (requestLimits : RequestLimits) : Http.Wire.Limits :=
 end RequestLimits
 
 /-- Lift one `IO` action into the route's failing task effect: an exception becomes the
-computation's error value rather than escaping the carrier. -/
-private def liftIO {α : Type} (action : IO α) : LeanIn.Task.EAsync IO.Error α :=
-  ⟨fun k ctx => do
-    let result ← EIO.catchExceptions (Except.ok <$> action)
+computation's error value rather than escaping the carrier.
+
+Mapping note: the hand-written CPS constructor is replaced by the library lift
+`EAsync.ofAsync (Async.ofIO …)` over an action that catches `IO` exceptions with
+`EIO.catchExceptions`, followed by the `EAsync` monad's error match. The action runs in the caller's
+`Task.Ctx` verbatim and no `awaitOp` context is synthesized; a caught exception is returned as the
+computation's error value and never escapes the carrier. -/
+private def liftIO {α : Type} (action : IO α) : LeanIn.Task.EAsync IO.Error α := do
+  let result ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO
+    (EIO.catchExceptions (Except.ok <$> action)
       (fun (error : IO.Error) =>
-        (pure (Except.error error) : BaseIO (Except IO.Error α)))
-    k result ctx⟩
+        (pure (Except.error error) : BaseIO (Except IO.Error α)))))
+  match result with
+  | .ok value => pure value
+  | .error error => throw error
 
 /-- The width of a route's blocking pool, which serves an unknown-length response body: such a
 producer may wait indefinitely between pieces — a kept-open event stream is the ordinary case — so
@@ -1366,7 +1374,11 @@ policy, and a failure the callback itself raises is not contained: it fails that
 the call reports it as the route's error. This is this adapter's compatibility
 behavior, and it differs from upstream `Runtime.serveShared`, which stops accepting on the first
 admitted-body failure and reports it as the call's error. Upstream's fail-stop is available only
-by not using this adapter route. -/
+by not using this adapter route.
+Kept in CPS form: the buffered handler body is handed to the runtime entry wrapped in
+`Shared.ofEAsync` — a finalizer-style entry shell around the caller's handler, which the machine
+composition does not express at this LeanIn version. Flip when LeanIn #205 lands finalizer
+composition over machine bodies. -/
 def serveShared {cap : Nat} (context : ServerContext cap)
     (address : Std.Net.SocketAddress) (count? : Option Nat := none)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
@@ -1391,7 +1403,12 @@ through the shared spawn route, whose completion can land on any carrier because
 awaiting it may be on another carrier; await that task as a runtime computation, so the drain's
 carrier is released while the handler runs; then resume the suspended pinned connection on its
 owner lane with the response, or report the failure through `onHandlerFailure` and resume the
-connection with no response. -/
+connection with no response.
+Kept in CPS form: the dispatched handler computation is offered to the mailbox as a
+shared-executor spawn whose resume callback the route supplies — a spawn-shell with a
+hand-managed resume, which the machine composition does not express with join and withdrawal
+semantics at this LeanIn version. Flip when LeanIn #205 lands spawn-shell composition so a
+spawned worker is a machine child with join semantics. -/
 private def mailboxJob {cap : Nat} {Context : Type} (executor : LeanIn.Runtime.Executor cap)
     (mailbox : RequestMailbox Context) (context : Context) (request : BufferedRequest)
     (resume : LeanIn.Runtime.PinnedConn.LeafResult (Option Http.Server.Response) → IO Unit) :

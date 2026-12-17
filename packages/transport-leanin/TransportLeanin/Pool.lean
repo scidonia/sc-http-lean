@@ -49,6 +49,7 @@
 -/
 import Http.Session.Pool
 import Http.Wire.BodyAccumulator
+import LeanIn.Async
 import LeanIn.Runtime.Basic
 import LeanIn.Sched.Executor
 import Std.Sync.Mutex
@@ -164,7 +165,8 @@ private def exchangeStreamVia (run : {α : Type} → EA α → IO (Except Error 
           close := stop })
 
 /-- The owner lane's stream route: each operation is a `Runtime.runOn` call against the caller's loop
-and the matching executor. -/
+and the matching executor. This is the owner-lane entry shell, not a seam: it composes the same
+`exchangeStreamVia` body the shared bridge uses. -/
 private def exchangeStreamOn {cap : Nat} (lp : LeanIn.Runtime.Io.CarrierLoop)
     (executor : LeanIn.Runtime.Executor cap)
     (controls : IO Controls) (connection : Connection) (request : Request) :
@@ -315,17 +317,37 @@ private def await (call : SharedCall β) : IO β := do
   | none => throw (IO.userError
       "TransportLeanin.Pool.sharedPooledPool: the reply wait ended with no outcome published")
 
+/-- The outcome wait on the machine-await composition: awaits the call's outcome cell through
+`awaitOp` on the caller's shared push and returns its value, raising an uncaught `IO.Error` through
+the machine's failure channel. -/
+private async def waitMachine (u : Unit) (β : Type)
+    (push : LeanIn.Task.Item → BaseIO Unit) (call : SharedCall β) : β := do
+  let _unused := u
+  let outcome : Except IO.Error β :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Task.Async.await (⟨call.cell, call.cancel⟩ : LeanIn.Task.Task (Except IO.Error β))))
+  match outcome with
+  | .ok value => return value
+  | .error error => throw error
+
 /-- Wait for the call's outcome as a computation, for a caller that does drive the carrier loop. The
 completion resolves this cell through the pinned lane, so the caller's thread drives worker 0 and the loop
 until it arrives; the carrier program itself is never this driver's root. The failure is rethrown
-unchanged on the caller's channel. -/
-private def wait (call : SharedCall β) : LeanIn.Task.Async β :=
-  ⟨fun k ctx =>
-    (LeanIn.Task.Async.await (⟨call.cell, call.cancel⟩ : LeanIn.Task.Task (Except IO.Error β))).step
-      (fun outcome ctx' =>
-        match outcome with
-        | .ok value => k value ctx'
-        | .error error => throw error) ctx⟩
+unchanged on the caller's channel.
+
+Mapping note: the hand-written CPS step
+`(Async.await ⟨call.cell, call.cancel⟩).step (fun outcome ctx' => k ... ctx') ctx` is replaced by the
+compiled `waitMachine`, which awaits the outcome as a task-op through `LeanIn.Async.awaitOp` on the
+caller's `resumeShared` push and returns its value, raising an uncaught `IO.Error` through the wrapper's
+`Async.ofIO (throw error)` so it reaches the caller unchanged. The awaited operation is only a
+`Task.Join` cell read, which consults no step owner identity, and the outcome cell is still resolved
+through the call's pinned lane, so the driver's own root is only the wait. -/
+private def wait (call : SharedCall β) : LeanIn.Task.Async β := do
+  let push ← LeanIn.Task.Async.resumeShared
+  let result? ← waitMachine () β push call
+  match result? with
+  | .ok value => pure value
+  | .error error => LeanIn.Task.Async.ofIO (throw error)
 
 /-- A step with this call's failure boundary around its action.
 
@@ -422,7 +444,8 @@ thread that owns `lp`, `Runtime.runOn` drives worker 0 and `lp` until the comple
 owner-sensitive program never runs from the driver's stealable root. On a thread that owns no carrier loop
 the program is dispatched the same way and this thread blocks for the reply. A thread that owns a
 *different* loop is refused before anything is queued. A LeanIn carrier worker is not a supported caller
-either way: it would re-enter its own lane's driver, or wait on a lane it has to run itself. -/
+either way: it would re-enter its own lane's driver, or wait on a lane it has to run itself. This is the
+shared-lane entry shell, not a seam: it composes the dispatch and wait entries above. -/
 private def sharedRun {cap : Nat} {β : Type} (executor : LeanIn.Runtime.Executor cap)
     (lp : LeanIn.Runtime.Io.CarrierLoop) (program : LeanIn.Task.Async β) : IO β := do
   if ← LeanIn.Runtime.Io.ownsCarrierLoop then

@@ -710,6 +710,249 @@ and everything else the in-memory mirror does not model.
 **Allocations:** not exposed: the Lean toolchain exposes no per-op allocation counter; no proxy
 is claimed.
 
+### Seam-migration row-set (W2)
+
+This row-set re-measures the seam-affected arms at git head `a83d079` on the `v0.20.0` LeanIn pin
+`b9ec88b` (`Linux 6.18.67`, x86_64, Lean `4.35.0` commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`, AMD Ryzen 9 7950X3D 16-core processor, 32 threads,
+governor `performance`). Every run was on the workstation development-loop machine, not the leased
+reference gcloud instance; the load average recorded beside the stage, socket-write, dispatcher,
+CPU-split, and metered runs was 2.9–4.6 (the machine was not quiet; the serving-matrix driver
+records no load-average field); pinning is stated per driver and the caveat line is printed
+unconditionally by every driver: these are workstation development-loop baselines and canonical
+figures come from the leased reference instance. Arms inside each invocation are interleaved as
+stated; passes are shown raw and never averaged, and each headline is the median with min–max. The
+serving-matrix run of `2026-12-17T12:48:30Z` ran the fifteen arms below in two interleaved rounds
+of 4000 requests; the
+`h2-serve-4` arm was blocked at that head by an observed multi-carrier defect and is recorded as
+a measured row on the retained bytes below.
+
+#### Serving routes
+
+Headline: median req/s across the two rounds with min–max. All rows: `h2load -n 4000 -c 4`,
+keep-alive, loopback, fixed 200-byte body, one discard 1000-request warmup on `h1-serve`; arms run
+in the declared matrix order in each round, with `h2-serve-4` skipped at that blocked head and
+recorded separately on the retained bytes below.
+
+| Row | Median req/s (min–max) | Round 1 | Round 2 | Construction delta |
+| --- | --- | --- | --- | --- |
+| `h1-serve` | 10787.72 (9845.40–11730.03) | 9845.40 | 11730.03 | `HttpServerLeanin.serve`, pinned group carriers, 1 carrier; `--h1` |
+| `node-h1` | 46527.44 (45572.62–47482.25) | 45572.62 | 47482.25 | anchor: `node:http`, Node v24.21.0; `--h1` |
+| `h1-shared` | 24831.27 (24403.79–25258.74) | 25258.74 | 24403.79 | `serveShared` on the caller-owned carrier loop with `ServerContext`, 1 carrier; `--h1` |
+| `hyper-h1` | 134065.25 (133186.83–134943.66) | 133186.83 | 134943.66 | anchor: hyper 1.13.1 on Tokio 1.54.2; `--h1` |
+| `h1-dispatched-1` | 9377.26 (8888.57–9865.95) | 8888.57 | 9865.95 | `serveDispatched` inline selection, 1 carrier; `--h1` |
+| `h1-dispatched-n` | 11778.67 (8618.09–14939.25) | 8618.09 | 14939.25 | `serveDispatched` inline selection, 4 carriers (default N); `--h1` |
+| `h1-dispatched-mailbox` | 8686.57 (8382.60–8990.54) | 8382.60 | 8990.54 | `serveDispatched` mailbox selection on 1 carrier and 1 mailbox (capacity 64); `--h1` |
+| `h2-serve` | 6026.28 (5948.08–6104.48) | 6104.48 | 5948.08 | `serveH2` h2c route, per-stream mailbox dispatch, 1 carrier; `-p h2c -m 8` |
+| `h2-serve-m1` | 5791.17 (5584.01–5998.32) | 5584.01 | 5998.32 | `serveH2` h2c route, per-stream mailbox dispatch, 1 carrier; matched `-p h2c -m 1 -c 4` |
+| `h2-inline` | 8415.00 (8403.91–8426.09) | 8403.91 | 8426.09 | `serveH2` inline selection, 1 carrier; `-p h2c -m 8` |
+| `h2-inline-m1` | 7171.48 (6968.24–7374.71) | 7374.71 | 6968.24 | `serveH2` inline selection, 1 carrier; matched `-p h2c -m 1 -c 4` |
+| `node-h2` | 52459.91 (50747.90–54171.91) | 54171.91 | 50747.90 | anchor: `node:http2`, Node v24.21.0; `-p h2c -m 8` |
+| `node-h2-m1` | 34093.64 (33992.22–34195.05) | 33992.22 | 34195.05 | anchor: `node:http2`, Node v24.21.0; matched `-p h2c -m 1 -c 4` |
+| `hyper-h2` | 380412.77 (340657.47–420168.07) | 340657.47 | 420168.07 | anchor: hyper 1.13.1 on Tokio 1.54.2; `-p h2c -m 8` |
+| `hyper-h2-m1` | 128730.81 (126008.06–131453.55) | 131453.55 | 126008.06 | anchor: hyper 1.13.1 on Tokio 1.54.2; matched `-p h2c -m 1 -c 4` |
+
+Per-round raw h2load figures bound to the same runs (the Lean serving arms):
+
+| Round | Arm | req/s | p50 | p99 |
+| --- | --- | --- | --- | --- |
+| 1 | `h1-serve` | 9845.40 | 402us | 507us |
+| 1 | `h1-shared` | 25258.74 | 155us | 209us |
+| 1 | `h1-dispatched-1` | 8888.57 | 439us | 674us |
+| 1 | `h1-dispatched-n` | 8618.09 | 382us | 861us |
+| 1 | `h1-dispatched-mailbox` | 8382.60 | 482us | 576us |
+| 1 | `h2-serve` | 6104.48 | 5.17ms | 6.70ms |
+| 1 | `h2-serve-m1` | 5584.01 | 721us | 917us |
+| 1 | `h2-inline` | 8403.91 | 3.76ms | 4.21ms |
+| 1 | `h2-inline-m1` | 7374.71 | 532us | 842us |
+| 2 | `h1-serve` | 11730.03 | 340us | 401us |
+| 2 | `h1-shared` | 24403.79 | 156us | 270us |
+| 2 | `h1-dispatched-1` | 9865.95 | 411us | 543us |
+| 2 | `h1-dispatched-n` | 14939.25 | 255us | 367us |
+| 2 | `h1-dispatched-mailbox` | 8990.54 | 448us | 516us |
+| 2 | `h2-serve` | 5948.08 | 5.33ms | 6.61ms |
+| 2 | `h2-serve-m1` | 5998.32 | 666us | 853us |
+| 2 | `h2-inline` | 8426.09 | 3.50ms | 4.75ms |
+| 2 | `h2-inline-m1` | 6968.24 | 579us | 769us |
+
+#### Outbound dispatcher
+
+200 streams per pass, four dedicated non-owner submitting threads, one freshly connected pinned
+session per pass, one discard baseline warmup pass, baseline and worker0-contention alternating
+twice per run, fixed 200-byte body from a `bench-serving --mode h2-serve` peer on CPU 2 with the
+dispatcher on CPUs 4–7. Two independent invocations ran at `12:53:29Z` and `12:53:29Z`, load
+average 2.94.
+
+| Row | Median streams/s (min–max) | Raw passes (4) | Construction delta |
+| --- | --- | --- | --- |
+| `baseline` | 4817.19 (4714.86–4890.39) | 4714.86, 4757.05, 4890.39, 4877.33 | No saturator on the loop owner |
+| `worker0-contention` | 944.13 (839.08–957.15) | 932.23, 957.15, 839.08, 956.03 | Calibrated worker-0 pinned-lane saturator: 24 `parseRequestHead` iterations per ~100 us slice (~97 us measured per slice), re-submitted via `Executor.pushPinnedRaw` during the pass |
+
+Per-pass raw dispatcher figures:
+
+| Run | Arm | Pass | streams/s | p50 | p99 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `baseline` | 1 | 4714.86 | 841.614us | 1.050ms |
+| 1 | `baseline` | 2 | 4757.05 | 839.020us | 1.101ms |
+| 1 | `worker0-contention` | 1 | 932.23 | 4.261ms | 5.293ms |
+| 1 | `worker0-contention` | 2 | 957.15 | 4.139ms | 5.007ms |
+| 2 | `baseline` | 1 | 4890.39 | 810.445us | 1.072ms |
+| 2 | `baseline` | 2 | 4877.33 | 808.782us | 1.071ms |
+| 2 | `worker0-contention` | 1 | 839.08 | 4.373ms | 5.998ms |
+| 2 | `worker0-contention` | 2 | 956.03 | 4.139ms | 5.453ms |
+
+#### HTTP/2 stage decomposition-v2
+
+The route's stage instrument is dormant unless `H2_STAGE_INSTRUMENT` is set; an empty value uses
+`/tmp/h2-stage-instrument.dump`, and a value is the dump path optionally followed by `|N` to sample
+one request in `N` (default 64; the first request of each cycle is sampled). When enabled it keeps
+a bounded ring of 1024 request records (oldest overwritten) and writes one single-line record per
+sampled request at route end; it is a diagnostic, never headline throughput. This measurement ran
+with `H2_STAGE_INSTRUMENT=<dump>|1`, sampling every request, on the
+`bench-serving --mode h2-serve` arm (1 carrier, fixed 200-byte body, no CPU pinning) at
+`2026-12-17T12:35:28Z`, load average 4.61, with `h2load -n 800 -p h2c -m 1 -c 1`
+(idle-connection single-request construction) in two passes; each pass wrote an 800-record dump and
+a raw `h2load` file. `bench-h2-stage` parsed the records and reported per-stage
+nearest-rank p50/p99 with min–max, per-request crossing counts, and the decomposition-v2 rows. The
+connection `accept` timestamp is taken once per connection, so per-request stages measure from
+`read` onward; the accept-to-first-read interval is reported separately as `connection-setup`
+(115.049us in pass 1, 124.207us in pass 2). The route's own stage timestamps and crossing counters
+carry provenance `route-counter`; the client-observed loopback/client share is a separate
+`bench-side` row (the `h2load` request median minus the route span; client request p50/p99 was
+201us/273us in pass 1 and 208us/271us in pass 2); the remainder is labelled `not-instrumented` and
+is the route span minus the sum of the per-stage medians, which isolates the non-additivity of
+per-stage medians (its negative p99 is that arithmetic effect, not negative time). No mirror
+component is subtracted: only the actually-instrumented route stages enter the subtraction.
+
+| Row | Provenance | p50 ns median (min–max) | Pass 1 p50/p99 ns | Pass 2 p50/p99 ns | Construction delta |
+| --- | --- | --- | --- | --- | --- |
+| `read-decode` | `route-counter` | 15489.5 (15419–15560) | 15419/22292 | 15560/21842 | route timestamps `read`→`decode` |
+| `decode-stream-open` | `route-counter` | 2795.5 (2795–2796) | 2796/4098 | 2795/4559 | `decode`→`stream-open` |
+| `stream-open-handler-start` | `route-counter` | 12759.0 (12694–12824) | 12694/18826 | 12824/19778 | `stream-open`→`handler-start` |
+| `handler-start-handler-done` | `route-counter` | 450.0 (450–450) | 450/822 | 450/731 | `handler-start`→`handler-done` |
+| `handler-done-response-encode` | `route-counter` | 806.5 (801–812) | 801/1513 | 812/1914 | `handler-done`→`response-encode` |
+| `response-encode-write-complete` | `route-counter` | 79431.5 (76706–82157) | 76706/113156 | 82157/115229 | `response-encode`→`write-complete` |
+| `route-span` | `route-counter` | 111772.5 (108997–114548) | 108997/155156 | 114548/153142 | `write-complete`−`read` |
+| `client-loopback` | `bench-side` | 92727.5 (92003–93452) | 92003/117844 | 93452/117858 | `h2load` request median − route span p50; p99 row is `h2load` p99 − route-span p99 |
+| `remainder` | `not-instrumented` | 40.5 (−50–131) | 131/−5551 | −50/−10911 | route-span p50 − sum of per-stage p50 values (median non-additivity) |
+
+Per-request crossing counts are constant in both passes over 800 sampled records each: `spawns`
+mean 5.00 (min 5, max 5), `channel` mean 6.00 (min 6, max 6), `outcome-awaits` mean 1.00 (min 1,
+max 1). The legacy mirror decomposition ran once at the same head (`bench-h2-decomp` of
+`2026-12-17T12:55:02Z`, raw saved with the run): its `socket-write` row was 22980/23100 ns and its
+cycle p50 was 304.731us/309.129us across its two passes; that row is kept out of the v2 subtraction
+below and superseded by the measured route stages and the socket-write resolution.
+
+#### Socket-write resolution
+
+The `bench-socket-write` micro-driver timed the same encoded fixed-response frame payload (225
+octets) written through `Conn.send` to a real draining peer: a loopback peer on `127.0.0.1` and a
+peer bound to the host's non-loopback interface address `10.64.10.10` (same host, different path;
+no second host was available), unpinned, at 2000 iterations per run, two runs at 12:35:46Z and
+12:36:00Z, load average 4.33 and 4.04. Each write's own `Conn.send` duration was recorded, together
+with the connection setup (`Io.connect` completion), the first write, and the elapsed time from the
+first write until the peer read every octet and returned its one-octet completion ack.
+
+| Peer | Run | Setup ns | First write ns | Write p50 / p99 | Write total ns | Drain total ns | Write share |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `loopback` (`127.0.0.1`) | 1 | 139596 | 52440 | 13.946us / 23.455us | 30229410 | 31490245 | 95.99% |
+| `loopback` (`127.0.0.1`) | 2 | 160807 | 44575 | 13.646us / 17.944us | 27346887 | 28490251 | 95.98% |
+| `nonloopback` (`10.64.10.10`) | 1 | 96524 | 30779 | 13.716us / 22.052us | 27732947 | 28712484 | 96.58% |
+| `nonloopback` (`10.64.10.10`) | 2 | 94911 | 32573 | 13.626us / 22.753us | 27769757 | 29026823 | 95.66% |
+
+The resolution: the write path itself costs ~13.6–13.9 us per 225-octet write on both paths
+(median p50 13.796 us loopback, 13.671 us same-host non-loopback), so the legacy ~23 us
+`socket-write` row is response-side core work plus this ~13.7 us write, not a loopback-versus-remote
+line charge; connection setup is 95–161 us per connection (paid once per connection, not per
+request), and the write share of the drain window is ~96% because each `Conn.send` completion waits
+for the peer to drain once the socket buffer is full — the server's timed write path completes per
+write and the peer drains concurrently. Neither the legacy 23.2 us row nor a separate ~8.2 us
+summary is used as a denominator.
+
+#### CPU-burn versus waiting split
+
+`perf stat -p <server-pid> -e task-clock,cycles,instructions,cache-misses,context-switches, cpu-migrations,page-faults` (perf 7.3.9, source `perf` on every run; the `/proc/<pid>/stat`
+user+sys reading corroborated it) ran while `h2load -n 12000 -p h2c -m 8 -c 4` drove
+`bench-serving --mode h2-serve --workers 1`, with `taskset -c 2` for the server and `taskset -c 4-7`
+for `h2load` (disjoint), governor `performance`. Two sequences are recorded: two standalone tip
+runs at `12:36:19Z` (load 3.54) and an interleaved tip/base pair at `12:53:47Z`–`12:54:44Z` (load
+3.80–4.29), where the base revision is `b6a84f6a4a6e32c28b96f211af7488f9d7244019` built in a
+disposable checkout outside the repository.
+
+| Revision | Sequence | Run | req/s | task-clock s | CPU ns/request | cycles | instructions | cache-misses | page-faults |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `a83d079` | standalone | 1 | 4394.43 | 2.545390 | 212115 | 8117401655 | 13654236854 | 72698612 | 709 |
+| `a83d079` | standalone | 2 | 4396.64 | 2.543820 | 211985 | 8105888874 | 13657180832 | 73859372 | 718 |
+| `a83d079` | interleaved | tip1 | 4217.26 | 2.631030 | 219252 | 8473685636 | 13648958530 | 84916100 | 693 |
+| `b6a84f6a` | interleaved | base1 | 5149.79 | 2.147970 | 178997 | 6406129799 | 10632023939 | 66273702 | 660 |
+| `a83d079` | interleaved | tip2 | 4364.94 | 2.563640 | 213636 | 8112296223 | 13654860576 | 73686280 | 677 |
+| `b6a84f6a` | interleaved | base2 | 5171.83 | 2.138840 | 178236 | 6408243265 | 10636479614 | 60978101 | 692 |
+
+At the tip (four runs): CPU ns/request median 212875.5 (211985–219252), req/s median 4379.685
+(4217.26–4396.64). On the interleaved pair: tip CPU ns/request 216444 (213636–219252) versus base
+178616.5 (178236–178997), +21.2%; req/s tip 4291.10 (4217.26–4364.94) versus base 5160.81
+(5149.79–5171.83). Task-clock divided by the h2load wall window is 92.4–93.3% for the tip pair
+(92.2% for the base pair): the single carrier is predominantly CPU-burning in server work, with
+waiting and idle time ~7–8% of the wall window. The `/proc` user+sys corroboration was 2.66–2.74 s
+at the tip and 2.25–2.26 s at base for 12000 requests. `context-switches` and `cpu-migrations` read
+0 under the user-only counter mode the workstation permits.
+
+LeanIn counters corroborate the split and are diagnostic only: `Executor.newMetered` adds per-item
+clock/lock work and is never headline throughput. The metered diagnostics run through
+`bench/scripts/run-metered-diagnostics.sh`, with the server on CPU 2 and `h2load` or the dispatcher
+on CPUs 4–7: `h2load -n 2000 -p h2c -m 8 -c 4` against
+`bench-serving --mode h2-serve --workers 1 --metered`, then
+`bench-dispatcher --streams 200 --metered` against a `bench-serving --mode h2-serve` peer. On the
+dispatcher's worker0-contention arm the
+metered per-carrier busy fraction (`Executor.metrics`, read after each pass before
+`executor.stop`; component-wise reading, not an atomic snapshot) is 0.638–0.644 on the two
+baseline passes and 0.992–0.993 on the two worker0-contention passes (`fired` 7533–7653 baseline,
+4447–4471 contention; `ready=0 parked=0`), so the contended arm is nearly fully CPU-busy while the
+baseline carrier is ~36% parked. `Carriers.metrics` plus `Carriers.loopObservations` on the metered
+`bench-serving --mode h2-serve --metered` route read once after route return: `ready=0 parked=0`,
+carrier 0 `tid=1229205 fired=67545 busy_nanos=319109821` over the 387.89 ms h2load window
+(82.3% item-busy over that window; `poll_count=1012`, `signal_waiter=none`). The dispatcher run
+under `perf stat` for both metered arms recorded 659.61 ms task-clock, 2688372595 cycles, and
+8150263808 instructions.
+
+#### Measured row: `h2-serve-4`
+
+The `h2-serve-4` arm (`bench-serving --mode h2-serve --workers 4`, `h2load -p h2c -m 8 -c 4`)
+was blocked at `a83d079` by an observed multi-carrier defect: `h2load -n 200 -p h2c -m 8 -c 4`
+timed out at 10 s in 2 of 3 runs, the `-n 4000` matrix arm timed out at 120 s after `h2-serve` and
+`h2-serve-m1` completed, the paired base control `b6a84f6a4a6e32c28b96f211af7488f9d7244019`
+passed 3/3 at `--workers 2`, `4` and `8`, and the instrumented hang dump had one connection's
+`read` timestamp fixed across its last four records while siblings progressed before its next
+event receive/decode. The defect is the pre-existing leanin waiter-misdelivery exposed by the
+migrated pinned route awaits: an awaited pinned recv/send waiter flushed from the owner worker's
+LIFO slot to the shared inject fires on a sibling carrier, where `PinnedConnRoute.requireOwner`
+refuses. The interim correction retains the two pinned-route awaits (`recvEvent`/`sendEventPinned`)
+in CPS form over `Pinned.awaitShared` and leaves the rest of the route on the machine line; the
+flip condition is leanin #217 routing pinned-connection awaited waiters through the connection's owner
+push and this package's leanin pin moving to that release. The figure below is recorded on those
+retained bytes.
+
+A serving-matrix invocation of `2026-12-17T14:00:07Z` ran all sixteen arms in the declared order in
+two interleaved rounds of 4000 requests on the retained bytes (git head `8474fef` plus the interim
+seam retention as uncommitted working-tree bytes at recording time, committed as the following
+commit; h2load nghttp2/1.70.0, Linux 6.18.67, same caveat line as above:
+these are workstation development-loop baselines and canonical figures come from the leased
+reference instance). The 10 s-bound repro matrix — `bench-serving --mode h2-serve --workers N`
+under `h2load -n 200 -p h2c -m 8 -c 4` — passed 10/10 runs at each of `--workers` 1, 2, 4 and 8 on
+the same bytes. Both `h2-serve-4` raw rounds completed 4000 of 4000 requests with
+0 failed, 0 errored and 0 timeout.
+
+| Row | Median req/s (min–max) | Round 1 | Round 2 | Construction delta |
+| --- | --- | --- | --- | --- |
+| `h2-serve-4` | 7450.125 (7128.55–7771.70) | 7128.55 | 7771.70 | `serveH2` per-stream mailbox dispatch, 4 carriers (`--workers 4`), interim scoped CPS retention at `recvEvent`/`sendEventPinned`; `-p h2c -m 8` |
+
+Per-round raw h2load figures bound to the same run:
+
+| Round | Arm | req/s | p50 | p99 |
+| --- | --- | --- | --- | --- |
+| 1 | `h2-serve-4` | 7128.55 | 3.11ms | 9.61ms |
+| 2 | `h2-serve-4` | 7771.70 | 3.02ms | 6.01ms |
+
 ## Reproducing
 
 Run every command through the flake from the repository root. Raw benchmark output under
@@ -727,7 +970,9 @@ was verified materialized under `bench/.lake/packages/leanin` at `b9ec88b` (`v0.
 `sc_tls` at `bc21224` (`v0.7.0`), matching the bench manifest, before measuring; the commands ran
 inside the dev shell through the flake.
 
-- Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-serve`):
+- Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-serve`;
+  `--rounds N` and `--nrequests N` select other sizes and `--skip-arm NAME` omits one declared arm,
+  recorded as `skipped_arms` in the matrix metadata; the seam-migration runs used `--rounds 2 --nrequests 4000`, with `--skip-arm h2-serve-4` for the head that recorded that arm separately):
 
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh
@@ -776,6 +1021,32 @@ inside the dev shell through the flake.
 
   The instrument prints `decomp-meta ...` lines, keyed `decomp validation`, `decomp component`,
   `decomp cycle`, `decomp throughput`, and `decomp remainder` lines.
+
+- Stage decomposition-v2 (the route's `H2_STAGE_INSTRUMENT` dump plus the raw `h2load` output,
+  analyzed by `bench-h2-stage`):
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh
+  ```
+
+- Socket-write resolution (loopback and same-host non-loopback draining peers):
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-socket-write.sh
+  ```
+
+- CPU-burn versus waiting split (`perf stat -p` with disjoint `taskset` pinning; accept
+  `--server-bin <path> --git-head <rev>` for an isolated base checkout):
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-cpu-split.sh
+  ```
+
+- LeanIn metered-counter diagnostics (diagnostic only, never headline throughput):
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-metered-diagnostics.sh
+  ```
 
 - Microbenchmark executables:
 

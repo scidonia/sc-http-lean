@@ -65,6 +65,7 @@
   `Connection.close` returns. `openStream` remains the one-shot route: it opens a carrier and
   starts one closing-mode exchange.
 -/
+import LeanIn.Async
 import LeanIn.Net.Tcp
 import LeanIn.Runtime.Blocking
 import LeanIn.Task.Error
@@ -102,16 +103,27 @@ private def liftIO {α : Type} (action : IO α) : EA α :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)
 
 /-- Run a carrier computation and hand its result back as a value, so a typed `.deadline` can be
-classified before it is folded into a read failure. -/
+classified before it is folded into a read failure.
+
+Mapping note: the hand-written CPS constructor
+`⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩` is replaced by the library's
+`EAsync.ofAsync` lift, which steps `action` in the caller's `Task.Ctx` verbatim and remaps only the
+continuation's result into the outer channel. The lift is used rather than a machine `awaitOp` because a
+carrier action may be owner-bound (`PinnedClient` operations compare the step's owner capability and
+identity), and `awaitOp` synthesizes an ownerless context. -/
 private def captureNet {α : Type} (action : LeanIn.Task.EAsync LeanIn.Net.Error α) :
     EA (Except LeanIn.Net.Error α) :=
-  ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+  LeanIn.Task.EAsync.ofAsync action
 
 /-- Run a carrier computation on the `IO.Error` channel and hand its result back as a value, so
-the ordinary client's send and close failures can be classified at their own sites. -/
+the ordinary client's send and close failures can be classified at their own sites.
+
+Mapping note: the hand-written CPS constructor is replaced by `EAsync.ofAsync action`, which steps the
+action in the caller's `Task.Ctx` verbatim and wraps only the result; no `awaitOp` context is
+synthesized, so the step's cancellation token and routes stay the caller's own. -/
 private def captureIOError {α : Type} (action : LeanIn.Task.EAsync IO.Error α) :
     EA (Except IO.Error α) :=
-  ⟨fun k ctx => action.step (fun result ctx' => k (.ok result) ctx') ctx⟩
+  LeanIn.Task.EAsync.ofAsync action
 
 /-- A carrier failure's text, without re-classifying it. -/
 private def netMessage : LeanIn.Net.Error → String
@@ -462,7 +474,12 @@ A throw from the first step calls the EAsync continuation with the original cont
 item calls it with the context re-bound at the worker that fired the item. Either way the stock
 `Task.Async.spawn` continuation settles the handle through `Task.settleCompleted`, which keeps completion
 first-wins without setting the child's cancellation flag. The typed resolver outcomes are untouched: they stay
-in the `ok` value, which is the existing channel. -/
+in the `ok` value, which is the existing channel.
+
+Kept in CPS form: it rewrites the context's `resume`, `routeAt`, `resumeShared`, and `ownerWake` around
+every item a spawned program enqueues — scheduler-context surgery that no machine-form primitive composes
+at this LeanIn version, and the send-side pool step's `spawnSendStep` child relies on the
+same guard. Flip when LeanIn #205 lands an item-guard/finalizer composition over machine bodies. -/
 private def settleAsData {α : Type} (program : LeanIn.Task.Async α) :
     LeanIn.Task.EAsync IO.Error α :=
   ⟨fun k ctx => do
@@ -484,30 +501,75 @@ private def settleAsData {α : Type} (program : LeanIn.Task.Async α) :
     catch error =>
       k (.error error) ctx⟩
 
-/-- Spawn both participants of the resolution race, race them, and wait for the cancelled loser's handle
-before returning, together with both handles.
+/-- Which participant of the resolution race won: the lookup or the connect's deadline. -/
+private inductive RaceWinner (α : Type) where
+  | resolution (outcome : Except IO.Error α)
+  | deadline (outcome : Except IO.Error α)
 
-The race runs over `Except IO.Error α`, so a child's thrown `IO.Error` is its value and its handle settles:
-`Runtime.race` then cancels the loser through `Runtime.cancel`/`Task.cancelCore`, and only after that
-cancellation is the loser awaited, so the caller returns with both cells settled. The children are
-parameters, so the race can be driven with injected computations; `connectPinnedHost` passes the lookup and
-the live sleep. -/
+/-- The resolution race on the machine-await composition: awaits `Runtime.select` over the two child
+`Task.Join` cells through `awaitOp` on the caller's shared push, maps the winning arm to its race index
+and outcome, cancels the loser through `Leaf.cancel` with the caller-supplied cancelled value, and awaits
+the loser's handle so both cells are settled before returning.
+
+Mapping note: the CPS `Leaf.race` composition (a `Task.select` over both handles followed by
+`Leaf.cancel` of each loser) is replaced by a compiled machine whose select is `Runtime.select` over two
+`SelectArm.cell` arms; `Runtime.select` withdraws only its own losing arm registrations, so the loser's
+cancellation is caller-owned (`Leaf.cancel`), and the loser's value stays readable through its
+`Task.Join` cell. The machine's awaits go through `awaitOp` on the shared route; the child spawns remain in
+`raceChildren` so the children keep the caller's step context, and the `settleAsData` guard's executor token,
+worker identity, local state, and routes are preserved. -/
+private async def raceResolutionMachine (u : Unit) (α : Type)
+    (push : LeanIn.Task.Item → BaseIO Unit) (hooks : LeanIn.Runtime.Hooks) (cancelled : α)
+    (resolutionHandle : LeanIn.Task.Task (Except IO.Error α))
+    (deadlineHandle : LeanIn.Task.Task (Except IO.Error α)) :
+    Nat × Except IO.Error α := do
+  let _unused := u
+  let chosen : RaceWinner α :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.select
+        (LeanIn.Runtime.SelectArm.cell resolutionHandle.cell RaceWinner.resolution)
+        [LeanIn.Runtime.SelectArm.cell deadlineHandle.cell RaceWinner.deadline]))
+  let result : Nat × Except IO.Error α :=
+    match chosen with
+    | .resolution outcome => (0, outcome)
+    | .deadline outcome => (1, outcome)
+  let loser : LeanIn.Task.Task (Except IO.Error α) :=
+    if result.1 == 0 then deadlineHandle else resolutionHandle
+  LeanIn.Runtime.Leaf.cancel hooks loser push (.ok cancelled)
+  let loserOutcome : Except IO.Error α :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.await loser))
+  let _used := loserOutcome
+  return result
+
+/-- Spawn both participants of the resolution race, race them on the machine-await composition, and wait
+for the cancelled loser's handle before returning, together with both handles.
+
+The race runs over `Except IO.Error α`, so a child's thrown `IO.Error` is its value and its handle settles.
+`raceResolutionMachine` selects the winner, cancels the loser through `Leaf.cancel`/`Task.cancelCore`, and
+only after that cancellation awaits the loser's handle, so the caller returns with both cells settled. The
+children are parameters, so the race can be driven with injected computations; `connectPinnedHost` passes
+the lookup and the live sleep. -/
 private def raceChildren {α : Type} (hooks : LeanIn.Runtime.Hooks) (cancelled : α)
     (resolution deadline : LeanIn.Task.Async α) :
     LeanIn.Task.Async (LeanIn.Task.Task (Except IO.Error α) ×
       LeanIn.Task.Task (Except IO.Error α) × (Nat × Except IO.Error α)) := do
   let resolutionHandle ← LeanIn.Task.Async.spawn (settleAsData resolution)
   let deadlineHandle ← LeanIn.Task.Async.spawn (settleAsData deadline)
-  let (winner, outcome) ←
-    LeanIn.Runtime.Leaf.race hooks (.ok cancelled) resolutionHandle [deadlineHandle]
-  let loser := if winner == 0 then deadlineHandle else resolutionHandle
-  let _ ← LeanIn.Task.Async.await loser
-  pure (resolutionHandle, deadlineHandle, (winner, outcome))
+  let push ← LeanIn.Task.Async.resumeShared
+  let result? ←
+    raceResolutionMachine () α push hooks cancelled resolutionHandle deadlineHandle
+  match result? with
+  | .ok result => pure (resolutionHandle, deadlineHandle, result)
+  | .error error => LeanIn.Task.Async.ofIO (throw error)
 
 /-- Race the lookup against the connect's deadline and return the winner's outcome.
 
 The winner's outcome is the race's value; the loser's cancellation and settlement are completed by
-`raceChildren` before this returns. -/
+`raceChildren` before this returns.
+
+Mapping note: the CPS `Leaf.race` step is replaced by `raceResolutionMachine`, a compiled machine that
+awaits `Runtime.select` over the two child `Task.Join` cells and owns the loser cancellation and
+settlement. -/
 private def raceResolution (hooks : LeanIn.Runtime.Hooks)
     (resolution deadline : LeanIn.Task.Async HostResolution) :
     LeanIn.Task.Async (Nat × Except IO.Error HostResolution) := do
@@ -524,9 +586,13 @@ private def liftNetIO {α : Type} (action : IO α) : LeanIn.Task.EAsync LeanIn.N
 The carrier channel carries `LeanIn.Net.Error`, so a failure from one of the resolution children cannot
 ride it as itself. This throws the error from the step instead: the shared bridge wraps every item of the
 program it drives and publishes the original error to the calling thread, while the owner route raises it on
-the thread that drove the step. -/
+the thread that drove the step.
+
+Mapping note: the CPS constructor `⟨fun _ _ => throw error⟩` is replaced by
+`EAsync.ofAsync (Async.ofIO (throw error))`; the IO lift throws out of the step exactly as the CPS form
+did, keeping the raw `IO.Error` off the typed error channel. -/
 private def throwIO {ε α : Type} (error : IO.Error) : LeanIn.Task.EAsync ε α :=
-  ⟨fun _ _ => throw error⟩
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (throw error))
 
 /-- The connect's whole-millisecond total budget, clamped the way the pinned connect clamps the
 per-attempt bound it receives. -/
@@ -544,7 +610,12 @@ private structure OwnerIdentity where
   token : LeanIn.Sched.Executor.OwnerToken
   worker : Nat
 
-/-- The executing step's owner identity, read at that step. -/
+/-- The executing step's owner identity, read at that step.
+
+Kept in CPS form: no public machine-awaitable operation exposes the firing `Task.Ctx` identity
+(`executorToken`/`worker?`) at this LeanIn version, and a machine's `awaitOp` synthesizes an ownerless
+context, so a machine body cannot read the owner identity this step recorded. Flip when LeanIn ships a
+machine-awaitable current-step identity read or a context-preserving await. -/
 private def stepOwner? : LeanIn.Task.Async (Option OwnerIdentity) :=
   ⟨fun k ctx =>
     k (match ctx.executorToken, ctx.worker? with
@@ -2085,7 +2156,12 @@ exchange-scoped watcher use; the step's own fresh token stays the `Link.read` in
 and is never consulted here. An admitted job is a callback already in flight and cannot be
 preempted; the pump awaits admission before reading the response, so a later head cannot admit
 another step, and any result from an already-admitted step is discarded if the head wins. The pool
-serves a queued job even after `shutdown`, which is why admission is decided inside the job. -/
+serves a queued job even after `shutdown`, which is why admission is decided inside the job.
+
+Kept in CPS form: the pool job must announce admission exactly once even when the job throws before its
+first step — an exactly-once announce bracket over a blocking-pool job that the machine composition does
+not express at this LeanIn version. Flip when LeanIn #205 lands bracket/finalizer semantics
+on the machine composition for blocking-pool jobs. -/
 private def spawnSendStep (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
     (callerToken : LeanIn.Task.Cancel) (terminal : IO.Ref Bool) (abandoned : IO.Ref Bool)
     (admission : IO.Ref (Option Bool))
@@ -2119,7 +2195,12 @@ private def spawnSendStep (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.R
       k (.error (.sendFailed s!"submitting the request body source: {error}")) ctx⟩)
 
 /-- Resolve `stop` once `watched` completes. The watcher is a computation of its own, so the
-resolution uses its own step's route rather than a captured one. -/
+resolution uses its own step's route rather than a captured one.
+
+Kept in CPS form: the watcher is a spawned task whose completion resolves `stop` — a spawn-and-cancel
+shell whose handle is discarded, which the machine composition does not express with join/withdrawal
+semantics at this LeanIn version. Flip when LeanIn #205 lands spawn-shell composition so a
+spawned watcher is a machine child with join/withdrawal semantics. -/
 private def wakeOn {α : Type} (watched : LeanIn.Task.Task α)
     (stop : LeanIn.Task.Task Unit) : EA Unit := do
   let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (do
@@ -2385,7 +2466,11 @@ a cancelled caller stop resolves that read's own stop handle, so a stop does not
 source step. A stop that arrives while no read is armed is observed by the pump's boundary check;
 the re-check in `Exchange.readBesideSource` closes the gap between storing the handle and this
 watcher reading it. The handle is kept in the session so the watcher can be retired when the
-source side ends, rather than staying parked on a caller stop that may never arrive. -/
+source side ends, rather than staying parked on a caller stop that may never arrive.
+
+Kept in CPS form: the caller-stop watcher has the same spawn-shell shape as `wakeOn`, with its handle
+retained in the session for later retirement. Flip when LeanIn #205 lands spawn-shell
+composition so a spawned watcher is a machine child with join/withdrawal semantics. -/
 private def Exchange.startStopWatcher (exchange : Exchange) (session : SendSession) : EA Unit := do
   let callerStop := exchange.controls.stop
   let watcher ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (do
@@ -2452,15 +2537,42 @@ private def Exchange.readResponseOnly (exchange : Exchange) : EA Unit := do
   let observation ← exchange.connection.link.read exchange.controls ()
   liftIO (exchange.adopt (Http.Engine.step state observation.toEngineInput))
 
-/-- Wait for a source step's admission signal through the leaf seam, mapping its channel onto this
-adapter's. The pool job resolves it from its own thread, so the carrier parks without blocking. -/
+/-- The admission wait on the machine-await composition: awaits the leaf promise await as a task-op
+through `awaitOp` on the caller's shared push, mapping its channel onto this adapter's typed send
+failure. -/
+private async def waitAdmissionMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (hooks : LeanIn.Runtime.Hooks)
+    (signal : IO.Promise (Except IO.Error Unit)) :
+    Except Error Unit := do
+  let _unused := u
+  let result : Except IO.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.Leaf.awaitPromiseE hooks signal))
+  let mapped : Except Error Unit :=
+    match result with
+    | .ok () => .ok ()
+    | .error error => .error (.sendFailed
+        s!"the request body source admission failed: {error}")
+  return mapped
+
+/-- Wait for a source step's admission signal on the machine-await composition, mapping its channel
+onto this adapter's. The pool job resolves it from its own thread, so the carrier parks without
+blocking.
+
+Mapping note: the hand-written CPS step
+`(Leaf.awaitPromiseE hooks signal).step (fun result ctx' => k ... ctx') ctx` is replaced by the
+compiled `waitAdmissionMachine`, which awaits `Leaf.awaitPromiseE hooks signal` as a task-op through
+`LeanIn.Async.awaitOp` on the step's `resumeShared` push; the awaited op's `Except IO.Error Unit` stays
+in the value and is mapped to the typed `.sendFailed` inside the machine, so an admission failure keeps
+its error text. -/
 private def waitAdmission (hooks : LeanIn.Runtime.Hooks)
     (signal : IO.Promise (Except IO.Error Unit)) : EA Unit :=
-  ⟨fun k ctx => (LeanIn.Runtime.Leaf.awaitPromiseE hooks signal).step
-    (fun result ctx' => k (match result with
-      | .ok () => .ok ()
-      | .error error => .error (.sendFailed
-          s!"the request body source admission failed: {error}")) ctx') ctx⟩
+  show LeanIn.Task.Async (Except Error Unit) from do
+    let push ← LeanIn.Task.Async.resumeShared
+    let result? ← waitAdmissionMachine () push hooks signal
+    match result? with
+    | .ok result => pure result
+    | .error error => LeanIn.Task.Async.ofIO (throw error)
 
 /-- Whether the step's pool job admitted the callback. The recorded state is read first, so an
 already-admitted step costs one ref read and does not park; only an unresolved admission waits on
