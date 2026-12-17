@@ -670,6 +670,91 @@ private async def drainMailboxMachine (u : Unit)
   | .closed => return ()
   | .empty => return ()
 
+private async def bodyCursorBodyMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (stage? : Option StageConnection) (ticket : Nat)
+    (cursor : BodyCursor) (offset : Nat) (bytes : ByteArray) (endStream : Bool) :
+    H2BodyRead := do
+  let _unused := u
+  let reset' : Bool :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.reset.get))
+  match reset' with
+  | Bool.true =>
+      let _drained : Unit :=
+        await (drainMailboxMachine.run () push stage? ticket cursor.mailbox)
+      let _finished : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+      let _failed : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.failure.set (some resetDetail))))
+      return (.error resetDetail)
+  | Bool.false =>
+      let expected : Nat :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO cursor.expectedOffset.get))
+      match offset == expected with
+      | Bool.false =>
+          let detail : String :=
+            s!"the request body chunk at offset {offset} does not continue the previous chunk at {expected}"
+          let _failed : Unit :=
+            await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (cursor.failure.set (some detail))))
+          return (.error detail)
+      | Bool.true =>
+          let _advanced : Unit :=
+            await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO
+                (cursor.expectedOffset.set (expected + bytes.size))))
+          match endStream with
+          | Bool.true =>
+              let _finished : Unit :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+              stageBump stage? ticket stageIndexChannelCrossings
+              let delivered : LeanIn.Task.Sync.SendResult :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Sync.Channel.send cursor.events
+                    (.bodyConsumed cursor.streamId bytes.size)))
+              match delivered with
+              | .closed =>
+                  return (.error "the HTTP/2 connection ended")
+              | _ => return (.piece offset bytes endStream)
+          | Bool.false =>
+              stageBump stage? ticket stageIndexChannelCrossings
+              let delivered : LeanIn.Task.Sync.SendResult :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Sync.Channel.send cursor.events
+                    (.bodyConsumed cursor.streamId bytes.size)))
+              match delivered with
+              | .closed =>
+                  return (.error "the HTTP/2 connection ended")
+              | _ => return (.piece offset bytes endStream)
+
+private async def bodyCursorTrailersMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (stage? : Option StageConnection) (ticket : Nat)
+    (cursor : BodyCursor) (trailers : Array Http.Header) : H2BodyRead := do
+  let _unused := u
+  let reset' : Bool :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.reset.get))
+  match reset' with
+  | Bool.true =>
+      let _drained : Unit :=
+        await (drainMailboxMachine.run () push stage? ticket cursor.mailbox)
+      let _finished : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+      let _failed : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.failure.set (some resetDetail))))
+      return (.error resetDetail)
+  | Bool.false =>
+      let _finished : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+      return (.trailers trailers)
+
 /-- One pull from the request body cursor: the stream mailbox's single receiving computation.
 Mapping note: the `EAsync` do-block over `cursor.failure.get`/`finished`/`reset`/`expectedOffset`
 IO lifts, `EAsync.ofAsync (Channel.recv cursor.mailbox)`, and `EAsync.ofAsync (Channel.send
@@ -720,85 +805,14 @@ private async def bodyCursorNextMachine (u : Unit)
                       (LeanIn.Task.Sync.Channel.recv cursor.mailbox))
                   match received with
                   | .value (.body offset bytes endStream) =>
-                      let offset' : Nat := offset
-                      let bytes' : ByteArray := bytes
-                      let endStream' : Bool := endStream
-                      let reset' : Bool :=
-                        await (LeanIn.Async.awaitOp push
-                          (LeanIn.Task.Async.ofIO cursor.reset.get))
-                      match reset' with
-                      | Bool.true =>
-                          let _drained : Unit :=
-                            await (drainMailboxMachine.run () push stage? ticket cursor.mailbox)
-                          let _finished : Unit :=
-                            await (LeanIn.Async.awaitOp push
-                              (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
-                          let _failed : Unit :=
-                            await (LeanIn.Async.awaitOp push
-                              (LeanIn.Task.Async.ofIO (cursor.failure.set (some resetDetail))))
-                          return (.error resetDetail)
-                      | Bool.false =>
-                          let expected : Nat :=
-                            await (LeanIn.Async.awaitOp push
-                              (LeanIn.Task.Async.ofIO cursor.expectedOffset.get))
-                          match offset' == expected with
-                          | Bool.false =>
-                              let detail : String :=
-                                s!"the request body chunk at offset {offset'} does not continue the previous chunk at {expected}"
-                              let _failed : Unit :=
-                                await (LeanIn.Async.awaitOp push
-                                  (LeanIn.Task.Async.ofIO (cursor.failure.set (some detail))))
-                              return (.error detail)
-                          | Bool.true =>
-                              let _advanced : Unit :=
-                                await (LeanIn.Async.awaitOp push
-                                  (LeanIn.Task.Async.ofIO
-                                    (cursor.expectedOffset.set (expected + bytes'.size))))
-                              match endStream' with
-                              | Bool.true =>
-                                  let _finished : Unit :=
-                                    await (LeanIn.Async.awaitOp push
-                                      (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
-                                  stageBump stage? ticket stageIndexChannelCrossings
-                                  let delivered : LeanIn.Task.Sync.SendResult :=
-                                    await (LeanIn.Async.awaitOp push
-                                      (LeanIn.Task.Sync.Channel.send cursor.events
-                                        (.bodyConsumed cursor.streamId bytes'.size)))
-                                  match delivered with
-                                  | .closed =>
-                                      return (.error "the HTTP/2 connection ended")
-                                  | _ => return (.piece offset' bytes' endStream')
-                              | Bool.false =>
-                                  stageBump stage? ticket stageIndexChannelCrossings
-                                  let delivered : LeanIn.Task.Sync.SendResult :=
-                                    await (LeanIn.Async.awaitOp push
-                                      (LeanIn.Task.Sync.Channel.send cursor.events
-                                        (.bodyConsumed cursor.streamId bytes'.size)))
-                                  match delivered with
-                                  | .closed =>
-                                      return (.error "the HTTP/2 connection ended")
-                                  | _ => return (.piece offset' bytes' endStream')
+                      let read : H2BodyRead :=
+                        await (bodyCursorBodyMachine.run () push stage? ticket cursor
+                          offset bytes endStream)
+                      return read
                   | .value (.trailers trailers) =>
-                      let trailers' : Array Http.Header := trailers
-                      let reset' : Bool :=
-                        await (LeanIn.Async.awaitOp push
-                          (LeanIn.Task.Async.ofIO cursor.reset.get))
-                      match reset' with
-                      | Bool.true =>
-                          let _drained : Unit :=
-                            await (drainMailboxMachine.run () push stage? ticket cursor.mailbox)
-                          let _finished : Unit :=
-                            await (LeanIn.Async.awaitOp push
-                              (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
-                          let _failed : Unit :=
-                            await (LeanIn.Async.awaitOp push
-                              (LeanIn.Task.Async.ofIO (cursor.failure.set (some resetDetail))))
-                          return (.error resetDetail)
-                      | Bool.false =>
-                          let _finished : Unit :=
-                            await (LeanIn.Async.awaitOp push
-                              (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
-                          return (.trailers trailers')
+                      let read : H2BodyRead :=
+                        await (bodyCursorTrailersMachine.run () push stage? ticket cursor trailers)
+                      return read
                   | .value (.work _) =>
                       let detail : String :=
                         "the request body cursor received a stream work item"
@@ -872,6 +886,73 @@ private def makeInlineBodyCursor (reset : IO.Ref Bool) (pieces : Array InlinePie
       stageTicket := stageTicket }
   pure cursor
 
+private async def inlineBodyCursorPieceMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (cursor : InlineBodyCursor) (index : Nat) (piece : InlinePiece) : H2BodyRead := do
+  let _unused := u
+  let reset' : Bool :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.reset.get))
+  match reset' with
+  | Bool.true =>
+      let _finished : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+      let _failed : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.failure.set (some resetDetail))))
+      return (.error resetDetail)
+  | Bool.false =>
+      let expected : Nat :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO cursor.expectedOffset.get))
+      match piece.offset == expected with
+      | Bool.false =>
+          let detail : String :=
+            s!"the request body chunk at offset {piece.offset} does not continue the previous chunk at {expected}"
+          let _failed : Unit :=
+            await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (cursor.failure.set (some detail))))
+          return (.error detail)
+      | Bool.true =>
+          let _advanced : Unit :=
+            await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO
+                (cursor.expectedOffset.set
+                  (expected + piece.bytes.size))))
+          let _indexed : Unit :=
+            await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (cursor.index.set (index + 1))))
+          match piece.endStream with
+          | Bool.true =>
+              let _finished : Unit :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+              return (.piece piece.offset piece.bytes piece.endStream)
+          | Bool.false =>
+              return (.piece piece.offset piece.bytes piece.endStream)
+
+private async def inlineBodyCursorTrailersMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) (cursor : InlineBodyCursor)
+    (trailers : Array Http.Header) : H2BodyRead := do
+  let _unused := u
+  let reset' : Bool :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.reset.get))
+  match reset' with
+  | Bool.true =>
+      let _finished : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+      let _failed : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO
+            (cursor.failure.set (some resetDetail))))
+      return (.error resetDetail)
+  | Bool.false =>
+      let _finished : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+      return (.trailers trailers)
+
 /-- One pull from the inline request body cursor, on the compiled machine line.
 
 Mapping note: the `EAsync` do-block over the `eio` IO lifts is replaced by a compiled machine
@@ -916,70 +997,15 @@ private async def inlineBodyCursorNextMachine (u : Unit)
                       (LeanIn.Task.Async.ofIO cursor.index.get))
                   match cursor.pieces[index]? with
                   | some piece =>
-                      let piece' : InlinePiece := piece
-                      let reset' : Bool :=
-                        await (LeanIn.Async.awaitOp push
-                          (LeanIn.Task.Async.ofIO cursor.reset.get))
-                      match reset' with
-                      | Bool.true =>
-                          let _finished : Unit :=
-                            await (LeanIn.Async.awaitOp push
-                              (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
-                          let _failed : Unit :=
-                            await (LeanIn.Async.awaitOp push
-                              (LeanIn.Task.Async.ofIO (cursor.failure.set (some resetDetail))))
-                          return (.error resetDetail)
-                      | Bool.false =>
-                          let expected : Nat :=
-                            await (LeanIn.Async.awaitOp push
-                              (LeanIn.Task.Async.ofIO cursor.expectedOffset.get))
-                          match piece'.offset == expected with
-                          | Bool.false =>
-                              let detail : String :=
-                                s!"the request body chunk at offset {piece'.offset} does not continue the previous chunk at {expected}"
-                              let _failed : Unit :=
-                                await (LeanIn.Async.awaitOp push
-                                  (LeanIn.Task.Async.ofIO (cursor.failure.set (some detail))))
-                              return (.error detail)
-                          | Bool.true =>
-                              let _advanced : Unit :=
-                                await (LeanIn.Async.awaitOp push
-                                  (LeanIn.Task.Async.ofIO
-                                    (cursor.expectedOffset.set
-                                      (expected + piece'.bytes.size))))
-                              let _indexed : Unit :=
-                                await (LeanIn.Async.awaitOp push
-                                  (LeanIn.Task.Async.ofIO (cursor.index.set (index + 1))))
-                              match piece'.endStream with
-                              | Bool.true =>
-                                  let _finished : Unit :=
-                                    await (LeanIn.Async.awaitOp push
-                                      (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
-                                  return (.piece piece'.offset piece'.bytes piece'.endStream)
-                              | Bool.false =>
-                                  return (.piece piece'.offset piece'.bytes piece'.endStream)
+                      let read : H2BodyRead :=
+                        await (inlineBodyCursorPieceMachine.run () push cursor index piece)
+                      return read
                   | none =>
                       match cursor.trailersOption with
                       | some trailers =>
-                          let trailers' : Array Http.Header := trailers
-                          let reset' : Bool :=
-                            await (LeanIn.Async.awaitOp push
-                              (LeanIn.Task.Async.ofIO cursor.reset.get))
-                          match reset' with
-                          | Bool.true =>
-                              let _finished : Unit :=
-                                await (LeanIn.Async.awaitOp push
-                                  (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
-                              let _failed : Unit :=
-                                await (LeanIn.Async.awaitOp push
-                                  (LeanIn.Task.Async.ofIO
-                                    (cursor.failure.set (some resetDetail))))
-                              return (.error resetDetail)
-                          | Bool.false =>
-                              let _finished : Unit :=
-                                await (LeanIn.Async.awaitOp push
-                                  (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
-                              return (.trailers trailers')
+                          let read : H2BodyRead :=
+                            await (inlineBodyCursorTrailersMachine.run () push cursor trailers)
+                          return read
                       | none =>
                           let detail : String :=
                             "the request body ended before the request side closed"

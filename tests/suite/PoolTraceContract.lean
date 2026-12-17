@@ -177,7 +177,7 @@ def recordFailureRow (e : CheckExecutor) : IO TracePair.Trace := do
 /-! ## The frozen reference traces (recorded from the base bytes) -/
 
 /-- The frozen reference-CPS trace of the value-returning pooled call, recorded from the
-isolated base bytes at `41e4807` with the same fixture bytes. The event forms are tagged
+isolated base bytes with the same fixture bytes. The event forms are tagged
 `.reference`; the paired projection is the recorded crossing order. -/
 def valueReferenceTrace : TracePair.Trace :=
   { surface := valueSurface
@@ -199,7 +199,7 @@ def valueReferenceTrace : TracePair.Trace :=
         outcome := "response:200" } ] }
 
 /-- The frozen reference-CPS trace of the raw-error pooled call, recorded from the isolated
-base bytes at `41e4807` with the same fixture bytes. -/
+base bytes with the same fixture bytes. -/
 def failureReferenceTrace : TracePair.Trace :=
   { surface := failureSurface
     events := [

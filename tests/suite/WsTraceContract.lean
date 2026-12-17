@@ -209,7 +209,7 @@ def recordSocketReadRow (e : CheckExecutor) : IO TracePair.Trace := do
 /-! ## The frozen reference trace (recorded from the base bytes) -/
 
 /-- The frozen reference-CPS trace of the socket-read row, recorded from the isolated base
-bytes at `41e4807` with the same fixture bytes. The event forms are tagged `.reference`; the
+bytes with the same fixture bytes. The event forms are tagged `.reference`; the
 paired projection is the recorded crossing order. -/
 def socketReadReferenceTrace : TracePair.Trace :=
   { surface := wsSurface

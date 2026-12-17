@@ -203,7 +203,7 @@ def recordSendAdmissionRow (e : CheckExecutor) (peerPort : Nat) : IO TracePair.T
 /-! ## The frozen reference trace (recorded from the base bytes) -/
 
 /-- The frozen reference-CPS trace of the send-admission row, recorded from the isolated base
-bytes at `488b0b0` with the same fixture bytes. The event forms are tagged `.reference`; the
+bytes with the same fixture bytes. The event forms are tagged `.reference`; the
 paired projection is the recorded crossing order. -/
 def sendAdmissionReferenceTrace : TracePair.Trace :=
   { surface := sendSurface
