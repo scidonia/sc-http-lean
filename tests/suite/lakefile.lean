@@ -144,3 +144,13 @@ lean_exe «http-spawnshelltrace-contract» where
   root := `SpawnShellTraceContract
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The focused HTTP/2 response-pump real-execution trace contract: the gated lookahead pull, the
+reset during a gated pull with a sibling response barrier, the source failure on the
+connection-level path, and the head-only policy produce live crossing traces at the wire, source
+callback, handler and failure-callback boundaries, paired by the M1 shape oracle against the
+frozen base-execution reference traces, with a constructed divergent control rejected. -/
+lean_exe «http-pumptrace-contract» where
+  root := `PumpTraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

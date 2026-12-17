@@ -640,10 +640,10 @@ private def sendEventPinned (pc : LeanIn.Runtime.PinnedConn)
 /-- The connection's reader: one pinned child on the owner lane that parks on the connection's
 receive and forwards each chunk to the event channel. It stops when the connection ends or the
 event channel closes.
-Kept in CPS spawn form: the producer child is a `Pinned.spawn` on the owner lane, the same
-precedent the outbound HTTP/2 dispatcher's `readChild` keeps. Flip when LeanIn #205 lands
-spawn-shell composition so a spawned producer is a machine child with join and withdrawal
-semantics. -/
+The reader stays a `Pinned.spawn` owner-lane producer: its receive is the pinned-only
+`PinnedConn.recv`, the only machine-awaitable pinned receive in LeanIn v0.21.0 is
+`PinnedConn.recvWith?`, which requires a `Clock` and is tracked as #119 for controlled pinned
+receive, and no public `Pinned → Task.Async` bridge exists. -/
 private partial def readerLoop (pc : LeanIn.Runtime.PinnedConn)
     (events : LeanIn.Task.Sync.Channel ServerEvent) : LeanIn.Runtime.Pinned Unit := do
   let read : Except IO.Error (Option ByteArray) ←
@@ -1059,116 +1059,182 @@ private def sendResponseEvent (_streamId : UInt32) (events : LeanIn.Task.Sync.Ch
 /-- Pull a response body source on the route's blocking pool and send its pieces to the owner
 lane with one-piece lookahead so the final chunk carries the last flag. The held piece is `none`
 before the first pull. A reset stops the pull before another piece is requested.
-Kept in CPS spawn form: the body pull is a `spawnBlockingE` shell over the route's blocking pool
-with its lookahead, reset and failure boundaries; flip when LeanIn #205 lands bracket/finalizer
-semantics over blocking-pool jobs. -/
-private partial def pumpBody (streamId : UInt32)
-    (events : LeanIn.Task.Sync.Channel ServerEvent) (reset : IO.Ref Bool)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (reader : Http.BodyReader) (held : Option ByteArray)
-    (stage? : Option StageConnection) (ticket : Nat) : LeanIn.Task.Async Unit := do
-  if ← LeanIn.Task.Async.ofIO reset.get then
-    pure ()
-  else do
-    stageBumpAsync stage? ticket stageIndexSpawnCrossings
-    let pulled ← LeanIn.Runtime.spawnBlockingE pool hooks reader.next
-    if ← LeanIn.Task.Async.ofIO reset.get then
-      pure ()
-    else
-      match pulled with
-      | .error error => do
-          let _ ← sendResponseEvent streamId events reset
-            (.responseFailed streamId (toString error) true) stage? ticket
-          pure ()
-      | .ok (.error detail) => do
-          let _ ← sendResponseEvent streamId events reset
-            (.responseFailed streamId detail true) stage? ticket
-          pure ()
-      | .ok .end =>
-          match held with
-          | some piece => do
-              let _ ← sendResponseEvent streamId events reset
-                (.responseChunk streamId piece true) stage? ticket
-              pure ()
-          | none => do
-              let _ ← sendResponseEvent streamId events reset
-                (.responseChunk streamId ByteArray.empty true) stage? ticket
-              pure ()
-      | .ok (.piece piece) =>
-          match held with
-          | none => pumpBody streamId events reset pool hooks reader (some piece) stage? ticket
-          | some previous => do
-              let sent ← sendResponseEvent streamId events reset
-                (.responseChunk streamId previous false) stage? ticket
-              match sent with
-              | Bool.true =>
-                  pumpBody streamId events reset pool hooks reader (some piece) stage? ticket
-              | Bool.false => pure ()
+Mapping note: the body pull is the compiled `pumpBodyMachine`; its blocking-pool pull and event
+sends are awaited through `LeanIn.Async.awaitOp` on the route's shared push, preserving the
+one-piece lookahead, the reset checks before and after each pull, and the source-error and
+pool-error failure events. -/
+private async def pumpBodyMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (streamId : UInt32) (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (reset : IO.Ref Bool) (pool : LeanIn.Runtime.BlockingPool)
+    (hooks : LeanIn.Runtime.Hooks) (reader : Http.BodyReader)
+    (held : Option ByteArray) (stage? : Option StageConnection) (ticket : Nat) : Unit := do
+  let _unused := u
+  let wasReset : Bool :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO reset.get))
+  match wasReset with
+  | Bool.true => return ()
+  | Bool.false =>
+      let _bumped : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (stageBumpAsync stage? ticket stageIndexSpawnCrossings))
+      let pulled : Except IO.Error Http.BodyRead :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Runtime.spawnBlockingE pool hooks reader.next))
+      let afterReset : Bool :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO reset.get))
+      match afterReset with
+      | Bool.true => return ()
+      | Bool.false =>
+          match pulled with
+          | .error error =>
+              let _sent : Bool :=
+                await (LeanIn.Async.awaitOp push
+                  (sendResponseEvent streamId events reset
+                    (.responseFailed streamId (toString error) true) stage? ticket))
+              return ()
+          | .ok (.error detail) =>
+              let _sent : Bool :=
+                await (LeanIn.Async.awaitOp push
+                  (sendResponseEvent streamId events reset
+                    (.responseFailed streamId detail true) stage? ticket))
+              return ()
+          | .ok .end =>
+              match held with
+              | some piece =>
+                  let _sent : Bool :=
+                    await (LeanIn.Async.awaitOp push
+                      (sendResponseEvent streamId events reset
+                        (.responseChunk streamId piece true) stage? ticket))
+                  return ()
+              | none =>
+                  let _sent : Bool :=
+                    await (LeanIn.Async.awaitOp push
+                      (sendResponseEvent streamId events reset
+                        (.responseChunk streamId ByteArray.empty true) stage? ticket))
+                  return ()
+          | .ok (.piece piece) =>
+              match held with
+              | none =>
+                  let held := some piece
+                  recurse
+              | some previous =>
+                  let sent : Bool :=
+                    await (LeanIn.Async.awaitOp push
+                      (sendResponseEvent streamId events reset
+                        (.responseChunk streamId previous false) stage? ticket))
+                  match sent with
+                  | Bool.true =>
+                      let held := some piece
+                      recurse
+                  | Bool.false => return ()
 
 /-- Send a handler's response to the owner lane: the response head, then the body source's
 pieces pulled on the route's blocking pool. A request method HEAD or a bodyless status sends the
 head with `END_STREAM` and never opens the source.
-Kept in CPS spawn form together with `pumpBody`: the response delivery opens the body source and
-pumps its pieces through `spawnBlockingE` shells over the route's blocking pool; flip when LeanIn
-#205 lands bracket/finalizer semantics over blocking-pool jobs. -/
-private def deliverResponse (streamId : UInt32) (method : Http.Method)
+Mapping note: response delivery is the compiled `deliverResponseMachine`, which opens the body
+source and pumps its pieces through `pumpBodyMachine`; both blocking-pool awaits go through
+`LeanIn.Async.awaitOp` on the route's shared push, preserving the status refusals, the head-only
+paths and the reset suppression around the source open. -/
+private async def deliverResponseMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (streamId : UInt32) (method : Http.Method)
     (response : Http.Server.Response) (events : LeanIn.Task.Sync.Channel ServerEvent)
     (reset : IO.Ref Bool) (pool : LeanIn.Runtime.BlockingPool)
-    (hooks : LeanIn.Runtime.Hooks)
-    (stage? : Option StageConnection) (ticket : Nat) : LeanIn.Task.Async Unit := do
-  if ← LeanIn.Task.Async.ofIO reset.get then
-    pure ()
-  else if response.status.code < 100 || response.status.code > 999 then do
-    let _ ← sendResponseEvent streamId events reset
-      (.responseFailed streamId
-        s!"the response status {response.status.code} is outside 100 through 999"
-        false) stage? ticket
-    pure ()
-  else if response.status.isInformational then do
-    let _ ← sendResponseEvent streamId events reset
-      (.responseFailed streamId
-        s!"the response status {response.status.code} is informational; this route writes one final response"
-        false) stage? ticket
-    pure ()
-  else do
-    let headOnly :=
-      method == .head || response.status.isNoBody || response.status.code == 205
-    match response.body with
-    | none => do
-        let _ ← sendResponseEvent streamId events reset
-          (.responseHead streamId response.status response.headers true) stage? ticket
-        pure ()
-    | some source =>
-        if headOnly then do
-          let _ ← sendResponseEvent streamId events reset
-            (.responseHead streamId response.status response.headers true) stage? ticket
-          pure ()
-        else do
-          let sent ← sendResponseEvent streamId events reset
-            (.responseHead streamId response.status response.headers false) stage? ticket
-          if sent then do
-            stageBumpAsync stage? ticket stageIndexSpawnCrossings
-            let opened ← LeanIn.Runtime.spawnBlockingE pool hooks source.openReader
-            if ← LeanIn.Task.Async.ofIO reset.get then
-              pure ()
-            else
-              match opened with
-              | .error error => do
-                  let _ ← sendResponseEvent streamId events reset
-                    (.responseFailed streamId (toString error) true) stage? ticket
-                  pure ()
-              | .ok reader =>
-                  pumpBody streamId events reset pool hooks reader none stage? ticket
-          else pure ()
+    (hooks : LeanIn.Runtime.Hooks) (stage? : Option StageConnection) (ticket : Nat) :
+    Unit := do
+  let _unused := u
+  let wasReset : Bool :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO reset.get))
+  match wasReset with
+  | Bool.true => return ()
+  | Bool.false =>
+      let outside : Bool :=
+        response.status.code < 100 || response.status.code > 999
+      match outside with
+      | Bool.true =>
+          let _sent : Bool :=
+            await (LeanIn.Async.awaitOp push
+              (sendResponseEvent streamId events reset
+                (.responseFailed streamId
+                  s!"the response status {response.status.code} is outside 100 through 999"
+                  false) stage? ticket))
+          return ()
+      | Bool.false =>
+          match response.status.isInformational with
+          | Bool.true =>
+              let _sent : Bool :=
+                await (LeanIn.Async.awaitOp push
+                  (sendResponseEvent streamId events reset
+                    (.responseFailed streamId
+                      s!"the response status {response.status.code} is informational; this route writes one final response"
+                      false) stage? ticket))
+              return ()
+          | Bool.false =>
+              let headOnly :=
+                method == .head || response.status.isNoBody || response.status.code == 205
+              match response.body with
+              | none =>
+                  let _sent : Bool :=
+                    await (LeanIn.Async.awaitOp push
+                      (sendResponseEvent streamId events reset
+                        (.responseHead streamId response.status response.headers true)
+                        stage? ticket))
+                  return ()
+              | some source0 =>
+                  let source : Http.BodySource := source0
+                  match headOnly with
+                  | Bool.true =>
+                      let _sent : Bool :=
+                        await (LeanIn.Async.awaitOp push
+                          (sendResponseEvent streamId events reset
+                            (.responseHead streamId response.status response.headers true)
+                            stage? ticket))
+                      return ()
+                  | Bool.false =>
+                      let sent : Bool :=
+                        await (LeanIn.Async.awaitOp push
+                          (sendResponseEvent streamId events reset
+                            (.responseHead streamId response.status response.headers false)
+                            stage? ticket))
+                      match sent with
+                      | Bool.true =>
+                          let _bumped : Unit :=
+                            await (LeanIn.Async.awaitOp push
+                              (stageBumpAsync stage? ticket stageIndexSpawnCrossings))
+                          let opened : Except IO.Error Http.BodyReader :=
+                            await (LeanIn.Async.awaitOp push
+                              (LeanIn.Runtime.spawnBlockingE pool hooks source.openReader))
+                          let afterReset : Bool :=
+                            await (LeanIn.Async.awaitOp push
+                              (LeanIn.Task.Async.ofIO reset.get))
+                          match afterReset with
+                          | Bool.true => return ()
+                          | Bool.false =>
+                              match opened with
+                              | .error error =>
+                                  let _sent : Bool :=
+                                    await (LeanIn.Async.awaitOp push
+                                      (sendResponseEvent streamId events reset
+                                        (.responseFailed streamId (toString error) true)
+                                        stage? ticket))
+                                  return ()
+                              | .ok reader =>
+                                  let _pumped : Unit :=
+                                    await (pumpBodyMachine.run () push streamId events reset
+                                      pool hooks reader none stage? ticket)
+                                  return ()
+                      | Bool.false => return ()
 
 /-- Run one stream's handler work item: call the handler with its request head and body cursor,
 then deliver its response to the owner lane. A handler failure before any response byte is
 reported as a stream-local response failure for the owner to reset that stream; a reset
 suppresses the response.
-Mapping note: this handler-run bridge is already the `EAsync` monad composed in the stream
-worker's `Task.Async` do-block, not a hand-written CPS step constructor; it stays the monadic
-composition on the shared executor. -/
+Mapping note: this handler-run bridge is the `EAsync` monad composed in the stream worker's task,
+not a hand-written CPS step constructor; it calls the compiled `deliverResponseMachine` for the
+response and re-raises a machine error so the work item keeps its `Task.Async Unit` shape. -/
 private def runHandlerWork {Context : Type} (streamId : UInt32)
+    (push : LeanIn.Task.Item → BaseIO Unit)
     (head : Http.H2.Server.RequestHead) (context : Context)
     (handler : H2Handler Context) (body : H2BodyReader)
     (events : LeanIn.Task.Sync.Channel ServerEvent) (reset : IO.Ref Bool)
@@ -1192,7 +1258,12 @@ private def runHandlerWork {Context : Type} (streamId : UInt32)
             (.responseFailed streamId (toString error) false) stage? ticket
           pure ()
       | .ok response =>
-          deliverResponse streamId head.method response events reset pool hooks stage? ticket
+          let delivered : Except IO.Error Unit ←
+            deliverResponseMachine () push streamId head.method response events reset pool
+              hooks stage? ticket
+          match delivered with
+          | .ok () => pure ()
+          | .error error => LeanIn.Task.Async.ofIO (throw error)
 
 /-- Consume every buffered message of a mailbox that is already closed. -/
 private partial def drainClosedMailbox (mailbox : LeanIn.Task.Sync.Channel StreamMessage)
@@ -1233,27 +1304,49 @@ private partial def drainAfterWork (streamId : UInt32)
 
 /-- One stream's single receiving computation: receive the mailbox's work item, run it through
 the dispatch seam's `MailboxJob` class, then keep consuming later request messages until the
-stream closes. A work item queued behind a reset is not started; the mailbox is drained instead. -/
-private partial def streamWorker (streamId : UInt32)
-    (mailbox : LeanIn.Task.Sync.Channel StreamMessage)
+stream closes. A work item queued behind a reset is not started; the mailbox is drained instead.
+Mapping note: the receiver is the compiled `streamWorkerMachine`; its mailbox receive, reset
+read, work-item run and drains are awaited through `LeanIn.Async.awaitOp` on the route's shared
+push, and `recurse` keeps the single receiver looping until the mailbox closes. -/
+private async def streamWorkerMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (streamId : UInt32) (mailbox : LeanIn.Task.Sync.Channel StreamMessage)
     (reset : IO.Ref Bool) (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (stage? : Option StageConnection) (ticket : Nat) :
-    LeanIn.Task.Async Unit := do
-  stageBumpAsync stage? ticket stageIndexChannelCrossings
-  match ← LeanIn.Task.Sync.Channel.recv mailbox with
-  | .value (.work item) =>
-      if ← LeanIn.Task.Async.ofIO reset.get then
-        drainClosedMailbox mailbox stage? ticket
-      else do
-        let _ ← Dispatch.MailboxJob.run item
-        drainAfterWork streamId mailbox reset events stage? ticket
+    (stage? : Option StageConnection) (ticket : Nat) : Unit := do
+  let _unused := u
+  let _bumped : Unit :=
+    await (LeanIn.Async.awaitOp push
+      (stageBumpAsync stage? ticket stageIndexChannelCrossings))
+  let received : LeanIn.Task.Sync.RecvResult StreamMessage :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Sync.Channel.recv mailbox))
+  match received with
+  | .value (.work item0) =>
+      let job : H2WorkItem := item0
+      let wasReset : Bool :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO reset.get))
+      match wasReset with
+      | Bool.true =>
+          let _drained : Unit :=
+            await (LeanIn.Async.awaitOp push (drainClosedMailbox mailbox stage? ticket))
+          return ()
+      | Bool.false =>
+          let _ran : Unit :=
+            await (LeanIn.Async.awaitOp push (Dispatch.MailboxJob.run job))
+          let _drained : Unit :=
+            await (LeanIn.Async.awaitOp push
+              (drainAfterWork streamId mailbox reset events stage? ticket))
+          return ()
   | .value _ =>
-      if ← LeanIn.Task.Async.ofIO reset.get then
-        drainClosedMailbox mailbox stage? ticket
-      else
-        streamWorker streamId mailbox reset events stage? ticket
-  | .closed => pure ()
-  | .empty => pure ()
+      let wasReset : Bool :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO reset.get))
+      match wasReset with
+      | Bool.true =>
+          let _drained : Unit :=
+            await (LeanIn.Async.awaitOp push (drainClosedMailbox mailbox stage? ticket))
+          return ()
+      | Bool.false => recurse
+  | .closed => return ()
+  | .empty => return ()
 
 /-! ## Owner-side stream bookkeeping -/
 
@@ -1265,9 +1358,9 @@ private def findRuntime (streamsRef : IO.Ref (Array StreamRuntime)) (streamId : 
 
 /-- Create one request stream's mailbox, body cursor and work item, offer the work item through
 the mailbox with `trySend` only, and spawn the single worker that receives from it.
-Kept in CPS spawn form: the per-stream worker is the `spawnShared` shell on the route's shared
-executor; flip when LeanIn #205 lands spawn-shell composition so the worker is a machine child
-with join and withdrawal semantics. -/
+Mapping note: the per-stream receiver is the compiled `streamWorkerMachine`, started on the
+route's shared executor through `spawnShared`; its returned task handle keeps the ordinary join
+and withdrawal surface and is discarded as before. -/
 private def openStreamIO {Context : Type} {cap : Nat}
     (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
     (hooks : LeanIn.Runtime.Hooks) (context : Context) (handler : H2Handler Context)
@@ -1298,7 +1391,7 @@ private def openStreamIO {Context : Type} {cap : Nat}
       initialEndStream := endStream, expectedOffset := expectedOffset, finished := finished
       failure := failure, push := push, stage? := stage?, stageTicket := ticket }
   let body : H2BodyReader := { next := cursor.next }
-  let work := runHandlerWork streamId head context handler body events reset pool hooks stage? ticket
+  let work := runHandlerWork streamId push head context handler body events reset pool hooks stage? ticket
   let item : H2WorkItem := { streamId := streamId, head := head, run := work }
   -- The work item starts in the owner's pending queue; the next delivery opportunity for this
   -- stream or the end of the current complete-frame batch offers it with `trySend`. A reset
@@ -1309,8 +1402,8 @@ private def openStreamIO {Context : Type} {cap : Nat}
     { streamId := streamId, mailbox := mailbox, reset := reset, pending := pending,
       stageTicket := ticket }
   streamsRef.modify fun streams => streams.push runtime
-  let worker := streamWorker streamId mailbox reset events stage? ticket
-  let _ ← LeanIn.Runtime.spawnShared executor worker
+  let _ ← LeanIn.Runtime.spawnShared executor
+    (streamWorkerMachine () push streamId mailbox reset events stage? ticket)
   stageBump stage? ticket stageIndexSpawnCrossings
   stageRecord stage? ticket stageIndexStreamOpen
   pure ()
@@ -2278,8 +2371,9 @@ private def serveConnection {cap : Nat} {Context : Type}
   let streamsRef ← ownerIO pc (IO.mkRef (#[] : Array StreamRuntime))
   let inlineRef ← ownerIO pc (IO.mkRef ({} : InlineState))
   let deferred ← ownerIO pc (IO.mkRef (#[] : Array (UInt32 × String)))
-  -- Kept in CPS spawn form: the reader child is the owner-lane producer spawn, the outbound
-  -- HTTP/2 dispatcher's readChild precedent. Flip when LeanIn #205 lands spawn-shell composition.
+  -- The reader stays a `Pinned.spawn` owner-lane producer: `PinnedConn.recv` is pinned-only, the
+  -- machine-awaitable `PinnedConn.recvWith?` requires a `Clock` and is tracked as #119, and no
+  -- public `Pinned → Task.Async` bridge exists.
   let _ ← LeanIn.Runtime.Pinned.spawn (readerLoop pc events)
   match ← readHandshake pc events stage? options.serverSettings ByteArray.empty with
   | .error error =>
