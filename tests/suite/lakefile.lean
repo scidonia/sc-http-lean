@@ -134,3 +134,13 @@ lean_exe «http-pool-stream-check» where
   root := `PoolStreamCheck
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The focused Exchange spawn-shell real-execution trace contract: the gated send admission, the
+source refusal, the before-body caller stop with its late resolution, and the caller stop during
+an in-flight sending step produce live crossing traces at the source callbacks, caller-stop
+controls and public exchange outcomes, paired by the M1 shape oracle against the frozen
+base-execution reference traces, with a constructed divergent control rejected. -/
+lean_exe «http-spawnshelltrace-contract» where
+  root := `SpawnShellTraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
