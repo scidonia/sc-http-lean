@@ -70,6 +70,16 @@ pins move `v0.18.0` (`1fabec3`) to `v0.20.0` (`b9ec88b`).
   records the factorial and a same-session paired pre-fix vs fix h2-serve-4 measurement in
   docs/PERFORMANCE.md, matching or beating the CPS-retention baseline at workers=4 with at least 10
   consecutive clean runs. It follows W11 and W12 (shared H2/Server/bench/docs paths).
+- The WebSocket bench arm (W15, issue #125): WebSocket server-side is structurally on the pinned
+  fast path (`serveUpgrade` runs the handover continuation inside the pinned connection body on the
+  accepted `PinnedConn`'s owner lane; no mailbox or shared push), and the client runs through
+  `TransportLeanin.openStream` / `Stream.takeover?`. But no WebSocket throughput has ever been
+  measured here (the matrix covers h1/h2 serving and the outbound dispatcher only). W15 adds the
+  arm(s): upgrade + echo round-trip latency, small-message throughput at NATS-like sizes, the
+  `WebSocketLeanin.Socket` / `BufReader` path consumers use, and pinned vs unpinned client
+  transport; records the rows in docs/PERFORMANCE.md with construction, load, and re-measure
+  cadence, behind a shape-only bench contract. Follows W12 and W14 (shared bench/docs/AGENTS
+  paths).
 - What stays blocked, unchanged: #15 and #14 (their blocker is Lean core `Std.Async`, unfiled
   upstream — leanin 0.20.0 does not touch it) and #70 (provisioning decision, ours).
 
@@ -954,7 +964,31 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "bench shape contracts and the full check gate green; #124 closes with the merge",
         "if profiling shows the residual is in LeanIn's route/await rather than our conversion: anchors/repro posted on #123 and sent to the leanin conductor"
       ],
-      "commit": "bench: bisect the paired h2-serve-4 regression"
+      "commit": "http-server-leanin: fold the h2 connection event loop into one compiled machine"
+    },
+    {
+      "id": "W15",
+      "title": "WebSocket bench arm: echo and small-message throughput over the pinned upgrade route",
+      "outcome": "WebSocket throughput is measured and recorded (issue #125): the serving bench gains a WebSocket arm (or arms) over serveUpgrade with WebSocketLeanin.connect on a pinned transport, covering upgrade + echo round-trip latency (p50/p99), small-message throughput at NATS-like sizes, the Socket view/BufReader path consumers use, and pinned vs unpinned client transport; docs/PERFORMANCE.md records the rows with construction, host load, and re-measure cadence, and a bench shape contract pins the arm output shape (values never asserted).",
+      "dependsOn": [
+        "W12",
+        "W14"
+      ],
+      "ownedPaths": [
+        "bench",
+        "docs/PERFORMANCE.md",
+        "AGENTS.md",
+        "packages/websocket-leanin/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the WebSocket bench arm(s) and their shape contract run green in the bench gate",
+        "docs/PERFORMANCE.md records the WebSocket rows with construction, load, and limits (load-generator ceiling control included)",
+        "if the pinned upgrade route shows the same per-event cost pattern as #123 it is recorded as evidence for #124/#123 rather than worked around",
+        "full check gate green; #125 closes with the merge"
+      ],
+      "commit": "bench: add the WebSocket echo and throughput arms"
     }
   ]
 }
@@ -997,7 +1031,21 @@ throws, and no machine-awaitable plain pinned receive. Eight of the eleven shell
 Exchange `wakeOn`, `startStopWatcher`, `spawnSendStep`); three stayed on the keep-list with
 accurate notes and their blockers: H2 `readerLoop` + `serveConnection` (awaitable plain pinned
 receive, leanin#224, and #119) and Exchange `settleAsData` (item guard over raw throws,
-leanin#223). #117 stays open for those three sites.
+  leanin#223). #117 stays open for those three sites.
+- **W10 — Paired h2-serve-4 measurement (Standard).** #120: the v0.20.0/v0.21.0 pair in one
+  same-session, alternating, load-recorded setup; replaces the confounded cross-run rows. Landed
+  `7d21fb4`.
+- **W11 — PinnedConn cancelable receive adoption (Standard).** #119: adopt `recvWith?` at the
+  remaining pinned-connection read sites.
+- **W12 — h1 cycle decomposition rider (Standard).** #96: response-encode isolated, warm
+  full-cycle, allocation counts, recorded in docs/PERFORMANCE.md.
+- **W13 — LaneHandoff adoption (Standard).** #121: SPSC/MPSC crossings for the dispatch and
+  outbound mailboxes, gated on the leanin v0.22.0 tag and #229.
+- **W14 — Long-lived event-loop machine (Standard).** #124/#123: one compiled PinnedConn-carried
+  machine per connection recursing over events (one route.run per connection), fixing the
+  h2-serve-4 machine-line regression; records the 2x2 factorial attribution and paired measurement.
+- **W15 — WebSocket bench arm (Standard).** #125: echo and small-message throughput over the
+  pinned upgrade route and the Socket view, recorded in docs/PERFORMANCE.md.
 
 The width-one chain W1 → W2 → {W5} → {W3, W4, W6, W7, W8} → W9 is intentional: W1 is forced and
 reshapes the surface W2 migrates; W5 moves the pins and flips the two retained awaits so the
