@@ -11,7 +11,7 @@
   are private-only and not observed.
 
   The reference traces are the paired projections recorded from a real execution of the base
-  (hand-CPS) H1 and Server bytes at `e471845` with the same fixture bytes; the live traces are
+  (hand-CPS) H1 and Server bytes with the same fixture bytes; the live traces are
   recorded from the migrated bytes' execution. `tracePair` must report each live trace paired
   with its frozen reference trace, with `firstDivergence = none`, and a deliberately diverged
   constructed control must still be rejected at its constructed event.
@@ -379,7 +379,7 @@ def recordCaptureRow : IO TracePair.Trace := do
 /-! ## The frozen reference traces (recorded from the base bytes) -/
 
 /-- The frozen reference-CPS trace of the scheduled expiry row, recorded from the isolated
-base bytes at `e471845` with the same fixture bytes. The event forms are tagged `.reference`;
+base bytes with the same fixture bytes. The event forms are tagged `.reference`;
 the paired projection is the recorded crossing order. -/
 def expiryReferenceTrace : TracePair.Trace :=
   { surface := expirySurface
@@ -401,7 +401,7 @@ def expiryReferenceTrace : TracePair.Trace :=
         outcome := "eof" } ] }
 
 /-- The frozen reference-CPS trace of the scheduled bytes row, recorded from the isolated base
-bytes at `e471845` with the same fixture bytes. -/
+bytes with the same fixture bytes. -/
 def bytesReferenceTrace : TracePair.Trace :=
   { surface := bytesSurface
     events := [
@@ -427,7 +427,7 @@ def bytesReferenceTrace : TracePair.Trace :=
         outcome := "response:200:39" } ] }
 
 /-- The frozen reference-CPS trace of the scheduled eof row, recorded from the isolated base
-bytes at `e471845` with the same fixture bytes. -/
+bytes with the same fixture bytes. -/
 def eofReferenceTrace : TracePair.Trace :=
   { surface := eofSurface
     events := [
@@ -448,7 +448,7 @@ def eofReferenceTrace : TracePair.Trace :=
         outcome := "eof" } ] }
 
 /-- The frozen reference-CPS trace of the IO-throw capture surface, recorded from the
-isolated base bytes at `e471845` with the same fixture bytes. -/
+isolated base bytes with the same fixture bytes. -/
 def liftioReferenceTrace : TracePair.Trace :=
   { surface := liftioSurface
     events := [

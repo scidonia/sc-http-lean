@@ -1,5 +1,5 @@
 /-
-  S5 machine-seam contract: the scheduled `recvTimed` branch at the public H1 route over
+  Machine-seam contract: the scheduled `recvTimed` branch at the public H1 route over
   check-owned loopback sockets under a non-swept harness clock, and the `Server.liftIO`
   IO-exception capture at the public buffered server route.
 
@@ -32,9 +32,9 @@
   bytes, the route result stays `.ok ()`, and `onBodyFailure` received exactly the thrown
   `IO.Error`.
 
-  Why: S5 pins the scheduled-branch parity and the IO-exception-to-error-value capture on the
-  migrated bytes. Close-refusal typed texts and the uncaught-VM-raise path are private-only
-  and are not pinned here.
+  Why: this contract pins the scheduled-branch parity and the IO-exception-to-error-value
+  capture on the machine composition. Close-refusal typed texts and the uncaught-VM-raise
+  path are private-only and are not pinned here.
 
   Run from the package directory:
     lake build http-server-leanin-h1-machine-contract &&
