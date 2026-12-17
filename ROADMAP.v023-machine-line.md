@@ -52,6 +52,52 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#steering",
+      "reason": "W1's forced pin bump breaks W2-owned files at compile time: LeanIn v0.20.0 moved Runtime.race and Runtime.awaitPromiseE to Leaf.race/Leaf.awaitPromiseE with a new Hooks parameter (Leaf.lean:423/208), used at Exchange.lean:502/2459, plus the Spawn.spawnCallerLane rename. The full gate cannot go green at the new pin without mechanical compile fixes in W2-owned files, and W2 is serialized behind W1. Declaring Exchange.lean shared between W1 and W2: W1 applies minimal mechanical fixes (namespace moves + Hooks plumbing, no behavior change) with a claim, and W2 re-owns the file during its migration pass.",
+      "changes": [
+        {
+          "item": "W1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Carrier.lean",
+            "bench",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Carrier.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "bench",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    }
+  ],
   "collector": "dag/v023-machine-line",
   "base": "85d0e5effed7c99a1b0bf4981fbd3e4066d8bac4",
   "merge": "merge",
@@ -63,19 +109,26 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
       "id": "DISPATCH-LOOP",
       "name": "outbound dispatcher wake/await composition",
       "owner": "W1",
-      "surface": ["packages/transport-leanin/TransportLeanin/H2/Outbound.lean"]
+      "surface": [
+        "packages/transport-leanin/TransportLeanin/H2/Outbound.lean"
+      ]
     },
     {
       "id": "CPS-SEAMS",
       "name": "EA composition and Fx fixture driver",
       "owner": "W2",
-      "surface": ["packages/transport-leanin/TransportLeanin/Exchange.lean", "packages/websocket-leanin/WebSocketLeanin/Socket.lean"]
+      "surface": [
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Socket.lean"
+      ]
     },
     {
       "id": "DRAIN-ADOPTION",
       "name": "serveDispatched teardown via the episode drain combinator",
       "owner": "W4",
-      "surface": ["packages/http-server-leanin/HttpServerLeanin/Dispatch.lean"]
+      "surface": [
+        "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean"
+      ]
     }
   ],
   "items": [
@@ -95,7 +148,8 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "packages/http-server-leanin/check/contracts/lake-manifest.json",
         "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
         "packages/transport-leanin/TransportLeanin/H2/Carrier.lean",
-        "bench/",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "bench",
         "docs/PERFORMANCE.md",
         "AGENTS.md"
       ],
@@ -114,8 +168,12 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
       "id": "W2",
       "title": "Defunctionalization pass over the CPS seams",
       "outcome": "The 12 non-check source files carrying Task.EAsync run on the machine line under the M1 shape oracle: each migrated surface's tracePair record pairs against its reference-CPS shape, the EA composition and the Fx fixture driver move with them, the purity gate still reports an effect-free Http/ core, and the full check gate plus the complete contract suite stay green on the migrated bytes.",
-      "dependsOn": ["W1"],
-      "consumes": ["DISPATCH-LOOP"],
+      "dependsOn": [
+        "W1"
+      ],
+      "consumes": [
+        "DISPATCH-LOOP"
+      ],
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin.lean",
         "packages/transport-leanin/TransportLeanin/Exchange.lean",
@@ -148,8 +206,13 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
       "id": "W3",
       "title": "Connect ownership and owner affinity on the migrated surfaces",
       "outcome": "A task running on any driven lane can open an outbound h2 connection placed on its own lane (the isOwner preflight relaxed to the keyed composition), the wake push keys to connectPinnedChecked's returned owner index, and the discriminating contract pins owner == k with siblings opening streams over it; #87's owner-affinity client follows on the same surface.",
-      "dependsOn": ["W2"],
-      "consumes": ["DISPATCH-LOOP", "CPS-SEAMS"],
+      "dependsOn": [
+        "W2"
+      ],
+      "consumes": [
+        "DISPATCH-LOOP",
+        "CPS-SEAMS"
+      ],
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
         "packages/transport-leanin/TransportLeanin/H2/Pool.lean",
@@ -177,8 +240,13 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
       "id": "W4",
       "title": "Adopt the episode drain combinator in serveDispatched teardown",
       "outcome": "serveDispatched's teardown runs on the A197 drain combinator composed with A189 handler cancellation: stop accepting, drain or cancel in-flight handlers, close, with typed per-task outcomes distinguishing clean close from failure at every step, and the drain contract pinning the lossless property on the group route.",
-      "dependsOn": ["W2"],
-      "consumes": ["CPS-SEAMS", "DRAIN-ADOPTION"],
+      "dependsOn": [
+        "W2"
+      ],
+      "consumes": [
+        "CPS-SEAMS",
+        "DRAIN-ADOPTION"
+      ],
       "ownedPaths": [
         "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
         "packages/http-server-leanin/HttpServerLeanin/Server.lean",
