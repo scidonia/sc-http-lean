@@ -363,7 +363,7 @@ suite trace contracts, the package seam contracts, and the `websocket-leanin` ch
 
 The root package has no dependencies. The client adapters pin the shared TLS session `sc_tls` at
 `v0.7.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin` and
-`http-server-leanin` pin LeanIn at `v0.20.0` (`b9ec88b`). No tracked source imports a
+`http-server-leanin` pin LeanIn at `v0.21.0` (`65072940b3526cebdc3ae7163676362059f760ce`). No tracked source imports a
 `LeanIn.Net.WebSocket` module; the WebSocket clients and handshake encode through the core
 `Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP carrier,
 runtime, and the server package's compatibility routes, whose package-local driver runs on those

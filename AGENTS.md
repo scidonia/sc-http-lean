@@ -941,7 +941,7 @@ not checks.
 The adapter and server packages pin their native dependencies. The suite and bench require them by
 path, so their manifests inherit the adapters' resolved pins; the nested
 `http-server-leanin/check/contracts` package carries its own LeanIn requirement at the same
-`v0.20.0` tag.
+`v0.21.0` tag.
 
 - `sc_tls` is pinned to the `v0.7.0` release tag (`bc21224`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -971,12 +971,13 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   from the effective trust file or those bundles is refused as `setup` before the handshake, and
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.20.0`
-  release tag (`b9ec88b`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
-  `deadline` (`v0.15.0` re-typed the `ConnectedStream` error channel from `IO.Error` to
-  `Net.Error`); the carrier failure mapping keeps those two reasons distinct in the detail it
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.21.0`
+  release tag (`65072940b3526cebdc3ae7163676362059f760ce`). It carries `cancelled` in
+  `LeanIn.Net.Error`, reported distinctly from `deadline` (`v0.15.0` re-typed the
+  `ConnectedStream` error channel from `IO.Error` to `Net.Error`); the carrier failure mapping
+  keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.20.0` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.21.0` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -1037,6 +1038,25 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   semantics", and "The await story: context-independence and delivery"). The `v0.18.0`
   `race2` adoption noted above is therefore superseded. This note records the upstream
   retirement and the dispatcher's adoption.
+
+  LeanIn `v0.21.0` carries the awaited-pinned-connection waiter-delivery fix (#217): awaited
+  `Io.recv`, `recvOnRegistered`, `send`, `sendAll`, `sendAllWithRefusal`, `shutdown`,
+  `closeWaitWithRefusal` and `recvStall` completions on pinned connections route through the
+  connection route's `ownerPush` rather than shared inject/spawnLocal, keeping resumed
+  continuations on the owner lane across LIFO flush and sibling-carrier delivery
+  (`docs/releases/0.21.0.md`, section "Pinned-connection awaited waiters (#217)"). The server
+  package's HTTP/2 route now runs its two pinned-route event awaits (`recvEvent` and
+  `sendEventPinned` in `HttpServerLeanin/H2.lean`) on the machine line through the
+  connection route's owner-lane machine-await; the interim CPS retention comment and its flip
+  condition are retired, while the #205 spawn-shell keep-list entries remain. The other
+  `v0.21.0` additions are not adopted in this change and remain follow-up scope: machine-form
+  cancelable receive `PinnedConn.recvWith?` (#209), the heterogeneous-awaitable select idiom
+  documentation (#211), the plain-executor carrier snapshot (#212), compiled
+  `finally`/bracket finalization (#205), teardown ordering and refusal remedy with
+  `Runtime.Drain`/`Service.drainWith` remaining the narrow admission/settlement combinators
+  (#208, #197 narrow ownership), the listener abort flake fix (#207), and the lane-handoff
+  common core with SPSC/MPSC handoffs (#214/#215). This note records the upstream fix and the
+  route's adoption.
 
 ### LeanIn 0.10 follow-ups
 
