@@ -2010,7 +2010,7 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
                   setup.publish (.error failureError)
                   exit.publish (.error failureError)
               k () ctx') ctx⟩
-          let _ ← LeanIn.Runtime.spawnCallerLane executor wrapped
+          let _ ← LeanIn.Runtime.Spawn.spawnCallerLane executor wrapped
           let setupOutcome ← LeanIn.Runtime.runOn lp executor (Latch.awaitAsync setup)
           match setupOutcome with
           | .error error =>

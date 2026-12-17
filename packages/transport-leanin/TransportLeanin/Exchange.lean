@@ -499,7 +499,7 @@ private def raceChildren {α : Type} (hooks : LeanIn.Runtime.Hooks) (cancelled :
   let resolutionHandle ← LeanIn.Task.Async.spawn (settleAsData resolution)
   let deadlineHandle ← LeanIn.Task.Async.spawn (settleAsData deadline)
   let (winner, outcome) ←
-    LeanIn.Runtime.race hooks (.ok cancelled) resolutionHandle [deadlineHandle]
+    LeanIn.Runtime.Leaf.race hooks (.ok cancelled) resolutionHandle [deadlineHandle]
   let loser := if winner == 0 then deadlineHandle else resolutionHandle
   let _ ← LeanIn.Task.Async.await loser
   pure (resolutionHandle, deadlineHandle, (winner, outcome))
@@ -2456,7 +2456,7 @@ private def Exchange.readResponseOnly (exchange : Exchange) : EA Unit := do
 adapter's. The pool job resolves it from its own thread, so the carrier parks without blocking. -/
 private def waitAdmission (hooks : LeanIn.Runtime.Hooks)
     (signal : IO.Promise (Except IO.Error Unit)) : EA Unit :=
-  ⟨fun k ctx => (LeanIn.Runtime.awaitPromiseE hooks signal).step
+  ⟨fun k ctx => (LeanIn.Runtime.Leaf.awaitPromiseE hooks signal).step
     (fun result ctx' => k (match result with
       | .ok () => .ok ()
       | .error error => .error (.sendFailed
