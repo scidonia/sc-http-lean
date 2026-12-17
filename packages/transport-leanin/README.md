@@ -42,7 +42,9 @@ route's rendered HTTP/2 protocol-refusal detail while sibling streams on the sam
 lane through the mailbox: an accepted signal retires that stream alone with one `RST_STREAM`
 carrying the CANCEL code (8), its handle's `await` reports `StreamFailure.deadline` or
 `StreamFailure.cancelled`, and siblings complete untouched; signaling an already-settled handle is
-a benign no-op returning `.ok ()`. `Session.openStreamDuplex` returns an opaque `DuplexHandle`
+a benign no-op returning `.ok ()`. A response that arrives before the request's body source has
+finished pulling retires the stream through `StreamHandle.await` with the body gate finished, so
+the body worker stops pulling. `Session.openStreamDuplex` returns an opaque `DuplexHandle`
 whose `read?` delivers response DATA pieces incrementally — one piece per response DATA frame's
 application payload — as the lane observes them off the wire while the request's streamed body
 source keeps pulling under the credit discipline, and whose `await` reports the authoritative
@@ -52,6 +54,38 @@ and response trailers are not represented in `read?`. A request body may be buff
 from a `Request.bodySource` under credit: the off-lane body worker pulls at most one piece beyond
 the octets already written to the wire, and withheld body work resumes on a `WINDOW_UPDATE` or
 SETTINGS credit wake.
+
+The module also exposes the exchange-shaped redirect-following route
+`Outbound.connectRedirecting`, cleartext h2c prior-knowledge like `Outbound.connect` and issued on
+the carrier loop's owning thread inside `Runtime.withCarrierLoop`; it owns every session it opens
+and closes them all before returning the final `Response` or a typed `RedirectFailure` (`stream` or
+`unsupportedLocation`). Each followable redirect's `Location` is resolved as an RFC 3986 reference
+against the request's URL and decided by `Http.Policy.Redirect.decide` against the caller's
+`Http.Policy.Redirect.Limits` (ten redirects by default). A hop whose destination has the same
+origin under the policy's `sameOrigin` rule (scheme and host compared without case, effective
+ports with implicit HTTP 80 and HTTPS 443) opens a new stream on the same session using the
+policy's next request; a cross-origin hop closes the current session, resolves the destination
+authority through `Config.resolver` under the h2 route's `http`-only and 1..65535 port rules,
+opens a new session on the owner lane, and sends the next stream there. Every followed hop sends
+the policy's next request unmodified, so the shared policy removes `Authorization`, `Cookie` and
+`Proxy-Authorization` on a cross-origin hop, removes a caller-supplied `Host` field on every hop
+(the request fields derive `:authority` from the destination URL), removes `Content-Length` and
+`Transfer-Encoding` when the body is dropped, and adjusts method, body and `bodySource` as the
+status prescribes: 301 and 302 replay a `POST` as a bodiless `GET`, 303 becomes a bodiless `GET`
+with `HEAD` kept, and 307 and 308 preserve method, body and source. A redirect that would replay a
+request body source whose pull already delivered body octets is not followed: the redirect
+response is returned as it is and the trace records `RedirectTraceResult.blocked` with the
+resolved destination; a redirect that drops the body is still followed, and the dropped source is
+never reopened. The hop cap's exhaustion returns the last redirect response as-is; a
+non-followable status or a followable response with no `Location` is returned as-is without
+reading `Location`; a present but unrepresentable `Location` reports
+`RedirectFailure.unsupportedLocation` carrying the raw value; and a resolver, scheme, port or
+connect refusal on a cross-origin hop reports `RedirectFailure.stream (.transport …)` with the
+adapter's error class before any second request is sent. The additive `onTrace` callback receives
+`RedirectTrace` events in h/1.1 order: one `attempt` event per hop numbered from one on every hop,
+and a `redirect` event after resolution and decision and before the next hop is sent or the
+terminal return, carrying the raw `Location` and the `RedirectTraceResult` (`resolved`, `blocked`
+or `unsupported`) the route took there.
 
 Beside the stream and duplex handles, `Session.openSubscription` opens one subscription stream from
 any thread and delivers its response DATA application payloads to the caller's `onMessage` callback
@@ -72,7 +106,7 @@ subscription. A peer reset or protocol refusal retires the subscription typed
 `StreamFailure.transport` carrying the route's rendered refusal detail, and connection loss
 retires it typed `StreamFailure.connectionLost`; a caller `cancel` or `deadline` retires only its
 own stream with its typed outcome while siblings complete. The route's
-behavior is pinned by ten contracts under `check/` — the
+behavior is pinned by eleven contracts under `check/` — the
 session contract (`transport-leanin-h2-outbound-session-contract`: an owner-thread connect and
 bodyless stream end to end, an off-owner connect refusal, and a non-owner thread opening a stream
 without the owner driving the loop and awaiting its own response while the owner drives the loop),
@@ -119,7 +153,18 @@ a peer reset carrying INTERNAL_ERROR (2) fails that subscription typed `StreamFa
 with the rendered `ProtocolError.reset 2` detail, connection loss fails both subscriptions typed
 `StreamFailure.connectionLost` matching `Session.close`'s `Error.receiveFailed` detail, and a
 caller cancel retires only its own stream with one `RST_STREAM` carrying the CANCEL code (8) and
-typed `StreamFailure.cancelled`, with siblings completing and the peer validating the wire).
+typed `StreamFailure.cancelled`, with siblings completing and the peer validating the wire), and
+the connect-redirect contract (`transport-leanin-connect-redirect-contract`: a same-origin 302/302/
+200 chain on one accepted connection with the byte-equal final body and the exact trace sequence
+(per-hop attempt numbering restarting at one, each resolved destination bound to the next attempt's
+request URL), hop-cap exhaustion returning the capped 302 as-is, non-followable and missing-`Location`
+responses returned as-is with no redirect event, an unrepresentable `Location` reported typed, a
+cross-origin hop opening a second connection with the first closed before the second opens and the
+resolver record binding host and served array, the origin-rule rows (case-shifted scheme and host
+keep one connection; a differing port opens the next session), same-origin credentials retained and
+cross-origin credentials stripped with `:authority` rebound per hop, the buffered and streamed
+replay matrix including a started source's blocked 307 returned as-is and a body-dropping 302
+followed without reopening the source, and the early-response rows).
 
 ## Requirements
 
@@ -416,6 +461,8 @@ nix develop "path:$PWD" -c bash -c '
 ## Scope
 
 The HTTP/1.1 exchange runs one request per connection. The pinned HTTP/2 session route and the
-outbound dispatcher route above are the HTTP/2 story; HPACK details, gRPC, proxy CONNECT, cookie
-jars, and compression negotiation are out of scope. `Accept-Encoding` is not sent and no decoding
-is performed.
+outbound dispatcher and redirect-following routes above are the HTTP/2 story; the outbound
+dispatcher routes are cleartext h2c only, redirect following does not integrate retry (retry stays
+the `Http.Session` exchange's feature), and HPACK details, gRPC, proxy CONNECT, cookie jars, TLS for
+the outbound h2 routes, and compression negotiation are out of scope. `Accept-Encoding` is not sent
+and no decoding is performed.

@@ -168,10 +168,48 @@
   loss retires it as `StreamFailure.connectionLost`; caller `cancel` and `deadline` keep their
   typed constructors and wire behavior.
 
+  `connectRedirecting` is the redirect-following route over an outbound HTTP/2 session. It is
+  exchange-shaped and owns every session it opens: called on the carrier loop's owning thread
+  inside `LeanIn.Runtime.withCarrierLoop`, it connects an initial session to the supplied address
+  with the same owner-thread precondition as `Outbound.connect`, sends the initial request, and
+  closes every session it opened before returning the final response or a typed `RedirectFailure`.
+  The initial request may carry a streamed `BodySource`, which the route wraps privately so a
+  pull delivering body octets is observed while the wrapper preserves the source's length and
+  order. A followable redirect response's `Location` is resolved as an RFC 3986 reference against
+  the request's URL and decided by `Http.Policy.Redirect.decide` against the caller's `Limits`
+  (ten redirects by default). The policy's `sameOrigin` origin rule (scheme and host compared
+  without case, effective ports with implicit HTTP 80 and HTTPS 443) chooses the session for a
+  followed hop: a same-origin hop opens a new stream on the same session using the policy's next
+  request, while a cross-authority hop resolves the destination authority through
+  `Config.resolver` (with the HTTP/2 route's `http`-only and 1..65535 port rules) and opens a new
+  session to the resolved address on the same owner lane before sending the next stream there.
+  Every followed hop sends the policy's next request unmodified, so the shared policy owns the
+  hop's credential stripping (`Authorization`, `Cookie`, `Proxy-Authorization` on a cross-origin
+  hop), `Host` removal on every hop (the request fields derive `:authority` from the destination
+  URL), framing-field removal when the body is dropped, and the method, body and `bodySource`
+  adjustment the status prescribes: 301 and 302 replay a `POST` as a bodiless `GET`, 303 becomes a
+  bodiless `GET` with `HEAD` kept, and 307 and 308 preserve method, body and source. A redirect
+  that would preserve a request body source whose pull already delivered body octets is not
+  followed: the started source cannot be replayed, so the redirect response is returned as it is
+  and the trace records `RedirectTraceResult.blocked` with the resolved destination. A redirect
+  that drops the body is still followed, and the dropped source is never reopened. The hop cap
+  returns the last redirect response as-is when it is exhausted. A non-followable status
+  or a followable response with no `Location` is returned as-is without reading `Location`, an
+  unrepresentable `Location` reports `RedirectFailure.unsupportedLocation` carrying the raw value,
+  and a resolver, scheme, port or connect refusal on a cross-authority hop reports
+  `RedirectFailure.stream (.transport …)` with the adapter's error class, before any second
+  request is sent on that hop. The additive `onTrace` callback receives `RedirectTrace` events in
+  h/1.1 order: one `attempt` event per hop numbered from one on every hop, and a `redirect` event
+  after resolution and decision and before the next hop is sent or the terminal return, carrying
+  the raw `Location` and the `RedirectTraceResult` the route took there. Each session's close
+  note is diagnostic only: a complete response wins over any close note from the sessions the
+  route closes on its way out.
+
   This module is imported directly (`import TransportLeanin.H2.Outbound`); the package facade does
   not re-export it.
 -/
 import Http.H2
+import Http.Policy.Redirect
 import Http.Value
 import LeanIn.Async
 import LeanIn.Runtime.Basic
@@ -204,6 +242,46 @@ inductive StreamFailure where
   | refused (detail : String)
   deriving Repr, BEq
 
+/-- Why the redirect-following route produced no final response. -/
+inductive RedirectFailure where
+  /-- A hop's stream could not produce a response, carried on the dispatcher's stream-failure
+  channel. Connect, scheme, port and resolver refusals and the owner-thread precondition arrive
+  here as `StreamFailure.transport` carrying the adapter's error class (`Error.connectFailed`,
+  `Error.resolveFailed` or `Error.invalidUrl`), and a local stream refusal arrives as
+  `StreamFailure.refused`. -/
+  | stream (failure : StreamFailure)
+  /-- A followable redirect response's `Location` value is not representable by the shared `Url`
+  model. The raw header value is preserved so the caller can report it. -/
+  | unsupportedLocation (reference : String)
+deriving Repr, BEq
+
+/-- What the redirect route did with the `Location` of a followable redirect response. A
+representable value names the `Url` the route resolved; the decision is the redirect policy's
+outcome for it, except for `blocked`, which reports a resolved destination the route refuses to
+follow after the request body has started. -/
+inductive RedirectTraceResult where
+  /-- The `Location` resolved to `destination`, where the policy decided `decision`. -/
+  | resolved (destination : Url) (decision : Http.Policy.Redirect.Decision)
+  /-- The `Location` is not representable by the shared `Url` model, so no destination exists. -/
+  | unsupported
+  /-- The `Location` resolved to `destination`, but following it would replay a request body
+  whose source has already started. The redirect response is returned as it is, with no further
+  request. -/
+  | blocked (destination : Url)
+
+/-- One step of a redirect-following exchange, reported to the route's `onTrace` callback in the
+order the steps occur. A redirect event exists only for a followable response's `Location`; its
+resolved destination is what the route decided against, while its reported `Location` stays the
+raw value the peer sent. -/
+inductive RedirectTrace where
+  /-- One stream attempt returned `outcome` for `request`. `number` starts at one for each hop's
+  request and restarts for each redirect hop. -/
+  | attempt (request : Request) (number : Nat) (outcome : Except StreamFailure Response)
+  /-- `response` to `request` carried a followable status and the raw `location`, and `result` is
+  what the route did with it. -/
+  | redirect (request : Request) (response : Response) (location : String)
+      (result : RedirectTraceResult)
+
 /-- The text of a thrown `IO.Error`. -/
 private def causeText : IO.Error → String
   | .userError message => message
@@ -214,6 +292,26 @@ private def connectFailureError : LeanIn.Runtime.Io.ConnectFailure → Error
   | .timedOut => .connectFailed "connect: the deadline expired"
   | .failed message => .connectFailed message
   | .local message => .connectFailed s!"connect: {message}"
+
+/-- The text of one carrier network error, without re-classifying it. -/
+private def netMessage : LeanIn.Net.Error → String
+  | .connect message => message
+  | .dns message => message
+  | .deadline => "the carrier deadline expired"
+  | .cancelled => "the carrier operation was cancelled"
+  | .busy => "the carrier is already busy with another operation"
+  | .closed => "the carrier is closed"
+  | .io message => message
+
+/-- A name-resolution or host-connect refusal, classified on the adapter's error channel. A
+resolver refusal stays `resolveFailed`; every other connect or deadline refusal is
+`connectFailed`. -/
+private def netFailure (operation : String) : LeanIn.Net.Error → Error
+  | .dns message => .resolveFailed message
+  | .deadline => .connectFailed s!"{operation}: the deadline expired"
+  | .cancelled => .connectFailed s!"{operation}: {netMessage .cancelled}"
+  | .connect message => .connectFailed message
+  | error => .connectFailed s!"{operation}: {netMessage error}"
 
 /-- The adapter class for one HTTP/2 carrier failure. -/
 private def transportErrorToError : Http.H2.TransportError → Error
@@ -2084,5 +2182,405 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
                   isOwner := isOwner, awaitOnOwner := awaitOnOwnerLatch,
                   awaitWakeOnOwner := awaitWakeOnOwner, closeLane := closeLane }
               pure (.ok (Session.ofImpl sessionImpl))
+
+/-! ## Redirect resolution and route -/
+
+/-- Whether `c` is an ASCII letter. -/
+private def isAsciiLetter (c : Char) : Bool :=
+  let n := c.toNat
+  (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122)
+
+/-- Whether `c` is an ASCII decimal digit. -/
+private def isAsciiDigit (c : Char) : Bool :=
+  let n := c.toNat
+  48 ≤ n && n ≤ 57
+
+/-- A character RFC 3986 §3.1 allows after the first scheme character. -/
+private def isSchemeChar (c : Char) : Bool :=
+  isAsciiLetter c || isAsciiDigit c || c == '+' || c == '-' || c == '.'
+
+/-- Whether `text` is an RFC 3986 scheme: an ASCII letter followed by letters, digits, `+`, `-`
+or `.`. -/
+private def isScheme (text : String) : Bool :=
+  match text.toList with
+  | [] => false
+  | c :: rest => isAsciiLetter c && rest.all isSchemeChar
+
+/-- The scheme a reference begins with, if it begins with one. A reference that carries no `:`
+is not absolute, and the text before the first `:` is what the scheme grammar judges, so `./a`
+does not become a scheme. -/
+private def schemePrefix? (reference : String) : Option String :=
+  match reference.splitOn ":" with
+  | scheme :: _ :: _ => if isScheme scheme then some scheme else none
+  | _ => none
+
+/-- The reference without its fragment: the first `#` and everything after it are dropped. Only
+the literal delimiter is removed, so `%23` stays in the path or query as the encoded octet it
+is. -/
+private def dropFragment (reference : String) : String :=
+  (reference.splitOn "#").headD ""
+
+/-- Split a reference into its path and its query. The query is `some` exactly when the
+reference carries a `?`; a `?` with nothing after it is the present-but-empty query, kept as
+`some ""` so it re-renders as that `?` instead of disappearing. -/
+private def splitPathQuery (reference : String) : String × Option String :=
+  match reference.splitOn "?" with
+  | path :: rest =>
+    match rest with
+    | [] => (path, none)
+    | _ => (path, some (String.intercalate "?" rest))
+  | [] => (reference, none)
+
+/-- The directory a relative reference merges onto: the base path without its last segment, plus
+the `/` that separates the two. -/
+private def baseDirectory (path : String) : String :=
+  String.intercalate "/" ((path.splitOn "/").dropLast) ++ "/"
+
+/-- Remove the last segment from the dot-segment output buffer, with its preceding `/`. -/
+private def withoutLastSegment (output : String) : String :=
+  String.intercalate "/" ((output.splitOn "/").dropLast)
+
+/-- Move the first path segment of `input` — including its leading `/`, if any — out of it. -/
+private def takeSegment (input : String) : String × String :=
+  let leading := input.startsWith "/"
+  let rest := if leading then (input.drop 1).toString else input
+  let lead := if leading then "/" else ""
+  match rest.splitOn "/" with
+  | [] => (lead, "")
+  | segment :: more =>
+    (lead ++ segment,
+      match more with
+      | [] => ""
+      | _ => "/" ++ String.intercalate "/" more)
+
+/-- RFC 3986 §5.2.4 dot-segment removal. Only the three literal segments `.`, `..` and the empty
+segment produced by a repeated `/` are interpreted; a percent escape such as `%2E` is not decoded
+and repeated slashes are not collapsed. The fuel is the input length, which every step reduces,
+so the recursion is bounded without a well-founded measure. -/
+private def removeDotSegments (path : String) : String :=
+  let rec go (input output : String) (fuel : Nat) : String :=
+    match fuel with
+    | 0 => output ++ input
+    | fuel + 1 =>
+      if input.isEmpty then output
+      else if input.startsWith "../" then go (input.drop 3).toString output fuel
+      else if input.startsWith "./" then go (input.drop 2).toString output fuel
+      else if input.startsWith "/./" then go ("/" ++ (input.drop 3).toString) output fuel
+      else if input == "/." then go "/" output fuel
+      else if input.startsWith "/../" then
+        go ("/" ++ (input.drop 4).toString) (withoutLastSegment output) fuel
+      else if input == "/.." then go "/" (withoutLastSegment output) fuel
+      else if input == "." || input == ".." then go "" output fuel
+      else
+        let (segment, rest) := takeSegment input
+        go rest (output ++ segment) fuel
+  go path "" (path.length + 2)
+
+/-- Resolve the `Location` of a followable redirect response against `base`, the URL of the
+request that produced the response, following RFC 3986 §5.2 for the reference forms a `Url` can
+carry. The local rule is the shared session's: the fragment is removed first, an absolute
+reference with a valid scheme parses as itself, a `//authority` reference keeps only the base
+scheme, an empty path keeps the base path and possibly the base query, a query-only reference
+keeps the base path and replaces the query, and a nonempty path is root-relative or merged onto
+the base directory, with dot-segments removed from either nonempty path without
+percent-decoding. A reference the `Url` parser refuses resolves to `none`. -/
+private def resolveLocation (base : Url) (location : String) : Option Url :=
+  let reference := dropFragment location
+  match schemePrefix? reference with
+  | some _ =>
+    match Url.parse? reference with
+    | some parsed => some { parsed with path := removeDotSegments parsed.path }
+    | none => none
+  | none =>
+    if reference.startsWith "//" then
+      match Url.parse? (base.scheme ++ ":" ++ reference) with
+      | some parsed => some { parsed with path := removeDotSegments parsed.path }
+      | none => none
+    else
+      let (rawPath, rawQuery) := splitPathQuery reference
+      if rawPath.isEmpty then
+        match rawQuery with
+        | some query => some { base with query := Query.raw query }
+        | none => some base
+      else
+        let merged :=
+          if rawPath.startsWith "/" then rawPath
+          else baseDirectory base.path ++ rawPath
+        let query :=
+          match rawQuery with
+          | some text => Query.raw text
+          | none => Query.empty
+        some { base with path := removeDotSegments merged, query }
+
+/-- Wrap one caller body source so its pulls record whether any pull delivered body octets. The
+wrapper preserves the source's declared length and opens a fresh observed cursor each time, and
+`started` stays true once any cursor returned a nonempty piece. It buffers and reorders nothing:
+each observation is returned unchanged. The observation is private and adds no public accessor. -/
+private def observedBodySource (source : BodySource) (started : IO.Ref Bool) : BodySource :=
+  { source with
+    openReader := do
+      let reader ← source.openReader
+      pure { next := do
+        let observation ← reader.next
+        match observation with
+        | .piece bytes =>
+            if !bytes.isEmpty then
+              started.set true
+            pure (.piece bytes)
+        | .end => pure .end
+        | .error detail => pure (.error detail) } }
+
+/-- Send one redirect hop as one stream on `session`, reporting the hop's attempt event once its
+outcome is known. The attempt number is one for every hop because each hop is sent once and its
+numbering restarts at one. A stream failure becomes the hop's typed redirect failure. -/
+private def sendRedirectHop (session : Session) (request : Request)
+    (onTrace : RedirectTrace → IO Unit) :
+    IO (Except RedirectFailure Response) := do
+  match ← Session.openStream session request with
+  | .error failure => do
+      onTrace (.attempt request 1 (.error failure))
+      pure (.error (.stream failure))
+  | .ok handle => do
+      match ← StreamHandle.await handle with
+      | .error failure => do
+          onTrace (.attempt request 1 (.error failure))
+          pure (.error (.stream failure))
+      | .ok response => do
+          onTrace (.attempt request 1 (.ok response))
+          pure (.ok response)
+
+/-- The HTTP/2 port of a redirect destination: 80 unless the URL names one, refused when the host
+is empty or the port is outside 1..65535. Mirrors the cleartext h2c carrier route's port rule. -/
+private def redirectPortFor (url : Url) : Except Error UInt16 :=
+  if url.host.isEmpty then
+    .error (.invalidUrl "the URL has no host")
+  else
+    let port := url.port.getD 80
+    if port == 0 || port > 65535 then
+      .error (.invalidUrl s!"port {port} is outside 1..65535")
+    else
+      .ok (UInt16.ofNat port)
+
+/-- Resolve a cross-authority destination's host through `Config.resolver`, racing the lookup
+against the connect budget on the caller's clock. The lookup runs on the caller's carrier loop;
+its refusal is mapped like the other host connects (a resolver refusal stays `resolveFailed`, a
+local runtime refusal is `connectFailed`, and an expired budget is the typed connect deadline). -/
+private def resolveDestinationHost {cap : Nat} (config : Config)
+    (executor : LeanIn.Runtime.Executor cap)
+    (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (controls : Controls) (host : String) (port : UInt16) :
+    IO (Except Error (Array LeanIn.Net.Resolved)) := do
+  match ← connectTimeout config controls with
+  | .error error => pure (.error error)
+  | .ok timeout =>
+      let resolution : LeanIn.Task.Async
+          (Except LeanIn.Net.Error (Array LeanIn.Net.Resolved)) := do
+        match ← config.resolver.resolve host port.toNat with
+        | .ok records => pure (.ok records)
+        | .error (.failed message) => pure (.error (.dns message))
+        | .error (.local message) => pure (.error (.io message))
+      let program : LeanIn.Task.EAsync Error (Array LeanIn.Net.Resolved) := do
+        match ← LeanIn.Task.EAsync.ofAsync
+            (LeanIn.Runtime.withDeadline controls.hooks controls.clock timeout resolution) with
+        | none => throw (.connectFailed "connect: the deadline expired")
+        | some (.ok records) => pure records
+        | some (.error error) => throw (netFailure "connect" error)
+      LeanIn.Runtime.runOn lp executor program
+
+/-- Resolve and connect a cross-authority redirect destination on the owner lane. The scheme
+check refuses any non-`http` destination before resolution or a socket, mirroring the cleartext
+h2c carrier route; the port rule refuses an empty host or an out-of-range port; the resolver's
+addresses are tried in resolver order, and the first session that opens is returned. Every
+refusal is reported as `RedirectFailure.stream (.transport …)`. -/
+private def connectRedirectDestination {cap : Nat} (config : Config)
+    (executor : LeanIn.Runtime.Executor cap)
+    (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (controls : IO Controls) (destination : Url) :
+    IO (Except RedirectFailure Session) := do
+  let scheme := destination.scheme.toLower
+  if scheme != "http" then
+    return .error (.stream (.transport (.connectFailed
+      s!"the pinned HTTP/2 route carries cleartext h2c prior-knowledge over http only, not scheme {destination.scheme}")))
+  match redirectPortFor destination with
+  | .error error => pure (.error (.stream (.transport error)))
+  | .ok port => do
+      let ctrlOutcome : Except IO.Error Controls ←
+        try pure (.ok (← controls))
+        catch error => pure (.error error)
+      match ctrlOutcome with
+      | .error error =>
+          pure (.error (.stream (.transport
+            (.connectFailed s!"preparing the outbound HTTP/2 dispatcher controls: {error}"))))
+      | .ok ctrl => do
+          match ← resolveDestinationHost config executor lp ctrl destination.host port with
+          | .error error => pure (.error (.stream (.transport error)))
+          | .ok records =>
+              if records.isEmpty then
+                pure (.error (.stream (.transport
+                  (.resolveFailed s!"the resolver returned no addresses for {destination.host}"))))
+              else
+                let rec tryAddresses (addresses : List LeanIn.Net.Resolved)
+                    (last : Option Error) : IO (Except RedirectFailure Session) := do
+                  match addresses with
+                  | [] =>
+                      pure (.error (.stream (.transport
+                        (last.getD (.connectFailed
+                          s!"no address of {destination.host} connected")))))
+                  | record :: rest =>
+                      match ← connect config executor lp (pure ctrl) record.address with
+                      | .ok session => pure (.ok session)
+                      | .error error => tryAddresses rest (some error)
+                tryAddresses records.toList none
+
+/-- Drive the redirect chain after one hop has produced `response`. `hops` is the number of
+redirects already followed and `remaining` bounds the recursion structurally from the caller's
+limit. A non-followable status is returned as the response it is without reading `Location`.
+For a followable status with a present `Location`, the value is resolved and passed once to
+`Http.Policy.Redirect.decide`. A `.follow` whose next request still carries a body source after
+`started` observed a pull delivering body octets is blocked: the source cannot be replayed, so
+the redirect response is returned as it is and the trace reports `.blocked` with the resolved
+destination rather than the decision. Otherwise the decision is reported to `onTrace` as
+`.resolved` before the next hop is sent or the terminal response is returned. Only a `.follow`
+sends, using the policy's next request unmodified: a same-origin destination opens a new stream
+on the same session, while a cross-authority destination closes the current session, resolves
+and connects the new authority on the owner lane, opens the next stream on the new session, and
+continues the chain there; every session opened is added to `sessions` so the route closes it
+before returning. A policy `.hopLimit` decision returns the last redirect response as it is. -/
+private partial def followRedirects {cap : Nat}
+    (config : Config) (executor : LeanIn.Runtime.Executor cap)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (controls : IO Controls)
+    (sessions : IO.Ref (List Session))
+    (limits : Http.Policy.Redirect.Limits)
+    (onTrace : RedirectTrace → IO Unit) (started : IO.Ref Bool)
+    (sent : Request) (hops remaining : Nat)
+    (session : Session) (response : Response) :
+    IO (Except RedirectFailure Response) := do
+  if !Http.Policy.Redirect.isFollowable response.status then
+    pure (.ok response)
+  else
+    match response.header? "Location" with
+    | none => pure (.ok response)
+    | some reference =>
+      match resolveLocation sent.url reference with
+      | none => do
+        onTrace (.redirect sent response reference .unsupported)
+        pure (.error (.unsupportedLocation reference))
+      | some destination => do
+        let decision :=
+          Http.Policy.Redirect.decide limits hops sent response.status destination
+        let retainsSource ←
+          match decision with
+          | .follow next =>
+              if next.request.bodySource.isSome then started.get else pure false
+          | .notFollowed _ => pure false
+        if retainsSource then do
+          onTrace (.redirect sent response reference (.blocked destination))
+          pure (.ok response)
+        else do
+          onTrace (.redirect sent response reference (.resolved destination decision))
+          match decision with
+          | .notFollowed _ => pure (.ok response)
+          | .follow next =>
+            match remaining with
+            | 0 => pure (.ok response)
+            | remaining + 1 =>
+              if next.crossOrigin then do
+                let _ ← Session.close session
+                match ← connectRedirectDestination config executor lp controls destination with
+                | .error failure => pure (.error failure)
+                | .ok nextSession => do
+                    sessions.modify fun opened => nextSession :: opened
+                    match ← sendRedirectHop nextSession next.request onTrace with
+                    | .error failure => pure (.error failure)
+                    | .ok nextResponse =>
+                        followRedirects config executor lp controls sessions limits onTrace
+                          started next.request next.followed remaining nextSession nextResponse
+              else do
+                match ← sendRedirectHop session next.request onTrace with
+                | .error failure => pure (.error failure)
+                | .ok nextResponse =>
+                    followRedirects config executor lp controls sessions limits onTrace
+                      started next.request next.followed remaining session nextResponse
+
+/-- Follow a redirect chain over outbound HTTP/2 sessions and return the final response or a
+typed `RedirectFailure`. The route is exchange-shaped and owns every session it opens: called on
+the carrier loop's owning thread inside `LeanIn.Runtime.withCarrierLoop`, it connects an initial
+session to `addr` with the same owner-thread precondition as `Outbound.connect` (a foreign or
+cross-executor call refuses typed as `RedirectFailure.stream (.transport (.connectFailed …))`
+naming the carrier-loop owner-thread precondition), sends the initial `request`, and closes every
+session it opened before returning. A connect refusal is reported as `RedirectFailure.stream
+(.transport error)`, and a stream that produces no response is reported as
+`RedirectFailure.stream failure`. A response is returned as it is without reading `Location` when
+its status is not followable or it carries no `Location`; a followable `Location` is resolved as
+an RFC 3986 reference against the request's URL and passed to `Http.Policy.Redirect.decide` with
+`limits.maxRedirects` (10 by default). The origin rule is `Http.Policy.Redirect.sameOrigin`
+(scheme and host without case, effective ports with implicit HTTP 80 and HTTPS 443): every
+followed same-origin hop opens a new stream on the same session on the same lane discipline as
+`Session.openStream`, using the policy's next request for method, body, credentials and `Host`,
+and a cross-authority hop closes the current session, resolves the destination authority through
+`Config.resolver` with the cleartext h2c route's `http`-only and 1..65535 port rules, connects a
+new session to the resolved address on the owner lane, and sends the next stream there; the hop
+cap counts every followed redirect and its exhaustion returns the last redirect response as-is.
+Every followed hop sends the policy's next request unmodified, so the shared policy removes
+`Authorization`, `Cookie` and `Proxy-Authorization` on a cross-origin hop, removes a
+caller-supplied `Host` field on every hop (the request fields derive `:authority` from the
+destination URL), removes `Content-Length` and `Transfer-Encoding` when the body is dropped, and
+adjusts method, body and `bodySource` as the status prescribes: 301 and 302 replay a `POST` as a
+bodiless `GET`, 303 becomes a bodiless `GET` with `HEAD` kept, and 307 and 308 preserve method,
+body and source. A redirect that would preserve a request body source whose pull already
+delivered body octets is not followed: its trace event reports `RedirectTraceResult.blocked` with
+the resolved destination and the redirect response is returned as it is, while a redirect that
+drops the body is still followed and the dropped source is never reopened. A
+cross-authority resolver, scheme, port or connect refusal reports `RedirectFailure.stream
+(.transport …)` with the adapter's error class before any second request is sent on that hop,
+and every close note from the sessions the route closes is diagnostic only: a complete response
+wins over any close note. An unrepresentable `Location` reports
+`RedirectFailure.unsupportedLocation` carrying the raw value. `onTrace` receives `RedirectTrace`
+events in h/1.1 order: one `attempt` event per hop numbered from one on every hop, and a
+`redirect` event after resolution and decision and before the next hop is sent or the terminal
+return; an exception the hook raises propagates unchanged after every opened session is closed. A
+request `BodySource` is wrapped privately so a pull that delivers body octets is observed across
+hops; the wrapper preserves the source's length and order, gates the blocked rule, and adds no
+public accessor. -/
+def connectRedirecting {cap : Nat} (config : Config)
+    (executor : LeanIn.Runtime.Executor cap)
+    (lp : LeanIn.Runtime.Io.CarrierLoop)
+    (controls : IO Controls)
+    (addr : Std.Net.SocketAddress)
+    (limits : Http.Policy.Redirect.Limits)
+    (request : Request)
+    (onTrace : RedirectTrace → IO Unit := fun _ => pure ()) :
+    IO (Except RedirectFailure Response) := do
+  let isOwner : IO Bool := do
+    let tid := (← IO.getTID).toNat
+    match ← lp.ownerTid? with
+    | some owner => pure (owner == tid && (← LeanIn.Runtime.Io.ownsCarrierLoop))
+    | none => pure false
+  if !(← isOwner) then
+    return .error (.stream (.transport (.connectFailed
+      "the outbound HTTP/2 dispatcher redirect route must be issued on the carrier loop's owning thread inside Runtime.withCarrierLoop")))
+  let started ← IO.mkRef false
+  let initialRequest :=
+    match request.bodySource with
+    | some source => { request with bodySource := some (observedBodySource source started) }
+    | none => request
+  match ← connect config executor lp controls addr with
+  | .error error => pure (.error (.stream (.transport error)))
+  | .ok session =>
+      let sessions ← IO.mkRef ([session] : List Session)
+      let outcome : Except IO.Error (Except RedirectFailure Response) ←
+        try
+          match ← sendRedirectHop session initialRequest onTrace with
+          | .error failure => pure (.ok (.error failure))
+          | .ok response =>
+              pure (.ok (← followRedirects config executor lp controls sessions limits onTrace
+                started initialRequest 0 limits.maxRedirects session response))
+        catch error => pure (.error error)
+      let opened ← sessions.get
+      for openedSession in opened do
+        let _ ← Session.close openedSession
+      match outcome with
+      | .error error => throw error
+      | .ok result => pure result
 
 end TransportLeanin.H2.Outbound
