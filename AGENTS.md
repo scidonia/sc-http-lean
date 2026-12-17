@@ -313,11 +313,14 @@ Run every command through the flake from the repository root.
   `http-tracepair-contract` checks the pairing oracle, its non-triviality witness and axiom
   cleanliness and starts no peer; `http-racetrace-contract`, `http-sendtrace-contract` and
   `http-pooltrace-contract` start the tracked suite fixture peer; `http-wstrace-contract` uses
-  its scripted carrier; `http-spawnshelltrace-contract` pairs Exchange send admission, watcher
-  and retirement crossings over the tracked suite fixture peer and a check-owned loopback
-  listener; `http-pumptrace-contract` pairs public `serveH2` response delivery, body-pump and
-  stream-worker crossings over loopback; and `http-servershell-trace-contract` pairs
-  `serveShared` containment and mailbox dispatch/cancellation/failure crossings over loopback.
+  its scripted carrier; `http-spawnshelltrace-contract` pairs Exchange gated send admission and
+  head arrival, source refusal, caller-stop before the body with its late stop resolution, and
+  caller-stop during an in-flight sending step over the tracked suite fixture peer and a
+  check-owned loopback listener; `http-pumptrace-contract` pairs public `serveH2` lookahead-gated
+  pull, reset-during-pull, source-failure and head-only response-delivery crossings over
+  loopback; and `http-servershell-trace-contract` pairs contained `serveShared` failure with
+  continued service, a `serveShared` callback error as the route error, a cancelled running
+  mailbox handler and a contained mailbox handler failure over loopback.
   Each per-seam contract pairs its live crossings with frozen base-execution reference traces;
   `http-h1trace-contract` and `http-h2trace-contract` also bind loopback sockets. The nine
   per-seam contracts (`http-racetrace-contract`, `http-sendtrace-contract`,
