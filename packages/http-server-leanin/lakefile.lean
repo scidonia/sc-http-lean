@@ -223,6 +223,14 @@ lean_exe «http-server-leanin-h2-seam-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The HTTP/2 dispatch contract: the public `serveH2` dispatch selection, with `.mailbox` as the
+default and `.inline` running without a per-stream mailbox channel or worker computation. It is not
+a default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-dispatch-contract» where
+  root := `H2DispatchContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The HTTP/2 outbound seam contract: the dispatched outbound client drives the public `serveH2`
 route over one real loopback TCP connection, pinning that a parked consumer's handle await does
 not occupy the connection lane while the server completes a sibling stream and the parked handle

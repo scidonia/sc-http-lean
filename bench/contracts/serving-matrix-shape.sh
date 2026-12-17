@@ -9,12 +9,13 @@
 # the raw per-(arm, round) files it writes. Nothing inside the routes, the
 # anchors, the runtime, or the harness is reached.
 # Outcome: the driver exits 0 within a bounded wait and prints the keyed meta
-# lines (timestamp, h2load_version, git_head, uname, caveat, and the five
-# anchor-toolchain versions) plus exactly one summary line per (arm, round) of
-# the nine declared arms and round count, arms appearing in the declared order
-# within each round, each line matching `matrix <round> <arm> url_port=<digits>
-# req_s=<number> p50=<number+unit> p99=<number+unit>`, and a non-empty raw file
-# per (arm, round). Figure values are deliberately never asserted.
+# lines (timestamp, h2load_version, git_head, uname, caveat, matched_concurrency,
+# arms, and the five anchor-toolchain versions) plus exactly one summary line
+# per (arm, round) of the sixteen declared arms and round count, arms appearing
+# in the declared order within each round, each line matching `matrix <round>
+# <arm> url_port=<digits> req_s=<number> p50=<number+unit> p99=<number+unit>`,
+# and a non-empty raw file per (arm, round). Figure values are deliberately
+# never asserted.
 # Run from the repository root.
 set -u
 
@@ -39,7 +40,7 @@ declare -A round_order=()
 
 # The pattern is a fixed program constant, not an expression of this shell.
 # shellcheck disable=SC2016
-matrix_line_re='^matrix ([1-9][0-9]*) (h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h2-serve|node-h1|node-h2|hyper-h1|hyper-h2) url_port=([0-9]+) req_s=([^ ]+) p50=([^ ]+) p99=([^ ]+)$'
+matrix_line_re='^matrix ([1-9][0-9]*) (h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-serve-m1|h2-serve-4|h2-inline|h2-inline-m1|node-h1|node-h2|node-h2-m1|hyper-h1|hyper-h2|hyper-h2-m1) url_port=([0-9]+) req_s=([^ ]+) p50=([^ ]+) p99=([^ ]+)$'
 
 rc=0
 timeout --kill-after=10s 180s \
@@ -69,7 +70,7 @@ while IFS= read -r line; do
     ;;
   esac
 done <"$driver_log"
-for key in timestamp h2load_version git_head uname caveat \
+for key in timestamp h2load_version git_head uname caveat matched_concurrency arms \
   node_version cargo_version rustc_version hyper_version tokio_version; do
   if [ "${meta_seen[$key]:-0}" -ne 1 ]; then
     printf 'FAIL meta: key %s present %s times, expected exactly 1\n' \
@@ -85,6 +86,15 @@ for key in node_version cargo_version rustc_version hyper_version tokio_version;
 done
 if ! grep -q '^matrix-meta caveat=.*workstation development-loop baselines.*reference gcloud instance$' "$driver_log"; then
   printf 'FAIL meta: caveat line does not carry the workstation-baseline requirement\n' >&2
+  fail=1
+fi
+expected_arms='h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1'
+if ! grep -Fxq "matrix-meta arms=$expected_arms" "$driver_log"; then
+  printf 'FAIL meta: arms line does not name the sixteen declared arms in order\n' >&2
+  fail=1
+fi
+if ! grep -q '^matrix-meta matched_concurrency=.*-m 1.*-m 8' "$driver_log"; then
+  printf 'FAIL meta: matched_concurrency line does not state the matched -m 1/-m 8 construction\n' >&2
   fail=1
 fi
 if [ "$fail" -eq 0 ]; then
@@ -113,11 +123,11 @@ while IFS= read -r line; do
     fail=1
   fi
 done <"$driver_log"
-if [ "$matrix_count" -ne 18 ]; then
-  printf 'FAIL matrix: %d summary lines, expected exactly 18 (9 arms x 2 rounds)\n' "$matrix_count" >&2
+if [ "$matrix_count" -ne 32 ]; then
+  printf 'FAIL matrix: %d summary lines, expected exactly 32 (16 arms x 2 rounds)\n' "$matrix_count" >&2
   fail=1
 fi
-expected_order=" h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h2-serve node-h2 hyper-h2"
+expected_order=" h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1"
 for rnd in 1 2; do
   if [ "${round_order[$rnd]:-}" != "$expected_order" ]; then
     printf 'FAIL matrix: round %s arm order %s, expected%s\n' \
@@ -126,11 +136,11 @@ for rnd in 1 2; do
   fi
 done
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS matrix: 18 lines, declared order both rounds, shapes bound\n'
+  printf 'PASS matrix: 32 lines, declared order both rounds, shapes bound\n'
 fi
 
 # Phase: raw files — one non-empty file per (arm, round).
-for arm in h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h2-serve node-h2 hyper-h2; do
+for arm in h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1; do
   for rnd in 1 2; do
     if [ "${cell_seen["$rnd:$arm"]:-0}" -ne 1 ]; then
       printf 'FAIL cells: (round %s, arm %s) seen %s times, expected exactly 1\n' \
@@ -144,7 +154,7 @@ for arm in h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h
   done
 done
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS raw: 18 non-empty files under the scenario out dir\n'
+  printf 'PASS raw: 32 non-empty files under the scenario out dir\n'
 fi
 
 exit "$fail"

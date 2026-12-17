@@ -15,7 +15,7 @@ rounds=3
 nrequests=10000
 out_dir="bench/results"
 
-arms=(h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h2-serve node-h2 hyper-h2)
+arms=(h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1)
 fixed_clients=4
 h2_max_streams=8
 warmup_arm=h1-serve
@@ -216,6 +216,7 @@ printf 'matrix-meta rounds=%s\n' "$rounds"
 printf 'matrix-meta nrequests=%s\n' "$nrequests"
 printf 'matrix-meta clients=%s\n' "$fixed_clients"
 printf 'matrix-meta h2_max_concurrent_streams=%s\n' "$h2_max_streams"
+printf 'matrix-meta matched_concurrency=%s\n' "matched -m 1 beside -m 8 for h2 arms at $fixed_clients clients; h1 arms --h1 at $fixed_clients clients"
 printf 'matrix-meta warmup_arm=%s\n' "$warmup_arm"
 printf 'matrix-meta warmup_nrequests=%s\n' "$warmup_nrequests"
 printf 'matrix-meta caveat=%s\n' "these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance"
@@ -223,10 +224,10 @@ printf 'matrix-meta caveat=%s\n' "these are workstation development-loop baselin
 arm_proto() {
   # $1 = arm name; echoes its HTTP protocol (h1 or h2).
   case "$1" in
-  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | node-h1 | hyper-h1)
+  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | node-h1 | hyper-h1)
     printf 'h1\n'
     ;;
-  h2-serve | node-h2 | hyper-h2)
+  h2-serve | h2-serve-m1 | h2-serve-4 | h2-inline | h2-inline-m1 | node-h2 | node-h2-m1 | hyper-h2 | hyper-h2-m1)
     printf 'h2\n'
     ;;
   *)
@@ -236,8 +237,10 @@ arm_proto() {
 }
 
 start_server() {
-  # $1 = arm, $2 = stdout capture path.
-  local arm="$1" capture="$2" proto
+  # $1 = arm, $2 = stdout capture path. The -m 1 arms are driver-side h2load
+  # concurrency flags: they start the same server mode as their matched -m 8 twin.
+  local arm="$1" capture="$2" proto mode=""
+  local -a workers_args=()
   server_out="$capture"
   server_fifo="$(mktemp -u "${TMPDIR:-/tmp}/bench-matrix-in.XXXXXX")" || return 1
   mkfifo "$server_fifo" || return 1
@@ -245,17 +248,32 @@ start_server() {
     return 1
   fi
   case "$arm" in
-  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h2-serve)
+  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | h2-serve | h2-inline)
+    mode="$arm"
+    ;;
+  h2-serve-m1)
+    mode="h2-serve"
+    ;;
+  h2-serve-4)
+    mode="h2-serve"
+    workers_args=(--workers 4)
+    ;;
+  h2-inline-m1)
+    mode="h2-inline"
+    ;;
+  esac
+  case "$arm" in
+  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | h2-serve | h2-serve-m1 | h2-serve-4 | h2-inline | h2-inline-m1)
     # The inner script is a program for that shell, not an expression of this one.
     # shellcheck disable=SC2016
-    nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode "$1"' _ "$arm" \
+    nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode "$1" "${@:2}"' _ "$mode" "${workers_args[@]}" \
       <"$server_fifo" >"$capture" 2>&1 &
     ;;
-  node-h1 | node-h2)
+  node-h1 | node-h2 | node-h2-m1)
     node bench/anchor-node/server.mjs --proto "$proto" \
       <"$server_fifo" >"$capture" 2>&1 &
     ;;
-  hyper-h1 | hyper-h2)
+  hyper-h1 | hyper-h2 | hyper-h2-m1)
     "$hyper_anchor_bin" --proto "$proto" \
       <"$server_fifo" >"$capture" 2>&1 &
     ;;
@@ -391,10 +409,20 @@ run_measurement() {
     fail "$label: no PORT line within ${port_wait_seconds}s (server output: ${detail:-empty})"
   fi
 
-  load_args=(-n "$requests" -c "$fixed_clients")
-  case "$proto" in
-  h2) load_args+=(-p h2c -m "$h2_max_streams") ;;
-  *) load_args+=(--h1) ;;
+  load_args=(-n "$requests")
+  case "$arm" in
+  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | node-h1 | hyper-h1)
+    load_args+=(--h1 -c "$fixed_clients")
+    ;;
+  h2-serve | h2-serve-4 | h2-inline | node-h2 | hyper-h2)
+    load_args+=(-p h2c -m "$h2_max_streams" -c "$fixed_clients")
+    ;;
+  h2-serve-m1 | h2-inline-m1 | node-h2-m1 | hyper-h2-m1)
+    load_args+=(-p h2c -m 1 -c "$fixed_clients")
+    ;;
+  *)
+    fail "$label: no h2load arguments for arm $arm"
+    ;;
   esac
 
   load_out="$(timeout --kill-after=5s "${h2load_timeout_seconds}s" h2load "${load_args[@]}" "http://127.0.0.1:$port/" 2>&1)"

@@ -215,11 +215,12 @@ session.
 `serveH2` serves h2c HTTP/2 on LeanIn's pinned group-carrier entrypoint. One accepted `PinnedConn`
 owns the protocol on its owner lane: it answers the client connection preface and initial SETTINGS
 with the server's SETTINGS and a SETTINGS acknowledgement, reads frames in wire order through the
-pure `Http.H2.Server` core, and writes every frame the core emits. Each stream's handler work goes
-through its own bounded mailbox with one receiving computation and `trySend`-only offers; a
-stalled worker withholds that stream's receive credit while sibling streams complete, body pieces
-carry cumulative stream offsets asserted for contiguity, and response body sources' IO runs on the
-route's blocking pool. A stream-local handler or response-policy failure before any response byte
+pure `Http.H2.Server` core, and writes every frame the core emits. Each stream's handler work is dispatched per `H2Options.dispatch`: under the default
+`.mailbox`, it goes through its own bounded mailbox with one receiving computation and
+`trySend`-only offers — a stalled worker withholds that stream's receive credit while sibling
+streams complete; under `.inline`, the handler computation runs on the connection's owner lane
+with no mailbox channel or stream worker. Body pieces carry cumulative stream offsets asserted
+for contiguity, and response body sources' IO runs on the route's blocking pool. A stream-local handler or response-policy failure before any response byte
 resets only that stream (`RST_STREAM` INTERNAL_ERROR); a failure after the response head has
 started (including a response body-source failure), a malformed or oversized header block, or a
 flow-control or frame refusal ends the connection with a GOAWAY carrying the mapped RFC 9113

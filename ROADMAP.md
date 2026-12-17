@@ -158,7 +158,7 @@ resolver order, deterministically verified), #99 (h2 redirects and early respons
     {
       "id": "BM",
       "title": "Benchmarks: serving routes, outbound dispatcher, and the pure core",
-      "outcome": "The repository has performance evidence: pure-core microbenchmarks (h1 head parse, h2 frame decode, HPACK) as native executables, a serving-route matrix driven by h2load ({h1,h2} x {serve, serveShared, serveDispatched}), the outbound dispatcher benchmarked (streams/sec, per-stream latency, worker-0 contention arm), Node and Rust/hyper anchor arms alternating in-run, and docs/PERFORMANCE.md recording figures with their construction and re-measurement cadence.",
+      "outcome": "The repository has performance evidence: pure-core microbenchmarks (h1 head parse, h2 frame decode, HPACK) as native executables, a serving-route matrix driven by h2load ({h1,h2} x {serve, serveShared, serveDispatched}; the arm set was widened by the bench-attribution wave — the current matrix is documented in docs/PERFORMANCE.md), the outbound dispatcher benchmarked (streams/sec, per-stream latency, worker-0 contention arm), Node and Rust/hyper anchor arms alternating in-run, and docs/PERFORMANCE.md recording figures with their construction and re-measurement cadence.",
       "dependsOn": [],
       "ownedPaths": [
         "bench/",
