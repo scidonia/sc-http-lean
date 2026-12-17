@@ -163,9 +163,10 @@ zero.
   post-stop requests on an existing connection are refused with zero response bytes and counted in
   `handlerOutcomes.refused`, and the listener ends only on `count?` exhaustion, a first handler
   error, or executor stop, so an unbounded stop-token run keeps serving refused connections until
-  executor stop. Handlers that ignore cancellation keep their ticket unsettled and close waiting;
-  idle keep-alive connections parked in a request read are not interrupted; and a blocking-pool
-  response-body producer that never returns keeps its response write, ticket and pool wait open.
+  executor stop. Inline handlers that ignore cancellation keep their ticket unsettled and close
+  waiting; idle keep-alive connections parked in a request read are not interrupted; and a
+  blocking-pool response-body producer that never returns keeps its response write, ticket and
+  pool wait open.
   `serveShared` is called directly on the `withCarrierLoop`
   owning thread; it binds its own listener on that loop, announces the bound address, stops
   accepting when `count?` is reached or an accept failure stops it, and returns with its
@@ -411,12 +412,14 @@ Run every command through the flake from the repository root.
   each of four sequential connections keeps its own constant `lane?` across its two requests,
   with the identities across connections printed rather than pinned. The `c3-mailbox-dispatch-contract` covers the dispatched route's mailbox selection: a gated handler does not occupy the connection's lane, a capacity-1 mailbox withholds queued and further connections until the gate releases and runs them in drain order, two requests share one keep-alive connection with no `Connection: close` and record some and equal `lane?` identities, and a failing handler computation closes only its own connection with no response byte, calls `onHandlerFailure` once, and leaves the route serving. The command runs under an outer timeout because a stalled drain must not hang the check. The `c4-admission-contract` covers the dispatched route's accept-boundary admission bound: under `admission? = some 1` a connection beyond the bound is refused with an empty read-to-end and no handler start while the admitted connection completes, the bound is occupancy rather than cumulative so a further connection is admitted after the first session ends with the refusal in between consuming nothing, and the default `admission? = none` admits two concurrent gated handlers that both
   complete after their gates release. The `d1-drain-contract` covers the dispatched route's public
-  teardown report over loopback connections: stop-token refusal with accepted and settled group
-  connections, fixed step order, lossless `.settle` handler and mailbox close, typed `.abort` and
-  `HarnessClock`-driven `.cancelAfter` cancellation outcomes, inline failure propagation with
-  cooperative sibling cancellation, mailbox failure containment, and `DispatchReport.mailbox?`
-  bound to `Mailbox.counts`/`waitFor` observations. Its `.cancelAfter` cases read only the
-  harness clock, and each executable runs under an outer timeout.
+  teardown report over loopback connections, plus a direct `p = 0` pre-carrier startup-error call:
+  stop-token refusal with accepted and settled group connections, fixed step order, lossless
+  `.settle` handler and mailbox close, typed `.abort` and `HarnessClock`-driven `.cancelAfter`
+  cancellation outcomes, inline failure propagation with cooperative sibling cancellation, mailbox
+  failure containment, `DispatchReport.mailbox?` bound to `Mailbox.counts`/`waitFor` observations,
+  the pre-carrier startup-error cleanup with post-close offer refusal, and the already-set
+  stop-token startup path. Its `.cancelAfter` cases read only the harness clock, and each
+  executable runs under an outer timeout.
 - `http-server-leanin` HTTP/2 contracts. The pure server-core contract and the six route contracts
   run from the package directory as outer-package executables; the pure contract binds no listener
   and links no native library, while each route contract binds a loopback `127.0.0.1` listener and
@@ -1104,8 +1107,8 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   common core with SPSC/MPSC handoffs (#214/#215). `serveDispatched` adopts `Runtime.Drain` as its
   route-level handler and group teardown episode, composed with `Task.Cancel` cooperation for its
   handlers (#197 narrow ownership): a stop token stops route admission and handlers, not LeanIn's
-  listener, and handlers that ignore cancellation keep its close waiting; those limits are recorded
-  in the package README. This note records the upstream fix and the route's adoption.
+  listener, and inline handlers that ignore cancellation keep its close waiting; those limits are
+  recorded in the package README. This note records the upstream fix and the route's adoption.
 
 ### LeanIn 0.10 follow-ups
 

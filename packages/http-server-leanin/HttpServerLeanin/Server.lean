@@ -2520,10 +2520,10 @@ running handler, and a running mailbox handler's task is also cancelled with `Ta
 LeanIn accepts after stop is closed at the route boundary with zero request bytes read and zero
 response bytes written, counted in `refusedConnections`, and a request read on an accepted
 keep-alive connection after stop is refused with zero response bytes, counted in
-`handlerOutcomes.refused`. Handlers that ignore cancellation keep their ticket unsettled and
-close waits for it; an idle keep-alive connection parked in a request read is not interrupted;
-and a blocking-pool response-body producer that never returns keeps its response write and the
-pool wait open.
+`handlerOutcomes.refused`. Inline handlers that ignore cancellation keep their ticket unsettled
+and close waits for it; an idle keep-alive connection parked in a request read is not
+interrupted; and a blocking-pool response-body producer that never returns keeps its response
+write and the pool wait open.
 
 `options.admission?` bounds the connections currently being served on both selection branches:
 `some n` refuses a connection accepted while `n` connections are already being served — the

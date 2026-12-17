@@ -82,9 +82,10 @@ boundary with zero request or response bytes and counted in `refusedConnections`
 request on an existing connection is refused with zero response bytes and counted in
 `handlerOutcomes.refused`, and LeanIn's listener ends only on `count?` exhaustion, a first handler
 error, or executor stop, so an unbounded stop-token run keeps serving refused connections until
-executor stop. A handler that ignores cancellation keeps its ticket unsettled and close waits; an
-idle keep-alive connection parked in a request read is not interrupted; and a blocking-pool
-response-body producer that never returns keeps its response write, ticket and pool wait open.
+executor stop. An inline handler that ignores cancellation keeps its ticket unsettled and close
+waits; an idle keep-alive connection parked in a request read is not interrupted; and a
+blocking-pool response-body producer that never returns keeps its response write, ticket and
+pool wait open.
 `serveShared` binds its own listener on the caller's loop,
 stops accepting when `count?` is reached or an accept failure stops it, and returns with
 its serving result. A per-connection body failure is contained: the connection closes,
@@ -445,7 +446,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-import-closure-check` | Every package library and check module resolves without any `LeanIn.Http` module in its compiler-resolved import closure. |
 | `http-server-leanin-h1-machine-contract` | Check-owned contract for the scheduled `HttpServerLeanin.H1.serveConn` route over check-owned loopback sockets under a non-swept harness clock: deadline expiry, bytes, and end-of-stream branches; and the buffered `serveShared` route's `Server.liftIO` IO-exception capture with a scripted throwing response body source (control response intact, throwing connection zero response bytes, route result `.ok ()`, `onBodyFailure` receives the exact thrown `IO.Error`). |
 | `http-server-leanin-w2-upgrade-contract` | Check-owned contract for pinned handover bytes, refusal paths, bare-101 behavior, and the `serveDispatched` alternate-route exclusion pins. |
-| `http-server-leanin-d1-drain-contract` | Check-owned loopback contract for the dispatched route's teardown report: stop-token refusal with accepted and settled group connections, fixed step order, lossless `.settle` handler and mailbox close, typed `.abort` and `HarnessClock`-driven `.cancelAfter` cancellation outcomes, inline failure propagation with cooperative sibling cancellation, mailbox failure containment, and `DispatchReport.mailbox?` bound to `Mailbox.counts`/`waitFor` observations. |
+| `http-server-leanin-d1-drain-contract` | Check-owned loopback contract for the dispatched route's teardown report: stop-token refusal with accepted and settled group connections, fixed step order, lossless `.settle` handler and mailbox close, typed `.abort` and `HarnessClock`-driven `.cancelAfter` cancellation outcomes, inline failure propagation with cooperative sibling cancellation, mailbox failure containment, pre-carrier startup-error cleanup at `p = 0` with post-close offer refusal, the already-set stop-token startup path, and `DispatchReport.mailbox?` bound to `Mailbox.counts`/`waitFor` observations. |
 | `http-server-leanin-h2-server-core-contract` | Check-owned pure contract for `Http.H2.Server`: the handshake answer and typed preface/SETTINGS refusals, each request-head rule and trailers handling, DATA offset contiguity with credit withheld until `bodyConsumed` releases it, connection-level flow-control refusal with once-only `failAll` outcomes, and response DATA under the send windows with `END_STREAM` on the final frame. |
 | `http-server-leanin-h2-preface-contract` | Check-owned loopback contract for `serveH2`: the server's SETTINGS and SETTINGS ACK answer the preface, two requests frame on distinct streams with exact parsed heads, both responses arrive, and a third request completes on the still-serving connection. |
 | `http-server-leanin-h2-credit-contract` | Check-owned loopback contract for `serveH2` receive credit: a gated stream worker receives no `WINDOW_UPDATE` while its gate holds, a sibling completes, and after release the stream increments total the constructed wire payload (consumed application octets plus released padding) and the handler gets the exact application octets. |
@@ -461,8 +462,10 @@ The dispatch contracts are a nested Lake package under `check/contracts/`; each 
 own executable built and run from that directory, linking the same native libraries as the route
 checks. The D1 drain contract exercises the dispatched route's public teardown report, lossless
 `.settle` close, typed `.abort` and `.cancelAfter` cancellation, inline failure propagation with
-cooperative sibling cancellation and mailbox failure containment over loopback connections and a
-harness clock; no external network, peer process or fixture file is involved.
+cooperative sibling cancellation, mailbox failure containment, the pre-carrier startup-error
+cleanup with post-close offer refusal, and the already-set stop-token startup path over loopback
+connections and a harness clock, with the pre-carrier case calling the route directly; no external
+network, peer process or fixture file is involved.
 
 ```bash
 nix develop "path:$PWD" -c bash -c '

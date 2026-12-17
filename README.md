@@ -30,7 +30,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
 | `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session, outbound dispatcher and redirect-following route, and subscription streams over one long-lived connection |
-| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`, dispatched `serveDispatched`, caller-owned `serveShared` taking its address, `count?` bound, and `announce` callback; listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 route `serveH2` |
+| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`, dispatched `serveDispatched`/`serveDispatchedWithReport` with route-owned teardown and report, caller-owned `serveShared` taking its address, `count?` bound, and `announce` callback; listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 route `serveH2` |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
 
@@ -192,10 +192,11 @@ perform a close handshake.
 ## Server
 
 `packages/http-server-leanin` serves HTTP/1.1 and h2c HTTP/2 over LeanIn's runtime. The protocol
-work stays in the core: `HttpServerLeanin.serve`, `serveUpgrade`, `serveShared` and
-`serveDispatched` parse request heads and frame request bodies through the shared `Http.H1` and
-`Http.Wire` code, dispatch a handler, and reuse the `Http.Value` and `Http.Server.Response` types
-and the wire syntax the client uses; `serveH2` serves h2c HTTP/2 through the pure
+work stays in the core: `HttpServerLeanin.serve`, `serveUpgrade`, `serveShared`,
+`serveDispatched` and `serveDispatchedWithReport` parse request heads and frame request bodies
+through the shared `Http.H1` and `Http.Wire` code, dispatch a handler, and reuse the
+`Http.Value` and `Http.Server.Response` types and the wire syntax the client uses; `serveH2`
+serves h2c HTTP/2 through the pure
 `Http.H2.Server` connection core. `serve` and `serveUpgrade` run on LeanIn's pinned group-carrier
 entrypoint: the caller supplies the executor, its own handler context, the carrier count and the
 address, and each accepted connection is a `PinnedConn` whose request pulls, handler work and
@@ -218,7 +219,33 @@ returns without parking its lane. A failed mailbox handler computation closes on
 without a response byte and calls the required `onHandlerFailure`, leaving the route serving.
 `DispatchOptions.admission?` bounds connections currently being served at the accept boundary by
 occupancy, and the request's `lane?` is the serving lane identity, constant across a keep-alive
-session.
+session. `serveDispatched` owns its teardown: one ticket per dispatched request covers handler
+execution through its response write or no-response close decision, and teardown is claimed
+first-wins by the optional `DispatchOptions.stop?` token (fired with `LeanIn.Task.Cancel.cancel`),
+an actual inline handler failure, or natural group return. The route stops accepting handlers,
+closes the handler drain under `DispatchOptions.teardown` (`.settle` is the lossless default that
+waits every ticket without cancelling, `.abort` requests cancellation once, and `.cancelAfter`
+cancels at the caller-supplied `Clock`'s deadline without reading a live clock), shuts a
+`.mailbox` selection's mailbox down, shuts and waits for the blocking pool, and observes the
+group's connection drain. `serveDispatchedWithReport` takes the same parameters and returns the
+`DispatchReport` beside the same pair result: on a normal return, the terminal `CloseOutcome`,
+one `StepRecord` per step in the fixed order `stopAccepting`, `drainHandlers`, `closeMailboxes`,
+`closeBlockingPool`, `waitConnections`, the group and handler `Drain.Report` values, first-wins
+`HandlerCounts`, `refusedConnections`, and `mailbox?` — the `MailboxCloseReport` for a clean
+`.mailbox` close, `none` for inline or a failed `closeMailboxes` step. A startup failure throws
+the outer `IO.Error` after best-effort cleanup and returns no report. `DispatchOptions.stop?`
+stops route admission and handlers, not LeanIn's listener: a connection accepted after stop is
+closed at the route boundary with zero request or response bytes and counted in
+`refusedConnections`, a request read on an accepted connection after stop is refused with zero
+response bytes and counted in `handlerOutcomes.refused`, and the listener ends only on `count?`
+exhaustion, a first handler error or executor stop. `DispatchRequest.cancel?` and
+`BufferedRequest.cancel?` carry a
+per-request cooperative token minted per handler dispatch, observed with `Task.Cancel.isSet` or
+`Task.Cancel.watch`; the route fires it with `Task.Cancel.cancel` and also cancels a running
+mailbox handler's task with `Task.Task.cancel`. Inline handlers that ignore cancellation keep
+their ticket unsettled and close waits for it; an idle keep-alive connection parked in a request
+read is not interrupted; and a blocking-pool response-body producer that never returns keeps its
+response write, ticket and pool wait open.
 
 `serveH2` serves h2c HTTP/2 on LeanIn's pinned group-carrier entrypoint. One accepted `PinnedConn`
 owns the protocol on its owner lane: it answers the client connection preface and initial SETTINGS
@@ -272,9 +299,17 @@ owner-pinned `Context.pool` is exposed.
 required `DispatchSelection` chooses between inline execution on the connection's owner lane and
 a bounded dispatch mailbox. A mailbox job runs as a runtime computation off the connection's
 lane (`IO` is lifted into it) after the route has buffered the request body on the owner lane;
-the connection awaits the offered job's outcome and never parks on the mailbox itself — a full
-mailbox reports `full` to the handler rather than enqueueing — blocking handler work goes to the
-blocking pool, and the dispatch seam does not depend on how a handler is written. The
+the connection awaits the offered job's outcome in `PinnedConn.awaitLeaf` and never parks its
+lane. A mailbox offer is non-blocking: when every channel is full the job enters the withheld
+register and is re-offered once a drain frees room, so a full mailbox withholds that connection
+without enqueueing a job. Response body sources' `openReader` and `next` run on the route's
+blocking pool, and the dispatch seam does not depend on how a handler is written. The route's
+teardown closes a `.mailbox` selection's mailbox through `Mailbox.shutdown`, which refuses later
+offers with a named `IO.userError`, drains every queued and withheld job without dropping any,
+closes the channels and waits for every drain loop to exit, and reports `loopsStopped` and
+`withheldDrained`; `Mailbox.counts` and clock-free `Mailbox.waitFor` observe `admitted`,
+`withheld`, `running` and `completed`, and `Mailbox.closeChannels` is the non-waiting close for
+the pre-carrier startup-error path. The
 [package README](packages/http-server-leanin/README.md) documents the selection shape and the
 route's contracts.
 
@@ -315,8 +350,9 @@ def renderedHead : Except Http.Wire.WireError ByteArray :=
 To carry a client exchange, use a client package: `import TransportStd` and call
 `TransportStd.exchange`, or `import TransportLeanin` and call `TransportLeanin.openStream` or
 `TransportLeanin.openExchange`. To serve, `import HttpServerLeanin`: call
-`HttpServerLeanin.serve`, `serveUpgrade` or `serveDispatched` with the executor, your own handler
-context, the carrier count and the address (plus a `DispatchSelection` for `serveDispatched`),
+`HttpServerLeanin.serve`, `serveUpgrade`, `serveDispatched` or `serveDispatchedWithReport` with
+the executor, your own handler context, the carrier count and the address (plus a
+`DispatchSelection` and optional `DispatchOptions` for the dispatched routes),
 call `serveH2` with the executor, handler context, carrier count, address, handler and required
 `onFailure`, or call `serveShared` on the `withCarrierLoop` owning thread with a built
 `ServerContext`, the address, the `count?` bound, and an `announce` callback; the route binds its
