@@ -378,15 +378,26 @@ thread (the idle-connection single-request cycle), per-request latency running f
 and p99; the throughput section submits the same request count from four dedicated non-owner OS
 threads with at most one outstanding stream per thread (the dispatcher's matched `-m 1` baseline
 construction), reporting completed streams over the elapsed time from first submission to last
-completion. The remainder is computed per pass as that pass's cycle p50 in nanoseconds minus the
-sum of the six component rows' ns/op values from the same pass; per-pass pairing of each cycle
-reading with its same-pass component sum is inside the instrument, so the paired same-session
-rule applies to the decomposition rows from this one invocation.
+completion. **Correction (decomposition-v2 arithmetic, pre-W2):** the original remainder subtracted all six
+component rows — including `socket-write`, the one row that contains a real loopback TCP write —
+from a cycle that also contains real writes, leaving the socket boundary double-counted inside the
+"unattributed" share. The corrected arithmetic keeps the modeled in-memory stage rows and the
+real socket/loopback row in separate columns and subtracts only the in-memory stages from the
+cycle; the residual is then genuinely scheduler/allocator/wake work rather than a mixture.
+Crossing counts in the route topology remain inferred until the migrated-route instrument measures
+them (W2's stage-timing ring).
 
-| Pass | Cycle requests | Cycle p50 | Cycle p99 | Throughput req/s | Remainder ns |
+| Pass | Cycle p50 | In-memory stage sum (5 rows) | Socket/loopback row | Corrected remainder ns | (Original remainder ns) |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 200 | 304.508us | 382.090us | 5767.53 | 276028 |
-| 2 | 200 | 272.892us | 340.713us | 5637.63 | 244442 |
+| 1 | 304.508us | 8,493.5 | 19,971.5 | 296,014.5 | 276,028 |
+| 2 | 272.892us | 7,688 | 19,629 | 265,204 | 244,442 |
+
+The corrected remainder subtracts only the five in-memory stage rows (frame-decode, hpack-decode,
+stream-state-offer, drain-await-handler, response-encode) from the cycle p50; the socket/loopback
+row is reported alongside rather than inside the subtraction, because the cycle's writes are real
+and the row's kernel share is not separable from the cycle's by this instrument. The residual is
+the unattributed share: the client stack's own cost, the kernel loopback round trip, executor
+scheduling, the event-channel crossings, the blocking-pool dispatch, GC pauses,
 
 The remainder is the unattributed share: the client stack's own cost, the kernel loopback round
 trip, executor scheduling, the event-channel crossings, the blocking-pool dispatch, GC pauses,
@@ -682,10 +693,15 @@ sum of the six component rows' ns/op values from the same pass; per-pass pairing
 reading with its same-pass component sum is inside the instrument, so the paired same-session
 rule applies to the decomposition rows from this one invocation.
 
-| Pass | Cycle requests | Cycle p50 | Cycle p99 | Throughput req/s | Remainder ns |
+**Correction (decomposition-v2 arithmetic, pre-W2):** same double-count defect as the 0.18 section
+below — the original remainder subtracted all six rows including the real-write `socket-write` row
+from a cycle containing real writes. Corrected: in-memory stage rows only in the subtraction;
+socket/loopback reported alongside.
+
+| Pass | Cycle p50 | In-memory stage sum (5 rows) | Socket/loopback row | Corrected remainder ns | (Original remainder ns) |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 200 | 263.373us | 342.653us | 5332.82 | 234053 |
-| 2 | 200 | 266.669us | 457.593us | 5293.05 | 237795 |
+| 1 | 263.373us | 5,856.5 | 23,240 | 257,516.5 | 234,053 |
+| 2 | 266.669us | 5,916.5 | 23,019 | 260,752.5 | 237,795 |
 
 The remainder is the unattributed share: the client stack's own cost, the kernel loopback round
 trip, executor scheduling, the event-channel crossings, the blocking-pool dispatch, GC pauses,
