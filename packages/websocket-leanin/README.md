@@ -24,6 +24,18 @@ The view and the message-level API drain one cursor on the same `Client`, so a m
 followed by a view read (or the reverse) delivers consecutive, non-duplicated octets; the view
 retains only the suffix one read took past its request.
 
+`Socket.stream` advertises the `ConnectedStream.recv?` field over `readWith?`, forwarding each
+receive's stop token and relative deadline through `ReceiveControls`. Outer `none` is the caller's
+stop with no bytes consumed, `some none` is the view's end or a peer close, `some (some bytes)` is
+data of at most 65,536 octets where a short read is ordinary, and a failure is thrown on
+`StreamError` with its constructor preserved: an expired relative budget is the typed `.deadline`,
+and every `StreamError` except `.cancelled` is rethrown unchanged. The `ConnectedStream` `hooks`
+and `clock` arguments are accepted for interface conformance; the view measures the relative budget
+on its captured carrier clock and uses its captured carrier controls while forwarding the caller's
+stop and deadline. `BufReader.read?` and `BufReader.recvUntil?` therefore observe stop, deadline,
+and typed outcomes through the view, falling back to the plain read or `recvUntil` path only when
+the field is absent.
+
 ## Read composition
 
 The read path's `{read, timer, stop}` composition is not composed in this package, and neither a
