@@ -701,7 +701,7 @@ socket/loopback reported alongside.
 | Pass | Cycle p50 | In-memory stage sum (5 rows) | Socket/loopback row | Corrected remainder ns | (Original remainder ns) |
 | --- | --- | --- | --- | --- | --- |
 | 1 | 263.373us | 5,856.5 | 23,240 | 257,516.5 | 234,053 |
-| 2 | 266.669us | 5,916.5 | 23,019 | 260,752.5 | 237,795 |
+| 2 | 266.669us | 5,949 | 23,019 | 260,720 | 237,795 |
 
 The remainder is the unattributed share: the client stack's own cost, the kernel loopback round
 trip, executor scheduling, the event-channel crossings, the blocking-pool dispatch, GC pauses,
