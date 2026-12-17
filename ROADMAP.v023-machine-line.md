@@ -42,8 +42,10 @@ pins move `v0.18.0` (`1fabec3`) to `v0.20.0` (`b9ec88b`).
   W5 pins all five manifests to `v0.21.0` (`65072940...`), flips those two awaits to the machine
   line, re-measures `h2-serve` at workers=4 with the >=10-consecutive-clean bar, records the
   0.20.0/0.21.0 bench pair, and posts the result and keep-list update on leanin#217. The other
-  0.21.0 adoptions (#112 recvWith?, #113 select idiom, #114 snapshot, #89 drain) follow in their
-  own items/slices after the bump.
+  0.21.0 adoptions are items in the same wave, each unblocked now that v0.21.0 shipped: W6 the
+  plain-executor carrier snapshot in the bench drivers (#114), W7 the documented heterogeneous
+  select idiom in the websocket socket view (#113), W8 the machine-form cancelable receive over
+  PinnedConn (#112), and W4 the drain adoption (#89).
 - What stays blocked, unchanged: #15 and #14 (their blocker is Lean core `Std.Async`, unfiled
   upstream — leanin 0.20.0 does not touch it) and #70 (provisioning decision, ours).
 
@@ -665,6 +667,77 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "review with planner sign-off"
       ],
       "commit": "http-server-leanin: serveDispatched teardown on the episode drain combinator"
+    },
+    {
+      "id": "W6",
+      "title": "Adopt the plain-executor carrier snapshot in the benchmark drivers",
+      "outcome": "The benchmark drivers capture Executor.carrierSnapshot per pass alongside the headline figures (CPU burn vs parked waiting corroboration, per carrier), never asserted and never in a metered-only pass; docs/PERFORMANCE.md's construction section states the corroboration and its cadence; the bench shape contracts stay green.",
+      "dependsOn": [
+        "W5"
+      ],
+      "ownedPaths": [
+        "bench/",
+        "docs/PERFORMANCE.md",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "a bench pass emits a carrier snapshot beside its headline rows (construction stated, cadence recorded, values never asserted)",
+        "docs/PERFORMANCE.md construction section documents the corroboration",
+        "bench shape contracts green on the changed drivers"
+      ],
+      "commit": "bench: capture the plain-executor carrier snapshot beside the headline rows"
+    },
+    {
+      "id": "W7",
+      "title": "Adopt the documented heterogeneous select idiom in the websocket socket view",
+      "outcome": "The websocket socket view's read path uses the leanin#211 documented heterogeneous-awaitable select idiom for its {read, timer, stop} composition instead of an invented wrapper shape; the view's observable behavior is unchanged and the socket contract suite stays green; the README/module doc points at the idiom.",
+      "dependsOn": [
+        "W5",
+        "W3"
+      ],
+      "ownedPaths": [
+        "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+        "packages/websocket-leanin/README.md",
+        "packages/websocket-leanin/check/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the socket view's read composition uses the documented leanin#211 idiom (the idiom reference recorded in the module doc)",
+        "the socket contract suite green unchanged on the adopted bytes",
+        "review with planner sign-off"
+      ],
+      "commit": "websocket-leanin: adopt the documented heterogeneous select idiom in the socket view"
+    },
+    {
+      "id": "W8",
+      "title": "Adopt the machine-form cancelable receive over PinnedConn",
+      "outcome": "The hand-composed select + Join-cell + outcome-await read races in the h2 carrier and websocket read paths adopt leanin#209's machine-form cancelable receive over PinnedConn (per-call deadline, caller-owned stop racing arm with settle-before-return, three-way data/EOF/stall result, typed Net.Error preserved); the contracts pin the typed outcomes surviving scope cancellation and per-call controls; the red-first contract records the pre-adoption hand-composed race.",
+      "dependsOn": [
+        "W5",
+        "W3",
+        "W7"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/H2/Carrier.lean",
+        "packages/transport-leanin/TransportLeanin/H2/Pool.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Client.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+        "packages/transport-leanin/check/",
+        "packages/websocket-leanin/check/"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "the adoption contract records the pre-adoption hand-composed race (red-first or a recorded base observation) and the typed outcomes after adoption",
+        "per-call deadline and stop controls pinned through the read paths",
+        "typed Net.Error constructors survive the receive path (not message-flattened)",
+        "full check gate and the h2/websocket contract blocks green"
+      ],
+      "commit": "transport-leanin: adopt the machine-form cancelable receive in the read paths"
     }
   ]
 }
@@ -689,8 +762,16 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
 - **W5 — LeanIn 0.21.0 bump and locked flip (Standard).** Five pins to `v0.21.0`, the two
   retained pinned-route awaits back on the machine line (leanin#217), the h2-serve-4 re-measure
   with the >=10-clean bar, the 0.20.0/0.21.0 bench pair, and the result posted on leanin#217.
+- **W6 — Carrier snapshot corroboration (Standard).** #114: the plain-executor snapshot beside
+  the headline bench rows, documented in the construction section. Follows W5 (same bench paths).
+- **W7 — Select idiom adoption (Standard).** #113: the socket view's read composition uses the
+  documented leanin#211 idiom; behavior unchanged. Follows W3 (same socket files).
+- **W8 — Cancelable receive adoption (Standard).** #112: the read paths adopt leanin#209's
+  machine-form cancelable receive over PinnedConn (per-call deadline and stop, typed outcomes).
+  Follows W3 and W7 (same files).
 
-The width-one chain W1 → W2 → {W5} → {W3, W4} is intentional: W1 is forced and reshapes the
-surface W2 migrates; W5 moves the pins and flips the two retained awaits so W3 and W4 build on
-the bumped, machine-line tree; W3 and W4 both touch migrated surfaces and serialize after W2/W5
-to keep one writer per path. The bench re-run rides W1's gate; W5 re-measures h2-serve-4.
+The width-one chain W1 → W2 → {W5} → {W3, W4, W6, W7, W8} is intentional: W1 is forced and
+reshapes the surface W2 migrates; W5 moves the pins and flips the two retained awaits so the
+followers build on the bumped, machine-line tree; the followers share migrated surfaces and
+serialize after W2/W5 (and their own overlaps) to keep one writer per path. The bench re-run
+rides W1's gate; W5 re-measures h2-serve-4.
