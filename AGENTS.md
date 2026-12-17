@@ -859,6 +859,21 @@ Run every command through the flake from the repository root.
     lake exe websocket-leanin-check /tmp/websocket-leanin-peer ../transport-leanin/peer/fixtures'
   ```
 
+- `websocket-leanin` standalone contracts. The ten contract files under
+  `packages/websocket-leanin/check/` — `SocketCloseCodeContract`, `SocketConnectContract`,
+  `SocketDeferredPongContract`, `SocketEmptyMessageContract`, `SocketEofNoCloseContract`,
+  `SocketMixedUseContract`, `SocketParkedCloseContract`, `SocketStreamRecvContract`,
+  `SocketWriteAfterPeerCloseContract`, and `StreamErrorMappingContract` — run from the package
+  directory through `lake env lean ... --run` because no `lake_exe` target exists for them, after
+  `lake build WebSocketLeanin`. `SocketConnectContract` takes the compiled loopback peer path as
+  its argument.
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/websocket-leanin &&
+    lake build WebSocketLeanin &&
+    lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/<Name>.lean'
+  ```
+
 - Loopback interop harness smoke. This is a developer validation harness for the interop
   suites under `tests/interop/`, not a supported client route. It starts nghttpd (h2c) and
   nginx (TLS) on dynamically allocated `127.0.0.1` ports with a temporary document root,
@@ -1153,10 +1168,15 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   package's HTTP/2 route now runs its two pinned-route event awaits (`recvEvent` and
   `sendEventPinned` in `HttpServerLeanin/H2.lean`) on the machine line through the
   connection route's owner-lane machine-await; the interim CPS retention comment and its flip
-  condition are retired, while the #205 spawn-shell keep-list entries remain. The other
-  `v0.21.0` additions are not adopted in this change and remain follow-up scope: machine-form
-  cancelable receive `PinnedConn.recvWith?` (#209), the heterogeneous-awaitable select idiom
-  documentation (#211), compiled
+  condition are retired, while the #205 spawn-shell keep-list entries remain. The `v0.21.0`
+  `ConnectedStream.recv?` field is advertised by `packages/websocket-leanin`'s `Socket.stream`
+  over `Socket.readWith?`, carrying each receive's stop token and relative deadline through
+  `ReceiveControls` — outer `none` for a caller stop, `some none` for end of stream,
+  `some (some bytes)` for data, and the typed `StreamError.deadline` on expiry — pinned by
+  `check/SocketStreamRecvContract.lean`. `PinnedConn.recvWith?` itself (#209) and the
+  out-of-owned `PinnedConn.recv` read sites remain unadopted follow-up scope; the other
+  `v0.21.0` additions are not adopted in this change and remain follow-up scope: the
+  heterogeneous-awaitable select idiom documentation (#211), compiled
   `finally`/bracket finalization (#205), the listener abort flake fix (#207), and the lane-handoff
   common core with SPSC/MPSC handoffs (#214/#215). `serveDispatched` adopts `Runtime.Drain` as its
   route-level handler and group teardown episode, composed with `Task.Cancel` cooperation for its

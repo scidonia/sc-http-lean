@@ -414,3 +414,5 @@ see `LICENSE` and `NOTICE`.
 - [transport-std](packages/transport-std/README.md)
 - [transport-leanin](packages/transport-leanin/README.md)
 - [websocket-std](packages/websocket-std/README.md)
+- [websocket-leanin](packages/websocket-leanin/README.md) — the RFC 6455 client over the
+  `transport-leanin` carrier, its byte-stream view and read composition, and the failure channels
