@@ -1030,8 +1030,10 @@ throws, and no machine-awaitable plain pinned receive. Eight of the eleven shell
 `pumpBody`, `deliverResponse`, `streamWorker`; Server `serveShared`, `mailboxJobWithState`;
 Exchange `wakeOn`, `startStopWatcher`, `spawnSendStep`); three stayed on the keep-list with
 accurate notes and their blockers: H2 `readerLoop` + `serveConnection` (awaitable plain pinned
-receive, leanin#224, and #119) and Exchange `settleAsData` (item guard over raw throws,
-  leanin#223). #117 stays open for those three sites.
+  receive, leanin#224, and #119) and Exchange `settleAsData` (item guard over raw throws,
+  leanin#223). #117 stays open for those three sites. W11 adopts `PinnedConn.recvWith?` for H2
+  `readerLoop` and the pinned server reads, with per-call `PinnedReadControls`, superseding the W9
+  keep-list note for `readerLoop`; Exchange `settleAsData` remains blocked on leanin#223.
 - **W10 — Paired h2-serve-4 measurement (Standard).** #120: the v0.20.0/v0.21.0 pair in one
   same-session, alternating, load-recorded setup; replaces the confounded cross-run rows. Landed
   `7d21fb4`.
