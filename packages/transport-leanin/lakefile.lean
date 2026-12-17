@@ -253,3 +253,13 @@ lean_exe «transport-leanin-connect-race-contract» where
   root := `ConnectResolutionRaceContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned send-side admission behavior contract: a gated source callback is entered before
+its piece reaches the peer, a gated callback withholds further writes while the while-sending
+route delivers the response head and leaves no queued byte beyond the prefix, and a source step
+refusal surfaces at the public entry as the typed send failure. Its root module arrives with the
+check source, and the executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-send-admission-contract» where
+  root := `SendAdmissionContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

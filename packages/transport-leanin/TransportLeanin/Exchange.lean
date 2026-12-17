@@ -474,7 +474,12 @@ A throw from the first step calls the EAsync continuation with the original cont
 item calls it with the context re-bound at the worker that fired the item. Either way the stock
 `Task.Async.spawn` continuation settles the handle through `Task.settleCompleted`, which keeps completion
 first-wins without setting the child's cancellation flag. The typed resolver outcomes are untouched: they stay
-in the `ok` value, which is the existing channel. -/
+in the `ok` value, which is the existing channel.
+
+Kept in CPS form: it rewrites the context's `resume`, `routeAt`, `resumeShared`, and `ownerWake` around
+every item a spawned program enqueues — scheduler-context surgery that no machine-form primitive composes
+at this LeanIn version, and the send-side pool step's `spawnSendStep` child relies on the
+same guard. Flip when LeanIn #205 lands an item-guard/finalizer composition over machine bodies. -/
 private def settleAsData {α : Type} (program : LeanIn.Task.Async α) :
     LeanIn.Task.EAsync IO.Error α :=
   ⟨fun k ctx => do
@@ -2151,7 +2156,12 @@ exchange-scoped watcher use; the step's own fresh token stays the `Link.read` in
 and is never consulted here. An admitted job is a callback already in flight and cannot be
 preempted; the pump awaits admission before reading the response, so a later head cannot admit
 another step, and any result from an already-admitted step is discarded if the head wins. The pool
-serves a queued job even after `shutdown`, which is why admission is decided inside the job. -/
+serves a queued job even after `shutdown`, which is why admission is decided inside the job.
+
+Kept in CPS form: the pool job must announce admission exactly once even when the job throws before its
+first step — an exactly-once announce bracket over a blocking-pool job that the machine composition does
+not express at this LeanIn version. Flip when LeanIn #205 lands bracket/finalizer semantics
+on the machine composition for blocking-pool jobs. -/
 private def spawnSendStep (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
     (callerToken : LeanIn.Task.Cancel) (terminal : IO.Ref Bool) (abandoned : IO.Ref Bool)
     (admission : IO.Ref (Option Bool))
@@ -2185,7 +2195,12 @@ private def spawnSendStep (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.R
       k (.error (.sendFailed s!"submitting the request body source: {error}")) ctx⟩)
 
 /-- Resolve `stop` once `watched` completes. The watcher is a computation of its own, so the
-resolution uses its own step's route rather than a captured one. -/
+resolution uses its own step's route rather than a captured one.
+
+Kept in CPS form: the watcher is a spawned task whose completion resolves `stop` — a spawn-and-cancel
+shell whose handle is discarded, which the machine composition does not express with join/withdrawal
+semantics at this LeanIn version. Flip when LeanIn #205 lands spawn-shell composition so a
+spawned watcher is a machine child with join/withdrawal semantics. -/
 private def wakeOn {α : Type} (watched : LeanIn.Task.Task α)
     (stop : LeanIn.Task.Task Unit) : EA Unit := do
   let _ ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (do
@@ -2451,7 +2466,11 @@ a cancelled caller stop resolves that read's own stop handle, so a stop does not
 source step. A stop that arrives while no read is armed is observed by the pump's boundary check;
 the re-check in `Exchange.readBesideSource` closes the gap between storing the handle and this
 watcher reading it. The handle is kept in the session so the watcher can be retired when the
-source side ends, rather than staying parked on a caller stop that may never arrive. -/
+source side ends, rather than staying parked on a caller stop that may never arrive.
+
+Kept in CPS form: the caller-stop watcher has the same spawn-shell shape as `wakeOn`, with its handle
+retained in the session for later retirement. Flip when LeanIn #205 lands spawn-shell
+composition so a spawned watcher is a machine child with join/withdrawal semantics. -/
 private def Exchange.startStopWatcher (exchange : Exchange) (session : SendSession) : EA Unit := do
   let callerStop := exchange.controls.stop
   let watcher ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.spawn (do
@@ -2518,15 +2537,42 @@ private def Exchange.readResponseOnly (exchange : Exchange) : EA Unit := do
   let observation ← exchange.connection.link.read exchange.controls ()
   liftIO (exchange.adopt (Http.Engine.step state observation.toEngineInput))
 
-/-- Wait for a source step's admission signal through the leaf seam, mapping its channel onto this
-adapter's. The pool job resolves it from its own thread, so the carrier parks without blocking. -/
+/-- The admission wait on the machine-await composition: awaits the leaf promise await as a task-op
+through `awaitOp` on the caller's shared push, mapping its channel onto this adapter's typed send
+failure. -/
+private async def waitAdmissionMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (hooks : LeanIn.Runtime.Hooks)
+    (signal : IO.Promise (Except IO.Error Unit)) :
+    Except Error Unit := do
+  let _unused := u
+  let result : Except IO.Error Unit :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Runtime.Leaf.awaitPromiseE hooks signal))
+  let mapped : Except Error Unit :=
+    match result with
+    | .ok () => .ok ()
+    | .error error => .error (.sendFailed
+        s!"the request body source admission failed: {error}")
+  return mapped
+
+/-- Wait for a source step's admission signal on the machine-await composition, mapping its channel
+onto this adapter's. The pool job resolves it from its own thread, so the carrier parks without
+blocking.
+
+Mapping note: the hand-written CPS step
+`(Leaf.awaitPromiseE hooks signal).step (fun result ctx' => k ... ctx') ctx` is replaced by the
+compiled `waitAdmissionMachine`, which awaits `Leaf.awaitPromiseE hooks signal` as a task-op through
+`LeanIn.Async.awaitOp` on the step's `resumeShared` push; the awaited op's `Except IO.Error Unit` stays
+in the value and is mapped to the typed `.sendFailed` inside the machine, so an admission failure keeps
+its error text. -/
 private def waitAdmission (hooks : LeanIn.Runtime.Hooks)
     (signal : IO.Promise (Except IO.Error Unit)) : EA Unit :=
-  ⟨fun k ctx => (LeanIn.Runtime.Leaf.awaitPromiseE hooks signal).step
-    (fun result ctx' => k (match result with
-      | .ok () => .ok ()
-      | .error error => .error (.sendFailed
-          s!"the request body source admission failed: {error}")) ctx') ctx⟩
+  show LeanIn.Task.Async (Except Error Unit) from do
+    let push ← LeanIn.Task.Async.resumeShared
+    let result? ← waitAdmissionMachine () push hooks signal
+    match result? with
+    | .ok result => pure result
+    | .error error => LeanIn.Task.Async.ofIO (throw error)
 
 /-- Whether the step's pool job admitted the callback. The recorded state is read first, so an
 already-admitted step costs one ref read and does not park; only an unresolved admission waits on

@@ -74,6 +74,15 @@ lean_exe «http-racetrace-contract» where
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The focused send-side admission real-execution trace contract: the gated source callbacks
+and public exchange entry produce a live send-side crossing trace, paired by the M1 shape oracle
+against the frozen base-execution reference trace, with a constructed divergent control
+rejected. -/
+lean_exe «http-sendtrace-contract» where
+  root := `SendTraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The focused HTTP/2 check: every H2 case, the one-shot and multiplexer loopback rows included,
 plus the verified TLS route cases, without the rest of the suite. -/
 lean_exe «http-h2-check» where
