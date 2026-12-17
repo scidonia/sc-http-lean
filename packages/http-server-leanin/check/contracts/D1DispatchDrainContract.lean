@@ -8,13 +8,17 @@
   `RequestMailbox`, `DispatchRequest`/`BufferedRequest` cancellation tokens, `Mailbox.counts`/
   `Mailbox.waitFor`, `DispatchReport` and `HarnessClock` values. Each scenario builds its own
   executor, route, mailbox, gates and handler state; the check-owned gates and tallies live under
-  one `Std.Mutex` whose condition variable signals every state change.
+  one `Std.Mutex` whose condition variable signals every state change. D6.1 acts on the route's
+  pre-carrier startup-error path (`p = 0`) before any socket exists; D6.2 pre-fires its stop
+  token before route start.
 
   Boundary: the public dispatched route's teardown surface: route admission stop after
   `options.stop?` is fired with `Task.Cancel.cancel`, per-request cancellation-token observation
   at the handler, the typed step/handler/close report returned by the route, mailbox shutdown and
-  counts, and the client-observed response bytes or EOF on the `127.0.0.1` loopback connection.
-  No internal adapter call, external network, model, wall clock, or fixture file is involved.
+  counts, the pre-carrier startup-error cleanup (`Mailbox.closeChannels` and post-close offer
+  refusal), the already-set stop-token startup path, and the client-observed response bytes or
+  EOF on the `127.0.0.1` loopback connection. No internal adapter call, external network, model,
+  wall clock, or fixture file is involved.
   Time-dependent scenarios drive `LeanIn.Runtime.HarnessClock` only (`HarnessClock.pending`,
   `HarnessClock.advance`, `HarnessClock.now`) and never sleep on a live clock.
 
@@ -24,7 +28,9 @@
   1`, D3.2 at `p = 1` with `count? = some 2`, each with one capacity-1 mailbox and a fresh
   `HarnessClock` supplied to `.cancelAfter`; D4.1 at `p = 2` with `count? = some 2` and two inline
   handlers; D4.2 at `p = 1` with `count? = some 2` and one capacity-1 mailbox; D5 at `p = 1` with
-  `count? = some 1` and no stop token.
+  `count? = some 1` and no stop token; D6.1 at `p = 0` with `count? = some 1`, one capacity-1
+  mailbox and no stop token; D6.2 at `p = 1` with `count? = some 1`, one capacity-1 mailbox and
+  a stop token already fired with `Task.Cancel.cancel` before the route starts.
 
   When: D1 keeps one connection alive across two requests and fires the stop token before a
   second connection connects and sends nothing; D2 keeps one mailbox handler running, queues one
@@ -33,7 +39,9 @@
   releases the handler (D3.1) or advances the harness clock once (D3.2); D4.1 releases a gated
   inline handler into a scripted error while its cooperative sibling waits on its release
   channel; D4.2 sends a failing mailbox handler request then a succeeding one; D5 sends one
-  scripted request with no stop token.
+  scripted request with no stop token; D6.1 calls `serveDispatchedWithReport` directly at `p = 0`
+  with a never-invoked mailbox handler, an `announce` invocation counter and one `Mailbox.offer`
+  probe; D6.2 fires the stop token before route start and reads one loopback connection B to EOF.
 
   Then:
     1. D1.1 inline: A's two parsed responses match the scripted status and body bytes; B's
@@ -84,11 +92,23 @@
     9. D5.2 mailbox: the same exchange with the five teardown steps in fixed order and every
        status clean, a mailbox report of one stopped loop and 0 withheld drained, and the same
        client-bound and handler-bound counts.
+    10. D6.1 pre-carrier startup error at `p = 0`: the direct route call throws `.userError`
+        whose message equals `LeanIn.Runtime.serveGroupZeroCarriersMessage`, `announce` was
+        never invoked, handler starts, completions and failure callbacks are 0, the post-return
+        mailbox counts are all 0, and the later `Mailbox.offer` throws `.userError` whose exact
+        message is the mailbox-shutdown refusal.
+    11. D6.2 already-set stop token before route start: the pre-fired token is observed set, B's
+        read-to-end is empty with zero handler starts, the route inner outcome is `.ok ()`, the
+        report is closed with the five teardown steps in fixed order and every status clean,
+        group accepted and settled are 1, `refusedConnections` is 1 bound to B's empty EOF and
+        zero starts, handlers are closed with 0 accepted, settled, requests and failures, all
+        handler outcomes are 0, the mailbox report has one stopped loop and 0 withheld drained,
+        and post-return mailbox counts are all 0.
 
   Why: D1 pins the dispatched route's teardown report, lossless `.settle` close, typed `.abort`
   and `.cancelAfter` cancellation outcomes, inline-failure propagation with cooperative sibling
-  cancellation, mailbox failure containment, and the per-step report ordering at the public
-  route boundary.
+  cancellation, mailbox failure containment, pre-carrier startup-error cleanup, the already-set
+  stop-token startup path, and the per-step report ordering at the public route boundary.
 
   Run from `packages/http-server-leanin/check/contracts`:
     lake build http-server-leanin-d1-drain-contract &&
@@ -279,6 +299,8 @@ def d4MboxFailTarget : String := "/d4/mbox/fail"
 def d4MboxOkTarget : String := "/d4/mbox/ok"
 def d5InlineTarget : String := "/d5/inline"
 def d5MailboxTarget : String := "/d5/mailbox"
+def d6UnusedTarget : String := "/d6/unused"
+def d6RefusedTarget : String := "/d6/refused"
 
 /-- The scripted error message both the failing handler and the typed route report carry. -/
 def scriptedMessage : String := "D1: the inline handler failed with its scripted error"
@@ -1513,6 +1535,160 @@ def runD52 : IO Bool := do
     ({} : DispatchOptions) (driveD5 sync d5MailboxTarget)
   checkD5 d5MailboxLabel false d5MailboxTarget sync result
 
+/-! ## D6 — pre-carrier startup error and already-set stop token -/
+
+/-- The exact refusal a post-shutdown `Mailbox.offer` reports. -/
+def d6MailboxShutDownMessage : String :=
+  "HttpServerLeanin.Dispatch.Mailbox.offer: the mailbox has been shut down"
+
+/-- Compare a caught error against an exact `.userError` message; `none` means the call returned. -/
+def caughtErrorIsUserMessage (expected : String) : Option IO.Error → Bool
+  | some (.userError message) => message == expected
+  | _ => false
+
+def describeOptionError : Option IO.Error → String
+  | none => "returned"
+  | some error => s!"threw {error}"
+
+structure D61Observation where
+  routeError : Option IO.Error
+  offerError : Option IO.Error
+  announceCalls : Nat
+  afterCounts : MailboxCounts
+
+def d61Label : String :=
+  "D6.1 pre-carrier startup error at p = 0 on the mailbox selection: the route throws the exact zero-carrier error with no announce call, zero handler starts, completions or failure callbacks, all-zero mailbox counts, and a later offer refused with the exact mailbox-shutdown error"
+
+def checkD61 (sync : CheckSync) (observation : D61Observation) : IO Bool := do
+  let finalState ← sync.snapshot
+  let routeOk := caughtErrorIsUserMessage LeanIn.Runtime.serveGroupZeroCarriersMessage
+    observation.routeError
+  let offerOk := caughtErrorIsUserMessage d6MailboxShutDownMessage observation.offerError
+  let announceOk := observation.announceCalls == 0
+  let handlerTalliesOk := tallyIs finalState d6UnusedTarget 0 0
+    && totalStarted finalState == 0 && finalState.failureCount == 0
+  let counts := observation.afterCounts
+  let countsOk := counts.admitted == 0 && counts.withheld == 0
+    && counts.running == 0 && counts.completed == 0
+  let ok := routeOk && offerOk && announceOk && handlerTalliesOk && countsOk
+  if ok then do
+    reportPass d61Label
+  else do
+    reportFailure d61Label
+      s!"route [{describeOptionError observation.routeError}]; \
+        offer [{describeOptionError observation.offerError}]; \
+        announceCalls {observation.announceCalls}; \
+        state [{describeCheckState finalState}]; \
+        counts [{describeMailboxCounts counts}]"
+  pure ok
+
+def runD61 : IO Bool := do
+  let sync ← CheckSync.new [d6UnusedTarget]
+  let announceCalls ← IO.mkRef (0 : Nat)
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let onFailure : IO.Error → IO Unit := fun error => sync.recordFailure error
+  let mailbox ←
+    RequestMailbox.new Unit executor (recordingMailboxHandler sync) onFailure 1 1
+  let routeCall : Except IO.Error Unit ←
+    try
+      let _ ← HttpServerLeanin.serveDispatchedWithReport executor () 0
+        (LeanIn.Runtime.loopback 0) (.mailbox mailbox)
+        (count? := some 1)
+        (announce := fun _ _ => do
+          let count ← announceCalls.get
+          announceCalls.set (count + 1))
+      pure (.ok ())
+    catch error => pure (.error error)
+  let routeError : Option IO.Error :=
+    match routeCall with
+    | .error error => some error
+    | .ok () => none
+  let afterCounts ← Mailbox.counts mailbox.mailbox
+  let offerCall : Except IO.Error Unit ←
+    try
+      let _ ← Mailbox.offer mailbox.mailbox (LeanIn.Task.Async.ofIO (pure ()))
+      pure (.ok ())
+    catch error => pure (.error error)
+  let offerError : Option IO.Error :=
+    match offerCall with
+    | .error error => some error
+    | .ok () => none
+  let finalAnnounceCalls ← announceCalls.get
+  executor.stop
+  checkD61 sync { routeError := routeError, offerError := offerError,
+                   announceCalls := finalAnnounceCalls, afterCounts := afterCounts }
+
+structure D62Observation where
+  bEnd : Except String ByteArray
+
+def d62Label : String :=
+  "D6.2 already-set stop token before route start on the mailbox selection: the pre-fired token is observed set, B's read-to-end is empty with zero handler starts, and the report is closed with the five clean steps, one refused connection, zero handler tickets, a one-loop mailbox report and all-zero post-return mailbox counts"
+
+def driveD62 (port : Nat) (runner : CarrierRunner) : IO D62Observation := do
+  let clientB ← runner.runOrThrow (connectPort port)
+  let bEnd ← runner.runOrThrow (readUntilEnd clientB ByteArray.empty)
+  let _ ← runner.runOrThrow (closeClientQuietly clientB)
+  pure { bEnd := bEnd }
+
+def checkD62 (sync : CheckSync) (preFiredSet : Bool)
+    (mailbox : RequestMailbox Unit) (result : RouteRunResult D62Observation) : IO Bool := do
+  let finalState ← sync.snapshot
+  let afterCounts ← Mailbox.counts mailbox.mailbox
+  match result.report, result.client with
+  | some report, .ok observation => do
+      let preFiredOk := preFiredSet
+      let bEndOk := endEmpty observation.bEnd
+      let startZero := tallyIs finalState d6RefusedTarget 0 0
+        && totalStarted finalState == 0 && finalState.failureCount == 0
+      let servedOk := servedOkUnit result.served
+      let outcomeOk := outcomeIsClosed report.outcome
+      let groupOk := report.group.accepted == 1 && report.group.settled == 1
+      let refusedOk := report.refusedConnections == 1 && bEndOk && startZero
+      let handlersOk := drainReportMatches report.handlers .closed 0 0 0 0
+      let countsOk := handlerCountsMatch report.handlerOutcomes 0 0 0 0 0
+      let stepsOk := stepsHaveShape report.steps .clean
+      let mailboxOk := mailboxReportMatches report 1 0
+      let afterOk := afterCounts.admitted == 0 && afterCounts.withheld == 0
+        && afterCounts.running == 0 && afterCounts.completed == 0
+      let ok := preFiredOk && bEndOk && startZero && servedOk && outcomeOk
+        && groupOk && refusedOk && handlersOk && countsOk && stepsOk
+        && mailboxOk && afterOk
+      if ok then do
+        reportPass d62Label
+      else do
+        reportFailure d62Label
+          s!"preFiredSet {preFiredSet}; B read-to-end [{describeEnd observation.bEnd}]; \
+            state [{describeCheckState finalState}]; served {describeServedUnit result.served}; \
+            outcome {describeOutcome report.outcome}; group {reprStr report.group}; \
+            handlers {reprStr report.handlers}; \
+            counts {describeHandlerCounts report.handlerOutcomes}; \
+            refusedConnections {report.refusedConnections}; steps [{describeSteps report.steps}]; \
+            mailbox {describeMailboxReport report}; \
+            after counts [{describeMailboxCounts afterCounts}]"
+      pure ok
+  | _, _ => do
+      let clientText := match result.client with
+        | .ok _ => "ok"
+        | .error error => s!"error {error}"
+      reportFailure d62Label
+        s!"the route returned no report/client observation: client {clientText}; \
+          report present {result.report.isSome}; served {describeServedUnit result.served}"
+      pure false
+
+def runD62 : IO Bool := do
+  let sync ← CheckSync.new [d6RefusedTarget]
+  let stopToken ← LeanIn.Task.Cancel.new
+  LeanIn.Task.Cancel.cancel stopToken
+  let preFiredSet ← LeanIn.Task.Cancel.isSet stopToken
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let onFailure : IO.Error → IO Unit := fun error => sync.recordFailure error
+  let mailbox ←
+    RequestMailbox.new Unit executor (recordingMailboxHandler sync) onFailure 1 1
+  let result ← withReportRoute executor 1 1 (.mailbox mailbox)
+    ({ stop? := some stopToken } : DispatchOptions)
+    driveD62
+  checkD62 sync preFiredSet mailbox result
+
 end D1DispatchDrainContract
 
 open D1DispatchDrainContract
@@ -1527,7 +1703,9 @@ def main : IO UInt32 := do
   let d42 ← runD42
   let d51 ← runD51
   let d52 ← runD52
-  if d11 && d12 && d2 && d31 && d32 && d41 && d42 && d51 && d52 then do
+  let d61 ← runD61
+  let d62 ← runD62
+  if d11 && d12 && d2 && d31 && d32 && d41 && d42 && d51 && d52 && d61 && d62 then do
     IO.println "D1 dispatch drain contract: all assertions passed"
     pure 0
   else do
