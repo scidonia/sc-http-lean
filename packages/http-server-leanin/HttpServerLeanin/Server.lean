@@ -1374,7 +1374,11 @@ policy, and a failure the callback itself raises is not contained: it fails that
 the call reports it as the route's error. This is this adapter's compatibility
 behavior, and it differs from upstream `Runtime.serveShared`, which stops accepting on the first
 admitted-body failure and reports it as the call's error. Upstream's fail-stop is available only
-by not using this adapter route. -/
+by not using this adapter route.
+Kept in CPS form: the buffered handler body is handed to the runtime entry wrapped in
+`Shared.ofEAsync` — a finalizer-style entry shell around the caller's handler, which the machine
+composition does not express at this LeanIn version. Flip when LeanIn #205 lands finalizer
+composition over machine bodies. -/
 def serveShared {cap : Nat} (context : ServerContext cap)
     (address : Std.Net.SocketAddress) (count? : Option Nat := none)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
@@ -1399,7 +1403,12 @@ through the shared spawn route, whose completion can land on any carrier because
 awaiting it may be on another carrier; await that task as a runtime computation, so the drain's
 carrier is released while the handler runs; then resume the suspended pinned connection on its
 owner lane with the response, or report the failure through `onHandlerFailure` and resume the
-connection with no response. -/
+connection with no response.
+Kept in CPS form: the dispatched handler computation is offered to the mailbox as a
+shared-executor spawn whose resume callback the route supplies — a spawn-shell with a
+hand-managed resume, which the machine composition does not express with join and withdrawal
+semantics at this LeanIn version. Flip when LeanIn #205 lands spawn-shell composition so a
+spawned worker is a machine child with join semantics. -/
 private def mailboxJob {cap : Nat} {Context : Type} (executor : LeanIn.Runtime.Executor cap)
     (mailbox : RequestMailbox Context) (context : Context) (request : BufferedRequest)
     (resume : LeanIn.Runtime.PinnedConn.LeafResult (Option Http.Server.Response) → IO Unit) :

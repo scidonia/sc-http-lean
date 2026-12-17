@@ -112,6 +112,16 @@ lean_exe «http-h1trace-contract» where
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The focused HTTP/2 route real-execution trace contract: the interleaved concurrent streams,
+the fragmented DATA gated pull under `.mailbox`, the `.inline` handler delivery, and the
+stream-local pre-response failure produce live crossing traces at the client, handler, body-cursor
+and failure-callback boundaries, paired by the M1 shape oracle against the frozen base-execution
+reference traces, with a constructed divergent control rejected. -/
+lean_exe «http-h2trace-contract» where
+  root := `H2TraceContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The focused HTTP/2 check: every H2 case, the one-shot and multiplexer loopback rows included,
 plus the verified TLS route cases, without the rest of the suite. -/
 lean_exe «http-h2-check» where
