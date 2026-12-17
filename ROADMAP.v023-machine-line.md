@@ -96,6 +96,91 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#steering",
+      "reason": "W1 census found one more forced-bump compile breakage outside revision 2's class as recorded: packages/http-server-leanin/check/SseWebSocketInterleavingContract.lean:876 uses LeanIn.Runtime.awaitPromiseE (moved to LeanIn.Runtime.Leaf.awaitPromiseE with Hooks at v0.20.0). The file is owned by nobody: W1 owns check/contracts/ only and W2's list has no http-server check files. Granting it to W1 with a claim, and to W2 for its migration pass on the same terms as Exchange.lean: W1 applies the mechanical namespace-move fix, W2 re-owns during migration. No other item owned the path, so no overlap-based shared-surface applies; the boundary basis is used because no in-flight item owned the file.",
+      "changes": [
+        {
+          "item": "W1",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Carrier.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "bench",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Carrier.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/http-server-leanin/check/SseWebSocketInterleavingContract.lean",
+            "bench",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md"
+          ]
+        },
+        {
+          "item": "W2",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "packages/transport-leanin/TransportLeanin.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/transport-leanin/TransportLeanin/Refinement.lean",
+            "packages/transport-leanin/TransportLeanin/Config.lean",
+            "packages/transport-leanin/TransportLeanin/Error.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Client.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Compat.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H1.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/HttpServerLeanin/StdHandler.lean",
+            "tests"
+          ],
+          "to": [
+            "packages/transport-leanin/TransportLeanin.lean",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/transport-leanin/TransportLeanin/Refinement.lean",
+            "packages/transport-leanin/TransportLeanin/Config.lean",
+            "packages/transport-leanin/TransportLeanin/Error.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Client.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Compat.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H1.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/HttpServerLeanin/StdHandler.lean",
+            "packages/http-server-leanin/check/SseWebSocketInterleavingContract.lean",
+            "tests"
+          ]
+        }
+      ]
     }
   ],
   "collector": "dag/v023-machine-line",
@@ -149,6 +234,7 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
         "packages/transport-leanin/TransportLeanin/H2/Carrier.lean",
         "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/http-server-leanin/check/SseWebSocketInterleavingContract.lean",
         "bench",
         "docs/PERFORMANCE.md",
         "AGENTS.md"
@@ -189,7 +275,8 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "packages/http-server-leanin/HttpServerLeanin/H2.lean",
         "packages/http-server-leanin/HttpServerLeanin/Server.lean",
         "packages/http-server-leanin/HttpServerLeanin/StdHandler.lean",
-        "tests/"
+        "packages/http-server-leanin/check/SseWebSocketInterleavingContract.lean",
+        "tests"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
