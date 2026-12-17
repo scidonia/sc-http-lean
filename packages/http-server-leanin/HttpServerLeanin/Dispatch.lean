@@ -96,9 +96,18 @@ inductive CloseOutcome where
   | aborted
   | stepFailed (step : TeardownStep) (error : IO.Error)
 
+/-- What one mailbox shutdown reported: the number of drain loops observed exited and the number
+of withheld jobs re-offered into a channel and drained. -/
+structure MailboxCloseReport where
+  loopsStopped : Nat
+  withheldDrained : Nat
+
 /-- The observational report of one dispatched route: the terminal outcome, one record per
 teardown step in fixed order, the group and route handler drain reports, the handler outcome
-counts and the number of connections refused at the route boundary after route stop. -/
+counts, the number of connections refused at the route boundary after route stop, and — for the
+mailbox selection — the report `Mailbox.shutdown` returned when the `closeMailboxes` step was
+clean. `mailbox?` is `none` for the inline selection (whose `closeMailboxes` step is `notNeeded`)
+and `none` when `Mailbox.shutdown` threw (the failed step and the outcome carry the error). -/
 structure DispatchReport where
   outcome : CloseOutcome
   steps : List StepRecord
@@ -106,6 +115,7 @@ structure DispatchReport where
   handlers : LeanIn.Runtime.Drain.Report
   handlerOutcomes : HandlerCounts
   refusedConnections : Nat
+  mailbox? : Option MailboxCloseReport := none
 
 /-- What one dispatched request's body is: the live owner-lane cursor under inline dispatch, or
 the bytes the route buffered before offering under mailbox dispatch. -/
@@ -183,12 +193,6 @@ private def WithheldQueue.pop? {Job : Type} (q : WithheldQueue Job) :
       match q.back.reverse with
       | [] => none
       | job :: rest => some (job, { q with front := rest, back := [] })
-
-/-- What one mailbox shutdown reported: the number of drain loops observed exited and the number
-of withheld jobs re-offered into a channel and drained. -/
-structure MailboxCloseReport where
-  loopsStopped : Nat
-  withheldDrained : Nat
 
 /-- A read-only observation of one mailbox's counts. `admitted` is the number of jobs placed
 into a channel, `withheld` the number currently in the withheld register, `running` the number
