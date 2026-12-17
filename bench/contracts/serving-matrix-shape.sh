@@ -14,8 +14,10 @@
 # per (arm, round) of the sixteen declared arms and round count, arms appearing
 # in the declared order within each round, each line matching `matrix <round>
 # <arm> url_port=<digits> req_s=<number> p50=<number+unit> p99=<number+unit>`,
-# and a non-empty raw file per (arm, round). Figure values are deliberately
-# never asserted.
+# and a non-empty raw file per (arm, round). Each measured Lean arm's matrix
+# line is immediately followed by its `matrix-carrier` rows with round, arm,
+# mode, worker-order carrier binding, and cadence literal; anchor arms and the
+# warmup emit none. Figure and snapshot values are deliberately never asserted.
 # Run from the repository root.
 set -u
 
@@ -41,6 +43,9 @@ declare -A round_order=()
 # The pattern is a fixed program constant, not an expression of this shell.
 # shellcheck disable=SC2016
 matrix_line_re='^matrix ([1-9][0-9]*) (h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-serve-m1|h2-serve-4|h2-inline|h2-inline-m1|node-h1|node-h2|node-h2-m1|hyper-h1|hyper-h2|hyper-h2-m1) url_port=([0-9]+) req_s=([^ ]+) p50=([^ ]+) p99=([^ ]+)$'
+# The pattern is a fixed program constant, not an expression of this shell.
+# shellcheck disable=SC2016
+carrier_line_re='^matrix-carrier round=([1-9][0-9]*) arm=(h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-serve-m1|h2-serve-4|h2-inline|h2-inline-m1) mode=(h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline) carrier=([0-9]+) worker_index=([0-9]+) park_count=[0-9]+ unpark_count=[0-9]+ queue_depth=[0-9]+ pinned_depth=[0-9]+ metered=false cadence=after-route-return-before-executor-stop$'
 
 rc=0
 timeout --kill-after=10s 180s \
@@ -137,6 +142,137 @@ for rnd in 1 2; do
 done
 if [ "$fail" -eq 0 ]; then
   printf 'PASS matrix: 32 lines, declared order both rounds, shapes bound\n'
+fi
+
+# Phase: carrier rows — grouping, binding, count, mode, and absence.
+declare -A carrier_matrix_line=()
+declare -A carrier_group_seen=()
+declare -A carrier_group_line=()
+carrier_total=0
+carrier_before_matrix=0
+carrier_ok=1
+first_matrix_line=0
+lineno=0
+while IFS= read -r line; do
+  lineno=$((lineno + 1))
+  if [[ $line =~ ${matrix_line_re} ]]; then
+    if [ "$first_matrix_line" -eq 0 ]; then
+      first_matrix_line=$lineno
+    fi
+    carrier_matrix_line["${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"]=$lineno
+  elif [[ $line == matrix-carrier* ]]; then
+    carrier_total=$((carrier_total + 1))
+    if [ "$first_matrix_line" -eq 0 ]; then
+      carrier_before_matrix=$((carrier_before_matrix + 1))
+    fi
+    if [[ $line =~ ${carrier_line_re} ]]; then
+      rnd="${BASH_REMATCH[1]}"
+      arm="${BASH_REMATCH[2]}"
+      mode="${BASH_REMATCH[3]}"
+      carrier_index="${BASH_REMATCH[4]}"
+      worker_index="${BASH_REMATCH[5]}"
+      case "$arm" in
+      h2-serve-m1 | h2-serve-4) want_mode=h2-serve ;;
+      h2-inline-m1) want_mode=h2-inline ;;
+      *) want_mode="$arm" ;;
+      esac
+      if [ "$mode" != "$want_mode" ]; then
+        printf 'FAIL carrier: round %s arm %s has mode=%s, expected %s\n' \
+          "$rnd" "$arm" "$mode" "$want_mode" >&2
+        carrier_ok=0
+        fail=1
+      fi
+      gkey="$rnd:$arm"
+      gseq="${carrier_group_seen[$gkey]:-0}"
+      if [ "$carrier_index" -ne "$gseq" ] || [ "$worker_index" -ne "$gseq" ]; then
+        printf 'FAIL carrier: round %s arm %s row %d has carrier=%s worker_index=%s, expected %d\n' \
+          "$rnd" "$arm" "$gseq" "$carrier_index" "$worker_index" "$gseq" >&2
+        carrier_ok=0
+        fail=1
+      fi
+      carrier_group_line["$gkey:$gseq"]=$lineno
+      carrier_group_seen[$gkey]=$((gseq + 1))
+    else
+      printf 'FAIL carrier: malformed matrix-carrier row %s\n' "$line" >&2
+      carrier_ok=0
+      fail=1
+    fi
+  fi
+done <"$driver_log"
+
+lean_arms="h1-serve h1-shared h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1"
+for rnd in 1 2; do
+  for arm in $lean_arms; do
+    case "$arm" in
+    h1-dispatched-n | h2-serve-4) expected_n=4 ;;
+    *) expected_n=1 ;;
+    esac
+    gkey="$rnd:$arm"
+    seen="${carrier_group_seen[$gkey]:-0}"
+    mline="${carrier_matrix_line[$gkey]:-0}"
+    if [ "$seen" -ne "$expected_n" ]; then
+      printf 'FAIL carrier: round %s arm %s has %d matrix-carrier rows, expected %d\n' \
+        "$rnd" "$arm" "$seen" "$expected_n" >&2
+      carrier_ok=0
+      fail=1
+      continue
+    fi
+    if [ "$mline" -eq 0 ]; then
+      printf 'FAIL carrier: round %s arm %s has no matrix summary line to follow\n' \
+        "$rnd" "$arm" >&2
+      carrier_ok=0
+      fail=1
+      continue
+    fi
+    k=0
+    while [ "$k" -lt "$expected_n" ]; do
+      c_line="${carrier_group_line["$gkey:$k"]:-0}"
+      want_line=$((mline + 1 + k))
+      if [ "$c_line" -ne "$want_line" ]; then
+        printf 'FAIL carrier: round %s arm %s row %d at line %s, expected immediately after its matrix line at line %s (position %s)\n' \
+          "$rnd" "$arm" "$k" "$c_line" "$mline" "$want_line" >&2
+        carrier_ok=0
+        fail=1
+      fi
+      k=$((k + 1))
+    done
+  done
+done
+
+if [ "$carrier_total" -ne 32 ]; then
+  printf 'FAIL carrier: %d matrix-carrier rows, expected exactly 32 for the ten Lean arms across two rounds\n' \
+    "$carrier_total" >&2
+  carrier_ok=0
+  fail=1
+fi
+
+if [ "$carrier_before_matrix" -ne 0 ]; then
+  printf 'FAIL carrier: %d matrix-carrier rows emitted before the first matrix line (warmup emits none)\n' \
+    "$carrier_before_matrix" >&2
+  carrier_ok=0
+  fail=1
+fi
+
+for anchor in node-h1 node-h2 node-h2-m1 hyper-h1 hyper-h2 hyper-h2-m1; do
+  hits="$(grep -cE "^matrix-carrier round=[0-9]+ arm=${anchor} " "$driver_log" || true)"
+  if [ "${hits:-0}" -ne 0 ]; then
+    printf 'FAIL carrier: anchor arm %s emitted %s matrix-carrier rows, expected none\n' \
+      "$anchor" "$hits" >&2
+    carrier_ok=0
+    fail=1
+  fi
+done
+
+detector_count="$(grep -c '^matrix-carrier ' "$driver_log" || true)"
+if [ "${detector_count:-0}" -ne 32 ]; then
+  printf 'FAIL carrier: ^matrix-carrier detector found %s rows in the same run, expected the 32 Lean-arm rows as affirmative control\n' \
+    "${detector_count:-0}" >&2
+  carrier_ok=0
+  fail=1
+fi
+
+if [ "$carrier_ok" -eq 1 ]; then
+  printf 'PASS carrier: 32 rows grouped after the Lean matrix lines, modes and carriers bound; anchors and warmup emit none\n'
 fi
 
 # Phase: raw files — one non-empty file per (arm, round).

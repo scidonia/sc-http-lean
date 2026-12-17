@@ -10,15 +10,19 @@
 # Outcome: for each mode invocation (including the `h2-serve --workers 4` row)
 # the executable prints one `PORT <n>` line, serves a small h2load run against
 # exactly the announced port (10 succeeded, 0 failed, 10 2xx, zero 3xx/4xx/5xx),
-# and exits 0 within a bounded wait after its stdin closes. Throughput and
-# latency figures are deliberately never asserted.
+# and exits 0 within a bounded wait after its stdin closes. After the route
+# returns it prints one `serve-carrier` row per carrier, in worker order, with
+# the exact keys and cadence literal, and the metered `h2-serve --metered`
+# invocation emits its `serve-carrier` row beside the existing `serve-metrics`
+# lines. Throughput, latency, and snapshot values are deliberately never
+# asserted.
 # Run from the repository root.
 set -u
 
 fail=0
 cleanup_server() {
   # $1 = server pid, $2 = fifo, $3 = stdout capture; idempotent.
-  exec 3>&- 2>/dev/null
+  exec 3>&-
   if kill -0 "$1" 2>/dev/null; then
     kill "$1" 2>/dev/null
   fi
@@ -42,6 +46,55 @@ wait_for_port() {
   return 1
 }
 
+check_serve_carriers() {
+  # $1 = invocation label, $2 = stdout capture, $3 = mode name,
+  # $4 = expected row count, $5 = expected metered flag.
+  local label="$1" out_file="$2" mode="$3" expected_n="$4" metered_flag="$5"
+  local carrier_re line port_line lineno=0 total=0 seq=0 row_c row_w ok=1
+  # The pattern is a fixed program constant, not an expression of this shell.
+  # shellcheck disable=SC2016
+  carrier_re="^serve-carrier mode=${mode} carrier=([0-9]+) worker_index=([0-9]+) park_count=[0-9]+ unpark_count=[0-9]+ queue_depth=[0-9]+ pinned_depth=[0-9]+ metered=${metered_flag} cadence=after-route-return-before-executor-stop\$"
+  port_line="$(grep -n '^PORT [0-9]\{1,5\}$' "$out_file" | head -n 1 | cut -d: -f1)"
+  while IFS= read -r line; do
+    lineno=$((lineno + 1))
+    case "$line" in
+    serve-carrier*) ;;
+    *) continue ;;
+    esac
+    total=$((total + 1))
+    if ! [[ $line =~ $carrier_re ]]; then
+      printf 'FAIL %s: malformed serve-carrier row %s\n' "$label" "$line" >&2
+      ok=0
+      fail=1
+      continue
+    fi
+    row_c="${BASH_REMATCH[1]}"
+    row_w="${BASH_REMATCH[2]}"
+    if [ "$row_c" -ne "$seq" ] || [ "$row_w" -ne "$seq" ]; then
+      printf 'FAIL %s: serve-carrier row %d has carrier=%s worker_index=%s, expected %d\n' \
+        "$label" "$seq" "$row_c" "$row_w" "$seq" >&2
+      ok=0
+      fail=1
+    fi
+    seq=$((seq + 1))
+    if [ -z "$port_line" ] || [ "$lineno" -le "$port_line" ]; then
+      printf 'FAIL %s: serve-carrier row at line %d is not after the PORT line\n' "$label" "$lineno" >&2
+      ok=0
+      fail=1
+    fi
+  done <"$out_file"
+  if [ "$total" -ne "$expected_n" ]; then
+    printf 'FAIL %s: %d serve-carrier rows, expected exactly %d for mode %s (metered=%s)\n' \
+      "$label" "$total" "$expected_n" "$mode" "$metered_flag" >&2
+    ok=0
+    fail=1
+  fi
+  if [ "$ok" -eq 1 ]; then
+    printf 'PASS %s: %d serve-carrier rows, carrier 0..%d bound, after PORT\n' \
+      "$label" "$total" "$((expected_n - 1))"
+  fi
+}
+
 for row in \
   h1-serve \
   h1-shared \
@@ -50,9 +103,18 @@ for row in \
   h1-dispatched-mailbox \
   h2-serve \
   "h2-serve --workers 4" \
-  h2-inline; do
+  h2-inline \
+  "h2-serve --metered"; do
   read -r -a mode_args <<< "$row"
   mode="${mode_args[0]}"
+  expected_n=1
+  metered_flag=false
+  case "$row" in
+  h1-dispatched-n | "h2-serve --workers 4") expected_n=4 ;;
+  esac
+  case "$row" in
+  *--metered*) metered_flag=true ;;
+  esac
   out_file="$(mktemp "${TMPDIR:-/tmp}/bench-serving-out.XXXXXX")"
   in_fifo="$(mktemp -u "${TMPDIR:-/tmp}/bench-serving-in.XXXXXX")"
   mkfifo "$in_fifo"
@@ -104,7 +166,7 @@ for row in \
     continue
   fi
 
-  exec 3>&- 2>/dev/null
+  exec 3>&-
   i=0
   while [ "$i" -lt 300 ] && kill -0 "$server_pid" 2>/dev/null; do
     i=$((i + 1))
@@ -123,6 +185,15 @@ for row in \
       fail=1
     else
       printf 'PASS %s: port %s, h2load 10/0 2xx, clean exit\n' "$row" "$port"
+      check_serve_carriers "$row" "$out_file" "$mode" "$expected_n" "$metered_flag"
+      if [ "$metered_flag" = true ]; then
+        if ! grep -Eq '^serve-metrics mode=h2-serve ready=[0-9]+ parked=[0-9]+ carrier_count=[0-9]+ metered=true cadence=after-route-return-before-executor-stop$' "$out_file"; then
+          printf 'FAIL %s: serve-metrics summary line missing from the metered capture\n' "$row" >&2
+          fail=1
+        else
+          printf 'PASS %s: serve-metrics summary line present\n' "$row"
+        fi
+      fi
     fi
   fi
   rm -f "$in_fifo" "$out_file"

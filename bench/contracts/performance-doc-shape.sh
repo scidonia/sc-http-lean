@@ -10,7 +10,8 @@
 # Outcome: the document exists, is mdformat-clean, carries the required
 # headings and facts (the byte-identical body digest, the verified TCP_NODELAY
 # symmetry citation, the reference-instance cadence, the hyper runtime-model
-# gap framing, the workstation-baseline caveat), names the real reproduction
+# gap framing, the workstation-baseline caveat, the carrier-snapshot
+# Construction corroboration and cadence), names the real reproduction
 # commands, contains no superseded busy-spin figures, and contains no process
 # vocabulary.
 # Run from the repository root.
@@ -66,6 +67,32 @@ require_fact no-rivalry 'no rivalry is claimed'
 require_fact workstation-caveat 'workstation development-loop baselines'
 require_fact byte-identical 'byte-identical'
 require_fact parse-slice 'parseRequestHead'
+require_fact carrier-bullet 'Carrier snapshot rows (diagnostic, never asserted).'
+require_fact carrier-api '`Executor.carrierSnapshot`/`Executor.carrierSnapshots`'
+require_fact carrier-api-version 'plain-executor snapshot API (LeanIn `v0.21.0`, upstream #212)'
+require_fact carrier-row-serve 'serve-carrier'
+require_fact carrier-row-dispatcher 'dispatcher-carrier'
+require_fact carrier-row-matrix 'matrix-carrier'
+require_fact carrier-field-worker-index 'worker_index'
+require_fact carrier-field-park-count 'park_count'
+require_fact carrier-field-unpark-count 'unpark_count'
+require_fact carrier-field-queue-depth 'queue_depth'
+require_fact carrier-field-pinned-depth 'pinned_depth'
+require_fact carrier-independent-read 'independent approximate read at snapshot time'
+require_fact carrier-not-atomic 'not one atomic view'
+require_fact carrier-no-clock 'no clock is read'
+require_fact carrier-plain-and-metered 'available on plain and metered executors alike'
+require_fact carrier-metrics-untouched 'leaves the metered `Metrics.carriers` counters untouched'
+require_fact carrier-never-metered-only 'never confined to a metered-only run'
+require_fact carrier-diagnostic-corroboration 'diagnostic corroboration of CPU'
+require_fact carrier-burn-vs-parked 'burn versus parked waiting per carrier, never headline throughput'
+require_fact carrier-values-never 'their values are never'
+require_fact carrier-cadence-serving 'cadence=after-route-return-before-executor-stop'
+require_fact carrier-cadence-dispatcher 'cadence=after-pass-before-executor-stop'
+require_fact carrier-dispatcher-warmup 'including the discard warmup baseline pass 0'
+require_fact carrier-dispatcher-adjacency "immediately before its \`dispatcher <arm> <pass>\` summary line"
+require_fact carrier-matrix-adjacency "immediately after that arm's \`matrix\` row"
+require_fact carrier-anchors-warmup-none 'anchors and warmup rounds emit none'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS facts: required construction facts present\n'
 fi

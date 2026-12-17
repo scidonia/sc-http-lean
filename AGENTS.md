@@ -951,14 +951,18 @@ not checks.
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/microbench-structure.sh
   ```
-- Serving modes: asserts every serving mode announces its port, serves a small h2load load
-  cleanly bound to the announced port, and exits 0 on stdin EOF:
+- Serving modes: asserts every plain serving mode announces its port, serves a small h2load load
+  cleanly bound to the announced port, and exits 0 on stdin EOF, and adds one `h2-serve --metered`
+  run; asserts the `serve-carrier` row count, carrier-to-worker binding, cadence, and metered flag,
+  with snapshot values never asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
   ```
 - Serving matrix shape: asserts the matrix driver executes all sixteen arms (ours and the anchors,
   including the matched `-m 1` h2 arms) in alternating rounds with keyed summaries, version
-  metadata, and raw files:
+  metadata, and raw files, and asserts `matrix-carrier` row grouping beside each measured Lean
+  arm's `matrix` row and their absence for anchors and warmup, with snapshot values never
+  asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
   ```
@@ -975,7 +979,8 @@ not checks.
   nix develop "path:$PWD" -c bash bench/contracts/anchor-servers.sh
   ```
 - Dispatcher shape: asserts the dispatcher's two arms alternate A B A B with keyed meta and
-  summary lines against a loopback peer:
+  summary lines against a loopback peer on plain and metered runs, and asserts `dispatcher-carrier`
+  row pass binding and adjacency to the summary lines, with snapshot values never asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/dispatcher-shape.sh
   ```
@@ -1100,12 +1105,21 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   condition are retired, while the #205 spawn-shell keep-list entries remain. The other
   `v0.21.0` additions are not adopted in this change and remain follow-up scope: machine-form
   cancelable receive `PinnedConn.recvWith?` (#209), the heterogeneous-awaitable select idiom
-  documentation (#211), the plain-executor carrier snapshot (#212), compiled
+  documentation (#211), compiled
   `finally`/bracket finalization (#205), teardown ordering and refusal remedy with
   `Runtime.Drain`/`Service.drainWith` remaining the narrow admission/settlement combinators
   (#208, #197 narrow ownership), the listener abort flake fix (#207), and the lane-handoff
-  common core with SPSC/MPSC handoffs (#214/#215). This note records the upstream fix and the
-  route's adoption.
+  common core with SPSC/MPSC handoffs (#214/#215). The benchmark drivers adopt the
+  plain-executor carrier snapshot (#212): `bench-serving` and `bench-dispatcher` read
+  `Executor.carrierSnapshot`/`Executor.carrierSnapshots` per carrier beside the headline rows,
+  printing `serve-carrier` and `dispatcher-carrier` rows, and `run-serving-matrix.sh` forwards
+  the server's rows beside each measured Lean arm's `matrix` row as `matrix-carrier` rows. The
+  rows are diagnostic corroboration of CPU burn versus parked waiting per carrier, with values
+  never asserted; they are emitted on plain and metered runs and never metered-only, read after
+  route or pass return and before executor stop (the dispatcher includes the discard warmup
+  baseline pass 0), and leave the metered `Metrics.carriers` counters untouched. This note
+  records the upstream fix and the route's adoption, together with the benchmark drivers' snapshot
+  adoption.
 
 ### LeanIn 0.10 follow-ups
 
