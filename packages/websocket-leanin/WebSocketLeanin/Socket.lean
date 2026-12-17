@@ -17,6 +17,26 @@
   delivers consecutive, non-duplicated, non-lossy octets; the view retains only what one read took
   past its request.
 
+  The `{read, timer, stop}` composition is not composed locally. `readWith?` passes its
+  `ReceiveControls` — the caller's stop token and relative `readDeadline` — unchanged to
+  `WebSocketLeanin.Client.receiveWith?`. The client measures the relative budget once on the
+  carrier's captured clock (`TransportLeanin.Takeover.readOrigin?`) and enforces it around each
+  carrier read, reaching the carrier through `TransportLeanin.Takeover.readWith?` with the stop
+  token and the remaining whole-millisecond bound. That carrier read is the runtime's cancelable
+  receive: `LeanIn.Net.Tcp.recv?`/`LeanIn.Net.Tcp.PinnedClient.recv?` reach
+  `LeanIn.Net.ReadSlot.recv?`. A stop or spent budget releases the receive admission and leaves
+  the client and carrier usable, and this package writes no local select or first-wins wrapper.
+
+  LeanIn v0.21.0 documents the heterogeneous-awaitable select idiom as `LeanIn.Runtime.select`
+  over `SelectArm.cell` and `SelectArm.timer` arms (`docs/async-guide.md`, section "Spawn,
+  select, and a timer"; `docs/interface.md` §4; `LeanIn/Runtime/VM.lean` `SelectArm`/`select`),
+  with homogeneous `select!` as `Task.select` sum sugar and, for arbitrary heterogeneous awaited
+  operations, the first-wins `RawCell` wrapper idiom (`docs/interface.md` §5). At v0.21.0 the
+  runtime's `ReadSlot.recv?` races its readiness, stop, and optional deadline watcher handles
+  with `Runtime.Leaf.race` (`LeanIn/Net/Transport.lean`), which `docs/interface.md` describes as
+  `select` followed by loser cancellation. The view relies on that runtime operation rather than
+  composing a select or wrapper itself.
+
   The upgrade stays hidden in `connect`: the request head, handshake validation, and carrier
   takeover all happen inside `Client.connect`, and no head, handshake, or takeover surface is
   exposed here. `stream` supplies the `LeanIn.Net.ConnectedStream` record — the pinned v0.14
