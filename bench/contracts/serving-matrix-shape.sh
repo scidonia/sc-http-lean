@@ -11,13 +11,16 @@
 # Outcome: the driver exits 0 within a bounded wait and prints the keyed meta
 # lines (timestamp, h2load_version, git_head, uname, caveat, matched_concurrency,
 # arms, and the five anchor-toolchain versions) plus exactly one summary line
-# per (arm, round) of the sixteen declared arms and round count, arms appearing
-# in the declared order within each round, each line matching `matrix <round>
+# per (arm, round) of the twenty declared arms and round count, arms appearing
+# in the declared order within each round, including the four added arms
+# (`h2-inline-4`, `h2-shared`, `h2-shared-m1`, `h2-shared-4`) and the added
+# `h2-shared` mode binding, each line matching `matrix <round>
 # <arm> url_port=<digits> req_s=<number> p50=<number+unit> p99=<number+unit>`,
 # and a non-empty raw file per (arm, round). Each measured Lean arm's matrix
 # line is immediately followed by its `matrix-carrier` rows with round, arm,
-# mode, worker-order carrier binding, and cadence literal; anchor arms and the
-# warmup emit none. Figure and snapshot values are deliberately never asserted.
+# mode (including `h2-shared`), worker-order carrier binding, and cadence
+# literal; anchor arms and the warmup emit none. Figure and snapshot values are
+# deliberately never asserted.
 # Run from the repository root.
 set -u
 
@@ -42,10 +45,10 @@ declare -A round_order=()
 
 # The pattern is a fixed program constant, not an expression of this shell.
 # shellcheck disable=SC2016
-matrix_line_re='^matrix ([1-9][0-9]*) (h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-serve-m1|h2-serve-4|h2-inline|h2-inline-m1|node-h1|node-h2|node-h2-m1|hyper-h1|hyper-h2|hyper-h2-m1) url_port=([0-9]+) req_s=([^ ]+) p50=([^ ]+) p99=([^ ]+)$'
+matrix_line_re='^matrix ([1-9][0-9]*) (h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-serve-m1|h2-serve-4|h2-inline|h2-inline-m1|h2-inline-4|h2-shared|h2-shared-m1|h2-shared-4|node-h1|node-h2|node-h2-m1|hyper-h1|hyper-h2|hyper-h2-m1) url_port=([0-9]+) req_s=([^ ]+) p50=([^ ]+) p99=([^ ]+)$'
 # The pattern is a fixed program constant, not an expression of this shell.
 # shellcheck disable=SC2016
-carrier_line_re='^matrix-carrier round=([1-9][0-9]*) arm=(h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-serve-m1|h2-serve-4|h2-inline|h2-inline-m1) mode=(h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline) carrier=([0-9]+) worker_index=([0-9]+) park_count=[0-9]+ unpark_count=[0-9]+ queue_depth=[0-9]+ pinned_depth=[0-9]+ metered=false cadence=after-route-return-before-executor-stop$'
+carrier_line_re='^matrix-carrier round=([1-9][0-9]*) arm=(h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-serve-m1|h2-serve-4|h2-inline|h2-inline-m1|h2-inline-4|h2-shared|h2-shared-m1|h2-shared-4) mode=(h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline|h2-shared) carrier=([0-9]+) worker_index=([0-9]+) park_count=[0-9]+ unpark_count=[0-9]+ queue_depth=[0-9]+ pinned_depth=[0-9]+ metered=false cadence=after-route-return-before-executor-stop$'
 
 rc=0
 timeout --kill-after=10s 180s \
@@ -93,9 +96,9 @@ if ! grep -q '^matrix-meta caveat=.*workstation development-loop baselines.*refe
   printf 'FAIL meta: caveat line does not carry the workstation-baseline requirement\n' >&2
   fail=1
 fi
-expected_arms='h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1'
+expected_arms='h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 h2-inline-4 h2-shared h2-shared-m1 h2-shared-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1'
 if ! grep -Fxq "matrix-meta arms=$expected_arms" "$driver_log"; then
-  printf 'FAIL meta: arms line does not name the sixteen declared arms in order\n' >&2
+  printf 'FAIL meta: arms line does not name the twenty declared arms in order\n' >&2
   fail=1
 fi
 if ! grep -q '^matrix-meta matched_concurrency=.*-m 1.*-m 8' "$driver_log"; then
@@ -128,11 +131,11 @@ while IFS= read -r line; do
     fail=1
   fi
 done <"$driver_log"
-if [ "$matrix_count" -ne 32 ]; then
-  printf 'FAIL matrix: %d summary lines, expected exactly 32 (16 arms x 2 rounds)\n' "$matrix_count" >&2
+if [ "$matrix_count" -ne 40 ]; then
+  printf 'FAIL matrix: %d summary lines, expected exactly 40 (20 arms x 2 rounds)\n' "$matrix_count" >&2
   fail=1
 fi
-expected_order=" h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1"
+expected_order=" h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 h2-inline-4 h2-shared h2-shared-m1 h2-shared-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1"
 for rnd in 1 2; do
   if [ "${round_order[$rnd]:-}" != "$expected_order" ]; then
     printf 'FAIL matrix: round %s arm order %s, expected%s\n' \
@@ -141,7 +144,7 @@ for rnd in 1 2; do
   fi
 done
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS matrix: 32 lines, declared order both rounds, shapes bound\n'
+  printf 'PASS matrix: 40 lines, declared order both rounds, shapes bound\n'
 fi
 
 # Phase: carrier rows — grouping, binding, count, mode, and absence.
@@ -173,7 +176,8 @@ while IFS= read -r line; do
       worker_index="${BASH_REMATCH[5]}"
       case "$arm" in
       h2-serve-m1 | h2-serve-4) want_mode=h2-serve ;;
-      h2-inline-m1) want_mode=h2-inline ;;
+      h2-inline-m1 | h2-inline-4) want_mode=h2-inline ;;
+      h2-shared | h2-shared-m1 | h2-shared-4) want_mode=h2-shared ;;
       *) want_mode="$arm" ;;
       esac
       if [ "$mode" != "$want_mode" ]; then
@@ -200,11 +204,11 @@ while IFS= read -r line; do
   fi
 done <"$driver_log"
 
-lean_arms="h1-serve h1-shared h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1"
+lean_arms="h1-serve h1-shared h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 h2-inline-4 h2-shared h2-shared-m1 h2-shared-4"
 for rnd in 1 2; do
   for arm in $lean_arms; do
     case "$arm" in
-    h1-dispatched-n | h2-serve-4) expected_n=4 ;;
+    h1-dispatched-n | h2-serve-4 | h2-inline-4 | h2-shared-4) expected_n=4 ;;
     *) expected_n=1 ;;
     esac
     gkey="$rnd:$arm"
@@ -239,8 +243,8 @@ for rnd in 1 2; do
   done
 done
 
-if [ "$carrier_total" -ne 32 ]; then
-  printf 'FAIL carrier: %d matrix-carrier rows, expected exactly 32 for the ten Lean arms across two rounds\n' \
+if [ "$carrier_total" -ne 52 ]; then
+  printf 'FAIL carrier: %d matrix-carrier rows, expected exactly 52 for the fourteen Lean arms across two rounds\n' \
     "$carrier_total" >&2
   carrier_ok=0
   fail=1
@@ -264,19 +268,19 @@ for anchor in node-h1 node-h2 node-h2-m1 hyper-h1 hyper-h2 hyper-h2-m1; do
 done
 
 detector_count="$(grep -c '^matrix-carrier ' "$driver_log" || true)"
-if [ "${detector_count:-0}" -ne 32 ]; then
-  printf 'FAIL carrier: ^matrix-carrier detector found %s rows in the same run, expected the 32 Lean-arm rows as affirmative control\n' \
+if [ "${detector_count:-0}" -ne 52 ]; then
+  printf 'FAIL carrier: ^matrix-carrier detector found %s rows in the same run, expected the 52 Lean-arm rows as affirmative control\n' \
     "${detector_count:-0}" >&2
   carrier_ok=0
   fail=1
 fi
 
 if [ "$carrier_ok" -eq 1 ]; then
-  printf 'PASS carrier: 32 rows grouped after the Lean matrix lines, modes and carriers bound; anchors and warmup emit none\n'
+  printf 'PASS carrier: 52 rows grouped after the Lean matrix lines, modes and carriers bound; anchors and warmup emit none\n'
 fi
 
 # Phase: raw files — one non-empty file per (arm, round).
-for arm in h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1; do
+for arm in h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 h2-inline-4 h2-shared h2-shared-m1 h2-shared-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1; do
   for rnd in 1 2; do
     if [ "${cell_seen["$rnd:$arm"]:-0}" -ne 1 ]; then
       printf 'FAIL cells: (round %s, arm %s) seen %s times, expected exactly 1\n' \
@@ -290,7 +294,7 @@ for arm in h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h
   done
 done
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS raw: 32 non-empty files under the scenario out dir\n'
+  printf 'PASS raw: 40 non-empty files under the scenario out dir\n'
 fi
 
 exit "$fail"

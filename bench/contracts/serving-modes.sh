@@ -7,7 +7,8 @@
 # Boundary: the process boundary — the executable's stdout, its exit status,
 # and h2load's report bound to the announced port. Nothing inside the routes,
 # the runtime, or the harness is reached.
-# Outcome: for each mode invocation (including the `h2-serve --workers 4` row)
+# Outcome: for each mode invocation (including the `h2-serve --workers 4`,
+# `h2-inline --workers 4`, `h2-shared`, and `h2-shared --workers 4` rows)
 # the executable prints one `PORT <n>` line, serves a small h2load run against
 # exactly the announced port (10 succeeded, 0 failed, 10 2xx, zero 3xx/4xx/5xx),
 # and exits 0 within a bounded wait after its stdin closes. After the route
@@ -104,13 +105,16 @@ for row in \
   h2-serve \
   "h2-serve --workers 4" \
   h2-inline \
+  "h2-inline --workers 4" \
+  h2-shared \
+  "h2-shared --workers 4" \
   "h2-serve --metered"; do
   read -r -a mode_args <<< "$row"
   mode="${mode_args[0]}"
   expected_n=1
   metered_flag=false
   case "$row" in
-  h1-dispatched-n | "h2-serve --workers 4") expected_n=4 ;;
+  h1-dispatched-n | "h2-serve --workers 4" | "h2-inline --workers 4" | "h2-shared --workers 4") expected_n=4 ;;
   esac
   case "$row" in
   *--metered*) metered_flag=true ;;
@@ -135,7 +139,7 @@ for row in \
   fi
 
   case "$mode" in
-  h2-serve | h2-inline) proto_args=(-p h2c) ;;
+  h2-serve | h2-inline | h2-shared) proto_args=(-p h2c) ;;
   *) proto_args=(--h1) ;;
   esac
   if ! load_out="$(h2load -n 10 -c 1 "${proto_args[@]}" "http://127.0.0.1:$port/" 2>&1)"; then
