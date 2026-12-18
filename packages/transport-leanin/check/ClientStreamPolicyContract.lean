@@ -79,6 +79,11 @@
   * `csp-h2pool-owner-lane`: the pinned HTTP/2 pool observes the carrier-loop owner and injects
     that observation into pools built from a configuration without an owner lane while preserving
     an explicit custom lane.
+  * `csp-pool-policy-stream-limit`: a per-origin configuration limit or peer stream limit of one
+    keeps a duplex policy stream pending behind an active await stream and queues an await stream
+    behind it, admits the policy stream first when the await stream completes, admits the await
+    stream when the policy stream terminates, retires a cancelled queued policy request typed
+    cancelled without opening it, and a limit of two admits both immediately.
 
   Why: a unified stream policy must apply retry, redirect, trace, body bound, owner affinity, and
   typed refusals consistently at one public boundary, and must not hide adapter failures behind a
@@ -106,7 +111,7 @@
           --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
           --run check/ClientStreamPolicyContract.lean "$artifacts/duplex-peer" "$artifacts/profile-peer" "$artifacts/h2-peer"'
 
-  The pure rows (the ten in-memory session and pool rows and `csp-h2pool-owner-lane`) always run
+  The pure rows (the eleven in-memory session and pool rows and `csp-h2pool-owner-lane`) always run
   regardless of peer arguments. Each missing loopback peer argument fails its row with a named
   `setup:` failure and makes the executable exit nonzero.
 -/
@@ -3024,6 +3029,417 @@ def poolDuplexAndUnsupportedKindRow : IO (Array String) := do
 
   failures.get
 
+/-! ## Policy-stream capacity fixtures -/
+
+/-- Track the fixture's currently active multiplexed streams and the maximum open at once.
+Opening one returns an idempotent release action for that stream's terminal observation. -/
+structure MuxActivity where
+  active : IO.Ref Nat
+  maxActive : IO.Ref Nat
+
+def MuxActivity.new : IO MuxActivity := do
+  let active ← IO.mkRef (0 : Nat)
+  let maxActive ← IO.mkRef (0 : Nat)
+  pure { active, maxActive }
+
+def MuxActivity.open (activity : MuxActivity) : IO (IO Unit) := do
+  let current ← activity.active.modifyGet fun count => (count + 1, count + 1)
+  activity.maxActive.modify fun maximum => Nat.max maximum current
+  let released ← IO.mkRef false
+  pure do
+    if ← released.modifyGet fun done => (!done, true) then
+      activity.active.modify fun count => count - 1
+
+/-- A gated await handle: opening it marks one stream active, and `await` publishes `entered`
+then waits for `release` before retiring the stream and returning its response. -/
+def gatedAwaitHandle (activity : MuxActivity) (entered release : IO.Promise Unit)
+    (streamId : UInt32) (response : Response) :
+    IO (Http.Session.StreamHandle FixtureError) := do
+  let retire ← activity.open
+  pure
+    { streamId? := pure (some streamId)
+      await := do
+        IO.Promise.resolve () entered
+        let _ ← IO.wait release.result?
+        retire
+        pure (.ok response)
+      cancel := do
+        retire
+        pure ()
+      deadline := do
+        retire
+        pure ()
+      unprocessed? := fun _ => false }
+
+/-- An await handle that retires its stream and returns its response on the first `await`. -/
+def immediateAwaitHandle (activity : MuxActivity) (streamId : UInt32)
+    (response : Response) :
+    IO (Http.Session.StreamHandle FixtureError) := do
+  let retire ← activity.open
+  pure
+    { streamId? := pure (some streamId)
+      await := do
+        retire
+        pure (.ok response)
+      cancel := do
+        retire
+        pure ()
+      deadline := do
+        retire
+        pure ()
+      unprocessed? := fun _ => false }
+
+/-- A scripted policy raw stream: opening it marks one stream active, `next?` serves the given
+events then retires the stream on its terminal `none`, and every terminal observation retires
+it at most once. -/
+def scriptedPolicyRaw (activity : MuxActivity) (streamId : UInt32)
+    (response : Response)
+    (events : Array Http.Session.StreamEvent := #[]) :
+    IO (Http.Session.RawStream FixtureError) := do
+  let retire ← activity.open
+  let nextIndex ← IO.mkRef (0 : Nat)
+  pure
+    { streamId? := pure (.ok (some streamId))
+      await := do
+        retire
+        pure (.ok response)
+      next? := some do
+        let index ← nextIndex.modifyGet fun current => (current, current + 1)
+        match events[index]? with
+        | some event => pure (.ok (some event))
+        | none => do
+            retire
+            pure (.ok none)
+      complete? := some do
+        retire
+        pure (.ok ())
+      cancel := do
+        retire
+        pure (.ok ())
+      deadline := do
+        retire
+        pure (.ok ())
+      unprocessed? := fun _ => false }
+
+/-! ## Row `csp-pool-policy-stream-limit` -/
+
+def poolPolicyStreamLimitRow : IO (Array String) := do
+  let failures ← IO.mkRef (#[] : Array String)
+  let reqA : Request := requestOf { scheme := "http", host := "limit.example", path := "/a" }
+  let reqB : Request := requestOf { scheme := "http", host := "limit.example", path := "/b" }
+  let reqC : Request := requestOf { scheme := "http", host := "limit.example", path := "/c" }
+
+  -- Capacity one from the configuration and then from the peer's MAX_CONCURRENT_STREAMS: an
+  -- await stream holds the only slot, a duplex policy stream issued next stays pending without
+  -- opening, an await stream queues behind it, releasing the first admits the policy stream
+  -- before the await stream, and the policy stream's terminal response admits the await stream.
+  let runCapacityOne (label : String) (configLimit : Option Nat) (peerLimit : Option Nat) :
+      IO Unit := do
+    let events ← PoolEvents.new
+    let nextConnection ← IO.mkRef (0 : Nat)
+    let clock ← IO.mkRef (0 : Nat)
+    let activity ← MuxActivity.new
+    let enteredA ← (IO.Promise.new : IO (IO.Promise Unit))
+    let releaseA ← (IO.Promise.new : IO (IO.Promise Unit))
+    let mux := makeMultiplex events (fun _ => pure peerLimit)
+      (fun connection request => do
+        if connection != 1 then
+          pure (.error (.permanent s!"unexpected connection {connection}"))
+        else if request.url.path == "/a" then
+          let handle ← gatedAwaitHandle activity enteredA releaseA 10
+            (responseOf 200 (utf8 "a"))
+          pure (.ok handle)
+        else if request.url.path == "/c" then
+          let handle ← immediateAwaitHandle activity 30 (responseOf 200 (utf8 "c"))
+          pure (.ok handle)
+        else
+          pure (.error (.permanent s!"unexpected legacy open {request.url.path}")))
+      (some fun connection request kind => do
+        if connection == 1 && request.url.path == "/b" && kind == .duplex then
+          let raw ← scriptedPolicyRaw activity 20 (responseOf 200 (utf8 "b"))
+          pure (.ok raw)
+        else
+          pure (.error (.stream (.adapterFailure
+            s!"unexpected policy open {connection}:{request.url.path}"))))
+    let carrier := makePoolCarrier events nextConnection (multiplex? := some mux)
+    let pool ← Http.Session.Pool.new
+      (makePoolConfig clock (maxConcurrentStreamsPerOrigin := configLimit)) carrier
+    match ← expectRawOk failures s!"{label}: open A"
+        (← Http.Session.Pool.openStreamRaw pool reqA .awaitOnly) with
+    | none => pure ()
+    | some rawA => do
+        checkOkStreamId failures s!"{label}: A allocated id" (some 10) (← rawA.streamId?)
+        checkEq failures s!"{label}: events after A"
+          #["acquire:1", "openStream:1:/a"] (← events.events.get)
+        checkEq failures s!"{label}: one active after A" 1 (← activity.active.get)
+        let aTask ← IO.asTask rawA.await
+        let _ ← IO.wait enteredA.result?
+        checkEq failures s!"{label}: A awaiting keeps one active" 1
+          (← activity.active.get)
+        match ← expectRawOk failures s!"{label}: open B"
+            (← Http.Session.Pool.openStreamRaw pool reqB .duplex) with
+        | none => pure ()
+        | some rawB => do
+            checkOkStreamId failures s!"{label}: B pending has no stream id" none
+              (← rawB.streamId?)
+            checkEq failures s!"{label}: no policy open while A active"
+              #["acquire:1", "openStream:1:/a"] (← events.events.get)
+            checkEq failures s!"{label}: one active while B pending" 1
+              (← activity.active.get)
+            match ← expectRawOk failures s!"{label}: open C"
+                (← Http.Session.Pool.openStreamRaw pool reqC .awaitOnly) with
+            | none => pure ()
+            | some rawC => do
+                checkOkStreamId failures s!"{label}: C queued has no stream id" none
+                  (← rawC.streamId?)
+                checkEq failures s!"{label}: C queues behind B"
+                  #["acquire:1", "openStream:1:/a"] (← events.events.get)
+                checkEq failures s!"{label}: still one active with B and C queued" 1
+                  (← activity.active.get)
+                IO.Promise.resolve () releaseA
+                match ← IO.wait aTask with
+                | .error error => fail failures s!"{label}: A await task threw: {error}"
+                | .ok result =>
+                    checkResponseResult failures s!"{label}: A terminal response" result
+                      200 (utf8 "a")
+                checkEq failures s!"{label}: B opens after A release in order"
+                  #["acquire:1", "openStream:1:/a", "openPolicyStream:1:duplex:/b"]
+                  (← events.events.get)
+                checkOkStreamId failures s!"{label}: B allocated id after admission"
+                  (some 20) (← rawB.streamId?)
+                checkOkStreamId failures s!"{label}: C still queued after B admission"
+                  none (← rawC.streamId?)
+                checkEq failures s!"{label}: C still has no open event" false
+                  ((← events.events.get).any fun event => event == "openStream:1:/c")
+                checkEq failures s!"{label}: one active after B admission" 1
+                  (← activity.active.get)
+                checkResponseResult failures s!"{label}: B terminal response"
+                  (← rawB.await) 200 (utf8 "b")
+                checkEq failures s!"{label}: C admits after B terminal"
+                  #["acquire:1", "openStream:1:/a", "openPolicyStream:1:duplex:/b",
+                    "openStream:1:/c"] (← events.events.get)
+                checkOkStreamId failures s!"{label}: C allocated id after admission"
+                  (some 30) (← rawC.streamId?)
+                checkEq failures s!"{label}: one active after C admission" 1
+                  (← activity.active.get)
+                checkResponseResult failures s!"{label}: C terminal response"
+                  (← rawC.await) 200 (utf8 "c")
+                checkEq failures s!"{label}: final open event order"
+                  #["acquire:1", "openStream:1:/a", "openPolicyStream:1:duplex:/b",
+                    "openStream:1:/c", "close:1"] (← events.events.get)
+                checkEq failures s!"{label}: one acquire" 1 (← events.acquires.get)
+                checkEq failures s!"{label}: never more than one active stream" 1
+                  (← activity.maxActive.get)
+                checkEq failures s!"{label}: no active stream at end" 0
+                  (← activity.active.get)
+
+  runCapacityOne "config limit" (some 1) none
+  runCapacityOne "peer limit" none (some 1)
+
+  -- Pre-admission cancel retires a queued duplex policy request typed cancelled without opening
+  -- it, and the queued subscription policy request behind it admits when capacity frees.
+  let cancelEvents ← PoolEvents.new
+  let cancelNext ← IO.mkRef (0 : Nat)
+  let cancelClock ← IO.mkRef (0 : Nat)
+  let cancelActivity ← MuxActivity.new
+  let cancelMux := makeMultiplex cancelEvents (fun _ => pure none)
+    (fun connection request => do
+      if connection == 1 && request.url.path == "/a" then
+        let handle ← immediateAwaitHandle cancelActivity 10 (responseOf 200 (utf8 "a"))
+        pure (.ok handle)
+      else
+        pure (.error (.permanent s!"unexpected legacy open {request.url.path}")))
+    (some fun connection request kind => do
+      if connection == 1 && request.url.path == "/b" && kind == .duplex then
+        let raw ← scriptedPolicyRaw cancelActivity 20 (responseOf 200 (utf8 "b"))
+        pure (.ok raw)
+      else if connection == 1 && request.url.path == "/c" && kind == .subscription then
+        let raw ← scriptedPolicyRaw cancelActivity 30 (responseOf 200 (utf8 "c"))
+        pure (.ok raw)
+      else
+        pure (.error (.stream (.adapterFailure
+          s!"unexpected policy open {connection}:{request.url.path}"))))
+  let cancelCarrier := makePoolCarrier cancelEvents cancelNext (multiplex? := some cancelMux)
+  let cancelPool ← Http.Session.Pool.new
+    (makePoolConfig cancelClock (maxConcurrentStreamsPerOrigin := some 1)) cancelCarrier
+  match ← expectRawOk failures "cancel: open A"
+      (← Http.Session.Pool.openStreamRaw cancelPool reqA .awaitOnly) with
+  | none => pure ()
+  | some rawA =>
+    match ← expectRawOk failures "cancel: open queued duplex B"
+        (← Http.Session.Pool.openStreamRaw cancelPool reqB .duplex) with
+    | none => pure ()
+    | some rawB => do
+        checkOkStreamId failures "cancel: B pending has no stream id" none
+          (← rawB.streamId?)
+        match ← expectRawOk failures "cancel: open queued subscription C"
+            (← Http.Session.Pool.openStreamRaw cancelPool reqC .subscription) with
+        | none => pure ()
+        | some rawC => do
+            checkOkStreamId failures "cancel: C pending has no stream id" none
+              (← rawC.streamId?)
+            checkEq failures "cancel: no policy open before capacity release"
+              #["acquire:1", "openStream:1:/a"] (← cancelEvents.events.get)
+            match ← rawB.cancel with
+            | .ok () => pure ()
+            | .error (.stream .cancelled) => pure ()
+            | other =>
+                fail failures
+                  s!"cancel: queued B cancel: expected .ok () or .error (.stream .cancelled), got {repr other}"
+            checkOkStreamId failures "cancel: B stays pending after cancel" none
+              (← rawB.streamId?)
+            checkFailureResult failures "cancel: queued B terminal observation cancelled"
+              (← rawB.await) (.stream .cancelled)
+            checkEq failures "cancel: no policy open after cancel"
+              #["acquire:1", "openStream:1:/a"] (← cancelEvents.events.get)
+            checkEq failures "cancel: no active increment for cancelled request" 1
+              (← cancelActivity.active.get)
+            checkResponseResult failures "cancel: A terminal response"
+              (← rawA.await) 200 (utf8 "a")
+            checkOkStreamId failures "cancel: queued subscription C admits next"
+              (some 30) (← rawC.streamId?)
+            checkEq failures "cancel: C admits only after B retired"
+              #["acquire:1", "openStream:1:/a",
+                "openPolicyStream:1:subscription:/c"] (← cancelEvents.events.get)
+            checkResponseResult failures "cancel: C response"
+              (← rawC.await) 200 (utf8 "c")
+            checkEq failures "cancel: final events"
+              #["acquire:1", "openStream:1:/a",
+                "openPolicyStream:1:subscription:/c", "close:1"]
+              (← cancelEvents.events.get)
+            checkEq failures "cancel: never more than one active stream" 1
+              (← cancelActivity.maxActive.get)
+            checkEq failures "cancel: no B policy open recorded" false
+              ((← cancelEvents.events.get).any fun event =>
+                event.startsWith "openPolicyStream:1:duplex:/b")
+
+  -- A terminal next? none on an admitted policy stream releases its slot and admits the queued
+  -- await stream; a piece observation keeps the slot.
+  let nextEvents ← PoolEvents.new
+  let nextNext ← IO.mkRef (0 : Nat)
+  let nextClock ← IO.mkRef (0 : Nat)
+  let nextActivity ← MuxActivity.new
+  let nextMux := makeMultiplex nextEvents (fun _ => pure none)
+    (fun connection request => do
+      if connection == 1 && request.url.path == "/c" then
+        let handle ← immediateAwaitHandle nextActivity 30 (responseOf 200 (utf8 "c"))
+        pure (.ok handle)
+      else
+        pure (.error (.permanent s!"unexpected legacy open {request.url.path}")))
+    (some fun connection request kind => do
+      if connection == 1 && request.url.path == "/b" && kind == .duplex then
+        let raw ← scriptedPolicyRaw nextActivity 20 (responseOf 200 (utf8 "b"))
+          #[.piece (.data (utf8 "b1"))]
+        pure (.ok raw)
+      else
+        pure (.error (.stream (.adapterFailure
+          s!"unexpected policy open {connection}:{request.url.path}"))))
+  let nextCarrier := makePoolCarrier nextEvents nextNext (multiplex? := some nextMux)
+  let nextPool ← Http.Session.Pool.new
+    (makePoolConfig nextClock (maxConcurrentStreamsPerOrigin := some 1)) nextCarrier
+  match ← expectRawOk failures "next terminal: open policy B"
+      (← Http.Session.Pool.openStreamRaw nextPool reqB .duplex) with
+  | none => pure ()
+  | some rawB => do
+      checkOkStreamId failures "next terminal: B allocated id" (some 20)
+        (← rawB.streamId?)
+      checkEq failures "next terminal: B opens first"
+        #["acquire:1", "openPolicyStream:1:duplex:/b"] (← nextEvents.events.get)
+      match ← expectRawOk failures "next terminal: open queued await C"
+          (← Http.Session.Pool.openStreamRaw nextPool reqC .awaitOnly) with
+      | none => pure ()
+      | some rawC => do
+          checkOkStreamId failures "next terminal: C pending has no stream id" none
+            (← rawC.streamId?)
+          checkEq failures "next terminal: C queues behind B"
+            #["acquire:1", "openPolicyStream:1:duplex:/b"] (← nextEvents.events.get)
+          checkEq failures "next terminal: one active with C queued" 1
+            (← nextActivity.active.get)
+          checkNextOkEvent failures "next terminal: policy stream first piece"
+            (.piece (.data (utf8 "b1")))
+            (← rawNextAction failures "next terminal: first next?" rawB)
+          checkOkStreamId failures "next terminal: C still pending after a piece" none
+            (← rawC.streamId?)
+          checkEq failures "next terminal: C still has no open event after a piece"
+            #["acquire:1", "openPolicyStream:1:duplex:/b"] (← nextEvents.events.get)
+          checkEq failures "next terminal: one active after a piece" 1
+            (← nextActivity.active.get)
+          checkNextOkNone failures "next terminal: policy stream next? ends"
+            (← rawNextAction failures "next terminal: terminal next?" rawB)
+          checkOkStreamId failures "next terminal: C admits after terminal next?"
+            (some 30) (← rawC.streamId?)
+          checkEq failures "next terminal: C open event after terminal next?"
+            #["acquire:1", "openPolicyStream:1:duplex:/b", "openStream:1:/c"]
+            (← nextEvents.events.get)
+          checkResponseResult failures "next terminal: C response"
+            (← rawC.await) 200 (utf8 "c")
+          checkEq failures "next terminal: final events"
+            #["acquire:1", "openPolicyStream:1:duplex:/b", "openStream:1:/c",
+              "close:1"] (← nextEvents.events.get)
+          checkEq failures "next terminal: never more than one active stream" 1
+            (← nextActivity.maxActive.get)
+          checkEq failures "next terminal: no active stream at end" 0
+            (← nextActivity.active.get)
+
+  -- Live control: a configured limit of two admits both the await stream and the duplex policy
+  -- stream immediately, without queueing either.
+  let twoEvents ← PoolEvents.new
+  let twoNext ← IO.mkRef (0 : Nat)
+  let twoClock ← IO.mkRef (0 : Nat)
+  let twoActivity ← MuxActivity.new
+  let twoMux := makeMultiplex twoEvents (fun _ => pure none)
+    (fun connection request => do
+      if connection == 1 && request.url.path == "/a" then
+        let handle ← immediateAwaitHandle twoActivity 10 (responseOf 200 (utf8 "a"))
+        pure (.ok handle)
+      else
+        pure (.error (.permanent s!"unexpected legacy open {request.url.path}")))
+    (some fun connection request kind => do
+      if connection == 1 && request.url.path == "/b" && kind == .duplex then
+        let raw ← scriptedPolicyRaw twoActivity 20 (responseOf 200 (utf8 "b"))
+        pure (.ok raw)
+      else
+        pure (.error (.stream (.adapterFailure
+          s!"unexpected policy open {connection}:{request.url.path}"))))
+  let twoCarrier := makePoolCarrier twoEvents twoNext (multiplex? := some twoMux)
+  let twoPool ← Http.Session.Pool.new
+    (makePoolConfig twoClock (maxConcurrentStreamsPerOrigin := some 2)) twoCarrier
+  match ← expectRawOk failures "live control: open A"
+      (← Http.Session.Pool.openStreamRaw twoPool reqA .awaitOnly) with
+  | none => pure ()
+  | some rawA => do
+      checkOkStreamId failures "live control: A allocated id" (some 10)
+        (← rawA.streamId?)
+      match ← expectRawOk failures "live control: open B without queueing"
+          (← Http.Session.Pool.openStreamRaw twoPool reqB .duplex) with
+      | none => pure ()
+      | some rawB => do
+          checkOkStreamId failures "live control: B admitted immediately" (some 20)
+            (← rawB.streamId?)
+          checkEq failures "live control: both opens happen before any completion"
+            #["acquire:1", "openStream:1:/a", "openPolicyStream:1:duplex:/b"]
+            (← twoEvents.events.get)
+          checkEq failures "live control: two active streams" 2
+            (← twoActivity.active.get)
+          checkResponseResult failures "live control: A response"
+            (← rawA.await) 200 (utf8 "a")
+          checkEq failures "live control: events unchanged after A response"
+            #["acquire:1", "openStream:1:/a", "openPolicyStream:1:duplex:/b"]
+            (← twoEvents.events.get)
+          checkEq failures "live control: one active after A response" 1
+            (← twoActivity.active.get)
+          checkResponseResult failures "live control: B response"
+            (← rawB.await) 200 (utf8 "b")
+          checkEq failures "live control: final events"
+            #["acquire:1", "openStream:1:/a", "openPolicyStream:1:duplex:/b", "close:1"]
+            (← twoEvents.events.get)
+          checkEq failures "live control: maximum two active streams" 2
+            (← twoActivity.maxActive.get)
+          checkEq failures "live control: no active stream at end" 0
+            (← twoActivity.active.get)
+
+  failures.get
+
 /-! ## Loopback and owner-lane fixtures -/
 
 abbrev LoopbackExecutor := LeanIn.Runtime.Executor 256
@@ -3800,7 +4216,8 @@ def run (args : List String) : IO UInt32 := do
       loopbackSubscriptionUnifiedPolicyRow executor profilePeer?),
     ("csp-loopback-owner-guard",
       loopbackOwnerGuardRow executor h2Peer?),
-    ("csp-h2pool-owner-lane", h2PoolOwnerLaneRow executor)]
+    ("csp-h2pool-owner-lane", h2PoolOwnerLaneRow executor),
+    ("csp-pool-policy-stream-limit", poolPolicyStreamLimitRow)]
   let mut ok := true
   for (id, row) in rows do
     let failures ← row

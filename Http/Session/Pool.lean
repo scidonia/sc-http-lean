@@ -423,10 +423,191 @@ private def handle (cell : PendingCell Error) : StreamHandle Error :=
 
 end PendingCell
 
-/-- One request waiting in a per-origin stream queue. -/
-private structure PendingOpen (Error : Type) where
-  request : Request
-  cell : PendingCell Error
+/-- What one policy-stream installation into a pending cell found. -/
+private inductive PolicyInstallDecision (Error : Type) where
+  | installed
+  | signalled (failure : StreamPolicyFailure Error)
+
+/-- The installation match's panic target needs an inhabited type; `installed` is a default value
+that no reachable status produces. -/
+private instance : Inhabited (PolicyInstallDecision Error) := ⟨.installed⟩
+
+/-- Where one queued raw-stream request stands: waiting for a per-origin slot, being opened by
+the admission step, opened with its transport raw handle, or retired by a caller signal or a
+connection end. -/
+private inductive PolicyPendingStatus (Error : Type) where
+  | waiting
+  | opening
+  | opened (raw : RawStream Error)
+  | retired (failure : StreamPolicyFailure Error)
+
+/-- A queued raw-stream request's shared cell: its status and the condition a waiting operation
+uses. -/
+private structure PolicyPendingCell (Error : Type) where
+  status : Std.Mutex (PolicyPendingStatus Error)
+  ready : Std.Condvar
+
+namespace PolicyPendingCell
+
+/-- A fresh cell in the waiting state. -/
+private def new : IO (PolicyPendingCell Error) := do
+  let status ← Std.Mutex.new (.waiting : PolicyPendingStatus Error)
+  let ready ← Std.Condvar.new
+  pure { status, ready }
+
+/-- Claim a still-waiting request for opening. -/
+private def claim (cell : PolicyPendingCell Error) : IO Bool :=
+  cell.status.atomically do
+    let status ← get
+    match status with
+    | .waiting => set (.opening : PolicyPendingStatus Error); pure true
+    | _ => pure false
+
+/-- Wait until this request is opened or retired, then report the admitted raw stream or the
+retirement failure. -/
+private def waitOpened (cell : PolicyPendingCell Error) :
+    IO (Except (StreamPolicyFailure Error) (RawStream Error)) := do
+  let resolution ← cell.status.atomicallyOnce cell.ready
+    (pred := do
+      let status ← get
+      match status with
+      | .opened _ => pure true
+      | .retired _ => pure true
+      | .waiting => pure false
+      | .opening => pure false)
+    (k := do
+      let status ← get
+      pure status)
+  match resolution with
+  | .opened raw => pure (.ok raw)
+  | .retired failure => pure (.error failure)
+  | .waiting => pure (.error (.stream (.cancelled : StreamFailure Error)))
+  | .opening => pure (.error (.stream (.cancelled : StreamFailure Error)))
+
+/-- Wait until this request is admitted or retired, then delegate `await` to the admitted raw
+stream or report the retirement failure. -/
+private def await (cell : PolicyPendingCell Error) :
+    IO (Except (StreamPolicyFailure Error) Response) := do
+  match ← waitOpened cell with
+  | .ok raw => raw.await
+  | .error failure => pure (.error failure)
+
+/-- Retire a queued request, or forward the caller signal to the admitted raw stream. A signal
+that arrives while the admission step is opening the request is recorded as the terminal signal
+before the adapter returns. -/
+private def signal (cell : PolicyPendingCell Error) (failure : StreamFailure Error)
+    (cancel : Bool) : IO (Except (StreamPolicyFailure Error) Unit) := do
+  let opened? ← cell.status.atomically do
+    let status ← get
+    match status with
+    | .waiting =>
+        set (.retired (.stream failure) : PolicyPendingStatus Error)
+        pure none
+    | .opening =>
+        set (.retired (.stream failure) : PolicyPendingStatus Error)
+        pure none
+    | .opened raw => pure (some raw)
+    | .retired _ => pure none
+  let outcome ← match opened? with
+    | some raw => if cancel then raw.cancel else raw.deadline
+    | none => pure (.ok ())
+  cell.ready.notifyAll
+  pure outcome
+
+/-- Retire one queued waiting request with `failure`, preserving a caller signal that already
+retired it. -/
+private def retire (cell : PolicyPendingCell Error)
+    (failure : StreamPolicyFailure Error) : IO Unit := do
+  cell.status.atomically do
+    let status ← get
+    match status with
+    | .waiting => set (.retired failure : PolicyPendingStatus Error)
+    | _ => pure ()
+  cell.ready.notifyAll
+
+/-- Retire a request still opening when the adapter fails, preserving a caller signal that
+already retired it. -/
+private def failIfOpening (cell : PolicyPendingCell Error)
+    (failure : StreamPolicyFailure Error) : IO Unit := do
+  cell.status.atomically do
+    let status ← get
+    match status with
+    | .opening => set (.retired failure : PolicyPendingStatus Error)
+    | _ => pure ()
+  cell.ready.notifyAll
+
+/-- Install the wrapped admitted raw stream into a request that is still opening, or report a
+caller signal that retired it first. -/
+private def install (cell : PolicyPendingCell Error) (raw : RawStream Error) :
+    IO (PolicyInstallDecision Error) := do
+  let decision ← cell.status.atomically do
+    let status ← get
+    match status with
+    | .opening => set (.opened raw : PolicyPendingStatus Error); pure .installed
+    | .retired failure => pure (.signalled failure)
+    | .waiting | .opened _ => pure (unreachable!)
+  cell.ready.notifyAll
+  pure decision
+
+/-- The stream identifier of the admitted raw stream, or `.ok none` while the request is still
+waiting or retired before admission. -/
+private def streamId? (cell : PolicyPendingCell Error) :
+    IO (Except (StreamPolicyFailure Error) (Option UInt32)) := do
+  let opened? ← cell.status.atomically do
+    let status ← get
+    match status with
+    | .opened raw => pure (some raw)
+    | _ => pure none
+  match opened? with
+  | some raw => raw.streamId?
+  | none => pure (.ok none)
+
+/-- This queued request as a `RawStream`: `streamId?` reports `.ok none` until admission, its
+operations wait for admission and delegate to the admitted raw handle, and `cancel` or `deadline`
+retires it while it waits or forwards the signal once admitted. -/
+private def rawHandle (kind : StreamKind) (cell : PolicyPendingCell Error) : RawStream Error :=
+  { streamId? := cell.streamId?
+    await := cell.await
+    next? := some (do
+      match ← cell.waitOpened with
+      | .error failure => pure (.error failure)
+      | .ok raw =>
+          match raw.next? with
+          | some operation => operation
+          | none => do
+              try
+                let _ ← raw.cancel
+                pure ()
+              catch _ => pure ()
+              pure (.error (.refusal (.unsupportedKind kind))))
+    complete? := some (do
+      match ← cell.waitOpened with
+      | .error failure => pure (.error failure)
+      | .ok raw =>
+          match raw.complete? with
+          | some operation => operation
+          | none => pure (.ok ()))
+    cancel := cell.signal (.cancelled : StreamFailure Error) true
+    deadline := cell.signal (.deadline : StreamFailure Error) false
+    unprocessed? := fun _ => false }
+
+end PolicyPendingCell
+
+/-- One request waiting in a per-origin stream queue: either a legacy await stream or a policy
+raw `.duplex`/`.subscription` stream, sharing one FIFO order. -/
+private inductive PendingOpen (Error : Type) where
+  | awaitOnly (request : Request) (cell : PendingCell Error)
+  | policy (request : Request) (kind : StreamKind) (cell : PolicyPendingCell Error)
+
+namespace PendingOpen
+
+/-- The request this queued entry submits. -/
+private def request (pending : PendingOpen Error) : Request :=
+  match pending with
+  | .awaitOnly request _ => request
+  | .policy request _ _ => request
+
+end PendingOpen
 
 /-- What one admission pass found: nothing to do, an empty entry whose connection must be closed
 outside the state lock, or a queued request whose slot is now reserved. -/
@@ -442,6 +623,12 @@ private inductive OpenDecision (Error : Type) where
   | missing
   | start
   | queued (cell : PendingCell Error)
+
+/-- What a policy-stream admission decision under the state lock found. -/
+private inductive PolicyOpenDecision (Error : Type) where
+  | missing
+  | start
+  | queued (cell : PolicyPendingCell Error)
 
 /-- What the admission step found when it tried to install a wrapped handle into a pending cell:
 either the cell was still opening, or a caller signal retired it first with that signal. Those are
@@ -462,6 +649,12 @@ one it validated. -/
 private inductive StartOutcome (Error : Type) where
   | opened (handle : StreamHandle Error)
   | failed (failure : StreamFailure Error)
+  | retry
+
+/-- What one serialized direct policy admission produced. -/
+private inductive StartPolicyOutcome (Error : Type) where
+  | opened (raw : RawStream Error)
+  | failed (failure : StreamPolicyFailure Error)
   | retry
 
 /-- What one coalesced connection opening publishes to the callers waiting on it: the installed
@@ -1486,15 +1679,34 @@ private def forwardPendingSignal (origin : Origin)
     throw (IO.userError
       s!"the pool could not forward {signal} to the raw stream for {reprStr origin} generation {generation}: {error}")
 
+/-- Forward the caller's terminal signal to the raw policy stream a pending request opened. The
+handle's signal methods report an `Except` failure, while the caller's signal is already recorded
+as terminal; a thrown exception is surfaced with the origin and generation rather than
+discarded. -/
+private def forwardPendingPolicySignal (origin : Origin)
+    (generation : Nat) (raw : RawStream Error)
+    (failure : StreamPolicyFailure Error) : IO Unit := do
+  try
+    match failure with
+    | .stream .deadline => let _ ← raw.deadline; pure ()
+    | _ => let _ ← raw.cancel; pure ()
+  catch error =>
+    throw (IO.userError
+      s!"the pool could not forward the pending policy stream signal for {reprStr origin} generation {generation}: {error}")
+
 /-- Retire one queued pending cell with `failure`, preserving a caller signal that already retired
 it. -/
 private def retirePending (pending : PendingOpen Error) (failure : StreamFailure Error) : IO Unit := do
-  pending.cell.status.atomically do
-    let status ← get
-    match status with
-    | .waiting => set (.retired failure : PendingStatus Error)
-    | _ => pure ()
-  pending.cell.ready.notifyAll
+  match pending with
+  | .awaitOnly _ cell =>
+      cell.status.atomically do
+        let status ← get
+        match status with
+        | .waiting => set (.retired failure : PendingStatus Error)
+        | _ => pure ()
+      cell.ready.notifyAll
+  | .policy _ _ cell =>
+      PolicyPendingCell.retire cell (.stream failure)
 
 /-- Retire every pending request in `queue` with `failure`. -/
 private def failPendingList (queue : List (PendingOpen Error))
@@ -1613,8 +1825,8 @@ private inductive ReleaseFinalize (Connection : Type) where
 
 mutual
 private partial def admitQueued (pool : Pool Connection Error)
-    (multiplex : Multiplex Connection Error) (origin : Key) (generation : Nat)
-    (wrap : StreamHandle Error → IO (StreamHandle Error)) : IO Unit := do
+    (multiplex : Multiplex Connection Error) (origin : Key) (generation : Nat) :
+    IO Unit := do
   let connection? ← pool.state.atomically do
     let state ← get
     match State.findMuxGeneration? state origin generation with
@@ -1659,68 +1871,105 @@ private partial def admitQueued (pool : Pool Connection Error)
     | .done => pure ()
     | .close connection => pool.closeCarrier (some origin.origin) connection
     | .claimed connection pending =>
-        let claimed ← pending.cell.status.atomically do
-          let status ← get
-          match status with
-          | .waiting => set (.opening : PendingStatus Error); pure true
-          | _ => pure false
-        if !claimed then
-          -- The request was retired while it waited. Its reservation is returned and the next
-          -- queued request is considered.
-          match ← pool.unclaim origin generation with
-          | .removed connection => pool.closeCarrier (some origin.origin) connection
-          | .drained connection => pool.driveClosing origin generation connection true
-          | .keep => pool.admitQueued multiplex origin generation wrap
-        else
-          let opened : Except (StreamFailure Error) (StreamHandle Error) ←
-            try
-              match ← multiplex.openStream connection pending.request with
-              | .error error => pure (.error (.transport error))
-              | .ok handle => pure (.ok handle)
-            catch error => pure (.error (.adapterFailure (toString error)))
-          match opened with
-          | .error failure => do
-              -- A caller signal set while the adapter was submitting stays terminal; only a
-              -- request still opening is retired with the adapter's own failure.
-              pending.cell.status.atomically do
-                let status ← get
-                match status with
-                | .opening => set (.retired failure : PendingStatus Error)
-                | _ => pure ()
-              pending.cell.ready.notifyAll
+        match pending with
+        | .awaitOnly request cell =>
+            let claimed ← cell.status.atomically do
+              let status ← get
+              match status with
+              | .waiting => set (.opening : PendingStatus Error); pure true
+              | _ => pure false
+            if !claimed then
+              -- The request was retired while it waited. Its reservation is returned and the next
+              -- queued request is considered.
               match ← pool.unclaim origin generation with
               | .removed connection => pool.closeCarrier (some origin.origin) connection
               | .drained connection => pool.driveClosing origin generation connection true
-              | .keep => pool.admitQueued multiplex origin generation wrap
-          | .ok handle =>
-              -- The handle the queue installs is the pool's wrapper, so the caller's terminal
-              -- observation of the admitted stream returns the reservation exactly as a directly
-              -- admitted stream does.
-              let wrapped ← wrap handle
-              let install : InstallDecision Error ← pending.cell.status.atomically do
-                let status ← get
-                match status with
-                | .opening => set (.opened wrapped : PendingStatus Error); pure .installed
-                | .retired failure => pure (.signalled failure)
-                | .waiting | .opened _ =>
-                    -- The claim left this cell `opening`, and only a caller signal or this
-                    -- installation leaves that status, so neither arm is reachable.
-                    pure (unreachable!)
-              pending.cell.ready.notifyAll
-              match install with
-              | .installed =>
-                  -- Capacity may still remain for another queued request.
-                  pool.admitQueued multiplex origin generation wrap
-              | .signalled failure =>
-                  -- The caller signalled while the adapter was opening the stream: forward that
-                  -- exact signal to the raw stream, keep the caller's terminal outcome, and
-                  -- return the reservation. The wrapper's release is not used here because it was
-                  -- never installed.
-                  forwardPendingSignal origin.origin generation handle failure
+              | .keep => pool.admitQueued multiplex origin generation
+            else
+              let opened : Except (StreamFailure Error) (StreamHandle Error) ←
+                try
+                  match ← multiplex.openStream connection request with
+                  | .error error => pure (.error (.transport error))
+                  | .ok handle => pure (.ok handle)
+                catch error => pure (.error (.adapterFailure (toString error)))
+              match opened with
+              | .error failure => do
+                  -- A caller signal set while the adapter was submitting stays terminal; only a
+                  -- request still opening is retired with the adapter's own failure.
+                  cell.status.atomically do
+                    let status ← get
+                    match status with
+                    | .opening => set (.retired failure : PendingStatus Error)
+                    | _ => pure ()
+                  cell.ready.notifyAll
                   match ← pool.unclaim origin generation with
                   | .removed connection => pool.closeCarrier (some origin.origin) connection
                   | .drained connection => pool.driveClosing origin generation connection true
-                  | .keep => pool.admitQueued multiplex origin generation wrap
+                  | .keep => pool.admitQueued multiplex origin generation
+              | .ok handle =>
+                  -- The handle the queue installs is the pool's wrapper, so the caller's terminal
+                  -- observation of the admitted stream returns the reservation exactly as a
+                  -- directly admitted stream does.
+                  let wrapped ← pool.wrapStream multiplex origin generation handle
+                  let install : InstallDecision Error ← cell.status.atomically do
+                    let status ← get
+                    match status with
+                    | .opening => set (.opened wrapped : PendingStatus Error); pure .installed
+                    | .retired failure => pure (.signalled failure)
+                    | .waiting | .opened _ => pure (unreachable!)
+                  cell.ready.notifyAll
+                  match install with
+                  | .installed =>
+                      -- Capacity may still remain for another queued request.
+                      pool.admitQueued multiplex origin generation
+                  | .signalled failure =>
+                      -- The caller signalled while the adapter was opening the stream: forward
+                      -- that exact signal to the raw stream, keep the caller's terminal outcome,
+                      -- and return the reservation. The wrapper's release is not used here
+                      -- because it was never installed.
+                      forwardPendingSignal origin.origin generation handle failure
+                      match ← pool.unclaim origin generation with
+                      | .removed connection => pool.closeCarrier (some origin.origin) connection
+                      | .drained connection => pool.driveClosing origin generation connection true
+                      | .keep => pool.admitQueued multiplex origin generation
+        | .policy request kind cell =>
+            let claimed ← PolicyPendingCell.claim cell
+            if !claimed then
+              -- The request was retired while it waited. Its reservation is returned and the next
+              -- queued request is considered.
+              match ← pool.unclaim origin generation with
+              | .removed connection => pool.closeCarrier (some origin.origin) connection
+              | .drained connection => pool.driveClosing origin generation connection true
+              | .keep => pool.admitQueued multiplex origin generation
+            else
+              let opened : Except (StreamPolicyFailure Error) (RawStream Error) ←
+                match multiplex.openPolicyStream? with
+                | none => pure (.error (.refusal (.unsupportedKind kind)))
+                | some openPolicy =>
+                    try
+                      match ← openPolicy connection request kind with
+                      | .error failure => pure (.error failure)
+                      | .ok raw => pure (.ok raw)
+                    catch error =>
+                      pure (.error (.stream (.adapterFailure (toString error))))
+              match opened with
+              | .error failure => do
+                  PolicyPendingCell.failIfOpening cell failure
+                  match ← pool.unclaim origin generation with
+                  | .removed connection => pool.closeCarrier (some origin.origin) connection
+                  | .drained connection => pool.driveClosing origin generation connection true
+                  | .keep => pool.admitQueued multiplex origin generation
+              | .ok raw =>
+                  let wrapped ← pool.wrapPolicyRaw multiplex origin generation raw
+                  match ← PolicyPendingCell.install cell wrapped with
+                  | .installed =>
+                      pool.admitQueued multiplex origin generation
+                  | .signalled failure =>
+                      forwardPendingPolicySignal origin.origin generation raw failure
+                      match ← pool.unclaim origin generation with
+                      | .removed connection => pool.closeCarrier (some origin.origin) connection
+                      | .drained connection => pool.driveClosing origin generation connection true
+                      | .keep => pool.admitQueued multiplex origin generation
 
 /-- Release one admitted stream's slot taken on `key`'s connection `generation` and admit the
 next queued request when capacity allows. The slot is returned under the state lock first, so a
@@ -1733,8 +1982,8 @@ closed outside the state lock and the admission mutex. After the release the ada
 closes it once no active stream remains, while a transport loss fails queued requests typed and
 closes without opening anything. -/
 private partial def releaseAndAdmit (pool : Pool Connection Error)
-    (multiplex : Multiplex Connection Error) (origin : Key) (generation : Nat)
-    (wrap : StreamHandle Error → IO (StreamHandle Error)) : IO Unit := do
+    (multiplex : Multiplex Connection Error) (origin : Key) (generation : Nat) :
+    IO Unit := do
   let now ← if pool.config.muxIdleTtlMs > 0 then pool.config.now else pure 0
   let step : ReleaseStep Connection ← pool.state.atomically do
     let state ← get
@@ -1778,7 +2027,7 @@ private partial def releaseAndAdmit (pool : Pool Connection Error)
   | .closingDrained connection => pool.driveClosing origin generation connection false
   | .admit =>
       pool.withAdmission origin do
-        pool.admitQueued multiplex origin generation wrap
+        pool.admitQueued multiplex origin generation
   | .checkEnd connection queueEmpty => do
       match pool.carrier.connectionEnd? with
       | none =>
@@ -1808,7 +2057,7 @@ private partial def releaseAndAdmit (pool : Pool Connection Error)
           | .close connection => pool.closeCarrier (some origin.origin) connection
           | .admit =>
               pool.withAdmission origin do
-                pool.admitQueued multiplex origin generation wrap
+                pool.admitQueued multiplex origin generation
       | some check =>
           match ← check connection with
           | some ending =>
@@ -1841,7 +2090,7 @@ private partial def releaseAndAdmit (pool : Pool Connection Error)
               | .close connection => pool.closeCarrier (some origin.origin) connection
               | .admit =>
                   pool.withAdmission origin do
-                    pool.admitQueued multiplex origin generation wrap
+                    pool.admitQueued multiplex origin generation
 
 /-- Wrap an admitted transport handle so its first terminal observation returns the pool's
 reservation on `generation`. `await`, `cancel`, and `deadline` each release once; a second
@@ -1851,9 +2100,7 @@ private partial def wrapStream (pool : Pool Connection Error)
     (multiplex : Multiplex Connection Error) (origin : Key) (generation : Nat)
     (handle : StreamHandle Error) : IO (StreamHandle Error) := do
   let released ← IO.mkRef false
-  let wrap : StreamHandle Error → IO (StreamHandle Error) := fun next =>
-    pool.wrapStream multiplex origin generation next
-  let release : IO Unit := pool.releaseAndAdmit multiplex origin generation wrap
+  let release : IO Unit := pool.releaseAndAdmit multiplex origin generation
   let cell : ReleaseCell IO :=
     { claim := released.modifyGet fun done => (!done, true) }
   let wrapped := wrapReleaseOnce handle cell release
@@ -1875,6 +2122,42 @@ private partial def wrapStream (pool : Pool Connection Error)
                wrapped.deadline
              finally
                finalize }
+
+/-- Wrap one admitted adapter raw policy stream with release-once slot accounting: the first
+terminal observation (`await`, `cancel`, `deadline`, `complete?`, or a terminal `next?` result)
+returns the pool slot and admits the next queued request. -/
+private partial def wrapPolicyRaw (pool : Pool Connection Error)
+    (multiplex : Multiplex Connection Error) (key : Key) (generation : Nat)
+    (raw : RawStream Error) : IO (RawStream Error) := do
+  let released ← IO.mkRef false
+  let release : IO Unit := do
+    if ← released.modifyGet fun done => (!done, true) then
+      pool.releaseAndAdmit multiplex key generation
+  let terminal {α : Type} (operation : IO (Except (StreamPolicyFailure Error) α)) :
+      IO (Except (StreamPolicyFailure Error) α) := do
+    try
+      operation
+    finally
+      release
+  let nextOperation := raw.next?.map fun operation => do
+    let outcome ←
+      try
+        operation
+      catch error => do
+        release
+        throw error
+    match outcome with
+    | .ok (some _) => pure outcome
+    | _ => do
+        release
+        pure outcome
+  pure { streamId? := raw.streamId?
+         await := terminal raw.await
+         next? := nextOperation
+         complete? := raw.complete?.map fun operation => terminal operation
+         cancel := terminal raw.cancel
+         deadline := terminal raw.deadline
+         unprocessed? := raw.unprocessed? }
 
 /-- Close a closing multiplexed entry gracefully, mark it closed, and re-admit its pending queue
 on a freshly lazily opened connection for the same key. The old connection is closed before the
@@ -1907,13 +2190,11 @@ private partial def reopenAfterClose (pool : Pool Connection Error)
       match ← pool.openFreshEntry key first.request queued with
       | .error failure => failPendingList queued failure
       | .ok (_, generation) =>
-          let wrap : StreamHandle Error → IO (StreamHandle Error) :=
-            fun handle => pool.wrapStream multiplex key generation handle
           if admitHeld then
-            pool.admitQueued multiplex key generation wrap
+            pool.admitQueued multiplex key generation
           else
             pool.withAdmission key do
-              pool.admitQueued multiplex key generation wrap
+              pool.admitQueued multiplex key generation
 
 /-- Apply a typed connection end reported by `Carrier.connectionEnd?`. A graceful or GOAWAY end
 marks the entry closing and refuses new admissions; the connection closes only once no active
@@ -1992,14 +2273,16 @@ private partial def startDirect (pool : Pool Connection Error)
         match entry.state with
         | .closing =>
             set (State.updateMuxGeneration state origin generation fun current =>
-              { current with queue := current.queue ++ [{ request, cell }] })
+              { current with
+                queue := current.queue ++ [PendingOpen.awaitOnly request cell] })
             pure (.queued cell)
         | .closed => pure .missing
         | .active | .idle | .opening =>
             if !entry.queue.isEmpty
                 || !hasCapacity (pool.effectiveCapacity peer) entry.active then
               set (State.updateMuxGeneration state origin generation fun current =>
-                { current with queue := current.queue ++ [{ request, cell }] })
+                { current with
+                  queue := current.queue ++ [PendingOpen.awaitOnly request cell] })
               pure (.queued cell)
             else
               set (State.updateMuxGeneration state origin generation fun current =>
@@ -2011,7 +2294,6 @@ private partial def startDirect (pool : Pool Connection Error)
       -- Older requests are ahead of this one; drain what capacity already allows before the
       -- nonblocking pending handle is returned.
       pool.admitQueued multiplex origin generation
-        (fun handle => pool.wrapStream multiplex origin generation handle)
       pure (.opened cell.handle)
   | .start =>
       let opened : Except (StreamFailure Error) (StreamHandle Error) ←
@@ -2027,14 +2309,12 @@ private partial def startDirect (pool : Pool Connection Error)
           | .drained connection => pool.driveClosing origin generation connection true
           | .keep =>
               pool.admitQueued multiplex origin generation
-                (fun handle => pool.wrapStream multiplex origin generation handle)
           pure (.failed failure)
       | .ok handle =>
           let wrapped ← pool.wrapStream multiplex origin generation handle
           -- A queue may have grown while the adapter was submitting; drain what remaining
           -- capacity admits, oldest first.
           pool.admitQueued multiplex origin generation
-            (fun next => pool.wrapStream multiplex origin generation next)
           pure (.opened wrapped)
 
 /-- What the submit path's state inspection found for one request. -/
@@ -2049,13 +2329,6 @@ private inductive SubmitDecision where
   | start
   | queued
   | retry
-
-/-- What the policy-stream connection lookup found. -/
-private inductive EnsureStep (Connection : Type) where
-  | ready (connection : Connection) (generation : Nat)
-  | evict (connection : Connection) (generation : Nat)
-  | needsOpen
-  | waitClosing
 
 /-- Adapt a legacy `StreamHandle` into the unified raw interface for `.awaitOnly`, preserving
 its identifier, unprocessed mapping, and thrown signal behaviour. -/
@@ -2196,7 +2469,8 @@ private partial def submitMuxAwait (pool : Pool Connection Error)
               pure (.ready entry.connection entry.generation)
         | .closing =>
             set (State.updateMuxGeneration state key entry.generation fun current =>
-              { current with queue := current.queue ++ [{ request, cell }] })
+              { current with
+                queue := current.queue ++ [PendingOpen.awaitOnly request cell] })
             pure .queued
         | .closed => pure .needsOpen
         | .opening => pure .needsOpen
@@ -2234,13 +2508,15 @@ private partial def submitMuxAwait (pool : Pool Connection Error)
                     if !entry.queue.isEmpty
                         || !hasCapacity (pool.effectiveCapacity peer) entry.active then
                       set (State.updateMuxGeneration state key generation fun current =>
-                        { current with queue := current.queue ++ [{ request, cell }] })
+                        { current with
+                          queue := current.queue ++ [PendingOpen.awaitOnly request cell] })
                       pure .queued
                     else
                       pure .start
                 | .closing =>
                     set (State.updateMuxGeneration state key generation fun current =>
-                      { current with queue := current.queue ++ [{ request, cell }] })
+                      { current with
+                        queue := current.queue ++ [PendingOpen.awaitOnly request cell] })
                     pure .queued
                 | .closed | .idle | .opening => pure .retry
           match decision with
@@ -2253,12 +2529,85 @@ private partial def submitMuxAwait (pool : Pool Connection Error)
               | .failed failure => pure (.error failure)
               | .retry => submitMuxAwait pool multiplex key request cell
 
-/-- Find or lazily open the one ready multiplexed connection for `key`, applying idle expiry,
-closed-tombstone replacement, coalesced opening, and connection-end checks. -/
-private partial def ensureMuxReady (pool : Pool Connection Error) (key : Key)
-    (request : Request) : IO (Except (StreamFailure Error) (Connection × Nat)) := do
+/-- Start a direct policy-stream submission for `key` while holding the key's admission mutex.
+The decision revalidates the connection generation, refuses to take a slot ahead of queued work
+or on a closing entry, and calls `openPolicyStream?` outside the state lock. An entry that was
+replaced before the decision is reported as `retry`; a request that must wait joins the queue and
+its raw handle reports no identifier until admission. -/
+private partial def startDirectPolicy (pool : Pool Connection Error)
+    (multiplex : Multiplex Connection Error)
+    (openPolicy : Connection → Request → StreamKind →
+      IO (Except (StreamPolicyFailure Error) (RawStream Error)))
+    (origin : Key) (request : Request) (kind : StreamKind)
+    (cell : PolicyPendingCell Error) (connection : Connection) (generation : Nat) :
+    IO (StartPolicyOutcome Error) := do
+  let peer ← multiplex.maxConcurrentStreams? connection
+  let decision : PolicyOpenDecision Error ← pool.state.atomically do
+    let state ← get
+    match State.findMuxGeneration? state origin generation with
+    | none => pure .missing
+    | some entry =>
+        match entry.state with
+        | .closing =>
+            set (State.updateMuxGeneration state origin generation fun current =>
+              { current with
+                queue := current.queue ++ [PendingOpen.policy request kind cell] })
+            pure (.queued cell)
+        | .closed => pure .missing
+        | .active | .idle | .opening =>
+            if !entry.queue.isEmpty
+                || !hasCapacity (pool.effectiveCapacity peer) entry.active then
+              set (State.updateMuxGeneration state origin generation fun current =>
+                { current with
+                  queue := current.queue ++ [PendingOpen.policy request kind cell] })
+              pure (.queued cell)
+            else
+              set (State.updateMuxGeneration state origin generation fun current =>
+                { current with active := current.active + 1 })
+              pure .start
+  match decision with
+  | .missing => pure .retry
+  | .queued cell => do
+      -- Older requests are ahead of this one; drain what capacity already allows before the
+      -- nonblocking pending raw handle is returned.
+      pool.admitQueued multiplex origin generation
+      pure (.opened (PolicyPendingCell.rawHandle kind cell))
+  | .start =>
+      let opened : Except (StreamPolicyFailure Error) (RawStream Error) ←
+        try
+          match ← openPolicy connection request kind with
+          | .error failure => pure (.error failure)
+          | .ok raw => pure (.ok raw)
+        catch error => pure (.error (.stream (.adapterFailure (toString error))))
+      match opened with
+      | .error failure => do
+          match ← pool.unclaim origin generation with
+          | .removed connection => pool.closeCarrier (some origin.origin) connection
+          | .drained connection => pool.driveClosing origin generation connection true
+          | .keep => pool.admitQueued multiplex origin generation
+          pure (.failed failure)
+      | .ok raw =>
+          let wrapped ← pool.wrapPolicyRaw multiplex origin generation raw
+          -- A queue may have grown while the adapter was submitting; drain what remaining
+          -- capacity admits, oldest first.
+          pool.admitQueued multiplex origin generation
+          pure (.opened wrapped)
+
+/-- Submit one `.duplex` or `.subscription` policy raw stream over the pool's keyed connection
+lifecycle, sharing the per-key effective-capacity and FIFO admission queue with await streams. A
+closing entry accepts the request into the queue so it is re-admitted on the fresh connection; a
+closed tombstone triggers a lazy fresh open; an idle entry is reused until its idle lifetime ends
+and then closed gracefully before the lazy open. A request that cannot start immediately joins the
+queue behind any older await or policy request and returns a pending raw handle. -/
+private partial def submitMuxPolicy (pool : Pool Connection Error)
+    (multiplex : Multiplex Connection Error)
+    (openPolicy : Connection → Request → StreamKind →
+      IO (Except (StreamPolicyFailure Error) (RawStream Error)))
+    (key : Key) (request : Request) (kind : StreamKind)
+    (cell : PolicyPendingCell Error) (checkEnd : Bool := true) :
+    IO (Except (StreamPolicyFailure Error) (RawStream Error)) := do
   let now ← if pool.config.muxIdleTtlMs > 0 then pool.config.now else pure 0
-  let step : EnsureStep Connection ← pool.state.atomically do
+  let step : SubmitStep Connection ← pool.state.atomically do
     let state ← get
     match State.findMux? state key with
     | none => pure .needsOpen
@@ -2275,30 +2624,69 @@ private partial def ensureMuxReady (pool : Pool Connection Error) (key : Key)
               set (State.updateMuxGeneration state key entry.generation fun current =>
                 { current with state := .active, idleSince := 0 })
               pure (.ready entry.connection entry.generation)
-        | .closing => pure .waitClosing
+        | .closing =>
+            set (State.updateMuxGeneration state key entry.generation fun current =>
+              { current with
+                queue := current.queue ++ [PendingOpen.policy request kind cell] })
+            pure .queued
         | .closed => pure .needsOpen
         | .opening => pure .needsOpen
   match step with
-  | .ready connection generation =>
-      match pool.carrier.connectionEnd? with
-      | none => pure (.ok (connection, generation))
-      | some check =>
-          match ← check connection with
-          | none => pure (.ok (connection, generation))
-          | some ending =>
-              match ← pool.handleConnectionEnd key generation connection ending with
-              | some failure => pure (.error failure)
-              | none => ensureMuxReady pool key request
+  | .queued => pure (.ok (PolicyPendingCell.rawHandle kind cell))
   | .evict connection generation => do
       pool.driveClosing key generation connection false
-      ensureMuxReady pool key request
+      submitMuxPolicy pool multiplex openPolicy key request kind cell
   | .needsOpen =>
       match ← pool.openFreshEntry key request [] with
-      | .error failure => pure (.error failure)
-      | .ok pair => pure (.ok pair)
-  | .waitClosing => do
-      IO.sleep 1
-      ensureMuxReady pool key request
+      | .error failure => pure (.error (.stream failure))
+      | .ok _ => submitMuxPolicy pool multiplex openPolicy key request kind cell false
+  | .ready connection generation => do
+      let ended? : Option (ConnectionEnd Error) ←
+        if !checkEnd then
+          pure none
+        else
+          match pool.carrier.connectionEnd? with
+          | none => pure none
+          | some check => check connection
+      match ended? with
+      | some ending =>
+          match ← pool.handleConnectionEnd key generation connection ending with
+          | some failure => pure (.error (.stream failure))
+          | none => submitMuxPolicy pool multiplex openPolicy key request kind cell
+      | none => do
+          let peer ← multiplex.maxConcurrentStreams? connection
+          let decision : SubmitDecision ← pool.state.atomically do
+            let state ← get
+            match State.findMuxGeneration? state key generation with
+            | none => pure .retry
+            | some entry =>
+                match entry.state with
+                | .active =>
+                    if !entry.queue.isEmpty
+                        || !hasCapacity (pool.effectiveCapacity peer) entry.active then
+                      set (State.updateMuxGeneration state key generation fun current =>
+                        { current with
+                          queue := current.queue ++ [PendingOpen.policy request kind cell] })
+                      pure .queued
+                    else
+                      pure .start
+                | .closing =>
+                    set (State.updateMuxGeneration state key generation fun current =>
+                      { current with
+                        queue := current.queue ++ [PendingOpen.policy request kind cell] })
+                    pure .queued
+                | .closed | .idle | .opening => pure .retry
+          match decision with
+          | .queued => pure (.ok (PolicyPendingCell.rawHandle kind cell))
+          | .retry => submitMuxPolicy pool multiplex openPolicy key request kind cell
+          | .start =>
+              match ← pool.withAdmission key
+                  (pool.startDirectPolicy multiplex openPolicy key request kind cell
+                    connection generation) with
+              | .opened raw => pure (.ok raw)
+              | .failed failure => pure (.error failure)
+              | .retry =>
+                  submitMuxPolicy pool multiplex openPolicy key request kind cell
 
 private def openAwaitMux (pool : Pool Connection Error)
     (multiplex : Multiplex Connection Error) (key : Key) (request : Request) :
@@ -2306,46 +2694,9 @@ private def openAwaitMux (pool : Pool Connection Error)
   let cell ← PendingCell.new
   pool.submitMuxAwait multiplex key request cell
 
-/-- Wrap one adapter raw policy stream with release-once slot accounting: the first terminal
-observation (`await`, `cancel`, `deadline`, `complete?`, or a terminal `next?` result) returns the
-pool slot and admits the next queued await stream. -/
-private def wrapPolicyRaw (pool : Pool Connection Error)
-    (multiplex : Multiplex Connection Error) (key : Key) (generation : Nat)
-    (raw : RawStream Error) : IO (RawStream Error) := do
-  let released ← IO.mkRef false
-  let release : IO Unit := do
-    if ← released.modifyGet fun done => (!done, true) then
-      pool.releaseAndAdmit multiplex key generation
-        (fun next => pool.wrapStream multiplex key generation next)
-  let terminal {α : Type} (operation : IO (Except (StreamPolicyFailure Error) α)) :
-      IO (Except (StreamPolicyFailure Error) α) := do
-    try
-      operation
-    finally
-      release
-  let nextOperation := raw.next?.map fun operation => do
-    let outcome ←
-      try
-        operation
-      catch error => do
-        release
-        throw error
-    match outcome with
-    | .ok (some _) => pure outcome
-    | _ => do
-        release
-        pure outcome
-  pure { streamId? := raw.streamId?
-         await := terminal raw.await
-         next? := nextOperation
-         complete? := raw.complete?.map fun operation => terminal operation
-         cancel := terminal raw.cancel
-         deadline := terminal raw.deadline
-         unprocessed? := raw.unprocessed? }
-
 /-- Open a `.duplex` or `.subscription` stream through the multiplexer's `openPolicyStream?`
-capability on the pool's ensured connection, reserving one active slot until the returned raw
-handle observes a terminal operation. -/
+capability, following the same per-key effective-capacity and FIFO admission queue as await
+streams, and returning a pending raw handle when a slot is not immediately available. -/
 private partial def openMuxPolicyRaw (pool : Pool Connection Error)
     (multiplex : Multiplex Connection Error) (key : Key) (request : Request)
     (kind : StreamKind) :
@@ -2353,37 +2704,8 @@ private partial def openMuxPolicyRaw (pool : Pool Connection Error)
   match multiplex.openPolicyStream? with
   | none => pure (.error (.refusal (.unsupportedKind kind)))
   | some openPolicy => do
-      match ← pool.ensureMuxReady key request with
-      | .error failure => pure (.error (.stream failure))
-      | .ok (connection, generation) => do
-          let reserved ← pool.state.atomically do
-            let state ← get
-            match State.findMuxGeneration? state key generation with
-            | none => pure false
-            | some entry =>
-                if entry.state != .active then
-                  pure false
-                else
-                  set (State.updateMuxGeneration state key generation fun current =>
-                    { current with active := current.active + 1 })
-                  pure true
-          if !reserved then
-            openMuxPolicyRaw pool multiplex key request kind
-          else do
-            let opened : Except (StreamPolicyFailure Error) (RawStream Error) ←
-              try do
-                match ← openPolicy connection request kind with
-                | .error failure => pure (.error failure)
-                | .ok raw => pure (.ok raw)
-              catch error => pure (.error (.stream (.adapterFailure (toString error))))
-            match opened with
-            | .error failure => do
-                pool.releaseAndAdmit multiplex key generation
-                  (fun handle => pool.wrapStream multiplex key generation handle)
-                pure (.error failure)
-            | .ok raw => do
-                let wrapped ← pool.wrapPolicyRaw multiplex key generation raw
-                pure (.ok wrapped)
+      let cell ← PolicyPendingCell.new
+      pool.submitMuxPolicy multiplex openPolicy key request kind cell
 
 /-- Drain the remaining pieces of a carrier-backed duplex stream into an assembled response,
 counting delivered body octets for the existing reuse/disposition decision. -/
