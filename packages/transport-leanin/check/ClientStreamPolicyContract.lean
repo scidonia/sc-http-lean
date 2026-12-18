@@ -4,14 +4,20 @@
   and raw-stream fixtures.
 
   Actor: an in-process Lean caller of `Http.Session.Session.openStreamWith`,
-  `Http.Session.Session.openDuplex`, and `Http.Session.Session.openSubscription`, with its own
-  `Config` hooks and a scripted in-memory `Transport FixtureError`/`RawStream FixtureError`.
+  `Http.Session.Session.openDuplex`, and `Http.Session.Session.openSubscription` for the session
+  rows, and of `Http.Session.Pool.openStreamRaw`, `Http.Session.Pool.openStream`,
+  `Http.Session.Pool.sweep`, and `Http.Session.Pool.connectionState?` for the pool rows, with its
+  own `Config` hooks, an injected deterministic `Config.now` clock, and scripted in-memory
+  `Transport`/`RawStream` or `Pool.Carrier`/`Pool.Multiplex` fixtures.
 
   Boundary: the public session stream entry points and the returned `PolicyStream` and
   `SubscriptionHandle` operations (`streamId?`, `next?`, `await`, `complete`, `cancel`, `deadline`),
-  the pure owner-lane values (`OwnerToken.ofWorker`, `OwnerGuard.check`, `OwnerLane.require`), and
-  the session's observable seams (`Config.sleep`, `Config.trace`, `Config.streamTrace`,
-  `Config.ownerLane?`, `StreamOptions`).
+  the pure owner-lane values (`OwnerToken.ofWorker`, `OwnerGuard.check`, `OwnerLane.require`), the
+  session's observable seams (`Config.sleep`, `Config.trace`, `Config.streamTrace`,
+  `Config.ownerLane?`, `StreamOptions`), and the public pool entry points and seams
+  (`Pool.openStream`, `Pool.openStreamRaw`, `Pool.sweep`, `Pool.connectionState?`,
+  `Pool.toTransport`, an in-memory `Pool.Carrier`/`Pool.Multiplex`, and the injected deterministic
+  `Config.now` clock).
 
   Rows:
   * `csp-unified-await-policy`: retry with per-attempt stream trace, one cross-origin redirect with
@@ -30,13 +36,34 @@
   * `csp-unsupported-kind-and-raw-errors`: capability fallback, typed refusal pass-through, thrown
     raw operations mapped to `adapterFailure` on the unified route while the legacy route keeps
     throwing, await-only non-consultation, and missing duplex `next?`.
+  * `csp-pool-owner-single-connection`: per-owner keying gives one connection per observed owner
+    token per origin, with one connection total for shared mode, the implicit session owner when
+    no lane is configured, coalesced concurrent opens on one gated acquire, and one lazy
+    replacement after an active-zero connection closes.
+  * `csp-pool-owner-handle-refusal`: owner-bound pool handles refuse a changed or unobserved lane
+    at every operation before the scripted raw callback runs, including session streams over
+    `Pool.toTransport`, while shared-mode handles admit a token change and `connectionState?`
+    refuses an unobserved per-owner lane.
+  * `csp-pool-idle-eviction-no-reconnect`: `muxIdleTtlMs` retains an active-zero connection until
+    its lifetime ends, reuses it within the lifetime, closes it gracefully on `sweep` or lazy
+    reuse without a background reconnect, never sweeps an active connection, falls back to plain
+    `close` without a graceful operation, and keeps immediate close for `muxIdleTtlMs := 0`.
+  * `csp-pool-goaway-vs-loss`: a typed GOAWAY or graceful connection end retires the connection
+    gracefully and re-admits queued streams on one lazily opened replacement after the old close,
+    transport loss fails queued handles with the typed error and closes plainly with no reconnect
+    until a later request, and an unprocessed retry happens only when the handle's `unprocessed?`
+    allows it.
+  * `csp-pool-duplex-and-unsupported-kind`: a carrier's `exchangeStream` serves ordered duplex
+    pieces and an assembled response under the existing reuse/close disposition with owner-bound
+    handles, unsupported kinds refuse before any acquire, and a multiplexer's `openPolicyStream?`
+    serves duplex and subscription events through the pool handle.
 
   Why: a unified stream policy must apply retry, redirect, trace, body bound, owner affinity, and
   typed refusals consistently at one public boundary, and must not hide adapter failures behind a
   refusal or silently touch operations an adapter does not serve.
 
   Each row prints `PASS <row-id>` or `FAIL <row-id>: <details>`, and the executable exits nonzero
-  when any row has a failure. All fixtures are in-memory; no socket, clock, sleep, network, or
+  when any row has a failure. All fixtures are in-memory; no socket, wall clock, sleep, network, or
   model is used.
 
   Focused command from the repository root:
@@ -46,6 +73,7 @@
   These rows need no peer arguments; later adapter rows can take peer arguments.
 -/
 import Http.Session
+import Http.Session.Pool
 import Http.Value
 import Http.Wire.Types
 
@@ -1472,6 +1500,1482 @@ def unsupportedKindAndRawErrorsRow : IO (Array String) := do
 
   failures.get
 
+/-! ## Pool fixtures -/
+
+structure PoolEvents where
+  events : IO.Ref (Array String)
+  acquires : IO.Ref Nat
+  acquiredIds : IO.Ref (Array Nat)
+  closeCalls : IO.Ref (Array Nat)
+  gracefulCloseCalls : IO.Ref (Array Nat)
+  live : IO.Ref (Array Nat)
+  maxLive : IO.Ref Nat
+
+def PoolEvents.new : IO PoolEvents := do
+  let events ← IO.mkRef (#[] : Array String)
+  let acquires ← IO.mkRef (0 : Nat)
+  let acquiredIds ← IO.mkRef (#[] : Array Nat)
+  let closeCalls ← IO.mkRef (#[] : Array Nat)
+  let gracefulCloseCalls ← IO.mkRef (#[] : Array Nat)
+  let live ← IO.mkRef (#[] : Array Nat)
+  let maxLive ← IO.mkRef (0 : Nat)
+  pure { events, acquires, acquiredIds, closeCalls, gracefulCloseCalls, live, maxLive }
+
+def PoolEvents.log (poolEvents : PoolEvents) (message : String) : IO Unit :=
+  poolEvents.events.modify (·.push message)
+
+def PoolEvents.markLive (poolEvents : PoolEvents) (connection : Nat) : IO Unit := do
+  poolEvents.live.modify (·.push connection)
+  let current ← poolEvents.live.get
+  poolEvents.maxLive.modify fun maximum => Nat.max maximum current.size
+
+def PoolEvents.markClosed (poolEvents : PoolEvents) (connection : Nat) : IO Unit :=
+  poolEvents.live.modify fun connections => connections.filter (· != connection)
+
+/-- One in-memory pool carrier over numbered fake connections. Acquisitions, plain closes, graceful
+closes, and observed connection ends are recorded in the event log, and the live-connection set
+tracks the maximum number of connections open at once. -/
+def makePoolCarrier
+    (poolEvents : PoolEvents) (nextConnection : IO.Ref Nat)
+    (multiplex? : Option (Http.Session.Pool.Multiplex Nat FixtureError) := none)
+    (exchangeStream? : Option (Nat → Request → IO (Except FixtureError
+      (Http.Session.Pool.CarrierStream FixtureError))) := none)
+    (exchange? : Option (Nat → Request → IO (Except FixtureError Response)) := none)
+    (reusable : Nat → IO (Except FixtureError Bool) := fun _ => pure (.ok true))
+    (graceful? : Option (Nat → IO (Option FixtureError)) := none)
+    (ending? : Option (Nat → IO (Option (Http.Session.Pool.ConnectionEnd FixtureError))) := none)
+    (acquireHook? : Option (Nat → Request → IO Unit) := none) :
+    Http.Session.Pool.Carrier Nat FixtureError :=
+  { acquire := fun request => do
+      let connection ← nextConnection.modifyGet fun current => (current + 1, current + 1)
+      poolEvents.acquires.modify (· + 1)
+      poolEvents.acquiredIds.modify (·.push connection)
+      poolEvents.markLive connection
+      poolEvents.log s!"acquire:{connection}"
+      match acquireHook? with
+      | some hook => hook connection request
+      | none => pure ()
+      pure (.ok connection)
+    exchange := fun connection request =>
+      match exchange? with
+      | some exchange => exchange connection request
+      | none => pure (.error (.permanent "exchange route not scripted"))
+    reusable? := reusable
+    close := fun connection => do
+      poolEvents.closeCalls.modify (·.push connection)
+      poolEvents.log s!"close:{connection}"
+      poolEvents.markClosed connection
+      pure none
+    exchangeStream :=
+      match exchangeStream? with
+      | some exchangeStream => some (fun connection request => do
+          poolEvents.log s!"exchangeStream:{connection}:{request.url.path}"
+          exchangeStream connection request)
+      | none => none
+    multiplex? := multiplex?
+    closeGracefully? :=
+      match graceful? with
+      | some closeGracefully => some (fun connection => do
+          poolEvents.gracefulCloseCalls.modify (·.push connection)
+          poolEvents.log s!"closeGracefully:{connection}"
+          poolEvents.markClosed connection
+          closeGracefully connection)
+      | none => none
+    connectionEnd? :=
+      match ending? with
+      | some connectionEnd => some (fun connection => do
+          let ending ← connectionEnd connection
+          let label :=
+            match ending with
+            | none => "none"
+            | some ended =>
+                match ended with
+                | .graceful => "graceful"
+                | .goAway lastStreamId => s!"goAway:{lastStreamId}"
+                | .transportLost error => s!"transportLost:{repr error}"
+          poolEvents.log s!"connectionEnd:{connection}:{label}"
+          pure ending)
+      | none => none }
+
+/-- One in-memory multiplexer that records every legacy and policy stream open in the event log. -/
+def makeMultiplex (poolEvents : PoolEvents)
+    (peerMaxStreams? : Nat → IO (Option Nat) := fun _ => pure none)
+    (openLegacy : Nat → Request → IO (Except FixtureError
+      (Http.Session.StreamHandle FixtureError)))
+    (openPolicy? : Option (Nat → Request → Http.Session.StreamKind →
+      IO (Except (Http.Session.StreamPolicyFailure FixtureError)
+        (Http.Session.RawStream FixtureError))) := none) :
+    Http.Session.Pool.Multiplex Nat FixtureError :=
+  { maxConcurrentStreams? := peerMaxStreams?
+    openStream := fun connection request => do
+      poolEvents.log s!"openStream:{connection}:{request.url.path}"
+      openLegacy connection request
+    openPolicyStream? :=
+      match openPolicy? with
+      | some openPolicy => some (fun connection request kind => do
+          let kindName :=
+            match kind with
+            | .awaitOnly => "awaitOnly"
+            | .duplex => "duplex"
+            | .subscription => "subscription"
+          poolEvents.log s!"openPolicyStream:{connection}:{kindName}:{request.url.path}"
+          openPolicy connection request kind)
+      | none => none }
+
+def fixedHandle (response : Response) (streamId : Option UInt32 := some 1)
+    (unprocessedAnswer : FixtureError → Bool := fun _ => false) :
+    Http.Session.StreamHandle FixtureError :=
+  { streamId? := pure streamId
+    await := pure (.ok response)
+    cancel := pure ()
+    deadline := pure ()
+    unprocessed? := unprocessedAnswer }
+
+def scriptedCarrierStream (head : Http.StreamResponse)
+    (pieces : Array Http.StreamPiece)
+    (readCount : IO.Ref Nat) (closeCount : IO.Ref Nat) :
+    IO (Except FixtureError (Http.Session.Pool.CarrierStream FixtureError)) := do
+  let index ← IO.mkRef (0 : Nat)
+  pure (.ok
+    { head := head
+      read? := do
+        readCount.modify (· + 1)
+        let current ← index.get
+        index.set (current + 1)
+        match pieces[current]? with
+        | some piece => pure (.ok (some piece))
+        | none => pure (.ok none)
+      close := do
+        closeCount.modify (· + 1)
+        pure () })
+
+def makePoolConfig (clock : IO.Ref Nat) (maxIdlePerOrigin : Nat := 0)
+    (ownership : Http.Session.Pool.OwnershipMode := .perOwner)
+    (lane? : Option Http.Session.OwnerLane := none)
+    (muxIdleTtlMs : Nat := 0)
+    (maxConcurrentStreamsPerOrigin : Option Nat := none)
+    (idleTtlMs : Nat := 30_000) :
+    Http.Session.Pool.Config FixtureError :=
+  { maxIdlePerOrigin := maxIdlePerOrigin
+    idleTtlMs := idleTtlMs
+    now := clock.get
+    maxConcurrentStreamsPerOrigin := maxConcurrentStreamsPerOrigin
+    ownership := ownership
+    ownerLane? := lane?
+    muxIdleTtlMs := muxIdleTtlMs }
+
+def checkConnectionState (failures : IO.Ref (Array String)) (label : String)
+    (expected : Option Http.Session.Pool.ConnectionState)
+    (result : Except Http.Session.OwnerRefusal
+      (Option Http.Session.Pool.ConnectionState)) : IO Unit := do
+  match result with
+  | .ok actual => checkEq failures label expected actual
+  | .error refusal =>
+      fail failures s!"{label}: expected .ok {repr expected}, got .error {repr refusal}"
+
+def expectRawOk (failures : IO.Ref (Array String)) (label : String)
+    (result : Except (Http.Session.StreamPolicyFailure FixtureError)
+      (Http.Session.RawStream FixtureError)) :
+    IO (Option (Http.Session.RawStream FixtureError)) := do
+  match result with
+  | .ok raw => pure (some raw)
+  | .error failure =>
+      fail failures s!"{label}: expected raw stream, got .error {repr failure}"
+      pure none
+
+def rawNextAction (failures : IO.Ref (Array String)) (label : String)
+    (raw : Http.Session.RawStream FixtureError) :
+    IO (Except (Http.Session.StreamPolicyFailure FixtureError)
+      (Option Http.Session.StreamEvent)) := do
+  match raw.next? with
+  | some action => action
+  | none =>
+      fail failures s!"{label}: raw stream has no next? operation"
+      pure (.ok none)
+
+def rawCompleteAction (failures : IO.Ref (Array String)) (label : String)
+    (raw : Http.Session.RawStream FixtureError) :
+    IO (Except (Http.Session.StreamPolicyFailure FixtureError) Unit) := do
+  match raw.complete? with
+  | some action => action
+  | none =>
+      fail failures s!"{label}: raw stream has no complete? operation"
+      pure (.ok ())
+
+def openAwaitChecked (failures : IO.Ref (Array String)) (label : String)
+    (pool : Http.Session.Pool Nat FixtureError) (request : Request) :
+    IO (Except (Http.Session.StreamPolicyFailure FixtureError) Response) := do
+  match ← Http.Session.Pool.openStreamRaw pool request .awaitOnly with
+  | .error failure =>
+      fail failures s!"{label}: open refused: {repr failure}"
+      pure (.error failure)
+  | .ok raw => raw.await
+
+def poolDuplexUrl : Url := { scheme := "http", host := "pool.example", path := "/duplex" }
+def poolDuplexNextUrl : Url :=
+  { scheme := "http", host := "pool.example", path := "/duplex-next" }
+def poolMuxSubUrl : Url := { scheme := "http", host := "pool.example", path := "/sub" }
+
+/-! ## Row `csp-pool-owner-single-connection` -/
+
+def poolOwnerSingleConnectionRow : IO (Array String) := do
+  let failures ← IO.mkRef (#[] : Array String)
+  let tokenA := Http.Session.OwnerToken.ofWorker 3 1
+  let tokenB := Http.Session.OwnerToken.ofWorker 3 2
+
+  -- Two observed owners acquire one connection each, and each connection's opened paths belong
+  -- only to its owning token.
+  let events ← PoolEvents.new
+  let nextConnection ← IO.mkRef (0 : Nat)
+  let clock ← IO.mkRef (0 : Nat)
+  let laneRef ← IO.mkRef (none : Option Http.Session.OwnerToken)
+  let lane : Http.Session.OwnerLane := { current? := laneRef.get }
+  let mux := makeMultiplex events (fun _ => pure none) fun connection request =>
+    pure (.ok (fixedHandle (responseOf 200 (utf8 s!"{connection}:{request.url.path}"))
+      (some 1)))
+  let carrier := makePoolCarrier events nextConnection (multiplex? := some mux)
+  let pool ← Http.Session.Pool.new
+    (makePoolConfig clock (lane? := some lane)) carrier
+  let openOf (url : Url) : IO (Option (Http.Session.RawStream FixtureError)) := do
+    match ← expectRawOk failures "owner single: open" 
+        (← Http.Session.Pool.openStreamRaw pool (requestOf url) .awaitOnly) with
+    | some raw => pure (some raw)
+    | none => pure none
+  laneRef.set (some tokenA)
+  let _ ← openOf { scheme := "http", host := "owner.example", path := "/a1" }
+  laneRef.set (some tokenB)
+  let _ ← openOf { scheme := "http", host := "owner.example", path := "/b1" }
+  laneRef.set (some tokenA)
+  let _ ← openOf { scheme := "http", host := "owner.example", path := "/a2" }
+  laneRef.set (some tokenB)
+  let _ ← openOf { scheme := "http", host := "owner.example", path := "/b2" }
+  checkEq failures "owner single: acquires" 2 (← events.acquires.get)
+  checkEq failures "owner single: acquired ids" #[1, 2] (← events.acquiredIds.get)
+  checkEq failures "owner single: connection paths bind to owning token"
+    #["acquire:1", "openStream:1:/a1", "acquire:2", "openStream:2:/b1",
+      "openStream:1:/a2", "openStream:2:/b2"]
+    (← events.events.get)
+
+  -- Two concurrent opens by one observed owner share one gated acquire and start on one
+  -- connection.
+  let gateEvents ← PoolEvents.new
+  let gateNext ← IO.mkRef (0 : Nat)
+  let gateClock ← IO.mkRef (0 : Nat)
+  let acquireEntered ← (IO.Promise.new : IO (IO.Promise Unit))
+  let releaseAcquire ← (IO.Promise.new : IO (IO.Promise Unit))
+  let firstGate ← IO.mkRef true
+  let acquireHook : Nat → Request → IO Unit := fun _ _ => do
+    let first ← firstGate.modifyGet fun flag => (flag, false)
+    if first then do
+      IO.Promise.resolve () acquireEntered
+      let _ ← IO.wait releaseAcquire.result?
+      pure ()
+    else pure ()
+  let laneSeen ← IO.mkRef (0 : Nat)
+  let secondObserved ← (IO.Promise.new : IO (IO.Promise Unit))
+  let gateLane : Http.Session.OwnerLane :=
+    { current? := do
+        let seen ← laneSeen.modifyGet fun count => (count, count + 1)
+        if seen == 1 then
+          IO.Promise.resolve () secondObserved
+        pure (some tokenA) }
+  let gateMux := makeMultiplex gateEvents (fun _ => pure none) fun connection request =>
+    pure (.ok (fixedHandle (responseOf 200 (utf8 s!"{connection}:{request.url.path}"))
+      (some 1)))
+  let gateCarrier := makePoolCarrier gateEvents gateNext (multiplex? := some gateMux)
+    (acquireHook? := some acquireHook)
+  let gatePool ← Http.Session.Pool.new
+    (makePoolConfig gateClock (lane? := some gateLane)) gateCarrier
+  let gateReq1 : Request := requestOf
+    { scheme := "http", host := "owner.example", path := "/c1" }
+  let gateReq2 : Request := requestOf
+    { scheme := "http", host := "owner.example", path := "/c2" }
+  let task1 ← IO.asTask (Http.Session.Pool.openStreamRaw gatePool gateReq1 .awaitOnly)
+  let _ ← IO.wait acquireEntered.result?
+  let task2 ← IO.asTask (Http.Session.Pool.openStreamRaw gatePool gateReq2 .awaitOnly)
+  let _ ← IO.wait secondObserved.result?
+  IO.Promise.resolve () releaseAcquire
+  let result1 ← IO.wait task1
+  let result2 ← IO.wait task2
+  match result1 with
+  | .error error => fail failures s!"owner concurrent: first task threw: {error}"
+  | .ok (.ok _) => pure ()
+  | .ok (.error failure) => fail failures s!"owner concurrent: first open refused: {repr failure}"
+  match result2 with
+  | .error error => fail failures s!"owner concurrent: second task threw: {error}"
+  | .ok (.ok _) => pure ()
+  | .ok (.error failure) => fail failures s!"owner concurrent: second open refused: {repr failure}"
+  checkEq failures "owner concurrent: one acquire" 1 (← gateEvents.acquires.get)
+  checkEq failures "owner concurrent: acquired id" #[1] (← gateEvents.acquiredIds.get)
+  let concurrentOpens :=
+    (← gateEvents.events.get).filter fun event => event.startsWith "openStream:"
+  checkEq failures "owner concurrent: two opens" 2 concurrentOpens.size
+  checkTrue failures "owner concurrent: both opens on connection 1"
+    s!"open events were {concurrentOpens}"
+    (concurrentOpens.all fun event => event.startsWith "openStream:1:")
+  checkTrue failures "owner concurrent: both request paths opened"
+    s!"open events were {concurrentOpens}"
+    (concurrentOpens.any (·.endsWith ":/c1") && concurrentOpens.any (·.endsWith ":/c2"))
+  checkEq failures "owner concurrent: one live connection" 1 (← gateEvents.maxLive.get)
+
+  -- After an active-zero connection closes with `muxIdleTtlMs := 0`, a fresh request lazily
+  -- acquires one replacement and the old connection is closed before the replacement starts.
+  let lazyEvents ← PoolEvents.new
+  let lazyNext ← IO.mkRef (0 : Nat)
+  let lazyClock ← IO.mkRef (0 : Nat)
+  let lazyMux := makeMultiplex lazyEvents (fun _ => pure none) fun connection _ =>
+    pure (.ok (fixedHandle (responseOf 200 (utf8 s!"{connection}")) (some 1)))
+  let lazyCarrier := makePoolCarrier lazyEvents lazyNext (multiplex? := some lazyMux)
+  let lazyPool ← Http.Session.Pool.new
+    (makePoolConfig lazyClock (muxIdleTtlMs := 0)) lazyCarrier
+  let lazyReq1 : Request := requestOf
+    { scheme := "http", host := "owner.example", path := "/l1" }
+  let lazyReq2 : Request := requestOf
+    { scheme := "http", host := "owner.example", path := "/l2" }
+  checkResponseResult failures "owner lazy: first response" (← openAwaitChecked failures
+    "owner lazy: first" lazyPool lazyReq1) 200 (utf8 "1")
+  checkEq failures "owner lazy: first acquire" 1 (← lazyEvents.acquires.get)
+  checkEq failures "owner lazy: first close" #[1] (← lazyEvents.closeCalls.get)
+  checkConnectionState failures "owner lazy: no tombstone after immediate close" none
+    (← Http.Session.Pool.connectionState? lazyPool lazyReq1)
+  checkResponseResult failures "owner lazy: fresh response" (← openAwaitChecked failures
+    "owner lazy: fresh" lazyPool lazyReq2) 200 (utf8 "2")
+  checkEq failures "owner lazy: two acquires" 2 (← lazyEvents.acquires.get)
+  checkEq failures "owner lazy: acquired ids" #[1, 2] (← lazyEvents.acquiredIds.get)
+  checkEq failures "owner lazy: close before replacement acquire"
+    #["acquire:1", "openStream:1:/l1", "close:1", "acquire:2", "openStream:2:/l2",
+      "close:2"]
+    (← lazyEvents.events.get)
+  checkEq failures "owner lazy: both connections closed" #[1, 2]
+    (← lazyEvents.closeCalls.get)
+  checkEq failures "owner lazy: one live connection at a time" 1
+    (← lazyEvents.maxLive.get)
+
+  -- Shared ownership puts two observed owners on one connection and one acquire.
+  let sharedEvents ← PoolEvents.new
+  let sharedNext ← IO.mkRef (0 : Nat)
+  let sharedClock ← IO.mkRef (0 : Nat)
+  let sharedLaneRef ← IO.mkRef (none : Option Http.Session.OwnerToken)
+  let sharedLane : Http.Session.OwnerLane := { current? := sharedLaneRef.get }
+  let sharedMux := makeMultiplex sharedEvents (fun _ => pure none) fun connection _ =>
+    pure (.ok (fixedHandle (responseOf 200 (utf8 s!"{connection}")) (some 1)))
+  let sharedCarrier := makePoolCarrier sharedEvents sharedNext (multiplex? := some sharedMux)
+  let sharedPool ← Http.Session.Pool.new
+    (makePoolConfig sharedClock (ownership := .shared) (lane? := some sharedLane)) sharedCarrier
+  sharedLaneRef.set (some tokenA)
+  let _ ← expectRawOk failures "owner shared: first open"
+    (← Http.Session.Pool.openStreamRaw sharedPool
+      (requestOf { scheme := "http", host := "owner.example", path := "/sh1" }) .awaitOnly)
+  sharedLaneRef.set (some tokenB)
+  let _ ← expectRawOk failures "owner shared: second open"
+    (← Http.Session.Pool.openStreamRaw sharedPool
+      (requestOf { scheme := "http", host := "owner.example", path := "/sh2" }) .awaitOnly)
+  checkEq failures "owner shared: one acquire" 1 (← sharedEvents.acquires.get)
+  checkEq failures "owner shared: acquired id" #[1] (← sharedEvents.acquiredIds.get)
+  checkEq failures "owner shared: both streams on one connection"
+    #["acquire:1", "openStream:1:/sh1", "openStream:1:/sh2"]
+    (← sharedEvents.events.get)
+
+  -- A config literal with no `ownerLane?` uses the single implicit session-owner key.
+  let implicitEvents ← PoolEvents.new
+  let implicitNext ← IO.mkRef (0 : Nat)
+  let implicitClock ← IO.mkRef (0 : Nat)
+  let implicitMux := makeMultiplex implicitEvents (fun _ => pure none) fun connection _ =>
+    pure (.ok (fixedHandle (responseOf 200 (utf8 s!"{connection}")) (some 1)))
+  let implicitCarrier := makePoolCarrier implicitEvents implicitNext
+    (multiplex? := some implicitMux)
+  let implicitPool ← Http.Session.Pool.new (makePoolConfig implicitClock) implicitCarrier
+  let _ ← expectRawOk failures "owner implicit: first open"
+    (← Http.Session.Pool.openStreamRaw implicitPool
+      (requestOf { scheme := "http", host := "owner.example", path := "/im1" }) .awaitOnly)
+  let _ ← expectRawOk failures "owner implicit: second open"
+    (← Http.Session.Pool.openStreamRaw implicitPool
+      (requestOf { scheme := "http", host := "owner.example", path := "/im2" }) .awaitOnly)
+  checkEq failures "owner implicit: one acquire" 1 (← implicitEvents.acquires.get)
+  checkEq failures "owner implicit: acquired id" #[1] (← implicitEvents.acquiredIds.get)
+  checkEq failures "owner implicit: both streams on one connection"
+    #["acquire:1", "openStream:1:/im1", "openStream:1:/im2"]
+    (← implicitEvents.events.get)
+
+  failures.get
+
+/-! ## Row `csp-pool-owner-handle-refusal` -/
+
+def poolOwnerHandleRefusalRow : IO (Array String) := do
+  let failures ← IO.mkRef (#[] : Array String)
+  let tokenA := Http.Session.OwnerToken.ofWorker 4 1
+  let tokenB := Http.Session.OwnerToken.ofWorker 4 2
+
+  -- An unobserved per-owner lane refuses the open before any acquire; a matching lane opens once.
+  let unboundEvents ← PoolEvents.new
+  let unboundNext ← IO.mkRef (0 : Nat)
+  let unboundClock ← IO.mkRef (0 : Nat)
+  let unboundLaneRef ← IO.mkRef (none : Option Http.Session.OwnerToken)
+  let unboundLane : Http.Session.OwnerLane := { current? := unboundLaneRef.get }
+  let unboundMux := makeMultiplex unboundEvents (fun _ => pure none) fun _ _ =>
+    pure (.ok (fixedHandle (responseOf 200 (utf8 "live")) (some 1)))
+  let unboundCarrier := makePoolCarrier unboundEvents unboundNext
+    (multiplex? := some unboundMux)
+  let unboundPool ← Http.Session.Pool.new
+    (makePoolConfig unboundClock (lane? := some unboundLane)) unboundCarrier
+  let unboundReq : Request := requestOf
+    { scheme := "http", host := "guard.example", path := "/unbound" }
+  checkFailureResult failures "owner handle: unbound open refuses"
+    (← Http.Session.Pool.openStreamRaw unboundPool unboundReq .awaitOnly)
+    (.refusal .unboundContext)
+  checkEq failures "owner handle: unbound open acquires nothing" 0
+    (← unboundEvents.acquires.get)
+  unboundLaneRef.set (some tokenA)
+  match ← expectRawOk failures "owner handle: matching open control"
+      (← Http.Session.Pool.openStreamRaw unboundPool unboundReq .awaitOnly) with
+  | some raw =>
+      checkResponseResult failures "owner handle: matching control await"
+        (← raw.await) 200 (utf8 "live")
+  | none => pure ()
+  checkEq failures "owner handle: matching control acquires once" 1
+    (← unboundEvents.acquires.get)
+
+  -- Every operation on a successful per-owner handle refuses a changed or unobserved lane before
+  -- the scripted raw callback runs, with matching-token live controls on the same counters.
+  let events ← PoolEvents.new
+  let nextConnection ← IO.mkRef (0 : Nat)
+  let clock ← IO.mkRef (0 : Nat)
+  let laneRef ← IO.mkRef (none : Option Http.Session.OwnerToken)
+  let lane : Http.Session.OwnerLane := { current? := laneRef.get }
+  let rc ← RawCounters.new
+  let scriptedRaw := makeRaw rc (.ok (some 7)) (.ok (responseOf 200 (utf8 "raw-ok")))
+    (some (.ok (some (.piece (.data (utf8 "x"))))))
+    (some (.ok ()))
+  let mux := makeMultiplex events (fun _ => pure none)
+    (fun _ _ => pure (.error (.permanent "legacy open not expected")))
+    (some fun _ _ _ => pure (.ok scriptedRaw))
+  let carrier := makePoolCarrier events nextConnection (multiplex? := some mux)
+  let pool ← Http.Session.Pool.new
+    (makePoolConfig clock (lane? := some lane)) carrier
+  laneRef.set (some tokenA)
+  match ← expectRawOk failures "owner handle: duplex open"
+      (← Http.Session.Pool.openStreamRaw pool
+        (requestOf { scheme := "http", host := "guard.example", path := "/ops" }) .duplex) with
+  | none => pure ()
+  | some raw => do
+      checkOkStreamId failures "owner handle: matching streamId?" (some 7) (← raw.streamId?)
+      checkNextOkEvent failures "owner handle: matching next?"
+        (.piece (.data (utf8 "x"))) (← rawNextAction failures "owner handle: matching next?" raw)
+      checkResponseResult failures "owner handle: matching await"
+        (← raw.await) 200 (utf8 "raw-ok")
+      checkOkUnit failures "owner handle: matching complete?"
+        (← rawCompleteAction failures "owner handle: matching complete?" raw)
+      checkOkUnit failures "owner handle: matching cancel" (← raw.cancel)
+      checkOkUnit failures "owner handle: matching deadline" (← raw.deadline)
+      let baseStreamId ← rc.streamIdCalls.get
+      let baseAwait ← rc.awaitCalls.get
+      let baseNext ← rc.nextCalls.get
+      let baseComplete ← rc.completeCalls.get
+      let baseCancel ← rc.cancelCalls.get
+      let baseDeadline ← rc.deadlineCalls.get
+      checkEq failures "owner handle: live streamId? counter" 1 baseStreamId
+      checkEq failures "owner handle: live await counter" 1 baseAwait
+      checkEq failures "owner handle: live next? counter" 1 baseNext
+      checkEq failures "owner handle: live complete? counter" 1 baseComplete
+      checkEq failures "owner handle: live cancel counter" 1 baseCancel
+      checkEq failures "owner handle: live deadline counter" 1 baseDeadline
+      laneRef.set (some tokenB)
+      checkFailureResult failures "owner handle: wrong streamId? refuses"
+        (← raw.streamId?) (.refusal .wrongWorker)
+      checkEq failures "owner handle: wrong streamId? raw untouched"
+        baseStreamId (← rc.streamIdCalls.get)
+      checkFailureResult failures "owner handle: wrong next? refuses"
+        (← rawNextAction failures "owner handle: wrong next?" raw) (.refusal .wrongWorker)
+      checkEq failures "owner handle: wrong next? raw untouched" baseNext
+        (← rc.nextCalls.get)
+      checkFailureResult failures "owner handle: wrong await refuses"
+        (← raw.await) (.refusal .wrongWorker)
+      checkEq failures "owner handle: wrong await raw untouched" baseAwait
+        (← rc.awaitCalls.get)
+      checkFailureResult failures "owner handle: wrong complete? refuses"
+        (← rawCompleteAction failures "owner handle: wrong complete?" raw)
+        (.refusal .wrongWorker)
+      checkEq failures "owner handle: wrong complete? raw untouched" baseComplete
+        (← rc.completeCalls.get)
+      checkFailureResult failures "owner handle: wrong cancel refuses"
+        (← raw.cancel) (.refusal .wrongWorker)
+      checkEq failures "owner handle: wrong cancel raw untouched" baseCancel
+        (← rc.cancelCalls.get)
+      checkFailureResult failures "owner handle: wrong deadline refuses"
+        (← raw.deadline) (.refusal .wrongWorker)
+      checkEq failures "owner handle: wrong deadline raw untouched" baseDeadline
+        (← rc.deadlineCalls.get)
+      laneRef.set (none : Option Http.Session.OwnerToken)
+      checkFailureResult failures "owner handle: none streamId? refuses"
+        (← raw.streamId?) (.refusal .unboundContext)
+      checkFailureResult failures "owner handle: none next? refuses"
+        (← rawNextAction failures "owner handle: none next?" raw) (.refusal .unboundContext)
+      checkFailureResult failures "owner handle: none await refuses"
+        (← raw.await) (.refusal .unboundContext)
+      checkFailureResult failures "owner handle: none complete? refuses"
+        (← rawCompleteAction failures "owner handle: none complete?" raw)
+        (.refusal .unboundContext)
+      checkFailureResult failures "owner handle: none cancel refuses"
+        (← raw.cancel) (.refusal .unboundContext)
+      checkFailureResult failures "owner handle: none deadline refuses"
+        (← raw.deadline) (.refusal .unboundContext)
+      checkEq failures "owner handle: none streamId? raw untouched" baseStreamId
+        (← rc.streamIdCalls.get)
+      checkEq failures "owner handle: none await raw untouched" baseAwait
+        (← rc.awaitCalls.get)
+      checkEq failures "owner handle: none next? raw untouched" baseNext
+        (← rc.nextCalls.get)
+      checkEq failures "owner handle: none complete? raw untouched" baseComplete
+        (← rc.completeCalls.get)
+      checkEq failures "owner handle: none cancel raw untouched" baseCancel
+        (← rc.cancelCalls.get)
+      checkEq failures "owner handle: none deadline raw untouched" baseDeadline
+        (← rc.deadlineCalls.get)
+
+  -- A session stream over `Pool.toTransport` is owner-bound through the pool handle without
+  -- contacting the transport handle on cross-owner operations.
+  let sessionEvents ← PoolEvents.new
+  let sessionNext ← IO.mkRef (0 : Nat)
+  let sessionClock ← IO.mkRef (0 : Nat)
+  let sessionLaneRef ← IO.mkRef (none : Option Http.Session.OwnerToken)
+  let sessionLane : Http.Session.OwnerLane := { current? := sessionLaneRef.get }
+  let handleAwaitCalls ← IO.mkRef (0 : Nat)
+  let handleCancelCalls ← IO.mkRef (0 : Nat)
+  let handleDeadlineCalls ← IO.mkRef (0 : Nat)
+  let sessionHandle : Http.Session.StreamHandle FixtureError :=
+    { streamId? := pure (some 5)
+      await := do
+        handleAwaitCalls.modify (· + 1)
+        pure (.ok (responseOf 200 (utf8 "session-ok")))
+      cancel := handleCancelCalls.modify (· + 1)
+      deadline := handleDeadlineCalls.modify (· + 1) }
+  let sessionMux := makeMultiplex sessionEvents (fun _ => pure none)
+    (fun _ _ => pure (.ok sessionHandle))
+  let sessionCarrier := makePoolCarrier sessionEvents sessionNext
+    (multiplex? := some sessionMux)
+  let sessionPool ← Http.Session.Pool.new
+    (makePoolConfig sessionClock (lane? := some sessionLane)) sessionCarrier
+  let hooks ← Hooks.new
+  let session := sessionOf hooks (Http.Session.Pool.toTransport sessionPool)
+    (makeConfig hooks (basePolicy 3 25) (lane? := some sessionLane))
+  let sessionReq : Request := requestOf
+    { scheme := "http", host := "guard.example", path := "/session" }
+  sessionLaneRef.set (some tokenA)
+  match ← Http.Session.Session.openStreamWith session sessionReq
+      (kind := .awaitOnly) (options := {}) with
+  | .error failure => fail failures s!"owner session: open refused: {repr failure}"
+  | .ok stream => do
+      checkEq failures "owner session: open acquired once" 1
+        (← sessionEvents.acquires.get)
+      checkEq failures "owner session: raw handle untouched at open" 0
+        (← handleAwaitCalls.get)
+      sessionLaneRef.set (some tokenB)
+      checkFailureResult failures "owner session: cross-owner await refuses"
+        (← stream.await) (.refusal .wrongWorker)
+      checkFailureResult failures "owner session: cross-owner cancel refuses"
+        (← stream.cancel) (.refusal .wrongWorker)
+      checkFailureResult failures "owner session: cross-owner deadline refuses"
+        (← stream.deadline) (.refusal .wrongWorker)
+      checkEq failures "owner session: refused await raw untouched" 0
+        (← handleAwaitCalls.get)
+      checkEq failures "owner session: refused cancel raw untouched" 0
+        (← handleCancelCalls.get)
+      checkEq failures "owner session: refused deadline raw untouched" 0
+        (← handleDeadlineCalls.get)
+      sessionLaneRef.set (some tokenA)
+      checkResponseResult failures "owner session: matching await succeeds"
+        (← stream.await) 200 (utf8 "session-ok")
+      checkOkUnit failures "owner session: matching cancel succeeds" (← stream.cancel)
+      checkOkUnit failures "owner session: matching deadline succeeds" (← stream.deadline)
+      checkEq failures "owner session: matching await raw called" 1
+        (← handleAwaitCalls.get)
+      checkEq failures "owner session: matching cancel raw called" 1
+        (← handleCancelCalls.get)
+      checkEq failures "owner session: matching deadline raw called" 1
+        (← handleDeadlineCalls.get)
+
+  -- Shared ownership handles admit a token change and an unobserved lane.
+  let sharedEvents ← PoolEvents.new
+  let sharedNext ← IO.mkRef (0 : Nat)
+  let sharedClock ← IO.mkRef (0 : Nat)
+  let sharedLaneRef ← IO.mkRef (none : Option Http.Session.OwnerToken)
+  let sharedLane : Http.Session.OwnerLane := { current? := sharedLaneRef.get }
+  let sharedRc ← RawCounters.new
+  let sharedRaw := makeRaw sharedRc (.ok (some 9)) (.ok (responseOf 200 (utf8 "shared-ok")))
+    (some (.ok (some (.piece (.data (utf8 "s"))))))
+    (some (.ok ()))
+  let sharedMux := makeMultiplex sharedEvents (fun _ => pure none)
+    (fun _ _ => pure (.error (.permanent "legacy open not expected")))
+    (some fun _ _ _ => pure (.ok sharedRaw))
+  let sharedCarrier := makePoolCarrier sharedEvents sharedNext
+    (multiplex? := some sharedMux)
+  let sharedPool ← Http.Session.Pool.new
+    (makePoolConfig sharedClock (ownership := .shared) (lane? := some sharedLane)) sharedCarrier
+  let sharedReq : Request := requestOf
+    { scheme := "http", host := "guard.example", path := "/shared" }
+  sharedLaneRef.set (some tokenA)
+  match ← expectRawOk failures "owner shared handle: open"
+      (← Http.Session.Pool.openStreamRaw sharedPool sharedReq .duplex) with
+  | none => pure ()
+  | some raw => do
+      sharedLaneRef.set (some tokenB)
+      checkOkStreamId failures "owner shared handle: token change streamId?" (some 9)
+        (← raw.streamId?)
+      checkNextOkEvent failures "owner shared handle: token change next?"
+        (.piece (.data (utf8 "s"))) (← rawNextAction failures "owner shared: next?" raw)
+      checkResponseResult failures "owner shared handle: token change await"
+        (← raw.await) 200 (utf8 "shared-ok")
+      checkOkUnit failures "owner shared handle: token change complete?"
+        (← rawCompleteAction failures "owner shared: complete?" raw)
+      checkOkUnit failures "owner shared handle: token change cancel" (← raw.cancel)
+      checkOkUnit failures "owner shared handle: token change deadline" (← raw.deadline)
+      sharedLaneRef.set (none : Option Http.Session.OwnerToken)
+      checkOkUnit failures "owner shared handle: unobserved lane deadline" (← raw.deadline)
+      checkEq failures "owner shared handle: deadline calls" 2 (← sharedRc.deadlineCalls.get)
+      checkEq failures "owner shared handle: one acquire" 1 (← sharedEvents.acquires.get)
+
+  -- `connectionState?` refuses an unobserved per-owner lane and reports the active connection
+  -- once the lane is observed.
+  let stateEvents ← PoolEvents.new
+  let stateNext ← IO.mkRef (0 : Nat)
+  let stateClock ← IO.mkRef (0 : Nat)
+  let stateLaneRef ← IO.mkRef (none : Option Http.Session.OwnerToken)
+  let stateLane : Http.Session.OwnerLane := { current? := stateLaneRef.get }
+  let stateMux := makeMultiplex stateEvents (fun _ => pure none)
+    (fun _ _ => pure (.ok (fixedHandle (responseOf 200 (utf8 "active")) (some 1))))
+  let stateCarrier := makePoolCarrier stateEvents stateNext
+    (multiplex? := some stateMux)
+  let statePool ← Http.Session.Pool.new
+    (makePoolConfig stateClock (lane? := some stateLane)) stateCarrier
+  let stateReq : Request := requestOf
+    { scheme := "http", host := "guard.example", path := "/state" }
+  match ← Http.Session.Pool.connectionState? statePool stateReq with
+  | .error refusal =>
+      checkEq failures "owner state: unobserved lane refuses" .unboundContext refusal
+  | .ok state? =>
+      fail failures s!"owner state: expected .error .unboundContext, got .ok {repr state?}"
+  stateLaneRef.set (some tokenA)
+  let _ ← expectRawOk failures "owner state: open control"
+    (← Http.Session.Pool.openStreamRaw statePool stateReq .awaitOnly)
+  checkConnectionState failures "owner state: observed lane reports active"
+    (some .active) (← Http.Session.Pool.connectionState? statePool stateReq)
+  stateLaneRef.set (none : Option Http.Session.OwnerToken)
+  match ← Http.Session.Pool.connectionState? statePool stateReq with
+  | .error refusal =>
+      checkEq failures "owner state: lane loss refuses" .unboundContext refusal
+  | .ok state? =>
+      fail failures s!"owner state: expected .error .unboundContext, got .ok {repr state?}"
+
+  failures.get
+
+/-! ## Row `csp-pool-idle-eviction-no-reconnect` -/
+
+def poolIdleEvictionNoReconnectRow : IO (Array String) := do
+  let failures ← IO.mkRef (#[] : Array String)
+
+  -- Retained idle connection reused within its lifetime, swept after expiry with zero acquires
+  -- and a closed tombstone, then lazily replaced once by the next request.
+  let events ← PoolEvents.new
+  let nextConnection ← IO.mkRef (0 : Nat)
+  let clock ← IO.mkRef (0 : Nat)
+  let mux := makeMultiplex events (fun _ => pure none) fun connection _ =>
+    pure (.ok (fixedHandle (responseOf 200 (utf8 s!"{connection}")) (some 1)))
+  let carrier := makePoolCarrier events nextConnection (multiplex? := some mux)
+    (graceful? := some fun _ => pure none)
+  let pool ← Http.Session.Pool.new
+    (makePoolConfig clock (muxIdleTtlMs := 10)) carrier
+  let req1 : Request := requestOf { scheme := "http", host := "idle.example", path := "/one" }
+  let req2 : Request := requestOf { scheme := "http", host := "idle.example", path := "/two" }
+  let req3 : Request := requestOf { scheme := "http", host := "idle.example", path := "/three" }
+  clock.set 0
+  checkResponseResult failures "idle sweep: first response"
+    (← openAwaitChecked failures "idle sweep: first" pool req1) 200 (utf8 "1")
+  checkEq failures "idle sweep: one acquire after first" 1 (← events.acquires.get)
+  checkEq failures "idle sweep: no graceful close after first" #[]
+    (← events.gracefulCloseCalls.get)
+  checkEq failures "idle sweep: no plain close after first" #[] (← events.closeCalls.get)
+  checkConnectionState failures "idle sweep: retained idle" (some .idle)
+    (← Http.Session.Pool.connectionState? pool req1)
+  clock.set 9
+  checkResponseResult failures "idle sweep: reuse within ttl"
+    (← openAwaitChecked failures "idle sweep: reuse" pool req2) 200 (utf8 "1")
+  checkEq failures "idle sweep: still one acquire after reuse" 1
+    (← events.acquires.get)
+  checkEq failures "idle sweep: no close after reuse" #[] (← events.gracefulCloseCalls.get)
+  clock.set 19
+  Http.Session.Pool.sweep pool
+  checkEq failures "idle sweep: graceful close once" #[1]
+    (← events.gracefulCloseCalls.get)
+  checkEq failures "idle sweep: no plain close on sweep" #[] (← events.closeCalls.get)
+  checkEq failures "idle sweep: zero acquires during sweep" 1 (← events.acquires.get)
+  checkConnectionState failures "idle sweep: closed tombstone" (some .closed)
+    (← Http.Session.Pool.connectionState? pool req1)
+  checkResponseResult failures "idle sweep: fresh request replaces"
+    (← openAwaitChecked failures "idle sweep: replacement" pool req3) 200 (utf8 "2")
+  checkEq failures "idle sweep: one replacement acquire" 2 (← events.acquires.get)
+  checkEq failures "idle sweep: acquired ids" #[1, 2] (← events.acquiredIds.get)
+  checkEq failures "idle sweep: close grace before lazy acquire"
+    #["acquire:1", "openStream:1:/one", "openStream:1:/two",
+      "closeGracefully:1", "acquire:2", "openStream:2:/three"]
+    (← events.events.get)
+
+  -- Without `sweep`, lazy reuse records the graceful close before the fresh acquire.
+  let lazyEvents ← PoolEvents.new
+  let lazyNext ← IO.mkRef (0 : Nat)
+  let lazyClock ← IO.mkRef (0 : Nat)
+  let lazyMux := makeMultiplex lazyEvents (fun _ => pure none) fun connection _ =>
+    pure (.ok (fixedHandle (responseOf 200 (utf8 s!"{connection}")) (some 1)))
+  let lazyCarrier := makePoolCarrier lazyEvents lazyNext (multiplex? := some lazyMux)
+    (graceful? := some fun _ => pure none)
+  let lazyPool ← Http.Session.Pool.new
+    (makePoolConfig lazyClock (muxIdleTtlMs := 10)) lazyCarrier
+  let lazyReq1 : Request := requestOf
+    { scheme := "http", host := "idle.example", path := "/one" }
+  let lazyReq2 : Request := requestOf
+    { scheme := "http", host := "idle.example", path := "/two" }
+  lazyClock.set 0
+  checkResponseResult failures "idle lazy: first response"
+    (← openAwaitChecked failures "idle lazy: first" lazyPool lazyReq1) 200 (utf8 "1")
+  lazyClock.set 10
+  checkResponseResult failures "idle lazy: replacement response"
+    (← openAwaitChecked failures "idle lazy: second" lazyPool lazyReq2) 200 (utf8 "2")
+  checkEq failures "idle lazy: two acquires" 2 (← lazyEvents.acquires.get)
+  checkEq failures "idle lazy: graceful close before acquire"
+    #["acquire:1", "openStream:1:/one", "closeGracefully:1",
+      "acquire:2", "openStream:2:/two"]
+    (← lazyEvents.events.get)
+
+  -- An active connection is never swept even past the TTL; it is evicted only after its stream
+  -- terminates and a later sweep sees the expired idle stamp.
+  let activeEvents ← PoolEvents.new
+  let activeNext ← IO.mkRef (0 : Nat)
+  let activeClock ← IO.mkRef (0 : Nat)
+  let activeMux := makeMultiplex activeEvents (fun _ => pure none) fun connection _ =>
+    pure (.ok (fixedHandle (responseOf 200 (utf8 s!"{connection}")) (some 1)))
+  let activeCarrier := makePoolCarrier activeEvents activeNext (multiplex? := some activeMux)
+    (graceful? := some fun _ => pure none)
+  let activePool ← Http.Session.Pool.new
+    (makePoolConfig activeClock (muxIdleTtlMs := 10)) activeCarrier
+  let activeReq : Request := requestOf
+    { scheme := "http", host := "idle.example", path := "/active" }
+  activeClock.set 0
+  match ← expectRawOk failures "idle active: open"
+      (← Http.Session.Pool.openStreamRaw activePool activeReq .awaitOnly) with
+  | none => pure ()
+  | some raw => do
+      activeClock.set 100
+      Http.Session.Pool.sweep activePool
+      checkEq failures "idle active: not swept while active" #[]
+        (← activeEvents.gracefulCloseCalls.get)
+      checkEq failures "idle active: sweep acquires nothing" 1
+        (← activeEvents.acquires.get)
+      checkConnectionState failures "idle active: remains active" (some .active)
+        (← Http.Session.Pool.connectionState? activePool activeReq)
+      checkResponseResult failures "idle active: terminal observation"
+        (← raw.await) 200 (utf8 "1")
+      checkConnectionState failures "idle active: idle after terminal" (some .idle)
+        (← Http.Session.Pool.connectionState? activePool activeReq)
+      Http.Session.Pool.sweep activePool
+      checkEq failures "idle active: fresh stamp not yet expired" #[]
+        (← activeEvents.gracefulCloseCalls.get)
+      activeClock.set 110
+      Http.Session.Pool.sweep activePool
+      checkEq failures "idle active: evicted after later sweep" #[1]
+        (← activeEvents.gracefulCloseCalls.get)
+      checkEq failures "idle active: eviction acquires nothing" 1
+        (← activeEvents.acquires.get)
+      checkConnectionState failures "idle active: closed after sweep" (some .closed)
+        (← Http.Session.Pool.connectionState? activePool activeReq)
+
+  -- A carrier without `closeGracefully?` falls back to plain `close` once; the same fixture with
+  -- a graceful operation shows the live graceful path.
+  let plainEvents ← PoolEvents.new
+  let plainNext ← IO.mkRef (0 : Nat)
+  let plainClock ← IO.mkRef (0 : Nat)
+  let plainMux := makeMultiplex plainEvents (fun _ => pure none) fun connection _ =>
+    pure (.ok (fixedHandle (responseOf 200 (utf8 s!"{connection}")) (some 1)))
+  let plainCarrier := makePoolCarrier plainEvents plainNext (multiplex? := some plainMux)
+  let plainPool ← Http.Session.Pool.new
+    (makePoolConfig plainClock (muxIdleTtlMs := 10)) plainCarrier
+  let plainReq : Request := requestOf
+    { scheme := "http", host := "idle.example", path := "/plain" }
+  plainClock.set 0
+  checkResponseResult failures "idle fallback: first response"
+    (← openAwaitChecked failures "idle fallback: first" plainPool plainReq) 200 (utf8 "1")
+  plainClock.set 20
+  Http.Session.Pool.sweep plainPool
+  checkEq failures "idle fallback: plain close once" #[1] (← plainEvents.closeCalls.get)
+  checkEq failures "idle fallback: no graceful calls" #[]
+    (← plainEvents.gracefulCloseCalls.get)
+  checkEq failures "idle fallback: zero acquires" 1 (← plainEvents.acquires.get)
+  checkConnectionState failures "idle fallback: closed" (some .closed)
+    (← Http.Session.Pool.connectionState? plainPool plainReq)
+
+  let gracefulEvents ← PoolEvents.new
+  let gracefulNext ← IO.mkRef (0 : Nat)
+  let gracefulClock ← IO.mkRef (0 : Nat)
+  let gracefulMux := makeMultiplex gracefulEvents (fun _ => pure none) fun connection _ =>
+    pure (.ok (fixedHandle (responseOf 200 (utf8 s!"{connection}")) (some 1)))
+  let gracefulCarrier := makePoolCarrier gracefulEvents gracefulNext
+    (multiplex? := some gracefulMux) (graceful? := some fun _ => pure none)
+  let gracefulPool ← Http.Session.Pool.new
+    (makePoolConfig gracefulClock (muxIdleTtlMs := 10)) gracefulCarrier
+  gracefulClock.set 0
+  checkResponseResult failures "idle graceful control: first response"
+    (← openAwaitChecked failures "idle graceful control: first" gracefulPool plainReq)
+    200 (utf8 "1")
+  gracefulClock.set 20
+  Http.Session.Pool.sweep gracefulPool
+  checkEq failures "idle graceful control: graceful close once" #[1]
+    (← gracefulEvents.gracefulCloseCalls.get)
+  checkEq failures "idle graceful control: no plain close" #[]
+    (← gracefulEvents.closeCalls.get)
+
+  -- `muxIdleTtlMs := 0` keeps the immediate remove-and-plain-close behaviour.
+  let zeroEvents ← PoolEvents.new
+  let zeroNext ← IO.mkRef (0 : Nat)
+  let zeroClock ← IO.mkRef (0 : Nat)
+  let zeroMux := makeMultiplex zeroEvents (fun _ => pure none) fun connection _ =>
+    pure (.ok (fixedHandle (responseOf 200 (utf8 s!"{connection}")) (some 1)))
+  let zeroCarrier := makePoolCarrier zeroEvents zeroNext (multiplex? := some zeroMux)
+    (graceful? := some fun _ => pure none)
+  let zeroPool ← Http.Session.Pool.new
+    (makePoolConfig zeroClock (muxIdleTtlMs := 0)) zeroCarrier
+  zeroClock.set 0
+  checkResponseResult failures "idle zero: immediate response"
+    (← openAwaitChecked failures "idle zero: first" zeroPool plainReq) 200 (utf8 "1")
+  checkEq failures "idle zero: plain close once" #[1] (← zeroEvents.closeCalls.get)
+  checkEq failures "idle zero: no graceful close" #[]
+    (← zeroEvents.gracefulCloseCalls.get)
+  checkEq failures "idle zero: one acquire" 1 (← zeroEvents.acquires.get)
+  checkConnectionState failures "idle zero: no retained idle entry" none
+    (← Http.Session.Pool.connectionState? zeroPool plainReq)
+
+  failures.get
+
+/-! ## Row `csp-pool-goaway-vs-loss` -/
+
+def poolGoawayVsLossRow : IO (Array String) := do
+  let failures ← IO.mkRef (#[] : Array String)
+
+  -- GOAWAY graceful retirement: queued stream B moves to one lazily opened connection 2 after
+  -- connection 1 closes gracefully; no two connections coexist and no further acquire happens.
+  let events ← PoolEvents.new
+  let nextConnection ← IO.mkRef (0 : Nat)
+  let clock ← IO.mkRef (0 : Nat)
+  let armed ← IO.mkRef false
+  let ending : Nat → IO (Option (Http.Session.Pool.ConnectionEnd FixtureError)) :=
+    fun connection => do
+      if connection == 1 then
+        if ← armed.get then pure (some (.goAway 1)) else pure none
+      else pure none
+  let mux := makeMultiplex events (fun _ => pure none) fun connection request =>
+    pure (.ok (fixedHandle
+      (responseOf 200 (utf8 s!"{connection}:{request.url.path}"))
+      (some (if connection == 1 then (1 : UInt32) else 3))))
+  let carrier := makePoolCarrier events nextConnection (multiplex? := some mux)
+    (graceful? := some fun _ => pure none) (ending? := some ending)
+  let pool ← Http.Session.Pool.new
+    (makePoolConfig clock (maxConcurrentStreamsPerOrigin := some 1)) carrier
+  let reqA : Request := requestOf { scheme := "http", host := "goaway.example", path := "/a" }
+  let reqB : Request := requestOf { scheme := "http", host := "goaway.example", path := "/b" }
+  match ← expectRawOk failures "goaway: open A"
+      (← Http.Session.Pool.openStreamRaw pool reqA .awaitOnly) with
+  | none => pure ()
+  | some rawA =>
+    checkConnectionState failures "goaway: A active" (some .active)
+      (← Http.Session.Pool.connectionState? pool reqA)
+    match ← expectRawOk failures "goaway: open B"
+        (← Http.Session.Pool.openStreamRaw pool reqB .awaitOnly) with
+    | none => pure ()
+    | some rawB => do
+        checkOkStreamId failures "goaway: queued B has no stream id" none
+          (← rawB.streamId?)
+        checkEq failures "goaway: one acquire while B queued" 1
+          (← events.acquires.get)
+        checkEq failures "goaway: events before retirement"
+          #["acquire:1", "openStream:1:/a", "connectionEnd:1:none"]
+          (← events.events.get)
+        armed.set true
+        checkResponseResult failures "goaway: A terminal response"
+          (← rawA.await) 200 (utf8 "1:/a")
+        checkEq failures "goaway: close 1 before acquire 2"
+          #["acquire:1", "openStream:1:/a", "connectionEnd:1:none",
+            "connectionEnd:1:goAway:1", "closeGracefully:1",
+            "acquire:2", "openStream:2:/b"]
+          (← events.events.get)
+        checkEq failures "goaway: one live connection at a time" 1
+          (← events.maxLive.get)
+        checkEq failures "goaway: two acquires total" 2 (← events.acquires.get)
+        checkEq failures "goaway: acquired ids" #[1, 2] (← events.acquiredIds.get)
+        checkEq failures "goaway: graceful close is connection 1" #[1]
+          (← events.gracefulCloseCalls.get)
+        checkEq failures "goaway: no plain close yet" #[]
+          (← events.closeCalls.get)
+        checkConnectionState failures "goaway: active on connection 2" (some .active)
+          (← Http.Session.Pool.connectionState? pool reqA)
+        checkResponseResult failures "goaway: B completes with its own response"
+          (← rawB.await) 200 (utf8 "2:/b")
+        checkEq failures "goaway: no additional acquire" 2 (← events.acquires.get)
+        checkEq failures "goaway: final event order"
+          #["acquire:1", "openStream:1:/a", "connectionEnd:1:none",
+            "connectionEnd:1:goAway:1", "closeGracefully:1",
+            "acquire:2", "openStream:2:/b", "connectionEnd:2:none", "close:2"]
+          (← events.events.get)
+        checkEq failures "goaway: connection 2 plain closed once" #[2]
+          (← events.closeCalls.get)
+        checkConnectionState failures "goaway: no entry after B completes" none
+          (← Http.Session.Pool.connectionState? pool reqA)
+
+  -- Unprocessed retry: a POST with an unprocessed failure is retried once on the replacement
+  -- connection; the same permanent failure without the unprocessed proof is not retried.
+  let runRetryCase (label : String) (unprocessed : Bool) : IO Unit := do
+    let retryEvents ← PoolEvents.new
+    let retryNext ← IO.mkRef (0 : Nat)
+    let retryClock ← IO.mkRef (0 : Nat)
+    let error := FixtureError.permanent "connection-lost"
+    let retryEnding : Nat → IO (Option (Http.Session.Pool.ConnectionEnd FixtureError)) :=
+      fun connection => do
+        if connection == 1 then pure (some (.goAway 0)) else pure none
+    let retryMux := makeMultiplex retryEvents (fun _ => pure none) fun connection _ => do
+      let handle : Http.Session.StreamHandle FixtureError :=
+        if connection == 1 then
+          { streamId? := pure (some 1)
+            await := do pure (.error (.transport error))
+            cancel := pure ()
+            deadline := pure ()
+            unprocessed? := fun _ => unprocessed }
+        else
+          { streamId? := pure (some 3)
+            await := do pure (.ok (responseOf 200 (utf8 "retry-ok")))
+            cancel := pure ()
+            deadline := pure ()
+            unprocessed? := fun _ => false }
+      pure (.ok handle)
+    let retryCarrier := makePoolCarrier retryEvents retryNext
+      (multiplex? := some retryMux)
+      (graceful? := some fun _ => pure none)
+      (ending? := some retryEnding)
+    let retryPool ← Http.Session.Pool.new (makePoolConfig retryClock) retryCarrier
+    let hooks ← Hooks.new
+    let session := sessionOf hooks (Http.Session.Pool.toTransport retryPool)
+      (makeConfig hooks (basePolicy 2 25) (lane? := none))
+    let postReq : Request :=
+      { (requestOf { scheme := "http", host := "retry.example", path := "/post" }) with
+          method := .post }
+    let openResult ← Http.Session.Session.openStreamWith session postReq
+      (kind := .awaitOnly) (options := {})
+    match openResult with
+    | .error failure =>
+        fail failures s!"{label}: open refused: {repr failure}"
+    | .ok stream =>
+        if unprocessed then
+          checkResponseResult failures label (← stream.await) 200 (utf8 "retry-ok")
+          checkEq failures s!"{label}: two acquires" 2 (← retryEvents.acquires.get)
+          checkEq failures s!"{label}: acquired ids" #[1, 2]
+            (← retryEvents.acquiredIds.get)
+          checkEq failures s!"{label}: one live connection at a time" 1
+            (← retryEvents.maxLive.get)
+          checkEq failures s!"{label}: retry delay" #[25] (← hooks.sleeps.get)
+          checkEq failures s!"{label}: event order"
+            #["acquire:1", "openStream:1:/post", "connectionEnd:1:goAway:0",
+              "closeGracefully:1", "acquire:2", "openStream:2:/post",
+              "connectionEnd:2:none", "close:2"]
+            (← retryEvents.events.get)
+        else
+          checkFailureResult failures label (← stream.await) (.stream (.transport error))
+          checkEq failures s!"{label}: one acquire" 1 (← retryEvents.acquires.get)
+          checkEq failures s!"{label}: acquired id" #[1] (← retryEvents.acquiredIds.get)
+          checkEq failures s!"{label}: no retry sleep" #[] (← hooks.sleeps.get)
+          checkEq failures s!"{label}: event order"
+            #["acquire:1", "openStream:1:/post", "connectionEnd:1:goAway:0",
+              "closeGracefully:1"]
+            (← retryEvents.events.get)
+  runRetryCase "retry unprocessed: POST retried" true
+  runRetryCase "retry permanent: POST not retried" false
+
+  -- Transport loss: the queued handle fails typed with the adapter error, the active handle
+  -- returns its scripted response, connection 1 closes plainly, the entry is closed, and no
+  -- acquire happens until a later request lazily replaces it once.
+  let lossEvents ← PoolEvents.new
+  let lossNext ← IO.mkRef (0 : Nat)
+  let lossClock ← IO.mkRef (0 : Nat)
+  let lossArmed ← IO.mkRef false
+  let lossError := FixtureError.permanent "lost"
+  let lossEnding : Nat → IO (Option (Http.Session.Pool.ConnectionEnd FixtureError)) :=
+    fun connection => do
+      if connection == 1 then
+        if ← lossArmed.get then pure (some (.transportLost lossError)) else pure none
+      else pure none
+  let lossMux := makeMultiplex lossEvents (fun _ => pure none) fun connection request =>
+    pure (.ok (fixedHandle
+      (responseOf 200 (utf8 s!"{connection}:{request.url.path}"))
+      (some (if connection == 1 then (1 : UInt32) else 3))))
+  let lossCarrier := makePoolCarrier lossEvents lossNext (multiplex? := some lossMux)
+    (graceful? := some fun _ => pure none) (ending? := some lossEnding)
+  let lossPool ← Http.Session.Pool.new
+    (makePoolConfig lossClock (maxConcurrentStreamsPerOrigin := some 1)) lossCarrier
+  let lossReqA : Request := requestOf
+    { scheme := "http", host := "loss.example", path := "/a" }
+  let lossReqB : Request := requestOf
+    { scheme := "http", host := "loss.example", path := "/b" }
+  let lossReqC : Request := requestOf
+    { scheme := "http", host := "loss.example", path := "/c" }
+  match ← expectRawOk failures "loss: open A"
+      (← Http.Session.Pool.openStreamRaw lossPool lossReqA .awaitOnly) with
+  | none => pure ()
+  | some rawA =>
+    match ← expectRawOk failures "loss: open B"
+        (← Http.Session.Pool.openStreamRaw lossPool lossReqB .awaitOnly) with
+    | none => pure ()
+    | some rawB => do
+        checkOkStreamId failures "loss: queued B has no stream id" none
+          (← rawB.streamId?)
+        lossArmed.set true
+        checkResponseResult failures "loss: active handle outcome"
+          (← rawA.await) 200 (utf8 "1:/a")
+        let expectedLossEvent := s!"connectionEnd:1:transportLost:{repr lossError}"
+        checkEq failures "loss: events after active terminal"
+          #["acquire:1", "openStream:1:/a", "connectionEnd:1:none",
+            expectedLossEvent, "close:1"]
+          (← lossEvents.events.get)
+        checkEq failures "loss: plain close once" #[1] (← lossEvents.closeCalls.get)
+        checkEq failures "loss: no graceful close" #[]
+          (← lossEvents.gracefulCloseCalls.get)
+        checkEq failures "loss: one acquire before later request" 1
+          (← lossEvents.acquires.get)
+        checkConnectionState failures "loss: closed tombstone" (some .closed)
+          (← Http.Session.Pool.connectionState? lossPool lossReqA)
+        checkFailureResult failures "loss: queued handle fails typed"
+          (← rawB.await) (.stream (.transport lossError))
+        checkEq failures "loss: still one acquire after queued failure" 1
+          (← lossEvents.acquires.get)
+        checkConnectionState failures "loss: still closed after queued failure" (some .closed)
+          (← Http.Session.Pool.connectionState? lossPool lossReqA)
+        match ← expectRawOk failures "loss: later request open"
+            (← Http.Session.Pool.openStreamRaw lossPool lossReqC .awaitOnly) with
+        | none => pure ()
+        | some rawC => do
+            checkEq failures "loss: later request acquires once" 2
+              (← lossEvents.acquires.get)
+            checkEq failures "loss: later request acquired id" #[1, 2]
+              (← lossEvents.acquiredIds.get)
+            checkResponseResult failures "loss: later request completes"
+              (← rawC.await) 200 (utf8 "2:/c")
+            checkEq failures "loss: final event order"
+              #["acquire:1", "openStream:1:/a", "connectionEnd:1:none",
+                expectedLossEvent, "close:1", "acquire:2", "openStream:2:/c",
+                "connectionEnd:2:none", "close:2"]
+              (← lossEvents.events.get)
+            checkEq failures "loss: one live connection at a time" 1
+              (← lossEvents.maxLive.get)
+            checkEq failures "loss: both plain closes" #[1, 2]
+              (← lossEvents.closeCalls.get)
+            checkEq failures "loss: never graceful" #[]
+              (← lossEvents.gracefulCloseCalls.get)
+
+  -- A `.graceful` end closes gracefully and opens nothing until a later request, which lazily
+  -- opens once and completes.
+  let gracefulEvents ← PoolEvents.new
+  let gracefulNext ← IO.mkRef (0 : Nat)
+  let gracefulClock ← IO.mkRef (0 : Nat)
+  let gracefulEnding : Nat → IO (Option (Http.Session.Pool.ConnectionEnd FixtureError)) :=
+    fun connection => do
+      if connection == 1 then pure (some (.graceful)) else pure none
+  let gracefulMux := makeMultiplex gracefulEvents (fun _ => pure none) fun connection request =>
+    pure (.ok (fixedHandle
+      (responseOf 200 (utf8 s!"{connection}:{request.url.path}"))
+      (some (if connection == 1 then (1 : UInt32) else 3))))
+  let gracefulCarrier := makePoolCarrier gracefulEvents gracefulNext
+    (multiplex? := some gracefulMux)
+    (graceful? := some fun _ => pure none)
+    (ending? := some gracefulEnding)
+  let gracefulPool ← Http.Session.Pool.new (makePoolConfig gracefulClock) gracefulCarrier
+  let gracefulReqA : Request := requestOf
+    { scheme := "http", host := "graceful.example", path := "/a" }
+  let gracefulReqB : Request := requestOf
+    { scheme := "http", host := "graceful.example", path := "/b" }
+  match ← expectRawOk failures "graceful end: open A"
+      (← Http.Session.Pool.openStreamRaw gracefulPool gracefulReqA .awaitOnly) with
+  | none => pure ()
+  | some rawA => do
+      checkResponseResult failures "graceful end: A response"
+        (← rawA.await) 200 (utf8 "1:/a")
+      checkEq failures "graceful end: close gracefully with no acquire"
+        #["acquire:1", "openStream:1:/a", "connectionEnd:1:graceful",
+          "closeGracefully:1"]
+        (← gracefulEvents.events.get)
+      checkEq failures "graceful end: one acquire" 1 (← gracefulEvents.acquires.get)
+      checkConnectionState failures "graceful end: closed tombstone" (some .closed)
+        (← Http.Session.Pool.connectionState? gracefulPool gracefulReqA)
+      match ← expectRawOk failures "graceful end: later open B"
+          (← Http.Session.Pool.openStreamRaw gracefulPool gracefulReqB .awaitOnly) with
+      | none => pure ()
+      | some rawB => do
+          checkEq failures "graceful end: later request lazy acquire" 2
+            (← gracefulEvents.acquires.get)
+          checkEq failures "graceful end: acquired ids" #[1, 2]
+            (← gracefulEvents.acquiredIds.get)
+          checkResponseResult failures "graceful end: later request completes"
+            (← rawB.await) 200 (utf8 "2:/b")
+          checkEq failures "graceful end: final event order"
+            #["acquire:1", "openStream:1:/a", "connectionEnd:1:graceful",
+              "closeGracefully:1", "acquire:2", "openStream:2:/b",
+              "connectionEnd:2:none", "close:2"]
+            (← gracefulEvents.events.get)
+
+  failures.get
+
+/-! ## Row `csp-pool-duplex-and-unsupported-kind` -/
+
+def poolDuplexAndUnsupportedKindRow : IO (Array String) := do
+  let failures ← IO.mkRef (#[] : Array String)
+
+  -- A carrier with `exchangeStream` serves ordered duplex pieces and an assembled response over
+  -- `Session.openDuplex` through `Pool.toTransport`, retains the carrier for reuse, and the
+  -- second request uses the same carrier without another acquire.
+  let events ← PoolEvents.new
+  let nextConnection ← IO.mkRef (0 : Nat)
+  let clock ← IO.mkRef (0 : Nat)
+  let readCount ← IO.mkRef (0 : Nat)
+  let closeStreamCount ← IO.mkRef (0 : Nat)
+  let trailerFields : Array Header := #[Header.ofValid "X-Trail" "done" (by decide)]
+  let head : Http.StreamResponse :=
+    { status := { code := 201 }
+      headers := #[Header.ofValid "Content-Length" "4" (by decide),
+        Header.ofValid "X-Head" "yes" (by decide)] }
+  let pieces : Array Http.StreamPiece := #[
+    .data (utf8 "ab"), .data (utf8 "cd"), .trailers trailerFields]
+  let carrier := makePoolCarrier events nextConnection
+    (exchangeStream? := some fun _ _ => scriptedCarrierStream head pieces readCount
+      closeStreamCount)
+  let pool ← Http.Session.Pool.new
+    (makePoolConfig clock (maxIdlePerOrigin := 1)) carrier
+  let hooks ← Hooks.new
+  let session := sessionOf hooks (Http.Session.Pool.toTransport pool)
+    (makeConfig hooks (basePolicy 3 25) (lane? := none))
+  match ← Http.Session.Session.openDuplex session (requestOf poolDuplexUrl) (options := {}) with
+  | .error failure => fail failures s!"duplex carrier: open refused: {repr failure}"
+  | .ok stream => do
+      checkNextOkEvent failures "duplex carrier: first data piece"
+        (.piece (.data (utf8 "ab"))) (← stream.next?)
+      checkNextOkEvent failures "duplex carrier: second data piece"
+        (.piece (.data (utf8 "cd"))) (← stream.next?)
+      checkNextOkEvent failures "duplex carrier: trailers piece"
+        (.piece (.trailers trailerFields)) (← stream.next?)
+      checkNextOkNone failures "duplex carrier: next? ends" (← stream.next?)
+      checkEq failures "duplex carrier: pieces read" 4 (← readCount.get)
+      checkEq failures "duplex carrier: one acquire" 1 (← events.acquires.get)
+      checkEq failures "duplex carrier: completion retains carrier" #[]
+        (← events.closeCalls.get)
+      match ← stream.await with
+      | .error failure => fail failures s!"duplex carrier: await error {repr failure}"
+      | .ok response => do
+          checkEq failures "duplex carrier: await status" 201 response.status.code
+          checkBytes failures "duplex carrier: await body" (utf8 "abcd") response.body
+          checkEq failures "duplex carrier: await headers"
+            head.headers.toList response.headers.toList
+      checkEq failures "duplex carrier: events"
+        #["acquire:1", "exchangeStream:1:/duplex"] (← events.events.get)
+  match ← expectRawOk failures "duplex carrier: second open"
+      (← Http.Session.Pool.openStreamRaw pool (requestOf poolDuplexNextUrl) .duplex) with
+  | none => pure ()
+  | some raw2 => do
+      checkResponseResult failures "duplex carrier: reused response"
+        (← raw2.await) 201 (utf8 "abcd")
+      checkEq failures "duplex carrier: reuse keeps one acquire" 1
+        (← events.acquires.get)
+      checkEq failures "duplex carrier: both exchanges on connection 1"
+        #["acquire:1", "exchangeStream:1:/duplex",
+          "exchangeStream:1:/duplex-next"]
+        (← events.events.get)
+      checkEq failures "duplex carrier: no closes across reusable exchanges" #[]
+        (← events.closeCalls.get)
+
+  -- A reusable? veto closes the completed carrier without retaining it.
+  let vetoEvents ← PoolEvents.new
+  let vetoNext ← IO.mkRef (0 : Nat)
+  let vetoClock ← IO.mkRef (0 : Nat)
+  let vetoRead ← IO.mkRef (0 : Nat)
+  let vetoCloseStream ← IO.mkRef (0 : Nat)
+  let vetoReusableCalls ← IO.mkRef (0 : Nat)
+  let vetoHead : Http.StreamResponse :=
+    { status := { code := 200 }
+      headers := #[Header.ofValid "Content-Length" "4" (by decide)] }
+  let vetoCarrier := makePoolCarrier vetoEvents vetoNext
+    (exchangeStream? := some fun _ _ => scriptedCarrierStream vetoHead
+      #[.data (utf8 "abcd")] vetoRead vetoCloseStream)
+    (reusable := fun _ => do
+      vetoReusableCalls.modify (· + 1)
+      pure (.ok false))
+  let vetoPool ← Http.Session.Pool.new
+    (makePoolConfig vetoClock (maxIdlePerOrigin := 1)) vetoCarrier
+  match ← expectRawOk failures "duplex veto: open"
+      (← Http.Session.Pool.openStreamRaw vetoPool (requestOf poolDuplexUrl) .duplex) with
+  | none => pure ()
+  | some raw => do
+      checkResponseResult failures "duplex veto: completed response"
+        (← raw.await) 200 (utf8 "abcd")
+      checkEq failures "duplex veto: probe called" 1 (← vetoReusableCalls.get)
+      checkEq failures "duplex veto: carrier closed once" #[1] (← vetoEvents.closeCalls.get)
+      checkEq failures "duplex veto: one acquire" 1 (← vetoEvents.acquires.get)
+  match ← expectRawOk failures "duplex veto: second open"
+      (← Http.Session.Pool.openStreamRaw vetoPool (requestOf poolDuplexNextUrl) .duplex) with
+  | none => pure ()
+  | some raw2 => do
+      checkResponseResult failures "duplex veto: second response"
+        (← raw2.await) 200 (utf8 "abcd")
+      checkEq failures "duplex veto: not retained" #[1, 2]
+        (← vetoEvents.acquiredIds.get)
+      checkEq failures "duplex veto: both carriers closed" #[1, 2]
+        (← vetoEvents.closeCalls.get)
+
+  -- maxIdlePerOrigin := 0 closes a reusable completion instead of retaining it.
+  let boundEvents ← PoolEvents.new
+  let boundNext ← IO.mkRef (0 : Nat)
+  let boundClock ← IO.mkRef (0 : Nat)
+  let boundRead ← IO.mkRef (0 : Nat)
+  let boundCloseStream ← IO.mkRef (0 : Nat)
+  let boundReusableCalls ← IO.mkRef (0 : Nat)
+  let boundHead : Http.StreamResponse :=
+    { status := { code := 200 }
+      headers := #[Header.ofValid "Content-Length" "4" (by decide)] }
+  let boundCarrier := makePoolCarrier boundEvents boundNext
+    (exchangeStream? := some fun _ _ => scriptedCarrierStream boundHead
+      #[.data (utf8 "abcd")] boundRead boundCloseStream)
+    (reusable := fun _ => do
+      boundReusableCalls.modify (· + 1)
+      pure (.ok true))
+  let boundPool ← Http.Session.Pool.new
+    (makePoolConfig boundClock (maxIdlePerOrigin := 0)) boundCarrier
+  match ← expectRawOk failures "duplex bound: open"
+      (← Http.Session.Pool.openStreamRaw boundPool (requestOf poolDuplexUrl) .duplex) with
+  | none => pure ()
+  | some raw => do
+      checkResponseResult failures "duplex bound: completed response"
+        (← raw.await) 200 (utf8 "abcd")
+      checkEq failures "duplex bound: probe called" 1 (← boundReusableCalls.get)
+      checkEq failures "duplex bound: carrier closed once" #[1]
+        (← boundEvents.closeCalls.get)
+      checkEq failures "duplex bound: one acquire" 1 (← boundEvents.acquires.get)
+  match ← expectRawOk failures "duplex bound: second open"
+      (← Http.Session.Pool.openStreamRaw boundPool (requestOf poolDuplexNextUrl) .duplex) with
+  | none => pure ()
+  | some _ => do
+      checkEq failures "duplex bound: not retained" #[1, 2]
+        (← boundEvents.acquiredIds.get)
+
+  -- A `Connection: close` response closes without retaining and without consulting reusable?.
+  let closeEvents ← PoolEvents.new
+  let closeNext ← IO.mkRef (0 : Nat)
+  let closeClock ← IO.mkRef (0 : Nat)
+  let closeRead ← IO.mkRef (0 : Nat)
+  let closeCloseStream ← IO.mkRef (0 : Nat)
+  let closeReusableCalls ← IO.mkRef (0 : Nat)
+  let closeHead : Http.StreamResponse :=
+    { status := { code := 200 }
+      headers := #[Header.ofValid "Content-Length" "4" (by decide),
+        Header.ofValid "Connection" "close" (by decide)] }
+  let closeCarrier := makePoolCarrier closeEvents closeNext
+    (exchangeStream? := some fun _ _ => scriptedCarrierStream closeHead
+      #[.data (utf8 "abcd")] closeRead closeCloseStream)
+    (reusable := fun _ => do
+      closeReusableCalls.modify (· + 1)
+      pure (.ok true))
+  let closePool ← Http.Session.Pool.new
+    (makePoolConfig closeClock (maxIdlePerOrigin := 1)) closeCarrier
+  match ← expectRawOk failures "duplex connection close: open"
+      (← Http.Session.Pool.openStreamRaw closePool (requestOf poolDuplexUrl) .duplex) with
+  | none => pure ()
+  | some raw => do
+      checkResponseResult failures "duplex connection close: response"
+        (← raw.await) 200 (utf8 "abcd")
+      checkEq failures "duplex connection close: reusable? not consulted" 0
+        (← closeReusableCalls.get)
+      checkEq failures "duplex connection close: carrier closed once" #[1]
+        (← closeEvents.closeCalls.get)
+      checkEq failures "duplex connection close: one acquire" 1
+        (← closeEvents.acquires.get)
+  match ← expectRawOk failures "duplex connection close: second open"
+      (← Http.Session.Pool.openStreamRaw closePool (requestOf poolDuplexNextUrl) .duplex) with
+  | none => pure ()
+  | some _ => do
+      checkEq failures "duplex connection close: not retained" #[1, 2]
+        (← closeEvents.acquiredIds.get)
+
+  -- Cross-owner handle operations on a carrier duplex stream refuse before any raw piece pull.
+  let guardEvents ← PoolEvents.new
+  let guardNext ← IO.mkRef (0 : Nat)
+  let guardClock ← IO.mkRef (0 : Nat)
+  let guardRead ← IO.mkRef (0 : Nat)
+  let guardCloseStream ← IO.mkRef (0 : Nat)
+  let guardLaneRef ← IO.mkRef (none : Option Http.Session.OwnerToken)
+  let guardLane : Http.Session.OwnerLane := { current? := guardLaneRef.get }
+  let guardHead : Http.StreamResponse :=
+    { status := { code := 200 }
+      headers := #[Header.ofValid "Content-Length" "4" (by decide)] }
+  let guardCarrier := makePoolCarrier guardEvents guardNext
+    (exchangeStream? := some fun _ _ => scriptedCarrierStream guardHead
+      #[.data (utf8 "ab"), .data (utf8 "cd")] guardRead guardCloseStream)
+  let guardPool ← Http.Session.Pool.new
+    (makePoolConfig guardClock (lane? := some guardLane)) guardCarrier
+  let guardTokenA := Http.Session.OwnerToken.ofWorker 5 1
+  let guardTokenB := Http.Session.OwnerToken.ofWorker 5 2
+  guardLaneRef.set (some guardTokenA)
+  match ← expectRawOk failures "duplex guard: open"
+      (← Http.Session.Pool.openStreamRaw guardPool (requestOf poolDuplexUrl) .duplex) with
+  | none => pure ()
+  | some raw => do
+      checkEq failures "duplex guard: one acquire" 1 (← guardEvents.acquires.get)
+      checkEq failures "duplex guard: exchange opened on connection 1"
+        #["acquire:1", "exchangeStream:1:/duplex"] (← guardEvents.events.get)
+      checkEq failures "duplex guard: no piece pulled yet" 0 (← guardRead.get)
+      guardLaneRef.set (some guardTokenB)
+      checkFailureResult failures "duplex guard: wrong next? refuses"
+        (← rawNextAction failures "duplex guard: wrong next?" raw) (.refusal .wrongWorker)
+      checkFailureResult failures "duplex guard: wrong await refuses"
+        (← raw.await) (.refusal .wrongWorker)
+      checkEq failures "duplex guard: refusal before any raw piece pull" 0
+        (← guardRead.get)
+      guardLaneRef.set (some guardTokenA)
+      checkNextOkEvent failures "duplex guard: matching next? live"
+        (.piece (.data (utf8 "ab")))
+        (← rawNextAction failures "duplex guard: matching next?" raw)
+      checkEq failures "duplex guard: live pull increments" 1 (← guardRead.get)
+      checkResponseResult failures "duplex guard: matching await live"
+        (← raw.await) 200 (utf8 "abcd")
+      checkEq failures "duplex guard: live completion reads remaining pieces" 3
+        (← guardRead.get)
+
+  -- A multiplexer with no policy stream and no carrier exchangeStream refuses duplex and
+  -- subscription before any acquire; await-only still acquires once on the same fixture.
+  let unsupportedEvents ← PoolEvents.new
+  let unsupportedNext ← IO.mkRef (0 : Nat)
+  let unsupportedClock ← IO.mkRef (0 : Nat)
+  let unsupportedMux := makeMultiplex unsupportedEvents (fun _ => pure none)
+    (fun _ _ => pure (.ok (fixedHandle (responseOf 200 (utf8 "await-live")) (some 2))))
+  let unsupportedCarrier := makePoolCarrier unsupportedEvents unsupportedNext
+    (multiplex? := some unsupportedMux)
+  let unsupportedPool ← Http.Session.Pool.new
+    (makePoolConfig unsupportedClock) unsupportedCarrier
+  checkFailureResult failures "duplex unsupported: mux refusal before acquire"
+    (← Http.Session.Pool.openStreamRaw unsupportedPool (requestOf poolDuplexUrl) .duplex)
+    (.refusal (.unsupportedKind .duplex))
+  checkEq failures "duplex unsupported: no acquire" 0
+    (← unsupportedEvents.acquires.get)
+  checkFailureResult failures "subscription unsupported: mux refusal before acquire"
+    (← Http.Session.Pool.openStreamRaw unsupportedPool (requestOf poolMuxSubUrl) .subscription)
+    (.refusal (.unsupportedKind .subscription))
+  checkEq failures "subscription unsupported: no acquire" 0
+    (← unsupportedEvents.acquires.get)
+  checkEq failures "unsupported kinds: no events" #[] (← unsupportedEvents.events.get)
+  match ← expectRawOk failures "unsupported kinds: await-only live control"
+      (← Http.Session.Pool.openStreamRaw unsupportedPool (requestOf poolDuplexUrl) .awaitOnly) with
+  | none => pure ()
+  | some raw => do
+      checkEq failures "unsupported kinds control: one acquire" 1
+        (← unsupportedEvents.acquires.get)
+      checkEq failures "unsupported kinds control: acquired id" #[1]
+        (← unsupportedEvents.acquiredIds.get)
+      checkEq failures "unsupported kinds control: open event"
+        #["acquire:1", "openStream:1:/duplex"] (← unsupportedEvents.events.get)
+      checkResponseResult failures "unsupported kinds control: await completes"
+        (← raw.await) 200 (utf8 "await-live")
+
+  -- A multiplexer with openPolicyStream? serves duplex and subscription raw events through the
+  -- pool handle for its connection.
+  let muxDuplexEvents ← PoolEvents.new
+  let muxDuplexNext ← IO.mkRef (0 : Nat)
+  let muxDuplexClock ← IO.mkRef (0 : Nat)
+  let muxDuplexRc ← RawCounters.new
+  let muxDuplexRaw := makeRaw muxDuplexRc (.ok (some 21))
+    (.ok (responseOf 200 (utf8 "mux-duplex")))
+    (some (.ok (some (.piece (.data (utf8 "mux-piece"))))))
+    (some (.ok ())) (.ok ()) (.ok ())
+  let muxDuplex := makeMultiplex muxDuplexEvents (fun _ => pure none)
+    (fun _ _ => pure (.error (.permanent "legacy open not expected")))
+    (some fun _ _ _ => pure (.ok muxDuplexRaw))
+  let muxDuplexCarrier := makePoolCarrier muxDuplexEvents muxDuplexNext
+    (multiplex? := some muxDuplex)
+  let muxDuplexPool ← Http.Session.Pool.new
+    (makePoolConfig muxDuplexClock) muxDuplexCarrier
+  match ← expectRawOk failures "duplex policy mux: open"
+      (← Http.Session.Pool.openStreamRaw muxDuplexPool (requestOf poolDuplexUrl) .duplex) with
+  | none => pure ()
+  | some raw => do
+      checkEq failures "duplex policy mux: open event"
+        #["acquire:1", "openPolicyStream:1:duplex:/duplex"]
+        (← muxDuplexEvents.events.get)
+      checkOkStreamId failures "duplex policy mux: stream id" (some 21) (← raw.streamId?)
+      checkNextOkEvent failures "duplex policy mux: raw piece"
+        (.piece (.data (utf8 "mux-piece")))
+        (← rawNextAction failures "duplex policy mux: next?" raw)
+      checkResponseResult failures "duplex policy mux: await response"
+        (← raw.await) 200 (utf8 "mux-duplex")
+      checkEq failures "duplex policy mux: one acquire" 1
+        (← muxDuplexEvents.acquires.get)
+
+  let muxSubEvents ← PoolEvents.new
+  let muxSubNext ← IO.mkRef (0 : Nat)
+  let muxSubClock ← IO.mkRef (0 : Nat)
+  let muxSubRc ← RawCounters.new
+  let muxSubRaw := makeRaw muxSubRc (.ok (some 22))
+    (.ok (responseOf 200 (utf8 "mux-sub")))
+    (some (.ok (some (.message (utf8 "mux-message")))))
+    (some (.ok ())) (.ok ()) (.ok ())
+  let muxSub := makeMultiplex muxSubEvents (fun _ => pure none)
+    (fun _ _ => pure (.error (.permanent "legacy open not expected")))
+    (some fun _ _ _ => pure (.ok muxSubRaw))
+  let muxSubCarrier := makePoolCarrier muxSubEvents muxSubNext
+    (multiplex? := some muxSub)
+  let muxSubPool ← Http.Session.Pool.new (makePoolConfig muxSubClock) muxSubCarrier
+  match ← expectRawOk failures "subscription policy mux: open"
+      (← Http.Session.Pool.openStreamRaw muxSubPool (requestOf poolMuxSubUrl) .subscription) with
+  | none => pure ()
+  | some raw => do
+      checkEq failures "subscription policy mux: open event"
+        #["acquire:1", "openPolicyStream:1:subscription:/sub"]
+        (← muxSubEvents.events.get)
+      checkOkStreamId failures "subscription policy mux: stream id" (some 22)
+        (← raw.streamId?)
+      checkNextOkEvent failures "subscription policy mux: raw message"
+        (.message (utf8 "mux-message"))
+        (← rawNextAction failures "subscription policy mux: next?" raw)
+      checkResponseResult failures "subscription policy mux: await response"
+        (← raw.await) 200 (utf8 "mux-sub")
+      checkOkUnit failures "subscription policy mux: complete"
+        (← rawCompleteAction failures "subscription policy mux: complete?" raw)
+      checkEq failures "subscription policy mux: one acquire" 1
+        (← muxSubEvents.acquires.get)
+
+  -- A carrier with only `exchange` and no multiplex or exchangeStream refuses duplex typed
+  -- unsupportedKind before any acquire, while its exchange route still acquires once.
+  let exchangeEvents ← PoolEvents.new
+  let exchangeNext ← IO.mkRef (0 : Nat)
+  let exchangeClock ← IO.mkRef (0 : Nat)
+  let exchangeCarrier := makePoolCarrier exchangeEvents exchangeNext
+    (exchange? := some fun _ _ => pure (.ok (responseOf 200 (utf8 "legacy"))))
+  let exchangePool ← Http.Session.Pool.new
+    (makePoolConfig exchangeClock) exchangeCarrier
+  checkFailureResult failures "exchange-only duplex refuses"
+    (← Http.Session.Pool.openStreamRaw exchangePool (requestOf poolDuplexUrl) .duplex)
+    (.refusal (.unsupportedKind .duplex))
+  checkEq failures "exchange-only refusal acquires nothing" 0
+    (← exchangeEvents.acquires.get)
+  checkEq failures "exchange-only refusal logs nothing" #[]
+    (← exchangeEvents.events.get)
+  match ← Http.Session.Pool.send exchangePool (requestOf poolDuplexUrl) with
+  | .error error => fail failures s!"exchange-only live control refused: {repr error}"
+  | .ok response => do
+      checkEq failures "exchange-only live control status" 200 response.status.code
+      checkBytes failures "exchange-only live control body" (utf8 "legacy") response.body
+      checkEq failures "exchange-only live control acquires once" 1
+        (← exchangeEvents.acquires.get)
+      checkEq failures "exchange-only live control acquired id" #[1]
+        (← exchangeEvents.acquiredIds.get)
+
+  failures.get
+
 /-! ## Report and entry point -/
 
 def run : IO UInt32 := do
@@ -1480,7 +2984,12 @@ def run : IO UInt32 := do
     ("csp-unified-duplex-policy", duplexPolicyRow),
     ("csp-unified-subscription-policy", subscriptionPolicyRow),
     ("csp-owner-guard-refusals", ownerGuardRow),
-    ("csp-unsupported-kind-and-raw-errors", unsupportedKindAndRawErrorsRow)]
+    ("csp-unsupported-kind-and-raw-errors", unsupportedKindAndRawErrorsRow),
+    ("csp-pool-owner-single-connection", poolOwnerSingleConnectionRow),
+    ("csp-pool-owner-handle-refusal", poolOwnerHandleRefusalRow),
+    ("csp-pool-idle-eviction-no-reconnect", poolIdleEvictionNoReconnectRow),
+    ("csp-pool-goaway-vs-loss", poolGoawayVsLossRow),
+    ("csp-pool-duplex-and-unsupported-kind", poolDuplexAndUnsupportedKindRow)]
   let mut ok := true
   for (id, row) in rows do
     let failures ← row
