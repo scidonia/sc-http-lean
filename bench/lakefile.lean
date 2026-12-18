@@ -24,6 +24,9 @@ require «transport-leanin» from "../packages/transport-leanin"
 /-- The serving routes the server executable drives. -/
 require «http-server-leanin» from "../packages/http-server-leanin"
 
+/-- The RFC 6455 client the WebSocket benchmark drives over the upgrade route. -/
+require «websocket-leanin» from "../packages/websocket-leanin"
+
 /-- The shared timing harness. A `lean_exe` compiles only its root module, so the modules the
 roots import are registered here as a library; the executable roots stay out of the library. -/
 @[default_target]
@@ -70,6 +73,13 @@ worker-0-contention arm alternating twice per run. It links the same native libr
 @[default_target]
 lean_exe «bench-dispatcher» where
   root := `DispatcherBench
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The WebSocket echo and throughput executable: upgrade, message, Socket+BufReader, and raw TCP
+ceiling arms against `bench-serving --mode ws-serve` and the loopback raw echo peer. -/
+@[default_target]
+lean_exe «bench-websocket» where
+  root := `WebSocketBench
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 /-- The per-stream serving-cost decomposition executable: six component rows over the fixed
