@@ -101,7 +101,7 @@ inductive CloseOutcome where
   | stepFailed (step : TeardownStep) (error : IO.Error)
 
 /-- What one mailbox shutdown reported: the number of drain loops observed exited and the number
-of withheld jobs re-offered into a channel and drained. -/
+of withheld jobs re-offered into a mailbox queue and drained. -/
 structure MailboxCloseReport where
   loopsStopped : Nat
   withheldDrained : Nat
@@ -199,7 +199,7 @@ private def WithheldQueue.pop? {Job : Type} (q : WithheldQueue Job) :
       | job :: rest => some (job, { q with front := rest, back := [] })
 
 /-- A read-only observation of one mailbox's counts. `admitted` is the number of jobs placed
-into a channel, `withheld` the number currently in the withheld register, `running` the number
+into a mailbox queue, `withheld` the number currently in the withheld FIFO, `running` the number
 of jobs currently executing in a drain loop, and `completed` the number of jobs that finished,
 including jobs skipped as already terminal. -/
 structure MailboxCounts where
@@ -507,9 +507,10 @@ structure RequestMailbox (Context : Type) where
   handler : MailboxHandler Context
   onHandlerFailure : IO.Error → IO Unit
 
-/-- Build the request mailbox over `executor`: `mailboxes` bounded channels of `capacity` jobs
-each, one drain loop per channel, and the handler and required failure callback an offered
-handler job runs with. -/
+/-- Build the request mailbox over `executor`: `mailboxes` bounded mailboxes of `capacity` jobs
+each — the opaque `Mailbox` wrapper over `LeanIn.Runtime.LaneHandoff.Mpsc` queues with one
+`LeanIn.Runtime.SharedWake` registration and drain loop per mailbox — and the handler and required
+failure callback an offered handler job runs with. -/
 def RequestMailbox.new {cap : Nat} (Context : Type)
     (executor : LeanIn.Runtime.Executor cap) (handler : MailboxHandler Context)
     (onHandlerFailure : IO.Error → IO Unit)

@@ -1847,7 +1847,7 @@ A. Rounds and pass rows are shown raw below and never averaged.
 
 | Row | Arm A base median (min–max) | Arm B reverted median (min–max) | Direction and delta | Construction delta |
 | --- | --- | --- | --- | --- |
-| `h2-serve-4` (req/s) | 10017.25 (9955.50–10244.85) | 9961.20 (7867.48–13281.14) | B lower 1/3, higher 2/3; -0.56% | `serveH2` h2c route, 4 carriers; `-p h2c -m 8`; neither swapped crossing |
+| `h2-serve-4` (req/s) | 10017.25 (9955.50–10244.85) | 9961.20 (7867.48–13281.14) | B lower 2/3, higher 1/3; -0.56% | `serveH2` h2c route, 4 carriers; `-p h2c -m 8`; neither swapped crossing |
 | `h1-dispatched-mailbox` (req/s) | 6547.75 (5843.88–6803.74) | 6640.83 (6309.63–6674.21) | B lower 2/5, higher 3/5; +1.42% | `serveDispatched` `.mailbox`, 1 carrier, 1 mailbox capacity 64; `--h1`; `Dispatch.Mailbox` |
 | `bench-dispatcher baseline` (streams/s) | 5664.60 (5364.71–6280.17) | 5785.89 (5510.86–6037.16) | B lower 3/6, higher 3/6; +2.14% | base hand-rolled outbound `CommandMailbox`; fixed base-built `h2-serve` peer |
 | `bench-dispatcher worker0-contention` (streams/s) | 648.36 (637.41–670.03) | 663.17 (643.08–678.49) | B lower 1/6, higher 5/6; +2.28% | base hand-rolled outbound `CommandMailbox` with calibrated parse-work saturator on the owner worker-0 pinned lane |
@@ -1928,7 +1928,7 @@ streams/s (+2.28%, B lower in 1/6 and higher in 5/6 pass rows, overlapping range
 earlier regression is absent. `h1-dispatched-mailbox` shows no consistent regression (median
 6547.75 -> 6640.83 req/s, +1.42%, B lower in 2/5 rounds and higher in 3/5 with overlapping
 ranges), and `h2-serve-4` is within noise (median 10017.25 -> 9961.20 req/s, -0.56%, B lower in
-1/3 rounds and higher in 2/3, with B ranging 7867.48–13281.14). The final result is that the
+2/3 rounds and higher in 1/3, with B ranging 7867.48–13281.14). The final result is that the
 dispatch mailbox crossing is adopted and the outbound mailbox crossing is examined and rejected on
 measurement.
 

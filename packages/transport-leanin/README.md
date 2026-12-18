@@ -488,10 +488,11 @@ nix develop "path:$PWD" -c bash -c '
   lake exe transport-leanin-pool-wait-contract'
 ```
 
-Four standalone contracts carry their run commands in their file headers and have no `lake_exe`
-target, so each runs through `lake env lean ... --run` with the three LeanIn library
-`--load-dynlib` flags after `lake build TransportLeanin` and a peer compiled into a temporary
-directory outside the repository; each wraps its Lean program in a process timeout.
+Five standalone contracts carry their run commands in their file headers and have no `lake_exe`
+target, so each runs through `lake env lean ... --run` after `lake build TransportLeanin` and a
+peer compiled into a temporary directory outside the repository; each wraps its Lean program in a
+process timeout. The first four load the three LeanIn library `--load-dynlib` flags; the outbound
+mailbox contract also loads the LaneHandoff common and Mpsc libraries.
 `check/contracts/ConnectPlacementContract.lean` pins a driven-lane `Outbound.connect`: a lane-1
 task on a three-carrier executor, with lane 0's carrier thread held from the B-open wait through
 `Session.close` and lane 2 held across both stream outcomes, gets `.ok session` homed on lane 1,
@@ -521,6 +522,32 @@ reporting `some (.receiveFailed "the HTTP/2 connection read reached its deadline
 on the carrier loop's owner thread with an executor that starts no background carriers, so the
 lane is driven only by `StreamHandle.await` and `Session.close` without sleeping; the compiled peer
 is passed as the first argument or through `TRANSPORT_LEANIN_PEER`.
+`check/contracts/OutboundMailboxContract.lean` pins the outbound dispatcher's bounded command
+mailbox behavior through the public `Outbound.connect`, `Session.openStream`, `Session.close`,
+`Session.openSubscription`, `StreamHandle.await`/`cancel`/`deadline` and
+`SubscriptionHandle.await`/`complete` entries and
+caller-owned body sources against the tracked loopback h2c peer
+`check/contracts/OutboundMailboxPeer.c` compiled with `-pthread` and no TLS library: its four rows
+cover capacity-64 full refusal/FIFO (64 bodyless opens fill the mailbox before lane drive, the
+65th open and a cancel while full return the exact full-mailbox failure, awaiting handles 0..63
+yields each handle's decimal ordinal body in FIFO order, a later open yields `64`, cancelling
+`/sig` yields canceled while `/keep` completes, and the peer prints REQ 0..66 and one RST 65 8),
+cross-thread wake cycles (a dedicated non-owner OS thread opens a bodyless stream while the owner
+drives no lane until `StreamHandle.await`, yielding 200/version 2 and the cycle's ordinal body in
+order), blocking body offer and close (a gated three-piece streamed body parks the body offer, no
+further pull occurs and a full-mailbox refusal is observed while the offer waits, draining 64
+queued opens echoes the joined body with one `openReader` and four `next` observations, and a
+second phase closes the session while the body offer waits with an idempotent second close, the
+exact closed-before-complete streamed-handle failure, and no wire for the queued opens), and
+closed refusal/idempotence (two bodyless streams and a bodyless subscription open before lane
+drive, both `Session.close` calls return `none`, post-close open/cancel/deadline return the exact
+closed-session failures, `SubscriptionHandle.complete` returns `.ok ()`, awaiting the handles
+fails with the exact closed-before-complete failure, and the peer prints no REQ or RST). Each row
+runs on the carrier loop's owner thread with an executor that starts no background carriers, so
+the lane is driven only by `StreamHandle.await` and `Session.close`; the compiled peer is passed
+as the first argument or through `TRANSPORT_LEANIN_PEER`, and the standalone interpreter run is
+wrapped in a 60-second timeout. The contract is implementation-agnostic and remains green on the
+restored hand-rolled outbound mailbox.
 
 ```bash
 nix develop "path:$PWD" -c bash -c '
@@ -558,6 +585,20 @@ nix develop "path:$PWD" -c bash -c '
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
     --run check/contracts/OutboundPinnedRecvContract.lean "$artifacts/peer"'
+
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build TransportLeanin &&
+  artifacts=$(mktemp -d /tmp/transport-leanin-mailbox.XXXXXX) &&
+  trap "rm -rf \"$artifacts\"" EXIT &&
+  cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&
+  timeout --kill-after=1s 60s lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+    --run check/contracts/OutboundMailboxContract.lean "$artifacts/peer"'
 ```
 
 ## Scope
