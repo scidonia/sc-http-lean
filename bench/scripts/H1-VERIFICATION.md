@@ -29,37 +29,47 @@ fixed 200-byte body.
   - `p16`: C persistent keep-alive connections with a pipeline window of 16 requests, refilled as
     each response completes.
   - `churn`: fresh TCP connection per request with `Connection: close`.
-    The client validates status 200, `Content-Length: 200`, and the 200-byte body; any error,
-    non-200 response, or body mismatch exits nonzero.
+    The client validates an `HTTP/1.1 200` status line, a single `Content-Length: 200`, and a
+    200-byte response body by length (body bytes are not compared); any socket error, premature
+    close, stall, malformed or non-200 response, or zero-completion run exits nonzero.
 - **Old-shape driver** (`bench/scripts/run-h1-old-shape.sh`): defaults are arms
   `h1-shared,h1-compat,node-h1`, workloads `d1,p16,churn`, connections `1,8,32`, point duration
   5000 ms, server CPU 2, client CPU 3, output `bench/results/h1-old-shape`, binaries
-  `bench/.lake/build/bin/bench-serving` and `bench/.lake/build/bin/bench-h1-compat`. Each point
-  starts a fresh server process with FIFO-held stdin pinned with `taskset -c <server_cpu>`, drives
+  `bench/.lake/build/bin/bench-serving` and `bench/.lake/build/bin/bench-h1-compat`; `--no-build`
+  skips the one-time build of both targets. Each point starts a fresh server process with
+  FIFO-held stdin pinned with `taskset -c <server_cpu>`, drives
   one client pinned with `taskset -c <client_cpu>` for the point duration, closes server stdin,
   and waits for clean server exit 0. CPUs are validated nonnegative, distinct, and below `nproc`.
   Raw per-point server and client captures are written under `--out` (`bench/results/` is
   gitignored).
 - **Sequential client** (`bench/scripts/h1-sequential-client.mjs`): one TCP connection carrying
-  exactly N sequential keep-alive `GET <path>` requests (default path `/bench`), validating one
-  complete 200/`Content-Length: 200`/200-byte response before sending the next. With
-  `--gate-stdin` it prints `READY`, waits for one `GO` line, sends the requests, prints and flushes
+  exactly N sequential keep-alive `GET <path>` requests (default path `/bench`), validating a
+  complete response with status `HTTP/1.1 200`, a single `Content-Length: 200`, and 200 body bytes
+  (by length; body bytes are not compared) before sending the next. With `--gate-stdin` it prints
+  `READY`, waits for one `GO` line, sends the requests, prints and flushes
   `DONE requests=<N> completed=<N> errors=0` immediately after the final response completes while
   the keep-alive connection is still open, then waits for stdin EOF before `closeGracefully` and
   exit 0. Without `--gate-stdin` it prints `DONE` while the connection is open and closes
-  gracefully before exiting 0. On any error it prints `DONE requests=<N> completed=<c> errors=1`,
-  destroys the socket, and exits 1 immediately without waiting for stdin EOF. Exactly one `DONE`
-  line is printed.
+  gracefully before exiting 0. On a request or connection error it prints
+  `DONE requests=<N> completed=<c> errors=1`, destroys the socket, and exits 1 immediately without
+  waiting for stdin EOF; argument errors print usage to stderr and exit 1 without a `DONE` line. A
+  successful or failed request run prints exactly one `DONE` line.
 - **Callgrind driver** (`bench/scripts/run-h1-callgrind.sh`): defaults are `--arm h1-shared`
   (or `h1-compat`), `--requests 200`, `--path /bench`, server CPU 2, client CPU 3, output
-  `bench/results/h1-callgrind`, `--valgrind valgrind`, `--callgrind-control callgrind_control`.
+  `bench/results/h1-callgrind`, `--valgrind valgrind`, `--callgrind-control callgrind_control`,
+  `--server-bin bench/.lake/build/bin/bench-serving` and
+  `--compat-bin bench/.lake/build/bin/bench-h1-compat`; `--no-build` skips the one-target build.
 - **Summarizer** (`bench/scripts/h1-callgrind-summarize.py`): Python 3 stdlib raw-callgrind-format
   parser emitting the `cg` summary rows below. It reads the raw text format, requires an `events:`
   line containing `Ir`, resolves compressed function/file/object identifiers, counts self Ir from
   non-`calls=` cost lines, and treats the cost line after a `calls=` line as callee cost excluded
   from the caller's self Ir. Calls, edges, and per-target call counts come from `calls=`/`cfn=`
-  records. The header `summary:` line is ignored because a windowed profile started with
-  `--instr-atstart=no` and toggled with `callgrind_control -i on`/`-i off` can report `summary: 0`
+  records. The CLI takes required `--profile PATH` and `--requests N` and optional `--top N`
+  (default 10, the row cap for both symbol lists); `cg alloc` sums incoming call counts targeting
+  alloc-classified functions and their self Ir, and `cg call` sums the call counts of every call
+  record and counts the records as edges. The header `summary:` line is ignored because a
+  windowed profile started with `--instr-atstart=no` and toggled with
+  `callgrind_control -i on`/`-i off` can report `summary: 0`
   while the footer `totals:` carries the real window Ir; when `totals:` is present the parsed
   self-Ir total must equal it. A profile without `events:` containing `Ir`, without any `fn=`
   section, with a malformed line, or with non-positive self Ir exits 1 with
@@ -147,11 +157,12 @@ All meta and table rows are single keyed lines on stdout; errors go to stderr an
   lines in that fixed order; category Ir sums exactly to `total`, and each share is
   `ir / total * 100`.
 - `cg alloc calls=<int> ir=<int> ir_per_req=<one-decimal>`.
-- Up to 10 `cg alloc-symbol symbol=<token> calls=<int> ir=<int>` rows, sorted by calls
-  descending, Ir descending, symbol ascending; whitespace in the symbol token is percent-encoded
-  as `%20`.
+- Up to `--top` (default 10) `cg alloc-symbol symbol=<token> calls=<int> ir=<int>` rows, sorted
+  by calls descending, Ir descending, symbol ascending; whitespace in the symbol token is
+  percent-encoded as `%20`.
 - `cg call total_calls=<int> edges=<int>`.
-- Up to 10 `cg call-symbol symbol=<token> calls=<int> ir=<int>` rows with the same sort order.
+- Up to `--top` (default 10) `cg call-symbol symbol=<token> calls=<int> ir=<int>` rows with the
+  same sort order.
 - Client/protocol rows: server `PORT <n>`, gated client `READY` and `GO` on stdin, and
   `DONE requests=<N> completed=<n> errors=<e>` (exit 0 only when `completed == N` and `errors == 0`).
 
@@ -206,14 +217,15 @@ timestamps are nondecreasing along the chain `instrument_off`, `client_stdin_clo
 client stdin EOF, client exit, and server shutdown. The gated sequential client prints `DONE` while the keep-alive connection is
 still open and waits for stdin EOF before closing; a loopback peer serving the gated requests
 observes the client EOF only after the stdin close. Event lines use the `cg-event ` prefix, not
-`cg ` or `cg-meta `, so the meta and summary parsers are unaffected; the event lines are printed
-only on the success path. The summary blocks below were recorded from the baseline run and are
-unchanged by the added event lines.
+`cg ` or `cg-meta `, so the meta and summary parsers are unaffected. A successful run emits all
+nine event lines in strict sequence; a run that fails after a boundary has already emitted a
+prefix of them. The summary blocks below were recorded from the baseline run and are unchanged by
+the added event lines.
 
 ## Recorded workstation development-loop baseline
 
-Observed on this host from a single run of each documented command, all exiting 0. The recorded
-metadata printed by the old-shape driver was:
+Observed on this host from a single run of each baseline command below, all exiting 0. The
+recorded metadata printed by the old-shape driver was:
 
 ```text
 oldshape-meta timestamp=2026-12-18T15:31:21Z
@@ -370,10 +382,11 @@ by the fixture.
 
 ## Attribution
 
-All new fixture scripts in `bench/scripts/` (shell, Node, and Python) and
-`bench/H1CompatBench.lean` are original minimal implementations written for this repository. No
-old LeanIn script text or other third-party code is reused or adapted, so `THIRD_PARTY.md` is
-unchanged. If adaptation were ever introduced, it would be recorded in `THIRD_PARTY.md` first.
+All new fixture scripts in `bench/scripts/` (shell, Node, and Python), the fixture contract
+`bench/contracts/h1-verification-shape.sh`, and `bench/H1CompatBench.lean` are original minimal
+implementations written for this repository. No old LeanIn script text or other third-party code
+is reused or adapted, so `THIRD_PARTY.md` is unchanged. If adaptation were ever introduced, it
+would be recorded in `THIRD_PARTY.md` first.
 
 ## Limits
 
