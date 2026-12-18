@@ -21,7 +21,12 @@
 # commands including both paired commands and the three-arm paired command,
 # keeps the historical cross-run note with its old figures and commits,
 # contains no superseded busy-spin figures, no process vocabulary, and no
-# cross-run two-column h2-serve-4 headline row. It also carries the Paired
+# cross-run two-column h2-serve-4 headline row. It also carries the WebSocket
+# echo and throughput section heading and construction facts, the updated
+# 32-arm WebSocket Construction bullet facts, the Reference instance cadence
+# concurrent trigger, the Reproducing WebSocket option/default and concurrent
+# command facts, the WebSocket concurrent echo section heading and its caveat,
+# construction, median, raw-table, limits, and cadence facts, the Paired
 # LaneHandoff mailbox run heading, its construction bullet and intro mention,
 # its raw tables, medians, decision/attribution, limits and cadence facts, its
 # reproducing commands, and the added whole-document guards.
@@ -35,6 +40,109 @@ if ! [ -f "$doc" ]; then
   printf 'FAIL doc: %s does not exist\n' "$doc" >&2
   exit 1
 fi
+
+# --- Same-run affirmative controls for absence detectors ---
+control_tmp="$(mktemp -d)"
+cleanup_control_tmp() {
+  rm -rf -- "$control_tmp"
+}
+trap cleanup_control_tmp EXIT
+control_clean="$control_tmp/clean.md"
+cp -- "$doc" "$control_clean"
+control_fail=0
+
+guard_busy_spin() {
+  grep -qi 'busy-spin' "$1"
+}
+guard_early_process_vocab() {
+  grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal)\b' "$1"
+}
+guard_historical_cross_run_row() {
+  grep -qF -- '| `h2-serve-4` | 7450.125 (7128.55–7771.70) | 4183.57' "$1"
+}
+guard_v021_h2_row() {
+  local section
+  section="$(sed -n '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/,/^## Paired workstation run:/{/^## Paired workstation run:/d;p}' "$1")"
+  printf '%s\n' "$section" | grep -qE '^\| `h2-serve-4` \|'
+}
+guard_end_forbidden_vocab() {
+  grep -qE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b' "$1"
+}
+guard_local_home_path() {
+  grep -qF -- '/home/maren' "$1"
+}
+guard_dag_v023_path() {
+  grep -qF -- 'dag-v023' "$1"
+}
+guard_scratch_path() {
+  grep -qF -- 'scratch/' "$1"
+}
+guard_escape_artifacts() {
+  grep -qF -e '\u2014' -e '\u2192' "$1"
+}
+
+check_absence_control() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" ok=1
+  if ! "$detector" "$dirty"; then
+    printf 'FAIL self-control: %s detector did not reject dirty text\n' "$name" >&2
+    ok=0
+  fi
+  if "$detector" "$clean"; then
+    printf 'FAIL self-control: %s detector rejected clean text\n' "$name" >&2
+    ok=0
+  fi
+  if [ "$ok" -eq 0 ]; then
+    control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control: %s detector rejects dirty and accepts clean\n' "$name"
+}
+
+cp -- "$control_clean" "$control_tmp/dirty-busy-spin.md"
+printf '\nbusy-spin\n' >> "$control_tmp/dirty-busy-spin.md"
+check_absence_control busy-spin guard_busy_spin "$control_tmp/dirty-busy-spin.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-early-vocab.md"
+printf '\nplanner\n' >> "$control_tmp/dirty-early-vocab.md"
+check_absence_control early-process-vocabulary guard_early_process_vocab "$control_tmp/dirty-early-vocab.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-end-vocab.md"
+printf '\nW13\n' >> "$control_tmp/dirty-end-vocab.md"
+check_absence_control end-plan-vocabulary guard_end_forbidden_vocab "$control_tmp/dirty-end-vocab.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-cross-run-row.md"
+printf '\n| `h2-serve-4` | 7450.125 (7128.55–7771.70) | 4183.57\n' >> "$control_tmp/dirty-cross-run-row.md"
+check_absence_control cross-run-two-column-row guard_historical_cross_run_row "$control_tmp/dirty-cross-run-row.md" "$control_clean"
+
+awk '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/ {print; print "| `h2-serve-4` | 1 | 2 |"; next} {print}' "$control_clean" > "$control_tmp/dirty-v021-row.md"
+check_absence_control v021-section-h2-row guard_v021_h2_row "$control_tmp/dirty-v021-row.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-local-path.md"
+printf '\n/home/maren/example\n' >> "$control_tmp/dirty-local-path.md"
+check_absence_control local-machine-path guard_local_home_path "$control_tmp/dirty-local-path.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-dag-path.md"
+printf '\ndag-v023\n' >> "$control_tmp/dirty-dag-path.md"
+check_absence_control dag-v023-path guard_dag_v023_path "$control_tmp/dirty-dag-path.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-scratch-path.md"
+printf '\nscratch/example\n' >> "$control_tmp/dirty-scratch-path.md"
+check_absence_control scratch-path guard_scratch_path "$control_tmp/dirty-scratch-path.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-escape-u2014.md"
+printf '%s\n' '\u2014' >> "$control_tmp/dirty-escape-u2014.md"
+check_absence_control escape-artifact-u2014 guard_escape_artifacts "$control_tmp/dirty-escape-u2014.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-escape-u2192.md"
+printf '%s\n' '\u2192' >> "$control_tmp/dirty-escape-u2192.md"
+check_absence_control escape-artifact-u2192 guard_escape_artifacts "$control_tmp/dirty-escape-u2192.md" "$control_clean"
+
+if [ "$control_fail" -ne 0 ]; then
+  printf 'FAIL self-control: absence detector control failed\n' >&2
+  exit 1
+fi
+rm -rf -- "$control_tmp"
+trap - EXIT
 
 if ! nix develop "path:$PWD" -c treefmt --ci "$doc" >/dev/null 2>&1; then
   printf 'FAIL doc: not mdformat-clean\n' >&2
@@ -169,11 +277,11 @@ if [ "$fail" -eq 0 ]; then
   printf 'PASS reproducing-paired: paired driver and contract named\n'
 fi
 
-if grep -qi 'busy-spin' "$doc"; then
+if guard_busy_spin "$doc"; then
   printf 'FAIL supersession: busy-spin construction or figures present\n' >&2
   fail=1
 fi
-if grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal)\b' "$doc"; then
+if guard_early_process_vocab "$doc"; then
   printf 'FAIL vocabulary: process vocabulary present\n' >&2
   fail=1
 fi
@@ -193,12 +301,11 @@ require_historical_fact historical-v021-figure '4183.57 req/s (3631.57–4735.56
 require_historical_fact historical-v020-commit ' at `397cca4`'
 require_historical_fact historical-v021-commit '`028bf27` (pinned-route event awaits'
 
-if grep -qF '| `h2-serve-4` | 7450.125 (7128.55–7771.70) | 4183.57' "$doc"; then
+if guard_historical_cross_run_row "$doc"; then
   printf 'FAIL supersession: cross-run two-column h2-serve-4 row present as headline\n' >&2
   fail=1
 fi
-v021_section="$(sed -n '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/,/^## Paired workstation run:/{/^## Paired workstation run:/d;p}' "$doc")"
-if printf '%s\n' "$v021_section" | grep -qE '^\| `h2-serve-4` \|'; then
+if guard_v021_h2_row "$doc"; then
   printf 'FAIL supersession: v0.21.0 section still carries a headline h2-serve-4 row\n' >&2
   fail=1
 fi
@@ -452,30 +559,73 @@ if [ "$fail" -eq 0 ]; then
   printf 'PASS headings-ws: WebSocket section heading present\n'
 fi
 
+group_fail=0
 require_ws_doc_fact() {
   if ! grep -qF -- "$2" "$doc"; then
     printf 'FAIL ws-doc-facts: missing %s\n' "$1" >&2
     fail=1
+    group_fail=1
   fi
 }
 require_ws_doc_fact ws-intro 'a recorded workstation development-loop WebSocket echo and throughput run is'
 require_ws_doc_fact ws-intro-heading 'recorded under **Recorded workstation development-loop WebSocket echo and throughput**, and a'
-require_ws_doc_fact ws-construction-bullet '**WebSocket echo and throughput rows (msgs/s and p50/p99 latency).**'
-require_ws_doc_fact ws-bullet-peer '`bench-serving --mode ws-serve` over `HttpServerLeanin.serveUpgrade`'
-require_ws_doc_fact ws-bullet-validate 'handshake validated by `validateServerRequest` and echo continuation over `UpgradeChannel`).'
-require_ws_doc_fact ws-bullet-client '(`sendBinary`/`receive?`) on `TransportLeanin.Config.clientKind` pinned and ordinary, the socket'
-require_ws_doc_fact ws-bullet-socket 'arms through `WebSocketLeanin.Socket.connect` + `Socket.write` + `Socket.stream` +'
-require_ws_doc_fact ws-bullet-bufreader '`LeanIn.Net.BufReader` pinned, the upgrade arms as fresh-connection'
-require_ws_doc_fact ws-bullet-ceiling '`bench/scripts/ws-ceiling-peer.c`, a raw TCP `127.0.0.1` octet echo peer using the same'
-require_ws_doc_fact ws-bullet-no-upgrade 'masked-frame encode/write/read/decode loop per size, with no HTTP upgrade and no `serveUpgrade`'
-require_ws_doc_fact ws-bullet-sizes 'route. Sizes are `16`, `64`, `256`, `512`, and `65536` bytes across 22 declared arms; each round'
-require_ws_doc_fact ws-bullet-order 'runs all 22 arms in declared order. Echo, socket, and ceiling arms open one fresh connection per'
-require_ws_doc_fact ws-bullet-warmup '(arm, round), discard 20 warmup echoes, then run 500 sequential one-in-flight echoes validating'
-require_ws_doc_fact ws-bullet-load 'each echoed payload byte-for-byte. Host load is the first field of `/proc/loadavg`, read before'
-require_ws_doc_fact ws-bullet-percentiles "and after every pass. p50 and p99 are nearest-rank percentiles over the pass's samples, and"
-require_ws_doc_fact ws-bullet-rate '`msgs_s` is messages divided by elapsed time; no CPU pinning is used. These are workstation'
-require_ws_doc_fact ws-bullet-caveat 'development-loop baselines whose values are never asserted in contracts.'
-if [ "$fail" -eq 0 ]; then
+require_ws_doc_fact ws-intro-concurrent 'A recorded workstation development-loop WebSocket concurrent'
+require_ws_doc_fact ws-intro-concurrent-heading 'echo run is recorded under **Recorded workstation development-loop WebSocket concurrent echo**.'
+
+construction_section="$(awk '/^## Construction$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+ws_bullet="$(printf '%s\n' "$construction_section" | awk '
+  /^- \*\*WebSocket echo and throughput rows/ {on=1}
+  on && /^- \*\*/ && !/^- \*\*WebSocket echo and throughput rows/ {exit}
+  on {print}
+')"
+if [ -z "$construction_section" ]; then
+  printf 'FAIL ws-bullet-facts: Construction section extraction empty\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ -z "$ws_bullet" ]; then
+  printf 'FAIL ws-bullet-facts: WebSocket Construction bullet extraction empty\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_ws_bullet_fact() {
+  if ! printf '%s\n' "$ws_bullet" | grep -qF -- "$2"; then
+    printf 'FAIL ws-bullet-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_ws_bullet_fact ws-construction-bullet '**WebSocket echo and throughput rows (msgs/s and p50/p99 latency).**'
+require_ws_bullet_fact ws-bullet-peer '`bench-serving --mode ws-serve` over `HttpServerLeanin.serveUpgrade`'
+require_ws_bullet_fact ws-bullet-validate 'handshake validated by `validateServerRequest` and echo continuation over `UpgradeChannel`).'
+require_ws_bullet_fact ws-bullet-client '(`sendBinary`/`receive?`) on `TransportLeanin.Config.clientKind` pinned and ordinary, the socket'
+require_ws_bullet_fact ws-bullet-socket 'arms through `WebSocketLeanin.Socket.connect` + `Socket.write` + `Socket.stream` +'
+require_ws_bullet_fact ws-bullet-bufreader '`LeanIn.Net.BufReader` pinned, the upgrade arms as fresh-connection'
+require_ws_bullet_fact ws-bullet-ceiling '`bench/scripts/ws-ceiling-peer.c`, a raw TCP `127.0.0.1` octet echo peer using the same'
+require_ws_bullet_fact ws-bullet-no-upgrade 'masked-frame encode/write/read/decode loop per size, with no HTTP upgrade and no `serveUpgrade`'
+require_ws_bullet_fact ws-bullet-sizes 'route. Sizes are `16`, `64`, `256`, `512`, and `65536` bytes across 32 declared arms: the 22'
+require_ws_bullet_fact ws-bullet-order 'original upgrade, sequential message, socket, and ceiling arms plus 10 concurrent arms'
+require_ws_bullet_fact ws-bullet-order-insert '`concurrent-ordinary-65536`) inserted after the sequential message arms and before the socket'
+require_ws_bullet_fact ws-bullet-rounds 'arms; each round runs all 32 arms in declared order (upgrade, sequential echo, concurrent,'
+require_ws_bullet_fact ws-bullet-rounds-tail 'socket, ceiling). Echo, socket, and ceiling arms open one fresh connection per'
+require_ws_bullet_fact ws-bullet-warmup '(arm, round), discard 20 warmup echoes, then run 500 sequential one-in-flight echoes validating'
+require_ws_bullet_fact ws-bullet-load 'each echoed payload byte-for-byte. Host load is the first field of `/proc/loadavg`, read before'
+require_ws_bullet_fact ws-bullet-percentiles "and after every pass. p50 and p99 are nearest-rank percentiles over the pass's samples, and"
+require_ws_bullet_fact ws-bullet-rate '`msgs_s` is messages divided by elapsed time; no CPU pinning is used. These are workstation'
+require_ws_bullet_fact ws-bullet-caveat 'development-loop baselines whose values are never asserted in contracts.'
+require_ws_bullet_fact ws-bullet-concurrent-options '`--connections` (default `4`), `--in-flight` (default `4`), and `--workers` (default `4`); each'
+require_ws_bullet_fact ws-bullet-concurrent-executor 'concurrent arm pass spawns 4 fresh connections as concurrent connection tasks on one shared'
+require_ws_bullet_fact ws-bullet-concurrent-lanes 'executor with 4 worker lanes, with both pinned and ordinary connection tasks bound to the'
+require_ws_bullet_fact ws-bullet-concurrent-lane-bound 'carrier lane where they start, discards 20 warmup echoes per connection, runs 500 messages per'
+require_ws_bullet_fact ws-bullet-concurrent-batches 'connection in batches of 4 in-flight sends-then-receives with byte-for-byte echo validation,'
+require_ws_bullet_fact ws-bullet-concurrent-total 'and closes cleanly. For concurrent arms `messages` is the total across connections (4 × 500 ='
+require_ws_bullet_fact ws-bullet-concurrent-total-value '2000), per-message send-to-validation latency runs from each send to its echo validation,'
+require_ws_bullet_fact ws-bullet-concurrent-elapsed '`msgs_s` is total messages over global elapsed from the earliest first send start to the'
+require_ws_bullet_fact ws-bullet-concurrent-percentiles 'latest last echo completion, and p50/p99 are nearest-rank percentiles over all per-message'
+require_ws_bullet_fact ws-bullet-concurrent-never 'samples across all connections. Host load is read before and after every pass and the values'
+require_ws_bullet_fact ws-bullet-concurrent-meta-label '`concurrent_construction` meta line states: `one shared executor with worker lanes; each concurrent arm pass opens fresh connections as concurrent connection tasks on that executor, with both pinned and ordinary connection tasks bound to the carrier lane where they start, discards per-connection warmup echoes, runs each connection'
+require_ws_bullet_fact ws-bullet-concurrent-meta-rest 's message loop in batches of at most in_flight sends followed by receives with byte-for-byte echo validation, closes cleanly, and reports messages as the total connections x messages across all connections`.'
+if [ "$group_fail" -eq 0 ]; then
   printf 'PASS ws-doc-facts: WebSocket construction bullet and intro mention present\n'
 fi
 
@@ -489,6 +639,8 @@ require_ws_reference_fact() {
 require_ws_reference_fact ws-reference-cadence-route 'the serveUpgrade WebSocket upgrade route/handover or `UpgradeChannel`, the WebSocket frame'
 require_ws_reference_fact ws-reference-cadence-codec 'codec/handshake, the `WebSocketLeanin` client or `Socket` view, or the `TransportLeanin` client'
 require_ws_reference_fact ws-reference-cadence-transport 'path/`openStream`/`takeover?` for WebSocket rows; or'
+require_ws_reference_fact ws-reference-cadence-concurrent 'for WebSocket rows; or the concurrent arm'
+require_ws_reference_fact ws-reference-cadence-concurrent-path 'connection-task/executor-worker/scheduling path; or'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS ws-reference-cadence: WebSocket row cadence trigger present\n'
 fi
@@ -582,6 +734,9 @@ require_ws_repro_fact ws-repro-ceiling '`bench/scripts/ws-ceiling-peer.c` into a
 require_ws_repro_fact ws-repro-peer '`bench-serving --mode ws-serve` with FIFO-held stdin and the raw TCP octet echo peer on loopback,'
 require_ws_repro_fact ws-repro-output 'and runs `bench-websocket` against both, printing keyed `wsbench-meta`, `wsbench validation`,'
 require_ws_repro_fact ws-repro-command 'nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --out bench/results/websocket'
+require_ws_repro_fact ws-repro-concurrent-options 'The concurrent arms add `--connections N`, `--in-flight N`, and `--workers N` with defaults'
+require_ws_repro_fact ws-repro-concurrent-defaults '`4`, `4`, and `4`; the recorded concurrent run uses:'
+require_ws_repro_fact ws-repro-concurrent-command 'nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --connections 4 --in-flight 4 --workers 4 --out bench/results/websocket-concurrent'
 require_ws_command() {
   if ! sed -n '/^## Reproducing$/,$p' "$doc" | grep -qF -- "$2"; then
     printf 'FAIL ws-repro: missing %s\n' "$1" >&2
@@ -593,6 +748,291 @@ require_ws_command ws-contract 'bench/contracts/websocket-shape.sh'
 require_ws_command ws-contract-command 'nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS ws-repro: WebSocket driver and shape contract commands present\n'
+fi
+
+# --- WebSocket concurrent echo document facts ---
+require_heading ws-concurrent-section '## Recorded workstation development-loop WebSocket concurrent echo'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS headings-ws-concurrent: WebSocket concurrent section heading present\n'
+fi
+
+ws_concurrent_section="$(awk '/^## Recorded workstation development-loop WebSocket concurrent echo$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+ws_concurrent_raw_header='| Round | Arm | Size | Connections | In flight | Messages | msgs/s | p50 | p99 | Load before | Load after |'
+group_fail=0
+require_ws_concurrent_fact() {
+  if ! printf '%s\n' "$ws_concurrent_section" | grep -qF -- "$2"; then
+    printf 'FAIL ws-concurrent-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_ws_concurrent_fact ws-concurrent-caveat 'This is a workstation development-loop run, carrying the caveat: these are workstation'
+require_ws_concurrent_fact ws-concurrent-caveat-baselines 'development-loop baselines; canonical figures come from the leased reference instance. The'
+require_ws_concurrent_fact ws-concurrent-unchanged 'canonical reference-instance rows and the historical sections above are unchanged; no cross-run'
+require_ws_concurrent_fact ws-concurrent-no-attribution 'causal attribution is claimed.'
+require_ws_concurrent_fact ws-concurrent-construction 'Construction: recorded by `bench-websocket` run'
+require_ws_concurrent_fact ws-concurrent-construction-peer 'against a `bench-serving --mode ws-serve` peer and the `ws-ceiling-peer` raw TCP octet echo peer on'
+require_ws_concurrent_fact ws-concurrent-construction-exit 'loopback, driven by `bench/scripts/run-websocket-bench.sh`, which exited 0.'
+require_ws_concurrent_fact ws-concurrent-host-facts 'Host facts: `uname`'
+require_ws_concurrent_fact ws-concurrent-host-nproc '`nproc='
+require_ws_concurrent_fact ws-concurrent-host-governor 'governor `'
+require_ws_concurrent_fact ws-concurrent-host-lean 'Lean `'
+require_ws_concurrent_fact ws-concurrent-construction-load-clause 'and host load average'
+require_ws_concurrent_fact ws-concurrent-construction-load '(`/proc/loadavg`, first field) observed between'
+require_ws_concurrent_fact ws-concurrent-construction-load-tail 'across the per-arm load-before and'
+require_ws_concurrent_fact ws-concurrent-construction-command-label 'load-after readings. Command:'
+require_ws_concurrent_fact ws-concurrent-command 'nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --connections 4 --in-flight 4 --workers 4 --out bench/results/websocket-concurrent'
+require_ws_concurrent_fact ws-concurrent-serve-peer 'The `ws-serve` peer serves over `HttpServerLeanin.serveUpgrade` on 1 pinned carrier with an'
+require_ws_concurrent_fact ws-concurrent-handshake 'RFC 6455 handshake validated by `validateServerRequest` and an echo continuation over'
+require_ws_concurrent_fact ws-concurrent-upgrade-channel '`UpgradeChannel`, and the run'\''s 32 declared arms cover the 22 original arms plus the 10 concurrent'
+require_ws_concurrent_fact ws-concurrent-arms-tail 'arms. Each concurrent arm pass spawns 4 fresh connections as concurrent connection tasks on one'
+require_ws_concurrent_fact ws-concurrent-shared-executor 'shared executor with 4 worker lanes (`--connections 4 --in-flight 4 --workers 4`), with both'
+require_ws_concurrent_fact ws-concurrent-lane-bound 'pinned and ordinary connection tasks bound to the carrier lane where they start; each connection'
+require_ws_concurrent_fact ws-concurrent-warmup 'discards 20 warmup echoes, then runs 500 messages per connection in batches of 4 in-flight'
+require_ws_concurrent_fact ws-concurrent-batches 'sends-then-receives, validating each echoed payload byte-for-byte and closing cleanly.'
+require_ws_concurrent_fact ws-concurrent-total 'Messages are the total across all connections (4 × 500 = 2000 per arm pass); per-message'
+require_ws_concurrent_fact ws-concurrent-latency 'send-to-validation latency runs from just before each `sendBinary` to its echo validation, and'
+require_ws_concurrent_fact ws-concurrent-elapsed '`msgs_s` is total messages divided by global elapsed from the earliest first send start to the'
+require_ws_concurrent_fact ws-concurrent-percentiles 'latest last echo completion, with p50 and p99 nearest-rank percentiles over all per-message'
+require_ws_concurrent_fact ws-concurrent-samples 'samples across all connections. Host load is the first field of `/proc/loadavg`, read before and'
+require_ws_concurrent_fact ws-concurrent-no-pinning 'after every pass; no CPU pinning is used, and these workstation development-loop baseline values'
+require_ws_concurrent_fact ws-concurrent-values-never 'are never asserted in contracts.'
+require_ws_concurrent_fact ws-concurrent-meta-label '`concurrent_construction` meta line states: `one shared executor with worker lanes; each concurrent arm pass opens fresh connections as concurrent connection tasks on that executor, with both pinned and ordinary connection tasks bound to the carrier lane where they start, discards per-connection warmup echoes, runs each connection'
+require_ws_concurrent_fact ws-concurrent-meta-rest 's message loop in batches of at most in_flight sends followed by receives with byte-for-byte echo validation, closes cleanly, and reports messages as the total connections x messages across all connections`.'
+require_ws_concurrent_fact ws-concurrent-median-note 'Median across the three rounds (the middle value sorted) with min–max; rounds are shown raw below'
+require_ws_concurrent_fact ws-concurrent-never-averaged 'and never averaged.'
+require_ws_concurrent_fact ws-concurrent-median-header '| Arm | Median msgs/s (min–max) | Median p50 (min–max) | Median p99 (min–max) |'
+for arm in \
+  concurrent-pinned-16 concurrent-ordinary-16 \
+  concurrent-pinned-64 concurrent-ordinary-64 \
+  concurrent-pinned-256 concurrent-ordinary-256 \
+  concurrent-pinned-512 concurrent-ordinary-512 \
+  concurrent-pinned-65536 concurrent-ordinary-65536; do
+  require_ws_concurrent_fact "ws-concurrent-median-row-$arm" "| \`$arm\` |"
+done
+require_ws_concurrent_fact ws-concurrent-raw-label 'Raw per-round concurrent rows:'
+require_ws_concurrent_fact ws-concurrent-raw-header "$ws_concurrent_raw_header"
+require_ws_concurrent_fact ws-concurrent-limits-heading '**Limits:** these are workstation development-loop baselines on a shared host with background'
+require_ws_concurrent_fact ws-concurrent-limits-no-pinning 'load; no CPU pinning was used; each concurrent arm runs 4 connections × 4 in-flight on one shared'
+require_ws_concurrent_fact ws-concurrent-limits-executor 'executor and the 1-pinned-carrier `ws-serve` server, with a batched send-then-receive workload'
+require_ws_concurrent_fact ws-concurrent-limits-batched '(not per-message interleaved send/receive) and single binary-frame payloads (65536 bytes uses the'
+require_ws_concurrent_fact ws-concurrent-limits-single-frame '64-bit extended length and reassembly across reads, with no fragmented-message sequence); the'
+require_ws_concurrent_fact ws-concurrent-limits-values-never 'measured values are never asserted in contracts; host metadata varies between runs and is'
+require_ws_concurrent_fact ws-concurrent-limits-host-metadata 'recorded from the run'\''s own metadata lines.'
+require_ws_concurrent_fact ws-concurrent-cadence-heading '**Re-measure cadence:** per row, the event that produces its re-measurement is whichever comes'
+require_ws_concurrent_fact ws-concurrent-cadence-route 'first: any change to the `serveUpgrade` WebSocket upgrade route/handover or `UpgradeChannel`, the'
+require_ws_concurrent_fact ws-concurrent-cadence-codec 'WebSocket frame codec/handshake, the `WebSocketLeanin` client or `Socket` view, the'
+require_ws_concurrent_fact ws-concurrent-cadence-transport '`TransportLeanin` client path/`openStream`/`takeover?`, the concurrent arm'\''s'
+require_ws_concurrent_fact ws-concurrent-cadence-scheduling 'connection-task/executor-worker/scheduling path, or the next run on the leased reference gcloud'
+require_ws_concurrent_fact ws-concurrent-cadence-canonical 'instance, whose figures replace these workstation baselines as the canonical rows (the'
+require_ws_concurrent_fact ws-concurrent-cadence-caveat 'workstation figures remain recorded here as the development-loop baseline with this caveat).'
+
+trim_cell() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+validate_ws_concurrent_raw() {
+  local section="$1" header="$2" raw_ok=0
+  local header_count
+  header_count="$(printf '%s\n' "$section" | grep -cxF -- "$header" || true)"
+  if [ "${header_count:-0}" -ne 1 ]; then
+    printf 'FAIL ws-concurrent-raw: raw table header appears %s times, expected exactly 1\n' "${header_count:-0}" >&2
+    raw_ok=1
+  fi
+  local raw_table
+  raw_table="$(printf '%s\n' "$section" | awk -v hdr="$header" '$0 == hdr {on=1; next} on && /^\|/ {print; next} on {exit}')"
+  local -a raw_lines=()
+  if [ -n "$raw_table" ]; then
+    while IFS= read -r line; do
+      raw_lines+=("$line")
+    done <<< "$raw_table"
+  fi
+  if [ "${#raw_lines[@]}" -eq 0 ]; then
+    printf 'FAIL ws-concurrent-raw: raw table body missing after header\n' >&2
+    return 1
+  fi
+  local sep_re='^\|[[:space:]]*---[[:space:]]*(\|[[:space:]]*---[[:space:]]*){10}\|$'
+  if ! printf '%s\n' "${raw_lines[0]}" | grep -qE -- "$sep_re"; then
+    printf 'FAIL ws-concurrent-raw: malformed or missing separator row\n' >&2
+    raw_ok=1
+  fi
+  local data_count=$(( ${#raw_lines[@]} - 1 ))
+  if [ "$data_count" -lt 30 ]; then
+    printf 'FAIL ws-concurrent-raw: missing raw rows: %d of 30 present\n' "$data_count" >&2
+    raw_ok=1
+  elif [ "$data_count" -gt 30 ]; then
+    printf 'FAIL ws-concurrent-raw: extra raw rows: %d present, expected 30\n' "$data_count" >&2
+    raw_ok=1
+  fi
+
+  local -a arms=(
+    concurrent-pinned-16 concurrent-ordinary-16
+    concurrent-pinned-64 concurrent-ordinary-64
+    concurrent-pinned-256 concurrent-ordinary-256
+    concurrent-pinned-512 concurrent-ordinary-512
+    concurrent-pinned-65536 concurrent-ordinary-65536
+  )
+  local -A expected_pair=()
+  local -A seen_pair=()
+  local -A seen_index=()
+  local r a idx=0
+  for r in 1 2 3; do
+    for a in "${arms[@]}"; do
+      expected_pair["${r}|${a}"]=$idx
+      idx=$((idx + 1))
+    done
+  done
+
+  local i row row_no cell_count
+  local round arm_raw arm arm_size size connections in_flight messages msgs_s p50 p99 load_before load_after
+  local expected_round expected_arm exp_idx expected_index
+  local arm_code_re='^`[^`]+`$'
+  local arm_re='^concurrent-(pinned|ordinary)-(16|64|256|512|65536)$'
+  local msg_re='^[0-9]+\.[0-9]{2}$'
+  local lat_re='^[0-9]+(\.[0-9]+)?(ns|us|ms|s)$'
+  local load_re='^[0-9]+(\.[0-9]+)?$'
+
+  for ((i = 0; i < data_count; i++)); do
+    row="${raw_lines[$((i + 1))]}"
+    row_no=$((i + 1))
+    case "$row" in
+      \|*\|) ;;
+      *)
+        printf 'FAIL ws-concurrent-raw: malformed raw row %d: not a pipe-delimited table row\n' "$row_no" >&2
+        raw_ok=1
+        continue
+        ;;
+    esac
+    local -a cells=()
+    IFS='|' read -r -a cells <<< "$row"
+    cell_count=${#cells[@]}
+    if [ "$cell_count" -ne 12 ] || [ -n "$(trim_cell "${cells[0]}")" ]; then
+      printf 'FAIL ws-concurrent-raw: malformed raw row %d: expected 11 cells, got %d\n' "$row_no" "$((cell_count - 1))" >&2
+      raw_ok=1
+      continue
+    fi
+    round="$(trim_cell "${cells[1]}")"
+    arm_raw="$(trim_cell "${cells[2]}")"
+    size="$(trim_cell "${cells[3]}")"
+    connections="$(trim_cell "${cells[4]}")"
+    in_flight="$(trim_cell "${cells[5]}")"
+    messages="$(trim_cell "${cells[6]}")"
+    msgs_s="$(trim_cell "${cells[7]}")"
+    p50="$(trim_cell "${cells[8]}")"
+    p99="$(trim_cell "${cells[9]}")"
+    load_before="$(trim_cell "${cells[10]}")"
+    load_after="$(trim_cell "${cells[11]}")"
+    arm="$arm_raw"
+    if [[ "$arm" =~ $arm_code_re ]]; then
+      arm="${arm:1:${#arm}-2}"
+    fi
+    if [ -z "$round" ] || [ -z "$arm" ] || [ -z "$size" ] || [ -z "$connections" ] || [ -z "$in_flight" ] || [ -z "$messages" ] || [ -z "$msgs_s" ] || [ -z "$p50" ] || [ -z "$p99" ] || [ -z "$load_before" ] || [ -z "$load_after" ]; then
+      printf 'FAIL ws-concurrent-raw: malformed raw row %d: empty cell\n' "$row_no" >&2
+      raw_ok=1
+      continue
+    fi
+    if [[ ! "$msgs_s" =~ $msg_re ]]; then
+      printf 'FAIL ws-concurrent-raw: malformed raw row %d: msgs/s %s is not a two-decimal rate\n' "$row_no" "$msgs_s" >&2
+      raw_ok=1
+    fi
+    if [[ ! "$p50" =~ $lat_re ]]; then
+      printf 'FAIL ws-concurrent-raw: malformed raw row %d: p50 %s is not a latency\n' "$row_no" "$p50" >&2
+      raw_ok=1
+    fi
+    if [[ ! "$p99" =~ $lat_re ]]; then
+      printf 'FAIL ws-concurrent-raw: malformed raw row %d: p99 %s is not a latency\n' "$row_no" "$p99" >&2
+      raw_ok=1
+    fi
+    if [[ ! "$load_before" =~ $load_re ]]; then
+      printf 'FAIL ws-concurrent-raw: malformed raw row %d: load before %s is not numeric\n' "$row_no" "$load_before" >&2
+      raw_ok=1
+    fi
+    if [[ ! "$load_after" =~ $load_re ]]; then
+      printf 'FAIL ws-concurrent-raw: malformed raw row %d: load after %s is not numeric\n' "$row_no" "$load_after" >&2
+      raw_ok=1
+    fi
+    if [ "$i" -lt 30 ]; then
+      expected_round=$((i / 10 + 1))
+      expected_arm="${arms[$((i % 10))]}"
+      if [ "$round" != "$expected_round" ]; then
+        printf 'FAIL ws-concurrent-raw: binding mismatch at raw row %d: round %s, expected %s\n' "$row_no" "$round" "$expected_round" >&2
+        raw_ok=1
+      fi
+      if [ "$arm" != "$expected_arm" ]; then
+        printf 'FAIL ws-concurrent-raw: binding mismatch at raw row %d: arm %s, expected %s\n' "$row_no" "$arm" "$expected_arm" >&2
+        raw_ok=1
+      fi
+    else
+      printf 'FAIL ws-concurrent-raw: extra raw row %d: round %s arm %s\n' "$row_no" "$round" "$arm" >&2
+      raw_ok=1
+    fi
+    if [[ "$arm" =~ $arm_re ]]; then
+      arm_size="${arm##*-}"
+      if [ "$size" != "$arm_size" ]; then
+        printf 'FAIL ws-concurrent-raw: binding mismatch at raw row %d: size %s, expected arm suffix %s for %s\n' "$row_no" "$size" "$arm_size" "$arm" >&2
+        raw_ok=1
+      fi
+    else
+      printf 'FAIL ws-concurrent-raw: malformed raw row %d: unsupported arm %s\n' "$row_no" "$arm" >&2
+      raw_ok=1
+    fi
+    if [ "$connections" != "4" ]; then
+      printf 'FAIL ws-concurrent-raw: binding mismatch at raw row %d: connections %s, expected 4\n' "$row_no" "$connections" >&2
+      raw_ok=1
+    fi
+    if [ "$in_flight" != "4" ]; then
+      printf 'FAIL ws-concurrent-raw: binding mismatch at raw row %d: in_flight %s, expected 4\n' "$row_no" "$in_flight" >&2
+      raw_ok=1
+    fi
+    if [ "$messages" != "2000" ]; then
+      printf 'FAIL ws-concurrent-raw: binding mismatch at raw row %d: messages %s, expected 2000\n' "$row_no" "$messages" >&2
+      raw_ok=1
+    fi
+    local key="${round}|${arm}"
+    if [ -n "${seen_pair[$key]+x}" ]; then
+      printf 'FAIL ws-concurrent-raw: duplicate raw row %d for round %s arm %s\n' "$row_no" "$round" "$arm" >&2
+      raw_ok=1
+    else
+      seen_pair["$key"]=1
+    fi
+    if [ -n "${expected_pair[$key]+x}" ]; then
+      exp_idx=${expected_pair[$key]}
+      if [ -z "${seen_index[$exp_idx]+x}" ]; then
+        seen_index["$exp_idx"]=1
+      fi
+      if [ "$exp_idx" -ne "$i" ]; then
+        printf 'FAIL ws-concurrent-raw: out-of-order raw row %d: got round %s arm %s (expected position %d), expected row %d round %s arm %s\n' "$row_no" "$round" "$arm" "$((exp_idx + 1))" "$((i + 1))" "$((i / 10 + 1))" "${arms[$((i % 10))]}" >&2
+        raw_ok=1
+      fi
+    else
+      printf 'FAIL ws-concurrent-raw: unexpected raw row %d: round %s arm %s\n' "$row_no" "$round" "$arm" >&2
+      raw_ok=1
+    fi
+  done
+  for ((expected_index = 0; expected_index < 30; expected_index++)); do
+    if [ -z "${seen_index[$expected_index]+x}" ]; then
+      r=$((expected_index / 10 + 1))
+      a="${arms[$((expected_index % 10))]}"
+      printf 'FAIL ws-concurrent-raw: missing raw row %d for round %s arm %s\n' "$((expected_index + 1))" "$r" "$a" >&2
+      raw_ok=1
+    fi
+  done
+  if [ "$raw_ok" -eq 0 ]; then
+    printf 'PASS ws-concurrent-raw: 30 raw concurrent rows in order with valid formats and bindings\n'
+    return 0
+  fi
+  return 1
+}
+
+if ! validate_ws_concurrent_raw "$ws_concurrent_section" "$ws_concurrent_raw_header"; then
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS ws-concurrent-facts: WebSocket concurrent section heading and facts present\n'
 fi
 
 # --- Paired LaneHandoff mailbox run document facts ---
@@ -1005,27 +1445,27 @@ if [ "$group_fail" -eq 0 ]; then
 fi
 
 group_fail=0
-if grep -qE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b' "$doc"; then
+if guard_end_forbidden_vocab "$doc"; then
   printf 'FAIL guards-lh: forbidden process or plan vocabulary\n' >&2
   fail=1
   group_fail=1
 fi
-if grep -qF -- '/home/maren' "$doc"; then
+if guard_local_home_path "$doc"; then
   printf 'FAIL guards-lh: machine-local /home/maren path\n' >&2
   fail=1
   group_fail=1
 fi
-if grep -qF -- 'dag-v023' "$doc"; then
+if guard_dag_v023_path "$doc"; then
   printf 'FAIL guards-lh: workflow dag-v023 path\n' >&2
   fail=1
   group_fail=1
 fi
-if grep -qF -- 'scratch/' "$doc"; then
+if guard_scratch_path "$doc"; then
   printf 'FAIL guards-lh: scratch path\n' >&2
   fail=1
   group_fail=1
 fi
-if grep -qF -e '\u2014' -e '\u2192' "$doc"; then
+if guard_escape_artifacts "$doc"; then
   printf 'FAIL guards-lh: escape artifact in document\n' >&2
   fail=1
   group_fail=1
