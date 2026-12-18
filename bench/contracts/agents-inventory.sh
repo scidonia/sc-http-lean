@@ -55,7 +55,7 @@ guard_block_process_vocab() {
     return 1
   fi
 }
-guard_outbound_claims_lanehandoff() {
+guard_outbound_misses_lanehandoff() {
   local path="$1" para
   para="$(awk '
     /^- `TransportLeanin\.H2\.Outbound` keeps its private `CommandMailbox`/ {on=1; print; next}
@@ -63,9 +63,9 @@ guard_outbound_claims_lanehandoff() {
     on {print}
   ' "$path")"
   if [ -z "$para" ]; then
-    return 1
+    return 0
   fi
-  printf '%s' "$para" | grep -qF -- 'LeanIn.Runtime.LaneHandoff.Mpsc'
+  ! printf '%s' "$para" | grep -qF -- 'LeanIn.Runtime.LaneHandoff.Mpsc'
 }
 guard_standalone_command_lanehandoff() {
   local path="$1" contract="$2" block_text
@@ -80,7 +80,9 @@ guard_standalone_command_lanehandoff() {
   printf '%s\n' "$block_text" | grep -qF -- 'liblane_handoff'
 }
 guard_forbidden_vocab() {
-  grep -qE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b' "$1"
+  # The upstream LeanIn issue label "(#232 S2)" is a repository fact, not a plan id.
+  grep -E '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b' "$1" |
+    grep -vF -- '(#232 S2) remains deferred.' >/dev/null
 }
 guard_local_home_path() {
   grep -qF -- '/home/maren' "$1"
@@ -114,45 +116,54 @@ check_absence_control() {
 }
 
 cp -- "$control_clean" "$control_tmp/dirty-process-vocab.md"
-printf '\nplanner\n' >> "$control_tmp/dirty-process-vocab.md"
+printf '\nplanner\n' >>"$control_tmp/dirty-process-vocab.md"
 check_absence_control forbidden-process-vocabulary guard_forbidden_vocab "$control_tmp/dirty-process-vocab.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-plan-vocab.md"
-printf '\nW13\n' >> "$control_tmp/dirty-plan-vocab.md"
+printf '\nW13\n' >>"$control_tmp/dirty-plan-vocab.md"
 check_absence_control forbidden-plan-vocabulary guard_forbidden_vocab "$control_tmp/dirty-plan-vocab.md" "$control_clean"
 
-awk '/^## Dependencies$/{print "planner"; print; next} {print}' "$control_clean" > "$control_tmp/dirty-block-vocab.md"
+awk '/^## Dependencies$/{print "planner"; print; next} {print}' "$control_clean" >"$control_tmp/dirty-block-vocab.md"
 check_absence_control appended-block-vocabulary guard_block_process_vocab "$control_tmp/dirty-block-vocab.md" "$control_clean"
 
-awk '/^- `TransportLeanin\.H2\.Outbound` keeps its private `CommandMailbox`/ {print; print "LeanIn.Runtime.LaneHandoff.Mpsc"; next} {print}' "$control_clean" > "$control_tmp/dirty-outbound-para.md"
-check_absence_control outbound-paragraph-absence guard_outbound_claims_lanehandoff "$control_tmp/dirty-outbound-para.md" "$control_clean"
+awk '
+  /^- `TransportLeanin\.H2\.Outbound` keeps its private `CommandMailbox`/ {on=1}
+  on && /^- / && !/^- `TransportLeanin\.H2\.Outbound` keeps its private `CommandMailbox`/ {on=0}
+  { if (on) gsub(/LeanIn\.Runtime\.LaneHandoff\.Mpsc/, "queue"); print }
+' "$control_clean" >"$control_tmp/dirty-outbound-para.md"
+check_absence_control outbound-paragraph-presence guard_outbound_misses_lanehandoff "$control_tmp/dirty-outbound-para.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-standalone.md"
 {
   printf '\n```bash\n'
-  printf 'echo OutboundPinnedRecvContract.lean liblane_handoff\n'
+  printf 'echo OwnerAffinityContract.lean liblane_handoff\n'
   printf '```\n'
-} >> "$control_tmp/dirty-standalone.md"
-check_absence_control standalone-command-lanehandoff guard_standalone_command_lanehandoff "$control_tmp/dirty-standalone.md" "$control_clean" 'OutboundPinnedRecvContract.lean'
+} >>"$control_tmp/dirty-standalone.md"
+{
+  printf '```bash\n'
+  printf 'echo OwnerAffinityContract.lean\n'
+  printf '```\n'
+} >"$control_tmp/clean-standalone.md"
+check_absence_control standalone-command-lanehandoff guard_standalone_command_lanehandoff "$control_tmp/dirty-standalone.md" "$control_tmp/clean-standalone.md" 'OwnerAffinityContract.lean'
 
 cp -- "$control_clean" "$control_tmp/dirty-local-path.md"
-printf '\n/home/maren/example\n' >> "$control_tmp/dirty-local-path.md"
+printf '\n/home/maren/example\n' >>"$control_tmp/dirty-local-path.md"
 check_absence_control local-machine-path guard_local_home_path "$control_tmp/dirty-local-path.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-dag-path.md"
-printf '\ndag-v023\n' >> "$control_tmp/dirty-dag-path.md"
+printf '\ndag-v023\n' >>"$control_tmp/dirty-dag-path.md"
 check_absence_control dag-v023-path guard_dag_v023_path "$control_tmp/dirty-dag-path.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-scratch-path.md"
-printf '\nscratch/example\n' >> "$control_tmp/dirty-scratch-path.md"
+printf '\nscratch/example\n' >>"$control_tmp/dirty-scratch-path.md"
 check_absence_control scratch-path guard_scratch_path "$control_tmp/dirty-scratch-path.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-escape-u2014.md"
-printf '%s\n' '\u2014' >> "$control_tmp/dirty-escape-u2014.md"
+printf '%s\n' '\u2014' >>"$control_tmp/dirty-escape-u2014.md"
 check_absence_control escape-artifact-u2014 guard_escape_artifacts "$control_tmp/dirty-escape-u2014.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-escape-u2192.md"
-printf '%s\n' '\u2192' >> "$control_tmp/dirty-escape-u2192.md"
+printf '%s\n' '\u2192' >>"$control_tmp/dirty-escape-u2192.md"
 check_absence_control escape-artifact-u2192 guard_escape_artifacts "$control_tmp/dirty-escape-u2192.md" "$control_clean"
 
 if [ "$control_fail" -ne 0 ]; then
@@ -370,16 +381,22 @@ require_outbound_fact() {
     group_fail=1
   fi
 }
-require_outbound_fact outbound-hand-rolled 'remains the base hand-rolled'
-require_outbound_fact outbound-mutex 'Std.Mutex'
-require_outbound_fact outbound-condvar 'Std.Condvar'
-require_outbound_fact outbound-measured-rejected 'measured and rejected'
+require_outbound_fact outbound-lanehandoff 'LeanIn.Runtime.LaneHandoff.Mpsc'
+require_outbound_fact outbound-capacity 'data ring of capacity 64'
+require_outbound_fact outbound-control 'control ring of capacity 1'
+require_outbound_fact outbound-attach 'PinnedConn.attachWake'
+require_outbound_fact outbound-attachowner 'Mpsc.attachOwner'
+require_outbound_fact outbound-awaitleaf 'PinnedConn.awaitLeaf'
+require_outbound_fact outbound-awaitowner 'Mpsc.awaitOwner'
+require_outbound_fact outbound-offerwaiting 'offerWaiting'
+require_outbound_fact outbound-destroy 'destroys the queue idempotently'
 require_outbound_fact outbound-reverted-commit '599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5'
-require_outbound_fact outbound-initial-baseline '5635.39 to 5355.00 streams/s (-4.98%)'
-require_outbound_fact outbound-initial-contention '635.87 to 576.72 streams/s (-9.30%)'
-require_outbound_fact outbound-reverted-baseline '5664.60 to 5785.89 streams/s (+2.14%)'
-require_outbound_fact outbound-reverted-contention '648.36 to 663.17 streams/s (+2.28%)'
-require_outbound_fact outbound-not-both 'not both crossings adopted'
+require_outbound_fact outbound-current-commit '8d792e64bd8b7317572a7424904734a4f15c26b7'
+require_outbound_fact outbound-baseline '5492.42 to 5613.73 streams/s (+2.21%'
+require_outbound_fact outbound-contention '597.81 to 703.68 streams/s (+17.71%'
+require_outbound_fact outbound-h2-guard '5552.63 to 7116.74 req/s (+28.17%'
+require_outbound_fact outbound-h1-guard '5546.67 to 5673.20 req/s (+2.28%'
+require_outbound_fact outbound-new-contract 'H2OutboundLaneHandoffContract'
 outbound_para="$(awk '
   /^- `TransportLeanin\.H2\.Outbound` keeps its private `CommandMailbox`/ {on=1; print; next}
   on && /^- / {exit}
@@ -389,8 +406,8 @@ if [ -z "$outbound_para" ]; then
   printf 'FAIL outbound-behavior: outbound paragraph anchor missing (bounds: "- TransportLeanin.H2.Outbound keeps its private CommandMailbox" through the next bullet)\n' >&2
   fail=1
   group_fail=1
-elif guard_outbound_claims_lanehandoff "$doc"; then
-  printf 'FAIL outbound-behavior: outbound paragraph claims LeanIn.Runtime.LaneHandoff.Mpsc\n' >&2
+elif guard_outbound_misses_lanehandoff "$doc"; then
+  printf 'FAIL outbound-behavior: outbound paragraph does not name LeanIn.Runtime.LaneHandoff.Mpsc\n' >&2
   fail=1
   group_fail=1
 fi
@@ -436,19 +453,19 @@ require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/
 require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so ${backslash}"
 require_outbound_contract_line "--run check/contracts/OutboundMailboxContract.lean \"\$artifacts/peer\"'"
 common_count="$(grep -oF -- 'liblane_handoff_common.so' "$doc" | wc -l | tr -d ' ')"
-if [ "$common_count" -ne 1 ]; then
-  printf 'FAIL outbound-contract: liblane_handoff_common.so appears %s times, expected exactly 1\n' "$common_count" >&2
+if [ "$common_count" -ne 5 ]; then
+  printf 'FAIL outbound-contract: liblane_handoff_common.so appears %s times, expected exactly 5 (mailbox, lane-handoff, pinned-receive, connect-placement, connect-wake-key commands)\n' "$common_count" >&2
   fail=1
   group_fail=1
 fi
 mpsc_count="$(grep -oF -- 'liblane_handoff_mpsc.so' "$doc" | wc -l | tr -d ' ')"
-if [ "$mpsc_count" -ne 1 ]; then
-  printf 'FAIL outbound-contract: liblane_handoff_mpsc.so appears %s times, expected exactly 1\n' "$mpsc_count" >&2
+if [ "$mpsc_count" -ne 5 ]; then
+  printf 'FAIL outbound-contract: liblane_handoff_mpsc.so appears %s times, expected exactly 5 (mailbox, lane-handoff, pinned-receive, connect-placement, connect-wake-key commands)\n' "$mpsc_count" >&2
   fail=1
   group_fail=1
 fi
 require_standalone_command() {
-  local path="$1"
+  local path="$1" with_lane="$2"
   local block_text
   block_text="$(awk -v p="$path" '
     /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
@@ -474,18 +491,57 @@ require_standalone_command() {
       group_fail=1
     fi
   done
-  if guard_standalone_command_lanehandoff "$doc" "$path"; then
+  if [ "$with_lane" = "yes" ]; then
+    for lib in \
+      '--load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so' \
+      '--load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so'; do
+      if ! printf '%s\n' "$block_text" | grep -qF -- "$lib"; then
+        printf 'FAIL outbound-contract: standalone %s missing %s\n' "$path" "$lib" >&2
+        fail=1
+        group_fail=1
+      fi
+    done
+  elif guard_standalone_command_lanehandoff "$doc" "$path"; then
     printf 'FAIL outbound-contract: standalone %s gained a liblane_handoff dynlib\n' "$path" >&2
     fail=1
     group_fail=1
   fi
 }
-require_standalone_command 'OutboundPinnedRecvContract.lean'
-require_standalone_command 'ConnectPlacementContract.lean'
-require_standalone_command 'ConnectWakeKeyContract.lean'
-require_standalone_command 'OwnerAffinityContract.lean'
+require_standalone_command 'OutboundPinnedRecvContract.lean' yes
+require_standalone_command 'ConnectPlacementContract.lean' yes
+require_standalone_command 'ConnectWakeKeyContract.lean' yes
+require_standalone_command 'OwnerAffinityContract.lean' no
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS outbound-contract: outbound mailbox contract entry and command present\n'
+fi
+
+# --- Outbound lane-handoff wake contract entry and command ---
+group_fail=0
+require_lane_contract_fact() {
+  if ! printf '%s' "$doc_flat" | grep -qF -- "$2"; then
+    printf 'FAIL lane-contract: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lane_contract_fact lane-contract-file 'H2OutboundLaneHandoffContract.lean'
+require_lane_contract_fact lane-contract-peer 'OutboundMailboxPeer.c'
+require_lane_contract_fact lane-contract-read-row 'outbound-lane-wake-while-read-parked'
+require_lane_contract_fact lane-contract-close-row 'outbound-lane-close-wakes-parked-owner'
+require_lane_contract_fact lane-contract-req-lines '["REQ 0", "REQ 1"]'
+require_lane_contract_fact lane-contract-timeout '60-second'
+require_lane_contract_line() {
+  if ! grep -qF -- "$1" "$doc"; then
+    printf 'FAIL lane-contract: missing command line %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lane_contract_line 'artifacts=$(mktemp -d /tmp/transport-leanin-lane-handoff.XXXXXX) &&'
+require_lane_contract_line 'cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&'
+require_lane_contract_line "--run check/H2OutboundLaneHandoffContract.lean \"\$artifacts/peer\"'"
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS lane-contract: outbound lane-handoff wake contract entry and command present\n'
 fi
 
 # --- Dispatch mailbox-lanehandoff contract command and description ---

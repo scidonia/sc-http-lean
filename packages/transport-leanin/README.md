@@ -492,12 +492,13 @@ nix develop "path:$PWD" -c bash -c '
   lake exe transport-leanin-pool-wait-contract'
 ```
 
-Six standalone contracts carry their run commands in their file headers and have no `lake_exe`
+Seven standalone contracts carry their run commands in their file headers and have no `lake_exe`
 target, so each runs through `lake env lean ... --run` after `lake build TransportLeanin`; the
-five under `check/contracts/` also take a peer compiled into a temporary directory outside the
-repository, and each wraps its Lean program in a process timeout. The first four load the three
-LeanIn library `--load-dynlib` flags; the outbound mailbox contract also loads the LaneHandoff
-common and Mpsc libraries.
+five under `check/contracts/` and the top-level `check/H2OutboundLaneHandoffContract.lean` also
+take a peer compiled into a temporary directory outside the repository, and each wraps its Lean
+program in a process timeout. The first four load the three LeanIn library `--load-dynlib` flags;
+the commands that import `TransportLeanin.H2.Outbound` also load the LaneHandoff common and Mpsc
+libraries.
 `check/contracts/ConnectPlacementContract.lean` pins a driven-lane `Outbound.connect`: a lane-1
 task on a three-carrier executor, with lane 0's carrier thread held from the B-open wait through
 `Session.close` and lane 2 held across both stream outcomes, gets `.ok session` homed on lane 1,
@@ -552,7 +553,7 @@ runs on the carrier loop's owner thread with an executor that starts no backgrou
 the lane is driven only by `StreamHandle.await` and `Session.close`; the compiled peer is passed
 as the first argument or through `TRANSPORT_LEANIN_PEER`, and the standalone interpreter run is
 wrapped in a 60-second timeout. The contract is implementation-agnostic and remains green on the
-restored hand-rolled outbound mailbox.
+current `Mpsc` owner-wake outbound mailbox.
 
 ```bash
 nix develop "path:$PWD" -c bash -c '
@@ -561,7 +562,7 @@ nix develop "path:$PWD" -c bash -c '
   artifacts=$(mktemp -d /tmp/transport-leanin-connect-placement.XXXXXX) &&
   trap "rm -rf \"$artifacts\"" EXIT &&
   cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
-  timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectPlacementContract.lean "$artifacts/h2-peer"'
+  timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectPlacementContract.lean "$artifacts/h2-peer"'
 
 nix develop "path:$PWD" -c bash -c '
   cd packages/transport-leanin &&
@@ -569,7 +570,7 @@ nix develop "path:$PWD" -c bash -c '
   artifacts=$(mktemp -d /tmp/transport-leanin-connect-wake-key.XXXXXX) &&
   trap "rm -rf \"$artifacts\"" EXIT &&
   cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
-  timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectWakeKeyContract.lean "$artifacts/h2-peer"'
+  timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectWakeKeyContract.lean "$artifacts/h2-peer"'
 
 nix develop "path:$PWD" -c bash -c '
   cd packages/transport-leanin &&
@@ -586,6 +587,8 @@ nix develop "path:$PWD" -c bash -c '
   trap "rm -rf \"$artifacts\"" EXIT &&
   cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundPinnedRecvPeer.c &&
   timeout --kill-after=1s 60s lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
@@ -604,6 +607,37 @@ nix develop "path:$PWD" -c bash -c '
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
     --run check/contracts/OutboundMailboxContract.lean "$artifacts/peer"'
+```
+
+`check/H2OutboundLaneHandoffContract.lean` pins the outbound dispatcher's owner-lane wake and
+close delivery through the public `Outbound.connect`, `Session.openStream`, `Session.close` and
+`StreamHandle.await` entries against the tracked loopback h2c peer
+`check/contracts/OutboundMailboxPeer.c` compiled with `-pthread` and no TLS library: its two rows
+cover `outbound-lane-wake-while-read-parked` (a peer withholding ordinal 0 leaves stream 0 live
+with its response withheld while a dedicated non-owner OS thread observes `REQ 0`, opens stream
+1, awaits its own 200/version-major-2/body `"1"` response, and closes the session while the
+owner's stream-0 await returns the exact closed-before-complete failure) and
+`outbound-lane-close-wakes-parked-owner` (a helper stream 1 completes while stream 0 is withheld
+and the owner's `Session.close` returns `none`, waking the parked lane and failing stream 0 with
+the exact closed-before-complete detail); both rows expect peer lines `["REQ 0", "REQ 1"]` with
+no `RST` and peer exit 0. Each row runs on the carrier loop's owner thread with an executor that
+starts no background carriers and no sleeping, passes the compiled peer as its first argument or
+through `TRANSPORT_LEANIN_PEER`, and runs under a 60-second outer timeout:
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build TransportLeanin &&
+  artifacts=$(mktemp -d /tmp/transport-leanin-lane-handoff.XXXXXX) &&
+  trap "rm -rf \"$artifacts\"" EXIT &&
+  cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&
+  timeout --kill-after=1s 60s lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+    --run check/H2OutboundLaneHandoffContract.lean "$artifacts/peer"'
 ```
 
 `check/SettleAsDataGuardContract.lean` pins the compiled item guard on the connect race's spawned
