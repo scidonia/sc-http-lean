@@ -728,6 +728,63 @@ def responseConnectionCloseHeaderScenario : IO Bool := do
     "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n".toUTF8
   pure (withCloseOk && controlOk)
 
+/-- A response head carrying only the response-side `Connection: close` (the request carries no
+`Connection: close`) does not stop H1 reuse: two requests on one connection are each served with
+the pinned appended close header and bound status/body. -/
+def responseOnlyConnectionCloseReuseScenario : IO Bool := do
+  let log ← newLog
+  let handler : H1StreamHandler := fun head _reader writer => do
+    pushLogVm log s!"enter:{head.targetString}"
+    writer.start
+      ({ status := 200, reason := "OK",
+         headers := #[("Connection", "close"), ("Content-Length", "3")] } : H1ResponseHead)
+    writer.write "abc".toUTF8
+    writer.finish
+  let (served, result) ← withH1Route defaultConfig handler fun port => do
+    let c ← clientConnect port
+    let mut responses : Array (ByteArray × RawHead × ByteArray) := #[]
+    for target in ["/resp-only-1", "/resp-only-2"] do
+      clientSend c (requestBytes "GET" target "HTTP/1.1" ["Host: 127.0.0.1"])
+      let (rawHead, head, body, _rawBody) ← clientReadResponse c
+      responses := responses.push (rawHead, head, body)
+    clientShutdown c
+    let trailing ← clientReadAll c
+    pure (responses, trailing)
+  let routeOk ← checkRouteOk
+    "response-only-close-reuse: the public H1 route completes normally" served
+  match result with
+  | .error detail => do
+      reportFailure "response-only-close-reuse: the check client completes" detail
+      pure false
+  | .ok (responses, trailing) => do
+      let countOk ← checkEq
+        "response-only-close-reuse: two responses are served on one connection"
+        2 responses.size
+      let trailOk ← checkEqBytes
+        "response-only-close-reuse: no bytes follow after the client half-closes"
+        ByteArray.empty trailing
+      let expectedHead :=
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\nConnection: close\r\n\r\n".toUTF8
+      let mut boundOk := true
+      for i in [0:2] do
+        match responses[i]? with
+        | some (rawHead, head, body) =>
+            let statusOk ← checkEq
+              s!"response-only-close-reuse: response {i} status is 200" 200 head.code
+            let headOk ← checkEqBytes
+              s!"response-only-close-reuse: response {i} carries the pinned appended close header"
+              expectedHead rawHead
+            let bodyOk ← checkEqBytes
+              s!"response-only-close-reuse: response {i} body is bound" "abc".toUTF8 body
+            boundOk := statusOk && headOk && bodyOk && boundOk
+        | none => boundOk := false
+      let entries ← log.get
+      let logOk ← checkThat
+        "response-only-close-reuse: both requests reached the handler on one connection"
+        s!"got {entries.toList}"
+        (entries.toList == ["enter:/resp-only-1", "enter:/resp-only-2"])
+      pure (routeOk && countOk && trailOk && boundOk && logOk)
+
 def row1 : IO Bool := do
   let a ← maxMessagesScenario 3
   let b ← maxMessagesScenario 1
@@ -736,7 +793,8 @@ def row1 : IO Bool := do
   let e ← http10DefaultCloseScenario
   let f ← http10KeepAliveScenario
   let g ← responseConnectionCloseHeaderScenario
-  pure (a && b && c && d && e && f && g)
+  let h ← responseOnlyConnectionCloseReuseScenario
+  pure (a && b && c && d && e && f && g && h)
 
 /-! ## Row 2 — request body framing and limits -/
 
@@ -819,6 +877,72 @@ def chunkedExtensionsScenario : IO Bool := do
         s!"got {entries.toList}"
         (entries.toList ==
           ["enter:/chunked-ext", "body:hello world", "drained:true", "leftover:"])
+      pure (routeOk && statusOk && bodyOk && trailOk && logOk)
+
+/-- Chunk trailers have no `maxHeaders` count limit: with `maxHeaders := 3` and a 3-field request
+head, a chunked body carrying five well-formed trailer lines is consumed with the body delivered
+and drained. -/
+def trailersBeyondMaxHeadersScenario : IO Bool := do
+  let log ← newLog
+  let handler := echoBodyHandler log
+  let config : H1Config :=
+    { limits := { maxHeaders := 3 }, stallTimeout := shortStall }
+  let wireBody := "5\r\nhello\r\n0\r\n"
+    ++ "T1: one\r\nT2: two\r\nT3: three\r\nT4: four\r\nT5: five\r\n\r\n"
+  let request := requestBytes "POST" "/trailers-over" "HTTP/1.1"
+    ["Host: 127.0.0.1", "Transfer-Encoding: chunked", "Connection: close"] wireBody
+  let (served, result) ← withH1Route config handler fun port => exchangeOne port request
+  let routeOk ← checkRouteOk
+    "trailers-over-maxheaders: the public H1 route completes normally" served
+  match result with
+  | .error detail => do
+      reportFailure "trailers-over-maxheaders: the check client completes" detail
+      pure false
+  | .ok ex => do
+      let statusOk ← checkEq "trailers-over-maxheaders: response status is 200" 200 ex.head.code
+      let bodyOk ← checkEqBytes
+        "trailers-over-maxheaders: five trailers beyond maxHeaders are consumed and the body delivered"
+        "hello".toUTF8 ex.body
+      let trailOk ← checkEqBytes
+        "trailers-over-maxheaders: no extra bytes follow the response"
+        ByteArray.empty ex.trailing
+      let entries ← log.get
+      let logOk ← checkThat
+        "trailers-over-maxheaders: the handler read the body and drained it with empty leftover"
+        s!"got {entries.toList}"
+        (entries.toList ==
+          ["enter:/trailers-over", "body:hello", "drained:true", "leftover:"])
+      pure (routeOk && statusOk && bodyOk && trailOk && logOk)
+
+/-- Chunk trailers are consumed without validation: a colon-less malformed trailer line is
+consumed with the body delivered and drained. -/
+def malformedTrailerScenario : IO Bool := do
+  let log ← newLog
+  let handler := echoBodyHandler log
+  let wireBody := "5\r\nhello\r\n0\r\nMalformedTrailerNoColon\r\n\r\n"
+  let request := requestBytes "POST" "/malformed-trailer" "HTTP/1.1"
+    ["Host: 127.0.0.1", "Transfer-Encoding: chunked", "Connection: close"] wireBody
+  let (served, result) ← withH1Route defaultConfig handler fun port => exchangeOne port request
+  let routeOk ← checkRouteOk
+    "malformed-trailer: the public H1 route completes normally" served
+  match result with
+  | .error detail => do
+      reportFailure "malformed-trailer: the check client completes" detail
+      pure false
+  | .ok ex => do
+      let statusOk ← checkEq "malformed-trailer: response status is 200" 200 ex.head.code
+      let bodyOk ← checkEqBytes
+        "malformed-trailer: the colon-less trailer is consumed and the body delivered"
+        "hello".toUTF8 ex.body
+      let trailOk ← checkEqBytes
+        "malformed-trailer: no extra bytes follow the response"
+        ByteArray.empty ex.trailing
+      let entries ← log.get
+      let logOk ← checkThat
+        "malformed-trailer: the handler read the body and drained it with empty leftover"
+        s!"got {entries.toList}"
+        (entries.toList ==
+          ["enter:/malformed-trailer", "body:hello", "drained:true", "leftover:"])
       pure (routeOk && statusOk && bodyOk && trailOk && logOk)
 
 /-- A fixed declared `Content-Length` over `maxBody` is refused with 413 before the handler. -/
@@ -910,10 +1034,12 @@ def row2 : IO Bool := do
   let a ← framingDisagreementScenario
   let b ← contentLengthSelectionScenario
   let c ← chunkedExtensionsScenario
-  let d ← fixedOverMaxBodyScenario
-  let e ← chunkedOverMaxBodyScenario
-  let f ← exactMaxBodyScenario
-  pure (a && b && c && d && e && f)
+  let d ← trailersBeyondMaxHeadersScenario
+  let e ← malformedTrailerScenario
+  let f ← fixedOverMaxBodyScenario
+  let g ← chunkedOverMaxBodyScenario
+  let h ← exactMaxBodyScenario
+  pure (a && b && c && d && e && f && g && h)
 
 /-! ## Row 3 — header field-line bound and no head-byte cap -/
 
