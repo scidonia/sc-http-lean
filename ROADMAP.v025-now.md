@@ -361,6 +361,32 @@ implements those decisions.
           ]
         }
       ]
+    },
+    {
+      "revision": 10,
+      "source": "#proposal",
+      "reason": "F4 needs a pure signer contract path under the existing tests/client/ area; grant tests/client/ proactively before dispatch (F3A landed first and owns the area).",
+      "changes": [
+        {
+          "item": "F4",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Http/Client/Signer.lean",
+            "Http/Session.lean",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "Http/Client/Signer.lean",
+            "Http/Session.lean",
+            "README.md",
+            "AGENTS.md",
+            "tests/client"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/v025-now",
@@ -705,7 +731,8 @@ implements those decisions.
         "Http/Client/Signer.lean",
         "Http/Session.lean",
         "README.md",
-        "AGENTS.md"
+        "AGENTS.md",
+        "tests/client"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
