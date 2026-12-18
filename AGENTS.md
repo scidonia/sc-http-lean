@@ -475,7 +475,7 @@ Run every command through the flake from the repository root.
 - `http-server-leanin` server routes. The build, the C3–C12 route checks, the C2 pinned-upgrade
   contract, the W2 upgrade contract, the SSE/WebSocket interleaving contract, the H1
   machine-seam contract, the H1 compatibility fast-path contract, the H1 shared fast-path
-  contract, and the import-closure check
+  contract, the H1 shared-loop check, and the import-closure check
   run from the package directory; each route check binds `127.0.0.1` and
   drives the route with a check-owned TCP client, while the import-closure check binds nothing and
   resolves every package library and check module with `Lean.importModules`. No external network,
@@ -500,6 +500,8 @@ Run every command through the flake from the repository root.
     lake exe http-server-leanin-h1-compat-fastpath-contract &&
     lake build http-server-leanin-h1-shared-fastpath-contract &&
     lake exe http-server-leanin-h1-shared-fastpath-contract &&
+    lake build http-server-leanin-h1-shared-loop-contract &&
+    lake exe http-server-leanin-h1-shared-loop-contract &&
     lake build http-server-leanin-h1-machine-contract &&
     lake exe http-server-leanin-h1-machine-contract &&
     lake build http-server-leanin-c12-check &&
@@ -527,12 +529,22 @@ Run every command through the flake from the repository root.
   drives the public `HttpServerLeanin.serveShared` route over check-owned loopback, pinning the
   bodyless request reader with a body-bearing control, exact-length multi-piece and unknown-length
   response bodies, bodyless and `HEAD` responses, `Content-Length` mismatch refusal before any
-  response byte, and the connection-reuse policy with `Connection: close`. The import-closure check
+  response byte, and the connection-reuse policy with `Connection: close`. The H1 shared-loop
+  check drives the public `HttpServerLeanin.serveShared` route over check-owned loopback, pinning
+  multi-request keep-alive reuse across bodyless, fixed-length and chunked requests with an
+  explicit `Connection: close` response and follow-up, the head, framing, fixed-body and
+  chunked-trailer refusal paths with a same-run valid control, per-connection failure containment
+  and a throwing `onBodyFailure` callback, handler entry on the caller's worker-0 lane, the
+  informational-status refusal with zero response bytes beside a normal response parsing as exactly
+  one complete framed response, and the late raw-failure paths
+  (a pending raw item throw contained to its connection with a same-run control, and a synchronous
+  or scheduled raw throw after settlement becoming the route's exact error without calling
+  `onBodyFailure`). The import-closure check
   verifies that no package library or check module reaches a `LeanIn.Http` module; it resolves
   every check module with `Lean.importModules`, so it runs after every other check target is
   built, and the block above builds the H1 machine-seam contract, the H1 compatibility fast-path
-  contract, the H1 shared fast-path contract and `c12`'s check module for it, without running the
-  `c12` check. The `c12` event-stream check then
+  contract, the H1 shared fast-path contract, the H1 shared-loop check and `c12`'s check module
+  for it, without running the `c12` check. The `c12` event-stream check then
   runs on its own under an outer `timeout`,
   because its own ten-second watchdog releases the gated producer and the guard ends a route that
   stalls outside that watchdog:
@@ -1694,8 +1706,10 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   `pumpBody` and `deliverResponse` run as compiled machines whose blocking-pool awaits go through
   `LeanIn.Async.awaitOp` on the route's shared push; `streamWorker` is a compiled machine
   launched through `spawnShared` with the ordinary join/withdrawal task handle; `serveShared`
-  runs a compiled per-connection body over `handleConnectionBuffered` through the required
-  `Shared.ofEAsync` constructor and `mailboxJobWithState` offers a compiled job through the
+  runs a compiled per-connection body whose `handleConnectionBuffered` loop is itself a compiled
+  `async def`/`recurse` machine with a per-request `RawCell` exchange slot and raw receive/send
+  leaves, through the required `Shared.ofEAsync` constructor, and `mailboxJobWithState` offers a
+  compiled job through the
   `Task.Async Unit` mailbox seam; and Exchange `wakeOn` and `startStopWatcher` are compiled
   machine children started through `Task.Async.spawn`, with `spawnSendStep` a compiled machine
   whose top-level `finally do` finalizer closes the exactly-once admission announcement. The
