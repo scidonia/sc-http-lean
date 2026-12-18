@@ -1113,6 +1113,28 @@ Run every command through the flake from the repository root.
     timeout --kill-after=1s 30s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/OwnerAffinityContract.lean "$artifacts/peer"'
   ```
 
+- `transport-leanin` item-guard contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after
+  `lake build TransportLeanin`. It drives the production connect-race helper at the existing
+  package-local `TransportLeanin.InternalTesting.raceResolution` seam with an injected resolution
+  child and a parked deadline child, with no socket, DNS, real clock, sleep, peer, or external
+  file. Its two rows pin that a raw `IO.Error` thrown from the resolution child's first step
+  (`settle-guard-first-step-raw-error`) or from an item queued through its shared route
+  (`settle-guard-route-pushed-raw-error`) stays that child's settled `.error` value and the race
+  outcome, the cancelled deadline child settles with its token set while the winner's token is
+  unset, and no exception escapes the run.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build TransportLeanin &&
+    lake env lean \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+      --run check/SettleAsDataGuardContract.lean'
+  ```
+
 - `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn
   fixtures directory; no public network. Its LeanIn deadline case is the third real-clock
   case (a 100 ms deadline under a 10 s outer ceiling), and the stop path is tested
@@ -1585,3 +1607,16 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   serving loop instead of opened on another.
 - #90: a deterministic clock seam for connect and accept, which the loopback server checks would
   use instead of the live clock.
+
+### LeanIn v0.22.1 compiled item guard adoption in Exchange
+
+The `Exchange.settleAsData` retention clause above and the note that #223 adoption at keep-list
+sites remains follow-up scope are superseded for this site: `settleAsData` now runs each
+connect-race child program through the compiled item guard shipped in LeanIn v0.22.0
+(`LeanIn.Async.awaitOp`, #223) on the v0.22.1 pin, awaiting the caller-supplied `Task.Async`
+program in a compiled `async def` participant.
+The participant keeps the spawned child's `Task.Ctx` cancellation token and ambient/identity
+fields, routes pushed items through the guard's wrapped `resume`/`routeAt`/`resumeShared` routes
+over the shared push with `ownerWake` at the guard's `none`, and delivers a raw `IO.Error` throw
+once into the machine failure channel so the spawned child handle settles with `.error` before the
+race select returns. The hand-written item guard and its flip-condition note are retired.
