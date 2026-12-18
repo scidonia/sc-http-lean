@@ -54,8 +54,8 @@ pins move `v0.18.0` (`1fabec3`) to `v0.20.0` (`b9ec88b`).
   The handoff campaign's fixed-worker rows do not show MPSC beating the native-core Channel in
   leanin's driver, so the item decides the `Dispatch.Mailbox` swap on a paired measurement and
   treats the hand-rolled `CommandMailbox` as the primary candidate.
-  Gated on the leanin `v0.22.0` tag and leanin#229: the contract and prototype may be prepared on
-  the current pin, but the production swaps land on the `v0.22.0` tag (no pinning the moving release
+  Gated on the leanin `v0.22.1` tag and leanin#229 (both satisfied): the contract and prototype may be prepared on
+  the current pin, but the production swaps land on the `v0.22.1` tag (no pinning the moving release
   branch) and #229 must be fixed or bounded with MPSC stress evidence before the `CommandMailbox`
   swap lands; the conductor holds dispatch until the gate clears.
 - The h2-serve-4 machine-line regression fix (W14, issue #124, attribution on #123): W10's same-session
@@ -80,13 +80,15 @@ pins move `v0.18.0` (`1fabec3`) to `v0.20.0` (`b9ec88b`).
   transport; records the rows in docs/PERFORMANCE.md with construction, load, and re-measure
   cadence, behind a shape-only bench contract. Follows W12 and W14 (shared bench/docs/AGENTS
   paths).
-- The LeanIn v0.22.0 pin bump (W16): v0.22.0 is tagged at
-  `1970f969e747ee680efae4af3e7a5a50bb4c753b` and carries the direct-machine fast path, the compiled
-  item guard (#223), plain machine-awaitable pinned receive (#224), bracket settlement (#225) and
-  the #229 fix. W16 moves all six pin surfaces (four lakefiles, six manifests, README/AGENTS/
-  THIRD_PARTY pin statements) to the tag with rev read-back and the full gate + bench contracts
-  green. W13 (LaneHandoff adoption) follows W16 on the bumped tree; its gate (the v0.22.0 tag and
-  leanin#229) is now satisfied.
+- The LeanIn v0.22.1 pin bump (W16): v0.22.0 was tagged at `1970f969` and carried the
+  direct-machine fast path, the compiled item guard (#223), plain machine-awaitable pinned receive
+  (#224), bracket settlement (#225) and the #229 fix; its pin attempt was blocked by leanin#233
+  (the serveShared handler-entry regression, C5 same-loop pool contract 4/20 intermittent).
+  v0.22.1 is tagged at `cc6a4c3987580e1473dd51e3fe70974e92933d1b` and carries the #233 fix
+  `fe81681`. W16 pins all six surfaces (four lakefiles, six manifests, README/AGENTS/THIRD_PARTY
+  statements) to v0.22.1 with rev read-back and the full gate + bench contracts green, including a
+  >=20-run C5 repeat with zero failures and the 40/40 multi-carrier h2 repro. W13 (LaneHandoff
+  adoption) follows W16 on the bumped tree; its gate (the tag and leanin#229) is satisfied.
 - What stays blocked, unchanged: #15 and #14 (their blocker is Lean core `Std.Async`, unfiled
   upstream — leanin 0.20.0 does not touch it) and #70 (provisioning decision, ours).
 
@@ -535,6 +537,38 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
           "kind": "criterion",
           "from": "A 2x2 factorial paired measurement on h2-serve-4 (v0.20.0 pin vs v0.21.0 pin x retention vs machine-line flip) in one alternating session attributes the ~44% regression recorded at W10 to the pin bump, the two-await flip, or their interaction, recorded in docs/PERFORMANCE.md with raw rounds, host load and the p50/p99 rows; if the pin bump is implicated, a measurement-only variant (e.g. reverting only leanin#217's ownerPush routing in the pin checkout) narrows it and the paired numbers and owner-lane/shared delivery counts are posted on scidonia/leanin#231.",
           "to": "The W10 h2-serve-4 regression (~44%, attributed by the paired 2x2 factorial to the v0.20.0->v0.21.0 machine-line flip: 8693.72 vs 4863.56 req/s, pin bump and ownerPush exonerated) is fixed by replacing the per-event mini-machines in H2.lean's connection event loop with ONE long-lived compiled machine per connection that recurses over events and machine-calls the receive/send machines directly (scidonia/sc-http-leanin#124), one route.run per connection rather than one per event. The moved loop keeps the existing semantics (W3/W4/W5 contracts and 40/40 multi-carrier repro green). docs/PERFORMANCE.md records the factorial attribution and a same-session paired pre-fix vs fix h2-serve-4 measurement with raw rounds, host load and p50/p99 rows; the fix matches or beats the CPS-retention baseline (a90b7cb) at workers=4 with >=10 consecutive clean runs. If profiling shows the residual cost lives in LeanIn's compiled pinned route/machine-lowered await rather than our conversion, anchors and repro are posted on scidonia/sc-http-lean#123 (and the leanin conductor)."
+        }
+      ]
+    },
+    {
+      "revision": 8,
+      "source": "#steering",
+      "reason": "user pre-authorized retargeting the W16 pin bump to the leanin#233 fix tag v0.22.1 (cc6a4c3987580e1473dd51e3fe70974e92933d1b): the v0.22.0 pin was blocked by the serveShared handler-entry regression (#233), fixed in v0.22.1",
+      "changes": [
+        {
+          "item": "W16",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "all six manifests and materialized checkouts read back to the v0.22.0 tag commit 1970f969e747ee680efae4af3e7a5a50bb4c753b",
+            "full check gate green at the bumped pin (root build/checks/suite plus the route/dispatch/h2 and adapter contracts)",
+            "pin statements in the READMEs/AGENTS/THIRD_PARTY updated to v0.22.0",
+            "bench contracts and the agents inventory green"
+          ],
+          "to": [
+            "all six manifests and materialized checkouts read back to the v0.22.1 tag commit cc6a4c3987580e1473dd51e3fe70974e92933d1b",
+            "full check gate green at the bumped pin (root build/checks/suite plus the route/dispatch/h2 and adapter contracts)",
+            "C5 same-loop pool contract repeated >=20 runs with zero failures (the #233 regression fix) and the 40/40 multi-carrier h2 repro",
+            "pin statements in the READMEs/AGENTS/THIRD_PARTY updated to v0.22.1",
+            "bench contracts and the agents inventory green"
+          ]
+        },
+        {
+          "item": "W16",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "All six LeanIn pin surfaces move to v0.22.0 (tag commit 1970f969e747ee680efae4af3e7a5a50bb4c753b, rev read back from each manifest and materialized checkout): the four adapter/contracts lakefiles, the six manifests (three adapters, nested contracts, tests/suite, bench), the pin statements in the READMEs/AGENTS/THIRD_PARTY, and the full check gate plus bench contracts are green at the new pin. W13 (LaneHandoff adoption) follows on the bumped tree, its gate (the tag and leanin#229) now satisfied.",
+          "to": "All six LeanIn pin surfaces move to v0.22.1 (tag commit cc6a4c3987580e1473dd51e3fe70974e92933d1b, rev read back from each manifest and materialized checkout; carries the #233 fix fe81681): the four adapter/contracts lakefiles, the six manifests (three adapters, nested contracts, tests/suite, bench), the pin statements in the READMEs/AGENTS/THIRD_PARTY, and the full check gate plus bench contracts are green at the new pin, including a >=20-run C5 same-loop pool repeat with zero failures and the 40/40 multi-carrier h2 repro. W13 (LaneHandoff adoption) follows on the bumped tree, its gate (the tag and leanin#229) now satisfied."
         }
       ]
     }
@@ -999,8 +1033,8 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
     },
     {
       "id": "W16",
-      "title": "Bump the LeanIn pins to v0.22.0 (tag-verified)",
-      "outcome": "All six LeanIn pin surfaces move to v0.22.0 (tag commit 1970f969e747ee680efae4af3e7a5a50bb4c753b, rev read back from each manifest and materialized checkout): the four adapter/contracts lakefiles, the six manifests (three adapters, nested contracts, tests/suite, bench), the pin statements in the READMEs/AGENTS/THIRD_PARTY, and the full check gate plus bench contracts are green at the new pin. W13 (LaneHandoff adoption) follows on the bumped tree, its gate (the tag and leanin#229) now satisfied.",
+      "title": "Bump the LeanIn pins to v0.22.1 (tag-verified)",
+      "outcome": "All six LeanIn pin surfaces move to v0.22.1 (tag commit cc6a4c3987580e1473dd51e3fe70974e92933d1b, rev read back from each manifest and materialized checkout; carries the #233 fix fe81681): the four adapter/contracts lakefiles, the six manifests (three adapters, nested contracts, tests/suite, bench), the pin statements in the READMEs/AGENTS/THIRD_PARTY, and the full check gate plus bench contracts are green at the new pin, including a >=20-run C5 same-loop pool repeat with zero failures and the 40/40 multi-carrier h2 repro. W13 (LaneHandoff adoption) follows on the bumped tree, its gate (the tag and leanin#229) now satisfied.",
       "dependsOn": [],
       "ownedPaths": [
         "packages/transport-leanin/lakefile.lean",
@@ -1025,12 +1059,13 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "all six manifests and materialized checkouts read back to the v0.22.0 tag commit 1970f969e747ee680efae4af3e7a5a50bb4c753b",
+        "all six manifests and materialized checkouts read back to the v0.22.1 tag commit cc6a4c3987580e1473dd51e3fe70974e92933d1b",
         "full check gate green at the bumped pin (root build/checks/suite plus the route/dispatch/h2 and adapter contracts)",
-        "pin statements in the READMEs/AGENTS/THIRD_PARTY updated to v0.22.0",
+        "C5 same-loop pool contract repeated >=20 runs with zero failures (the #233 regression fix) and the 40/40 multi-carrier h2 repro",
+        "pin statements in the READMEs/AGENTS/THIRD_PARTY updated to v0.22.1",
         "bench contracts and the agents inventory green"
       ],
-      "commit": "leanin: pin v0.22.0"
+      "commit": "leanin: pin v0.22.1"
     }
   ]
 }
@@ -1084,14 +1119,15 @@ accurate notes and their blockers: H2 `readerLoop` + `serveConnection` (awaitabl
 - **W12 — h1 cycle decomposition rider (Standard).** #96: response-encode isolated, warm
   full-cycle, allocation counts, recorded in docs/PERFORMANCE.md.
 - **W13 — LaneHandoff adoption (Standard).** #121: SPSC/MPSC crossings for the dispatch and
-  outbound mailboxes, gated on the leanin v0.22.0 tag and #229.
+  outbound mailboxes, gated on the leanin v0.22.1 tag and #229.
 - **W14 — Long-lived event-loop machine (Standard).** #124/#123: one compiled PinnedConn-carried
   machine per connection recursing over events (one route.run per connection), fixing the
   h2-serve-4 machine-line regression; records the 2x2 factorial attribution and paired measurement.
 - **W15 — WebSocket bench arm (Standard).** #125: echo and small-message throughput over the
   pinned upgrade route and the Socket view, recorded in docs/PERFORMANCE.md.
-- **W16 — LeanIn v0.22.0 pin bump (Standard).** Six pin surfaces to the v0.22.0 tag commit with
-  rev read-back, full gate + bench contracts green; W13 follows on the bumped tree.
+- **W16 — LeanIn v0.22.1 pin bump (Standard).** Six pin surfaces to the v0.22.1 tag commit with
+  rev read-back, full gate + bench contracts green (incl. C5 >=20-run repeat and 40/40 h2 repro);
+  W13 follows on the bumped tree.
 
 The width-one chain W1 → W2 → {W5} → {W3, W4, W6, W7, W8} → W9 is intentional: W1 is forced and
 reshapes the surface W2 migrates; W5 moves the pins and flips the two retained awaits so the
