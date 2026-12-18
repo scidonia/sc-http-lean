@@ -8,9 +8,10 @@
  * reads nothing until standard input carries a `RELEASE` line. After `RELEASE` it drains with
  * `SSL_read` and requires the client's `close_notify`: anything other than a zero read with
  * `SSL_ERROR_ZERO_RETURN` and `SSL_RECEIVED_SHUTDOWN` set reports the failure and exits 6. A
- * clean client alert exits 0 without a reciprocal server `SSL_shutdown`, because the driver's
- * explicit close has already closed the client side and the detector observes only the client's
- * alert. Before either drain exit it prints `RESULT read=<n> ssl_error=<n>
+ * clean client alert exits 0 without a reciprocal server `SSL_shutdown`, because the client has
+ * already closed its side in both the explicit-close control and the released stall target (whose
+ * deadline error close sends `close_notify` on the at-rest session), and the detector observes
+ * only the client's alert. Before either drain exit it prints `RESULT read=<n> ssl_error=<n>
  * received_shutdown=<0|1>` from the same `SSL_get_error`/`SSL_get_shutdown` detector, so a driver
  * can name the tuple it observed instead of inferring it from the exit status alone; only the
  * clean tuple exits 0.
@@ -301,9 +302,9 @@ int main(int argc, char **argv) {
     return 6;
   }
   /* A clean client close_notify is the whole observation, so this peer exits 0 on it. It does
-   * not answer with its own close_notify: the driver's explicit close has already closed the
-   * client side, so that reply write can fail with EPIPE and is not part of what the detector
-   * reports. A failed drain still returned 6 above. */
+   * not answer with its own close_notify: the client has already closed its side in both the
+   * explicit-close control and the released stall target, so that reply write can fail with
+   * EPIPE and is not part of what the detector reports. A failed drain still returned 6 above. */
   ERR_clear_error();
 
   SSL_free(ssl);
