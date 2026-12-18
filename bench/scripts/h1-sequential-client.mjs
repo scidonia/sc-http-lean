@@ -9,7 +9,13 @@
 //
 // Output line:
 //   DONE requests=<N> completed=<n> errors=<e>
+// On success DONE is printed and flushed immediately after the final response completes, while
+// the keep-alive connection is still open. With --gate-stdin the client then waits for standard
+// input EOF before closeGracefully, so the caller can turn instrumentation off before the client
+// FIN/close and server shutdown. Without --gate-stdin it closes gracefully and exits right after
+// DONE. Any error prints DONE with errors=1 and exits 1 immediately without waiting for stdin EOF.
 // Exit status is 0 only when completed == N and errors == 0.
+import fs from "node:fs";
 import net from "node:net";
 
 const BODY_SIZE = 200;
@@ -275,6 +281,35 @@ function waitForGo() {
   });
 }
 
+function waitForStdinEof() {
+  return new Promise((resolve, reject) => {
+    if (process.stdin.readableEnded || process.stdin.destroyed) {
+      resolve();
+      return;
+    }
+    const cleanup = () => {
+      process.stdin.off("end", onEnd);
+      process.stdin.off("error", onError);
+      process.stdin.pause();
+    };
+    const onEnd = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (error) => {
+      cleanup();
+      reject(error);
+    };
+    process.stdin.on("end", onEnd);
+    process.stdin.on("error", onError);
+    process.stdin.resume();
+  });
+}
+
+function writeStdoutLine(line) {
+  fs.writeSync(1, `${line}\n`);
+}
+
 function closeGracefully(socket) {
   return new Promise((resolve) => {
     let done = false;
@@ -304,15 +339,13 @@ async function main() {
     socket = await connect(cfg);
     const reader = new ResponseReader(socket);
     if (cfg.gateStdin) {
-      process.stdout.write("READY\n");
+      writeStdoutLine("READY");
       await waitForGo();
     }
     for (let i = 0; i < cfg.requests; i++) {
       await requestOnce(socket, reader, request);
       completed += 1;
     }
-    await closeGracefully(socket);
-    socket = null;
   } catch (error) {
     failure = error;
     if (socket) socket.destroy();
@@ -321,16 +354,25 @@ async function main() {
   if (failure) {
     const message = failure && failure.message ? failure.message : String(failure);
     process.stderr.write(`h1-sequential-client: ${message}\n`);
-    process.stdout.write(
-      `DONE requests=${cfg.requests} completed=${completed} errors=1\n`,
-    );
+    writeStdoutLine(`DONE requests=${cfg.requests} completed=${completed} errors=1`);
     if (cfg.gateStdin) process.stdin.destroy();
     process.exit(1);
   }
-  process.stdout.write(
-    `DONE requests=${cfg.requests} completed=${completed} errors=0\n`,
-  );
+  writeStdoutLine(`DONE requests=${cfg.requests} completed=${completed} errors=0`);
+  if (cfg.gateStdin) {
+    try {
+      await waitForStdinEof();
+    } catch (error) {
+      const message = error && error.message ? error.message : String(error);
+      process.stderr.write(`h1-sequential-client: ${message}\n`);
+      if (socket) socket.destroy();
+      process.exit(1);
+    }
+  }
+  await closeGracefully(socket);
+  socket = null;
   if (cfg.gateStdin) process.stdin.destroy();
+  process.exit(0);
 }
 
 try {

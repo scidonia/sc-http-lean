@@ -28,7 +28,8 @@ no_build=0
 wait_tick_seconds=0.1
 port_wait_seconds=120
 ready_wait_seconds=60
-client_exit_wait_seconds=120
+done_wait_seconds=120
+client_exit_wait_seconds=30
 server_exit_wait_seconds=30
 build_timeout_seconds=600
 
@@ -43,13 +44,18 @@ server_out=""
 client_out=""
 control_log=""
 profile=""
-gate_passed=0
+instrumentation_on=0
 
 usage() {
   printf 'usage: bash bench/scripts/run-h1-callgrind.sh [--arm h1-shared|h1-compat] [--requests N] [--path PATH] [--server-cpu N] [--client-cpu N] [--out DIR] [--server-bin PATH] [--compat-bin PATH] [--valgrind PATH] [--callgrind-control PATH] [--no-build]\n' >&2
 }
 
 cleanup_current() {
+  if [ "$instrumentation_on" -eq 1 ] && [ -n "$server_pid" ] &&
+    kill -0 "$server_pid" 2>/dev/null; then
+    "$callgrind_control_bin" -i off "$server_pid" >>"${control_log:-/dev/null}" 2>&1 || true
+    instrumentation_on=0
+  fi
   if [ "$client_fd_open" -eq 1 ]; then
     exec 4>&-
     client_fd_open=0
@@ -66,9 +72,6 @@ cleanup_current() {
     client_pid=""
   fi
   if [ -n "$server_pid" ]; then
-    if [ "$gate_passed" -eq 1 ] && kill -0 "$server_pid" 2>/dev/null; then
-      "$callgrind_control_bin" -i off "$server_pid" >>"$control_log" 2>&1 || true
-    fi
     if kill -0 "$server_pid" 2>/dev/null; then
       kill "$server_pid" 2>/dev/null || true
     fi
@@ -271,7 +274,6 @@ resolve_required_tool callgrind_control "$callgrind_control_bin"
 resolve_required_tool taskset taskset
 resolve_required_tool node node
 resolve_required_tool python3 python3
-gate_passed=1
 
 command -v nproc >/dev/null 2>&1 || fail "nproc not found"
 cpu_count="$(nproc 2>/dev/null)"
@@ -356,7 +358,7 @@ printf 'cg-meta nproc=%s\n' "$cpu_count"
 printf 'cg-meta cpu_model=%s\n' "$cpu_model"
 printf 'cg-meta governor=%s\n' "$governor"
 printf 'cg-meta profile=%s\n' "$profile"
-printf 'cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE; server started with --instr-atstart=no; connection setup and shutdown excluded\n'
+printf 'cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)\n'
 printf 'cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted\n'
 
 wait_for_port() {
@@ -387,6 +389,22 @@ wait_for_ready() {
   local max_ticks=$((ready_wait_seconds * 10))
   while [ "$i" -lt "$max_ticks" ]; do
     if grep -q '^READY$' "$capture" 2>/dev/null; then
+      return 0
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      return 1
+    fi
+    i=$((i + 1))
+    sleep "$wait_tick_seconds"
+  done
+  return 1
+}
+
+wait_for_done() {
+  local pid="$1" capture="$2" i=0
+  local max_ticks=$((done_wait_seconds * 10))
+  while [ "$i" -lt "$max_ticks" ]; do
+    if grep -q '^DONE ' "$capture" 2>/dev/null; then
       return 0
     fi
     if ! kill -0 "$pid" 2>/dev/null; then
@@ -452,23 +470,18 @@ if [ "$on_rc" -ne 0 ]; then
   tail -n 20 "$control_log" >&2 || true
   fail "callgrind_control -i on failed for pid $server_pid (exit $on_rc)"
 fi
+instrumentation_on=1
 
 printf 'GO\n' >&4
-exec 4>&-
-client_fd_open=0
 
-if ! wait_for_exit_seconds "$client_pid" "$client_exit_wait_seconds"; then
+done_rc=0
+wait_for_done "$client_pid" "$client_out" || done_rc=$?
+if [ "$done_rc" -ne 0 ]; then
   printf 'client capture:\n' >&2
   tail -n 20 "$client_out" >&2 || true
-  fail "client did not exit within ${client_exit_wait_seconds}s after GO"
-fi
-client_rc=0
-wait "$client_pid" || client_rc=$?
-client_pid=""
-if [ "$client_rc" -ne 0 ]; then
-  printf 'client capture:\n' >&2
-  tail -n 20 "$client_out" >&2 || true
-  fail "client exited with status $client_rc"
+  printf 'server capture:\n' >&2
+  tail -n 20 "$server_out" >&2 || true
+  fail "client did not print DONE within ${done_wait_seconds}s after GO while stdin remained open"
 fi
 
 done_line_count="$(grep -c '^DONE ' "$client_out" 2>/dev/null || true)"
@@ -488,12 +501,38 @@ if [ "$done_requests" -ne "$requests" ] || [ "$done_completed" -ne "$requests" ]
   [ "$done_errors" -ne 0 ]; then
   fail "client DONE row does not bind to the requested count: $done_line (expected requests=$requests completed=$requests errors=0)"
 fi
+if ! kill -0 "$client_pid" 2>/dev/null; then
+  fail "client exited before instrumentation stopped (connection close must wait for stdin EOF)"
+fi
 
 off_rc=0
 "$callgrind_control_bin" -i off "$server_pid" >>"$control_log" 2>&1 || off_rc=$?
 if [ "$off_rc" -ne 0 ]; then
   tail -n 20 "$control_log" >&2 || true
   fail "callgrind_control -i off failed for pid $server_pid (exit $off_rc)"
+fi
+instrumentation_on=0
+
+exec 4>&-
+client_fd_open=0
+if ! wait_for_exit_seconds "$client_pid" "$client_exit_wait_seconds"; then
+  printf 'client capture:\n' >&2
+  tail -n 20 "$client_out" >&2 || true
+  fail "client did not exit within ${client_exit_wait_seconds}s after stdin EOF"
+fi
+client_rc=0
+wait "$client_pid" || client_rc=$?
+client_pid=""
+if [ "$client_rc" -ne 0 ]; then
+  printf 'client capture:\n' >&2
+  tail -n 20 "$client_out" >&2 || true
+  fail "client exited with status $client_rc"
+fi
+
+final_done_count="$(grep -c '^DONE ' "$client_out" 2>/dev/null || true)"
+if [ "$final_done_count" -ne 1 ]; then
+  tail -n 20 "$client_out" >&2 || true
+  fail "client printed $final_done_count DONE rows after exit, expected exactly one"
 fi
 
 exec 3>&-
