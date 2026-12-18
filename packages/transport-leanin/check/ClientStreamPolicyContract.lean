@@ -1,23 +1,33 @@
 /-
   Behavior contract for the unified session stream policy: await-only, duplex, and subscription
-  streams through the public `Http.Session.Session` stream entry points, over in-memory transport
-  and raw-stream fixtures.
+  streams through the public `Http.Session.Session` stream entry points, and for the pinned HTTP/2
+  outbound and pool adapters that carry them.
 
-  Actor: an in-process Lean caller of `Http.Session.Session.openStreamWith`,
-  `Http.Session.Session.openDuplex`, and `Http.Session.Session.openSubscription` for the session
-  rows, and of `Http.Session.Pool.openStreamRaw`, `Http.Session.Pool.openStream`,
-  `Http.Session.Pool.sweep`, and `Http.Session.Pool.connectionState?` for the pool rows, with its
-  own `Config` hooks, an injected deterministic `Config.now` clock, and scripted in-memory
-  `Transport`/`RawStream` or `Pool.Carrier`/`Pool.Multiplex` fixtures.
+  Actor: an in-process Lean caller and carrier-loop owner thread. The session, pool, and owner-lane
+  rows run in process: a caller of `Http.Session.Session.openStreamWith`,
+  `Http.Session.Session.openDuplex`, and `Http.Session.Session.openSubscription` over in-memory
+  `Transport`/`RawStream` fixtures, a caller of `Http.Session.Pool.openStreamRaw`,
+  `Http.Session.Pool.openStream`, `Http.Session.Pool.sweep`, and
+  `Http.Session.Pool.connectionState?` over in-memory `Pool.Carrier`/`Pool.Multiplex` fixtures with
+  `Config` hooks and an injected deterministic `Config.now` clock, and the carrier-loop owner
+  thread calling `TransportLeanin.H2.currentOwnerLane?`, `TransportLeanin.H2.ownerLane`, and
+  `TransportLeanin.H2.h2Pool` with a live LeanIn executor and carrier loop. The loopback rows run
+  the carrier-loop owner thread inside `Runtime.withCarrierLoop`, calling
+  `TransportLeanin.H2.Outbound.connect`, `Outbound.sessionTransport`, the pure
+  `Http.Session.Session` stream entry points over that transport, and `Outbound.Session.close`
+  against compiled loopback peer executables bound to `127.0.0.1`.
 
   Boundary: the public session stream entry points and the returned `PolicyStream` and
   `SubscriptionHandle` operations (`streamId?`, `next?`, `await`, `complete`, `cancel`, `deadline`),
   the pure owner-lane values (`OwnerToken.ofWorker`, `OwnerGuard.check`, `OwnerLane.require`), the
   session's observable seams (`Config.sleep`, `Config.trace`, `Config.streamTrace`,
-  `Config.ownerLane?`, `StreamOptions`), and the public pool entry points and seams
+  `Config.ownerLane?`, `StreamOptions`), the public pool entry points and seams
   (`Pool.openStream`, `Pool.openStreamRaw`, `Pool.sweep`, `Pool.connectionState?`,
   `Pool.toTransport`, an in-memory `Pool.Carrier`/`Pool.Multiplex`, and the injected deterministic
-  `Config.now` clock).
+  `Config.now` clock), the loopback adapter boundary (`Outbound.connect`, `Outbound.sessionTransport`,
+  `Outbound.Session.close`, and the peers' wire reports over `127.0.0.1`), and the live owner-lane
+  boundary (`TransportLeanin.H2.currentOwnerLane?`, `TransportLeanin.H2.ownerLane`,
+  `TransportLeanin.H2.h2Pool`, and `Http.Session.Pool.Config.ownerLane?`).
 
   Rows:
   * `csp-unified-await-policy`: retry with per-attempt stream trace, one cross-origin redirect with
@@ -57,25 +67,63 @@
     pieces and an assembled response under the existing reuse/close disposition with owner-bound
     handles, unsupported kinds refuse before any acquire, and a multiplexer's `openPolicyStream?`
     serves duplex and subscription events through the pool handle.
+  * `csp-loopback-duplex-unified-policy`: the outbound dispatcher's session transport serves a
+    gated duplex request body and a sibling await-only stream through the pure session policy,
+    releasing the source after the first response piece and delivering each stream's own response.
+  * `csp-loopback-subscription-unified-policy`: the outbound dispatcher's session transport serves
+    two subscriptions through the pure session policy, delivering each stream's pushed payloads to
+    its own off-owner callback and returning each assembled response.
+  * `csp-loopback-owner-guard`: the outbound dispatcher's session transport enforces a bound owner
+    guard over a mutable owner-lane observation, refusing mismatched and unbound contexts before
+    touching the peer or the handle.
+  * `csp-h2pool-owner-lane`: the pinned HTTP/2 pool observes the carrier-loop owner and injects
+    that observation into pools built from a configuration without an owner lane while preserving
+    an explicit custom lane.
 
   Why: a unified stream policy must apply retry, redirect, trace, body bound, owner affinity, and
   typed refusals consistently at one public boundary, and must not hide adapter failures behind a
   refusal or silently touch operations an adapter does not serve.
 
   Each row prints `PASS <row-id>` or `FAIL <row-id>: <details>`, and the executable exits nonzero
-  when any row has a failure. All fixtures are in-memory; no socket, wall clock, sleep, network, or
-  model is used.
+  when any row has a failure. The pure session and pool rows use in-memory fixtures; the loopback
+  rows drive the tracked peer executables over `127.0.0.1` and the pool owner-lane row uses a live
+  LeanIn executor and carrier loop. No public network, wall-clock assertion, sleep, or model is used.
 
-  Focused command from the repository root:
+  Focused command from the repository root (compiles the three peers into a temporary directory
+  outside the repository and passes them as positional arguments `[duplexPeer, profilePeer, h2Peer]`):
 
-      nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && lake env lean --run check/ClientStreamPolicyContract.lean'
+      nix develop "path:$PWD" -c bash -c '
+        cd packages/transport-leanin &&
+        lake build TransportLeanin &&
+        artifacts=$(mktemp -d /tmp/transport-leanin-client-stream-policy.XXXXXX) &&
+        trap "rm -rf \"$artifacts\"" EXIT &&
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/duplex-peer" check/H2OutboundDuplexPeer.c &&
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/profile-peer" check/H2OutboundProfilePeer.c &&
+        cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
+        timeout --kill-after=1s 60s lake env lean \
+          --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+          --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+          --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+          --run check/ClientStreamPolicyContract.lean "$artifacts/duplex-peer" "$artifacts/profile-peer" "$artifacts/h2-peer"'
 
-  These rows need no peer arguments; later adapter rows can take peer arguments.
+  The pure rows (the ten in-memory session and pool rows and `csp-h2pool-owner-lane`) always run
+  regardless of peer arguments. Each missing loopback peer argument fails its row with a named
+  `setup:` failure and makes the executable exit nonzero.
 -/
 import Http.Session
 import Http.Session.Pool
 import Http.Value
 import Http.Wire.Types
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Clock
+import LeanIn.Runtime.Io
+import LeanIn.Sched.Executor
+import LeanIn.Task.Basic
+import Std.Sync.Mutex
+import TransportLeanin.Config
+import TransportLeanin.Error
+import TransportLeanin.H2.Outbound
+import TransportLeanin.H2.Pool
 
 namespace ClientStreamPolicyContract
 
@@ -2976,9 +3024,765 @@ def poolDuplexAndUnsupportedKindRow : IO (Array String) := do
 
   failures.get
 
+/-! ## Loopback and owner-lane fixtures -/
+
+abbrev LoopbackExecutor := LeanIn.Runtime.Executor 256
+
+def loopbackPolicy : Http.Policy.Retry.Policy Nat :=
+  { maxAttempts := 1
+    initialDelayMs := 0
+    maxDelayMs := 0
+    multiplier := 1
+    jitterCapMs := 0 }
+
+def loopbackPureConfig (lane? : Option Http.Session.OwnerLane := none) :
+    Http.Session.Config TransportLeanin.Error :=
+  { classify := fun _ => .permanent
+    policy := loopbackPolicy
+    ownerLane? := lane? }
+
+def loopbackPolicyRefusal (refusal : Http.Session.StreamRefusal) :
+    Http.Session.StreamPolicyFailure TransportLeanin.Error :=
+  .refusal refusal
+
+def checkLoopbackPolicyFailureResult {α : Type} (failures : IO.Ref (Array String))
+    (label : String)
+    (result : Except (Http.Session.StreamPolicyFailure TransportLeanin.Error) α)
+    (expected : Http.Session.StreamPolicyFailure TransportLeanin.Error) : IO Unit := do
+  match result with
+  | .error actual => checkEq failures label expected actual
+  | .ok _ => fail failures s!"{label}: expected .error {repr expected}, got .ok"
+
+def checkLoopbackPolicyOkUnit (failures : IO.Ref (Array String)) (label : String)
+    (result : Except (Http.Session.StreamPolicyFailure TransportLeanin.Error) Unit) :
+    IO Unit := do
+  match result with
+  | .ok () => pure ()
+  | .error failure => fail failures s!"{label}: expected .ok (), got .error {repr failure}"
+
+def checkLoopbackResponse (failures : IO.Ref (Array String)) (label : String)
+    (result : Except (Http.Session.StreamPolicyFailure TransportLeanin.Error) Response)
+    (status : Nat) (body : ByteArray) : IO Unit := do
+  match result with
+  | .error failure =>
+      fail failures
+        s!"{label}: expected response {status} body {repr body.toList}, got .error {repr failure}"
+  | .ok response => do
+      checkEq failures s!"{label}: status" status response.status.code
+      checkBytes failures s!"{label}: body" body response.body
+      checkEq failures s!"{label}: version major" 2 response.version.major
+
+def loopbackAddress (port : Nat) : Std.Net.SocketAddress :=
+  .v4 { addr := Std.Net.IPv4Addr.ofParts 127 0 0 1, port := UInt16.ofNat port }
+
+def loopbackRequest (port : Nat) (path : String) : Request :=
+  { method := .get
+    url := { scheme := "http", host := "127.0.0.1", port := some port, path := path } }
+
+def freshLoopbackControls (executor : LoopbackExecutor) : IO TransportLeanin.Controls := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let hc ← LeanIn.Runtime.HarnessClock.new
+  let clock :=
+    LeanIn.Runtime.HarnessClock.clockWithWake hc (LeanIn.Runtime.sharedPush executor)
+  TransportLeanin.Controls.withoutStop hooks clock
+
+structure LoopbackBodyState where
+  released : Bool := false
+  finished : Bool := false
+  pulls : Nat := 0
+
+structure LoopbackBodyControl where
+  state : Std.Mutex LoopbackBodyState
+  ready : Std.Condvar
+
+def LoopbackBodyControl.new : IO LoopbackBodyControl := do
+  pure { state := ← Std.Mutex.new ({} : LoopbackBodyState), ready := ← Std.Condvar.new }
+
+def LoopbackBodyControl.release (control : LoopbackBodyControl) : IO Unit := do
+  control.state.atomically do
+    set { (← get) with released := true }
+  control.ready.notifyAll
+
+def LoopbackBodyControl.snapshot (control : LoopbackBodyControl) : IO LoopbackBodyState :=
+  control.state.atomically do pure (← get)
+
+def LoopbackBodyControl.source (control : LoopbackBodyControl) : BodySource :=
+  { length := none
+    openReader := do
+      pure { next := do
+        let index ← control.state.atomically do
+          let st ← get
+          set { st with pulls := st.pulls + 1 }
+          pure st.pulls
+        match index with
+        | 0 => pure (.piece (utf8 "alpha"))
+        | 1 => do
+            control.state.atomicallyOnce control.ready
+              (pred := do return (← get).released)
+              (k := pure ())
+            pure (.piece (utf8 "beta"))
+        | _ => do
+            control.state.atomically do
+              set { (← get) with finished := true }
+            pure .end } }
+
+structure LoopbackDelivery where
+  payload : ByteArray
+  tid : Nat
+
+structure LoopbackRegisterState where
+  deliveries : List LoopbackDelivery := []
+
+structure LoopbackRegister where
+  label : String
+  state : Std.Mutex LoopbackRegisterState
+  delivered : Std.Condvar
+
+def LoopbackRegister.new (label : String) : IO LoopbackRegister := do
+  pure { label := label
+         state := ← Std.Mutex.new ({} : LoopbackRegisterState)
+         delivered := ← Std.Condvar.new }
+
+def LoopbackRegister.record (reg : LoopbackRegister) (payload : ByteArray) : IO Unit := do
+  let tid := (← IO.getTID).toNat
+  reg.state.atomically do
+    let st ← get
+    set { st with deliveries :=
+      st.deliveries ++ [({ payload := payload, tid := tid } : LoopbackDelivery)] }
+  reg.delivered.notifyAll
+
+def LoopbackRegister.onMessage (reg : LoopbackRegister) : ByteArray → IO Unit :=
+  fun payload => reg.record payload
+
+def LoopbackRegister.snapshot (reg : LoopbackRegister) : IO (List LoopbackDelivery) :=
+  reg.state.atomically do pure (← get).deliveries
+
+def LoopbackRegister.awaitCount (reg : LoopbackRegister) (expected : Nat)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (executor : LoopbackExecutor) : IO Unit := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let reached ← (IO.Promise.new : IO (IO.Promise (Except IO.Error Unit)))
+  let waiter ← IO.asTask (do
+      let outcome : Except IO.Error Unit ←
+        try
+          reg.state.atomicallyOnce reg.delivered
+            (pred := do return (← get).deliveries.length >= expected)
+            (k := do pure ())
+          pure (.ok ())
+        catch error => pure (.error error)
+      reached.resolve outcome) _root_.Task.Priority.dedicated
+  let outcome : Except IO.Error Unit ←
+    try LeanIn.Runtime.runOn lp executor (LeanIn.Runtime.Leaf.awaitPromiseE hooks reached)
+    catch error => pure (.error error)
+  let _ ← IO.wait waiter
+  match outcome with
+  | .ok () => pure ()
+  | .error error =>
+      throw (IO.userError
+        s!"waiting for {expected} deliveries into {reg.label}: {error}")
+
+structure LoopbackPeer where
+  port : Nat
+  waitExit : IO UInt32
+  stop : IO Unit
+
+def readLoopbackLine (handle : IO.FS.Handle) (limit : Nat) : IO String := do
+  let mut bytes : Array UInt8 := #[]
+  let mut go := true
+  while go && bytes.size < limit do
+    let chunk ← handle.read 1
+    if chunk.size == 0 then
+      go := false
+    else if chunk.get! 0 == 10 then
+      go := false
+    else
+      bytes := bytes.push (chunk.get! 0)
+  pure (String.fromUTF8? (ByteArray.mk bytes) |>.getD "")
+
+def startLoopbackPeer (executable mode : String) : IO LoopbackPeer := do
+  let child ← IO.Process.spawn {
+    cmd := executable
+    args := #[mode]
+    stdin := .null
+    stdout := .piped
+    stderr := .inherit }
+  let waited ← IO.mkRef (false : Bool)
+  let exitCode ← IO.mkRef (0 : UInt32)
+  let waitOnce : IO UInt32 := do
+    if ← waited.get then
+      pure (← exitCode.get)
+    else do
+      let code ← child.wait
+      exitCode.set code
+      waited.set true
+      pure code
+  let reap : IO Unit := do
+    if ← waited.get then
+      pure ()
+    else do
+      try child.kill catch _ => pure ()
+      try
+        let code ← child.wait
+        exitCode.set code
+        waited.set true
+      catch _ => pure ()
+  try
+    let line ← readLoopbackLine child.stdout 128
+    let text := line.trimAscii.toString
+    let port? : Option Nat :=
+      if text.startsWith "PORT " then
+        (text.drop 5).toString.toNat?
+      else
+        none
+    match port? with
+    | some port =>
+        if port == 0 || port > 65535 then
+          reap
+          throw (IO.userError
+            s!"the loopback peer reported port {port}, not a nonzero port in 1..65535")
+        else do
+          let stopped ← Std.Mutex.new false
+          let stop : IO Unit := do
+            let first ← stopped.atomically do
+              let already ← get
+              if already then
+                return false
+              else do
+                set true
+                return true
+            if first then reap
+          pure { port := port, waitExit := waitOnce, stop := stop }
+    | none =>
+        reap
+        throw (IO.userError
+          s!"the loopback peer printed {reprStr text} instead of a `PORT <n>` readiness line")
+  catch error =>
+    reap
+    throw error
+
+def withLoopbackPeer (executable mode : String)
+    (failures : IO.Ref (Array String)) (body : LoopbackPeer → IO Unit) : IO Unit := do
+  let peer? ←
+    try pure (some (← startLoopbackPeer executable mode))
+    catch error => do
+      fail failures s!"setup: starting the loopback peer in mode {mode} failed: {error}"
+      pure none
+  match peer? with
+  | none => pure ()
+  | some peer => do
+      try
+        body peer
+      catch error => fail failures s!"the scenario threw: {error}"
+      peer.stop
+
+def requireLoopbackPeerPath (failures : IO.Ref (Array String)) (rowLabel : String)
+    (path? : Option String) : IO (Option String) := do
+  match path? with
+  | none =>
+      fail failures s!"setup: missing the positional peer argument for {rowLabel}"
+      pure none
+  | some path =>
+      if ← System.FilePath.pathExists path then
+        pure (some path)
+      else
+        fail failures s!"setup: the peer executable for {rowLabel} is missing at {path}"
+        pure none
+
+def connectLoopbackSession (executor : LoopbackExecutor)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) (failures : IO.Ref (Array String))
+    (label : String) (port : Nat) :
+    IO (Option TransportLeanin.H2.Outbound.Session) := do
+  let controls ← freshLoopbackControls executor
+  let config : TransportLeanin.Config := { clientKind := .pinned }
+  match ← TransportLeanin.H2.Outbound.connect config executor lp
+      (pure controls) (loopbackAddress port) with
+  | .ok session => pure (some session)
+  | .error error =>
+      fail failures s!"{label}: Outbound.connect returned typed error {repr error}"
+      pure none
+
+/-! ## Row `csp-loopback-duplex-unified-policy` -/
+
+def loopbackDuplexUnifiedPolicyRow (executor : LoopbackExecutor)
+    (peerPath? : Option String) : IO (Array String) := do
+  let failures ← IO.mkRef (#[] : Array String)
+  let rowLabel := "csp-loopback-duplex-unified-policy"
+  match ← requireLoopbackPeerPath failures rowLabel peerPath? with
+  | none => pure ()
+  | some executable => do
+      try
+        LeanIn.Runtime.withCarrierLoop fun lp => do
+          withLoopbackPeer executable "duplex-interleave" failures fun peer => do
+            match ← connectLoopbackSession executor lp failures rowLabel peer.port with
+            | none => pure ()
+            | some outboundSession => do
+                let transport :=
+                  TransportLeanin.H2.Outbound.sessionTransport outboundSession
+                let pureSession : Http.Session.Session TransportLeanin.Error :=
+                  { config := loopbackPureConfig, transport := transport }
+                let control ← LoopbackBodyControl.new
+                let duplexRequest : Request :=
+                  { (loopbackRequest peer.port "/duplex") with
+                    method := .post
+                    bodySource := some (control.source) }
+                let siblingRequest := loopbackRequest peer.port "/sibling"
+                match ← Http.Session.Session.openDuplex pureSession duplexRequest
+                    (options := {}) with
+                | .error failure => do
+                    fail failures
+                      s!"duplex unified policy: Session.openDuplex refused stream A: {repr failure}"
+                    let _ ← TransportLeanin.H2.Outbound.Session.close outboundSession
+                | .ok aStream => do
+                    match ← Http.Session.Session.openStreamWith pureSession siblingRequest
+                        (kind := .awaitOnly) (options := {}) with
+                    | .error failure => do
+                        fail failures
+                          s!"duplex unified policy: Session.openStreamWith .awaitOnly refused stream B: {repr failure}"
+                        let _ ← TransportLeanin.H2.Outbound.Session.close outboundSession
+                    | .ok bStream => do
+                        match ← transport.send (loopbackRequest peer.port "/whole-response") with
+                        | .error (.invalidUrl detail) =>
+                            checkTrue failures
+                              "duplex unified policy: sessionTransport send refuses as streams-only without a whole-response attempt"
+                              s!"expected an invalidUrl detail naming the streams-only restriction, got {repr detail}"
+                              ((detail.splitOn "streams only").length > 1)
+                        | .error other =>
+                            fail failures
+                              s!"duplex unified policy: sessionTransport send expected an invalidUrl refusal, got {repr other}"
+                        | .ok response =>
+                            fail failures
+                              s!"duplex unified policy: sessionTransport send expected an invalidUrl refusal, got .ok status {response.status.code}"
+                        let mut pieces : Array ByteArray := #[]
+                        match ← aStream.next? with
+                        | .ok (some (.piece (.data bytes))) => do
+                            checkBytes failures
+                              "duplex unified policy: first next? piece is early while the source is mid-stream"
+                              (utf8 "early") bytes
+                            pieces := pieces.push bytes
+                        | .ok other =>
+                            fail failures
+                              s!"duplex unified policy: first next? expected .ok (some (.piece (.data early))), got .ok {describeEvent? other}"
+                        | .error failure =>
+                            fail failures
+                              s!"duplex unified policy: first next? failed: {repr failure}"
+                        let snapshot ← control.snapshot
+                        checkTrue failures
+                          "duplex unified policy: first response piece arrived while the request body source was mid-stream"
+                          s!"released={snapshot.released}, finished={snapshot.finished}, pulls={snapshot.pulls}"
+                          (!snapshot.released && !snapshot.finished && snapshot.pulls >= 1)
+                        control.release
+                        let mut sawTrailers := false
+                        let mut go := true
+                        while go do
+                          match ← aStream.next? with
+                          | .ok none => go := false
+                          | .ok (some (.piece (.data bytes))) =>
+                              pieces := pieces.push bytes
+                          | .ok (some (.piece (.trailers _))) =>
+                              sawTrailers := true
+                          | .ok (some (.message payload)) => do
+                              fail failures
+                                s!"duplex unified policy: next? delivered unexpected message {repr payload.toList}"
+                              go := false
+                          | .error failure => do
+                              fail failures
+                                s!"duplex unified policy: next? failed before the end: {repr failure}"
+                              go := false
+                        checkPayloads failures
+                          "duplex unified policy: response pieces are early then late in wire order"
+                          #[utf8 "early", utf8 "late"] pieces
+                        checkTrue failures
+                          "duplex unified policy: response pieces carry no trailers"
+                          "expected no trailer pieces" (!sawTrailers)
+                        checkLoopbackResponse failures
+                          "duplex unified policy: A await returns its assembled response"
+                          (← aStream.await) 200 (utf8 "earlylate")
+                        checkLoopbackResponse failures
+                          "duplex unified policy: B await returns its own response"
+                          (← bStream.await) 200 (utf8 "ok")
+                        match ← TransportLeanin.H2.Outbound.Session.close outboundSession with
+                        | none =>
+                            let code ← peer.waitExit
+                            checkEq failures
+                              "duplex unified policy: loopback peer exits 0 after validating the wire"
+                              0 code
+                        | some error =>
+                            fail failures
+                              s!"duplex unified policy: Outbound.Session.close expected none, got some {repr error}"
+      catch error => fail failures s!"the scenario threw: {error}"
+  failures.get
+
+/-! ## Row `csp-loopback-subscription-unified-policy` -/
+
+def loopbackSubscriptionUnifiedPolicyRow (executor : LoopbackExecutor)
+    (peerPath? : Option String) : IO (Array String) := do
+  let failures ← IO.mkRef (#[] : Array String)
+  let rowLabel := "csp-loopback-subscription-unified-policy"
+  match ← requireLoopbackPeerPath failures rowLabel peerPath? with
+  | none => pure ()
+  | some executable => do
+      try
+        LeanIn.Runtime.withCarrierLoop fun lp => do
+          withLoopbackPeer executable "profile-routing" failures fun peer => do
+            let ownerTid := (← IO.getTID).toNat
+            match ← connectLoopbackSession executor lp failures rowLabel peer.port with
+            | none => pure ()
+            | some outboundSession => do
+                let transport :=
+                  TransportLeanin.H2.Outbound.sessionTransport outboundSession
+                let pureSession : Http.Session.Session TransportLeanin.Error :=
+                  { config := loopbackPureConfig, transport := transport }
+                let aReg ← LoopbackRegister.new "A"
+                let bReg ← LoopbackRegister.new "B"
+                match ← Http.Session.Session.openSubscription pureSession
+                    (loopbackRequest peer.port "/alpha") aReg.onMessage (options := {}) with
+                | .error failure => do
+                    fail failures
+                      s!"subscription unified policy: Session.openSubscription refused A: {repr failure}"
+                    let _ ← TransportLeanin.H2.Outbound.Session.close outboundSession
+                | .ok aHandle => do
+                    match ← Http.Session.Session.openSubscription pureSession
+                        (loopbackRequest peer.port "/beta") bReg.onMessage (options := {}) with
+                    | .error failure => do
+                        fail failures
+                          s!"subscription unified policy: Session.openSubscription refused B: {repr failure}"
+                        let _ ← TransportLeanin.H2.Outbound.Session.close outboundSession
+                    | .ok bHandle => do
+                        aReg.awaitCount 3 lp executor
+                        bReg.awaitCount 2 lp executor
+                        let aDeliveries ← aReg.snapshot
+                        let bDeliveries ← bReg.snapshot
+                        let aPayloads := aDeliveries.map (·.payload)
+                        let bPayloads := bDeliveries.map (·.payload)
+                        let aTids := aDeliveries.map (·.tid)
+                        let bTids := bDeliveries.map (·.tid)
+                        let scriptedA : List ByteArray :=
+                          [utf8 "alpha-one", utf8 "alpha-two", utf8 "alpha-three"]
+                        let scriptedB : List ByteArray :=
+                          [utf8 "beta-one", utf8 "beta-two"]
+                        checkPayloads failures
+                          "subscription unified policy: A callback holds its own stream's payloads in wire order"
+                          scriptedA.toArray aPayloads.toArray
+                        checkPayloads failures
+                          "subscription unified policy: B callback holds its own stream's payloads in wire order"
+                          scriptedB.toArray bPayloads.toArray
+                        let aFromB := aPayloads.filter fun p =>
+                          scriptedB.any fun q => bytesEq p q
+                        let bFromA := bPayloads.filter fun p =>
+                          scriptedA.any fun q => bytesEq p q
+                        let allScripted := scriptedA ++ scriptedB
+                        let aUnknown := aPayloads.filter fun p =>
+                          !(allScripted.any fun q => bytesEq p q)
+                        let bUnknown := bPayloads.filter fun p =>
+                          !(allScripted.any fun q => bytesEq p q)
+                        checkTrue failures
+                          "subscription unified policy: no foreign or unpushed payload reaches either callback"
+                          s!"A foreign={aFromB.length}, A unknown={aUnknown.length}, B foreign={bFromA.length}, B unknown={bUnknown.length}"
+                          (aFromB.isEmpty && bFromA.isEmpty && aUnknown.isEmpty &&
+                            bUnknown.isEmpty)
+                        checkTrue failures
+                          "subscription unified policy: every A callback runs off the owner thread"
+                          s!"owner TID {ownerTid}, A delivery TIDs {repr aTids}"
+                          (aDeliveries.all (fun d => d.tid != ownerTid) &&
+                            !aDeliveries.isEmpty)
+                        checkTrue failures
+                          "subscription unified policy: every B callback runs off the owner thread"
+                          s!"owner TID {ownerTid}, B delivery TIDs {repr bTids}"
+                          (bDeliveries.all (fun d => d.tid != ownerTid) &&
+                            !bDeliveries.isEmpty)
+                        checkTrue failures
+                          "subscription unified policy: callback registers are live with no callback exception"
+                          s!"A deliveries={aDeliveries.length}, B deliveries={bDeliveries.length}"
+                          (!aDeliveries.isEmpty && !bDeliveries.isEmpty)
+                        checkLoopbackResponse failures
+                          "subscription unified policy: A await returns its assembled response"
+                          (← aHandle.await) 200
+                          (utf8 "alpha-onealpha-twoalpha-three")
+                        checkLoopbackResponse failures
+                          "subscription unified policy: B await returns its assembled response"
+                          (← bHandle.await) 200 (utf8 "beta-onebeta-two")
+                        checkLoopbackPolicyOkUnit failures
+                          "subscription unified policy: A complete returns .ok ()"
+                          (← aHandle.complete)
+                        checkLoopbackPolicyOkUnit failures
+                          "subscription unified policy: B complete returns .ok ()"
+                          (← bHandle.complete)
+                        match ← TransportLeanin.H2.Outbound.Session.close outboundSession with
+                        | none =>
+                            let code ← peer.waitExit
+                            checkEq failures
+                              "subscription unified policy: loopback peer validates wiring and exits 0"
+                              0 code
+                        | some error =>
+                            fail failures
+                              s!"subscription unified policy: Outbound.Session.close expected none, got some {repr error}"
+      catch error => fail failures s!"the scenario threw: {error}"
+  failures.get
+
+/-! ## Row `csp-loopback-owner-guard` -/
+
+def loopbackOwnerGuardRow (executor : LoopbackExecutor)
+    (peerPath? : Option String) : IO (Array String) := do
+  let failures ← IO.mkRef (#[] : Array String)
+  let rowLabel := "csp-loopback-owner-guard"
+  match ← requireLoopbackPeerPath failures rowLabel peerPath? with
+  | none => pure ()
+  | some executable => do
+      try
+        let tokenA := Http.Session.OwnerToken.ofWorker 31 0
+        let tokenB := Http.Session.OwnerToken.ofWorker 31 1
+        let options : Http.Session.StreamOptions := { ownerGuard := .bound tokenA }
+        LeanIn.Runtime.withCarrierLoop fun lp => do
+          withLoopbackPeer executable "mux-single" failures fun peer => do
+            let laneRef ← IO.mkRef (none : Option Http.Session.OwnerToken)
+            let lane : Http.Session.OwnerLane := { current? := laneRef.get }
+            let config := loopbackPureConfig (lane? := some lane)
+            match ← connectLoopbackSession executor lp failures rowLabel peer.port with
+            | none => pure ()
+            | some outboundSession => do
+                let pureSession : Http.Session.Session TransportLeanin.Error :=
+                  { config := config
+                    transport := TransportLeanin.H2.Outbound.sessionTransport outboundSession }
+                let request := loopbackRequest peer.port "/guarded"
+                laneRef.set (some tokenB)
+                match ← Http.Session.Session.openStreamWith pureSession request
+                    (kind := .awaitOnly) (options := options) with
+                | .ok _ =>
+                    fail failures
+                      "owner guard: open under tokenB unexpectedly succeeded"
+                | .error failure =>
+                    checkEq failures "owner guard: open under tokenB refuses wrongWorker"
+                      (loopbackPolicyRefusal .wrongWorker) failure
+                laneRef.set (none : Option Http.Session.OwnerToken)
+                match ← Http.Session.Session.openStreamWith pureSession request
+                    (kind := .awaitOnly) (options := options) with
+                | .ok _ =>
+                    fail failures
+                      "owner guard: open under unbound observation unexpectedly succeeded"
+                | .error failure =>
+                    checkEq failures "owner guard: open under unbound observation refuses unboundContext"
+                      (loopbackPolicyRefusal .unboundContext) failure
+                laneRef.set (some tokenA)
+                match ← Http.Session.Session.openStreamWith pureSession request
+                    (kind := .awaitOnly) (options := options) with
+                | .error failure => do
+                    fail failures
+                      s!"owner guard: matching open refused: {repr failure}"
+                    let _ ← TransportLeanin.H2.Outbound.Session.close outboundSession
+                | .ok stream => do
+                    match ← stream.next? with
+                    | .ok none => pure ()
+                    | .ok (some event) =>
+                        fail failures
+                          s!"owner guard: matching awaitOnly next? expected .ok none, got {describeEvent? (some event)}"
+                    | .error failure =>
+                        fail failures
+                          s!"owner guard: matching awaitOnly next? refused: {repr failure}"
+                    match ← stream.streamId? with
+                    | .ok _ => pure ()
+                    | .error failure =>
+                        fail failures
+                          s!"owner guard: matching streamId? refused: {repr failure}"
+                    checkLoopbackPolicyOkUnit failures
+                      "owner guard: matching awaitOnly complete returns .ok ()"
+                      (← stream.complete)
+                    checkLoopbackResponse failures
+                      "owner guard: matching await returns 200/ok version major 2"
+                      (← stream.await) 200 (utf8 "ok")
+                    checkLoopbackPolicyOkUnit failures
+                      "owner guard: matching cancel returns .ok ()"
+                      (← stream.cancel)
+                    checkLoopbackPolicyOkUnit failures
+                      "owner guard: matching deadline returns .ok ()"
+                      (← stream.deadline)
+                    laneRef.set (some tokenB)
+                    checkLoopbackPolicyFailureResult failures
+                      "owner guard: wrongWorker streamId? refuses"
+                      (← stream.streamId?) (loopbackPolicyRefusal .wrongWorker)
+                    checkLoopbackPolicyFailureResult failures
+                      "owner guard: wrongWorker next? refuses"
+                      (← stream.next?) (loopbackPolicyRefusal .wrongWorker)
+                    checkLoopbackPolicyFailureResult failures
+                      "owner guard: wrongWorker await refuses"
+                      (← stream.await) (loopbackPolicyRefusal .wrongWorker)
+                    checkLoopbackPolicyFailureResult failures
+                      "owner guard: wrongWorker complete refuses"
+                      (← stream.complete) (loopbackPolicyRefusal .wrongWorker)
+                    checkLoopbackPolicyFailureResult failures
+                      "owner guard: wrongWorker cancel refuses"
+                      (← stream.cancel) (loopbackPolicyRefusal .wrongWorker)
+                    checkLoopbackPolicyFailureResult failures
+                      "owner guard: wrongWorker deadline refuses"
+                      (← stream.deadline) (loopbackPolicyRefusal .wrongWorker)
+                    laneRef.set (none : Option Http.Session.OwnerToken)
+                    checkLoopbackPolicyFailureResult failures
+                      "owner guard: unboundContext streamId? refuses"
+                      (← stream.streamId?) (loopbackPolicyRefusal .unboundContext)
+                    checkLoopbackPolicyFailureResult failures
+                      "owner guard: unboundContext next? refuses"
+                      (← stream.next?) (loopbackPolicyRefusal .unboundContext)
+                    checkLoopbackPolicyFailureResult failures
+                      "owner guard: unboundContext await refuses"
+                      (← stream.await) (loopbackPolicyRefusal .unboundContext)
+                    checkLoopbackPolicyFailureResult failures
+                      "owner guard: unboundContext complete refuses"
+                      (← stream.complete) (loopbackPolicyRefusal .unboundContext)
+                    checkLoopbackPolicyFailureResult failures
+                      "owner guard: unboundContext cancel refuses"
+                      (← stream.cancel) (loopbackPolicyRefusal .unboundContext)
+                    checkLoopbackPolicyFailureResult failures
+                      "owner guard: unboundContext deadline refuses"
+                      (← stream.deadline) (loopbackPolicyRefusal .unboundContext)
+                    laneRef.set (some tokenB)
+                    match ← Http.Session.Session.openStreamWith pureSession request
+                        (kind := .awaitOnly) (options := options) with
+                    | .ok _ =>
+                        fail failures
+                          "owner guard: new open under tokenB unexpectedly succeeded"
+                    | .error failure =>
+                        checkEq failures
+                          "owner guard: new open under tokenB refuses wrongWorker before a further request"
+                          (loopbackPolicyRefusal .wrongWorker) failure
+                    match ← TransportLeanin.H2.Outbound.Session.close outboundSession with
+                    | none =>
+                        let code ← peer.waitExit
+                        checkEq failures
+                          "owner guard: loopback peer exits 0 after serving exactly its single matching request"
+                          0 code
+                    | some error =>
+                        fail failures
+                          s!"owner guard: Outbound.Session.close expected none, got some {repr error}"
+        LeanIn.Runtime.withCarrierLoop fun lp => do
+          withLoopbackPeer executable "mux-single" failures fun peer => do
+            let laneRef ← IO.mkRef (none : Option Http.Session.OwnerToken)
+            let lane : Http.Session.OwnerLane := { current? := laneRef.get }
+            let config := loopbackPureConfig (lane? := some lane)
+            match ← connectLoopbackSession executor lp failures rowLabel peer.port with
+            | none => pure ()
+            | some outboundSession => do
+                let pureSession : Http.Session.Session TransportLeanin.Error :=
+                  { config := config
+                    transport := TransportLeanin.H2.Outbound.sessionTransport outboundSession }
+                let request := loopbackRequest peer.port "/restored"
+                laneRef.set (some tokenB)
+                match ← Http.Session.Session.openStreamWith pureSession request
+                    (kind := .awaitOnly) (options := options) with
+                | .ok _ =>
+                    fail failures
+                      "owner guard: restored-stream control open under tokenB unexpectedly succeeded"
+                | .error failure =>
+                    checkEq failures
+                      "owner guard: restored-stream control open under tokenB refuses wrongWorker"
+                      (loopbackPolicyRefusal .wrongWorker) failure
+                laneRef.set (some tokenA)
+                match ← Http.Session.Session.openStreamWith pureSession request
+                    (kind := .awaitOnly) (options := options) with
+                | .error failure => do
+                    fail failures
+                      s!"owner guard: restored tokenA fresh stream open refused: {repr failure}"
+                    let _ ← TransportLeanin.H2.Outbound.Session.close outboundSession
+                | .ok stream => do
+                    checkLoopbackResponse failures
+                      "owner guard: restored tokenA on a fresh stream allows its own response"
+                      (← stream.await) 200 (utf8 "ok")
+                    match ← TransportLeanin.H2.Outbound.Session.close outboundSession with
+                    | none =>
+                        let code ← peer.waitExit
+                        checkEq failures
+                          "owner guard: confirmed live control peer exits 0 after serving exactly its single request"
+                          0 code
+                    | some error =>
+                        fail failures
+                          s!"owner guard: live control close expected none, got some {repr error}"
+      catch error => fail failures s!"the scenario threw: {error}"
+  failures.get
+
+/-! ## Row `csp-h2pool-owner-lane` -/
+
+def h2PoolOwnerLaneRow (executor : LoopbackExecutor) : IO (Array String) := do
+  let failures ← IO.mkRef (#[] : Array String)
+  try
+    LeanIn.Runtime.withCarrierLoop fun lp => do
+      let instanceId := LeanIn.Sched.Executor.ownerInstanceId executor
+      let ownerToken := Http.Session.OwnerToken.ofWorker instanceId 0
+      checkEq failures
+        "h2pool owner-lane: currentOwnerLane? on the owner thread returns the owner token"
+        (some ownerToken) (← TransportLeanin.H2.currentOwnerLane? executor lp)
+      let observedLane := TransportLeanin.H2.ownerLane executor lp
+      checkEq failures
+        "h2pool owner-lane: ownerLane.current? on the owner thread returns the owner token"
+        (some ownerToken) (← observedLane.current?)
+      let foreignTask ← IO.asTask (do
+          let fromHelper ← TransportLeanin.H2.currentOwnerLane? executor lp
+          let fromLane ← (TransportLeanin.H2.ownerLane executor lp).current?
+          pure (fromHelper, fromLane)) _root_.Task.Priority.dedicated
+      match ← IO.wait foreignTask with
+      | .error error =>
+          fail failures s!"h2pool owner-lane: foreign OS task threw: {error}"
+      | .ok (foreignHelper, foreignLane) => do
+          checkEq failures
+            "h2pool owner-lane: currentOwnerLane? on a foreign OS task returns none"
+            (none : Option Http.Session.OwnerToken) foreignHelper
+          checkEq failures
+            "h2pool owner-lane: ownerLane.current? on a foreign OS task returns none"
+            (none : Option Http.Session.OwnerToken) foreignLane
+      let hooks ← LeanIn.Runtime.Hooks.new
+      let hc ← LeanIn.Runtime.HarnessClock.new
+      let clock :=
+        LeanIn.Runtime.HarnessClock.clockWithWake hc (LeanIn.Runtime.sharedPush executor)
+      let controls ← TransportLeanin.Controls.withoutStop hooks clock
+      let h2Config : TransportLeanin.Config := { clientKind := .pinned }
+      let pool ← TransportLeanin.H2.h2Pool
+        ({ maxIdlePerOrigin := 0 } : Http.Session.Pool.Config TransportLeanin.Error)
+        h2Config executor lp (pure controls)
+      match pool.config.ownerLane? with
+      | none =>
+          fail failures
+            "h2pool owner-lane: h2Pool did not inject an ownerLane? observation when absent"
+      | some injected => do
+          checkEq failures
+            "h2pool owner-lane: injected pool observation returns the owner-thread token"
+            (some ownerToken) (← injected.current?)
+          let foreignInjected ← IO.asTask injected.current? _root_.Task.Priority.dedicated
+          match ← IO.wait foreignInjected with
+          | .error error =>
+              fail failures s!"h2pool owner-lane: foreign injected observation threw: {error}"
+          | .ok observed =>
+              checkEq failures
+                "h2pool owner-lane: injected pool observation returns none off the loop"
+                (none : Option Http.Session.OwnerToken) observed
+      let customToken := Http.Session.OwnerToken.ofWorker (instanceId + 1) 5
+      let customLane : Http.Session.OwnerLane := { current? := pure (some customToken) }
+      let customPool ← TransportLeanin.H2.h2Pool
+        ({ maxIdlePerOrigin := 0, ownerLane? := some customLane } :
+          Http.Session.Pool.Config TransportLeanin.Error)
+        h2Config executor lp (pure controls)
+      match customPool.config.ownerLane? with
+      | none =>
+          fail failures
+            "h2pool owner-lane: h2Pool dropped an explicit custom ownerLane?"
+      | some preserved => do
+          checkEq failures
+            "h2pool owner-lane: explicit custom OwnerLane is preserved unchanged"
+            (some customToken) (← preserved.current?)
+  catch error => fail failures s!"the scenario threw: {error}"
+  failures.get
+
 /-! ## Report and entry point -/
 
-def run : IO UInt32 := do
+def run (args : List String) : IO UInt32 := do
+  let duplexPeer? :=
+    match args with
+    | duplex :: _ => some duplex
+    | [] => none
+  let profilePeer? :=
+    match args with
+    | _ :: profile :: _ => some profile
+    | _ => none
+  let h2Peer? :=
+    match args with
+    | _ :: _ :: h2Peer :: _ => some h2Peer
+    | _ => none
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let rows : Array (String × IO (Array String)) := #[
     ("csp-unified-await-policy", awaitPolicyRow),
     ("csp-unified-duplex-policy", duplexPolicyRow),
@@ -2989,7 +3793,14 @@ def run : IO UInt32 := do
     ("csp-pool-owner-handle-refusal", poolOwnerHandleRefusalRow),
     ("csp-pool-idle-eviction-no-reconnect", poolIdleEvictionNoReconnectRow),
     ("csp-pool-goaway-vs-loss", poolGoawayVsLossRow),
-    ("csp-pool-duplex-and-unsupported-kind", poolDuplexAndUnsupportedKindRow)]
+    ("csp-pool-duplex-and-unsupported-kind", poolDuplexAndUnsupportedKindRow),
+    ("csp-loopback-duplex-unified-policy",
+      loopbackDuplexUnifiedPolicyRow executor duplexPeer?),
+    ("csp-loopback-subscription-unified-policy",
+      loopbackSubscriptionUnifiedPolicyRow executor profilePeer?),
+    ("csp-loopback-owner-guard",
+      loopbackOwnerGuardRow executor h2Peer?),
+    ("csp-h2pool-owner-lane", h2PoolOwnerLaneRow executor)]
   let mut ok := true
   for (id, row) in rows do
     let failures ← row
@@ -2998,8 +3809,9 @@ def run : IO UInt32 := do
     else
       IO.println s!"FAIL {id}: {String.intercalate "; " failures.toList}"
       ok := false
+  LeanIn.Runtime.Io.stop
   pure (if ok then (0 : UInt32) else 1)
 
 end ClientStreamPolicyContract
 
-def main : IO UInt32 := ClientStreamPolicyContract.run
+def main (args : List String) : IO UInt32 := ClientStreamPolicyContract.run args

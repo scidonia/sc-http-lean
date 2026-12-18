@@ -233,6 +233,7 @@
 -/
 import Http.H2
 import Http.Policy.Redirect
+import Http.Session
 import Http.Value
 import LeanIn.Async
 import LeanIn.Runtime.Basic
@@ -2182,6 +2183,110 @@ def close (session : Session) : IO (Option Error) :=
 
 end Session
 
+/-! ## Pure unified stream adapter -/
+
+/-- Map one outbound stream failure onto the pure session policy's failure vocabulary. A
+connection loss becomes `TransportLeanin.Error.receiveFailed` carrying the loss detail; a local
+refusal keeps its detail as `StreamFailure.adapterFailure`. -/
+private def policyFailureOfStreamFailure :
+    StreamFailure → Http.Session.StreamPolicyFailure Error
+  | .transport error => .stream (.transport error)
+  | .connectionLost detail => .stream (.transport (.receiveFailed detail))
+  | .cancelled => .stream .cancelled
+  | .deadline => .stream .deadline
+  | .refused detail => .stream (.adapterFailure detail)
+
+/-- Map an `Except StreamFailure` result onto the unified policy failure channel. -/
+private def mapStreamOutcome {α : Type} (outcome : Except StreamFailure α) :
+    Except (Http.Session.StreamPolicyFailure Error) α :=
+  match outcome with
+  | .ok value => .ok value
+  | .error failure => .error (policyFailureOfStreamFailure failure)
+
+/-- Present one outbound await-only stream handle through the pure raw stream interface.
+`streamId?` stays `none`, because Outbound's opaque handle exposes no wire stream id and no
+`streamTrace` attempt event is fabricated; `unprocessed?` stays `false` because Outbound keeps no
+replay point. -/
+private def rawStreamOfHandle (handle : StreamHandle) : Http.Session.RawStream Error :=
+  { streamId? := pure (.ok none)
+    await := do pure (mapStreamOutcome (← StreamHandle.await handle))
+    cancel := do pure (mapStreamOutcome (← StreamHandle.cancel handle))
+    deadline := do pure (mapStreamOutcome (← StreamHandle.deadline handle))
+    unprocessed? := fun _ => false }
+
+/-- Present one outbound duplex handle through the pure raw stream interface: `next?` pulls the
+duplex queue's response pieces as `.piece` events, `await` returns the assembled authoritative
+response, and `cancel`/`deadline` ride the embedded stream handle. -/
+private def rawStreamOfDuplex (handle : DuplexHandle) : Http.Session.RawStream Error :=
+  let streamImpl := DuplexHandle.toImpl handle
+  { streamId? := pure (.ok none)
+    await := do pure (mapStreamOutcome (← DuplexHandle.await handle))
+    next? := some (do
+      match ← DuplexHandle.read? handle with
+      | none => pure (.ok none)
+      | some piece => pure (.ok (some (.piece piece))))
+    cancel := do pure (mapStreamOutcome (← StreamHandle.cancel streamImpl.stream))
+    deadline := do pure (mapStreamOutcome (← StreamHandle.deadline streamImpl.stream))
+    unprocessed? := fun _ => false }
+
+/-- Pull the next DATA payload from a subscription's delivery queue as `.message`, skipping any
+trailer piece and ending when the queue ends. -/
+private partial def readSubscriptionMessage (queue : DuplexQueue) :
+    IO (Option Http.Session.StreamEvent) := do
+  match ← DuplexQueue.read? queue with
+  | none => pure none
+  | some (.trailers _) => readSubscriptionMessage queue
+  | some (.data payload) => pure (some (.message payload))
+
+/-- Present one outbound subscription stream through the pure raw stream interface: `next?` emits
+each DATA payload as `.message` in wire order and `complete?` delegates the existing orderly
+client-side subscription close. -/
+private def rawStreamOfSubscription (handle : StreamHandle) (queue : DuplexQueue) :
+    Http.Session.RawStream Error :=
+  let streamImpl := StreamHandle.toImpl handle
+  let subscription := SubscriptionHandle.ofImpl
+    { stream := handle, core := streamImpl.core, handleId := streamImpl.handleId }
+  { streamId? := pure (.ok none)
+    await := do pure (mapStreamOutcome (← SubscriptionHandle.await subscription))
+    next? := some (do
+      match ← readSubscriptionMessage queue with
+      | none => pure (.ok none)
+      | some event => pure (.ok (some event)))
+    complete? := some (do
+      pure (mapStreamOutcome (← SubscriptionHandle.complete subscription)))
+    cancel := do pure (mapStreamOutcome (← SubscriptionHandle.cancel subscription))
+    deadline := do pure (mapStreamOutcome (← SubscriptionHandle.deadline subscription))
+    unprocessed? := fun _ => false }
+
+/-- Expose one connected outbound dispatcher session through the pure unified stream interface.
+`openStreamPolicy?` serves `.awaitOnly` via `Session.openStream`, `.duplex` via
+`Session.openStreamDuplex` (with `next?` mapping DuplexQueue response pieces to `.piece` events),
+and `.subscription` through the same incremental queue (with `next?` mapping DATA payloads to
+`.message` events and `complete?` forwarding the orderly client-side subscription close). The
+whole-response `send` routes refuse this streams-only adapter. Existing Outbound session methods
+and outcomes are unchanged. -/
+def sessionTransport (session : Session) : Http.Session.Transport Error where
+  send := fun _ => pure (.error (.invalidUrl
+    "the outbound HTTP/2 session transport serves multiplexed streams only; the whole-response send route is refused"))
+  openStreamPolicy? := some fun request kind => do
+    match kind with
+    | .awaitOnly =>
+        match ← Session.openStream session request with
+        | .ok handle => pure (.ok (rawStreamOfHandle handle))
+        | .error failure => pure (.error (policyFailureOfStreamFailure failure))
+    | .duplex =>
+        match ← Session.openStreamDuplex session request with
+        | .ok handle => pure (.ok (rawStreamOfDuplex handle))
+        | .error failure => pure (.error (policyFailureOfStreamFailure failure))
+    | .subscription =>
+        match ← Session.openStreamInternal session request true with
+        | .error failure => pure (.error (policyFailureOfStreamFailure failure))
+        | .ok (handle, queue?) =>
+            match queue? with
+            | some queue => pure (.ok (rawStreamOfSubscription handle queue))
+            | none => throw (IO.userError
+                "TransportLeanin.H2.Outbound: openSubscription built no delivery queue")
+
 /-! ## Connect -/
 
 /-- Reduce the configured connect timeout to the remaining absolute deadline, refusing before the
@@ -2399,132 +2504,11 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
 
 /-! ## Redirect resolution and route -/
 
-/-- Whether `c` is an ASCII letter. -/
-private def isAsciiLetter (c : Char) : Bool :=
-  let n := c.toNat
-  (65 ≤ n && n ≤ 90) || (97 ≤ n && n ≤ 122)
-
-/-- Whether `c` is an ASCII decimal digit. -/
-private def isAsciiDigit (c : Char) : Bool :=
-  let n := c.toNat
-  48 ≤ n && n ≤ 57
-
-/-- A character RFC 3986 §3.1 allows after the first scheme character. -/
-private def isSchemeChar (c : Char) : Bool :=
-  isAsciiLetter c || isAsciiDigit c || c == '+' || c == '-' || c == '.'
-
-/-- Whether `text` is an RFC 3986 scheme: an ASCII letter followed by letters, digits, `+`, `-`
-or `.`. -/
-private def isScheme (text : String) : Bool :=
-  match text.toList with
-  | [] => false
-  | c :: rest => isAsciiLetter c && rest.all isSchemeChar
-
-/-- The scheme a reference begins with, if it begins with one. A reference that carries no `:`
-is not absolute, and the text before the first `:` is what the scheme grammar judges, so `./a`
-does not become a scheme. -/
-private def schemePrefix? (reference : String) : Option String :=
-  match reference.splitOn ":" with
-  | scheme :: _ :: _ => if isScheme scheme then some scheme else none
-  | _ => none
-
-/-- The reference without its fragment: the first `#` and everything after it are dropped. Only
-the literal delimiter is removed, so `%23` stays in the path or query as the encoded octet it
-is. -/
-private def dropFragment (reference : String) : String :=
-  (reference.splitOn "#").headD ""
-
-/-- Split a reference into its path and its query. The query is `some` exactly when the
-reference carries a `?`; a `?` with nothing after it is the present-but-empty query, kept as
-`some ""` so it re-renders as that `?` instead of disappearing. -/
-private def splitPathQuery (reference : String) : String × Option String :=
-  match reference.splitOn "?" with
-  | path :: rest =>
-    match rest with
-    | [] => (path, none)
-    | _ => (path, some (String.intercalate "?" rest))
-  | [] => (reference, none)
-
-/-- The directory a relative reference merges onto: the base path without its last segment, plus
-the `/` that separates the two. -/
-private def baseDirectory (path : String) : String :=
-  String.intercalate "/" ((path.splitOn "/").dropLast) ++ "/"
-
-/-- Remove the last segment from the dot-segment output buffer, with its preceding `/`. -/
-private def withoutLastSegment (output : String) : String :=
-  String.intercalate "/" ((output.splitOn "/").dropLast)
-
-/-- Move the first path segment of `input` — including its leading `/`, if any — out of it. -/
-private def takeSegment (input : String) : String × String :=
-  let leading := input.startsWith "/"
-  let rest := if leading then (input.drop 1).toString else input
-  let lead := if leading then "/" else ""
-  match rest.splitOn "/" with
-  | [] => (lead, "")
-  | segment :: more =>
-    (lead ++ segment,
-      match more with
-      | [] => ""
-      | _ => "/" ++ String.intercalate "/" more)
-
-/-- RFC 3986 §5.2.4 dot-segment removal. Only the three literal segments `.`, `..` and the empty
-segment produced by a repeated `/` are interpreted; a percent escape such as `%2E` is not decoded
-and repeated slashes are not collapsed. The fuel is the input length, which every step reduces,
-so the recursion is bounded without a well-founded measure. -/
-private def removeDotSegments (path : String) : String :=
-  let rec go (input output : String) (fuel : Nat) : String :=
-    match fuel with
-    | 0 => output ++ input
-    | fuel + 1 =>
-      if input.isEmpty then output
-      else if input.startsWith "../" then go (input.drop 3).toString output fuel
-      else if input.startsWith "./" then go (input.drop 2).toString output fuel
-      else if input.startsWith "/./" then go ("/" ++ (input.drop 3).toString) output fuel
-      else if input == "/." then go "/" output fuel
-      else if input.startsWith "/../" then
-        go ("/" ++ (input.drop 4).toString) (withoutLastSegment output) fuel
-      else if input == "/.." then go "/" (withoutLastSegment output) fuel
-      else if input == "." || input == ".." then go "" output fuel
-      else
-        let (segment, rest) := takeSegment input
-        go rest (output ++ segment) fuel
-  go path "" (path.length + 2)
-
-/-- Resolve the `Location` of a followable redirect response against `base`, the URL of the
-request that produced the response, following RFC 3986 §5.2 for the reference forms a `Url` can
-carry. The local rule is the shared session's: the fragment is removed first, an absolute
-reference with a valid scheme parses as itself, a `//authority` reference keeps only the base
-scheme, an empty path keeps the base path and possibly the base query, a query-only reference
-keeps the base path and replaces the query, and a nonempty path is root-relative or merged onto
-the base directory, with dot-segments removed from either nonempty path without
-percent-decoding. A reference the `Url` parser refuses resolves to `none`. -/
+/-- Resolve the `Location` of a followable redirect response against `base` through the shared
+`Http.Session.resolveLocation?` rule, so the outbound route and the pure session policy agree on
+every redirect destination. -/
 private def resolveLocation (base : Url) (location : String) : Option Url :=
-  let reference := dropFragment location
-  match schemePrefix? reference with
-  | some _ =>
-    match Url.parse? reference with
-    | some parsed => some { parsed with path := removeDotSegments parsed.path }
-    | none => none
-  | none =>
-    if reference.startsWith "//" then
-      match Url.parse? (base.scheme ++ ":" ++ reference) with
-      | some parsed => some { parsed with path := removeDotSegments parsed.path }
-      | none => none
-    else
-      let (rawPath, rawQuery) := splitPathQuery reference
-      if rawPath.isEmpty then
-        match rawQuery with
-        | some query => some { base with query := Query.raw query }
-        | none => some base
-      else
-        let merged :=
-          if rawPath.startsWith "/" then rawPath
-          else baseDirectory base.path ++ rawPath
-        let query :=
-          match rawQuery with
-          | some text => Query.raw text
-          | none => Query.empty
-        some { base with path := removeDotSegments merged, query }
+  Http.Session.resolveLocation? base location
 
 /-- Wrap one caller body source so its pulls record whether any pull delivered body octets. The
 wrapper preserves the source's declared length and opens a fresh observed cursor each time, and

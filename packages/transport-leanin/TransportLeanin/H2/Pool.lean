@@ -91,6 +91,9 @@ import Http.Session.Pool
 import Http.Session.Transport
 import Http.Value
 import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Io
+import LeanIn.Sched.Executor
+import LeanIn.Sched.LaneProvenance
 import TransportLeanin.Config
 import TransportLeanin.Error
 import TransportLeanin.H2.Carrier
@@ -172,17 +175,53 @@ def h2Carrier {cap : Nat} (config : Config)
   close := fun connection => connection.close
   multiplex? := some h2Multiplex
 
+/-- Observe the caller's owner worker at use time for `executor`/`lp`. At pinned LeanIn v0.23
+there is no `Async.currentOwnerLane?` (leanin#249): on a driven lane this reads the public
+`LeanIn.Sched.LaneProvenance.currentLane?` pair and pairs `Executor.ownerInstanceId executor` with
+the normalized worker index; on `lp`'s owning thread inside `withCarrierLoop` it reads the public
+`lp.ownerTid?`/`Runtime.Io.ownsCarrierLoop` and names worker 0 of that executor, matching the
+route's owner-lane homing. It never uses `Ctx.worker?` (scheduling metadata, not identity). -/
+def currentOwnerLane? {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) : IO (Option Http.Session.OwnerToken) := do
+  let tid := (← IO.getTID).toNat
+  let instanceId := LeanIn.Sched.Executor.ownerInstanceId executor
+  let isCarrierOwner : IO Bool := do
+    match ← lp.ownerTid? with
+    | some owner => pure (owner == tid && (← LeanIn.Runtime.Io.ownsCarrierLoop))
+    | none => pure false
+  if ← isCarrierOwner then
+    pure (some (Http.Session.OwnerToken.ofWorker instanceId 0))
+  else
+    match ← LeanIn.Sched.LaneProvenance.currentLane? with
+    | some (laneInstance, index) =>
+        if laneInstance == instanceId then
+          pure (some (Http.Session.OwnerToken.ofWorker instanceId index))
+        else
+          pure none
+    | none => pure none
+
+/-- The `Http.Session.OwnerLane` observation built from `currentOwnerLane?`. -/
+def ownerLane {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
+    (lp : LeanIn.Runtime.Io.CarrierLoop) : Http.Session.OwnerLane :=
+  { current? := currentOwnerLane? executor lp }
+
 /-- The pinned H2 pool as an `Http.Session.Pool.Pool`. The pool keeps one multiplexed connection
 per canonical origin through its mux generations and supplies `openStream?` through
 `Http.Session.Pool.toTransport` / `Http.Session.Session.openStream`; its buffered routes have no
 exchange implementation on this carrier (`exchange` refuses). The caller supplies the carrier loop
 it owns and the executor whose worker drives it, and must drive every operation from the loop's
-owner thread inside the same `Runtime.withCarrierLoop` continuation. -/
+owner thread inside the same `Runtime.withCarrierLoop` continuation. When the caller supplies no
+`ownerLane?` observation, the pool receives `some (ownerLane executor lp)`, so its default
+`perOwner` partitioning keys connections by the real worker identity. -/
 def h2Pool {cap : Nat} (poolConfig : Http.Session.Pool.Config Error) (config : Config)
     (executor : LeanIn.Runtime.Executor cap)
     (lp : LeanIn.Runtime.Io.CarrierLoop)
     (controls : IO Controls) :
     IO (Http.Session.Pool Connection Error) :=
+  let poolConfig :=
+    match poolConfig.ownerLane? with
+    | some _ => poolConfig
+    | none => { poolConfig with ownerLane? := some (ownerLane executor lp) }
   Http.Session.Pool.new poolConfig (h2Carrier config executor lp controls)
 
 end TransportLeanin.H2
