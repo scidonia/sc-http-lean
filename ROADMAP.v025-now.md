@@ -86,6 +86,9 @@ implements those decisions.
 - F3A owns `tests/client/` for its pure client-core contract
  `tests/client/ClientCoreContract.lean` in addition to the core client modules and shared
  README/AGENTS docs; the test path was granted during the item before completion.
+- F4 owns `tests/client/` for its signer contract alongside `Http/Client/Signer.lean`,
+ `Http/Session.lean` and the shared README/AGENTS docs; the test path was granted
+ proactively before dispatch after F3A landed the area.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
  (#150); the final verification item (#151) records the measured rows and updates the
  performance record after all code items land.
