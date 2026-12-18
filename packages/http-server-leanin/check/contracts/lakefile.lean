@@ -91,3 +91,8 @@ lean_exe «http-server-leanin-h2-pinned-recv-contract» where
   root := `H2PinnedRecvContract
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+lean_exe «http-server-leanin-mailbox-lanehandoff-contract» where
+  root := `MailboxLaneHandoffContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

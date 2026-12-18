@@ -2,18 +2,21 @@
   The dispatch surface: the bounded worker mailbox pool and the request interface the
   dispatched serving route delivers.
 
-  A mailbox pool is a fixed set of bounded channels, one per worker drain loop. An offer is a
-  non-blocking send that rotates across the channels: it returns `admitted` when a channel takes
-  the job and `withheld` when every channel is full, in which case the job enters a withheld
-  queue and no channel slot is consumed. A drain loop waits on its own channel, runs a received
-  job to completion, then re-offers the withheld queue from the front until an offer is withheld
-  again. Every withheld job therefore runs once a drain frees room, and the queue preserves the
-  order in which offers found no room.
+  A mailbox pool is a fixed set of bounded mailboxes backed by
+  `LeanIn.Runtime.LaneHandoff.Mpsc`, one per worker drain loop. Each mailbox owns a data ring of
+  the pool's capacity and a `SharedWake` on a fixed worker of the executor, whose registration's
+  strict target wakes that worker's drain loop. An offer is a non-blocking `tryOffer` that
+  rotates across the mailboxes: it returns `admitted` when a mailbox takes the job and `withheld`
+  when every mailbox is full, in which case the job enters a withheld queue and no mailbox slot
+  is consumed. A drain loop awaits owner work on its own queue, takes one job at a time, runs it
+  to completion, settles its in-flight count, then re-offers the withheld queue from the front
+  until an offer is withheld again. Every withheld job therefore runs once a drain frees room,
+  and the queue preserves the order in which offers found no room.
 
   The pool is generic over the job type: an HTTP/1.1 request's handler job and an HTTP/2
-  stream's work item are both offerable without reshaping this module. It uses the channel's
-  own `trySend` and `recv`, the runtime executor for the drain loops, and the runtime's shared
-  push route for receiver wakes.
+  stream's work item are both offerable without reshaping this module. The executor runs each
+  drain loop on the worker its mailbox's wake registration targets, and shutdown seals the data
+  rings so each loop drains accepted jobs and observes the seal at its owner await.
 
   A dispatched request carries its parsed head, the body in the form the selected dispatch
   supplies, and the serving lane's identity read from the accepted connection. Inline dispatch
@@ -24,9 +27,10 @@
 import Http.H1
 import Http.Server
 import LeanIn.Runtime.Basic
+import LeanIn.Runtime.LaneHandoff.Mpsc
 import LeanIn.Runtime.Net
+import LeanIn.Sched.Executor
 import LeanIn.Task.Error
-import LeanIn.Task.Sync
 
 namespace HttpServerLeanin
 
@@ -97,7 +101,7 @@ inductive CloseOutcome where
   | stepFailed (step : TeardownStep) (error : IO.Error)
 
 /-- What one mailbox shutdown reported: the number of drain loops observed exited and the number
-of withheld jobs re-offered into a channel and drained. -/
+of withheld jobs re-offered into a mailbox queue and drained. -/
 structure MailboxCloseReport where
   loopsStopped : Nat
   withheldDrained : Nat
@@ -195,7 +199,7 @@ private def WithheldQueue.pop? {Job : Type} (q : WithheldQueue Job) :
       | job :: rest => some (job, { q with front := rest, back := [] })
 
 /-- A read-only observation of one mailbox's counts. `admitted` is the number of jobs placed
-into a channel, `withheld` the number currently in the withheld register, `running` the number
+into a mailbox queue, `withheld` the number currently in the withheld FIFO, `running` the number
 of jobs currently executing in a drain loop, and `completed` the number of jobs that finished,
 including jobs skipped as already terminal. -/
 structure MailboxCounts where
@@ -208,35 +212,59 @@ structure MailboxCounts where
 private def mailboxShutDownMessage : String :=
   "HttpServerLeanin.Dispatch.Mailbox.offer: the mailbox has been shut down"
 
+/-- The private implementation of one bounded worker mailbox pool: its Mpsc queues, their wake
+registrations, the pool bookkeeping, and the retained drain-loop handles. -/
+private structure MailboxImpl (Job : Type) where
+  queues : Array LeanIn.Runtime.LaneHandoff.Mpsc
+  registrations : Array LeanIn.Runtime.WakeRegistration
+  lock : Std.BaseMutex
+  cv : Std.Condvar
+  withheld : IO.Ref (WithheldQueue Job)
+  rotation : IO.Ref Nat
+  closed : IO.Ref Bool
+  shutdownClaimed : IO.Ref Bool
+  admitted : IO.Ref Nat
+  running : IO.Ref Nat
+  completed : IO.Ref Nat
+  loopsExited : IO.Ref Nat
+  withheldDrained : IO.Ref Nat
+  shutdownReport? : IO.Ref (Option MailboxCloseReport)
+  loopHandles : IO.Ref (Array (LeanIn.Task.Task Unit))
+
+/-- The private parameterised wrapper through which `Mailbox` is exposed opaquely. -/
+private structure MailboxSpec where
+  ty : Type → Type
+  ofImpl : {Job : Type} → MailboxImpl Job → ty Job
+  toImpl : {Job : Type} → ty Job → MailboxImpl Job
+
+private def mailboxSpecImpl : MailboxSpec where
+  ty := MailboxImpl
+  ofImpl := fun {Job : Type} (impl : MailboxImpl Job) => impl
+  toImpl := fun {Job : Type} (impl : MailboxImpl Job) => impl
+
+private opaque mailboxSpec : MailboxSpec := mailboxSpecImpl
+
 /-- One bounded worker mailbox pool with its drain loops. Generic over the job: an HTTP/1.1
-request's handler job and an HTTP/2 stream's work item are both offerable. Offers use the
-channel's non-blocking `trySend` (a full mailbox reports `full` and nothing is enqueued); each
-drain loop pops a job, runs it to completion, then re-offers the withheld register until an
-offer is withheld again. The mailbox retains its drain-loop handles and tracks their exits,
-admissions and completions for `counts`/`waitFor` and `shutdown`. -/
-structure Mailbox (Job : Type) where
-  private mk ::
-  private channels : Array (LeanIn.Task.Sync.Channel Job)
-  private push : LeanIn.Task.Item → BaseIO Unit
-  private lock : Std.BaseMutex
-  private cv : Std.Condvar
-  private withheld : IO.Ref (WithheldQueue Job)
-  private rotation : IO.Ref Nat
-  private closed : IO.Ref Bool
-  private shutdownClaimed : IO.Ref Bool
-  private admitted : IO.Ref Nat
-  private running : IO.Ref Nat
-  private completed : IO.Ref Nat
-  private loopsExited : IO.Ref Nat
-  private withheldDrained : IO.Ref Nat
-  private shutdownReport? : IO.Ref (Option MailboxCloseReport)
-  private loopHandles : IO.Ref (Array (LeanIn.Task.Task Unit))
+request's handler job and an HTTP/2 stream's work item are both offerable. Offers use each
+mailbox queue's non-blocking `tryOffer` (a full mailbox reports `full` and nothing is enqueued);
+each drain loop awaits owner work, takes one job at a time, runs it to completion, settles its
+in-flight count, then re-offers the withheld register until an offer is withheld again. The
+mailbox retains its drain-loop handles and tracks their exits, admissions and completions for
+`counts`/`waitFor` and `shutdown`. The type is opaque: no public constructor, field, eliminator
+or recursor reaches the queues, wake registrations, or pool bookkeeping state. -/
+def Mailbox (Job : Type) : Type := mailboxSpec.ty Job
+
+private def Mailbox.ofImpl {Job : Type} (impl : MailboxImpl Job) : Mailbox Job :=
+  mailboxSpec.ofImpl impl
+
+private def Mailbox.toImpl {Job : Type} (m : Mailbox Job) : MailboxImpl Job :=
+  mailboxSpec.toImpl m
 
 private def WithheldQueue.size {Job : Type} (q : WithheldQueue Job) : Nat :=
   q.front.length + q.back.length
 
 /-- Read the mailbox's counts. The caller holds the pool lock. -/
-private def Mailbox.readCounts {Job : Type} (m : Mailbox Job) : IO MailboxCounts := do
+private def MailboxImpl.readCounts {Job : Type} (m : MailboxImpl Job) : IO MailboxCounts := do
   let admitted ← m.admitted.get
   let running ← m.running.get
   let completed ← m.completed.get
@@ -246,34 +274,35 @@ private def Mailbox.readCounts {Job : Type} (m : Mailbox Job) : IO MailboxCounts
 
 /-- Notify the mailbox condition variable that pool state changed. The caller holds the pool
 lock. -/
-private def Mailbox.notify {Job : Type} (m : Mailbox Job) : IO Unit :=
+private def MailboxImpl.notify {Job : Type} (m : MailboxImpl Job) : IO Unit :=
   m.cv.notifyAll
 
-/-- Take the pool lock around `act`. The critical sections only read and update pool state and
-issue non-blocking channel sends; no action inside waits on mailbox room. -/
-private def Mailbox.withLock {Job : Type} {α : Type} (m : Mailbox Job) (act : IO α) : IO α := do
+/-- Take the pool lock around `act`. The critical sections read and update pool bookkeeping and
+make non-blocking queue admission attempts; no action inside waits on mailbox room. -/
+private def MailboxImpl.withLock {Job : Type} {α : Type} (m : MailboxImpl Job) (act : IO α) :
+    IO α := do
   m.lock.lock
   try
     act
   finally
     m.lock.unlock
 
-/-- Try to place `job` in a channel, starting at rotation position `start` and visiting every
-channel once. Returns the channel index that took the job, or `none` when every channel reported
-`full`. The caller holds the pool lock. -/
+/-- Try to place `job` in a mailbox queue, starting at rotation position `start` and visiting
+every mailbox once. Returns the mailbox index that took the job, or `none` when every mailbox
+reported `full`. The caller holds the pool lock. -/
 private partial def tryPlaceFrom {Job : Type}
-    (channels : Array (LeanIn.Task.Sync.Channel Job))
-    (push : LeanIn.Task.Item → BaseIO Unit) (job : Job) (start offset : Nat) :
+    (queues : Array LeanIn.Runtime.LaneHandoff.Mpsc)
+    (job : Job) (start offset : Nat) :
     IO (Option Nat) := do
-  let n := channels.size
+  let n := queues.size
   if offset < n then
     let i := (start + offset) % n
-    match channels[i]? with
-    | none => tryPlaceFrom channels push job start (offset + 1)
-    | some channel =>
-        match ← LeanIn.Task.Sync.Channel.trySend channel job push with
-        | .sent => pure (some i)
-        | .full => tryPlaceFrom channels push job start (offset + 1)
+    match queues[i]? with
+    | none => tryPlaceFrom queues job start (offset + 1)
+    | some queue =>
+        match ← LeanIn.Runtime.LaneHandoff.Mpsc.tryOffer queue job with
+        | .accepted => pure (some i)
+        | .full => tryPlaceFrom queues job start (offset + 1)
         | .closed =>
             throw (IO.userError s!"HttpServerLeanin.Dispatch.Mailbox.offer: mailbox {i} is closed; \
               the offer has no mailbox to enter")
@@ -283,9 +312,9 @@ private partial def tryPlaceFrom {Job : Type}
 /-- Re-offer withheld jobs from the front of the register until one finds no room again. The
 whole pass holds the pool lock, so a withheld job is offered before any later offer can take a
 freed slot, and a job that is not placed stays at the front for the next pass. -/
-private def reofferWithheld {Job : Type} (m : Mailbox Job) : IO Unit :=
+private def reofferWithheld {Job : Type} (m : MailboxImpl Job) : IO Unit :=
   m.withLock do
-    let n := m.channels.size
+    let n := m.queues.size
     let mut offering := true
     while offering do
       let withheld ← m.withheld.get
@@ -293,7 +322,7 @@ private def reofferWithheld {Job : Type} (m : Mailbox Job) : IO Unit :=
       | none => offering := false
       | some (job, rest) =>
           let rotation ← m.rotation.get
-          match ← tryPlaceFrom m.channels m.push job (rotation % n) 0 with
+          match ← tryPlaceFrom m.queues job (rotation % n) 0 with
           | some i =>
               m.withheld.set rest
               m.rotation.set ((i + 1) % n)
@@ -304,42 +333,78 @@ private def reofferWithheld {Job : Type} (m : Mailbox Job) : IO Unit :=
               m.notify
           | none => offering := false
 
-/-- One mailbox's drain loop: wait on its own channel, run the received job to completion, then
-re-offer the withheld register until an offer is withheld again. -/
-private partial def drainLoop {Job : Type} [MailboxJob Job] (m : Mailbox Job)
-    (channel : LeanIn.Task.Sync.Channel Job) : LeanIn.Task.Async Unit := do
-  match ← LeanIn.Task.Sync.Channel.recv channel with
-  | .value job =>
-      let _ : Unit ← LeanIn.Task.Async.ofIO (m.withLock do
-        let running ← m.running.get
-        m.running.set (running + 1)
-        m.notify)
-      let _ : Unit ← MailboxJob.run job
-      let _ : Unit ← LeanIn.Task.Async.ofIO (m.withLock do
-        let running ← m.running.get
-        m.running.set (if running > 0 then running - 1 else 0)
-        let completed ← m.completed.get
-        m.completed.set (completed + 1)
-        m.notify)
-      let _ : Unit ← LeanIn.Task.Async.ofIO (reofferWithheld m)
-      drainLoop m channel
+/-- One mailbox's drain loop: await owner work on its queue, take one job at a time, run it to
+completion, settle its in-flight count, then re-offer the withheld register until an offer is
+withheld again. A sealed and drained queue leaves at the owner await, and a destroyed queue
+leaves at the owner await or at the closed take. -/
+private partial def drainLoop {Job : Type} [MailboxJob Job] (m : MailboxImpl Job)
+    (queue : LeanIn.Runtime.LaneHandoff.Mpsc) : LeanIn.Task.Async Unit := do
+  match ← LeanIn.Runtime.LaneHandoff.Mpsc.awaitOwner queue with
   | .closed => pure ()
-  | .empty => pure ()
+  | .sealed => pure ()
+  | .work =>
+      let batch ← LeanIn.Task.Async.ofIO
+        (LeanIn.Runtime.LaneHandoff.Mpsc.takeDataBatch (α := Job) queue 1)
+      match batch with
+      | .batch items =>
+          match items with
+          | [] => drainLoop m queue
+          | job :: _ =>
+              let _ : Unit ← LeanIn.Task.Async.ofIO (m.withLock do
+                let running ← m.running.get
+                m.running.set (running + 1)
+                m.notify)
+              let _ : Unit ← MailboxJob.run job
+              let _ : Unit ← LeanIn.Task.Async.ofIO do
+                let _ ← LeanIn.Runtime.LaneHandoff.Mpsc.settleInFlight queue 1
+                pure ()
+              let _ : Unit ← LeanIn.Task.Async.ofIO (m.withLock do
+                let running ← m.running.get
+                m.running.set (if running > 0 then running - 1 else 0)
+                let completed ← m.completed.get
+                m.completed.set (completed + 1)
+                m.notify)
+              let _ : Unit ← LeanIn.Task.Async.ofIO (reofferWithheld m)
+              drainLoop m queue
+      | .empty => drainLoop m queue
+      | .closed => pure ()
 
 /-- One drain loop with its terminal exit recorded in the mailbox's exit counter. The handle
 spawned for this computation is retained by the mailbox until the mailbox drops. -/
-private partial def drainLoopEntry {Job : Type} [MailboxJob Job] (m : Mailbox Job)
-    (channel : LeanIn.Task.Sync.Channel Job) : LeanIn.Task.Async Unit := do
-  drainLoop m channel
+private partial def drainLoopEntry {Job : Type} [MailboxJob Job] (m : MailboxImpl Job)
+    (queue : LeanIn.Runtime.LaneHandoff.Mpsc) : LeanIn.Task.Async Unit := do
+  drainLoop m queue
   LeanIn.Task.Async.ofIO (m.withLock do
     let exited ← m.loopsExited.get
     m.loopsExited.set (exited + 1)
     m.notify)
 
-/-- Create a pool of `mailboxes` bounded channels of `capacity` jobs each and start one drain
-loop per channel on `executor`. A zero mailbox count or a zero capacity is refused, naming the
-value, as `Sync.Channel.new` refuses a zero capacity: a pool with no mailbox takes no offer and
-a mailbox with no room admits none. -/
+/-- Place one drain loop on `worker`'s pinned lane, so its context names that worker and its
+owner-stop settlement and owner wake route belong to the same worker its mailbox's `SharedWake`
+targets. -/
+private def spawnDrainLoop {cap : Nat} {Job : Type} [MailboxJob Job]
+    (executor : LeanIn.Runtime.Executor cap) (worker : Nat)
+    (m : MailboxImpl Job) (queue : LeanIn.Runtime.LaneHandoff.Mpsc) :
+    IO (LeanIn.Task.Task Unit) := do
+  let cell ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join Unit))
+  let cancel ← LeanIn.Task.Cancel.new
+  let handle : LeanIn.Task.Task Unit := ⟨cell, cancel⟩
+  let item := LeanIn.Task.Item.ofIndexed (some cancel)
+    (fun i => LeanIn.Runtime.fired cancel executor (drainLoopEntry m queue)
+      (fun value ctx => LeanIn.Task.settleCompleted handle ctx.resume value) i)
+  match ← LeanIn.Sched.Executor.tryPushPinnedRaw executor worker
+      (LeanIn.Task.Item.sendable item).val with
+  | .accepted => pure handle
+  | .refused =>
+      throw (IO.userError
+        s!"HttpServerLeanin.Dispatch.Mailbox.new: the executor refused to place a mailbox drain loop on worker {worker}")
+
+/-- Create a pool of `mailboxes` bounded mailboxes of `capacity` jobs each — one
+`LeanIn.Runtime.LaneHandoff.Mpsc` data ring of that capacity with an unused control ring of
+capacity one, one `LeanIn.Runtime.SharedWake` registration on the worker index `i % workerCount`,
+and one drain loop pinned to that worker per mailbox. A zero mailbox count or a zero capacity is
+refused, naming the value, as `Mpsc.new` refuses a zero capacity: a pool with no mailbox takes
+no offer and a mailbox with no room admits none. -/
 def Mailbox.new (Job : Type) {cap : Nat} [MailboxJob Job]
     (executor : LeanIn.Runtime.Executor cap) (mailboxes : Nat) (capacity : Nat) :
     IO (Mailbox Job) := do
@@ -347,9 +412,7 @@ def Mailbox.new (Job : Type) {cap : Nat} [MailboxJob Job]
     throw (IO.userError s!"HttpServerLeanin.Dispatch.Mailbox.new: mailboxes {mailboxes} leaves no mailbox to take an offer, so no job could ever run; a bounded pool needs at least one mailbox")
   if capacity == 0 then
     throw (IO.userError s!"HttpServerLeanin.Dispatch.Mailbox.new: capacity {capacity} leaves no room for a job, so no offer could ever be admitted; a rendezvous needs a different shape than a buffer")
-  let mut channels : Array (LeanIn.Task.Sync.Channel Job) := #[]
-  for _ in List.range mailboxes do
-    channels := channels.push (← LeanIn.Task.Sync.Channel.new Job capacity)
+  let workerCount := LeanIn.Sched.Executor.workerCount executor
   let withheld ← IO.mkRef ({ front := [], back := [] } : WithheldQueue Job)
   let rotation ← IO.mkRef (0 : Nat)
   let lock ← Std.BaseMutex.new
@@ -363,19 +426,55 @@ def Mailbox.new (Job : Type) {cap : Nat} [MailboxJob Job]
   let withheldDrained ← IO.mkRef (0 : Nat)
   let shutdownReport? ← IO.mkRef (none : Option MailboxCloseReport)
   let loopHandles ← IO.mkRef (#[] : Array (LeanIn.Task.Task Unit))
-  let m : Mailbox Job :=
-    { channels := channels, push := LeanIn.Runtime.sharedPush executor, lock := lock, cv := cv,
+  let queuesRef ← IO.mkRef (#[] : Array LeanIn.Runtime.LaneHandoff.Mpsc)
+  let registrationsRef ← IO.mkRef (#[] : Array LeanIn.Runtime.WakeRegistration)
+  let cleanup : IO Unit := do
+    for queue in ← queuesRef.get do
+      LeanIn.Runtime.LaneHandoff.Mpsc.destroy queue
+    for registration in ← registrationsRef.get do
+      LeanIn.Runtime.WakeRegistration.close registration
+  try
+    for i in List.range mailboxes do
+      let queue ← LeanIn.Runtime.LaneHandoff.Mpsc.new capacity 1
+      queuesRef.modify fun queues => queues.push queue
+      let worker := i % workerCount
+      let wake ← LeanIn.Runtime.SharedWake.new executor worker
+      match ← LeanIn.Runtime.SharedWake.attach wake with
+      | .attached registration =>
+          registrationsRef.modify fun registrations => registrations.push registration
+          LeanIn.Runtime.LaneHandoff.Mpsc.attachOwner queue
+            (LeanIn.Runtime.WakeRegistration.target registration)
+      | .refused reason =>
+          throw (IO.userError
+            s!"HttpServerLeanin.Dispatch.Mailbox.new: the shared wake for mailbox {i} on worker {worker} was refused: {reprStr reason}")
+  catch error =>
+    cleanup
+    throw error
+  let queues ← queuesRef.get
+  let registrations ← registrationsRef.get
+  let m : MailboxImpl Job :=
+    { queues := queues, registrations := registrations, lock := lock, cv := cv,
       withheld := withheld, rotation := rotation, closed := closed,
       shutdownClaimed := shutdownClaimed, admitted := admitted, running := running,
       completed := completed, loopsExited := loopsExited, withheldDrained := withheldDrained,
       shutdownReport? := shutdownReport?, loopHandles := loopHandles }
-  let mut handles : Array (LeanIn.Task.Task Unit) := #[]
-  for channel in channels do
-    let handle ← LeanIn.Runtime.Handle.spawn (LeanIn.Runtime.handle executor) .normal
-      (drainLoopEntry m channel)
-    handles := handles.push handle
+  let handles ←
+    try
+      let mut spawned : Array (LeanIn.Task.Task Unit) := #[]
+      for i in List.range queues.size do
+        match queues[i]? with
+        | some queue =>
+            let handle ← spawnDrainLoop executor (i % workerCount) m queue
+            spawned := spawned.push handle
+        | none =>
+            throw (IO.userError
+              "HttpServerLeanin.Dispatch.Mailbox.new: a mailbox queue disappeared during setup")
+      pure spawned
+    catch error =>
+      cleanup
+      throw error
   loopHandles.set handles
-  pure m
+  pure (Mailbox.ofImpl m)
 
 /-- One request a mailbox-dispatched handler receives: the parsed head, the serving lane's
 identity, the body the route buffered on the owner lane before offering, and the request's
@@ -408,9 +507,10 @@ structure RequestMailbox (Context : Type) where
   handler : MailboxHandler Context
   onHandlerFailure : IO.Error → IO Unit
 
-/-- Build the request mailbox over `executor`: `mailboxes` bounded channels of `capacity` jobs
-each, one drain loop per channel, and the handler and required failure callback an offered
-handler job runs with. -/
+/-- Build the request mailbox over `executor`: `mailboxes` bounded mailboxes of `capacity` jobs
+each — the opaque `Mailbox` wrapper over `LeanIn.Runtime.LaneHandoff.Mpsc` queues with one
+`LeanIn.Runtime.SharedWake` registration and drain loop per mailbox — and the handler and required
+failure callback an offered handler job runs with. -/
 def RequestMailbox.new {cap : Nat} (Context : Type)
     (executor : LeanIn.Runtime.Executor cap) (handler : MailboxHandler Context)
     (onHandlerFailure : IO.Error → IO Unit)
@@ -428,100 +528,121 @@ inductive DispatchSelection (Context : Type) where
   | mailbox (mailbox : RequestMailbox Context)
 
 /-- Offer a job without blocking: rotate across the mailboxes from the current rotation
-position and return `admitted` when a channel takes the job; if every channel reports `full`,
+position and return `admitted` when a mailbox takes the job; if every mailbox reports `full`,
 register the job at the back of the withheld queue and return `withheld`, enqueueing nothing.
 The offering caller waits for nothing here and never parks; its withheld progress stays with
 the caller until a drain frees room and re-offers the job. -/
-def Mailbox.offer {Job : Type} (m : Mailbox Job) (job : Job) : IO OfferOutcome :=
-  m.withLock do
-    if ← m.closed.get then
+def Mailbox.offer {Job : Type} (m : Mailbox Job) (job : Job) : IO OfferOutcome := do
+  let impl := Mailbox.toImpl m
+  impl.withLock do
+    if ← impl.closed.get then
       throw (IO.userError mailboxShutDownMessage)
-    let n := m.channels.size
-    let rotation ← m.rotation.get
-    match ← tryPlaceFrom m.channels m.push job (rotation % n) 0 with
+    let n := impl.queues.size
+    let rotation ← impl.rotation.get
+    match ← tryPlaceFrom impl.queues job (rotation % n) 0 with
     | some i =>
-        m.rotation.set ((i + 1) % n)
-        let admitted ← m.admitted.get
-        m.admitted.set (admitted + 1)
-        m.notify
+        impl.rotation.set ((i + 1) % n)
+        let admitted ← impl.admitted.get
+        impl.admitted.set (admitted + 1)
+        impl.notify
         pure .admitted
     | none =>
-        let withheld ← m.withheld.get
-        m.withheld.set (withheld.push job)
-        m.notify
+        let withheld ← impl.withheld.get
+        impl.withheld.set (withheld.push job)
+        impl.notify
         pure .withheld
 
 /-- Read the mailbox's current counts under its lock. -/
-def Mailbox.counts {Job : Type} (m : Mailbox Job) : IO MailboxCounts :=
-  m.withLock m.readCounts
+def Mailbox.counts {Job : Type} (m : Mailbox Job) : IO MailboxCounts := do
+  let impl := Mailbox.toImpl m
+  impl.withLock impl.readCounts
 
 /-- Wait, without reading a clock, until the mailbox's counts satisfy `predicate`, and return
 the observed counts. This is read-only observation over the mailbox's own lock and condition
 variable: it changes no offer or drain state. -/
 def Mailbox.waitFor {Job : Type} (m : Mailbox Job) (predicate : MailboxCounts → Bool) :
     IO MailboxCounts := do
-  m.lock.lock
+  let impl := Mailbox.toImpl m
+  impl.lock.lock
   try
-    let mut current ← m.readCounts
+    let mut current ← impl.readCounts
     while !predicate current do
-      m.cv.wait m.lock
-      current ← m.readCounts
+      impl.cv.wait impl.lock
+      current ← impl.readCounts
     pure current
   finally
-    m.lock.unlock
+    impl.lock.unlock
 
 /-- Shut the mailbox down without dropping any admitted or withheld job: refuse later offers
-with the named user error, let the drain loops drain every queued and re-offered withheld job,
-close every channel, and wait for every drain loop to record its exit. Concurrent or later
-shutdown calls wait for the first shutdown and return its report. -/
+with the named user error, let the drain loops re-offer and drain every queued and withheld job,
+seal every mailbox queue, wait for every drain loop to record its exit, finish and destroy the
+queues, and close their wake registrations. Concurrent or later shutdown calls wait for the
+first shutdown and return its report. -/
 def Mailbox.shutdown {Job : Type} (m : Mailbox Job) :
     IO MailboxCloseReport := do
-  let first ← m.withLock do
-    if ← m.shutdownClaimed.get then
+  let impl := Mailbox.toImpl m
+  let first ← impl.withLock do
+    if ← impl.shutdownClaimed.get then
       pure false
     else
-      m.shutdownClaimed.set true
-      m.closed.set true
-      m.notify
+      impl.shutdownClaimed.set true
+      impl.closed.set true
+      impl.notify
       pure true
   if first then
-    m.withLock do
-      while (← m.withheld.get).size > 0 do
-        m.cv.wait m.lock
-    for channel in m.channels do
-      LeanIn.Task.Sync.Channel.close channel
-    let loopsStopped ← m.withLock do
-      while (← m.loopsExited.get) < m.channels.size do
-        m.cv.wait m.lock
-      m.loopsExited.get
-    let withheldDrained ← m.withLock do m.withheldDrained.get
+    impl.withLock do
+      while (← impl.withheld.get).size > 0 do
+        impl.cv.wait impl.lock
+    for queue in impl.queues do
+      LeanIn.Runtime.LaneHandoff.Mpsc.sealData queue
+      LeanIn.Runtime.LaneHandoff.Mpsc.sealControl queue
+    let (loopsStopped, withheldDrained) ← impl.withLock do
+      while (← impl.loopsExited.get) < impl.queues.size do
+        impl.cv.wait impl.lock
+      pure (← impl.loopsExited.get, ← impl.withheldDrained.get)
+    for queue in impl.queues do
+      match ← LeanIn.Runtime.LaneHandoff.Mpsc.finish queue with
+      | .settled => pure ()
+      | .notSealed =>
+          throw (IO.userError
+            "HttpServerLeanin.Dispatch.Mailbox.shutdown: a mailbox queue was not sealed before finish")
+      | .blocked =>
+          throw (IO.userError
+            "HttpServerLeanin.Dispatch.Mailbox.shutdown: a mailbox queue still held accepted or in-flight work after every drain loop stopped")
+      LeanIn.Runtime.LaneHandoff.Mpsc.destroy queue
+    for registration in impl.registrations do
+      LeanIn.Runtime.WakeRegistration.close registration
     let report : MailboxCloseReport :=
       { loopsStopped := loopsStopped, withheldDrained := withheldDrained }
-    m.withLock do
-      m.shutdownReport?.set (some report)
-      m.notify
+    impl.withLock do
+      impl.shutdownReport?.set (some report)
+      impl.notify
     pure report
   else
-    m.withLock do
-      let mut report? ← m.shutdownReport?.get
+    impl.withLock do
+      let mut report? ← impl.shutdownReport?.get
       while report?.isNone do
-        m.cv.wait m.lock
-        report? ← m.shutdownReport?.get
+        impl.cv.wait impl.lock
+        report? ← impl.shutdownReport?.get
       match report? with
       | some report => pure report
       | none =>
           throw (IO.userError
             "HttpServerLeanin.Dispatch.Mailbox.shutdown: the shutdown ended without a report")
 
-/-- Close every channel and refuse later offers without waiting for drain-loop exit. This is
-the startup-error close for a route whose carriers never ran its drain loops: no job was
-admitted on that path, so it does not drain the withheld register. -/
-def Mailbox.closeChannels {Job : Type} (m : Mailbox Job) : IO Unit :=
-  m.withLock do
-    m.closed.set true
-    m.notify
-    for channel in m.channels do
-      LeanIn.Task.Sync.Channel.close channel
+/-- Destroy every mailbox queue, close its wake registration, and refuse later offers without
+waiting for drain-loop exit. This is the startup-error close for a route whose carriers never
+ran its drain loops: no job was admitted on that path, so it does not drain the withheld
+register. -/
+def Mailbox.closeChannels {Job : Type} (m : Mailbox Job) : IO Unit := do
+  let impl := Mailbox.toImpl m
+  impl.withLock do
+    impl.closed.set true
+    impl.notify
+  for queue in impl.queues do
+    LeanIn.Runtime.LaneHandoff.Mpsc.destroy queue
+  for registration in impl.registrations do
+    LeanIn.Runtime.WakeRegistration.close registration
 
 end Dispatch
 

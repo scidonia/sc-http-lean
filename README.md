@@ -315,13 +315,16 @@ required `DispatchSelection` chooses between inline execution on the connection'
 a bounded dispatch mailbox. A mailbox job runs as a runtime computation off the connection's
 lane (`IO` is lifted into it) after the route has buffered the request body on the owner lane;
 the connection awaits the offered job's outcome in `PinnedConn.awaitLeaf` and never parks its
-lane. A mailbox offer is non-blocking: when every channel is full the job enters the withheld
-register and is re-offered once a drain frees room, so a full mailbox withholds that connection
-without enqueueing a job. Response body sources' `openReader` and `next` run on the route's
+lane. A mailbox offer is non-blocking: each mailbox is a bounded queue over
+`LeanIn.Runtime.LaneHandoff.Mpsc` woken by a `LeanIn.Runtime.SharedWake` registration, and
+`Mailbox` is opaque over that implementation; when every mailbox is full the job enters the
+withheld queue and is re-offered once a drain frees room, so a full mailbox withholds that
+connection without enqueueing a job. `MailboxLaneHandoffContract` pins the dispatch mailbox's
+public behavior. Response body sources' `openReader` and `next` run on the route's
 blocking pool, and the dispatch seam does not depend on how a handler is written. The route's
 teardown closes a `.mailbox` selection's mailbox through `Mailbox.shutdown`, which refuses later
 offers with a named `IO.userError`, drains every queued and withheld job without dropping any,
-closes the channels and waits for every drain loop to exit, and reports `loopsStopped` and
+seals each mailbox queue and waits for every drain loop to exit, and reports `loopsStopped` and
 `withheldDrained`; `Mailbox.counts` and clock-free `Mailbox.waitFor` observe `admitted`,
 `withheld`, `running` and `completed`, and `Mailbox.closeChannels` is the non-waiting close for
 the pre-carrier startup-error path. The

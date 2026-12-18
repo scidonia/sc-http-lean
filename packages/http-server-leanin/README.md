@@ -160,10 +160,13 @@ classifies each request first-wins as `completed`, `handlerFailed`, `cancelledBe
 `handlerFailed`, `timedOut`, `aborted` or `stepFailed`). `DispatchReport.mailbox?` is
 `some MailboxCloseReport` (with `loopsStopped` and `withheldDrained`) for a `.mailbox` selection
 whose `closeMailboxes` step is clean, and `none` for the inline selection (step `notNeeded`) or a
-failed mailbox close (the failed step and outcome carry the error). The mailbox lifecycle surface
-is additive: `Mailbox.shutdown` refuses later offers with the named `IO.userError`
-`HttpServerLeanin.Dispatch.Mailbox.offer: the mailbox has been shut down`, drains every queued and
-withheld job without dropping any, closes the channels and waits for every drain loop to exit;
+failed mailbox close (the failed step and outcome carry the error). `Mailbox` is opaque over a
+pool of bounded `LeanIn.Runtime.LaneHandoff.Mpsc` queues, one `LeanIn.Runtime.SharedWake`
+registration per mailbox; `MailboxLaneHandoffContract` pins the public mailbox behavior. The
+mailbox lifecycle surface is additive: `Mailbox.shutdown` refuses later offers with the named
+`IO.userError` `HttpServerLeanin.Dispatch.Mailbox.offer: the mailbox has been shut down`, drains
+every queued and withheld job without dropping any, seals each mailbox queue, waits for every
+drain loop to exit, finishes and destroys the queues and closes the wake registrations;
 `Mailbox.counts` and clock-free `Mailbox.waitFor` observe `admitted`, `withheld`, `running` and
 `completed`; `Mailbox.closeChannels` is the non-waiting close for the route's pre-carrier
 startup-error path. `OfferOutcome` and pre-shutdown `Mailbox.offer` behavior are unchanged.
