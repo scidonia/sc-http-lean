@@ -754,98 +754,60 @@ private def exchange (config : Config) (clock : LeanIn.Runtime.Clock)
 
 /-! ## Connection handling -/
 
-/-- The scheduled-branch read for a connection whose stall bound is armed rather than swept: the raw
-deadline race awaited on the compiled machine. `none` is the expiry, `some (.ok bytes)` the bytes
-read, and `some (.error error)` the read's own failure, delivered on the machine's failure channel. -/
-private async def recvTimedScheduled (u : Unit)
-    (conn : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
-    (stall : Std.Time.Millisecond.Offset) :
+/-- A read bounded by the connection's stall deadline, awaited on the compiled machine: `none`
+when the deadline expired, `some none` at end of stream, and `some bytes` otherwise. The swept clock
+uses the raw stall read; a scheduled clock arms `clock.schedule` once for the deadline race. -/
+private async def recvTimedMachine (conn : LeanIn.Runtime.Conn)
+    (clock : LeanIn.Runtime.Clock) (stall : Std.Time.Millisecond.Offset) :
     Option (Option ByteArray) := do
-  let _unused := u
-  let result : Option (Except IO.Error (Option ByteArray)) :=
-    await (LeanIn.Runtime.Io.recvTimeoutRaw conn clock.schedule stall 65536)
-  match result with
-  | none => return none
-  | some (.ok bytes) => return some bytes
-  | some (.error error) => throw error
-
-/-- A read bounded by the connection's stall deadline: `none` when the deadline expired, `some
-none` at end of stream, and the bytes otherwise.
-
-Mapping note: the scheduled branch's hand-written CPS constructor
-`⟨fun k ctx => Io.recvTimeoutRaw conn clock.schedule stall 65536 fun result => k … ctx⟩` is replaced
-by `recvTimedScheduled`, a compiled machine that awaits the raw operation directly: the compiler
-wraps `Io.recvTimeoutRaw conn clock.schedule stall 65536` as the machine's awaitable operation and
-supplies the machine continuation as its resume callback, so a stalled deadline maps to `none`,
-bytes to `some bytes`, an end of stream to `some none`, and a read failure to the machine's failure
-channel. The swept branch keeps the plain `Io.recvStall` operation. -/
-private def recvTimed (conn : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
-    (stall : Std.Time.Millisecond.Offset) :
-    LeanIn.Task.EAsync IO.Error (Option (Option ByteArray)) :=
   if clock.swept then
-    LeanIn.Runtime.Io.recvStall conn stall 65536
+    let result : Option (Except IO.Error (Option ByteArray)) :=
+      await (LeanIn.Runtime.Io.recvStallRaw conn stall 65536)
+    match result with
+    | none => return none
+    | some (.ok bytes) => return some bytes
+    | some (.error error) => throw error
   else
-    recvTimedScheduled () conn clock stall
+    let result : Option (Except IO.Error (Option ByteArray)) :=
+      await (LeanIn.Runtime.Io.recvTimeoutRaw conn clock.schedule stall 65536)
+    match result with
+    | none => return none
+    | some (.ok bytes) => return some bytes
+    | some (.error error) => throw error
 
-/-- Close the connection's handle, reporting whether the loop accepted the close.
-
-Mapping note: the hand-written CPS constructor
-`⟨fun k ctx => do let accepted ← Io.closeRaw conn; k (.ok accepted) ctx⟩` is replaced by the library
-lift `EAsync.ofAsync (Async.ofIO (Io.closeRaw conn))`: the close runs in the caller's `Task.Ctx`
-verbatim, its acceptance is the computation's `ok` value, and a `closeRaw` exception propagates out
-of the step as before. -/
-private def closeAccepted (conn : LeanIn.Runtime.Conn) :
-    LeanIn.Task.EAsync IO.Error Bool :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (LeanIn.Runtime.Io.closeRaw conn))
-
-/-- Close the connection and report a refusal or the given failure.
-
-Mapping note: the composition is the `EAsync` monad over the migrated `closeAccepted`: the refusal
-keeps its typed text, and a given failure is raised after the close in both acceptance outcomes with
+/-- Close the connection's handle and report a refusal or the given failure. The close is awaited
+as an in-step operation; a refused close keeps its typed text, and a given failure is raised with
 the cleanup-close refusal appended when the loop refused the close. -/
-private def closeThen (conn : LeanIn.Runtime.Conn) (error? : Option IO.Error) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  let accepted : Bool ← closeAccepted conn
-  match error? with
-  | none =>
-      if accepted then pure ()
-      else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
-  | some error =>
-      throw (if accepted then error
-        else .userError s!"{error}; and the shim refused the cleanup close")
-
-/-- The exchange machine for one request: awaits the request-scoped `VM` run and returns its value. -/
-private async def runExchangeMachine (u : Unit) (α : Type) (machine : VM α) : α := do
-  let _unused := u
-  let value : α := await (LeanIn.Runtime.VM.runAsync machine)
-  return value
-
-/-- Run one request's `VM` machine under its request scope, reporting the machine's value as the
-`EAsync` value.
-
-Mapping note: the hand-written CPS constructor
-`⟨fun k ctx => VM.runAsync machine (fun value => k (.ok value) ctx)⟩` is replaced by the compiled
-machine `runExchangeMachine`, which awaits `VM.runAsync machine` through the machine's `await`: the
-compiler supplies the machine continuation as the VM runner's completion callback, so one request's
-VM value is delivered as the `EAsync` value and a raise or abort escaping the VM machine propagates
-as the step's failure. -/
-private def runExchangeTask {α : Type} (machine : VM α) :
-    LeanIn.Task.EAsync IO.Error α :=
-  runExchangeMachine () α machine
+private async def closeThenMachine (conn : LeanIn.Runtime.Conn)
+    (error? : Option IO.Error) : Unit := do
+  let accepted : Bool := await (LeanIn.Runtime.Io.closeRaw conn)
+  if accepted && error?.isNone then
+    return ()
+  else
+    let failure : IO.Error :=
+      match error?, accepted with
+      | none, _ =>
+          .userError "Io.closeRaw: the loop refused the connection's close submission"
+      | some error, true => error
+      | some error, false =>
+          .userError s!"{error}; and the shim refused the cleanup close"
+    throw failure
 
 /-- Write the driver's own refusal head — the status, an empty body, and a close — then close the
 connection. A refused send is reported with the close. -/
-private def refuse (conn : LeanIn.Runtime.Conn) (status : Nat) (reason : String) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  let sent : Bool ←
-    (try
-      LeanIn.Runtime.Io.send conn
-        (s!"HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toUTF8)
-      pure true
-     catch error =>
-      closeThen conn (some error)
-      pure false)
-  if sent then closeThen conn none else pure ()
+private async def refuseMachine (conn : LeanIn.Runtime.Conn)
+    (status : Nat) (reason : String) : Unit := do
+  let head : ByteArray :=
+    s!"HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toUTF8
+  let sent : Except IO.Error Unit :=
+    await (LeanIn.Runtime.Io.sendRaw conn head)
+  match sent with
+  | .ok () =>
+      await (closeThenMachine.run conn none)
+      return ()
+  | .error error =>
+      await (closeThenMachine.run conn (some error))
+      return ()
 
 /-- Serve one accepted connection: parse one request head, dispatch its handler as soon as the
 head is complete, and reuse the connection for the next request when the body was drained, the
@@ -853,56 +815,78 @@ response was finished, the peer did not ask to close, and the message count has 
 `maxMessages`. A head the pinned codec refuses is answered with `431` or `400` and a close. The
 body's framing fields are read by the pinned interpretation, which dispatches rather than
 refusing a request whose `Content-Length` and `Transfer-Encoding` fields disagree; only a fixed
-declared length over `maxBody` is refused before dispatch. -/
-private partial def serveConnFrom (config : Config) (clock : LeanIn.Runtime.Clock)
-    (conn : LeanIn.Runtime.Conn) (handler : StreamHandler) (buf : ByteArray)
-    (messageCount : Nat) : LeanIn.Task.EAsync IO.Error Unit := do
+declared length over `maxBody` is refused before dispatch. The loop is a compiled machine: the
+connection is the constant step parameter, the remaining arguments are threaded across `recurse`. -/
+private async def serveConnFrom (conn : LeanIn.Runtime.Conn)
+    (config : Config) (clock : LeanIn.Runtime.Clock)
+    (handler : StreamHandler) (buf : ByteArray)
+    (messageCount : Nat) : Unit := do
   match parseHead buf 0 config.limits with
   | .incomplete =>
-      match ← recvTimed conn clock config.stallTimeout with
-      | none => closeThen conn none
+      let read : Option (Option ByteArray) :=
+        await (recvTimedMachine.run conn clock config.stallTimeout)
+      match read with
+      | none =>
+          await (closeThenMachine.run conn none)
+          return ()
       | some none =>
-          if buf.isEmpty then closeThen conn none
-          else serveConnFrom config clock conn handler buf messageCount
+          if buf.isEmpty then
+            await (closeThenMachine.run conn none)
+            return ()
+          else
+            recurse
       | some (some bytes) =>
-          serveConnFrom config clock conn handler (buf ++ bytes) messageCount
+          let buf := buf ++ bytes
+          recurse
   | .failed error =>
-      let (status, reason) := match error with
-        | .headersTooLarge => (431, "Request Header Fields Too Large")
-        | .bodyTooLarge => (413, "Payload Too Large")
-        | .badRequest => (400, "Bad Request")
-      refuse conn status reason
+      let status : Nat :=
+        match error with
+        | .headersTooLarge => 431
+        | .bodyTooLarge => 413
+        | .badRequest => 400
+      let reason : String :=
+        match error with
+        | .headersTooLarge => "Request Header Fields Too Large"
+        | .bodyTooLarge => "Payload Too Large"
+        | .badRequest => "Bad Request"
+      await (refuseMachine.run conn status reason)
+      return ()
   | .ok head bodyStart =>
-      let initial := buf.extract bodyStart buf.size
-      let count := messageCount + 1
-      let keepAlive := !wantsClose buf head && count < config.limits.maxMessages
-      let chunked := chunked? head
-      let cl := if chunked then 0 else (contentLength? head.buf head.headers).getD 0
-      let hasBody := chunked || decide (cl > 0)
-      let autoContinue := match config.continuePolicy with
+      let reqHead : RequestHead := head
+      let initial : ByteArray := buf.extract bodyStart buf.size
+      let count : Nat := messageCount + 1
+      let keepAlive : Bool := !wantsClose buf reqHead && count < config.limits.maxMessages
+      let chunked : Bool := chunked? reqHead
+      let cl : Nat := if chunked then 0 else (contentLength? reqHead.buf reqHead.headers).getD 0
+      let hasBody : Bool := chunked || decide (cl > 0)
+      let autoContinue : Bool := match config.continuePolicy with
         | .automatic => config.limits.autoContinue
         | .application => false
-      let answeredContinue : Bool ←
-        if autoContinue && hasBody && expectsContinue head then
-          (try
-            LeanIn.Runtime.Io.send conn continueBytes
-            pure true
-           catch error =>
-            closeThen conn (some error)
-            pure false)
-        else pure true
-      if answeredContinue then
-        let outcome ←
-          runExchangeTask (LeanIn.Runtime.VM.requestScope
-            (exchange config clock conn handler head initial))
-        match outcome with
-        | .ok (drained, left, _started, finished) =>
-            if drained && finished && keepAlive then
-              serveConnFrom config clock conn handler left count
-            else closeThen conn none
-        | .error error => closeThen conn (some error)
-        | .aborted reason => closeThen conn (some reason)
-      else pure ()
+      if autoContinue && hasBody && expectsContinue reqHead then
+        let sent : Except IO.Error Unit :=
+          await (LeanIn.Runtime.Io.sendRaw conn continueBytes)
+        match sent with
+        | .ok () => pure ()
+        | .error error =>
+            await (closeThenMachine.run conn (some error))
+      let outcome : Outcome (Bool × ByteArray × Bool × Bool) :=
+        await (LeanIn.Runtime.VM.runAsync (LeanIn.Runtime.VM.requestScope
+          (exchange config clock conn handler reqHead initial)))
+      match outcome with
+      | .ok (drained, left, _started, finished) =>
+          if drained && finished && keepAlive then
+            let buf := left
+            let messageCount := count
+            recurse
+          else
+            await (closeThenMachine.run conn none)
+            return ()
+      | .error error =>
+          await (closeThenMachine.run conn (some error))
+          return ()
+      | .aborted reason =>
+          await (closeThenMachine.run conn (some reason))
+          return ()
 
 /-- Serve a streaming handler on one connection the route admitted. The connection is closed
 when the handler's exchange leaves it unusable, at end of stream, on a stall, or at the message
@@ -910,6 +894,6 @@ cap. The route supplies the connection and owns its lifetime; this function owns
 def serveConn (config : Config) (clock : LeanIn.Runtime.Clock)
     (conn : LeanIn.Runtime.Conn) (handler : StreamHandler) :
     LeanIn.Task.EAsync IO.Error Unit :=
-  serveConnFrom config clock conn handler ByteArray.empty 0
+  serveConnFrom conn config clock handler ByteArray.empty 0
 
 end HttpServerLeanin.H1
