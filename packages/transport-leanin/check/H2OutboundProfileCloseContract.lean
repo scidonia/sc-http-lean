@@ -309,7 +309,7 @@ def awaitMutexEvent {σ : Type} (label : String) (state : Std.Mutex σ)
         catch error => pure (.error error)
       reached.resolve outcome) _root_.Task.Priority.dedicated
   let outcome : Except IO.Error Unit ←
-    try LeanIn.Runtime.runOn lp executor (LeanIn.Runtime.awaitPromiseE hooks reached)
+    try LeanIn.Runtime.runOn lp executor (LeanIn.Runtime.Leaf.awaitPromiseE hooks reached)
     catch error => pure (.error error)
   let _ ← IO.wait waiter
   match outcome with

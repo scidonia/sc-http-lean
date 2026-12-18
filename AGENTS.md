@@ -49,10 +49,11 @@ zero.
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
   ```
-  One invocation runs the pure engine and policy cases and the `std` and `leanin` public
-  routes. Every case prints exactly one `PASS`, `FAIL`, or `GAP` line; a `GAP` names a behavior the
-  public surface cannot observe and is never a pass; the process exits nonzero when any assertion
-  fails. The suite invocation itself is not wrapped in a timeout; each stalled-peer deadline case
+  One invocation runs the pure engine and policy cases, the trace-pair oracle case, and the
+  `std` and `leanin` public routes. Every case prints exactly one `PASS`, `FAIL`, or `GAP` line;
+  a `GAP` names a behavior the public surface cannot observe and is never a pass; the process
+  exits nonzero when any assertion fails. The suite invocation itself is not wrapped in a timeout;
+  each stalled-peer deadline case
   is run as a guarded child under `timeout --kill-after=1s 10s`, so a hang in one of those cases
   fails that case rather than outliving it.
 - The suite compiles `fixtures/suite/peer.c` into a temporary directory outside the repository
@@ -137,14 +138,47 @@ zero.
 - The caller supplies the executor, its own handler context, the carrier count, and the address to
   `serve`, `serveUpgrade`, `serveDispatched` and `serveH2`. LeanIn's group binds the listener,
   starts one dedicated worker per carrier, and delivers every accepted connection as a
-  `PinnedConn`.
+  `PinnedConn`. The pinned routes read each connection through `PinnedConn.recvWith?` under the
+  route's clock and per-call controls: `serve`, `serveUpgrade`, `serveDispatchedWithReport` and
+  `serveDispatched` take an optional trailing `(readControls : PinnedReadControls := {})`, and
+  `serveH2` takes `H2Options.readControls : PinnedReadControls := {}`, each carrying an optional
+  clock (`clock?`), stop arm (`stop?`) and relative read bound (`readDeadline?`). The default empty
+  controls preserve the existing read behavior: the route's own live clock, no per-call deadline
+  and no stop arm. On the server routes they govern the request-head read (`readHeadPinned`), the
+  live request-body pull (`PinnedBodyCursor.next`) and `UpgradeChannel.recv`;
+  `UpgradeChannel.recvWith?` takes caller-supplied per-call `LeanIn.Runtime.PinnedRecvControls` on
+  the channel's route clock and returns the typed receive outcome unchanged. On `serveH2` they
+  govern the connection reader (`readerLoopMachine`).
   Connection teardown stays on that owner lane: the routes issue no foreign close or cancel and no
   per-write abort, and each Pinned connection closes on its own owner when its body or handover
-  returns. On `serve` and `serveUpgrade`, and on `serveDispatched`'s inline selection, LeanIn stops
-  accepting after the first handler error and makes no promise whether already-accepted sibling
-  bodies complete or are cancelled relative to route return; after the group result the route
-  shuts its blocking pool down with `shutdownAndWait`, which waits for every worker and is
-  unbounded if a job never returns. `serveShared` is called directly on the `withCarrierLoop`
+  returns. On `serve` and `serveUpgrade`, LeanIn stops accepting after the first handler error and
+  makes no promise whether already-accepted sibling bodies complete or are cancelled relative to
+  route return; after the group result the route shuts its blocking pool down with
+  `shutdownAndWait`, which waits for every worker and is unbounded if a job never returns.
+  `serveDispatched` is the exception with a route-owned teardown episode: one ticket per
+  dispatched request covers handler execution through the response write or no-response close
+  decision, and teardown is claimed first-wins by `DispatchOptions.stop?` (fired with
+  `Task.Cancel.cancel`), an actual inline handler failure, or natural group return. It stops
+  accepting handlers, closes the route handler drain under `DispatchOptions.teardown` (`.settle`
+  lossless default, `.abort`, or `.cancelAfter` on the caller's `Clock` with no live clock read),
+  shuts a `.mailbox` selection's mailbox down, shuts and waits for the blocking pool, and observes
+  the group's connection drain. `serveDispatched` keeps its pair result;
+  `serveDispatchedWithReport` returns the `DispatchReport` with the terminal `CloseOutcome`
+  (`closed`, `handlerFailed`, `timedOut`, `aborted`, or `stepFailed`), one `StepRecord` per step
+  in fixed order (`stopAccepting`, `drainHandlers`, `closeMailboxes`, `closeBlockingPool`,
+  `waitConnections`) with `clean`/`failed`/`notNeeded`, the group and handler `Drain.Report`
+  values, first-wins `HandlerCounts`, `refusedConnections`, and `mailbox?`. `options.stop?` stops
+  route admission and handlers, not LeanIn's listener: post-stop connections are closed at the
+  route boundary with zero request or response bytes and counted in `refusedConnections`,
+  post-stop requests on an existing connection are refused with zero response bytes and counted in
+  `handlerOutcomes.refused`, and the listener ends only on `count?` exhaustion, a first handler
+  error, or executor stop, so an unbounded stop-token run keeps serving refused connections until
+  executor stop. Inline handlers that ignore cancellation keep their ticket unsettled and close
+  waiting; with the default `readControls`, idle keep-alive connections parked in a request read
+  are not interrupted (a supplied `readControls.stop?` or `readControls.readDeadline?` applies to
+  those reads); and a blocking-pool response-body producer that never returns keeps its response
+  write, ticket and pool wait open.
+  `serveShared` is called directly on the `withCarrierLoop`
   owning thread; it binds its own listener on that loop, announces the bound address, stops
   accepting when `count?` is reached or an accept failure stops it, and returns with its
   serving result. A per-connection body failure is contained: the connection closes and its error
@@ -166,15 +200,88 @@ zero.
   admitted connections, and the bound counts occupancy, released when an admitted connection ends;
   `none` admits every accepted connection. `DispatchRequest.lane?` and `BufferedRequest.lane?`
   carry the serving lane's `PinnedConn.acceptedLoopId?` identity, constant across a keep-alive
-  session.
+  session. `DispatchOptions.teardown` selects the route handler drain policy (`.settle` default,
+  `.abort`, or `.cancelAfter` on the caller's clock) and `DispatchOptions.stop?` is an optional
+  caller token for route teardown only and is not a connection-read control; the route's trailing
+  `readControls` governs its request-head and request-body reads (defaults leave idle keep-alive
+  reads uninterrupted). `DispatchRequest.cancel?` and `BufferedRequest.cancel?` carry a
+  per-request cooperative token minted per handler dispatch: a running handler observes it with
+  `Task.Cancel.isSet` or `Task.Cancel.watch`, the route fires it with `Task.Cancel.cancel`, and a
+  running mailbox handler's task is also cancelled with `Task.Task.cancel`. `serveDispatchedWithReport`
+  takes the same parameters as `serveDispatched` and returns the `DispatchReport`; a stopped route
+  returns a typed `CloseOutcome`, `HandlerOutcome` classifies each request first-wins as
+  `completed`, `handlerFailed`, `cancelledBeforeStart`, `cancelledRunning` or `refused`, and
+  `DispatchReport.mailbox?` is `some MailboxCloseReport` (`loopsStopped` and `withheldDrained`)
+  for a `.mailbox` selection whose `closeMailboxes` step is clean and `none` for the inline
+  selection (step `notNeeded`) or a failed mailbox close (the failed step and outcome carry the
+  error). The mailbox pool runs each mailbox on `LeanIn.Runtime.LaneHandoff.Mpsc` with one
+  `LeanIn.Runtime.SharedWake` registration per mailbox on executor worker `i % workerCount`: each
+  mailbox carries a data ring of the pool's capacity and a control ring of capacity 1, with one
+  drain loop per mailbox awaiting owner work and taking one job at a time, and `Mailbox` is
+  exposed through an opaque wrapper over a private implementation with no public signature change,
+  so no public constructor, field, eliminator or recursor reaches the queues, wake registrations,
+  or pool bookkeeping. `Mailbox.new` refuses a zero mailbox count and a zero capacity with the
+  named messages; offers rotate from the rotation cursor across the mailboxes and return
+  `admitted` when a mailbox takes the job or `withheld` when every mailbox is full, registering
+  the job at the back of the withheld FIFO without consuming a mailbox slot; each drain loop runs
+  one job to completion and performs a withheld FIFO reoffer from the front until an offer is
+  withheld again; per-mailbox and withheld order stay FIFO. The mailbox lifecycle surface is
+  additive: `Mailbox.shutdown` refuses later offers with the named `IO.userError`
+  `HttpServerLeanin.Dispatch.Mailbox.offer: the mailbox has been shut down`, drains every queued
+  and withheld job without dropping any, seals each mailbox queue, waits for every drain loop to
+  exit, finishes and destroys the queues, and closes the wake registrations, returning
+  `MailboxCloseReport` with the lossless drain/report; concurrent or later shutdown calls return
+  the same report. `Mailbox.counts` (`MailboxCounts`) and clock-free `Mailbox.waitFor` observe
+  `admitted`, `withheld`, `running` and `completed`; `Mailbox.closeChannels` is the non-waiting
+  close for the route's pre-carrier startup-error path, destroying the queues and closing the wake
+  registrations without waiting for drain loops. `OfferOutcome` and pre-shutdown `Mailbox.offer`
+  behavior are unchanged. The paired measurement kept the `Mpsc` + `SharedWake` shape: the primary
+  `h1-dispatched-mailbox` arm showed no consistent regression (initial `6038.18 to 6087.64 req/s (+0.82%, lower in 2/5 rounds)` and reverted confirmation `6547.75 to 6640.83 req/s (+1.42%, lower in 2/5 rounds)`), while the initial `bench-dispatcher` regression belongs to the outbound
+  crossing; `h2-serve-4` did not regress in either pair (initial `8825.72 to 9448.67 req/s (+7.06%)` and reverted confirmation `10017.25 to 9961.20 req/s (-0.56%)`). The raw paired
+  tables and the decision are in `docs/PERFORMANCE.md` under **Paired workstation run: Dispatch
+  mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)**.
+- `TransportLeanin.H2.Outbound` keeps its private `CommandMailbox` and remains the base
+  hand-rolled bounded FIFO queue over `Std.Mutex` and `Std.Condvar`: a capacity of 64 commands
+  stored in `MailboxState`
+  with a `LeanIn.Task.Join` wake cell, non-blocking `offer` returning `.sent`, `.full`, or
+  `.closed` with the exact refusal details, `drain` taking every queued command in FIFO order and
+  replacing the wake cell only when commands were taken, `currentWake` exposing the cell the
+  lane's wake arm awaits on the `LeanIn.Runtime.select` over the connection read cell and the
+  mailbox wake cell, idempotent `close` waking the parked wake arm and signalling the space
+  condition variable, and blocking `offerWaiting` parking an off-lane body worker on the space
+  condition variable until a drain frees room or the mailbox closes. The public outbound session
+  surface, command order, streamed-body admission and close refusals are unchanged. The outbound
+  `CommandMailbox` adoption on LeanIn `Runtime.LaneHandoff.Mpsc` at commit `954428d` was measured
+  and rejected: the same-session paired `bench-dispatcher` run, whose peer is a fixed base-built
+  `h2-serve` server and which exercises only the outbound `CommandMailbox`, showed a reproducible
+  regression (baseline median 5635.39 to 5355.00 streams/s (-4.98%), lower in 4/6 pass rows;
+  worker0-contention median 635.87 to 576.72 streams/s (-9.30%), lower in 6/6 pass rows with
+  non-overlapping ranges and every after row below every base row), so
+  `TransportLeanin/H2/Outbound.lean` was restored to its base hand-rolled bytes at commit
+  `599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5` and the reverted confirmation returned the
+  dispatcher to the base range (baseline median 5664.60 to 5785.89 streams/s (+2.14%);
+  worker0-contention 648.36 to 663.17 streams/s (+2.28%)). The honest negative paired result, raw
+  tables, and revert decision are recorded in `docs/PERFORMANCE.md` under **Paired workstation
+  run: Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)**, and
+  the implementation-agnostic `OutboundMailboxContract` remains in place with the public behavior
+  pinned for the restored mailbox. The Dispatch mailbox crossing is adopted and the outbound
+  crossing is examined and rejected on measurement and reverted; not both crossings adopted.
 - `serveH2` serves h2c HTTP/2 over the same pinned group-carrier entrypoint: the caller supplies
   the executor, its own handler context, the carrier count, the address, an `H2Handler` and the
   required `onFailure : H2Failure → IO Unit`, with `H2Options.serverSettings`,
-  `H2Options.dispatch` (default `.mailbox`), `count?`, `forceHandoff` and `announce` as the
-  route's controls and no admission bound. One accepted `PinnedConn` owns the protocol on its
-  owner lane: it answers the 24-octet client connection preface and initial SETTINGS with the
-  server's SETTINGS and the SETTINGS acknowledgement, reads frames in wire order through the pure
-  `Http.H2.Server` core, and writes every frame the core emits (only the owner writes).
+  `H2Options.dispatch` (default `.mailbox`), `H2Options.readControls` (default `{}`), `count?`,
+  `forceHandoff` and `announce` as the route's controls and no admission bound. One accepted
+  `PinnedConn` owns the protocol on its owner lane: one long-lived compiled machine per connection
+  runs the handshake and frame/event loop through the connection route's `route.run`, launched
+  once in `serveConnection`. A compiled reader child spawned on that lane awaits
+  `PinnedConn.recvWith?` and forwards octets into the connection's event channel, and a persistent
+  owner-lane `Pinned` writer child owns the socket write side over a bounded FIFO channel with
+  coalesced `sendAll` batches and awaited completion cells because `PinnedConn.send`/`sendAll`
+  are `Pinned`-monad only. It answers the 24-octet client connection preface and initial SETTINGS
+  with the server's SETTINGS and the SETTINGS acknowledgement, reads frames in wire order through
+  the pure `Http.H2.Server` core, and writes every frame the core emits (only the owner writes).
+  `H2Options.readControls` shares the `PinnedReadControls` surface and its default empty value
+  preserves the existing read behavior.
   `H2Options.dispatch` selects how each request stream's handler computation runs. Under the
   default `.mailbox`, each request stream's handler work is offered to that stream's own bounded
   mailbox with one receiving computation as an `H2WorkItem` implementing `Dispatch.MailboxJob` in
@@ -223,35 +330,50 @@ zero.
 Run every command through the flake from the repository root.
 
 - Wire codecs:
+
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/wire/Check.lean
   ```
+
 - Server request heads and response heads in the shared core (the LeanIn adapter's route checks
   are separate):
+
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/server/Check.lean
   ```
+
 - Exchange engine:
+
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/engine/Check.lean
   ```
+
 - Retry, redirect, and reuse decisions:
+
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/policy/Check.lean
   ```
+
 - UTC date and time formatting:
+
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/time/Check.lean
   ```
+
 - WebSocket upgrade handshake:
+
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/websocket/HandshakeCheck.lean
   ```
+
 - WebSocket server frame codec:
+
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/websocket/FrameCheck.lean
   ```
+
 - WebSocket server contracts (one command; each file takes the same form):
+
   ```bash
   for f in ServerFrameDecodeContract ServerFrameEncodeContract ServerCloseInfoContract \
            ServerHandshakeAcceptContract ServerHandshakeKeyLengthContract \
@@ -260,21 +382,60 @@ Run every command through the flake from the repository root.
     nix develop "path:$PWD" -c lake env lean --run "tests/websocket/$f.lean" || exit 1
   done
   ```
+
 - Session driver over the caller's effect:
+
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/session/Check.lean
   ```
+
 - Conformance suite (one invocation, one row per case, nonzero on a failed assertion):
+
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
   ```
+
+- Suite trace contracts. Each target builds and runs from `tests/suite` on its own: the pure
+  `http-tracepair-contract` checks the pairing oracle, its non-triviality witness and axiom
+  cleanliness and starts no peer; `http-racetrace-contract`, `http-sendtrace-contract` and
+  `http-pooltrace-contract` start the tracked suite fixture peer; `http-wstrace-contract` uses
+  its scripted carrier; `http-spawnshelltrace-contract` pairs Exchange gated send admission and
+  head arrival, source refusal, caller-stop before the body with its late stop resolution, and
+  caller-stop during an in-flight sending step over the tracked suite fixture peer and a
+  check-owned loopback listener; `http-pumptrace-contract` pairs public `serveH2` lookahead-gated
+  pull, reset-during-pull, source-failure and head-only response-delivery crossings over
+  loopback; and `http-servershell-trace-contract` pairs contained `serveShared` failure with
+  continued service, a `serveShared` callback error as the route error, a cancelled running
+  mailbox handler and a contained mailbox handler failure over loopback.
+  Each per-seam contract pairs its live crossings with frozen base-execution reference traces;
+  `http-h1trace-contract` and `http-h2trace-contract` also bind loopback sockets. The nine
+  per-seam contracts (`http-racetrace-contract`, `http-sendtrace-contract`,
+  `http-pooltrace-contract`, `http-wstrace-contract`, `http-h1trace-contract`,
+  `http-h2trace-contract`, `http-spawnshelltrace-contract`, `http-pumptrace-contract`,
+  `http-servershell-trace-contract`) accept `--emit-trace` to print their live traces;
+  `http-tracepair-contract` takes no flag.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd tests/suite &&
+    for t in http-tracepair-contract http-racetrace-contract http-sendtrace-contract \
+             http-pooltrace-contract http-wstrace-contract http-h1trace-contract \
+             http-h2trace-contract http-spawnshelltrace-contract http-pumptrace-contract \
+             http-servershell-trace-contract; do
+      lake build "$t" &&
+      lake exe "$t" || exit 1
+    done'
+  ```
+
 - `http-server-leanin` server routes. The build, the C3–C12 route checks, the C2 pinned-upgrade
-  contract, the W2 upgrade contract, the SSE/WebSocket interleaving contract, and the
-  import-closure check run from the package directory; each route check binds `127.0.0.1` and
+  contract, the W2 upgrade contract, the SSE/WebSocket interleaving contract, the H1
+  machine-seam contract, and the import-closure check run from the package directory; each route
+  check binds `127.0.0.1` and
   drives the route with a check-owned TCP client, while the import-closure check binds nothing and
   resolves every package library and check module with `Lean.importModules`. No external network,
   peer process, or fixture file is involved. `lake` may fetch the pinned LeanIn and `sc_tls`
   dependencies on first use, so the build is not necessarily offline.
+
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/http-server-leanin &&
@@ -289,10 +450,13 @@ Run every command through the flake from the repository root.
       lake build "http-server-leanin-$n" &&
       lake exe "http-server-leanin-$n" || exit 1
     done &&
+    lake build http-server-leanin-h1-machine-contract &&
+    lake exe http-server-leanin-h1-machine-contract &&
     lake build http-server-leanin-c12-check &&
     lake build http-server-leanin-import-closure-check &&
     lake exe http-server-leanin-import-closure-check'
   ```
+
   `c3` covers the pinned `serve` route over the group carriers, `c4` the caller-owned
   `serveShared` route over its address, `count?` bound, and `announce` callback on a caller-owned
   loop, `c5` the same-loop handler call through the context's pool, `c6` live request and response bodies, `c7` keep-alive
@@ -301,23 +465,29 @@ Run every command through the flake from the repository root.
   pinned-upgrade contract covers the pinned `serveUpgrade` handover; the W2 contract covers its
   refusal paths, bare-101 behavior, and the alternate-route exclusion pins naming
   `serveDispatched`; and the SSE/WebSocket interleaving contract covers its interleaving
-  behavior. The import-closure check verifies that no package library or check module reaches a
-  `LeanIn.Http` module; it resolves every check module with `Lean.importModules`, so it runs
-  after every other check target is built, and the block above builds `c12`'s check module for it
-  without running it. The `c12` event-stream check then runs on its own under an outer `timeout`,
+  behavior. The H1 machine-seam contract pins the scheduled `recvTimed` route branches under a
+  non-swept harness clock over check-owned loopback sockets and the buffered route's IO-exception
+  capture with a scripted throwing response body source. The import-closure check verifies that
+  no package library or check module reaches a `LeanIn.Http` module; it resolves every check
+  module with `Lean.importModules`, so it runs after every other check target is built, and the
+  block above builds the H1 machine-seam contract and `c12`'s check module for it without running
+  it. The `c12` event-stream check then runs on its own under an outer `timeout`,
   because its own ten-second watchdog releases the gated producer and the guard ends a route that
   stalls outside that watchdog:
+
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/http-server-leanin &&
     lake build http-server-leanin-c12-check &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-c12-check'
   ```
+
 - `http-server-leanin` dispatch contracts. The dispatch-surface contracts are a nested Lake
   package under `check/contracts/`; each contract is its own executable built and run from that
   directory, linking the same native libraries as the route checks. No external network, peer
   process, or fixture file is involved. The import-closure check's enumeration skips
   `check/contracts/`, whose modules the outer package's environment does not resolve.
+
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/http-server-leanin/check/contracts &&
@@ -328,8 +498,17 @@ Run every command through the flake from the repository root.
     lake build http-server-leanin-c3-mailbox-dispatch-contract &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-c3-mailbox-dispatch-contract &&
     lake build http-server-leanin-c4-admission-contract &&
-    timeout --kill-after=1s 40s lake exe http-server-leanin-c4-admission-contract'
+    timeout --kill-after=1s 40s lake exe http-server-leanin-c4-admission-contract &&
+    lake build http-server-leanin-d1-drain-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-d1-drain-contract &&
+    lake build http-server-leanin-mailbox-lanehandoff-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-mailbox-lanehandoff-contract &&
+    lake build http-server-leanin-server-pinned-recv-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-server-pinned-recv-contract &&
+    lake build http-server-leanin-h2-pinned-recv-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-h2-pinned-recv-contract'
   ```
+
   The `c1-mailbox-contract` covers the bounded dispatch mailbox: a gated admitted job holds the
   mailbox, a queued offer is admitted while a further offer is withheld without starting its
   job, the gate's release runs the gated, queued and withheld jobs exactly once with the
@@ -342,13 +521,70 @@ Run every command through the flake from the repository root.
   persistence sequence with no `Connection: close` on reuse, the handler pulls the live request
   body cursor to `.end` and the client reads exactly the posted bytes back, and on two carriers
   each of four sequential connections keeps its own constant `lane?` across its two requests,
-  with the identities across connections printed rather than pinned. The `c3-mailbox-dispatch-contract` covers the dispatched route's mailbox selection: a gated handler does not occupy the connection's lane, a capacity-1 mailbox withholds queued and further connections until the gate releases and runs them in drain order, two requests share one keep-alive connection with no `Connection: close` and record some and equal `lane?` identities, and a failing handler computation closes only its own connection with no response byte, calls `onHandlerFailure` once, and leaves the route serving. The command runs under an outer timeout because a stalled drain must not hang the check. The `c4-admission-contract` covers the dispatched route's accept-boundary admission bound: under `admission? = some 1` a connection beyond the bound is refused with an empty read-to-end and no handler start while the admitted connection completes, the bound is occupancy rather than cumulative so a further connection is admitted after the first session ends with the refusal in between consuming nothing, and the default `admission? = none` admits two concurrent gated handlers that both complete after their gates release.
+  with the identities across connections printed rather than pinned. The `c3-mailbox-dispatch-contract` covers the dispatched route's mailbox selection: a gated handler does not occupy the connection's lane, a capacity-1 mailbox withholds queued and further connections until the gate releases and runs them in drain order, two requests share one keep-alive connection with no `Connection: close` and record some and equal `lane?` identities, and a failing handler computation closes only its own connection with no response byte, calls `onHandlerFailure` once, and leaves the route serving. The command runs under an outer timeout because a stalled drain must not hang the check. The `c4-admission-contract` covers the dispatched route's accept-boundary admission bound: under `admission? = some 1` a connection beyond the bound is refused with an empty read-to-end and no handler start while the admitted connection completes, the bound is occupancy rather than cumulative so a further connection is admitted after the first session ends with the refusal in between consuming nothing, and the default `admission? = none` admits two concurrent gated handlers that both
+  complete after their gates release. The `d1-drain-contract` covers the dispatched route's public
+  teardown report over loopback connections, plus a direct `p = 0` pre-carrier startup-error call:
+  stop-token refusal with accepted and settled group connections, fixed step order, lossless
+  `.settle` handler and mailbox close, typed `.abort` and `HarnessClock`-driven `.cancelAfter`
+  cancellation outcomes, inline failure propagation with cooperative sibling cancellation, mailbox
+  failure containment, `DispatchReport.mailbox?` bound to `Mailbox.counts`/`waitFor` observations,
+  the pre-carrier startup-error cleanup with post-close offer refusal, and the already-set
+  stop-token startup path. Its `.cancelAfter` cases read only the harness clock, and each
+  executable runs under an outer timeout.
+
+  The `MailboxLaneHandoffContract` (`mailbox-lanehandoff-contract`) covers the bounded dispatch
+  mailbox pool's observable behavior behind the opaque `Mailbox` type: two capacity-1 mailboxes
+  with six gated jobs show offer rotation, `admitted` versus `withheld` outcomes, per-mailbox FIFO
+  and withheld FIFO re-offer, with every job starting and completing exactly once and each
+  withheld job starting only after the running job's completion; `Mailbox.counts` (`MailboxCounts`)
+  and `Mailbox.waitFor` observe exact `admitted`, `withheld`, `running` and `completed`
+  transitions bound to the oldest withheld job's own start tally; two concurrent
+  `Mailbox.shutdown` calls and a later call return equal `MailboxCloseReport` values whose
+  `loopsStopped` equals the mailbox count and whose `withheldDrained` equals the observed
+  withheld count, every job drains exactly once, a post-shutdown offer throws the exact named
+  refusal, and post-shutdown counts are exact, a shutdown lossless drain and report; and with no
+  carriers started, the `Mailbox.closeChannels` startup-error close returns normally without
+  waiting, leaves counts and the queued job untouched, a later offer throws the exact shutdown
+  refusal, and `Mailbox.new` refuses a zero mailbox count and a zero capacity with their exact
+  named messages. The check uses no external network, model, live clock, or socket (predicate
+  waits only) and runs under an outer timeout.
+
+- `http-server-leanin` pinned-receive contracts. The `server-pinned-recv-contract` and
+  `h2-pinned-recv-contract` executables in `check/contracts/` cover the additive pinned-route read
+  controls; both use loopback-only check-owned clients, scripted handlers and gates, and a wrapped
+  non-swept `HarnessClock` for deadline rows, with no external network, peer process, fixture file
+  or live clock, and each executable runs under an outer timeout. The `server-pinned-recv-contract`
+  covers five rows: `server-head-stop-typed` (a pre-fired route stop makes `serve`'s request-head
+  read fail with `"the request head read was stopped"` and close with no response byte; a wrapped
+  harness clock advanced past the route read deadline expires it with `"the request head read expired"`; default controls serve a complete request parsed to the scripted status and body
+  bytes), `server-body-stop-typed` (a route stop makes `request.body.next` return
+  `.error "the request body read was stopped"` and a deadline makes it return
+  `.error "the request body read expired"`, with each handler response still parsing on the wire),
+  `dispatched-head-body-stop-typed` (the inline selection on `serveDispatchedWithReport` observes
+  the head stop and deadline and body stop and deadline bounds, `serveDispatched` forwards the
+  trailing controls, and a default-control keep-alive pair parses to scripted status and body
+  bytes), `upgrade-channel-recvd-typed` (a `serveUpgrade` handover's `UpgradeChannel.recvWith?`
+  returns data, clean end of stream `.ok (some none)`, the pre-fired per-call stop `.error .cancelled` and the per-call deadline `.ok none`; `UpgradeChannel.recv` returns data then end of
+  stream under default controls and throws the named user error `"UpgradeChannel.recv: the receive was stopped"` when the route-carried stop is fired), and `upgrade-channel-recv-deadline-typed`
+  (advancing the wrapped harness clock past the route read deadline makes `UpgradeChannel.recv`
+  throw the named user error `"UpgradeChannel.recv: the receive expired"` and the route settles
+  with that exact error). The `h2-pinned-recv-contract` covers two rows:
+  `h2-reader-stop-typed` (a pre-fired route stop settles the reader immediately with the typed
+  connection failure `"the HTTP/2 connection read was stopped"` in the failure register, with no
+  stream failures, handler invocation, HEADERS or DATA frame and a `.ok ()` route outcome; default
+  controls serve the handshake and one bodyless request with exact parsed 200 status and scripted
+  body bytes) and `h2-reader-deadline-typed` (advancing the wrapped harness clock past the 50 ms
+  read bound produces the typed connection failure `"the HTTP/2 connection read expired"`, with no
+  stream failures, handler invocation or frame and a `.ok ()` route outcome; its default-control
+  part is the affirmative control for the register, close and route detectors).
+
 - `http-server-leanin` HTTP/2 contracts. The pure server-core contract and the six route contracts
   run from the package directory as outer-package executables; the pure contract binds no listener
   and links no native library, while each route contract binds a loopback `127.0.0.1` listener and
   drives `serveH2` with a check-owned raw HTTP/2 client built on the public codec. No external
   network, peer process, model, clock, or fixture file is involved; gated cases run under an outer
   `timeout`.
+
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/http-server-leanin &&
@@ -367,6 +603,7 @@ Run every command through the flake from the repository root.
     lake build http-server-leanin-h2-dispatch-contract &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-h2-dispatch-contract'
   ```
+
   The `h2-server-core-contract` covers the pure `Http.H2.Server` entry points over values with no
   doubles: the handshake answer and typed preface/SETTINGS refusals, each request-head rule and
   fragmented/trailers outcome, DATA offset contiguity with `WINDOW_UPDATE` withheld until
@@ -398,6 +635,7 @@ Run every command through the flake from the repository root.
   under a full mailbox a gated handler receives every body piece at contiguous offsets and the
   trailers block while a sibling completes. The credit, reset-drain, dispatch and failure commands
   run under the outer `timeout`; a hang is that case's failure.
+
 - `http-server-leanin` HTTP/2 seam contract. The seam contract pairs the repository's own HTTP/2
   client stack with the public `serveH2` route over one real loopback `127.0.0.1` TCP connection:
   a Lean caller builds the client pool from `TransportLeanin.H2.h2Pool`, derives the session
@@ -423,6 +661,7 @@ Run every command through the flake from the repository root.
   any block whose import-closure check runs after the seam module is registered. A standalone run
   of the route-checks block reproduces the ordering defect: the import-closure check fails with
   `unknown module prefix 'H2SeamContract'` until the server-contracts block has built the module.
+
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/http-server-leanin &&
@@ -430,6 +669,7 @@ Run every command through the flake from the repository root.
     lake build http-server-leanin-h2-seam-contract &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-h2-seam-contract'
   ```
+
 - `http-server-leanin` HTTP/2 outbound seam contract. The outbound seam contract pairs the
   repository's dispatched HTTP/2 client with the public `serveH2` route over one real loopback
   `127.0.0.1` TCP connection, with per-stream dispatch on the client side: a Lean caller opens a
@@ -464,8 +704,8 @@ Run every command through the flake from the repository root.
   module, including this seam module, so the block that builds the h2 server-contract modules
   (including this new target) must precede any block whose import-closure check runs after the
   outbound seam module is registered. A standalone run of the route-checks block reproduces the
-  ordering defect: the import-closure check fails with `unknown module prefix
-  'H2OutboundSeamContract'` until the server-contracts block has built the module.
+  ordering defect: the import-closure check fails with `unknown module prefix 'H2OutboundSeamContract'` until the server-contracts block has built the module.
+
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/http-server-leanin &&
@@ -473,6 +713,7 @@ Run every command through the flake from the repository root.
     lake build http-server-leanin-h2-outbound-seam-contract &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-h2-outbound-seam-contract'
   ```
+
 - `transport-std` base and runtime checks. The runtime check compiles the pinned TLS peer on
   loopback and generates temporary localhost certificates, so `cc` and `openssl` must be on
   `PATH`; it uses no public network. It also drives TLS 1.3 post-handshake authentication
@@ -480,6 +721,7 @@ Run every command through the flake from the repository root.
   post-verification report reaches the engine as its ordinary protocol failure, a request with no
   configured identity yields `.clientIdentityRequired`, and the h2 carrier's raw extension-status
   pair shows the opt-in and default-false difference.
+
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/transport-std &&
@@ -489,26 +731,31 @@ Run every command through the flake from the repository root.
     lake exe transport-std-check &&
     lake exe transport-std-runtime-check'
   ```
+
 - `transport-std` H2 carrier check. The check compiles the tracked `fixtures/h2/h2-peer.c` peer
   with `cc` and drives it only over loopback; `cc` must be on `PATH` and no public network is
   used.
+
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-std && lake build transport-std-h2-carrier-check && lake exe transport-std-h2-carrier-check'
   ```
+
 - `transport-leanin` check. Peer binaries and copies of tracked server certificate fixtures live
   in a temporary artifact directory. The peers bind only `127.0.0.1`; the check runtime uses loopback
   only. `lake` may materialize pinned dependencies on first use, so the whole command is not
   necessarily offline. The check executable runs under a 60-second process-group timeout because a
   stalled peer/alert readiness or case must not hang the check; compiler and build steps are un-timed.
   A check of the owner-lane `pooledCarrier`/`pooledPool` route must create its loop with
-  `Runtime.withCarrierLoop` on the calling thread, issue every carrier operation through
-  `Runtime.runOn` against that loop, and keep the pool and carriers inside the continuation. A
-  `sharedPooledPool` check may use either supported caller shape: the supplied-loop owner
-  (`sharedPooledPool` dispatches an owner caller on the owner lane through the owner-TID check and
-  `Runtime.runOn`) or a loopless non-carrier caller (dispatched to a worker), keeping worker 0 and
-  its owner loop actively driven until calls finish; a caller owning a *different* loop is refused,
-  and LeanIn carrier-task callers are avoided; the wrapper starts no driver. Finish calls and close
-  carriers on the owner lane before loop/executor shutdown.
+  `Runtime.withCarrierLoop` on the calling thread, call every pool operation from that owner thread
+  inside the continuation, and keep the pool and carriers inside the continuation; the pool submits
+  each operation's root on worker 0's pinned lane and `Runtime.runOn` drives worker 0 and the loop
+  only for the wait. A `sharedPooledPool` check may use either supported caller shape: the
+  supplied-loop owner (`sharedPooledPool` dispatches an owner caller on the owner lane through the
+  owner-TID check and `Runtime.runOn`) or a loopless non-carrier caller (dispatched to a worker),
+  keeping worker 0 and its owner loop actively driven until calls finish; a caller owning a
+  *different* loop is refused, and LeanIn carrier-task callers are avoided; the wrapper starts no
+  driver. Finish calls and close carriers on the owner lane before loop/executor shutdown.
+
   ```bash
   artifacts=$(mktemp -d /tmp/transport-leanin-check.XXXXXX)
   trap 'rm -rf "$artifacts"' EXIT
@@ -525,6 +772,90 @@ Run every command through the flake from the repository root.
     lake build &&
     lake build transport-leanin-check &&
     timeout --kill-after=1s 60s lake exe transport-leanin-check "$ARTIFACTS/transport-leanin-peer" "$ARTIFACTS/certificates" "$ARTIFACTS/transport-leanin-mtls-peer"'
+  ```
+
+- `transport-leanin` pinned-receive contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after `lake build TransportLeanin`; its check-owned loopback h2c peer `check/contracts/OutboundPinnedRecvPeer.c`
+  is compiled into a temporary directory outside the repository with `-pthread` and no TLS
+  library, and the check executable takes the compiled peer as its argument. It drives the public
+  `Outbound.connect`, `Session.openStream`, `StreamHandle.await` and `Session.close` entries with
+  the public `Controls` (`hooks`, `clock`, `stop`, `readDeadline`, `deadlineAt`) and covers five
+  rows: `outbound-default-handshake-control` (fresh never-set stop, no read deadline and no
+  absolute deadline: connect returns `.ok session`, one bodyless GET yields version major 2,
+  status 200 and body `ok`, and `Session.close` returns `none`), `outbound-handshake-stop-red`
+  (pre-fired stop makes connect return `.error (.receiveFailed "the HTTP/2 server SETTINGS read was stopped")`), `outbound-handshake-deadline-red` (a spent zero read deadline makes connect
+  return `.error (.receiveFailed "the HTTP/2 server SETTINGS read reached its deadline")`),
+  `outbound-session-stop-red` (a fired stop after a clean handshake makes the awaited handle
+  report `.error (.connectionLost "the HTTP/2 connection read was stopped")` and `Session.close`
+  report `some (.receiveFailed "the HTTP/2 connection read was stopped")`), and
+  `outbound-session-deadline-red` (a harness-clock advance to the absolute deadline before
+  opening a bodyless GET makes the handle report `.error (.connectionLost "the HTTP/2 connection read reached its deadline")` and `Session.close` report `some (.receiveFailed "the HTTP/2 connection read reached its deadline")`). Each row runs on the carrier loop's owner thread with
+  an executor that starts no background carriers, so the lane is driven only by
+  `StreamHandle.await` and `Session.close` and the observation order follows the check's call
+  order without sleeping.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build TransportLeanin &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-pinned-recv.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundPinnedRecvPeer.c &&
+    timeout --kill-after=1s 60s lake env lean \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+      --run check/contracts/OutboundPinnedRecvContract.lean "$artifacts/peer"'
+  ```
+
+- `transport-leanin` outbound mailbox contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after
+  `lake build TransportLeanin`; its check-owned loopback h2c peer
+  `check/contracts/OutboundMailboxPeer.c` is compiled into a temporary directory outside the
+  repository with `-pthread` and no TLS library, and the check executable takes the compiled peer
+  as its argument. The rows cover capacity-64 full refusal/FIFO, cross-thread wake cycles,
+  blocking body offer and close, and closed refusal/idempotence. It drives only the public
+  outbound session boundary (`Outbound.connect`,
+  `Session.openStream`, `openStreamDuplex`, `openSubscription`, `Session.close`,
+  `StreamHandle.await`/`cancel`/`deadline`, `SubscriptionHandle.await`/`complete`) beside the
+  peer and caller-owned body sources and gates; no private command mailbox, queue, or wake state
+  is named or reached. It covers four rows: `outbound-mailbox-capacity-full-fifo` (with the peer
+  withholding ordinal 65, 64 bodyless opens fill the capacity-64 mailbox before lane drive, the
+  65th open and a cancel while full return the exact full-mailbox refusal, awaiting handles 0..63
+  yields status 200, version major 2 and each handle's decimal ordinal body in FIFO order, a later
+  open yields `64`, cancelling `/sig` before any await yields canceled while `/keep` completes,
+  and the peer observes REQ 0..66 and one RST 65 8), `outbound-mailbox-wake-cycles-cross-thread`
+  (four cycles where a dedicated non-owner OS thread opens a bodyless stream while the owner
+  drives no lane until `StreamHandle.await`, yielding 200/version 2 and the cycle's ordinal body
+  in order), `outbound-mailbox-body-offer-waiting` (a gated three-piece streamed body parks an
+  off-lane worker, observes no further pull and a full-mailbox refusal while the body offer waits,
+  drains 64 queued opens and echoes the joined body with one `openReader` and four `next`
+  observations; and in a second phase closing the session while the body offer waits is
+  idempotent, fails the streamed handle with `.error (.connectionLost "the outbound HTTP/2 session was closed before the stream completed")`, and produces no wire for the queued opens),
+  and `outbound-mailbox-close-closed-refusal-idempotent` (two bodyless streams and a bodyless
+  subscription open before lane drive, first and second `Session.close` both return `none`,
+  post-close open/cancel/deadline return the exact closed-session failures,
+  `SubscriptionHandle.complete` returns `.ok ()`, awaiting the handles fails with the exact
+  closed-before-complete failure, and the peer prints no REQ or RST). Each row runs on the carrier
+  loop's owning thread with an executor that starts no background carriers, so the lane is driven
+  only by `StreamHandle.await` and `Session.close`; the peer binds only `127.0.0.1`, no public
+  network is used, and the standalone interpreter run runs under a 60-second outer timeout. The
+  contract is implementation-agnostic and remains green on the restored hand-rolled mailbox bytes.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build TransportLeanin &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-mailbox.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&
+    timeout --kill-after=1s 60s lake env lean \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+      --run check/contracts/OutboundMailboxContract.lean "$artifacts/peer"'
   ```
 
 - `transport-leanin` pinned HTTP/2 contracts. Each pinned h2 route contract is its own check
@@ -597,6 +928,7 @@ Run every command through the flake from the repository root.
   against that loop, and keeps the connection inside the continuation; a multi-row check gives
   each row its own
   `withCarrierLoop`, since each loop is bound to its own harness clock.
+
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/transport-leanin &&
@@ -652,14 +984,17 @@ Run every command through the flake from the repository root.
   with the public `Config` recursor control compiled beside each absence probe to establish the
   environment the probe was compiled in; the documented public observations must still
   elaborate.
+
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && bash check/contracts/verify-connection-opaque.sh'
   ```
+
 - `transport-leanin` connect-budget contract. Pins through `Config.resolver` the DNS-inclusive
   connect budget on the pinned HTTP/2 and ordinary HTTP/1.1 connect paths, and resolver-order
   failover on the default pinned HTTP/1.1 connect path, against the package-local loopback peer
   compiled into a temporary artifact directory outside the repository and driven only over
   loopback; the check executable takes the compiled peer through `TRANSPORT_LEANIN_PEER`.
+
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/transport-leanin &&
@@ -669,6 +1004,28 @@ Run every command through the flake from the repository root.
     cc -O2 -std=c11 -Wall -Wextra -o "$artifacts/peer" peer/peer.c -lssl -lcrypto &&
     TRANSPORT_LEANIN_PEER="$artifacts/peer" timeout --kill-after=1s 60s lake exe transport-leanin-connect-budget-contract'
   ```
+
+- `transport-leanin` seam contracts. Three targets run from the package directory: the
+  connect-race contract drives the public `TransportLeanin.connect` resolution race with a
+  recording resolver, binds only a check-owned `127.0.0.1` listener in its lookup-win row, and
+  opens no peer process; the send-admission contract drives the public exchange send-pump
+  admission against the tracked `fixtures/suite/peer.c` fixture peer, which it compiles with `cc`
+  into a temporary directory outside the repository and starts on loopback; and the pool-wait
+  contract drives the public `sharedPooledPool` raw-`IO.Error` rethrow through an injected
+  resolver and opens no peer process or listener. The checks use loopback only and no external
+  network.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build transport-leanin-connect-race-contract &&
+    lake exe transport-leanin-connect-race-contract &&
+    lake build transport-leanin-send-admission-contract &&
+    lake exe transport-leanin-send-admission-contract &&
+    lake build transport-leanin-pool-wait-contract &&
+    lake exe transport-leanin-pool-wait-contract'
+  ```
+
 - `transport-leanin` connect-redirect contract. Pins the outbound HTTP/2 dispatcher's
   redirect-following route `Outbound.connectRedirecting` end to end against the package-local
   loopback h2c peer `check/H2OutboundRedirectPeer.c` (compiled with `-pthread` and no TLS
@@ -694,6 +1051,7 @@ Run every command through the flake from the repository root.
   cursor is still latched with zero post-response DATA after the latch release, the full-body
   control, and the route's early 302 hop followed with the dropped source never reopened). The
   check executable takes the compiled peer through `TRANSPORT_LEANIN_PEER`.
+
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/transport-leanin &&
@@ -703,10 +1061,63 @@ Run every command through the flake from the repository root.
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/H2OutboundRedirectPeer.c &&
     TRANSPORT_LEANIN_PEER="$artifacts/peer" timeout --kill-after=1s 60s lake exe transport-leanin-connect-redirect-contract'
   ```
+
+- `transport-leanin` connect-placement standalone contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after `lake build TransportLeanin`; its peer is the tracked `fixtures/h2/h2-peer.c` compiled with `-pthread` and the
+  TLS libraries into a temporary directory. A lane-1 task on a three-carrier executor, with lane
+  0's carrier thread held from the B-open wait through `Session.close` and lane 2 held across both
+  stream outcomes, gets `.ok session` homed on lane 1, streams A and B complete with their own
+  responses (200/`first-body` and 201/`second`, version major 2), and `Session.close` returns
+  `none`.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build TransportLeanin &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-connect-placement.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
+    timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectPlacementContract.lean "$artifacts/h2-peer"'
+  ```
+
+- `transport-leanin` connect-wake-key standalone contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after `lake build TransportLeanin`; its peer is the tracked `fixtures/h2/h2-peer.c` compiled with `-pthread` and the
+  TLS libraries into a temporary directory. It drives the same public route with the tracked
+  `fixtures/h2/h2-peer.c` and the same lane-0 and lane-2 holds, pinning that the command wake and
+  completion pushes reach owner lane 1.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build TransportLeanin &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-connect-wake-key.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
+    timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectWakeKeyContract.lean "$artifacts/h2-peer"'
+  ```
+
+- `transport-leanin` owner-affinity-pool standalone contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after `lake build TransportLeanin`; its peer is the tracked `peer/peer.c` compiled into a temporary directory and
+  started in mode `reuse-distinct-response`. It pins the owner-affinity `pooledPool` route: two
+  path-distinct requests `/caller-a` and `/caller-b` return `first` and `other` on one reused
+  carrier under a live competing carrier 1 and worker-0 pump controls, with the carrier-1 gate task
+  held and the sweep reporting no close failure.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build TransportLeanin &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-owner-affinity-pool.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -o "$artifacts/peer" peer/peer.c -lssl -lcrypto &&
+    timeout --kill-after=1s 30s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/OwnerAffinityContract.lean "$artifacts/peer"'
+  ```
+
 - `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn
   fixtures directory; no public network. Its LeanIn deadline case is the third real-clock
   case (a 100 ms deadline under a 10 s outer ceiling), and the stop path is tested
   separately.
+
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/websocket-leanin &&
@@ -715,12 +1126,29 @@ Run every command through the flake from the repository root.
     lake exe websocket-leanin-check /tmp/websocket-leanin-peer ../transport-leanin/peer/fixtures'
   ```
 
+- `websocket-leanin` standalone contracts. The ten contract files under
+  `packages/websocket-leanin/check/` — `SocketCloseCodeContract`, `SocketConnectContract`,
+  `SocketDeferredPongContract`, `SocketEmptyMessageContract`, `SocketEofNoCloseContract`,
+  `SocketMixedUseContract`, `SocketParkedCloseContract`, `SocketStreamRecvContract`,
+  `SocketWriteAfterPeerCloseContract`, and `StreamErrorMappingContract` — run from the package
+  directory through `lake env lean ... --run` because no `lake_exe` target exists for them, after
+  `lake build WebSocketLeanin`. `SocketConnectContract` takes the compiled loopback peer path as
+  its argument.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/websocket-leanin &&
+    lake build WebSocketLeanin &&
+    lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/<Name>.lean'
+  ```
+
 - Loopback interop harness smoke. This is a developer validation harness for the interop
   suites under `tests/interop/`, not a supported client route. It starts nghttpd (h2c) and
   nginx (TLS) on dynamically allocated `127.0.0.1` ports with a temporary document root,
   certificates and logs, fetches the same static file with `nghttp` over h2c and with OpenSSL's
   `s_client` over TLS, and exercises readiness failure and bounded termination. No public network
   is used.
+
   ```bash
   nix develop "path:$PWD" -c bash tests/interop/smoke.sh
   ```
@@ -728,6 +1156,7 @@ Run every command through the flake from the repository root.
 - `websocket-std` setup-phase check. Package-only, real-clock and bounded: a loopback
   target with a configured setup deadline, guarded by a 10 s outer ceiling; it uses no
   public network and is not part of the deterministic suite.
+
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/websocket-std && lake build WebSocketStd && timeout --kill-after=1s 10s lake env lean --run check/Runtime.lean'
   ```
@@ -743,6 +1172,7 @@ Run every command through the flake from the repository root.
   used. The suite builds `TransportStd` and runs its Lean check with
   `lake env lean --run` from that package's directory, so the check resolves the adapter's
   modules from the package environment while the source itself lives under `tests/`.
+
   ```bash
   nix develop "path:$PWD" -c bash tests/interop/http1/run.sh
   ```
@@ -761,9 +1191,11 @@ Run every command through the flake from the repository root.
   driver's topology, and cannot observe an effect reached through a constant outside the listed
   families or through a non-`Http.H2` helper beyond the library's closure constraint. Run from
   the repository root after the library is built:
+
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
   ```
+
 - HTTP/2 interop against nghttpd. The suite starts one h2c and one TLS nghttpd instance on
   dynamically allocated `127.0.0.1` ports with a temporary document root and logs, both with
   `--echo-upload` and `--window-bits=8`. Each run generates its own CA and `localhost` server
@@ -787,6 +1219,7 @@ Run every command through the flake from the repository root.
   not link that archive, so the interpreter cannot start the TLS case. The runner runs that
   executable from the nested package directory, passing the generated CA path explicitly for the
   TLS case.
+
   ```bash
   nix develop "path:$PWD" -c bash tests/interop/h2/run.sh
   ```
@@ -815,6 +1248,7 @@ Run every command through the flake from the repository root.
   whatever the scrub's outcome, and cleanup fails and reports the per-run root without key material
   either way. The suite's own checks exercise that retained-root scrub, the fallback removal, and
   injected removal failures before starting nginx. No public network is used.
+
   ```bash
   nix develop "path:$PWD" -c bash tests/interop/mtls/run.sh
   ```
@@ -838,6 +1272,7 @@ Run every command through the flake from the repository root.
   for `GET /ws` with status 101. Autobahn `wstest`, outbound fragmentation and an explicit client
   ping are reported as named `GAP` lines, never as passes. Normal harness cleanup stops every
   server and removes the per-run root; no public network is used.
+
   ```bash
   nix develop "path:$PWD" -c bash tests/interop/ws/run.sh
   ```
@@ -845,7 +1280,11 @@ Run every command through the flake from the repository root.
 The benchmark surface has its own advisory (non-gating) checks, which assert the benches'
 observable structure and are not part of the gating set; the recorded figures and each bench's
 construction live in `docs/PERFORMANCE.md`, and the benchmarks themselves are measurement tools,
-not checks.
+not checks. The paired serving and dispatcher drivers (`bench/scripts/run-paired-serving.sh` and
+`bench/scripts/run-paired-dispatcher.sh`) measure two exported trees in one session beside the
+paired `h2-serve-4` driver, and the recorded LaneHandoff paired results and revert decision live
+in `docs/PERFORMANCE.md` under **Paired workstation run: Dispatch mailbox LaneHandoff adoption
+and outbound mailbox revert (LeanIn v0.22.1)**.
 
 - Dev-shell anchor toolchains: asserts the dev shell resolves `node`, `cargo`, and `rustc`
   hermetically under `/nix/store` with `h2load` present; invoked with plain bash from the
@@ -858,16 +1297,43 @@ not checks.
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/microbench-structure.sh
   ```
-- Serving modes: asserts every serving mode announces its port, serves a small h2load load
-  cleanly bound to the announced port, and exits 0 on stdin EOF:
+- Serving modes: asserts each plain HTTP serving mode it drives announces its port, serves a small
+  h2load load cleanly bound to the announced port, and exits 0 on stdin EOF, and adds one
+  `h2-serve --metered` run; the `ws-serve` upgrade mode is covered by the WebSocket shape contract
+  instead; asserts the `serve-carrier` row count, carrier-to-worker binding, cadence, and metered
+  flag, with snapshot values never asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
   ```
 - Serving matrix shape: asserts the matrix driver executes all sixteen arms (ours and the anchors,
   including the matched `-m 1` h2 arms) in alternating rounds with keyed summaries, version
-  metadata, and raw files:
+  metadata, and raw files, and asserts `matrix-carrier` row grouping beside each measured Lean
+  arm's `matrix` row and their absence for anchors and warmup, with snapshot values never
+  asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
+  ```
+- Paired `h2-serve-4` driver shape: asserts the paired driver prints keyed metadata and
+  alternating A/B paired lines with load before and after, clean counts, and raw files, with
+  values never asserted:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serve-4-shape.sh
+  ```
+- Paired serving-arm shape: asserts `bench/scripts/run-paired-serving.sh` prints keyed
+  `pairsrv-meta` metadata bound to the inputs and alternating A/B `pairsrv` lines with load before
+  and after, mode, workers, request and warmup counts, clean server runs and raw per-(round, arm)
+  files for `h1-dispatched-mailbox`, with observed values never asserted:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/paired-serving-shape.sh
+  ```
+- Paired dispatcher shape: asserts `bench/scripts/run-paired-dispatcher.sh` prints keyed
+  `pairdisp-meta` metadata bound to the inputs, alternating tree order across rounds (A then B on
+  odd rounds, B then A on even rounds), four pass rows per tree run in baseline pass 1,
+  worker0-contention pass 1, baseline pass 2, worker0-contention pass 2 order, load before and
+  after, clean peer/client runs and raw per-(round, tree) files, with observed values never
+  asserted:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/paired-dispatcher-shape.sh
   ```
 - Decomposition shape: asserts the decomposition instrument builds natively and prints its keyed
   meta lines, one validation line per component row, the six component rows in pipeline order over
@@ -876,15 +1342,32 @@ not checks.
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/decomp-shape.sh
   ```
+- H1 decomposition shape: asserts the HTTP/1.1 decomposition instrument builds natively and
+  prints its keyed meta lines, one validation line per component row, the four component rows in
+  pipeline order over two passes, and cycle and remainder lines per pass against a
+  `bench-serving --mode h1-shared` loopback peer, with figures never asserted:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/h1-decomp-shape.sh
+  ```
 - Anchor servers: asserts each anchor announces its port, serves cleanly, serves the
   byte-identical fixed body (digest relation against `bench-serving`), and exits 0 on stdin EOF:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/anchor-servers.sh
   ```
 - Dispatcher shape: asserts the dispatcher's two arms alternate A B A B with keyed meta and
-  summary lines against a loopback peer:
+  summary lines against a loopback peer on plain and metered runs, and asserts `dispatcher-carrier`
+  row pass binding and adjacency to the summary lines, with snapshot values never asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/dispatcher-shape.sh
+  ```
+- WebSocket shape: asserts the WebSocket bench driver builds and runs `bench-serving --mode ws-serve` and the raw TCP octet echo ceiling peer (`bench/scripts/ws-ceiling-peer.c`), prints
+  the keyed `wsbench-meta` lines with required keys once, one `wsbench validation <arm>=ok` line
+  per declared arm, and the measured upgrade, echo, socket, and ceiling lines in declared arm
+  order across rounds with their `peer` bindings, while asserting output shape only and never
+  asserting measured values; covers `bench-websocket`,
+  `bench/scripts/run-websocket-bench.sh`, and the `ws-serve` mode:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh
   ```
 - Performance doc shape: asserts `docs/PERFORMANCE.md` carries its construction, fairness,
   cadence, and reproduction sections with the recorded facts and no process vocabulary:
@@ -894,8 +1377,10 @@ not checks.
 
 ## Dependencies
 
-The adapter and server packages pin their native dependencies. The suite requires them by path, so
-its own manifest inherits the adapters' resolved pins.
+The adapter and server packages pin their native dependencies. The suite and bench require them by
+path, so their manifests inherit the adapters' resolved pins; the nested
+`http-server-leanin/check/contracts` package carries its own LeanIn requirement at the same
+`v0.22.1` tag.
 
 - `sc_tls` is pinned to the `v0.7.0` release tag (`bc21224`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -925,12 +1410,14 @@ its own manifest inherits the adapters' resolved pins.
   from the effective trust file or those bundles is refused as `setup` before the handshake, and
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.18.0`
-  release tag (`1fabec3`). It carries `cancelled` in `LeanIn.Net.Error`, reported distinctly from
-  `deadline` (`v0.15.0` re-typed the `ConnectedStream` error channel from `IO.Error` to
-  `Net.Error`); the carrier failure mapping keeps those two reasons distinct in the detail it
+
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.22.1`
+  release tag (`cc6a4c3987580e1473dd51e3fe70974e92933d1b`). It carries `cancelled` in
+  `LeanIn.Net.Error`, reported distinctly from `deadline` (`v0.15.0` re-typed the
+  `ConnectedStream` error channel from `IO.Error` to `Net.Error`); the carrier failure mapping
+  keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.18.0` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.22.1` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -970,9 +1457,125 @@ its own manifest inherits the adapters' resolved pins.
   `Runtime.connectPinned` for pinned outbound connect (section "Outbound pinned story
   (#179)"), and `Runtime.Pinned.race2` for the pinned two-arm race (section
   "Stop-raced receive and the pinned two-arm race (#180)"). Of the three, `recvUntil` remains
-  deliberately unadopted (the head scanning stays pure and theorem-backed); `connectPinned` and
-  `race2` are adopted by the outbound h2 dispatcher (`TransportLeanin/H2/Outbound.lean`),
-  whose contracts pin their use. This note records the upstream additions.
+  deliberately unadopted (the head scanning stays pure and theorem-backed); `connectPinned` is
+  adopted by the outbound h2 dispatcher (`TransportLeanin/H2/Outbound.lean`), whose contracts
+  pin its use, and `race2` was adopted there until the `v0.20.0` note below superseded it.
+  This note records the upstream additions.
+
+  LeanIn `v0.20.0` retires `Runtime.Pinned.race2`: the machine-target cutover deletes the
+  transitional combinator together with its `tcpClient pinnedrace2` mode and `PRS2` scenario,
+  and the replacement selection API is `LeanIn.Runtime.select` over `SelectArm` cell and
+  timer arms, pinned by `tests/select-contract.md` and `tests/persistent-read-probe.md`
+  (`docs/releases/0.20.0.md`, section "Machine target (M1–M5)", item M5 "migrated-surface
+  cutover and `Pinned.race2` retirement"). The outbound h2 dispatcher
+  (`TransportLeanin/H2/Outbound.lean`) adopts the replacement: its lane park awaits
+  `LeanIn.Runtime.select` over the connection read cell and the mailbox wake cell through the
+  connection route's machine-await (`PinnedConn.route`), which delivers the resumed lane step
+  on the owner lane and registers the parked await under the connection's owner stop, so a
+  stop while parked aborts the await once with the route's closed settlement error and a late
+  cell completion runs no lane continuation (composition in `docs/design/12-machine-spec.md`,
+  sections "Spawn, select, and timer forms", "Composition: machine-to-machine call as
+  semantics", and "The await story: context-independence and delivery"). The `v0.18.0`
+  `race2` adoption noted above is therefore superseded. This note records the upstream
+  retirement and the dispatcher's adoption.
+
+  LeanIn `v0.21.0` carries the awaited-pinned-connection waiter-delivery fix (#217): awaited
+  `Io.recv`, `recvOnRegistered`, `send`, `sendAll`, `sendAllWithRefusal`, `shutdown`,
+  `closeWaitWithRefusal` and `recvStall` completions on pinned connections route through the
+  connection route's `ownerPush` rather than shared inject/spawnLocal, keeping resumed
+  continuations on the owner lane across LIFO flush and sibling-carrier delivery
+  (`docs/releases/0.21.0.md`, section "Pinned-connection awaited waiters (#217)"). The server
+  package's HTTP/2 route now runs one long-lived compiled connection machine per connection
+  (handshake and frame/event loop in one machine, launched once through the connection route's
+  `route.run` from the single `runPinnedMachine` site in `serveConnection`, with compiled
+  event-loop children called recursively and the reader spawned as a compiled child) plus a
+  persistent owner-lane `Pinned` writer child over a bounded FIFO channel with coalesced
+  `sendAll` batches and awaited completion cells, because `PinnedConn.send`/`sendAll` are
+  `Pinned`-monad only; the per-event route-event awaits and the interim CPS retention comment and
+  its flip condition are retired. The compiled-machine/finalizer work (#205) is now adopted for
+  response-delivery, per-stream worker, server-shell, Exchange watcher and Exchange send shells:
+  `pumpBody` and `deliverResponse` run as compiled machines whose blocking-pool awaits go through
+  `LeanIn.Async.awaitOp` on the route's shared push; `streamWorker` is a compiled machine
+  launched through `spawnShared` with the ordinary join/withdrawal task handle; `serveShared`
+  runs a compiled per-connection body over `handleConnectionBuffered` through the required
+  `Shared.ofEAsync` constructor and `mailboxJobWithState` offers a compiled job through the
+  `Task.Async Unit` mailbox seam; and Exchange `wakeOn` and `startStopWatcher` are compiled
+  machine children started through `Task.Async.spawn`, with `spawnSendStep` a compiled machine
+  whose top-level `finally do` finalizer closes the exactly-once admission announcement. The
+  remaining retained sites name their real remaining prerequisites: H2 `readerLoopMachine` runs
+  as a compiled pinned-body child spawned from the connection's long-lived compiled machine
+  through the connection route's owner-lane machine-await using `PinnedConn.recvWith?` with the
+  route's clock and per-call controls, feeding the event channel, while `serveConnection`'s
+  `Pinned.spawn` starts only the persistent owner-lane writer child, whose `Pinned` form remains
+  because `PinnedConn.send`/`sendAll` are `Pinned`-monad only; Exchange `settleAsData` keeps its
+  item guard because raw IO step throws remain outside compiled finalizers and caller-supplied
+  resolver children can throw, so its prerequisite is a compiled item-guard/finalizer covering
+  raw step throws or a changed caller-child contract; and `spawnSendStep`'s raw `pool.submit`
+  throw remains outside the finalizer guarantee, an unreachable path after pool shutdown on the
+  public entries. The `v0.21.0` `ConnectedStream.recv?` field is advertised by
+  `packages/websocket-leanin`'s `Socket.stream`
+  over `Socket.readWith?`, carrying each receive's stop token and relative deadline through
+  `ReceiveControls` — outer `none` for a caller stop, `some none` for end of stream,
+  `some (some bytes)` for data, and the typed `StreamError.deadline` on expiry — pinned by
+  `check/SocketStreamRecvContract.lean`. `PinnedConn.recvWith?` itself (#209) is now adopted at
+  the remaining pinned-conn read sites: H2 `readerLoopMachine` via the owner-route machine-await,
+  spawned as a compiled child of the connection's long-lived compiled machine (`Pinned.spawn`
+  starts only the persistent owner-lane writer child), the server pinned route read sites
+  (`readHeadPinned`, `PinnedBodyCursor.next`) and
+  `UpgradeChannel` (`recv` through `recvWith?`; additive `UpgradeChannel.recvWith?` with the typed
+  receive outcome), with the additive route `PinnedReadControls` (`clock?`, `stop?`,
+  `readDeadline?`) accepted as `H2Options.readControls` and as the trailing optional parameter on
+  `serve`, `serveUpgrade`, `serveDispatchedWithReport` and `serveDispatched`, and Outbound
+  `readServerSettings`/`readChild` through the existing caller `Controls` (`clock`, `stop`,
+  `readDeadline`, `deadlineAt`); the default empty controls preserve the existing read behavior,
+  and `DispatchOptions.stop?` remains route teardown only. The remaining `v0.21.0` additions are
+  not adopted in this change and remain follow-up scope: the
+  heterogeneous-awaitable select idiom documentation (#211), the listener abort flake fix
+  (#207), and the lane-handoff common core with SPSC/MPSC handoffs (#214/#215). `serveDispatched`
+  adopts `Runtime.Drain` as its route-level handler and group teardown episode, composed with
+  `Task.Cancel` cooperation for its
+  handlers (#197 narrow ownership; #208 teardown ordering and refusal remedy): a stop token stops
+  route admission and handlers, not LeanIn's listener, and inline handlers that ignore cancellation
+  keep its close waiting; those limits are recorded in the package README. The benchmark drivers adopt the
+  plain-executor carrier snapshot (#212): `bench-serving` and `bench-dispatcher` read
+  `Executor.carrierSnapshot`/`Executor.carrierSnapshots` per carrier beside the headline rows,
+  printing `serve-carrier` and `dispatcher-carrier` rows, and `run-serving-matrix.sh` forwards
+  the server's rows beside each measured Lean arm's `matrix` row as `matrix-carrier` rows. The
+  rows are diagnostic corroboration of CPU burn versus parked waiting per carrier, with values
+  never asserted; they are emitted on plain and metered runs and never metered-only, read after
+  route or pass return and before executor stop (the dispatcher includes the discard warmup
+  baseline pass 0), and leave the metered `Metrics.carriers` counters untouched. This note
+  records the upstream fix and the route's adoption, together with the benchmark drivers' snapshot
+  adoption.
+
+  LeanIn `v0.22.1` is the release at commit
+  `cc6a4c3987580e1473dd51e3fe70974e92933d1b` (`docs/releases/0.22.1.md`), a patch over
+  `v0.22.0` (`1970f969e747ee680efae4af3e7a5a50bb4c753b`, PR #221, `docs/releases/0.22.0.md`)
+  that carries the v0.22.0 contents: a backend-neutral lower-layer runtime contract and abstract
+  Lean protocol model (#218/#228; an abstract protocol model, with no weak-memory or
+  implementation proof claimed), a pure-Lean wake/waiter wrapper pass preserving owner-lane,
+  cancellation and typed-outcome semantics (#219), and a pinned-lane foreign batch detach that
+  keeps the owner FIFO mutex-free (#125). Compiled machines gain a direct-machine fast path (#220
+  evaluation, #227 implementation: ready-first `select` lowering, in-step ready
+  channel/mutex/semaphore paths, and immediate single-use `spawn`+`join` collapse to
+  `spawnAwait`), while parked/cancellation direct waiter descriptors remain deferred and CPS
+  remains reference semantics. The 0.22.0 line adds a compiled item guard that routes raw
+  `IO.Error` throws from caller-supplied `Task.Async` computations, awaited-token entries and
+  pushed context-route entries once into the machine failure channel and settles spawned child
+  handles (#223), the plain machine-awaitable pinned receive `PinnedConn.recvAsync` alongside
+  `recvWith?` (#224), machine-awaitable bracket settlement preserving ordinary-completion
+  finalizer-failure precedence through an optional failure sink on `Async.finallyWith` (#225),
+  and machine-typed callback interface guidance (#226). The fixed-worker 0.22 rerun (#222) fixes
+  the intermittent SPSC benchmark hang and pins it by the handoff-hang contract (#229); the
+  fixed-worker Node/Tokio comparison (#230) records device, commit, load and limits; software-only
+  perfstat and the separate-host echo limits are recorded in #213. The v0.22.1 patch fixes the
+  `serveShared` handler-entry placement regression (#233) at commit
+  `fe816818dc56dfe5d596cd80fee33cbc2aa985d1`: `ConnImpl.joinPush` uses the published non-pinned
+  connection route's non-deferred `foreignPush` for capability-less awaited contexts instead of
+  `ctx.resumeShared`, so the served body entry stays on the loop owner thread as observed by
+  leanin's CMS2 check. No source adoption of #223/#224/#225 at keep-list sites or of the
+  LaneHandoff common core (#214/#215) is made in this pin update; those remain follow-up scope,
+  and the `v0.22.1` tag with the #229 fix satisfies the LaneHandoff prerequisite.
 
 ### LeanIn 0.10 follow-ups
 

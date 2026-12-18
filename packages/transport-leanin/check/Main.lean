@@ -3152,7 +3152,7 @@ def checkForeignCloseRefused (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExec
           callerDone.resolve outcome) _root_.Task.Priority.dedicated
         let foreign : Except IO.Error (Except Error (Except ConnectionError Unit)) ←
           try
-            LeanIn.Runtime.runOn lp e (LeanIn.Runtime.awaitPromiseE hooks callerDone)
+            LeanIn.Runtime.runOn lp e (LeanIn.Runtime.Leaf.awaitPromiseE hooks callerDone)
           catch error => pure (.error error)
         let callerJoin ← (IO.wait callerThread : IO (Except IO.Error Unit))
         let secondStart ← runEA lp e (Connection.start connection (getRequest second) controls)
@@ -3459,13 +3459,13 @@ def checkSharedPooledPool (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecuto
             -- caller waits on the release gate, so the two sends reach the pool one at a time
             -- through one reused carrier while both callers stay live.
             let firstOutcome : Except IO.Error SharedSendResult ←
-              try pure (.ok (← LeanIn.Runtime.runOn lp e (LeanIn.Runtime.awaitPromiseE hooks firstDone)))
+              try pure (.ok (← LeanIn.Runtime.runOn lp e (LeanIn.Runtime.Leaf.awaitPromiseE hooks firstDone)))
               catch error => pure (.error error)
             let secondThread ← IO.asTask
               (sharedGatedForeignSend pool secondUrl secondTid secondDone release)
               _root_.Task.Priority.dedicated
             let secondOutcome : Except IO.Error SharedSendResult ←
-              try pure (.ok (← LeanIn.Runtime.runOn lp e (LeanIn.Runtime.awaitPromiseE hooks secondDone)))
+              try pure (.ok (← LeanIn.Runtime.runOn lp e (LeanIn.Runtime.Leaf.awaitPromiseE hooks secondDone)))
               catch error => pure (.error error)
             -- Both shared calls were made with worker `1` registered and running.
             let stillRunning ← checkSharedWorkerOne "shared pool: after the shared sends" carriers
@@ -4443,14 +4443,14 @@ def checkUnpinnedSharedPool (lp : LeanIn.Runtime.Io.CarrierLoop) (e : CheckExecu
           _root_.Task.Priority.dedicated
         let firstOutcome : Except IO.Error SharedSendResult ←
           try pure (.ok (← LeanIn.Runtime.runOn lp e
-              (LeanIn.Runtime.awaitPromiseE hooks firstDone)))
+              (LeanIn.Runtime.Leaf.awaitPromiseE hooks firstDone)))
           catch error => pure (.error error)
         let secondThread ← IO.asTask
           (sharedGatedForeignSend pool secondUrl secondTid secondDone release)
           _root_.Task.Priority.dedicated
         let secondOutcome : Except IO.Error SharedSendResult ←
           try pure (.ok (← LeanIn.Runtime.runOn lp e
-              (LeanIn.Runtime.awaitPromiseE hooks secondDone)))
+              (LeanIn.Runtime.Leaf.awaitPromiseE hooks secondDone)))
           catch error => pure (.error error)
         release.resolve ()
         let firstJoin ← IO.wait firstThread

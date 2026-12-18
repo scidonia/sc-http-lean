@@ -24,6 +24,9 @@ require «transport-leanin» from "../packages/transport-leanin"
 /-- The serving routes the server executable drives. -/
 require «http-server-leanin» from "../packages/http-server-leanin"
 
+/-- The RFC 6455 client the WebSocket benchmark drives over the upgrade route. -/
+require «websocket-leanin» from "../packages/websocket-leanin"
+
 /-- The shared timing harness. A `lean_exe` compiles only its root module, so the modules the
 roots import are registered here as a library; the executable roots stay out of the library. -/
 @[default_target]
@@ -72,11 +75,41 @@ lean_exe «bench-dispatcher» where
   root := `DispatcherBench
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The WebSocket echo and throughput executable: upgrade, message, Socket+BufReader, and raw TCP
+ceiling arms against `bench-serving --mode ws-serve` and the loopback raw echo peer. -/
+@[default_target]
+lean_exe «bench-websocket» where
+  root := `WebSocketBench
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 /-- The per-stream serving-cost decomposition executable: six component rows over the fixed
 bodyless GET / workload plus cycle, throughput, and remainder rows against a
 `bench-serving --mode h2-serve` peer. It links the same native libraries as `bench-serving`. -/
 @[default_target]
 lean_exe «bench-h2-decomp» where
   root := `H2Decompose
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The HTTP/1.1 serving-cost decomposition executable: four component rows (`parse-head`,
+`handler`, `response-encode`, `socket-write`) over the fixed bodyless `GET /` workload plus a warm
+persistent keep-alive cycle and per-pass remainder rows against a
+`bench-serving --mode h1-shared` peer. It links the same native libraries as `bench-serving`. -/
+@[default_target]
+lean_exe «bench-h1-decomp» where
+  root := `H1Decompose
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The bench-side stage analysis executable: parses the route's single-line stage dump and the raw
+`h2load` output, reports per-stage p50/p99 and per-request crossing counts, and folds them into
+the decomposition-v2 rows with their provenance labels. -/
+@[default_target]
+lean_exe «bench-h2-stage» where
+  root := `H2StageAnalyze
+  srcDir := "."
+/-- The socket-write path micro-driver: times the same encoded fixed-response write stream to a
+real draining loopback peer and to a draining peer on the host's non-loopback interface address. -/
+@[default_target]
+lean_exe «bench-socket-write» where
+  root := `SocketWriteBench
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

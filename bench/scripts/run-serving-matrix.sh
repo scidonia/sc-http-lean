@@ -16,6 +16,7 @@ nrequests=10000
 out_dir="bench/results"
 
 arms=(h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1)
+skip_arms=()
 fixed_clients=4
 h2_max_streams=8
 warmup_arm=h1-serve
@@ -33,7 +34,7 @@ server_out=""
 server_fd_open=0
 
 usage() {
-  printf 'usage: bash bench/scripts/run-serving-matrix.sh [--rounds N] [--nrequests N] [--out DIR]\n' >&2
+  printf 'usage: bash bench/scripts/run-serving-matrix.sh [--rounds N] [--nrequests N] [--out DIR] [--skip-arm NAME]\n' >&2
 }
 
 cleanup_current() {
@@ -96,6 +97,15 @@ while [ "$#" -gt 0 ]; do
     out_dir="${1#--out=}"
     shift
     ;;
+  --skip-arm)
+    [ "$#" -ge 2 ] || fail "--skip-arm expects an arm name"
+    skip_arms+=("$2")
+    shift 2
+    ;;
+  --skip-arm=*)
+    skip_arms+=("${1#--skip-arm=}")
+    shift
+    ;;
   -h | --help)
     usage
     exit 0
@@ -120,6 +130,19 @@ if [ "$nrequests" -lt 1 ]; then
   fail "--nrequests must be at least 1, got $nrequests"
 fi
 [ -n "$out_dir" ] || fail "--out expects a non-empty directory"
+
+if [ "${#skip_arms[@]}" -gt 0 ]; then
+  kept_arms=()
+  for arm in "${arms[@]}"; do
+    keep=1
+    for skipped in "${skip_arms[@]}"; do
+      if [ "$arm" = "$skipped" ]; then keep=0; fi
+    done
+    if [ "$keep" -eq 1 ]; then kept_arms+=("$arm"); fi
+  done
+  [ "${#kept_arms[@]}" -gt 0 ] || fail "every declared arm was skipped"
+  arms=("${kept_arms[@]}")
+fi
 
 if ! [ -f bench/lakefile.lean ] || ! [ -f bench/ServeBench.lean ]; then
   fail "run from the repository root (bench/lakefile.lean not found under $PWD)"
@@ -212,6 +235,9 @@ printf 'matrix-meta hyper_version=%s\n' "$hyper_version"
 printf 'matrix-meta tokio_version=%s\n' "$tokio_version"
 printf 'matrix-meta out_dir=%s\n' "$out_dir"
 printf 'matrix-meta arms=%s\n' "${arms[*]}"
+if [ "${#skip_arms[@]}" -gt 0 ]; then
+  printf 'matrix-meta skipped_arms=%s\n' "${skip_arms[*]}"
+fi
 printf 'matrix-meta rounds=%s\n' "$rounds"
 printf 'matrix-meta nrequests=%s\n' "$nrequests"
 printf 'matrix-meta clients=%s\n' "$fixed_clients"
@@ -391,7 +417,8 @@ run_measurement() {
   local label="round=$round arm=$arm"
   local capture port rc parse_result load_out detail proto
   local req_s p50 p99 succeeded failed errored timed_out
-  local -a load_args=()
+  local carrier_row
+  local -a load_args=() carrier_rows=()
 
   capture="$(mktemp "${TMPDIR:-/tmp}/bench-matrix-server.XXXXXX")" ||
     fail "$label: mktemp failed for server capture"
@@ -451,6 +478,10 @@ run_measurement() {
   if [ "$rc" -ne 0 ]; then
     fail "$label: $arm exited $rc after stdin EOF (port $port)"
   fi
+  carrier_rows=()
+  while IFS= read -r carrier_row; do
+    carrier_rows+=("$carrier_row")
+  done < <(grep '^serve-carrier ' "$capture" 2>/dev/null || true)
   cleanup_current
 
   parse_result="$(parse_h2load_summary "$load_out")"
@@ -474,6 +505,12 @@ run_measurement() {
   if [ "$emit" -eq 1 ]; then
     printf 'matrix %s %s url_port=%s req_s=%s p50=%s p99=%s\n' \
       "$round" "$arm" "$port" "$req_s" "$p50" "$p99"
+    if [ "${#carrier_rows[@]}" -gt 0 ]; then
+      for carrier_row in "${carrier_rows[@]}"; do
+        printf 'matrix-carrier round=%s arm=%s %s\n' \
+          "$round" "$arm" "${carrier_row#serve-carrier }"
+      done
+    fi
   fi
 }
 

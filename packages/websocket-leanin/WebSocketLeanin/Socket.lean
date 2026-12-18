@@ -17,10 +17,34 @@
   delivers consecutive, non-duplicated, non-lossy octets; the view retains only what one read took
   past its request.
 
+  The `{read, timer, stop}` composition is not composed locally. `readWith?` passes its
+  `ReceiveControls` — the caller's stop token and relative `readDeadline` — unchanged to
+  `WebSocketLeanin.Client.receiveWith?`. The client measures the relative budget once on the
+  carrier's captured clock (`TransportLeanin.Takeover.readOrigin?`) and enforces it around each
+  carrier read, reaching the carrier through `TransportLeanin.Takeover.readWith?` with the stop
+  token and the remaining whole-millisecond bound. That carrier read is the runtime's cancelable
+  receive: `LeanIn.Net.Tcp.recv?`/`LeanIn.Net.Tcp.PinnedClient.recv?` reach
+  `LeanIn.Net.ReadSlot.recv?`. A stop or spent budget releases the receive admission and leaves
+  the client and carrier usable, and this package writes no local select or first-wins wrapper.
+
+  LeanIn v0.21.0 documents the heterogeneous-awaitable select idiom as `LeanIn.Runtime.select`
+  over `SelectArm.cell` and `SelectArm.timer` arms (`docs/async-guide.md`, section "Spawn,
+  select, and a timer"; `docs/interface.md` §4; `LeanIn/Runtime/VM.lean` `SelectArm`/`select`),
+  with homogeneous `select!` as `Task.select` sum sugar and, for arbitrary heterogeneous awaited
+  operations, the first-wins `RawCell` wrapper idiom (`docs/interface.md` §5). At v0.21.0 the
+  runtime's `ReadSlot.recv?` races its readiness, stop, and optional deadline watcher handles
+  with `Runtime.Leaf.race` (`LeanIn/Net/Transport.lean`), which `docs/interface.md` describes as
+  `select` followed by loser cancellation. The view relies on that runtime operation rather than
+  composing a select or wrapper itself.
+
   The upgrade stays hidden in `connect`: the request head, handshake validation, and carrier
   takeover all happen inside `Client.connect`, and no head, handshake, or takeover surface is
-  exposed here. `stream` supplies the `LeanIn.Net.ConnectedStream` record — the pinned v0.14
-  four-field shape — so LeanIn's `BufReader` and `BufferedWriter` wrap the view directly.
+  exposed here. `stream` supplies the `LeanIn.Net.ConnectedStream` record LeanIn v0.21.0 expects —
+  `read`, `write`, `flush`, `close`, and the optional `recv?` (and `recvUntil?`) — so LeanIn's
+  `BufReader` and `BufferedWriter` wrap the view directly. The view supplies `recv?` over
+  `readWith?`, delegating the caller's stop token and relative deadline through `ReceiveControls`
+  and measuring the budget on the carrier's captured clock, so `BufReader.read?` and
+  `BufReader.recvUntil?` observe stop, deadline, and typed outcomes through the view.
 -/
 import LeanIn.Net.Transport
 import WebSocketLeanin.Client
@@ -42,18 +66,33 @@ structure Socket where
 
 namespace Socket
 
-/-- Lift a `BaseIO` action into the view's error channel. -/
+/-- Lift a `BaseIO` action into the view's error channel.
+
+Mapping note: the lift is the library `EAsync.ofAsync (Async.ofIO (BaseIO.toIO action))` form; it
+steps the action in the caller's `Task.Ctx` verbatim and wraps its result in the channel's `ok`,
+with no `awaitOp` context synthesized, so the step's cancellation token and routes stay the
+caller's own. An `IO.Error` thrown by the action propagates out of the step as before, not into the
+`StreamError` channel. -/
 private def liftBase {α : Type} (action : BaseIO α) :
     LeanIn.Task.EAsync StreamError α :=
   LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (BaseIO.toIO action))
 
 /-- Thread one message-level computation onto the view's `StreamError` channel, mapping a failure
-through `Error.toStreamError` and leaving a value untouched. -/
+through `Error.toStreamError` and leaving a value untouched.
+
+Mapping note: the hand-written CPS constructor
+`⟨fun k ctx => action.step (fun result ctx' => k (match result with ...) ctx') ctx⟩` is replaced
+by the library's `EAsync.ofAsync` lift and a do-block that maps the inner result: `ofAsync action`
+steps the message-level action in the caller's `Task.Ctx` verbatim and wraps the `Except Error α`
+as the outer value, and the match maps a `.error error` through `Error.toStreamError`. The library
+lift is used rather than a machine `awaitOp` because the action may reach owner-bound carrier
+operations (`PinnedClient` steps compare the step's owner capability and identity) and `awaitOp`
+synthesizes an ownerless context. -/
 private def mapError {α : Type} (action : EA α) :
-    LeanIn.Task.EAsync StreamError α :=
-  ⟨fun k ctx => action.step (fun result ctx' => k (match result with
-    | .ok value => .ok value
-    | .error error => .error (Error.toStreamError error)) ctx') ctx⟩
+    LeanIn.Task.EAsync StreamError α := do
+  match ← LeanIn.Task.EAsync.ofAsync action with
+  | .ok value => pure value
+  | .error error => throw (Error.toStreamError error)
 
 /-- The largest payload one complete binary data message carries through this view. A write larger
 than this is split across several complete data messages in order, because peers and intermediaries
@@ -253,7 +292,7 @@ def flush (sock : Socket) : LeanIn.Task.EAsync StreamError Unit := do
 
 /-- The peer's close classification, read after a `none` read.
 
-The pinned v0.14 `ConnectedStream.read` returns only bytes, so a caller that must classify why the
+The pinned v0.21.0 `ConnectedStream.read` returns only bytes, so a caller that must classify why the
 stream ended reads this accessor after a `none` result: the peer close frame's code and reason
 when one was observed, or `none` when no close frame was seen (including a carrier that ended with
 no close handshake, which the read reports as the typed `.protocol` failure). It delegates to
@@ -270,14 +309,51 @@ released and a no-op after a peer-initiated close already ended the connection; 
 def close (sock : Socket) : LeanIn.Task.EAsync StreamError Unit :=
   mapError (WebSocketLeanin.close sock.client)
 
+/-- The cancelable receive the stream record advertises: one read under a caller stop token and
+relative deadline, delegated to `readWith?` with the view's zero-size 65,536-octet cap.
+
+The `ConnectedStream` hooks and clock parameters are accepted for interface conformance; the view
+uses its carried carrier captures and forwards the caller's stop and deadline in
+`ReceiveControls`. Data and view end/peer close become `some (some bytes)` and `some none`; the
+caller's stop (`.cancelled`) becomes outer `none` with no bytes consumed; every other error,
+including the typed `.deadline`, is rethrown unchanged. -/
+private def recvCancelable? (_hooks : LeanIn.Runtime.Hooks) (_clock : LeanIn.Runtime.Clock)
+    (sock : Socket) (stop : LeanIn.Task.Task Unit)
+    (deadline : Option Std.Time.Millisecond.Offset) :
+    LeanIn.Task.EAsync StreamError (Option (Option ByteArray)) := do
+  try
+    match ← readWith? sock { stop := stop, readDeadline := deadline } 0 with
+    | some bytes => return some (some bytes)
+    | none => return some none
+  catch error =>
+    match error with
+    | .cancelled => return none
+    | other => throw other
+
 /-- The view as a `LeanIn.Net.ConnectedStream`, so LeanIn's `BufReader` and `BufferedWriter` wrap
 it directly.
 
-The four-field record literal supplies `read`, `write`, `flush`, and `close`; it compiles against
-the pinned v0.14 record and against a later record that adds fields with defaults, since every
-field this shape sets is named. -/
+The record literal supplies `read` (`read?`), `write`, `flush`, `close`, and `recv?`, matching the
+LeanIn v0.21.0 record shape. `recv?` is supplied over `readWith?`, so `BufReader.read?` and
+`BufReader.recvUntil?` observe the caller's stop token and relative deadline through the view.
+
+`recv?` outcomes on the view's `StreamError` channel: outer `none` is the caller's stop — no bytes
+were consumed, the receive admission is released, and a later read returns the pending bytes;
+`some none` is the view's end of stream (peer close or observed end); `some (some bytes)` is data,
+at most 65,536 octets (the zero-size cap), where a short read is ordinary and retained suffix bytes
+come first; and a failure is thrown on `StreamError` with its constructor preserved — an expired
+relative budget is the typed `.deadline`, never flattened into outer `none`, and every other
+`StreamError` except `.cancelled` (`.protocol`, `.transport cause`, `.busy`, `.closed`, and the
+rest) is rethrown unchanged.
+
+The `ConnectedStream.recv?` `hooks` and `clock` parameters are accepted for interface conformance;
+the view reads through its own `readWith?`, which measures the relative budget on the carrier's
+captured clock and uses the carrier's captured controls, while forwarding the caller's `stop`
+token and relative `deadline` through `ReceiveControls`. `read?` and `readWith?` keep their
+existing behavior. -/
 def stream : LeanIn.Net.ConnectedStream StreamError Socket :=
-  { read := read?, write := write, flush := flush, close := close }
+  { read := read?, write := write, flush := flush, close := close,
+    recv? := some recvCancelable? }
 
 end Socket
 

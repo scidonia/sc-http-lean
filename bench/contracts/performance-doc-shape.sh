@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016
 # Contract: the performance document carries the recorded baseline with its
 # construction, fairness rule, cadence, and reproduction commands.
 #
@@ -6,13 +7,24 @@
 # record and the documented entry point for reproducing it.
 # Boundary: the document's bytes — headings, required facts, reproduction
 # commands, vocabulary. Figure values are workstation baselines that shift and
-# are deliberately never asserted.
+# are deliberately never asserted (the new recorded LaneHandoff figures are
+# asserted as recorded documentation facts; existing historical values and all
+# bench driver shape values remain unasserted).
 # Outcome: the document exists, is mdformat-clean, carries the required
 # headings and facts (the byte-identical body digest, the verified TCP_NODELAY
 # symmetry citation, the reference-instance cadence, the hyper runtime-model
-# gap framing, the workstation-baseline caveat), names the real reproduction
-# commands, contains no superseded busy-spin figures, and contains no process
-# vocabulary.
+# gap framing, the workstation-baseline caveat, the carrier-snapshot
+# Construction corroboration and cadence), carries the paired workstation
+# section heading and its construction facts, the W14 machine-line attribution
+# section heading with its section-scoped construction, attribution,
+# measurement, residual, and limits facts, names the real reproduction
+# commands including both paired commands and the three-arm paired command,
+# keeps the historical cross-run note with its old figures and commits,
+# contains no superseded busy-spin figures, no process vocabulary, and no
+# cross-run two-column h2-serve-4 headline row. It also carries the Paired
+# LaneHandoff mailbox run heading, its construction bullet and intro mention,
+# its raw tables, medians, decision/attribution, limits and cadence facts, its
+# reproducing commands, and the added whole-document guards.
 # Run from the repository root.
 set -u
 
@@ -46,6 +58,7 @@ require_heading serving '### Serving routes'
 require_heading dispatcher '### Outbound dispatcher'
 require_heading micro '### Pure-core microbenchmarks'
 require_heading reproducing '## Reproducing'
+require_heading paired '## Paired workstation run: h2-serve-4 (LeanIn v0.20.0 vs v0.21.0)'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS headings: all required headings present\n'
 fi
@@ -66,8 +79,59 @@ require_fact no-rivalry 'no rivalry is claimed'
 require_fact workstation-caveat 'workstation development-loop baselines'
 require_fact byte-identical 'byte-identical'
 require_fact parse-slice 'parseRequestHead'
+require_fact carrier-bullet 'Carrier snapshot rows (diagnostic, never asserted).'
+require_fact carrier-api '`Executor.carrierSnapshot`/`Executor.carrierSnapshots`'
+require_fact carrier-api-version 'plain-executor snapshot API (LeanIn `v0.21.0`, upstream #212)'
+require_fact carrier-row-serve 'serve-carrier'
+require_fact carrier-row-dispatcher 'dispatcher-carrier'
+require_fact carrier-row-matrix 'matrix-carrier'
+require_fact carrier-field-worker-index 'worker_index'
+require_fact carrier-field-park-count 'park_count'
+require_fact carrier-field-unpark-count 'unpark_count'
+require_fact carrier-field-queue-depth 'queue_depth'
+require_fact carrier-field-pinned-depth 'pinned_depth'
+require_fact carrier-independent-read 'independent approximate read at snapshot time'
+require_fact carrier-not-atomic 'not one atomic view'
+require_fact carrier-no-clock 'no clock is read'
+require_fact carrier-plain-and-metered 'available on plain and metered executors alike'
+require_fact carrier-metrics-untouched 'leaves the metered `Metrics.carriers` counters untouched'
+require_fact carrier-never-metered-only 'never confined to a metered-only run'
+require_fact carrier-diagnostic-corroboration 'diagnostic corroboration of CPU'
+require_fact carrier-burn-vs-parked 'burn versus parked waiting per carrier, never headline throughput'
+require_fact carrier-values-never 'their values are never'
+require_fact carrier-cadence-serving 'cadence=after-route-return-before-executor-stop'
+require_fact carrier-cadence-dispatcher 'cadence=after-pass-before-executor-stop'
+require_fact carrier-dispatcher-warmup 'including the discard warmup baseline pass 0'
+require_fact carrier-dispatcher-adjacency 'immediately before its `dispatcher <arm> <pass>` summary line'
+require_fact carrier-matrix-adjacency "immediately after that arm's \`matrix\` row"
+require_fact carrier-anchors-warmup-none 'anchors and warmup rounds emit none'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS facts: required construction facts present\n'
+fi
+
+paired_section="$(awk '/^## Paired workstation run: h2-serve-4 \(LeanIn v0\.20\.0 vs v0\.21\.0\)$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+require_paired_fact() {
+  if ! printf '%s\n' "$paired_section" | grep -qF -- "$2"; then
+    printf 'FAIL paired-facts: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_paired_fact paired-commit-a '397cca4896bb801d9da01a222d12e454639e60c8'
+require_paired_fact paired-commit-b '028bf276b7141a1f05ea0bdd4460bb70129289a7'
+require_paired_fact paired-leanin-pin-a 'b9ec88b8493b9e88fd1b176dc33f65e44a869aac'
+require_paired_fact paired-leanin-pin-b '65072940b3526cebdc3ae7163676362059f760ce'
+require_paired_fact paired-sctls-pin 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_paired_fact paired-same-session 'Construction: one session'
+require_paired_fact paired-alternation 'on the same host, alternating A then B'
+require_paired_fact paired-rounds 'three rounds (A B A B A B)'
+require_paired_fact paired-h2load 'h2load -n 4000 -p h2c -m 8 -c 4'
+require_paired_fact paired-warmup 'one discard 1000-request warmup runs on each arm'
+require_paired_fact paired-loadavg '`/proc/loadavg`, first field'
+require_paired_fact paired-load-columns '| Load before | Load after |'
+require_paired_fact paired-higher-arm 'Arm A recorded the higher req/s in'
+require_paired_fact paired-higher-all-rounds-no-causal 'all three rounds; no causal attribution beyond the recorded paired numbers is claimed.'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS paired-facts: paired heading and construction facts present\n'
 fi
 
 require_command() {
@@ -93,6 +157,18 @@ if [ "$fail" -eq 0 ]; then
   printf 'PASS reproducing: real invocations named\n'
 fi
 
+require_reproducing_command() {
+  if ! sed -n '/^## Reproducing$/,$p' "$doc" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-paired: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_reproducing_command paired-driver 'bench/scripts/run-paired-h2-serve-4.sh'
+require_reproducing_command contract-paired 'bench/contracts/paired-h2-serve-4-shape.sh'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS reproducing-paired: paired driver and contract named\n'
+fi
+
 if grep -qi 'busy-spin' "$doc"; then
   printf 'FAIL supersession: busy-spin construction or figures present\n' >&2
   fail=1
@@ -103,6 +179,859 @@ if grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal)\b' "$doc"; the
 fi
 if [ "$fail" -eq 0 ]; then
   printf 'PASS guards: no superseded figures, no process vocabulary\n'
+fi
+
+require_historical_fact() {
+  if ! grep -qF -- "$2" "$doc"; then
+    printf 'FAIL historical: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_historical_fact historical-label 'Historical note: the earlier cross-run `h2-serve-4` pair'
+require_historical_fact historical-v020-figure '7450.125 req/s (7128.55–7771.70)'
+require_historical_fact historical-v021-figure '4183.57 req/s (3631.57–4735.56)'
+require_historical_fact historical-v020-commit ' at `397cca4`'
+require_historical_fact historical-v021-commit '`028bf27` (pinned-route event awaits'
+
+if grep -qF '| `h2-serve-4` | 7450.125 (7128.55–7771.70) | 4183.57' "$doc"; then
+  printf 'FAIL supersession: cross-run two-column h2-serve-4 row present as headline\n' >&2
+  fail=1
+fi
+v021_section="$(sed -n '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/,/^## Paired workstation run:/{/^## Paired workstation run:/d;p}' "$doc")"
+if printf '%s\n' "$v021_section" | grep -qE '^\| `h2-serve-4` \|'; then
+  printf 'FAIL supersession: v0.21.0 section still carries a headline h2-serve-4 row\n' >&2
+  fail=1
+fi
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS paired-guards: historical note present, cross-run two-column row absent\n'
+fi
+
+require_heading h1-decomp '## Recorded workstation development-loop HTTP/1.1 serving-cost decomposition'
+
+h1_section="$(awk '/^## Recorded workstation development-loop HTTP\/1\.1 serving-cost decomposition$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+require_h1_fact() {
+  if ! printf '%s\n' "$h1_section" | grep -qF -- "$2"; then
+    printf 'FAIL h1-facts: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_h1_fact h1-caveat-no-attribution 'canonical reference-instance rows and the historical sections above are unchanged; no cross-run'
+require_h1_fact h1-construction 'Construction: recorded by `bench-h1-decomp` run'
+require_h1_fact h1-peer 'against a `bench-serving --mode h1-shared` peer (1 carrier, fixed 200-byte body) on loopback'
+require_h1_fact h1-peer-exit 'the instrument exited 0 and the peer exited 0 after stdin EOF.'
+require_h1_fact h1-inmemory-mirror 'The four component rows are in-memory mirrors over public surfaces over the fixed workload: a'
+require_h1_fact h1-request-workload 'bodyless `GET /` with the four fixed request headers (`Host`, `User-Agent`, `Accept`,'
+require_h1_fact h1-small-allocs-heartbeat 'Each row also reports `small-allocs/op` from `IO.getNumHeartbeats` reads taken'
+require_h1_fact h1-cycle-carrier "The cycle is client-observed through the repository's public persistent HTTP/1.1 carrier"
+require_h1_fact h1-warm-connection 'one warm persistent keep-alive connection to the same'
+require_h1_fact h1-warmup-excluded 'discard warmup requests excluded before the'
+require_h1_fact h1-timed-sequential 'timed requests, then 1000 timed requests strictly one at a time on that same warm connection.'
+require_h1_fact h1-connect-excluded 'TCP connect/accept and connection close are excluded from timing. For each timed request the'
+require_h1_fact h1-remainder-computation "computed per pass as that pass's cycle \`ns/op\` minus the same pass's in-memory \`parse-head\`,"
+require_h1_fact h1-remainder-socket '`handler`, and `response-encode` `ns/op` values; the `socket-write` row is reported alongside'
+require_h1_fact h1-response-encode-mirror-public 'a bench-side mirror of the private `HttpServerLeanin.Server.writeResponseBuffered` path over public `Http.Server.Response`, `Http.Header`, and `Http.H1.encodeResponseHead`, isolated from the socket:'
+require_h1_fact h1-limits-single-connection '**Limits:** the cycle is a single warm persistent keep-alive connection with one outstanding'
+require_h1_fact h1-limits-exclusions 'sequential client request at a time; it excludes connection accept/connect, connection close,'
+require_h1_fact h1-not-h2load-matrix 'It is not the four-client `h2load` serving-matrix construction, so its'
+require_h1_fact h1-mirror-not-route 'mirrors and the route itself is not instrumented. The `response-encode` row mirrors the private'
+require_h1_fact h1-response-encode-limits '`writeResponseBuffered` validation, filtering, drain, and encode path over public surfaces and'
+require_h1_fact h1-response-encode-excludes "excludes the socket send and the route's connection-reuse decision."
+require_h1_fact h1-parse-head-limit "the four-header microbenchmark heads while the cycle's rendered request head differs. The"
+require_h1_fact h1-socket-write-alongside '`socket-write` row is a one-way loopback response write reported alongside and not subtracted'
+require_h1_fact h1-remainder-contents 'the server route read/framing/body/reuse dispatch and `ServerContext`/blocking-pool crossings,'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS h1-facts: h1 decomposition section facts present\n'
+fi
+
+baseline_para="$(printf '%s\n' "$h1_section" | awk '/^\*\*Baseline provenance:\*\*/ {on=1} on && /^$/ {exit} on')"
+require_baseline_fact() {
+  if ! printf '%s\n' "$baseline_para" | grep -qF -- "$2"; then
+    printf 'FAIL h1-baseline: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_baseline_fact baseline-workstation-rows 'parse share refer to the recorded workstation development-loop baseline rows in this document:'
+require_baseline_fact baseline-h1-shared '`h1-shared`'
+require_baseline_fact baseline-h1-head-parse '`bench-h1-head-parse`'
+require_baseline_fact baseline-reference-rows 'reference-instance canonical rows'
+require_baseline_fact baseline-not-mixed 'Pure-core microbenchmarks — come from a different machine and run and are not mixed with the'
+require_baseline_fact baseline-own-attribution "The new instrument's own paired per-pass measurements attribute its own"
+require_baseline_fact baseline-not-throughput 'while these cycle latencies are not the'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS h1-baseline: baseline provenance facts present\n'
+fi
+
+require_h1_alloc_fact() {
+  if ! printf '%s\n' "$h1_section" | grep -qF -- "$2"; then
+    printf 'FAIL h1-allocations: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_h1_alloc_fact allocations-heading '**Allocations:** `small-allocs/op` is the `IO.getNumHeartbeats` per-thread small-object'
+require_h1_alloc_fact allocations-excludes 'It excludes `lean_alloc_object` allocations (arrays, strings, byte'
+require_h1_alloc_fact allocations-no-bytes 'arrays, closures) and exposes no allocation bytes; no complete allocation count and no proxy is'
+require_h1_alloc_fact allocations-h2-scope 'Lean toolchain exposes no per-op allocation counter — remains accurate for a complete per-op'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS h1-allocations: allocation statement facts present\n'
+fi
+
+require_fact h1-construction-bullet '**HTTP/1.1 serving-cost decomposition rows (ns/op, p50/p99 latency, and small-allocs/op).**'
+require_fact h1-intro 'recorded under **Recorded workstation development-loop HTTP/1.1 serving-cost decomposition**.'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS h1-doc-facts: construction bullet and intro mention present\n'
+fi
+
+require_command h1-decomp 'lake exe bench-h1-decomp'
+require_command h1-contract 'bench/contracts/h1-decomp-shape.sh'
+require_reproducing_h1_command() {
+  if ! sed -n '/^## Reproducing$/,$p' "$doc" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-h1: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_reproducing_h1_command h1-peer 'lake exe bench-serving --mode h1-shared'
+require_reproducing_h1_command h1-decomp-run 'lake exe bench-h1-decomp --port'
+require_reproducing_h1_command h1-contract 'bench/contracts/h1-decomp-shape.sh'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS reproducing-h1: h1 peer, instrument, and contract named\n'
+fi
+
+require_heading w14 '## Paired workstation run: h2-serve-4 machine-line attribution and fix measurement'
+require_heading w14-factorial '### 2x2 factorial attribution'
+require_heading w14-fix '### Same-session three-arm fix measurement'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS headings-w14: w14 heading and subsections present\n'
+fi
+
+w14_section="$(awk '/^## Paired workstation run: h2-serve-4 machine-line attribution and fix measurement$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+require_w14_fact() {
+  if ! printf '%s\n' "$w14_section" | grep -qF -- "$2"; then
+    printf 'FAIL w14-facts: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_w14_fact w14-caveat 'workstation development-loop run, carrying the caveat'
+require_w14_fact w14-canonical-unchanged 'historical, paired `v0.20.0`/`v0.21.0` and HTTP/1.1'
+require_w14_fact w14-sections-unchanged 'serving-cost decomposition sections above are unchanged.'
+require_w14_fact w14-factorial-not-rederived 'sourced from the earlier factorial records and is not'
+require_w14_fact w14-factorial-not-rederived-here 're-derived here.'
+require_w14_fact w14-arm-a 'A `397cca4`'
+require_w14_fact w14-arm-a-leanin-pin 'b9ec88b8493b9e88fd1b176dc33f65e44a869aac'
+require_w14_fact w14-arm-b 'B `b09aa43`'
+require_w14_fact w14-arm-c 'C `a90b7cb`'
+require_w14_fact w14-arm-cd-leanin-pin '65072940b3526cebdc3ae7163676362059f760ce'
+require_w14_fact w14-arm-d 'D `028bf27`'
+require_w14_fact w14-arm-c-only-pin 'only pin files differ from B.'
+require_w14_fact w14-arm-d-only-h2 'only `H2.lean` differs from'
+require_w14_fact w14-c-vs-d-result 'D slower in 9/9 rounds across three sessions; median drop ~35% / ~23% / ~26%'
+require_w14_fact w14-pin-bump-pair 'pin bump `v0.20.0` -> `v0.21.0` at identical source, retention both'
+require_w14_fact w14-pin-bump-no-drop 'pin bump shows no throughput drop'
+require_w14_fact w14-ownerpush-not-implicated 'ownerPush route is not'
+require_w14_fact w14-leanin-231-closed '`leanin#231` was closed as not-LeanIn'
+require_w14_fact w14-causal-flip 'the machine-line flip of `recvEvent`/`sendEventPinned` is the causal factor.'
+require_w14_fact w14-caveat-host-not-idle 'Factorial caveats: the host was not idle'
+require_w14_fact w14-caveat-no-v020-flip 'no `v0.20.0`+flip arm exists'
+require_w14_fact w14-caveat-timeouts 'two intermittent 120s `h2load` timeouts occurred'
+require_w14_fact w14-caveat-no-rederivation 'No re-derivation is claimed.'
+require_w14_fact w14-fix-timestamp '2026-12-18T00:10:43Z'
+require_w14_fact w14-fix-arm-a-commit 'Arm A is commit `a90b7cb`'
+require_w14_fact w14-fix-arm-b-commit 'arm B is commit `028bf27`'
+require_w14_fact w14-fix-arm-c-commit '4452bc993ea9e28e735420d2730e02fe8196d49d'
+require_w14_fact w14-fix-shared-leanin 'All three pin LeanIn'
+require_w14_fact w14-fix-shared-sctls 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_w14_fact w14-fix-warmup 'one discard 1000-request warmup'
+require_w14_fact w14-fix-rounds 'then 10 measured rounds'
+require_w14_fact w14-fix-rotation 'arm order rotated per round'
+require_w14_fact w14-fix-rotation-abc 'round 1 A B'
+require_w14_fact w14-fix-rotation-bca-cab 'C, round 2 B C A, round 3 C A B, repeating).'
+require_w14_fact w14-fix-h2load 'h2load -n 4000 -p h2c -m 8 -c 4'
+require_w14_fact w14-fix-workers 'bench-serving --mode h2-serve --workers 4'
+require_w14_fact w14-fix-all-30-clean 'All 30 measured runs completed 4000 succeeded of'
+require_w14_fact w14-fix-clean-fields '4000 with 0 failed, 0 errored and 0 timeout, and server exit 0.'
+require_w14_fact w14-headline-median 'Headline: median req/s across the 10 rounds (midpoint of the two central values) with min–max.'
+require_w14_fact w14-headline-arm-a 'Arm A retention median req/s (min–max)'
+require_w14_fact w14-headline-arm-b 'Arm B flip median req/s (min–max)'
+require_w14_fact w14-headline-arm-c 'Arm C fix median req/s (min–max)'
+require_w14_fact w14-headline-raw-note 'Rounds are shown raw below and never averaged.'
+require_w14_fact w14-raw-header '| Round | Arm | req/s | p50 | p99 | Load before | Load after |'
+require_w14_fact w14-observed-9-of-10 'fix arm C beat the pre-fix flip arm B in 9 of the 10'
+require_w14_fact w14-observed-36-percent 'alternating rounds, with a median gain of ~36% over the flip'
+require_w14_fact w14-observed-5-percent 'C trails the median by ~5%'
+require_w14_fact w14-no-causal 'No causal attribution beyond these paired numbers is claimed.'
+require_w14_fact w14-residual-heading '**Residual and upstream ask:**'
+require_w14_fact w14-residual-route-awaitop '`route.awaitOp` stop-registration and'
+require_w14_fact w14-residual-owner-lane 'owner-lane commit per machine await'
+require_w14_fact w14-residual-pinned-only-send 'Pinned-only send constraint'
+require_w14_fact w14-residual-writer-bridge 'persistent `Pinned` writer bridge costs one'
+require_w14_fact w14-residual-channel-join '`Channel` offer/`Join` completion crossing'
+require_w14_fact w14-residual-posted-123 'posted on #123 and reported upstream to the LeanIn'
+require_w14_fact w14-residual-upstream-ask 'with the upstream ask: a machine-awaitable pinned send alongside `recvWith?` and/or'
+require_w14_fact w14-residual-lower-cost-await 'lower-cost pinned-body await.'
+require_w14_fact w14-multicarrier-heading '**Multi-carrier reproduction:**'
+require_w14_fact w14-multicarrier-workers '`workers=1`, `workers=2`, `workers=4` and'
+require_w14_fact w14-multicarrier-workers-warmup '`workers=8` ran 10 consecutive fresh server processes with FIFO-held stdin under'
+require_w14_fact w14-multicarrier-h2load '`timeout --kill-after=1s 10s h2load -n 200 -p h2c -m 8 -c 4`'
+require_w14_fact w14-multicarrier-40-clean 'all 40/40 runs were clean'
+require_w14_fact w14-multicarrier-40-fields 'succeeded, 0 failed, 0 errored, 0 timeout, server exit 0).'
+require_w14_fact w14-multicarrier-workers4-bar 'The `workers=4` set is 10 consecutive'
+require_w14_fact w14-multicarrier-workers4-bar-complete 'clean runs, covering the `>=10` consecutive clean runs bar'
+require_w14_fact w14-limits-heading '**Limits:** these are workstation development-loop numbers on a shared host with background'
+require_w14_fact w14-limits-no-pinning 'no CPU pinning and ambient noise'
+require_w14_fact w14-limits-rounds 'the paired session has 10 measured rounds per arm and each median is the midpoint of the two'
+require_w14_fact w14-limits-no-cross-run-causal 'no cross-run causal attribution beyond the paired numbers is claimed'
+require_w14_fact w14-limits-production-bytes 'the production bytes are fixed at'
+require_w14_fact w14-limits-later-docs 'later bench/docs changes do not alter `H2.lean`.'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS w14-facts: w14 section facts present\n'
+fi
+
+require_w14_doc_fact() {
+  if ! grep -qF -- "$2" "$doc"; then
+    printf 'FAIL w14-doc-facts: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_w14_doc_fact w14-construction-bullet '**Three-arm paired h2-serve-4 rows (req/s).**'
+require_w14_doc_fact w14-intro 'a same-session paired `h2-serve-4` machine-line attribution and fix measurement is'
+require_w14_doc_fact w14-intro-heading 'recorded under **Paired workstation run: h2-serve-4 machine-line attribution and fix'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS w14-doc-facts: construction bullet and intro mention present\n'
+fi
+
+two_arm_repro="$(awk '
+  /^## Reproducing$/ {inrep=1; next}
+  inrep && /^## / {exit}
+  inrep && /^- Paired `h2-serve-4` run/ {on=1}
+  on && /^- Three-arm paired/ {exit}
+  on {print}
+' "$doc")"
+require_two_arm_repro_fact() {
+  if ! printf '%s\n' "$two_arm_repro" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-paired: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_two_arm_repro_fact two-arm-driver 'bench/scripts/run-paired-h2-serve-4.sh'
+require_two_arm_repro_fact two-arm-rounds '--rounds 3 --nrequests 4000 --warmup 1000'
+require_two_arm_repro_fact two-arm-out '--out bench/results/paired-h2-serve-4'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS reproducing-paired-command: two-arm command preserved\n'
+fi
+
+three_arm_repro="$(awk '
+  /^## Reproducing$/ {inrep=1; next}
+  inrep && /^## / {exit}
+  inrep && /^- Three-arm paired `h2-serve-4` run/ {on=1}
+  on && /^- Serving matrix/ {exit}
+  on {print}
+' "$doc")"
+require_three_arm_repro_fact() {
+  if ! printf '%s\n' "$three_arm_repro" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-w14: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_three_arm_repro_fact three-arm-driver 'bench/scripts/run-paired-h2-serve-4.sh'
+require_three_arm_repro_fact three-arm-server-a '--server-a "$TREE_RETENTION/bench/.lake/build/bin/bench-serving"'
+require_three_arm_repro_fact three-arm-server-b '--server-b "$TREE_FLIP/bench/.lake/build/bin/bench-serving"'
+require_three_arm_repro_fact three-arm-server-c '--server-c "$TREE_FIX/bench/.lake/build/bin/bench-serving"'
+require_three_arm_repro_fact three-arm-git-head-c '--git-head-c 4452bc993ea9e28e735420d2730e02fe8196d49d'
+require_three_arm_repro_fact three-arm-leanin-c '--leanin-c 65072940b3526cebdc3ae7163676362059f760ce'
+require_three_arm_repro_fact three-arm-rounds '--rounds 10 --nrequests 4000 --warmup 1000'
+require_three_arm_repro_fact three-arm-out '--out bench/results/paired-h2-serve-4-w14'
+require_three_arm_repro_fact three-arm-tree-retention '$TREE_RETENTION'
+require_three_arm_repro_fact three-arm-tree-flip '$TREE_FLIP'
+require_three_arm_repro_fact three-arm-tree-fix '$TREE_FIX'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS reproducing-w14: three-arm invocation facts present\n'
+fi
+
+# --- WebSocket workstation document facts ---
+require_heading ws-section '## Recorded workstation development-loop WebSocket echo and throughput'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS headings-ws: WebSocket section heading present\n'
+fi
+
+require_ws_doc_fact() {
+  if ! grep -qF -- "$2" "$doc"; then
+    printf 'FAIL ws-doc-facts: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_ws_doc_fact ws-intro 'a recorded workstation development-loop WebSocket echo and throughput run is'
+require_ws_doc_fact ws-intro-heading 'recorded under **Recorded workstation development-loop WebSocket echo and throughput**, and a'
+require_ws_doc_fact ws-construction-bullet '**WebSocket echo and throughput rows (msgs/s and p50/p99 latency).**'
+require_ws_doc_fact ws-bullet-peer '`bench-serving --mode ws-serve` over `HttpServerLeanin.serveUpgrade`'
+require_ws_doc_fact ws-bullet-validate 'handshake validated by `validateServerRequest` and echo continuation over `UpgradeChannel`).'
+require_ws_doc_fact ws-bullet-client '(`sendBinary`/`receive?`) on `TransportLeanin.Config.clientKind` pinned and ordinary, the socket'
+require_ws_doc_fact ws-bullet-socket 'arms through `WebSocketLeanin.Socket.connect` + `Socket.write` + `Socket.stream` +'
+require_ws_doc_fact ws-bullet-bufreader '`LeanIn.Net.BufReader` pinned, the upgrade arms as fresh-connection'
+require_ws_doc_fact ws-bullet-ceiling '`bench/scripts/ws-ceiling-peer.c`, a raw TCP `127.0.0.1` octet echo peer using the same'
+require_ws_doc_fact ws-bullet-no-upgrade 'masked-frame encode/write/read/decode loop per size, with no HTTP upgrade and no `serveUpgrade`'
+require_ws_doc_fact ws-bullet-sizes 'route. Sizes are `16`, `64`, `256`, `512`, and `65536` bytes across 22 declared arms; each round'
+require_ws_doc_fact ws-bullet-order 'runs all 22 arms in declared order. Echo, socket, and ceiling arms open one fresh connection per'
+require_ws_doc_fact ws-bullet-warmup '(arm, round), discard 20 warmup echoes, then run 500 sequential one-in-flight echoes validating'
+require_ws_doc_fact ws-bullet-load 'each echoed payload byte-for-byte. Host load is the first field of `/proc/loadavg`, read before'
+require_ws_doc_fact ws-bullet-percentiles "and after every pass. p50 and p99 are nearest-rank percentiles over the pass's samples, and"
+require_ws_doc_fact ws-bullet-rate '`msgs_s` is messages divided by elapsed time; no CPU pinning is used. These are workstation'
+require_ws_doc_fact ws-bullet-caveat 'development-loop baselines whose values are never asserted in contracts.'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS ws-doc-facts: WebSocket construction bullet and intro mention present\n'
+fi
+
+reference_section="$(awk '/^## Reference instance$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+require_ws_reference_fact() {
+  if ! printf '%s\n' "$reference_section" | grep -qF -- "$2"; then
+    printf 'FAIL ws-reference-cadence: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_ws_reference_fact ws-reference-cadence-route 'the serveUpgrade WebSocket upgrade route/handover or `UpgradeChannel`, the WebSocket frame'
+require_ws_reference_fact ws-reference-cadence-codec 'codec/handshake, the `WebSocketLeanin` client or `Socket` view, or the `TransportLeanin` client'
+require_ws_reference_fact ws-reference-cadence-transport 'path/`openStream`/`takeover?` for WebSocket rows; or'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS ws-reference-cadence: WebSocket row cadence trigger present\n'
+fi
+
+ws_section="$(awk '/^## Recorded workstation development-loop WebSocket echo and throughput$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+require_ws_fact() {
+  if ! printf '%s\n' "$ws_section" | grep -qF -- "$2"; then
+    printf 'FAIL ws-facts: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_ws_fact ws-caveat 'This is a workstation development-loop run, carrying the caveat: these are workstation'
+require_ws_fact ws-caveat-baselines 'development-loop baselines; canonical figures come from the leased reference instance. The'
+require_ws_fact ws-unchanged 'canonical reference-instance rows and the historical sections above are unchanged; no cross-run'
+require_ws_fact ws-construction 'Construction: recorded by `bench-websocket` run'
+require_ws_fact ws-construction-peer 'against a `bench-serving --mode ws-serve` peer and the `ws-ceiling-peer` raw TCP octet echo peer on'
+require_ws_fact ws-construction-exit 'driven by `bench/scripts/run-websocket-bench.sh`, which exited 0.'
+require_ws_fact ws-construction-load '`/proc/loadavg`, first field) observed between'
+require_ws_fact ws-command 'nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --out bench/results/websocket'
+require_ws_fact ws-serve-peer 'The `ws-serve` peer serves over `HttpServerLeanin.serveUpgrade` on 1 pinned carrier with an'
+require_ws_fact ws-handshake 'RFC 6455 handshake validated by `validateServerRequest` and an echo continuation over'
+require_ws_fact ws-upgrade-channel '`UpgradeChannel`. `bench-websocket` drives the message arms through `WebSocketLeanin.connect`'
+require_ws_fact ws-message-client '(`sendBinary`/`receive?`) on `TransportLeanin.Config.clientKind` pinned and ordinary, the socket'
+require_ws_fact ws-socket-view 'arms through `WebSocketLeanin.Socket.connect` + `Socket.write` + `Socket.stream` +'
+require_ws_fact ws-bufreader '`LeanIn.Net.BufReader` pinned, the upgrade arms as fresh-connection'
+require_ws_fact ws-upgrade-latency 'connect-to-validated-handshake latency (1 discard warmup connection then 100 measured fresh'
+require_ws_fact ws-ceiling-control '`bench/scripts/ws-ceiling-peer.c`, a raw TCP `127.0.0.1` octet echo peer using the same'
+require_ws_fact ws-no-upgrade 'masked-frame encode/write/read/decode loop per size with no HTTP upgrade and no `serveUpgrade`'
+require_ws_fact ws-sizes 'route. Sizes are `16`, `64`, `256`, `512`, and `65536` bytes across 22 declared arms; each of the'
+require_ws_fact ws-rounds 'three rounds runs all 22 arms in declared order. Bounds and payload validation match the'
+require_ws_fact ws-fresh-connection 'Construction bullet: echo, socket, and ceiling arms open one fresh connection per (arm, round),'
+require_ws_fact ws-warmup 'discard 20 warmup echoes, then run 500 sequential one-in-flight echoes validating each echoed'
+require_ws_fact ws-load 'payload byte-for-byte. Host load is the first field of `/proc/loadavg`, read before and after'
+require_ws_fact ws-percentiles 'every pass; p50 and p99 are nearest-rank percentiles, and `msgs_s` is messages divided by elapsed'
+require_ws_fact ws-no-pinning 'time. No CPU pinning is used, and these workstation development-loop baseline values are never'
+require_ws_fact ws-values-never 'asserted in contracts.'
+require_ws_fact ws-median-raw-note 'Median across the three rounds (the middle value sorted) with min–max; rounds are shown raw below'
+require_ws_fact ws-never-averaged 'and never averaged.'
+require_ws_fact ws-label-upgrade 'Upgrade latency:'
+require_ws_fact ws-label-echo 'Echo message arms:'
+require_ws_fact ws-label-socket 'Socket view arms:'
+require_ws_fact ws-label-ceiling 'Ceiling control arms:'
+require_ws_fact ws-table-upgrade-header '| Arm | Median p50 (min–max) | Median p99 (min–max) |'
+require_ws_fact ws-table-median-header '| Arm | Median msgs/s (min–max) | Median p50 (min–max) | Median p99 (min–max) |'
+require_ws_fact ws-table-ceiling-header '| Size | `pinned` share | `ordinary` share | `socket` share | Ceiling median msgs/s |'
+require_ws_fact ws-table-raw-upgrade-header '| Round | Arm | Upgrades | p50 | p99 | Load before | Load after |'
+require_ws_fact ws-table-raw-echo-header '| Round | Arm | Kind | Size | Messages | msgs/s | p50 | p99 | Load before | Load after | Peer |'
+require_ws_fact ws-server-bound-heading '**Server-bound evidence:** comparing each WebSocket arm against the same-invocation ceiling'
+require_ws_fact ws-server-bound-size 'control at the same size, with each arm at its own recorded host load (an arm and its ceiling'
+require_ws_fact ws-server-bound-below 'counterpart are not load-matched): every WebSocket arm is below the raw TCP octet echo ceiling.'
+require_ws_fact ws-server-bound-bounds 'echo with no HTTP upgrade and no server WebSocket codec, it bounds the generator'
+require_ws_fact ws-server-bound-lower-rates "encode/decode and loopback exchange; the WebSocket arms' lower rates show the generator ceiling"
+require_ws_fact ws-server-bound-reading 'sits above the measured server routes, supporting a server-bound reading for these arms.'
+require_ws_fact ws-server-bound-no-attribution 'per-event attribution is claimed, and the ceiling is a bench control, not a route.'
+require_ws_fact ws-limits-heading '**Limits:** these are workstation development-loop baselines on a shared host with background'
+require_ws_fact ws-limits-no-pinning 'load; no CPU pinning was used; each arm runs a single connection with one message in flight at a'
+require_ws_fact ws-limits-single-frame 'time and a sequential single binary-frame workload (65536 bytes uses the 64-bit extended length'
+require_ws_fact ws-limits-reassembly 'and reassembly across reads, with no fragmented-message sequence); the raw TCP octet echo ceiling'
+require_ws_fact ws-limits-ceiling-scope 'is a bench measurement control, not a route claim and not a WebSocket server; the measured values'
+require_ws_fact ws-limits-values-never 'are never asserted in contracts; host metadata varies between runs and is recorded from the run'
+require_ws_fact ws-relation-heading '**#123/#124 relation:** the `ws-serve` echo continuation runs one `UpgradeChannel.recv`/send pair'
+require_ws_fact ws-relation-per-frame 'per echoed frame on the pinned owner lane. This run measured whole round-trip latency and'
+require_ws_fact ws-relation-no-isolation 'throughput only; it did not isolate a per-event machine or await cost pattern like #123, so no'
+require_ws_fact ws-relation-no-causal 'such pattern was observed in this measurement and no #123/#124 causal claim is made. No route or'
+require_ws_fact ws-relation-no-workaround 'source workaround was applied.'
+require_ws_fact ws-cadence-heading '**Re-measure cadence:** per row, the event that produces its re-measurement is whichever comes'
+require_ws_fact ws-cadence-route 'first: any change to the `serveUpgrade` WebSocket upgrade route/handover or `UpgradeChannel`, the'
+require_ws_fact ws-cadence-codec 'WebSocket frame codec/handshake, the `WebSocketLeanin` client or `Socket` view, or the'
+require_ws_fact ws-cadence-transport '`TransportLeanin` client path/`openStream`/`takeover?`; or the next run on the leased reference'
+require_ws_fact ws-cadence-canonical 'gcloud instance, whose figures replace these workstation baselines as the canonical rows (the'
+require_ws_fact ws-cadence-caveat 'workstation figures remain recorded here as the development-loop baseline with this caveat).'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS ws-facts: WebSocket section facts present\n'
+fi
+
+ws_repro="$(awk '
+  /^## Reproducing$/ {inrep=1; next}
+  inrep && /^## / {exit}
+  inrep && /^- WebSocket echo and throughput run/ {on=1}
+  on && /^- Serving matrix/ {exit}
+  on {print}
+' "$doc")"
+require_ws_repro_fact() {
+  if ! printf '%s\n' "$ws_repro" | grep -qF -- "$2"; then
+    printf 'FAIL ws-repro: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_ws_repro_fact ws-repro-build '(builds `bench-serving` and `bench-websocket`, compiles'
+require_ws_repro_fact ws-repro-ceiling '`bench/scripts/ws-ceiling-peer.c` into a temporary directory, starts'
+require_ws_repro_fact ws-repro-peer '`bench-serving --mode ws-serve` with FIFO-held stdin and the raw TCP octet echo peer on loopback,'
+require_ws_repro_fact ws-repro-output 'and runs `bench-websocket` against both, printing keyed `wsbench-meta`, `wsbench validation`,'
+require_ws_repro_fact ws-repro-command 'nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --out bench/results/websocket'
+require_ws_command() {
+  if ! sed -n '/^## Reproducing$/,$p' "$doc" | grep -qF -- "$2"; then
+    printf 'FAIL ws-repro: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_ws_command ws-driver-command 'nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh'
+require_ws_command ws-contract 'bench/contracts/websocket-shape.sh'
+require_ws_command ws-contract-command 'nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS ws-repro: WebSocket driver and shape contract commands present\n'
+fi
+
+# --- Paired LaneHandoff mailbox run document facts ---
+lh_heading='## Paired workstation run: Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)'
+group_fail=0
+if ! grep -qxF -- "$lh_heading" "$doc"; then
+  printf 'FAIL headings-lh: missing new section heading\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-lh: Paired LaneHandoff mailbox run heading present\n'
+fi
+
+opening_flat="$(awk '/^## Construction$/ {exit} {print}' "$doc" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+construction_flat="$(awk '/^## Construction$/ {on=1; next} on && /^## / {exit} on' "$doc" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+group_fail=0
+require_lh_intro_fact() {
+  if ! printf '%s' "$opening_flat" | grep -qF -- "$2"; then
+    printf 'FAIL lh-doc-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_construction_fact() {
+  if ! printf '%s' "$construction_flat" | grep -qF -- "$2"; then
+    printf 'FAIL lh-doc-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_intro_fact lh-intro 'is recorded under **Paired workstation run: Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)**'
+require_lh_construction_fact lh-construction-bullet '**Paired LaneHandoff mailbox rows (req/s and streams/s).**'
+require_lh_construction_fact lh-base-commit '83a423e3ad321f13e5a42c25b731d78f18943d02'
+require_lh_construction_fact lh-initial-commit 'ba21375cbd3a9e48f7c9e42476b0b946bf9fd9eb'
+require_lh_construction_fact lh-reverted-commit '599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5'
+require_lh_construction_fact lh-outbound-commit '954428dd745ed7669bc697e6dd7978187005622a'
+require_lh_construction_fact lh-dispatch-commit 'e3e20b3864fc9bf387c5535523516fcc1c87b101'
+require_lh_construction_fact lh-leanin-pin 'cc6a4c3987580e1473dd51e3fe70974e92933d1b'
+require_lh_construction_fact lh-leanin-version 'v0.22.1'
+require_lh_construction_fact lh-sctls-pin 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_lh_construction_fact lh-reverted-outbound-commandmailbox 'CommandMailbox'
+require_lh_construction_fact lh-reverted-dispatch-mpsc 'Mpsc'
+require_lh_construction_fact lh-reverted-dispatch-sharedwake 'SharedWake'
+require_lh_construction_fact lh-build-command "nix develop \"path:\$TREE\" -c bash -c 'cd bench && lake build bench-serving bench-dispatcher'"
+require_lh_construction_fact lh-h2-driver 'bench/scripts/run-paired-h2-serve-4.sh'
+require_lh_construction_fact lh-h2-server 'bench-serving --mode h2-serve --workers 4'
+require_lh_construction_fact lh-h2-h2load 'h2load -n 4000 -p h2c -m 8 -c 4'
+require_lh_construction_fact lh-h2-rounds '3 rounds alternating A then B'
+require_lh_construction_fact lh-h2-warmup 'one discard 1000-request warmup per arm'
+require_lh_construction_fact lh-h1-driver 'bench/scripts/run-paired-serving.sh'
+require_lh_construction_fact lh-h1-mode '--mode h1-dispatched-mailbox --workers 1'
+require_lh_construction_fact lh-h1-fifo 'FIFO-held stdin'
+require_lh_construction_fact lh-h1-h2load 'h2load --h1 -n 4000 -c 4'
+require_lh_construction_fact lh-h1-rounds '5 rounds alternating A then B'
+require_lh_construction_fact lh-dispatcher-driver 'bench/scripts/run-paired-dispatcher.sh'
+require_lh_construction_fact lh-dispatcher-peer 'fixed base-built `bench-serving --mode h2-serve` peer per run'
+require_lh_construction_fact lh-dispatcher-clients 'bench-dispatcher --streams 200'
+require_lh_construction_fact lh-dispatcher-pass-order 'baseline pass 1, worker0-contention pass 1, baseline pass 2, worker0-contention pass 2'
+require_lh_construction_fact lh-dispatcher-rounds '3 paired rounds'
+require_lh_construction_fact lh-dispatcher-tree-order 'A then B, B then A, A then B'
+require_lh_construction_fact lh-loadavg '/proc/loadavg'
+require_lh_construction_fact lh-loadavg-first 'first field'
+require_lh_construction_fact lh-load-before-after 'before and after every measured run'
+require_lh_construction_fact lh-no-pinning 'no CPU pinning'
+require_lh_construction_fact lh-raw-never-averaged 'never averaged'
+require_lh_construction_fact lh-h2-median '3-round median'
+require_lh_construction_fact lh-h1-median '5-round median'
+require_lh_construction_fact lh-dispatcher-median '6-pass-row median'
+require_lh_construction_fact lh-median-midpoint 'midpoint of the two central values'
+require_lh_construction_fact lh-values-never-asserted 'never asserted'
+require_lh_construction_fact lh-workstation-baselines 'workstation development-loop baselines'
+require_lh_construction_fact lh-path-h1-dispatch 'exercises `Dispatch.Mailbox`'
+require_lh_construction_fact lh-path-request-mailbox 'RequestMailbox'
+require_lh_construction_fact lh-path-mailbox-new 'Mailbox.new'
+require_lh_construction_fact lh-path-h1-not-outbound 'not the outbound `CommandMailbox`'
+require_lh_construction_fact lh-path-dispatcher-outbound 'exercises the outbound `CommandMailbox`'
+require_lh_construction_fact lh-path-dispatcher-not-dispatch 'not `Dispatch.Mailbox`'
+require_lh_construction_fact lh-path-h2-channel 'Task.Sync.Channel'
+require_lh_construction_fact lh-path-h2-separate 'separate per-stream'
+require_lh_construction_fact lh-path-h2-neither 'neither crossing'
+require_lh_construction_fact lh-diff-initial 'production diff is limited to `Outbound.lean` and `Dispatch.lean`'
+require_lh_construction_fact lh-diff-reverted 'production diff is limited to `Dispatch.lean`'
+require_lh_construction_fact lh-diff-restored 'outbound restored to base bytes'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS lh-doc-facts: Paired LaneHandoff mailbox construction bullet and intro mention present\n'
+fi
+
+lh_section="$(awk '/^## Paired workstation run: Dispatch mailbox LaneHandoff adoption and outbound mailbox revert \(LeanIn v0\.22\.1\)$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+lh_flat="$(printf '%s\n' "$lh_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+group_fail=0
+require_lh_fact() {
+  if ! printf '%s' "$lh_flat" | grep -qF -- "$2"; then
+    printf 'FAIL lh-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_line() {
+  if ! printf '%s\n' "$lh_section" | grep -Fqx -- "$1"; then
+    printf 'FAIL lh-facts: missing exact line %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_row() {
+  if ! printf '%s\n' "$lh_section" | grep -Fqx -- "$1"; then
+    printf 'FAIL lh-facts: missing raw row %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_caveat() {
+  if ! printf '%s' "$lh_flat" | grep -qF -- "$2"; then
+    printf 'FAIL lh-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_caveat 'lh-caveat' 'This is a workstation development-loop run, carrying the caveat: these are workstation development-loop baselines; canonical figures come from the leased reference instance.'
+require_lh_caveat 'lh-canonical-unchanged' 'canonical reference-instance rows and the historical sections above are unchanged; no cross-run causal attribution beyond the paired numbers is claimed.'
+require_lh_fact lh-timestamp-initial-start '2026-12-18T08:01:14Z'
+require_lh_fact lh-timestamp-initial-end '2026-12-18T08:01:45Z'
+require_lh_fact lh-timestamp-reverted-start '2026-12-18T08:07:12Z'
+require_lh_fact lh-timestamp-reverted-end '2026-12-18T08:07:36Z'
+require_lh_fact lh-lean-version 'Lean `4.35.0`'
+require_lh_fact lh-lean-commit 'eb6cafb7290e8bd5f2937522d8d804f58f02bafc'
+require_lh_fact lh-h2load-version 'h2load nghttp2/1.70.0'
+require_lh_fact lh-kernel 'Linux 6.18.67'
+require_lh_fact lh-arch 'x86_64'
+require_lh_fact lh-cpu 'AMD Ryzen 9 7950X3D 16-Core Processor'
+require_lh_fact lh-nproc 'nproc=32'
+require_lh_fact lh-governor 'governor `performance`'
+require_lh_fact lh-pinning-none 'pinning=none'
+require_lh_fact lh-load-initial '0.73-0.99'
+require_lh_fact lh-load-reverted '1.95-2.55'
+require_lh_fact lh-provenance-base '83a423e3ad321f13e5a42c25b731d78f18943d02'
+require_lh_fact lh-provenance-initial 'ba21375cbd3a9e48f7c9e42476b0b946bf9fd9eb'
+require_lh_fact lh-provenance-reverted '599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5'
+require_lh_fact lh-provenance-leanin 'cc6a4c3987580e1473dd51e3fe70974e92933d1b'
+require_lh_fact lh-provenance-sctls 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_lh_fact lh-section-h2-driver 'bench/scripts/run-paired-h2-serve-4.sh'
+require_lh_fact lh-section-h2load 'h2load -n 4000 -p h2c -m 8 -c 4'
+require_lh_fact lh-section-h1-driver 'bench/scripts/run-paired-serving.sh --mode h1-dispatched-mailbox --workers 1'
+require_lh_fact lh-section-h1-h2load 'h2load --h1 -n 4000 -c 4'
+require_lh_fact lh-section-dispatcher-driver 'bench/scripts/run-paired-dispatcher.sh'
+require_lh_fact lh-section-dispatcher-clients 'bench-dispatcher --streams 200'
+require_lh_fact lh-section-fifo 'FIFO-held stdin'
+require_lh_fact lh-section-peer 'fixed base-built `bench-serving --mode h2-serve` peer per run'
+require_lh_fact lh-section-pass-order 'baseline pass 1, worker0-contention pass 1, baseline pass 2, worker0-contention pass 2'
+require_lh_fact lh-section-task-channel 'Task.Sync.Channel'
+require_lh_fact lh-section-dispatch-mailbox '`Dispatch.Mailbox`'
+require_lh_fact lh-section-command-mailbox '`CommandMailbox`'
+require_lh_fact lh-section-path-neither 'neither crossing'
+require_lh_line '| Round | Arm | req/s | p50 | p99 | Load before | Load after |'
+require_lh_line '| Round | Tree | Pass | streams/s | p50 | p99 | Load before | Load after |'
+arm_header_count="$(printf '%s\n' "$lh_section" | grep -cF -- '| Round | Arm | req/s | p50 | p99 | Load before | Load after |' || true)"
+if [ "${arm_header_count:-0}" -lt 4 ]; then
+  printf 'FAIL lh-facts: separate arm raw tables (%s headers)\n' "${arm_header_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+tree_header_count="$(printf '%s\n' "$lh_section" | grep -cF -- '| Round | Tree | Pass | streams/s | p50 | p99 | Load before | Load after |' || true)"
+if [ "${tree_header_count:-0}" -lt 4 ]; then
+  printf 'FAIL lh-facts: separate baseline and worker0-contention dispatcher tables (%s headers)\n' "${tree_header_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+while IFS= read -r row; do
+  [ -n "$row" ] && require_lh_row "$row"
+done <<'LH_RAW_ROWS'
+| 1 | A | 9486.54 | 2.43ms | 6.17ms | 0.73 | 0.73 |
+| 1 | B | 9890.00 | 2.36ms | 4.78ms | 0.73 | 0.73 |
+| 2 | A | 8825.72 | 2.56ms | 7.91ms | 0.73 | 0.73 |
+| 2 | B | 9448.67 | 2.33ms | 4.93ms | 0.73 | 0.83 |
+| 3 | A | 7033.85 | 3.59ms | 10.01ms | 0.83 | 0.83 |
+| 3 | B | 8897.95 | 2.62ms | 6.02ms | 0.83 | 0.83 |
+| 1 | A | 6038.18 | 661us | 747us | 0.86 | 0.86 |
+| 1 | B | 5891.37 | 672us | 784us | 0.86 | 0.86 |
+| 2 | A | 5832.01 | 673us | 909us | 0.86 | 0.86 |
+| 2 | B | 6072.82 | 652us | 899us | 0.86 | 0.86 |
+| 3 | A | 6071.32 | 655us | 800us | 0.86 | 0.86 |
+| 3 | B | 6378.46 | 620us | 793us | 0.86 | 0.87 |
+| 4 | A | 6475.59 | 610us | 799us | 0.87 | 0.87 |
+| 4 | B | 6087.64 | 649us | 848us | 0.87 | 0.87 |
+| 5 | A | 5818.52 | 683us | 871us | 0.87 | 0.87 |
+| 5 | B | 6579.29 | 587us | 796us | 0.87 | 0.87 |
+| 1 | A | 1 | 5400.33 | 735.340us | 1.159ms | 0.82 | 0.82 |
+| 1 | A | 2 | 5040.06 | 741.813us | 1.528ms | 0.82 | 0.82 |
+| 1 | B | 1 | 5477.47 | 744.347us | 888.482us | 0.82 | 0.82 |
+| 1 | B | 2 | 5482.08 | 735.140us | 948.065us | 0.82 | 0.82 |
+| 2 | B | 1 | 5386.49 | 733.968us | 1.037ms | 0.82 | 0.99 |
+| 2 | B | 2 | 5251.56 | 756.160us | 936.824us | 0.82 | 0.99 |
+| 2 | A | 1 | 5674.29 | 672.621us | 1.058ms | 0.99 | 0.99 |
+| 2 | A | 2 | 6029.25 | 636.422us | 911.717us | 0.99 | 0.99 |
+| 3 | A | 1 | 5596.48 | 690.374us | 895.536us | 0.99 | 0.99 |
+| 3 | A | 2 | 5848.80 | 682.350us | 904.222us | 0.99 | 0.99 |
+| 3 | B | 1 | 5102.26 | 755.559us | 1.204ms | 0.99 | 0.99 |
+| 3 | B | 2 | 5323.51 | 690.465us | 935.953us | 0.99 | 0.99 |
+| 1 | A | 1 | 634.89 | 6.244ms | 7.048ms | 0.82 | 0.82 |
+| 1 | A | 2 | 636.85 | 6.189ms | 7.069ms | 0.82 | 0.82 |
+| 1 | B | 1 | 593.43 | 6.625ms | 7.831ms | 0.82 | 0.82 |
+| 1 | B | 2 | 588.41 | 6.803ms | 7.572ms | 0.82 | 0.82 |
+| 2 | B | 1 | 560.05 | 7.076ms | 8.205ms | 0.82 | 0.99 |
+| 2 | B | 2 | 541.31 | 7.221ms | 10.780ms | 0.82 | 0.99 |
+| 2 | A | 1 | 644.99 | 6.137ms | 6.810ms | 0.99 | 0.99 |
+| 2 | A | 2 | 631.65 | 6.314ms | 7.187ms | 0.99 | 0.99 |
+| 3 | A | 1 | 633.71 | 6.233ms | 7.165ms | 0.99 | 0.99 |
+| 3 | A | 2 | 649.83 | 6.105ms | 6.881ms | 0.99 | 0.99 |
+| 3 | B | 1 | 583.05 | 6.819ms | 7.751ms | 0.99 | 0.99 |
+| 3 | B | 2 | 570.40 | 6.996ms | 7.644ms | 0.99 | 0.99 |
+| 1 | A | 10244.85 | 2.27ms | 4.63ms | 2.55 | 2.55 |
+| 1 | B | 13281.14 | 2.33ms | 3.35ms | 2.55 | 2.55 |
+| 2 | A | 9955.50 | 2.32ms | 6.97ms | 2.55 | 2.55 |
+| 2 | B | 7867.48 | 3.53ms | 6.02ms | 2.55 | 2.55 |
+| 3 | A | 10017.25 | 2.36ms | 4.59ms | 2.55 | 2.55 |
+| 3 | B | 9961.20 | 3.15ms | 4.68ms | 2.55 | 2.55 |
+| 1 | A | 6547.75 | 606us | 761us | 2.31 | 2.31 |
+| 1 | B | 6309.63 | 638us | 744us | 2.31 | 2.31 |
+| 2 | A | 5843.88 | 675us | 868us | 2.31 | 2.31 |
+| 2 | B | 6674.21 | 596us | 673us | 2.31 | 2.31 |
+| 3 | A | 6172.69 | 638us | 821us | 2.31 | 2.31 |
+| 3 | B | 6667.49 | 588us | 773us | 2.13 | 2.13 |
+| 4 | A | 6803.74 | 574us | 726us | 2.13 | 2.13 |
+| 4 | B | 6640.83 | 599us | 686us | 2.13 | 2.13 |
+| 5 | A | 6564.45 | 608us | 691us | 2.13 | 2.13 |
+| 5 | B | 6600.34 | 589us | 732us | 2.13 | 2.13 |
+| 1 | A | 1 | 5937.76 | 673.874us | 830.242us | 2.04 | 2.04 |
+| 1 | A | 2 | 6280.17 | 622.657us | 765.949us | 2.04 | 2.04 |
+| 1 | B | 1 | 5613.90 | 690.545us | 870.088us | 2.04 | 1.95 |
+| 1 | B | 2 | 5852.39 | 666.199us | 933.088us | 2.04 | 1.95 |
+| 2 | B | 1 | 5886.84 | 664.827us | 863.285us | 1.95 | 1.95 |
+| 2 | B | 2 | 6037.16 | 664.125us | 851.182us | 1.95 | 1.95 |
+| 2 | A | 1 | 5453.17 | 737.686us | 871.991us | 1.95 | 1.95 |
+| 2 | A | 2 | 5364.71 | 728.388us | 1.058ms | 1.95 | 1.95 |
+| 3 | A | 1 | 5647.64 | 718.860us | 862.905us | 1.95 | 1.95 |
+| 3 | A | 2 | 5681.57 | 700.595us | 919.081us | 1.95 | 1.95 |
+| 3 | B | 1 | 5719.39 | 684.454us | 888.653us | 1.95 | 1.95 |
+| 3 | B | 2 | 5510.86 | 728.688us | 887.331us | 1.95 | 1.95 |
+| 1 | A | 1 | 641.03 | 6.060ms | 6.803ms | 2.04 | 2.04 |
+| 1 | A | 2 | 653.89 | 6.094ms | 6.705ms | 2.04 | 2.04 |
+| 1 | B | 1 | 659.85 | 6.035ms | 6.738ms | 2.04 | 1.95 |
+| 1 | B | 2 | 663.95 | 6.024ms | 6.559ms | 2.04 | 1.95 |
+| 2 | B | 1 | 662.39 | 6.047ms | 6.598ms | 1.95 | 1.95 |
+| 2 | B | 2 | 667.50 | 5.929ms | 6.601ms | 1.95 | 1.95 |
+| 2 | A | 1 | 658.35 | 6.008ms | 6.724ms | 1.95 | 1.95 |
+| 2 | A | 2 | 670.03 | 5.952ms | 6.688ms | 1.95 | 1.95 |
+| 3 | A | 1 | 637.41 | 6.278ms | 7.187ms | 1.95 | 1.95 |
+| 3 | A | 2 | 642.82 | 6.181ms | 6.925ms | 1.95 | 1.95 |
+| 3 | B | 1 | 678.49 | 5.848ms | 6.530ms | 1.95 | 1.95 |
+| 3 | B | 2 | 643.08 | 6.177ms | 6.623ms | 1.95 | 1.95 |
+LH_RAW_ROWS
+
+require_lh_fact lh-initial-h2-a-median 'Arm A median 8825.72 (7033.85-9486.54)'
+require_lh_fact lh-initial-h2-b-median 'Arm B median 9448.67 (8897.95-9890.00)'
+require_lh_fact lh-initial-h2-direction 'B higher in 3/3 rounds'
+require_lh_fact lh-initial-h2-delta 'median +7.06%'
+require_lh_fact lh-initial-h2-no-regression 'no regression'
+require_lh_fact lh-initial-h1-a-median 'Arm A median 6038.18 (5818.52-6475.59)'
+require_lh_fact lh-initial-h1-b-median 'Arm B median 6087.64 (5891.37-6579.29)'
+require_lh_fact lh-initial-h1-lower 'B lower in 2/5 rounds'
+require_lh_fact lh-initial-h1-higher 'higher in 3/5'
+require_lh_fact lh-initial-h1-delta 'median +0.82%'
+require_lh_fact lh-initial-h1-no-consistent-regression 'no consistent regression'
+require_lh_fact lh-initial-dispatcher-base-a-median 'Arm A median 5635.39 (5040.06-6029.25)'
+require_lh_fact lh-initial-dispatcher-base-b-median 'Arm B median 5355.00 (5102.26-5482.08)'
+require_lh_fact lh-initial-dispatcher-base-lower 'B lower in 4/6 pass-paired rows'
+require_lh_fact lh-initial-dispatcher-base-delta 'median -4.98%'
+require_lh_fact lh-initial-dispatcher-contention-a-median 'Arm A median 635.87 (631.65-649.83)'
+require_lh_fact lh-initial-dispatcher-contention-b-median 'Arm B median 576.72 (541.31-593.43)'
+require_lh_fact lh-initial-dispatcher-contention-lower 'B lower in 6/6 pass-paired rows'
+require_lh_fact lh-initial-dispatcher-contention-below 'every B row is below every A row'
+require_lh_fact lh-initial-dispatcher-contention-delta 'median -9.30%'
+require_lh_fact lh-reverted-h2-a-median 'Arm A median 10017.25 (9955.50-10244.85)'
+require_lh_fact lh-reverted-h2-b-median 'Arm B median 9961.20 (7867.48-13281.14)'
+require_lh_fact lh-reverted-h2-lower 'B lower in 2/3 rounds'
+require_lh_fact lh-reverted-h2-delta 'median -0.56%'
+require_lh_fact lh-reverted-h2-noise 'noise, not a regression'
+require_lh_fact lh-reverted-h1-a-median 'Arm A median 6547.75 (5843.88-6803.74)'
+require_lh_fact lh-reverted-h1-b-median 'Arm B median 6640.83 (6309.63-6674.21)'
+require_lh_fact lh-reverted-h1-lower 'B lower in 2/5 rounds'
+require_lh_fact lh-reverted-h1-higher 'higher in 3/5'
+require_lh_fact lh-reverted-h1-delta 'median +1.42%'
+require_lh_fact lh-reverted-h1-no-consistent-regression 'no consistent regression'
+require_lh_fact lh-reverted-dispatcher-base-a-median 'Arm A median 5664.60 (5364.71-6280.17)'
+require_lh_fact lh-reverted-dispatcher-base-b-median 'Arm B median 5785.89 (5510.86-6037.16)'
+require_lh_fact lh-reverted-dispatcher-base-delta 'median +2.14%'
+require_lh_fact lh-reverted-dispatcher-base-restored 'restored to the base range'
+require_lh_fact lh-reverted-dispatcher-contention-a-median 'Arm A median 648.36 (637.41-670.03)'
+require_lh_fact lh-reverted-dispatcher-contention-b-median 'Arm B median 663.17 (643.08-678.49)'
+require_lh_fact lh-reverted-dispatcher-contention-delta 'median +2.28%'
+require_lh_fact lh-reverted-dispatcher-contention-restored 'restored to the base range'
+require_lh_fact lh-decision-stays 'stays on LeanIn `LaneHandoff.Mpsc` with `SharedWake`'
+require_lh_fact lh-decision-framing 'the Dispatch mailbox crossing is adopted and the outbound mailbox crossing is examined and rejected on measurement and reverted'
+require_lh_fact lh-decision-not-both 'This is not both crossings adopted.'
+require_lh_fact lh-decision-reverted-commit 'measured, rejected, and reverted at commit `599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5`'
+require_lh_fact lh-decision-restored-queue 'the base hand-rolled `Std.Mutex`/`Std.Condvar` bounded queue is restored'
+require_lh_fact lh-decision-no-silent-revert 'no silent revert'
+require_lh_fact lh-decision-attribution 'the initial `bench-dispatcher` regression belongs to the outbound `CommandMailbox` crossing, not `Dispatch.Mailbox`'
+require_lh_fact lh-decision-no-causal 'no cross-run causal attribution beyond the paired numbers is claimed'
+lh_limits_flat="$(printf '%s\n' "$lh_section" | awk '/^\*\*Limits:\*\*/ {on=1} on && /^$/ {exit} on {print}' | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+require_lh_limits_fact() {
+  if ! printf '%s' "$lh_limits_flat" | grep -qF -- "$2"; then
+    printf 'FAIL lh-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_limits_match() {
+  if ! printf '%s' "$lh_limits_flat" | grep -qE -- "$2"; then
+    printf 'FAIL lh-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_limits_fact lh-limits-heading '**Limits:**'
+require_lh_limits_fact lh-limits-shared 'shared'
+require_lh_limits_fact lh-limits-load-initial '0.73-0.99'
+require_lh_limits_fact lh-limits-load-reverted '1.95-2.55'
+require_lh_limits_fact lh-limits-no-pinning 'no CPU pinning'
+require_lh_limits_fact lh-limits-ambient-noise 'ambient noise'
+require_lh_limits_fact lh-limits-isolated 'isolated one-crossing tree'
+require_lh_limits_fact lh-limits-small 'small'
+require_lh_limits_match lh-limits-samples '([Ss]amples are small|small samples)'
+require_lh_limits_fact lh-limits-overlap 'overlap'
+require_lh_limits_match lh-limits-baseline-direction 'direction is (non-uniform|not uniform)'
+require_lh_limits_fact lh-limits-contention-uniform 'uniform'
+require_lh_limits_fact lh-limits-reverted-spread '2.55'
+require_lh_limits_fact lh-limits-no-cross-run 'cross-run'
+require_lh_limits_fact lh-limits-causal 'causal attribution'
+require_lh_limits_fact lh-limits-never-asserted 'never asserted'
+require_lh_fact lh-cadence '**Re-measure cadence:** per row, the event that produces its re-measurement is whichever comes first: any change to `packages/transport-leanin/TransportLeanin/H2/Outbound.lean`, `packages/http-server-leanin/HttpServerLeanin/Dispatch.lean`, or their LeanIn runtime/wake dependencies; or the next run on the leased reference gcloud instance, whose figures replace these workstation baselines as the canonical rows (the workstation figures remain recorded here as the development-loop baseline with this caveat).'
+require_lh_fact lh-cadence-decision 'The Dispatch mailbox shape decision is re-evaluated from the paired h1-dispatched-mailbox arm and the attributed guard arms whenever either crossing changes.'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS lh-facts: Paired LaneHandoff mailbox run section facts present\n'
+fi
+
+lh_repro="$(awk '
+  /^## Reproducing$/ {inrep=1; next}
+  inrep && /^## / {exit}
+  inrep && /^- Paired LaneHandoff mailbox run/ {on=1}
+  on && (/^- WebSocket/ || /^- Serving matrix/) {exit}
+  on {print}
+' "$doc")"
+lh_repro_flat="$(printf '%s\n' "$lh_repro" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+repro_section="$(sed -n '/^## Reproducing$/,$p' "$doc")"
+group_fail=0
+require_lh_repro_fact() {
+  if ! printf '%s' "$lh_repro_flat" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-lh: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_repro_fact lh-repro-tree-base 'TREE_BASE'
+require_lh_repro_fact lh-repro-tree-initial 'TREE_INITIAL'
+require_lh_repro_fact lh-repro-tree-reverted 'TREE_REVERTED'
+require_lh_repro_fact lh-repro-base-commit '83a423e3ad321f13e5a42c25b731d78f18943d02'
+require_lh_repro_fact lh-repro-initial-commit 'ba21375cbd3a9e48f7c9e42476b0b946bf9fd9eb'
+require_lh_repro_fact lh-repro-reverted-commit '599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5'
+require_lh_repro_fact lh-repro-git-archive 'git archive'
+require_lh_repro_fact lh-repro-tar 'tar -x -C "$TREE"'
+require_lh_repro_fact lh-repro-mktemp 'mktemp -d'
+require_lh_repro_fact lh-repro-leanin-copy 'bench/.lake/packages/leanin'
+require_lh_repro_fact lh-repro-sctls-copy 'bench/.lake/packages/sc_tls'
+require_lh_repro_fact lh-repro-leanin-pin 'cc6a4c3987580e1473dd51e3fe70974e92933d1b'
+require_lh_repro_fact lh-repro-leanin-version 'v0.22.1'
+require_lh_repro_fact lh-repro-sctls-pin 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_lh_repro_fact lh-repro-build "nix develop \"path:\$TREE\" -c bash -c 'cd bench && lake build bench-serving bench-dispatcher'"
+require_lh_repro_fact lh-repro-h2-driver 'bench/scripts/run-paired-h2-serve-4.sh'
+require_lh_repro_fact lh-repro-h2-server-a '--server-a "$TREE_BASE/bench/.lake/build/bin/bench-serving"'
+require_lh_repro_fact lh-repro-h2-server-b '--server-b "$TREE_REVERTED/bench/.lake/build/bin/bench-serving"'
+require_lh_repro_fact lh-repro-git-head-a '--git-head-a 83a423e3ad321f13e5a42c25b731d78f18943d02'
+require_lh_repro_fact lh-repro-git-head-b '--git-head-b 599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5'
+require_lh_repro_fact lh-repro-leanin-a '--leanin-a cc6a4c3987580e1473dd51e3fe70974e92933d1b'
+require_lh_repro_fact lh-repro-leanin-b '--leanin-b cc6a4c3987580e1473dd51e3fe70974e92933d1b'
+require_lh_repro_fact lh-repro-h2-rounds '--rounds 3 --nrequests 4000 --warmup 1000'
+require_lh_repro_fact lh-repro-h2-out '--out bench/results/paired-h2-serve-4-lanehandoff-reverted'
+require_lh_repro_fact lh-repro-h1-driver 'bench/scripts/run-paired-serving.sh'
+require_lh_repro_fact lh-repro-h1-mode '--mode h1-dispatched-mailbox --workers 1'
+require_lh_repro_fact lh-repro-h1-rounds '--rounds 5 --nrequests 4000 --warmup 1000'
+require_lh_repro_fact lh-repro-h1-out '--out bench/results/paired-h1-dispatched-mailbox-reverted'
+require_lh_repro_fact lh-repro-dispatcher-driver 'bench/scripts/run-paired-dispatcher.sh'
+require_lh_repro_fact lh-repro-dispatcher-peer '--peer "$TREE_BASE/bench/.lake/build/bin/bench-serving"'
+require_lh_repro_fact lh-repro-dispatcher-client-a '--client-a "$TREE_BASE/bench/.lake/build/bin/bench-dispatcher"'
+require_lh_repro_fact lh-repro-dispatcher-client-b '--client-b "$TREE_REVERTED/bench/.lake/build/bin/bench-dispatcher"'
+require_lh_repro_fact lh-repro-dispatcher-streams '--rounds 3 --streams 200'
+require_lh_repro_fact lh-repro-dispatcher-out '--out bench/results/paired-dispatcher-reverted'
+require_lh_repro_fact lh-repro-initial-tree '$TREE_INITIAL'
+require_lh_repro_fact lh-repro-initial-head-b '--git-head-b ba21375cbd3a9e48f7c9e42476b0b946bf9fd9eb'
+require_lh_repro_fact lh-repro-initial-h2-out 'bench/results/paired-h2-serve-4-lanehandoff-initial'
+require_lh_repro_fact lh-repro-initial-h1-out 'bench/results/paired-h1-dispatched-mailbox-initial'
+require_lh_repro_fact lh-repro-initial-dispatcher-out 'bench/results/paired-dispatcher-initial'
+serving_shape_cmd='nix develop "path:$PWD" -c bash bench/contracts/paired-serving-shape.sh'
+dispatcher_shape_cmd='nix develop "path:$PWD" -c bash bench/contracts/paired-dispatcher-shape.sh'
+serving_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- "$serving_shape_cmd" || true)"
+if [ "${serving_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-lh: paired-serving-shape command in Reproducing appears %s times, expected exactly 1\n' "${serving_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+dispatcher_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- "$dispatcher_shape_cmd" || true)"
+if [ "${dispatcher_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-lh: paired-dispatcher-shape command in Reproducing appears %s times, expected exactly 1\n' "${dispatcher_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-lh: Paired LaneHandoff mailbox run commands and facts present\n'
+fi
+
+group_fail=0
+if grep -qE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b' "$doc"; then
+  printf 'FAIL guards-lh: forbidden process or plan vocabulary\n' >&2
+  fail=1
+  group_fail=1
+fi
+if grep -qF -- '/home/maren' "$doc"; then
+  printf 'FAIL guards-lh: machine-local /home/maren path\n' >&2
+  fail=1
+  group_fail=1
+fi
+if grep -qF -- 'dag-v023' "$doc"; then
+  printf 'FAIL guards-lh: workflow dag-v023 path\n' >&2
+  fail=1
+  group_fail=1
+fi
+if grep -qF -- 'scratch/' "$doc"; then
+  printf 'FAIL guards-lh: scratch path\n' >&2
+  fail=1
+  group_fail=1
+fi
+if grep -qF -e '\u2014' -e '\u2192' "$doc"; then
+  printf 'FAIL guards-lh: escape artifact in document\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-lh: no forbidden vocabulary, local paths, or escape artifacts\n'
 fi
 
 exit "$fail"

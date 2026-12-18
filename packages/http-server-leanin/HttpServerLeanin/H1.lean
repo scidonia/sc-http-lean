@@ -27,6 +27,7 @@
   copied verbatim. Those source blobs are byte-identical in `v0.9.2`. `THIRD_PARTY.md` records
   the mapping and the changes.
 -/
+import LeanIn.Async
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Io
@@ -753,29 +754,55 @@ private def exchange (config : Config) (clock : LeanIn.Runtime.Clock)
 
 /-! ## Connection handling -/
 
+/-- The scheduled-branch read for a connection whose stall bound is armed rather than swept: the raw
+deadline race awaited on the compiled machine. `none` is the expiry, `some (.ok bytes)` the bytes
+read, and `some (.error error)` the read's own failure, delivered on the machine's failure channel. -/
+private async def recvTimedScheduled (u : Unit)
+    (conn : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
+    (stall : Std.Time.Millisecond.Offset) :
+    Option (Option ByteArray) := do
+  let _unused := u
+  let result : Option (Except IO.Error (Option ByteArray)) :=
+    await (LeanIn.Runtime.Io.recvTimeoutRaw conn clock.schedule stall 65536)
+  match result with
+  | none => return none
+  | some (.ok bytes) => return some bytes
+  | some (.error error) => throw error
+
 /-- A read bounded by the connection's stall deadline: `none` when the deadline expired, `some
-none` at end of stream, and the bytes otherwise. -/
+none` at end of stream, and the bytes otherwise.
+
+Mapping note: the scheduled branch's hand-written CPS constructor
+`⟨fun k ctx => Io.recvTimeoutRaw conn clock.schedule stall 65536 fun result => k … ctx⟩` is replaced
+by `recvTimedScheduled`, a compiled machine that awaits the raw operation directly: the compiler
+wraps `Io.recvTimeoutRaw conn clock.schedule stall 65536` as the machine's awaitable operation and
+supplies the machine continuation as its resume callback, so a stalled deadline maps to `none`,
+bytes to `some bytes`, an end of stream to `some none`, and a read failure to the machine's failure
+channel. The swept branch keeps the plain `Io.recvStall` operation. -/
 private def recvTimed (conn : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
     (stall : Std.Time.Millisecond.Offset) :
     LeanIn.Task.EAsync IO.Error (Option (Option ByteArray)) :=
   if clock.swept then
     LeanIn.Runtime.Io.recvStall conn stall 65536
   else
-    ⟨fun k ctx =>
-      LeanIn.Runtime.Io.recvTimeoutRaw conn clock.schedule stall 65536 fun result =>
-        k (match result with
-          | none => .ok none
-          | some (.ok bytes) => .ok (some bytes)
-          | some (.error error) => .error error) ctx⟩
+    recvTimedScheduled () conn clock stall
 
-/-- Close the connection's handle, reporting whether the loop accepted the close. -/
+/-- Close the connection's handle, reporting whether the loop accepted the close.
+
+Mapping note: the hand-written CPS constructor
+`⟨fun k ctx => do let accepted ← Io.closeRaw conn; k (.ok accepted) ctx⟩` is replaced by the library
+lift `EAsync.ofAsync (Async.ofIO (Io.closeRaw conn))`: the close runs in the caller's `Task.Ctx`
+verbatim, its acceptance is the computation's `ok` value, and a `closeRaw` exception propagates out
+of the step as before. -/
 private def closeAccepted (conn : LeanIn.Runtime.Conn) :
     LeanIn.Task.EAsync IO.Error Bool :=
-  ⟨fun k ctx => do
-    let accepted ← LeanIn.Runtime.Io.closeRaw conn
-    k (.ok accepted) ctx⟩
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (LeanIn.Runtime.Io.closeRaw conn))
 
-/-- Close the connection and report a refusal or the given failure. -/
+/-- Close the connection and report a refusal or the given failure.
+
+Mapping note: the composition is the `EAsync` monad over the migrated `closeAccepted`: the refusal
+keeps its typed text, and a given failure is raised after the close in both acceptance outcomes with
+the cleanup-close refusal appended when the loop refused the close. -/
 private def closeThen (conn : LeanIn.Runtime.Conn) (error? : Option IO.Error) :
     LeanIn.Task.EAsync IO.Error Unit := do
   let accepted : Bool ← closeAccepted conn
@@ -787,11 +814,24 @@ private def closeThen (conn : LeanIn.Runtime.Conn) (error? : Option IO.Error) :
       throw (if accepted then error
         else .userError s!"{error}; and the shim refused the cleanup close")
 
+/-- The exchange machine for one request: awaits the request-scoped `VM` run and returns its value. -/
+private async def runExchangeMachine (u : Unit) (α : Type) (machine : VM α) : α := do
+  let _unused := u
+  let value : α := await (LeanIn.Runtime.VM.runAsync machine)
+  return value
+
 /-- Run one request's `VM` machine under its request scope, reporting the machine's value as the
-`EAsync` value. -/
+`EAsync` value.
+
+Mapping note: the hand-written CPS constructor
+`⟨fun k ctx => VM.runAsync machine (fun value => k (.ok value) ctx)⟩` is replaced by the compiled
+machine `runExchangeMachine`, which awaits `VM.runAsync machine` through the machine's `await`: the
+compiler supplies the machine continuation as the VM runner's completion callback, so one request's
+VM value is delivered as the `EAsync` value and a raise or abort escaping the VM machine propagates
+as the step's failure. -/
 private def runExchangeTask {α : Type} (machine : VM α) :
     LeanIn.Task.EAsync IO.Error α :=
-  ⟨fun k ctx => LeanIn.Runtime.VM.runAsync machine (fun value => k (.ok value) ctx)⟩
+  runExchangeMachine () α machine
 
 /-- Write the driver's own refusal head — the status, an empty body, and a close — then close the
 connection. A refused send is reported with the close. -/

@@ -1,13 +1,17 @@
 /-
   The HTTP/2 serving route over LeanIn's pinned group-carrier entrypoint.
 
-  One accepted `PinnedConn` owns the protocol on its owner lane. A reader child spawned on that lane
-  parks on the connection's receive and forwards octets into the connection's event channel; the
-  owner lane reads frames from those octets in wire order, feeds each frame to the pure server core
-  in `Http.H2.Server`, and performs the core's write actions itself so only the owner writes. The
-  event channel is also the wake path for work completed off the owner lane, so a response whose
-  handler completes while the client sends nothing further is framed and written without waiting
-  for another client frame.
+  One accepted `PinnedConn` owns the protocol on its owner lane. One long-lived compiled machine per
+  connection runs the handshake and frame loop: a compiled reader child spawned on that lane parks
+  on the connection's receive and forwards octets into the connection's event channel; the
+  connection machine reads frames from those octets in wire order, feeds each frame to the pure
+  server core in `Http.H2.Server`, and performs the core's delivery actions on the owner lane. One
+  persistent writer child on the same lane owns the socket write side: coalesced write batches enter
+  its bounded FIFO channel and the protocol machine awaits each batch's completion and typed error
+  before advancing, so only the owner writes and every frame keeps its wire order. The event channel
+  is also the wake path for work completed off the owner lane, so a response whose handler completes
+  while the client sends nothing further is framed and written without waiting for another client
+  frame.
 
   Under the default `.mailbox` dispatch (`H2Options.dispatch`), each request stream gets one
   bounded mailbox channel with one receiving computation: the stream's worker task, spawned on the
@@ -43,11 +47,14 @@
 import HttpServerLeanin.Dispatch
 import HttpServerLeanin.Server
 import Http.H2
+import LeanIn.Async
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Blocking
+import LeanIn.Runtime.Clock
 import LeanIn.Runtime.Net
 import LeanIn.Task.Error
 import LeanIn.Task.Sync
+import Std.Sync.Mutex
 
 namespace HttpServerLeanin
 
@@ -107,12 +114,18 @@ abbrev H2Handler (Context : Type) :=
 
 /-- The HTTP/2 route's options. `serverSettings` is what the server advertises in its initial
 SETTINGS frame and applies to inbound frames; `dispatch` selects how each request stream's handler
-computation is dispatched. -/
+computation is dispatched; `readControls` supplies the per-call controls for the connection
+reader's reads. -/
 structure H2Options where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
   /-- How each request stream's handler computation is dispatched. Defaults to `.mailbox`. -/
   dispatch : H2Dispatch := .mailbox
+  /-- Per-call controls for the connection reader's reads: the clock for per-call deadlines
+  (default the route's live clock), an optional relative deadline and an optional caller-owned
+  stop arm. The default empty value preserves the route's read behavior: live clock, no deadline
+  and no stop arm. -/
+  readControls : PinnedReadControls := {}
 
 /-- One failure observation `serveH2` reports through its required `onFailure` callback. A
 stream-scoped failure is local to one stream and leaves the connection serving its siblings; a
@@ -164,6 +177,50 @@ private inductive StreamMessage where
   | body (offset : Nat) (bytes : ByteArray) (endStream : Bool)
   | trailers (trailers : Array Http.Header)
 
+private def stageInstrumentVariable : String := "H2_STAGE_INSTRUMENT"
+
+private def stageDefaultRate : Nat := 64
+
+private def stageDefaultDumpPath : String := "/tmp/h2-stage-instrument.dump"
+
+private def stageRingCapacity : Nat := 1024
+
+private def stageSlotStride : Nat := 15
+
+private def stageIndexTicket : Nat := 0
+private def stageIndexRequestId : Nat := 1
+private def stageIndexConnectionId : Nat := 2
+private def stageIndexStreamId : Nat := 3
+private def stageIndexAccept : Nat := 4
+private def stageIndexRead : Nat := 5
+private def stageIndexDecode : Nat := 6
+private def stageIndexStreamOpen : Nat := 7
+private def stageIndexHandlerStart : Nat := 8
+private def stageIndexHandlerDone : Nat := 9
+private def stageIndexResponseEncode : Nat := 10
+private def stageIndexWriteComplete : Nat := 11
+private def stageIndexSpawnCrossings : Nat := 12
+private def stageIndexChannelCrossings : Nat := 13
+private def stageIndexOutcomeAwaits : Nat := 14
+
+private structure StageRing where
+  cells : Array (IO.Ref Nat)
+  filled : Nat
+  nextSequence : Nat
+  nextRequestId : Nat
+  nextConnectionId : Nat
+  rate : Nat
+
+private structure StageInstrument where
+  path : String
+  state : Std.Mutex StageRing
+
+private structure StageConnection where
+  instrument : StageInstrument
+  connectionId : Nat
+  acceptNs : Nat
+  readNs : IO.Ref Nat
+
 /-- A stream's single computation's cursor over its request body. It is the mailbox's one
 receiving computation: every pull receives from the stream mailbox, asserts the cumulative offset
 relation, reports consumed octets to the connection owner, and obeys a reset. -/
@@ -176,6 +233,9 @@ private structure BodyCursor where
   expectedOffset : IO.Ref Nat
   finished : IO.Ref Bool
   failure : IO.Ref (Option String)
+  push : LeanIn.Task.Item → BaseIO Unit
+  stage? : Option StageConnection
+  stageTicket : Nat
 
 /-- The owner's per-stream runtime: the bounded mailbox, the reset flag shared with the stream's
 receiver and body cursor, and the owner's pending messages for a mailbox that had no room.
@@ -193,6 +253,7 @@ private structure StreamRuntime where
   mailbox : LeanIn.Task.Sync.Channel StreamMessage
   reset : IO.Ref Bool
   pending : IO.Ref (List StreamMessage)
+  stageTicket : Nat
 
 /-- One request-body piece buffered on the owner lane for an inline stream. -/
 private structure InlinePiece where
@@ -212,6 +273,7 @@ private structure InlineRuntime where
   pieces : IO.Ref (Array InlinePiece)
   trailers : IO.Ref (Option (Array Http.Header))
   ready : IO.Ref Bool
+  stageTicket : Nat
 
 /-- The owner lane's inline-stream bookkeeping: the active inline streams and the buffered
 request-body octets whose receive credit the owner still has to report to the pure core. -/
@@ -222,6 +284,35 @@ private structure InlineState where
 private def streamMailboxCapacity : Nat := 8
 
 private def eventChannelCapacity : Nat := 256
+
+private def writeChannelCapacity : Nat := 16
+
+/-- One write batch queued for the connection's persistent owner-lane writer: the encoded chunks
+to send in FIFO order and the completion cell the protocol machine awaits before advancing.
+Several chunks go out in one `PinnedConn.sendAll`; a single chunk uses `PinnedConn.send`. -/
+private structure WriteRequest where
+  chunks : Array ByteArray
+  completion : LeanIn.Task.Join (Except IO.Error Unit)
+
+/-- The connection's serving state threaded through its compiled machines: the handler closure
+over the caller's context, the dispatch selection, the event and write channels, the owner
+bookkeeping refs, the failure callback, the stage record, and the owner and shared routes. -/
+private structure ConnectionRuntime where
+  handler : H2Request → LeanIn.Task.EAsync IO.Error Http.Server.Response
+  pool : LeanIn.Runtime.BlockingPool
+  hooks : LeanIn.Runtime.Hooks
+  dispatch : H2Dispatch
+  events : LeanIn.Task.Sync.Channel ServerEvent
+  writes : LeanIn.Task.Sync.Channel WriteRequest
+  streamsRef : IO.Ref (Array StreamRuntime)
+  inlineRef : IO.Ref InlineState
+  stage? : Option StageConnection
+  onFailure : H2Failure → IO Unit
+  clock : LeanIn.Runtime.Clock
+  readControls : LeanIn.Runtime.PinnedRecvControls
+  push : LeanIn.Task.Item → BaseIO Unit
+  sharedPush : LeanIn.Task.Item → BaseIO Unit
+  spawnWorker : LeanIn.Task.Async (Except IO.Error Unit) → IO Unit
 
 private def resetDetail : String := "the HTTP/2 stream was reset by the peer"
 
@@ -268,6 +359,188 @@ private def goAwayFrame (state : Http.H2.Server.State)
 private def describeServerError (error : Http.H2.Server.ServerError) : String :=
   reprStr error
 
+/-! ## Stage timing and crossing-count instrumentation
+
+  The route reads `H2_STAGE_INSTRUMENT` once when `serveH2` starts. The value is the dump path,
+  optionally followed by `|N` to sample one request in `N` (default 64; the first request of each
+  cycle is sampled). An empty value uses `/tmp/h2-stage-instrument.dump`. When the variable is
+  absent the private handle is `none` and every stage point takes the dormant branch without
+  reading a clock or touching the ring; no request or option field is added to the public surface.
+  When enabled the route keeps one preallocated fixed-size ring of request records (oldest
+  overwritten) and writes one single-line record per sampled request at route end: the request,
+  connection and stream identifiers, monotonic nanosecond timestamps at accept/read, frame
+  decode, stream open/handoff, handler start, handler done, response encode and write completion,
+  and the route's own seam-crossing counters (route spawns, event/mailbox channel offers and
+  wakes, handler-bridge outcome awaits). The instrument records only; the route's behavior and
+  response bytes are unchanged. -/
+
+private def StageInstrument.start : IO (Option StageInstrument) := do
+  match ← IO.getEnv stageInstrumentVariable with
+  | none => pure none
+  | some raw =>
+      let pieces := raw.splitOn "|"
+      let rawPath := pieces.headD raw
+      let path := if rawPath.isEmpty then stageDefaultDumpPath else rawPath
+      let rate := match pieces with
+        | _ :: n :: _ =>
+            match String.toNat? n with
+            | some value => if value == 0 then stageDefaultRate else value
+            | none => stageDefaultRate
+        | _ => stageDefaultRate
+      let mut cells : Array (IO.Ref Nat) := #[]
+      for _ in List.range (stageRingCapacity * stageSlotStride) do
+        cells := cells.push (← IO.mkRef 0)
+      let state ← Std.Mutex.new
+        ({ cells := cells, filled := 0, nextSequence := 0, nextRequestId := 0,
+           nextConnectionId := 0, rate := rate } : StageRing)
+      pure (some { path := path, state := state })
+
+/-- Start one connection's instrument state: capture the accept timestamp and reserve a connection
+identifier. The reader child's spawn on the connection owner lane is part of every request's
+route-spawn count. -/
+private def StageInstrument.beginConnection (inst : StageInstrument) : IO StageConnection := do
+  let now ← IO.monoNanosNow
+  let connectionId ← inst.state.atomically do
+    let state ← get
+    let id := state.nextConnectionId + 1
+    set { state with nextConnectionId := id }
+    pure id
+  let readNs ← IO.mkRef now
+  pure { instrument := inst, connectionId := connectionId, acceptNs := now,
+         readNs := readNs }
+
+private def StageConnection.noteRead (stage : StageConnection) : IO Unit := do
+  let now ← IO.monoNanosNow
+  stage.readNs.set now
+
+private def stageNoteRead (stage? : Option StageConnection) : IO Unit := do
+  match stage? with
+  | none => pure ()
+  | some stage => stage.noteRead
+
+private def stageWriteCell (cells : Array (IO.Ref Nat)) (index : Nat) (value : Nat) :
+    IO Unit := do
+  match cells[index]? with
+  | some cell => cell.set value
+  | none => pure ()
+
+private def stageReadCell (cells : Array (IO.Ref Nat)) (index : Nat) : IO Nat := do
+  match cells[index]? with
+  | some cell => cell.get
+  | none => pure 0
+
+/-- Record one request's sample ticket, or `0` when this request is not sampled. The ticket is the
+slot's monotonic sequence number, so a later stage update can tell whether its slot was overwritten
+and writes directly into the slot's preallocated cells rather than allocating a per-request record. -/
+private def StageInstrument.sampleRequest (inst : StageInstrument) (connectionId : Nat)
+    (streamId : Nat) (acceptNs readNs decodeNs streamOpenNs : Nat) : IO Nat := do
+  inst.state.atomically do
+    let state ← get
+    let requestId := state.nextRequestId + 1
+    if (requestId - 1) % state.rate == 0 then
+      let sequence := state.nextSequence + 1
+      let slot := (sequence - 1) % stageRingCapacity
+      let base := slot * stageSlotStride
+      let cells := state.cells
+      liftM (stageWriteCell cells (base + stageIndexTicket) sequence)
+      liftM (stageWriteCell cells (base + stageIndexRequestId) requestId)
+      liftM (stageWriteCell cells (base + stageIndexConnectionId) connectionId)
+      liftM (stageWriteCell cells (base + stageIndexStreamId) streamId)
+      liftM (stageWriteCell cells (base + stageIndexAccept) acceptNs)
+      liftM (stageWriteCell cells (base + stageIndexRead) readNs)
+      liftM (stageWriteCell cells (base + stageIndexDecode) decodeNs)
+      liftM (stageWriteCell cells (base + stageIndexStreamOpen) streamOpenNs)
+      liftM (stageWriteCell cells (base + stageIndexHandlerStart) 0)
+      liftM (stageWriteCell cells (base + stageIndexHandlerDone) 0)
+      liftM (stageWriteCell cells (base + stageIndexResponseEncode) 0)
+      liftM (stageWriteCell cells (base + stageIndexWriteComplete) 0)
+      liftM (stageWriteCell cells (base + stageIndexSpawnCrossings) 1)
+      liftM (stageWriteCell cells (base + stageIndexChannelCrossings) 0)
+      liftM (stageWriteCell cells (base + stageIndexOutcomeAwaits) 0)
+      let filled := if state.filled < stageRingCapacity then state.filled + 1 else stageRingCapacity
+      set ({ state with filled := filled, nextSequence := sequence, nextRequestId := requestId } : StageRing)
+      pure sequence
+    else
+      set { state with nextRequestId := requestId }
+      pure 0
+
+/-- Write one stage timestamp into a sampled request's slot unless the slot has been overwritten. -/
+private def StageInstrument.record (inst : StageInstrument) (ticket : Nat)
+    (index : Nat) : IO Unit := do
+  if ticket == 0 then pure ()
+  else
+    let now ← IO.monoNanosNow
+    let slot := (ticket - 1) % stageRingCapacity
+    inst.state.atomically do
+      let state ← get
+      let base := slot * stageSlotStride
+      let currentTicket ← liftM (stageReadCell state.cells (base + stageIndexTicket))
+      if currentTicket == ticket then
+        liftM (stageWriteCell state.cells (base + index) now)
+      else pure ()
+
+/-- Increment one crossing counter in a sampled request's slot. -/
+private def StageInstrument.bump (inst : StageInstrument) (ticket : Nat)
+    (index : Nat) : IO Unit := do
+  if ticket == 0 then pure ()
+  else
+    let slot := (ticket - 1) % stageRingCapacity
+    inst.state.atomically do
+      let state ← get
+      let base := slot * stageSlotStride
+      let currentTicket ← liftM (stageReadCell state.cells (base + stageIndexTicket))
+      if currentTicket == ticket then
+        let current ← liftM (stageReadCell state.cells (base + index))
+        liftM (stageWriteCell state.cells (base + index) (current + 1))
+      else pure ()
+
+private def stageRecord (stage? : Option StageConnection) (ticket : Nat)
+    (index : Nat) : IO Unit := do
+  match stage? with
+  | none => pure ()
+  | some stage => stage.instrument.record ticket index
+
+private def stageBump (stage? : Option StageConnection) (ticket : Nat)
+    (index : Nat) : IO Unit := do
+  match stage? with
+  | none => pure ()
+  | some stage => stage.instrument.bump ticket index
+
+private def stageRecordAsync (stage? : Option StageConnection) (ticket : Nat)
+    (index : Nat) : LeanIn.Task.Async Unit := do
+  if ticket == 0 then pure ()
+  else LeanIn.Task.Async.ofIO (stageRecord stage? ticket index)
+
+private def stageBumpAsync (stage? : Option StageConnection) (ticket : Nat)
+    (index : Nat) : LeanIn.Task.Async Unit := do
+  if ticket == 0 then pure ()
+  else LeanIn.Task.Async.ofIO (stageBump stage? ticket index)
+
+/-- Dump the ring's live records once, oldest first, as single-line records. -/
+private def StageInstrument.dump (instrument? : Option StageInstrument) : IO Unit := do
+  match instrument? with
+  | none => pure ()
+  | some inst =>
+      let (cells, filled, nextSequence) ← inst.state.atomically do
+        let state ← get
+        pure (state.cells, state.filled, state.nextSequence)
+      let oldest := if nextSequence <= filled then 1 else nextSequence - filled + 1
+      let mut lines : Array String := #[]
+      for offset in List.range filled do
+        let seq := oldest + offset
+        let slot := (seq - 1) % stageRingCapacity
+        let base := slot * stageSlotStride
+        let mut values : Array Nat := #[]
+        for index in List.range stageSlotStride do
+          values := values.push (← stageReadCell cells (base + index))
+        let field : Nat → Nat := fun index => (values[index]?).getD 0
+        if field stageIndexTicket == seq then
+          let line :=
+            s!"h2-stage request={field stageIndexRequestId} connection={field stageIndexConnectionId} stream={field stageIndexStreamId} accept={field stageIndexAccept} read={field stageIndexRead} decode={field stageIndexDecode} stream-open={field stageIndexStreamOpen} handler-start={field stageIndexHandlerStart} handler-done={field stageIndexHandlerDone} response-encode={field stageIndexResponseEncode} write-complete={field stageIndexWriteComplete} spawns={field stageIndexSpawnCrossings} channel={field stageIndexChannelCrossings} outcome-awaits={field stageIndexOutcomeAwaits}"
+          lines := lines.push line
+      let content := if lines.isEmpty then "" else String.intercalate "\n" lines.toList ++ "\n"
+      IO.FS.writeFile ⟨inst.path⟩ content
+
 /-! ## The pinned owner-lane helpers -/
 
 /-- A `partial` definition needs an inhabitant for its nonterminating fallback, and the pinned
@@ -290,152 +563,389 @@ private def ownerIO {α : Type} (pc : LeanIn.Runtime.PinnedConn) (action : IO α
   | .error error => throw error
   | .abort error => throw error
 
-/-- Run one blocking `IO` action on the route's blocking pool and resume the pinned step on the
-connection's owner lane with its outcome as a value, so a response-body source failure maps to the
-route's response failure policy instead of escaping as a carrier error. -/
-private def pinnedBlockingIO {α : Type} (pc : LeanIn.Runtime.PinnedConn)
-    (pool : LeanIn.Runtime.BlockingPool) (action : IO α) :
+/-- Lift an `IO` action into the failing task effect, carrying an exception as the effect's error
+value instead of letting it escape the machine step. -/
+private def liftedIO {α : Type} (action : IO α) : LeanIn.Task.EAsync IO.Error α :=
+  ⟨fun k ctx => do
+    let outcome : Except IO.Error α ←
+      try pure (.ok (← action)) catch error => pure (.error error)
+    k outcome ctx⟩
+
+/-- Run one blocking-pool action as a machine-awaitable operation whose result is the action's
+outcome as a value; a pool submission failure becomes the value's error. -/
+private def blockingPoolIO {α : Type} (pool : LeanIn.Runtime.BlockingPool)
+    (hooks : LeanIn.Runtime.Hooks) (action : IO α) :
+    LeanIn.Task.Async (Except IO.Error α) :=
+  ⟨fun k ctx => do
+    try
+      (LeanIn.Runtime.spawnBlockingE pool hooks action).step k ctx
+    catch error => k (.error error) ctx⟩
+
+/-- The foreign-safe owner-lane push a compiled pinned body uses as the operation context's source
+route. -/
+private def ownerPush (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Task.Item → BaseIO Unit :=
+  fun item => do
+    let _ ← (LeanIn.Runtime.PinnedConn.route pc).admissionPush item
+    pure ()
+
+/-- Run one compiled pinned-body machine through the connection's owner-lane route: the machine's
+done and fail channels settle the route body, and a transport abort is left to the route's own
+closed settlement, matching the outbound HTTP/2 dispatcher's park step. -/
+private def runPinnedMachine {α : Type} (pc : LeanIn.Runtime.PinnedConn)
+    (start : LeanIn.Runtime.PinnedConn → LeanIn.Async.CompletionOf IO.Error α →
+      LeanIn.Async.AbortDestination → IO Unit) :
     LeanIn.Runtime.Pinned (Except IO.Error α) := do
-  let result ← LeanIn.Runtime.PinnedConn.awaitLeaf pc fun resume => do
-    let job : IO Unit := do
-      let outcome : Except IO.Error α ←
-        try pure (.ok (← action)) catch error => pure (.error error)
-      resume (match outcome with
-        | .ok value => .value value
-        | .error error => .error error)
-    try
-      pool.submit job
-    catch error =>
-      resume (.error error)
+  let route := LeanIn.Runtime.PinnedConn.route pc
+  let body : LeanIn.Runtime.PinnedConn → LeanIn.Task.EAsync IO.Error α :=
+    fun pc' =>
+      ⟨fun k ctx => do
+        start pc'
+          ({ done := fun value => k (.ok value) ctx,
+             fail := fun error => k (.error error) ctx } :
+            LeanIn.Async.CompletionOf IO.Error α)
+          (fun _ => pure ())
+      ⟩
+  route.run body
+
+/-- The pinned-body machine for one event receive: awaits the event channel receive through the
+connection route's owner-lane machine-await and notes the monotonic read instant after the
+receive. -/
+private async def recvEventMachine (pc : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (stage? : Option StageConnection) : Option ServerEvent := do
+  let _unused := pc
+  let result : LeanIn.Task.Sync.RecvResult ServerEvent :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Sync.Channel.recv events))
+  stageNoteRead stage?
   match result with
-  | .value value => pure (.ok value)
-  | .error error => pure (.error error)
-  | .abort error => pure (.error error)
+  | .value event => return (some event)
+  | .closed => return none
+  | .empty => return none
 
-/-- Receive one event on the owner lane. The event channel's completion crosses from the shared
-route to the pinned owner through `Pinned.awaitShared`. -/
-private def recvEvent (events : LeanIn.Task.Sync.Channel ServerEvent) :
-    LeanIn.Runtime.Pinned (Option ServerEvent) := do
-  let result ← LeanIn.Runtime.Pinned.awaitShared
-    (LeanIn.Runtime.Shared.ofEAsync
-      (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv events)))
-  match result with
-  | .value event => pure (some event)
-  | .closed => pure none
-  | .empty => pure none
+/-- The closed-channel error one write batch reports if the connection's write channel was
+closed before the request entered it. -/
+private def writeChannelClosedError : IO.Error :=
+  .userError "the HTTP/2 write channel is closed"
 
-/-- Send one event from a pinned computation through the shared route. -/
-private def sendEventPinned (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (event : ServerEvent) : LeanIn.Runtime.Pinned LeanIn.Task.Sync.SendResult := do
-  LeanIn.Runtime.Pinned.awaitShared
-    (LeanIn.Runtime.Shared.ofEAsync
-      (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.send events event)))
+/-- Await one join cell as a task computation. -/
+private def awaitJoin {α : Type} (cell : LeanIn.Task.Join α) :
+    LeanIn.Task.Async α :=
+  ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩
 
-/-- The connection's reader: one pinned child on the owner lane that parks on the connection's
-receive and forwards each chunk to the event channel. It stops when the connection ends or the
-event channel closes. -/
-private partial def readerLoop (pc : LeanIn.Runtime.PinnedConn)
-    (events : LeanIn.Task.Sync.Channel ServerEvent) : LeanIn.Runtime.Pinned Unit := do
-  let read : Except IO.Error (Option ByteArray) ←
-    try
-      pure (.ok (← LeanIn.Runtime.PinnedConn.recv pc (65536 : UInt64)))
-    catch error =>
-      pure (.error error)
-  match read with
-  | .error error => do
-      let _ ← sendEventPinned events (.eof (some (toString error)))
+/-- Submit one write batch to the connection's persistent writer and await its completion: make
+the one-shot completion cell, queue the request on the bounded write channel (which parks while
+full), and await the settlement the writer publishes after its socket write. The result is the
+writer's typed outcome: `.ok ()` when the write completed, or the `IO.Error` it failed with. -/
+private def writeRequestOp (writes : LeanIn.Task.Sync.Channel WriteRequest)
+    (chunks : Array ByteArray) : LeanIn.Task.Async (Except IO.Error Unit) := do
+  let completion ← LeanIn.Task.Async.ofIO
+    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except IO.Error Unit)))
+  let request : WriteRequest := { chunks := chunks, completion := completion }
+  let sent ← LeanIn.Task.Sync.Channel.send writes request
+  match sent with
+  | .sent => awaitJoin completion
+  | .closed => pure (.error writeChannelClosedError)
+  | .full => pure (.error writeChannelClosedError)
+
+/-- Wait for the next write request, first settling the previous request's completion cell on the
+owner lane. Settling the previous completion before parking the receive keeps one shared await
+per write while every request's completion is observed in FIFO order. -/
+private def writerWaitOp (pusher : LeanIn.Task.Item → BaseIO Unit)
+    (writes : LeanIn.Task.Sync.Channel WriteRequest)
+    (pending : Option (LeanIn.Task.Join (Except IO.Error Unit) × Except IO.Error Unit)) :
+    LeanIn.Task.Async (LeanIn.Task.Sync.RecvResult WriteRequest) := do
+  match pending with
+  | some (completion, outcome) =>
+      let _ ← LeanIn.Task.Async.ofIO
+        (LeanIn.Task.Join.resolve completion pusher outcome)
       pure ()
-  | .ok none => do
-      let _ ← sendEventPinned events (.eof none)
-      pure ()
-  | .ok (some bytes) => do
-      match ← sendEventPinned events (.bytes bytes) with
-      | .sent => readerLoop pc events
-      | .closed => pure ()
-      | .full => pure ()
+  | none => pure ()
+  LeanIn.Task.Sync.Channel.recv writes
 
-/-! ## The body cursor -/
-
-private def eio {α : Type} (action : IO α) :
-    LeanIn.Task.EAsync IO.Error α := monadLift action
-
-/-- Drain every buffered message from a mailbox whose stream has ended. This is the only receiver
-of a per-stream mailbox, so consuming the queued messages here leaves none unconsumed. -/
-private partial def drainMailbox (mailbox : LeanIn.Task.Sync.Channel StreamMessage) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  match ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv mailbox) with
-  | .value _ => drainMailbox mailbox
+/-- The connection's persistent owner-lane writer: one Pinned child per connection that consumes
+write requests in FIFO order, writes each with `PinnedConn.send` (one chunk) or
+`PinnedConn.sendAll` (several chunks), resolves the request's completion cell with success or the
+typed `IO.Error`, and exits when the write channel closes. Resolving the previous completion
+inside the next receive await keeps one shared crossing per write. -/
+private partial def writerLoop (pc : LeanIn.Runtime.PinnedConn)
+    (pusher : LeanIn.Task.Item → BaseIO Unit)
+    (writes : LeanIn.Task.Sync.Channel WriteRequest)
+    (pending : Option (LeanIn.Task.Join (Except IO.Error Unit) × Except IO.Error Unit)) :
+    LeanIn.Runtime.Pinned Unit := do
+  let received : LeanIn.Task.Sync.RecvResult WriteRequest ←
+    LeanIn.Runtime.Pinned.awaitShared
+      (LeanIn.Runtime.Shared.ofEAsync
+        (LeanIn.Task.EAsync.ofAsync (writerWaitOp pusher writes pending)))
+  match received with
+  | .value request =>
+      let outcome : Except IO.Error Unit ←
+        try
+          match request.chunks.size with
+          | 0 => pure (.ok ())
+          | 1 =>
+              let _ ← LeanIn.Runtime.PinnedConn.send pc request.chunks[0]!
+              pure (.ok ())
+          | _ =>
+              let _ ← LeanIn.Runtime.PinnedConn.sendAll pc request.chunks
+              pure (.ok ())
+        catch error =>
+          pure (.error error)
+      writerLoop pc pusher writes (some (request.completion, outcome))
   | .closed => pure ()
   | .empty => pure ()
 
-/-- One pull from the request body cursor: the stream mailbox's single receiving computation. -/
-private partial def BodyCursor.next (cursor : BodyCursor) :
-    LeanIn.Task.EAsync IO.Error H2BodyRead := do
-  match ← eio cursor.failure.get with
-  | some detail => pure (.error detail)
-  | none =>
-    if ← eio cursor.finished.get then
-      pure .end
-    else if cursor.initialEndStream then do
-      eio (cursor.finished.set true)
-      pure .end
-    else if ← eio cursor.reset.get then do
-      drainMailbox cursor.mailbox
-      eio (cursor.finished.set true)
-      eio (cursor.failure.set (some resetDetail))
-      pure (.error resetDetail)
-    else do
-      match ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Sync.Channel.recv cursor.mailbox) with
-      | .value (.body offset bytes endStream) =>
-          if ← eio cursor.reset.get then do
-            drainMailbox cursor.mailbox
-            eio (cursor.finished.set true)
-            eio (cursor.failure.set (some resetDetail))
-            pure (.error resetDetail)
-          else do
-            let expected ← eio cursor.expectedOffset.get
-            if offset != expected then do
-              let detail :=
-                s!"the request body chunk at offset {offset} does not continue the previous chunk at {expected}"
-              eio (cursor.failure.set (some detail))
-              pure (.error detail)
-            else do
-              eio (cursor.expectedOffset.set (expected + bytes.size))
-              if endStream then
-                eio (cursor.finished.set true)
-              let delivered ← LeanIn.Task.EAsync.ofAsync
-                (LeanIn.Task.Sync.Channel.send cursor.events
-                  (.bodyConsumed cursor.streamId bytes.size))
+/-- The text of one carrier network error, without re-classifying it. -/
+private def netMessage : LeanIn.Net.Error → String
+  | .connect message => message
+  | .dns message => message
+  | .deadline => "the carrier deadline expired"
+  | .cancelled => "the carrier operation was cancelled"
+  | .busy => "the carrier is already busy with another operation"
+  | .closed => "the carrier is closed"
+  | .io message => message
+
+/-- The compiled pinned-body machine for the connection reader: awaits one controlled receive
+through the connection route's owner-lane machine-await using `PinnedConn.recvWith?` with the
+route's clock and per-call controls, maps its typed outcome to an event, sends the event through
+the same owner-lane await, and recurses only after a data chunk was delivered. -/
+private async def readerLoopMachine (pc : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls) : Unit := do
+  let outcome : Except LeanIn.Net.Error (Option (Option ByteArray)) :=
+    await (LeanIn.Async.awaitOp push
+      (LeanIn.Runtime.PinnedConn.recvWith? pc clock controls))
+  let event : ServerEvent :=
+    match outcome with
+    | .ok (some (some bytes)) => .bytes bytes
+    | .ok (some none) => .eof none
+    | .ok none => .eof (some "the HTTP/2 connection read expired")
+    | .error .deadline => .eof (some "the HTTP/2 connection read expired")
+    | .error .cancelled => .eof (some "the HTTP/2 connection read was stopped")
+    | .error .closed => .eof (some "the HTTP/2 connection is closed")
+    | .error (.io message) => .eof (some message)
+    | .error other => .eof (some (netMessage other))
+  let terminal : Bool :=
+    match outcome with
+    | .ok (some (some _)) => Bool.false
+    | _ => Bool.true
+  let result : LeanIn.Task.Sync.SendResult :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Sync.Channel.send events event))
+  match result with
+  | .sent =>
+      match terminal with
+      | Bool.false => recurse
+      | Bool.true => return ()
+  | .closed => return ()
+  | .full => return ()
+
+/-! ## The body cursor -/
+
+/-- The compiled machine that drains every buffered message from a mailbox whose stream has ended:
+repeats the channel receive until the mailbox reports closed, counting each receive as a route
+channel crossing.
+
+Mapping note: the recursive `EAsync` do-block over
+`EAsync.ofAsync (Channel.recv mailbox)` is replaced by a compiled machine whose channel receive is
+awaited through `LeanIn.Async.awaitOp` on the supplied shared push; the recursion is the machine's
+own `recurse`, the only receiver of the per-stream mailbox is unchanged, and the queue is consumed
+until `.closed`. -/
+private async def drainMailboxMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (stage? : Option StageConnection) (ticket : Nat)
+    (mailbox : LeanIn.Task.Sync.Channel StreamMessage) : Unit := do
+  let _unused := u
+  stageBump stage? ticket stageIndexChannelCrossings
+  let received : LeanIn.Task.Sync.RecvResult StreamMessage :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Sync.Channel.recv mailbox))
+  match received with
+  | .value _ => recurse
+  | .closed => return ()
+  | .empty => return ()
+
+private async def bodyCursorBodyMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (stage? : Option StageConnection) (ticket : Nat)
+    (cursor : BodyCursor) (offset : Nat) (bytes : ByteArray) (endStream : Bool) :
+    H2BodyRead := do
+  let _unused := u
+  let reset' : Bool :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.reset.get))
+  match reset' with
+  | Bool.true =>
+      let _drained : Unit :=
+        await (drainMailboxMachine.run () push stage? ticket cursor.mailbox)
+      let _finished : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+      let _failed : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.failure.set (some resetDetail))))
+      return (.error resetDetail)
+  | Bool.false =>
+      let expected : Nat :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO cursor.expectedOffset.get))
+      match offset == expected with
+      | Bool.false =>
+          let detail : String :=
+            s!"the request body chunk at offset {offset} does not continue the previous chunk at {expected}"
+          let _failed : Unit :=
+            await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (cursor.failure.set (some detail))))
+          return (.error detail)
+      | Bool.true =>
+          let _advanced : Unit :=
+            await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO
+                (cursor.expectedOffset.set (expected + bytes.size))))
+          match endStream with
+          | Bool.true =>
+              let _finished : Unit :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+              stageBump stage? ticket stageIndexChannelCrossings
+              let delivered : LeanIn.Task.Sync.SendResult :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Sync.Channel.send cursor.events
+                    (.bodyConsumed cursor.streamId bytes.size)))
               match delivered with
-              | .closed => pure (.error "the HTTP/2 connection ended")
-              | _ => pure (.piece offset bytes endStream)
-      | .value (.trailers trailers) =>
-          if ← eio cursor.reset.get then do
-            drainMailbox cursor.mailbox
-            eio (cursor.finished.set true)
-            eio (cursor.failure.set (some resetDetail))
-            pure (.error resetDetail)
-          else do
-            eio (cursor.finished.set true)
-            pure (.trailers trailers)
-      | .value (.work _) =>
-          let detail := "the request body cursor received a stream work item"
-          eio (cursor.failure.set (some detail))
-          pure (.error detail)
-      | .closed =>
-          let wasReset ← eio cursor.reset.get
-          eio (cursor.finished.set true)
-          if wasReset then do
-            eio (cursor.failure.set (some resetDetail))
-            pure (.error resetDetail)
-          else do
-            let detail := "the request body ended before the request side closed"
-            eio (cursor.failure.set (some detail))
-            pure (.error detail)
-      | .empty =>
-          let detail := "the request body mailbox was empty while the stream is open"
-          eio (cursor.failure.set (some detail))
-          pure (.error detail)
+              | .closed =>
+                  return (.error "the HTTP/2 connection ended")
+              | _ => return (.piece offset bytes endStream)
+          | Bool.false =>
+              stageBump stage? ticket stageIndexChannelCrossings
+              let delivered : LeanIn.Task.Sync.SendResult :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Sync.Channel.send cursor.events
+                    (.bodyConsumed cursor.streamId bytes.size)))
+              match delivered with
+              | .closed =>
+                  return (.error "the HTTP/2 connection ended")
+              | _ => return (.piece offset bytes endStream)
+
+private async def bodyCursorTrailersMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (stage? : Option StageConnection) (ticket : Nat)
+    (cursor : BodyCursor) (trailers : Array Http.Header) : H2BodyRead := do
+  let _unused := u
+  let reset' : Bool :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.reset.get))
+  match reset' with
+  | Bool.true =>
+      let _drained : Unit :=
+        await (drainMailboxMachine.run () push stage? ticket cursor.mailbox)
+      let _finished : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+      let _failed : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.failure.set (some resetDetail))))
+      return (.error resetDetail)
+  | Bool.false =>
+      let _finished : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+      return (.trailers trailers)
+
+/-- One pull from the request body cursor: the stream mailbox's single receiving computation.
+Mapping note: the `EAsync` do-block over `cursor.failure.get`/`finished`/`reset`/`expectedOffset`
+IO lifts, `EAsync.ofAsync (Channel.recv cursor.mailbox)`, and `EAsync.ofAsync (Channel.send
+cursor.events (.bodyConsumed …))` is replaced by a compiled machine `bodyCursorNextMachine`: the
+ref reads and writes are awaited as synchronous `Async.ofIO` ops on the cursor's shared push, the
+mailbox receive and event-channel send are awaited as channel operations, and the reset drain calls
+`drainMailboxMachine` as a machine call. Cursor contiguity, the reset observation, the finished and
+failure flags, and the `.closed` event-channel failure text are preserved exactly. -/
+private async def bodyCursorNextMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (stage? : Option StageConnection) (ticket : Nat)
+    (cursor : BodyCursor) : H2BodyRead := do
+  let _unused := u
+  let failure : Option String :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.failure.get))
+  match failure with
+  | some detail => return (.error detail)
+  | none =>
+      let finished : Bool :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.finished.get))
+      match finished with
+      | Bool.true => return .end
+      | Bool.false =>
+          match cursor.initialEndStream with
+          | Bool.true =>
+              let _finished : Unit :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+              return .end
+          | Bool.false =>
+              let reset : Bool :=
+                await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.reset.get))
+              match reset with
+              | Bool.true =>
+                  let _drained : Unit :=
+                    await (drainMailboxMachine.run () push stage? ticket cursor.mailbox)
+                  let _finished : Unit :=
+                    await (LeanIn.Async.awaitOp push
+                      (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+                  let _failed : Unit :=
+                    await (LeanIn.Async.awaitOp push
+                      (LeanIn.Task.Async.ofIO (cursor.failure.set (some resetDetail))))
+                  return (.error resetDetail)
+              | Bool.false =>
+                  stageBump stage? ticket stageIndexChannelCrossings
+                  let received : LeanIn.Task.Sync.RecvResult StreamMessage :=
+                    await (LeanIn.Async.awaitOp push
+                      (LeanIn.Task.Sync.Channel.recv cursor.mailbox))
+                  match received with
+                  | .value (.body offset bytes endStream) =>
+                      let read : H2BodyRead :=
+                        await (bodyCursorBodyMachine.run () push stage? ticket cursor
+                          offset bytes endStream)
+                      return read
+                  | .value (.trailers trailers) =>
+                      let read : H2BodyRead :=
+                        await (bodyCursorTrailersMachine.run () push stage? ticket cursor trailers)
+                      return read
+                  | .value (.work _) =>
+                      let detail : String :=
+                        "the request body cursor received a stream work item"
+                      let _failed : Unit :=
+                        await (LeanIn.Async.awaitOp push
+                          (LeanIn.Task.Async.ofIO (cursor.failure.set (some detail))))
+                      return (.error detail)
+                  | .closed =>
+                      let wasReset : Bool :=
+                        await (LeanIn.Async.awaitOp push
+                          (LeanIn.Task.Async.ofIO cursor.reset.get))
+                      let _finished : Unit :=
+                        await (LeanIn.Async.awaitOp push
+                          (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+                      match wasReset with
+                      | Bool.true =>
+                          let _failed : Unit :=
+                            await (LeanIn.Async.awaitOp push
+                              (LeanIn.Task.Async.ofIO (cursor.failure.set (some resetDetail))))
+                          return (.error resetDetail)
+                      | Bool.false =>
+                          let detail : String :=
+                            "the request body ended before the request side closed"
+                          let _failed : Unit :=
+                            await (LeanIn.Async.awaitOp push
+                              (LeanIn.Task.Async.ofIO (cursor.failure.set (some detail))))
+                          return (.error detail)
+                  | .empty =>
+                      let detail : String :=
+                        "the request body mailbox was empty while the stream is open"
+                      let _failed : Unit :=
+                        await (LeanIn.Async.awaitOp push
+                          (LeanIn.Task.Async.ofIO (cursor.failure.set (some detail))))
+                      return (.error detail)
+
+private def BodyCursor.next (cursor : BodyCursor) :
+    LeanIn.Task.EAsync IO.Error H2BodyRead :=
+  bodyCursorNextMachine () cursor.push cursor.stage? cursor.stageTicket cursor
 
 /-! ## The inline body cursor -/
 
@@ -451,9 +961,14 @@ private structure InlineBodyCursor where
   index : IO.Ref Nat
   finished : IO.Ref Bool
   failure : IO.Ref (Option String)
+  push : LeanIn.Task.Item → BaseIO Unit
+  stage? : Option StageConnection
+  stageTicket : Nat
 
 private def makeInlineBodyCursor (reset : IO.Ref Bool) (pieces : Array InlinePiece)
-    (trailersOption : Option (Array Http.Header)) (initialEndStream : Bool) :
+    (trailersOption : Option (Array Http.Header)) (initialEndStream : Bool)
+    (push : LeanIn.Task.Item → BaseIO Unit) (stage? : Option StageConnection)
+    (stageTicket : Nat) :
     IO InlineBodyCursor := do
   let expectedOffset ← IO.mkRef (0 : Nat)
   let index ← IO.mkRef (0 : Nat)
@@ -462,196 +977,376 @@ private def makeInlineBodyCursor (reset : IO.Ref Bool) (pieces : Array InlinePie
   let cursor : InlineBodyCursor :=
     { reset := reset, pieces := pieces, trailersOption := trailersOption,
       initialEndStream := initialEndStream, expectedOffset := expectedOffset, index := index,
-      finished := finished, failure := failure }
+      finished := finished, failure := failure, push := push, stage? := stage?,
+      stageTicket := stageTicket }
   pure cursor
 
-private def InlineBodyCursor.next (cursor : InlineBodyCursor) :
-    LeanIn.Task.EAsync IO.Error H2BodyRead := do
-  match ← eio cursor.failure.get with
-  | some detail => pure (.error detail)
+private async def inlineBodyCursorPieceMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (cursor : InlineBodyCursor) (index : Nat) (piece : InlinePiece) : H2BodyRead := do
+  let _unused := u
+  let reset' : Bool :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.reset.get))
+  match reset' with
+  | Bool.true =>
+      let _finished : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+      let _failed : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.failure.set (some resetDetail))))
+      return (.error resetDetail)
+  | Bool.false =>
+      let expected : Nat :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO cursor.expectedOffset.get))
+      match piece.offset == expected with
+      | Bool.false =>
+          let detail : String :=
+            s!"the request body chunk at offset {piece.offset} does not continue the previous chunk at {expected}"
+          let _failed : Unit :=
+            await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (cursor.failure.set (some detail))))
+          return (.error detail)
+      | Bool.true =>
+          let _advanced : Unit :=
+            await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO
+                (cursor.expectedOffset.set
+                  (expected + piece.bytes.size))))
+          let _indexed : Unit :=
+            await (LeanIn.Async.awaitOp push
+              (LeanIn.Task.Async.ofIO (cursor.index.set (index + 1))))
+          match piece.endStream with
+          | Bool.true =>
+              let _finished : Unit :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+              return (.piece piece.offset piece.bytes piece.endStream)
+          | Bool.false =>
+              return (.piece piece.offset piece.bytes piece.endStream)
+
+private async def inlineBodyCursorTrailersMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit) (cursor : InlineBodyCursor)
+    (trailers : Array Http.Header) : H2BodyRead := do
+  let _unused := u
+  let reset' : Bool :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.reset.get))
+  match reset' with
+  | Bool.true =>
+      let _finished : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+      let _failed : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO
+            (cursor.failure.set (some resetDetail))))
+      return (.error resetDetail)
+  | Bool.false =>
+      let _finished : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+      return (.trailers trailers)
+
+/-- One pull from the inline request body cursor, on the compiled machine line.
+
+Mapping note: the `EAsync` do-block over the `eio` IO lifts is replaced by a compiled machine
+whose synchronous ref reads and writes are awaited as `Async.ofIO` ops on the cursor's shared push;
+the piece-index contiguity check, the reset observation, the trailers outcome and the finished and
+failure flags are preserved exactly, and no channel operation is introduced. -/
+private async def inlineBodyCursorNextMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (cursor : InlineBodyCursor) : H2BodyRead := do
+  let _unused := u
+  let failure : Option String :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.failure.get))
+  match failure with
+  | some detail => return (.error detail)
   | none =>
-    if ← eio cursor.finished.get then
-      pure .end
-    else if cursor.initialEndStream then do
-      eio (cursor.finished.set true)
-      pure .end
-    else if ← eio cursor.reset.get then do
-      eio (cursor.finished.set true)
-      eio (cursor.failure.set (some resetDetail))
-      pure (.error resetDetail)
-    else do
-      let index ← eio cursor.index.get
-      if h : index < cursor.pieces.size then do
-        let piece := cursor.pieces[index]
-        if ← eio cursor.reset.get then do
-          eio (cursor.finished.set true)
-          eio (cursor.failure.set (some resetDetail))
-          pure (.error resetDetail)
-        else do
-          let expected ← eio cursor.expectedOffset.get
-          if piece.offset != expected then do
-            let detail :=
-              s!"the request body chunk at offset {piece.offset} does not continue the previous chunk at {expected}"
-            eio (cursor.failure.set (some detail))
-            pure (.error detail)
-          else do
-            eio (cursor.expectedOffset.set (expected + piece.bytes.size))
-            eio (cursor.index.set (index + 1))
-            if piece.endStream then
-              eio (cursor.finished.set true)
-            pure (.piece piece.offset piece.bytes piece.endStream)
-      else
-        match cursor.trailersOption with
-        | some trailers =>
-            if ← eio cursor.reset.get then do
-              eio (cursor.finished.set true)
-              eio (cursor.failure.set (some resetDetail))
-              pure (.error resetDetail)
-            else do
-              eio (cursor.finished.set true)
-              pure (.trailers trailers)
-        | none =>
-            let detail := "the request body ended before the request side closed"
-            eio (cursor.failure.set (some detail))
-            pure (.error detail)
+      let finished : Bool :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.finished.get))
+      match finished with
+      | Bool.true => return .end
+      | Bool.false =>
+          match cursor.initialEndStream with
+          | Bool.true =>
+              let _finished : Unit :=
+                await (LeanIn.Async.awaitOp push
+                  (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+              return .end
+          | Bool.false =>
+              let reset : Bool :=
+                await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO cursor.reset.get))
+              match reset with
+              | Bool.true =>
+                  let _finished : Unit :=
+                    await (LeanIn.Async.awaitOp push
+                      (LeanIn.Task.Async.ofIO (cursor.finished.set true)))
+                  let _failed : Unit :=
+                    await (LeanIn.Async.awaitOp push
+                      (LeanIn.Task.Async.ofIO (cursor.failure.set (some resetDetail))))
+                  return (.error resetDetail)
+              | Bool.false =>
+                  let index : Nat :=
+                    await (LeanIn.Async.awaitOp push
+                      (LeanIn.Task.Async.ofIO cursor.index.get))
+                  match cursor.pieces[index]? with
+                  | some piece =>
+                      let read : H2BodyRead :=
+                        await (inlineBodyCursorPieceMachine.run () push cursor index piece)
+                      return read
+                  | none =>
+                      match cursor.trailersOption with
+                      | some trailers =>
+                          let read : H2BodyRead :=
+                            await (inlineBodyCursorTrailersMachine.run () push cursor trailers)
+                          return read
+                      | none =>
+                          let detail : String :=
+                            "the request body ended before the request side closed"
+                          let _failed : Unit :=
+                            await (LeanIn.Async.awaitOp push
+                              (LeanIn.Task.Async.ofIO (cursor.failure.set (some detail))))
+                          return (.error detail)
+
+private def InlineBodyCursor.next (cursor : InlineBodyCursor) :
+    LeanIn.Task.EAsync IO.Error H2BodyRead :=
+  inlineBodyCursorNextMachine () cursor.push cursor
 
 /-! ## Response delivery from a stream worker -/
 
 /-- Send one response event if the stream has not been reset. Returns whether the event channel
 accepted it. -/
 private def sendResponseEvent (_streamId : UInt32) (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (reset : IO.Ref Bool) (event : ServerEvent) : LeanIn.Task.Async Bool := do
+    (reset : IO.Ref Bool) (event : ServerEvent)
+    (stage? : Option StageConnection) (ticket : Nat) : LeanIn.Task.Async Bool := do
   if ← LeanIn.Task.Async.ofIO reset.get then
     pure false
   else
+    let headStamp :=
+      match event with
+      | .responseHead _ _ _ _ => true
+      | _ => false
+    if headStamp then
+      stageRecordAsync stage? ticket stageIndexResponseEncode
+    stageBumpAsync stage? ticket stageIndexChannelCrossings
     let delivered ← LeanIn.Task.Sync.Channel.send events event
     pure (delivered == .sent)
 
 /-- Pull a response body source on the route's blocking pool and send its pieces to the owner
 lane with one-piece lookahead so the final chunk carries the last flag. The held piece is `none`
-before the first pull. A reset stops the pull before another piece is requested. -/
-private partial def pumpBody (streamId : UInt32)
-    (events : LeanIn.Task.Sync.Channel ServerEvent) (reset : IO.Ref Bool)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (reader : Http.BodyReader) (held : Option ByteArray) : LeanIn.Task.Async Unit := do
-  if ← LeanIn.Task.Async.ofIO reset.get then
-    pure ()
-  else do
-    let pulled ← LeanIn.Runtime.spawnBlockingE pool hooks reader.next
-    if ← LeanIn.Task.Async.ofIO reset.get then
-      pure ()
-    else
-      match pulled with
-      | .error error => do
-          let _ ← sendResponseEvent streamId events reset
-            (.responseFailed streamId (toString error) true)
-          pure ()
-      | .ok (.error detail) => do
-          let _ ← sendResponseEvent streamId events reset
-            (.responseFailed streamId detail true)
-          pure ()
-      | .ok .end =>
-          match held with
-          | some piece => do
-              let _ ← sendResponseEvent streamId events reset
-                (.responseChunk streamId piece true)
-              pure ()
-          | none => do
-              let _ ← sendResponseEvent streamId events reset
-                (.responseChunk streamId ByteArray.empty true)
-              pure ()
-      | .ok (.piece piece) =>
-          match held with
-          | none => pumpBody streamId events reset pool hooks reader (some piece)
-          | some previous => do
-              let sent ← sendResponseEvent streamId events reset
-                (.responseChunk streamId previous false)
-              match sent with
-              | true => pumpBody streamId events reset pool hooks reader (some piece)
-              | false => pure ()
+before the first pull. A reset stops the pull before another piece is requested.
+Mapping note: the body pull is the compiled `pumpBodyMachine`; its blocking-pool pull and event
+sends are awaited through `LeanIn.Async.awaitOp` on the route's shared push, preserving the
+one-piece lookahead, the reset checks before and after each pull, and the source-error and
+pool-error failure events. -/
+private async def pumpBodyMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (streamId : UInt32) (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (reset : IO.Ref Bool) (pool : LeanIn.Runtime.BlockingPool)
+    (hooks : LeanIn.Runtime.Hooks) (reader : Http.BodyReader)
+    (held : Option ByteArray) (stage? : Option StageConnection) (ticket : Nat) : Unit := do
+  let _unused := u
+  let wasReset : Bool :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO reset.get))
+  match wasReset with
+  | Bool.true => return ()
+  | Bool.false =>
+      let _bumped : Unit :=
+        await (LeanIn.Async.awaitOp push
+          (stageBumpAsync stage? ticket stageIndexSpawnCrossings))
+      let pulled : Except IO.Error Http.BodyRead :=
+        await (LeanIn.Async.awaitOp push
+          (LeanIn.Runtime.spawnBlockingE pool hooks reader.next))
+      let afterReset : Bool :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO reset.get))
+      match afterReset with
+      | Bool.true => return ()
+      | Bool.false =>
+          match pulled with
+          | .error error =>
+              let _sent : Bool :=
+                await (LeanIn.Async.awaitOp push
+                  (sendResponseEvent streamId events reset
+                    (.responseFailed streamId (toString error) true) stage? ticket))
+              return ()
+          | .ok (.error detail) =>
+              let _sent : Bool :=
+                await (LeanIn.Async.awaitOp push
+                  (sendResponseEvent streamId events reset
+                    (.responseFailed streamId detail true) stage? ticket))
+              return ()
+          | .ok .end =>
+              match held with
+              | some piece =>
+                  let _sent : Bool :=
+                    await (LeanIn.Async.awaitOp push
+                      (sendResponseEvent streamId events reset
+                        (.responseChunk streamId piece true) stage? ticket))
+                  return ()
+              | none =>
+                  let _sent : Bool :=
+                    await (LeanIn.Async.awaitOp push
+                      (sendResponseEvent streamId events reset
+                        (.responseChunk streamId ByteArray.empty true) stage? ticket))
+                  return ()
+          | .ok (.piece piece) =>
+              match held with
+              | none =>
+                  let held := some piece
+                  recurse
+              | some previous =>
+                  let sent : Bool :=
+                    await (LeanIn.Async.awaitOp push
+                      (sendResponseEvent streamId events reset
+                        (.responseChunk streamId previous false) stage? ticket))
+                  match sent with
+                  | Bool.true =>
+                      let held := some piece
+                      recurse
+                  | Bool.false => return ()
 
 /-- Send a handler's response to the owner lane: the response head, then the body source's
 pieces pulled on the route's blocking pool. A request method HEAD or a bodyless status sends the
-head with `END_STREAM` and never opens the source. -/
-private def deliverResponse (streamId : UInt32) (method : Http.Method)
+head with `END_STREAM` and never opens the source.
+Mapping note: response delivery is the compiled `deliverResponseMachine`, which opens the body
+source and pumps its pieces through `pumpBodyMachine`; both blocking-pool awaits go through
+`LeanIn.Async.awaitOp` on the route's shared push, preserving the status refusals, the head-only
+paths and the reset suppression around the source open. -/
+private async def deliverResponseMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (streamId : UInt32) (method : Http.Method)
     (response : Http.Server.Response) (events : LeanIn.Task.Sync.Channel ServerEvent)
     (reset : IO.Ref Bool) (pool : LeanIn.Runtime.BlockingPool)
-    (hooks : LeanIn.Runtime.Hooks) : LeanIn.Task.Async Unit := do
-  if ← LeanIn.Task.Async.ofIO reset.get then
-    pure ()
-  else if response.status.code < 100 || response.status.code > 999 then do
-    let _ ← sendResponseEvent streamId events reset
-      (.responseFailed streamId
-        s!"the response status {response.status.code} is outside 100 through 999"
-        false)
-    pure ()
-  else if response.status.isInformational then do
-    let _ ← sendResponseEvent streamId events reset
-      (.responseFailed streamId
-        s!"the response status {response.status.code} is informational; this route writes one final response"
-        false)
-    pure ()
-  else do
-    let headOnly :=
-      method == .head || response.status.isNoBody || response.status.code == 205
-    match response.body with
-    | none => do
-        let _ ← sendResponseEvent streamId events reset
-          (.responseHead streamId response.status response.headers true)
-        pure ()
-    | some source =>
-        if headOnly then do
-          let _ ← sendResponseEvent streamId events reset
-            (.responseHead streamId response.status response.headers true)
-          pure ()
-        else do
-          let sent ← sendResponseEvent streamId events reset
-            (.responseHead streamId response.status response.headers false)
-          if sent then do
-            let opened ← LeanIn.Runtime.spawnBlockingE pool hooks source.openReader
-            if ← LeanIn.Task.Async.ofIO reset.get then
-              pure ()
-            else
-              match opened with
-              | .error error => do
-                  let _ ← sendResponseEvent streamId events reset
-                    (.responseFailed streamId (toString error) true)
-                  pure ()
-              | .ok reader =>
-                  pumpBody streamId events reset pool hooks reader none
-          else pure ()
+    (hooks : LeanIn.Runtime.Hooks) (stage? : Option StageConnection) (ticket : Nat) :
+    Unit := do
+  let _unused := u
+  let wasReset : Bool :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO reset.get))
+  match wasReset with
+  | Bool.true => return ()
+  | Bool.false =>
+      let outside : Bool :=
+        response.status.code < 100 || response.status.code > 999
+      match outside with
+      | Bool.true =>
+          let _sent : Bool :=
+            await (LeanIn.Async.awaitOp push
+              (sendResponseEvent streamId events reset
+                (.responseFailed streamId
+                  s!"the response status {response.status.code} is outside 100 through 999"
+                  false) stage? ticket))
+          return ()
+      | Bool.false =>
+          match response.status.isInformational with
+          | Bool.true =>
+              let _sent : Bool :=
+                await (LeanIn.Async.awaitOp push
+                  (sendResponseEvent streamId events reset
+                    (.responseFailed streamId
+                      s!"the response status {response.status.code} is informational; this route writes one final response"
+                      false) stage? ticket))
+              return ()
+          | Bool.false =>
+              let headOnly :=
+                method == .head || response.status.isNoBody || response.status.code == 205
+              match response.body with
+              | none =>
+                  let _sent : Bool :=
+                    await (LeanIn.Async.awaitOp push
+                      (sendResponseEvent streamId events reset
+                        (.responseHead streamId response.status response.headers true)
+                        stage? ticket))
+                  return ()
+              | some source0 =>
+                  let source : Http.BodySource := source0
+                  match headOnly with
+                  | Bool.true =>
+                      let _sent : Bool :=
+                        await (LeanIn.Async.awaitOp push
+                          (sendResponseEvent streamId events reset
+                            (.responseHead streamId response.status response.headers true)
+                            stage? ticket))
+                      return ()
+                  | Bool.false =>
+                      let sent : Bool :=
+                        await (LeanIn.Async.awaitOp push
+                          (sendResponseEvent streamId events reset
+                            (.responseHead streamId response.status response.headers false)
+                            stage? ticket))
+                      match sent with
+                      | Bool.true =>
+                          let _bumped : Unit :=
+                            await (LeanIn.Async.awaitOp push
+                              (stageBumpAsync stage? ticket stageIndexSpawnCrossings))
+                          let opened : Except IO.Error Http.BodyReader :=
+                            await (LeanIn.Async.awaitOp push
+                              (LeanIn.Runtime.spawnBlockingE pool hooks source.openReader))
+                          let afterReset : Bool :=
+                            await (LeanIn.Async.awaitOp push
+                              (LeanIn.Task.Async.ofIO reset.get))
+                          match afterReset with
+                          | Bool.true => return ()
+                          | Bool.false =>
+                              match opened with
+                              | .error error =>
+                                  let _sent : Bool :=
+                                    await (LeanIn.Async.awaitOp push
+                                      (sendResponseEvent streamId events reset
+                                        (.responseFailed streamId (toString error) true)
+                                        stage? ticket))
+                                  return ()
+                              | .ok reader =>
+                                  let _pumped : Unit :=
+                                    await (pumpBodyMachine.run () push streamId events reset
+                                      pool hooks reader none stage? ticket)
+                                  return ()
+                      | Bool.false => return ()
 
-/-- Run one stream's handler work item: call the handler with its request head and body cursor,
-then deliver its response to the owner lane. A handler failure before any response byte is
+/-- Run one stream's handler work item: call the handler closure over its request head and body
+cursor, then deliver its response to the owner lane. A handler failure before any response byte is
 reported as a stream-local response failure for the owner to reset that stream; a reset
-suppresses the response. -/
-private def runHandlerWork {Context : Type} (streamId : UInt32)
-    (head : Http.H2.Server.RequestHead) (context : Context)
-    (handler : H2Handler Context) (body : H2BodyReader)
+suppresses the response. It calls the compiled `deliverResponseMachine` for the response and
+keeps the work item's `Task.Async Unit` shape. -/
+private def runHandlerWork (streamId : UInt32)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (routeHandler : H2Request → LeanIn.Task.EAsync IO.Error Http.Server.Response)
+    (head : Http.H2.Server.RequestHead) (body : H2BodyReader)
     (events : LeanIn.Task.Sync.Channel ServerEvent) (reset : IO.Ref Bool)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks) :
+    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
+    (stage? : Option StageConnection) (ticket : Nat) :
     LeanIn.Task.Async Unit := do
   if ← LeanIn.Task.Async.ofIO reset.get then
     pure ()
   else do
     let request : H2Request := { streamId := streamId, head := head, body := body }
-    let outcome : Except IO.Error Http.Server.Response ← handler context request
+    stageRecordAsync stage? ticket stageIndexHandlerStart
+    stageBumpAsync stage? ticket stageIndexOutcomeAwaits
+    let outcome : Except IO.Error Http.Server.Response ← routeHandler request
+    stageRecordAsync stage? ticket stageIndexHandlerDone
     if ← LeanIn.Task.Async.ofIO reset.get then
       pure ()
     else
       match outcome with
       | .error error => do
           let _ ← sendResponseEvent streamId events reset
-            (.responseFailed streamId (toString error) false)
+            (.responseFailed streamId (toString error) false) stage? ticket
           pure ()
       | .ok response =>
-          deliverResponse streamId head.method response events reset pool hooks
+          let delivered : Except IO.Error Unit ←
+            deliverResponseMachine () push streamId head.method response events reset pool
+              hooks stage? ticket
+          match delivered with
+          | .ok () => pure ()
+          | .error error => LeanIn.Task.Async.ofIO (throw error)
 
 /-- Consume every buffered message of a mailbox that is already closed. -/
-private partial def drainClosedMailbox (mailbox : LeanIn.Task.Sync.Channel StreamMessage) :
+private partial def drainClosedMailbox (mailbox : LeanIn.Task.Sync.Channel StreamMessage)
+    (stage? : Option StageConnection) (ticket : Nat) :
     LeanIn.Task.Async Unit := do
+  stageBumpAsync stage? ticket stageIndexChannelCrossings
   match ← LeanIn.Task.Sync.Channel.recv mailbox with
-  | .value _ => drainClosedMailbox mailbox
+  | .value _ => drainClosedMailbox mailbox stage? ticket
   | .closed => pure ()
   | .empty => pure ()
 
@@ -660,46 +1355,73 @@ arriving after an early response are consumed and reported so receive credit ret
 stream's mailbox closes or its reset flag stops the loop. -/
 private partial def drainAfterWork (streamId : UInt32)
     (mailbox : LeanIn.Task.Sync.Channel StreamMessage)
-    (reset : IO.Ref Bool) (events : LeanIn.Task.Sync.Channel ServerEvent) :
+    (reset : IO.Ref Bool) (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (stage? : Option StageConnection) (ticket : Nat) :
     LeanIn.Task.Async Unit := do
   if ← LeanIn.Task.Async.ofIO reset.get then
-    drainClosedMailbox mailbox
-  else
+    drainClosedMailbox mailbox stage? ticket
+  else do
+    stageBumpAsync stage? ticket stageIndexChannelCrossings
     match ← LeanIn.Task.Sync.Channel.recv mailbox with
     | .value message =>
         match message with
         | .body _ bytes _ =>
             if bytes.size > 0 then do
+              stageBumpAsync stage? ticket stageIndexChannelCrossings
               let _ ← LeanIn.Task.Sync.Channel.send events
                 (.bodyConsumed streamId bytes.size)
               pure ()
             else pure ()
-            drainAfterWork streamId mailbox reset events
-        | _ => drainAfterWork streamId mailbox reset events
+            drainAfterWork streamId mailbox reset events stage? ticket
+        | _ => drainAfterWork streamId mailbox reset events stage? ticket
     | .closed => pure ()
     | .empty => pure ()
 
 /-- One stream's single receiving computation: receive the mailbox's work item, run it through
 the dispatch seam's `MailboxJob` class, then keep consuming later request messages until the
-stream closes. A work item queued behind a reset is not started; the mailbox is drained instead. -/
-private partial def streamWorker (streamId : UInt32)
-    (mailbox : LeanIn.Task.Sync.Channel StreamMessage)
-    (reset : IO.Ref Bool) (events : LeanIn.Task.Sync.Channel ServerEvent) :
-    LeanIn.Task.Async Unit := do
-  match ← LeanIn.Task.Sync.Channel.recv mailbox with
-  | .value (.work item) =>
-      if ← LeanIn.Task.Async.ofIO reset.get then
-        drainClosedMailbox mailbox
-      else do
-        let _ ← Dispatch.MailboxJob.run item
-        drainAfterWork streamId mailbox reset events
+stream closes. A work item queued behind a reset is not started; the mailbox is drained instead.
+Mapping note: the receiver is the compiled `streamWorkerMachine`; its mailbox receive, reset
+read, work-item run and drains are awaited through `LeanIn.Async.awaitOp` on the route's shared
+push, and `recurse` keeps the single receiver looping until the mailbox closes. -/
+private async def streamWorkerMachine (u : Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (streamId : UInt32) (mailbox : LeanIn.Task.Sync.Channel StreamMessage)
+    (reset : IO.Ref Bool) (events : LeanIn.Task.Sync.Channel ServerEvent)
+    (stage? : Option StageConnection) (ticket : Nat) : Unit := do
+  let _unused := u
+  let _bumped : Unit :=
+    await (LeanIn.Async.awaitOp push
+      (stageBumpAsync stage? ticket stageIndexChannelCrossings))
+  let received : LeanIn.Task.Sync.RecvResult StreamMessage :=
+    await (LeanIn.Async.awaitOp push (LeanIn.Task.Sync.Channel.recv mailbox))
+  match received with
+  | .value (.work item0) =>
+      let job : H2WorkItem := item0
+      let wasReset : Bool :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO reset.get))
+      match wasReset with
+      | Bool.true =>
+          let _drained : Unit :=
+            await (LeanIn.Async.awaitOp push (drainClosedMailbox mailbox stage? ticket))
+          return ()
+      | Bool.false =>
+          let _ran : Unit :=
+            await (LeanIn.Async.awaitOp push (Dispatch.MailboxJob.run job))
+          let _drained : Unit :=
+            await (LeanIn.Async.awaitOp push
+              (drainAfterWork streamId mailbox reset events stage? ticket))
+          return ()
   | .value _ =>
-      if ← LeanIn.Task.Async.ofIO reset.get then
-        drainClosedMailbox mailbox
-      else
-        streamWorker streamId mailbox reset events
-  | .closed => pure ()
-  | .empty => pure ()
+      let wasReset : Bool :=
+        await (LeanIn.Async.awaitOp push (LeanIn.Task.Async.ofIO reset.get))
+      match wasReset with
+      | Bool.true =>
+          let _drained : Unit :=
+            await (LeanIn.Async.awaitOp push (drainClosedMailbox mailbox stage? ticket))
+          return ()
+      | Bool.false => recurse
+  | .closed => return ()
+  | .empty => return ()
 
 /-! ## Owner-side stream bookkeeping -/
 
@@ -710,29 +1432,39 @@ private def findRuntime (streamsRef : IO.Ref (Array StreamRuntime)) (streamId : 
     if runtime.streamId == streamId then some runtime else none)
 
 /-- Create one request stream's mailbox, body cursor and work item, offer the work item through
-the mailbox with `trySend` only, and spawn the single worker that receives from it. -/
-private def openStreamIO {Context : Type} {cap : Nat}
-    (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
-    (hooks : LeanIn.Runtime.Hooks) (context : Context) (handler : H2Handler Context)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime))
+the mailbox with `trySend` only, and spawn the single worker that receives from it. The
+per-stream receiver is the compiled `streamWorkerMachine`, started on the route's shared
+executor; its returned task handle keeps the ordinary join and withdrawal surface and is
+discarded as before. -/
+private def openStreamIO (connection : ConnectionRuntime)
     (streamId : UInt32) (head : Http.H2.Server.RequestHead) (endStream : Bool) : IO Unit := do
+  let streamsRef := connection.streamsRef
+  let stage? := connection.stage?
   match ← findRuntime streamsRef streamId with
   | some _ =>
       throw (IO.userError
         s!"HttpServerLeanin.serveH2: stream {streamId} already has a dispatcher")
   | none => pure ()
+  let push := connection.sharedPush
+  let ticket ← match stage? with
+    | none => pure 0
+    | some stage =>
+        let decodeNs ← IO.monoNanosNow
+        let readNs ← stage.readNs.get
+        stage.instrument.sampleRequest stage.connectionId streamId.toNat
+          stage.acceptNs readNs decodeNs decodeNs
   let mailbox ← LeanIn.Task.Sync.Channel.new StreamMessage streamMailboxCapacity
   let reset ← IO.mkRef false
   let expectedOffset ← IO.mkRef (0 : Nat)
   let finished ← IO.mkRef false
   let failure ← IO.mkRef (none : Option String)
   let cursor : BodyCursor :=
-    { streamId := streamId, mailbox := mailbox, events := events, reset := reset
+    { streamId := streamId, mailbox := mailbox, events := connection.events, reset := reset
       initialEndStream := endStream, expectedOffset := expectedOffset, finished := finished
-      failure := failure }
+      failure := failure, push := push, stage? := stage?, stageTicket := ticket }
   let body : H2BodyReader := { next := cursor.next }
-  let work := runHandlerWork streamId head context handler body events reset pool hooks
+  let work := runHandlerWork streamId push connection.handler head body connection.events
+    reset connection.pool connection.hooks stage? ticket
   let item : H2WorkItem := { streamId := streamId, head := head, run := work }
   -- The work item starts in the owner's pending queue; the next delivery opportunity for this
   -- stream or the end of the current complete-frame batch offers it with `trySend`. A reset
@@ -740,24 +1472,27 @@ private def openStreamIO {Context : Type} {cap : Nat}
   -- starts the handler.
   let pending ← IO.mkRef ([StreamMessage.work item] : List StreamMessage)
   let runtime : StreamRuntime :=
-    { streamId := streamId, mailbox := mailbox, reset := reset, pending := pending }
+    { streamId := streamId, mailbox := mailbox, reset := reset, pending := pending,
+      stageTicket := ticket }
   streamsRef.modify fun streams => streams.push runtime
-  let worker := streamWorker streamId mailbox reset events
-  let _ ← LeanIn.Runtime.spawnShared executor worker
+  connection.spawnWorker
+    (streamWorkerMachine () push streamId mailbox reset connection.events stage? ticket)
+  stageBump stage? ticket stageIndexSpawnCrossings
+  stageRecord stage? ticket stageIndexStreamOpen
   pure ()
 
 /-- Offer one stream's pending queue from the front with the channel's non-blocking `trySend`,
 preserving order and looping until the mailbox reports `full`, the queue is empty, or the
 mailbox is closed. The owner never parks on a mailbox. -/
-private def flushPendingIO {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
-    (runtime : StreamRuntime) : IO Unit := do
-  let push := LeanIn.Runtime.sharedPush executor
+private def flushPendingIO (push : LeanIn.Task.Item → BaseIO Unit)
+    (stage? : Option StageConnection) (runtime : StreamRuntime) : IO Unit := do
   let mut more := true
   while more do
     let pending ← runtime.pending.get
     match pending with
     | [] => more := false
     | message :: rest =>
+        stageBump stage? runtime.stageTicket stageIndexChannelCrossings
         match ← LeanIn.Task.Sync.Channel.trySend runtime.mailbox message push with
         | .sent => runtime.pending.set rest
         | .full => more := false
@@ -768,22 +1503,22 @@ private def flushPendingIO {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
 /-- Offer one stream message: append it to the stream's pending queue in order, then re-offer the
 queue's head immediately with `trySend` until the mailbox is full or the queue is empty. A closed
 mailbox drops the queue with the stream. The owner never parks on a mailbox. -/
-private def deliverMessageIO {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (streamId : UInt32)
-    (message : StreamMessage) : IO Unit := do
+private def deliverMessageIO (push : LeanIn.Task.Item → BaseIO Unit)
+    (streamsRef : IO.Ref (Array StreamRuntime)) (stage? : Option StageConnection)
+    (streamId : UInt32) (message : StreamMessage) : IO Unit := do
   match ← findRuntime streamsRef streamId with
   | none => pure ()
   | some runtime =>
       runtime.pending.modify fun pending => pending ++ [message]
-      flushPendingIO executor runtime
+      flushPendingIO push stage? runtime
 
 /-- Re-offer every stream's pending head against its mailbox with `trySend`, preserving order,
 looping until the mailbox is full or the queue is empty. -/
-private def retryPendingIO {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
-    (streamsRef : IO.Ref (Array StreamRuntime)) : IO Unit := do
+private def retryPendingIO (push : LeanIn.Task.Item → BaseIO Unit)
+    (streamsRef : IO.Ref (Array StreamRuntime)) (stage? : Option StageConnection) : IO Unit := do
   let streams ← streamsRef.get
   for runtime in streams do
-    flushPendingIO executor runtime
+    flushPendingIO push stage? runtime
 
 /-- Close one stream's mailbox. A reset sets the stream's reset flag before closing so its single
 receiver stops without starting queued work and drains every buffered message with the stream. -/
@@ -805,20 +1540,29 @@ private def closeStreamIO (streamsRef : IO.Ref (Array StreamRuntime)) (streamId 
 worker computation, and no work item offered through a channel. A bodyless request is ready for
 the owner lane to run its handler as soon as its head is delivered; a request with a body is ready
 once the request side is complete. -/
-private def openInlineStreamIO (inlineRef : IO.Ref InlineState) (streamId : UInt32)
+private def openInlineStreamIO (inlineRef : IO.Ref InlineState)
+    (stage? : Option StageConnection) (streamId : UInt32)
     (head : Http.H2.Server.RequestHead) (endStream : Bool) : IO Unit := do
   let state ← inlineRef.get
   if state.streams.any fun runtime => runtime.streamId == streamId then
     throw (IO.userError
       s!"HttpServerLeanin.serveH2: stream {streamId} already has a dispatcher")
+  let ticket ← match stage? with
+    | none => pure 0
+    | some stage =>
+        let decodeNs ← IO.monoNanosNow
+        let readNs ← stage.readNs.get
+        stage.instrument.sampleRequest stage.connectionId streamId.toNat
+          stage.acceptNs readNs decodeNs decodeNs
   let reset ← IO.mkRef false
   let pieces ← IO.mkRef (#[] : Array InlinePiece)
   let trailers ← IO.mkRef (none : Option (Array Http.Header))
   let ready ← IO.mkRef endStream
   let runtime : InlineRuntime :=
     { streamId := streamId, head := head, initialEndStream := endStream, reset := reset,
-      pieces := pieces, trailers := trailers, ready := ready }
+      pieces := pieces, trailers := trailers, ready := ready, stageTicket := ticket }
   inlineRef.modify fun current => { current with streams := current.streams.push runtime }
+  stageRecord stage? ticket stageIndexStreamOpen
 
 /-- Buffer one request-body piece on the owner lane for an inline stream and record its octets for
 the owner to report as consumed to the pure core. -/
@@ -886,7 +1630,9 @@ private inductive InlineWork where
 /-- Take one unit of inline work, preferring buffered body-consumption reports in frame order over
 a ready stream's handler. A ready stream is marked as no longer ready so a deferred failure is not
 retried as a fresh stream run; a stream already reset is retired and skipped. -/
-private partial def takeInlineWorkIO (inlineRef : IO.Ref InlineState) : IO InlineWork := do
+private partial def takeInlineWorkIO (inlineRef : IO.Ref InlineState)
+    (push : LeanIn.Task.Item → BaseIO Unit) (stage? : Option StageConnection) :
+    IO InlineWork := do
   let state ← inlineRef.get
   match state.consumed[0]? with
   | some (streamId, octets) =>
@@ -900,117 +1646,164 @@ private partial def takeInlineWorkIO (inlineRef : IO.Ref InlineState) : IO Inlin
           runtime.ready.set false
           if ← runtime.reset.get then do
             closeInlineStreamIO inlineRef runtime.streamId true
-            takeInlineWorkIO inlineRef
+            takeInlineWorkIO inlineRef push stage?
           else do
             let pieces ← runtime.pieces.get
             let trailersOption ← runtime.trailers.get
             let cursor ← makeInlineBodyCursor runtime.reset pieces trailersOption
-              runtime.initialEndStream
+              runtime.initialEndStream push stage? runtime.stageTicket
             pure (.ready runtime.streamId runtime.head cursor)
 
-/-- Write one core action's frames or deliveries. Returns the failure that ends the connection,
-or `none` when the action completed. -/
-private partial def performAction {Context : Type} {cap : Nat}
-    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
-    (state : Http.H2.Server.State)
-    (action : Http.H2.Server.Action) :
-    LeanIn.Runtime.Pinned (Option Http.H2.Server.ServerError) := do
-  match action with
-  | .writeFrame frame =>
-      let maxFrame := Http.H2.Server.State.maxSendFrameSize state
-      match Http.H2.Codec.encode frame maxFrame with
-      | .error error =>
-          pure (some (.invalidEvent
-            s!"the server core emitted a frame the codec refused: {reprStr error}"))
-      | .ok bytes =>
-          let sent : Except IO.Error Unit ←
-            try
-              LeanIn.Runtime.PinnedConn.send pc bytes
-              pure (.ok ())
-            catch error =>
-              pure (.error error)
-          match sent with
-          | .ok () => pure none
-          | .error error => pure (some (.transport (.writeFailed (toString error))))
-  | .deliverHead streamId head endStream =>
-      let result ←
-        try
-          match dispatch with
-          | .mailbox =>
-              ownerIO pc (openStreamIO executor pool hooks context handler events streamsRef
-                streamId head endStream)
-          | .inline =>
-              ownerIO pc (openInlineStreamIO inlineRef streamId head endStream)
-          pure (none : Option Http.H2.Server.ServerError)
-        catch error =>
-          pure (some (.invalidEvent
-            s!"could not dispatch stream {streamId}: {toString error}"))
-      pure result
-  | .deliverBody streamId offset bytes endStream =>
-      let result ←
-        try
-          match dispatch with
-          | .mailbox =>
-              ownerIO pc (deliverMessageIO executor streamsRef streamId
-                (.body offset bytes endStream))
-          | .inline =>
-              ownerIO pc (deliverInlineBodyIO inlineRef streamId offset bytes endStream)
-          pure (none : Option Http.H2.Server.ServerError)
-        catch error =>
-          pure (some (.invalidEvent
-            s!"could not deliver body octets for stream {streamId}: {toString error}"))
-      pure result
-  | .deliverTrailers streamId trailers =>
-      let result ←
-        try
-          match dispatch with
-          | .mailbox =>
-              ownerIO pc (deliverMessageIO executor streamsRef streamId (.trailers trailers))
-          | .inline =>
-              ownerIO pc (deliverInlineTrailersIO inlineRef streamId trailers)
-          pure (none : Option Http.H2.Server.ServerError)
-        catch error =>
-          pure (some (.invalidEvent
-            s!"could not deliver trailers for stream {streamId}: {toString error}"))
-      pure result
-  | .publish streamId outcome =>
-      let isReset :=
-        match outcome with
-        | .error _ => true
-        | .ok () => false
-      let result ←
-        try
-          ownerIO pc (match dispatch with
-            | .mailbox => closeStreamIO streamsRef streamId isReset
-            | .inline => closeInlineStreamIO inlineRef streamId isReset)
-          pure (none : Option Http.H2.Server.ServerError)
-        catch error =>
-          pure (some (.invalidEvent
-            s!"could not retire stream {streamId}: {toString error}"))
-      pure result
+/-- The result of gathering one contiguous `.writeFrame` run: encoded chunks and the remaining
+actions, or the chunks encoded before the first frame the codec refused and that refusal. -/
+private inductive WriteBatch where
+  | ok (chunks : Array ByteArray) (rest : List Http.H2.Server.Action)
+  | malformed (chunks : Array ByteArray) (error : Http.H2.Server.ServerError)
 
-private partial def performActions {Context : Type} {cap : Nat}
-    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
-    (state : Http.H2.Server.State)
-    (actions : List Http.H2.Server.Action) :
-    LeanIn.Runtime.Pinned (Option Http.H2.Server.ServerError) := do
+private instance : Inhabited WriteBatch := ⟨.ok #[] []⟩
+
+/-- Encode the contiguous `.writeFrame` actions at the head of `actions` into one write batch,
+stopping at the first non-write action or the first frame the codec refuses. -/
+private partial def encodeWriteBatch (state : Http.H2.Server.State)
+    (actions : List Http.H2.Server.Action) (chunks : Array ByteArray := #[]) : WriteBatch :=
   match actions with
-  | [] => pure none
+  | [] => .ok chunks []
   | action :: rest =>
-      match ← performAction pc executor pool hooks context handler dispatch events streamsRef
-          inlineRef state action with
-      | some error => pure (some error)
-      | none =>
-          performActions pc executor pool hooks context handler dispatch events streamsRef
-            inlineRef state rest
+      match action with
+      | .writeFrame frame =>
+          let maxFrame := Http.H2.Server.State.maxSendFrameSize state
+          match Http.H2.Codec.encode frame maxFrame with
+          | .error error =>
+              .malformed chunks (.invalidEvent
+                s!"the server core emitted a frame the codec refused: {reprStr error}")
+          | .ok bytes => encodeWriteBatch state rest (chunks.push bytes)
+      | _ => .ok chunks actions
+
+/-- Submit one coalesced write batch to the connection's writer and return its typed outcome. -/
+private async def writeChunksMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (chunks : Array ByteArray) :
+    Except IO.Error Unit := do
+  let _unused := pc
+  let outcome : Except IO.Error Unit :=
+    await (LeanIn.Async.awaitOp connection.push (writeRequestOp connection.writes chunks))
+  return outcome
+
+/-- Deliver one stream head through the selected dispatch policy. -/
+private def dispatchHeadIO (connection : ConnectionRuntime) (streamId : UInt32)
+    (head : Http.H2.Server.RequestHead) (endStream : Bool) : IO Unit := do
+  match connection.dispatch with
+  | .mailbox => openStreamIO connection streamId head endStream
+  | .inline =>
+      openInlineStreamIO connection.inlineRef connection.stage? streamId head endStream
+
+/-- Deliver one request-body piece through the selected dispatch policy. -/
+private def dispatchBodyIO (connection : ConnectionRuntime) (streamId : UInt32)
+    (offset : Nat) (bytes : ByteArray) (endStream : Bool) : IO Unit := do
+  match connection.dispatch with
+  | .mailbox =>
+      deliverMessageIO connection.sharedPush connection.streamsRef connection.stage?
+        streamId (.body offset bytes endStream)
+  | .inline =>
+      deliverInlineBodyIO connection.inlineRef streamId offset bytes endStream
+
+/-- Deliver one trailers block through the selected dispatch policy. -/
+private def dispatchTrailersIO (connection : ConnectionRuntime) (streamId : UInt32)
+    (trailers : Array Http.Header) : IO Unit := do
+  match connection.dispatch with
+  | .mailbox =>
+      deliverMessageIO connection.sharedPush connection.streamsRef connection.stage?
+        streamId (.trailers trailers)
+  | .inline =>
+      deliverInlineTrailersIO connection.inlineRef streamId trailers
+
+/-- Retire one stream through the selected dispatch policy. -/
+private def publishStreamIO (connection : ConnectionRuntime) (streamId : UInt32)
+    (isReset : Bool) : IO Unit := do
+  match connection.dispatch with
+  | .mailbox => closeStreamIO connection.streamsRef streamId isReset
+  | .inline => closeInlineStreamIO connection.inlineRef streamId isReset
+
+/-- Apply one core action list's effects and writes: contiguous `.writeFrame` actions coalesce into
+one writer request sent with `sendAll`, and the delivery actions run on the owner lane. Returns
+the failure that ends the connection, or `none` when the whole list completed. -/
+private async def performActionsMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (actions : List Http.H2.Server.Action) :
+    Option Http.H2.Server.ServerError := do
+  let _unused := pc
+  match actions with
+  | [] => return none
+  | action :: rest =>
+      match action with
+      | .writeFrame _ =>
+          match encodeWriteBatch state actions with
+          | .ok chunks rest =>
+              let sent : Except IO.Error Unit :=
+                await (writeChunksMachine.run pc connection chunks)
+              match sent with
+              | .ok () =>
+                  let actions := rest
+                  recurse
+              | .error error =>
+                  return (some (.transport (.writeFailed (toString error))))
+          | .malformed chunks error =>
+              match chunks.isEmpty with
+              | Bool.true => return (some error)
+              | Bool.false =>
+                  let sent : Except IO.Error Unit :=
+                    await (writeChunksMachine.run pc connection chunks)
+                  match sent with
+                  | .error error =>
+                      return (some (.transport (.writeFailed (toString error))))
+                  | .ok () => return (some error)
+      | .deliverHead streamId head endStream =>
+          let outcome : Except IO.Error Unit :=
+            await (LeanIn.Async.awaitOp connection.push
+              (liftedIO (dispatchHeadIO connection streamId head endStream)))
+          match outcome with
+          | .ok () =>
+              let actions := rest
+              recurse
+          | .error error =>
+              return (some (.invalidEvent
+                s!"could not dispatch stream {streamId}: {toString error}"))
+      | .deliverBody streamId offset bytes endStream =>
+          let outcome : Except IO.Error Unit :=
+            await (LeanIn.Async.awaitOp connection.push
+              (liftedIO (dispatchBodyIO connection streamId offset bytes endStream)))
+          match outcome with
+          | .ok () =>
+              let actions := rest
+              recurse
+          | .error error =>
+              return (some (.invalidEvent
+                s!"could not deliver body octets for stream {streamId}: {toString error}"))
+      | .deliverTrailers streamId trailers =>
+          let outcome : Except IO.Error Unit :=
+            await (LeanIn.Async.awaitOp connection.push
+              (liftedIO (dispatchTrailersIO connection streamId trailers)))
+          match outcome with
+          | .ok () =>
+              let actions := rest
+              recurse
+          | .error error =>
+              return (some (.invalidEvent
+                s!"could not deliver trailers for stream {streamId}: {toString error}"))
+      | .publish streamId outcome =>
+          let isReset :=
+            match outcome with
+            | .error _ => true
+            | .ok () => false
+          let result : Except IO.Error Unit :=
+            await (LeanIn.Async.awaitOp connection.push
+              (liftedIO (publishStreamIO connection streamId isReset)))
+          match result with
+          | .ok () =>
+              let actions := rest
+              recurse
+          | .error error =>
+              return (some (.invalidEvent
+                s!"could not retire stream {streamId}: {toString error}"))
 
 /-- What handling one stream-local failure did: the stream was reset and retired (with its next
 core state), the reset must wait for an open header block to finish, or the attempt failed at the
@@ -1027,58 +1820,65 @@ closing its mailbox with the reset flag set), and report `H2Failure.stream strea
 caller's `onFailure` callback. The connection keeps serving its other streams. A reset raised
 while a fragmented header block is open is deferred until that block completes, because RFC 9113
 §6.2 forbids interleaving another frame between HEADERS and CONTINUATION. -/
-private partial def handleStreamFailure {Context : Type} {cap : Nat}
-    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
-    (state : Http.H2.Server.State)
-    (streamId : UInt32) (detail : String) (onFailure : H2Failure → IO Unit) :
-    LeanIn.Runtime.Pinned StreamFailureOutcome := do
-  if !Http.H2.Server.State.streamActive state streamId then do
-    let _ ← ownerIO pc (onFailure (.stream streamId detail))
-    pure (.handled state)
+private async def handleStreamFailureMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (streamId : UInt32) (detail : String) : StreamFailureOutcome := do
+  let _unused := pc
+  if !Http.H2.Server.State.streamActive state streamId then
+    let reported : Except IO.Error Unit :=
+      await (LeanIn.Async.awaitOp connection.push
+        (liftedIO (connection.onFailure (.stream streamId detail))))
+    match reported with
+    | .ok () => return (.handled state)
+    | .error error => throw error
   else
     let rst := streamResetFrame streamId internalErrorCode
     match Http.H2.Server.step state (.frame rst) with
-    | .error (.protocol (.unexpectedFrame .rstStream _)) => pure .deferred
-    | .error error => pure (.failed error)
-    | .ok (nextState, actions) =>
-        match ← performActions pc executor pool hooks context handler dispatch events streamsRef
-            inlineRef nextState (.writeFrame rst :: actions.toList) with
-        | some error => pure (.failed error)
-        | none => do
-            let _ ← ownerIO pc (onFailure (.stream streamId detail))
-            pure (.handled nextState)
+    | .error (.protocol (.unexpectedFrame .rstStream _)) => return .deferred
+    | .error error => return (.failed error)
+    | .ok stepped =>
+        let nextState : Http.H2.Server.State := stepped.1
+        let actions : Array Http.H2.Server.Action := stepped.2
+        let failure? : Option Http.H2.Server.ServerError :=
+          await (performActionsMachine.run pc connection nextState
+            (.writeFrame rst :: actions.toList))
+        match failure? with
+        | some error => return (.failed error)
+        | .none =>
+            let reported : Except IO.Error Unit :=
+              await (LeanIn.Async.awaitOp connection.push
+                (liftedIO (connection.onFailure (.stream streamId detail))))
+            match reported with
+            | .ok () => return (.handled nextState)
+            | .error error => throw error
+
+/-- What retrying the deferred stream failures produced: the core state and still-queued
+deferred entries, or the connection-level failure with the entries queued at that point. -/
+private inductive FlushOutcome where
+  | ok (state : Http.H2.Server.State) (deferred : Array (UInt32 × String))
+  | failed (error : Http.H2.Server.ServerError) (deferred : Array (UInt32 × String))
 
 /-- Retry every deferred stream failure in order. A failure still blocked by an open header block
 stays queued; a handled one advances the core state and reports its stream-scoped callback. -/
-private partial def flushDeferredFailures {Context : Type} {cap : Nat}
-    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
-    (state : Http.H2.Server.State)
-    (deferred : IO.Ref (Array (UInt32 × String)))
-    (onFailure : H2Failure → IO Unit) :
-    LeanIn.Runtime.Pinned (Except Http.H2.Server.ServerError Http.H2.Server.State) := do
-  let entries ← ownerIO pc deferred.get
-  if entries.isEmpty then pure (.ok state)
-  else
-    let (streamId, detail) := entries[0]!
-    let rest := entries.extract 1 entries.size
-    match ← handleStreamFailure pc executor pool hooks context handler dispatch events streamsRef
-        inlineRef state streamId detail onFailure with
-    | .deferred => pure (.ok state)
-    | .failed error => pure (.error error)
-    | .handled nextState => do
-        ownerIO pc (deferred.set rest)
-        flushDeferredFailures pc executor pool hooks context handler dispatch events streamsRef
-          inlineRef nextState deferred onFailure
-
-/-! ## Inline owner-lane handler execution -/
+private async def flushDeferredFailuresMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (deferred : Array (UInt32 × String)) : FlushOutcome := do
+  let _unused := pc
+  match deferred[0]? with
+  | .none => return (.ok state deferred)
+  | some entry =>
+      let streamId : UInt32 := entry.1
+      let detail : String := entry.2
+      let rest : Array (UInt32 × String) := deferred.extract 1 deferred.size
+      let outcome : StreamFailureOutcome :=
+        await (handleStreamFailureMachine.run pc connection state streamId detail)
+      match outcome with
+      | .deferred => return (.ok state deferred)
+      | .failed error => return (.failed error deferred)
+      | .handled nextState =>
+          let state := nextState
+          let deferred := rest
+          recurse
 
 /-- What stepping one response or credit event through the pure core did. -/
 private inductive InlineProgress where
@@ -1095,115 +1895,145 @@ private inductive InlineResponseOutcome where
 
 /-- Step one inline response or consumption event through the pure server core and perform its
 actions on the owner lane. -/
-private partial def stepInlineServerEvent {Context : Type} {cap : Nat}
-    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
-    (state : Http.H2.Server.State) (event : Http.H2.Server.Event) :
-    LeanIn.Runtime.Pinned
-      (Http.H2.Server.State × Option Http.H2.Server.ServerError) := do
+private async def stepInlineServerEventMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (event : Http.H2.Server.Event) :
+    Http.H2.Server.State × Option Http.H2.Server.ServerError := do
+  let _unused := pc
   match Http.H2.Server.step state event with
-  | .error error => pure (state, some error)
-  | .ok (nextState, actions) =>
-      match ← performActions pc executor pool hooks context handler dispatch events streamsRef
-          inlineRef nextState actions.toList with
-      | some error => pure (nextState, some error)
-      | none => pure (nextState, none)
+  | .error error => return (state, some error)
+  | .ok stepped =>
+      let nextState : Http.H2.Server.State := stepped.1
+      let actions : Array Http.H2.Server.Action := stepped.2
+      let failure? : Option Http.H2.Server.ServerError :=
+        await (performActionsMachine.run pc connection nextState actions.toList)
+      match failure? with
+      | some error => return (nextState, some error)
+      | .none => return (nextState, none)
 
 /-- Pull one inline response body source on the route's blocking pool and step its pieces through
 the pure core on the owner lane, with one-piece lookahead so the final chunk carries the last
 flag. The owner lane runs the handler and response without yielding to another connection-level
 step, so no peer reset can be processed before the response concludes. -/
-private partial def pumpInlineBody {Context : Type} {cap : Nat}
-    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
-    (streamId : UInt32) (reader : Http.BodyReader)
-    (state : Http.H2.Server.State) (held : Option ByteArray) :
-    LeanIn.Runtime.Pinned InlineProgress := do
-  let pulled ← pinnedBlockingIO pc pool reader.next
+private async def pumpInlineBodyMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (streamId : UInt32)
+    (reader : Http.BodyReader) (state : Http.H2.Server.State)
+    (held : Option ByteArray) : InlineProgress := do
+  let _unused := pc
+  let pulled : Except IO.Error Http.BodyRead :=
+    await (LeanIn.Async.awaitOp connection.push
+      (blockingPoolIO connection.pool connection.hooks reader.next))
   match pulled with
   | .error error =>
-      pure (.failed state (.invalidEvent (toString error)))
+      return (.failed state (.invalidEvent (toString error)))
   | .ok (.error detail) =>
-      pure (.failed state (.invalidEvent detail))
+      return (.failed state (.invalidEvent detail))
   | .ok .end =>
       let final := match held with
         | some piece => piece
-        | none => ByteArray.empty
-      match ← stepInlineServerEvent pc executor pool hooks context handler dispatch events
-          streamsRef inlineRef state (.responseChunk streamId final true) with
-      | (nextState, some error) => pure (.failed nextState error)
-      | (nextState, none) => pure (.done nextState)
+        | .none => ByteArray.empty
+      let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+        await (stepInlineServerEventMachine.run pc connection state
+          (.responseChunk streamId final true))
+      let nextState : Http.H2.Server.State := stepped.1
+      let error? : Option Http.H2.Server.ServerError := stepped.2
+      match error? with
+      | some error => return (.failed nextState error)
+      | .none => return (.done nextState)
   | .ok (.piece piece) =>
       match held with
-      | none =>
-          pumpInlineBody pc executor pool hooks context handler dispatch events streamsRef
-            inlineRef streamId reader state (some piece)
+      | .none =>
+          let held := some piece
+          recurse
       | some previous =>
-          match ← stepInlineServerEvent pc executor pool hooks context handler dispatch events
-              streamsRef inlineRef state (.responseChunk streamId previous false) with
-          | (nextState, some error) => pure (.failed nextState error)
-          | (nextState, none) =>
-              pumpInlineBody pc executor pool hooks context handler dispatch events streamsRef
-                inlineRef streamId reader nextState (some piece)
+          let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+            await (stepInlineServerEventMachine.run pc connection state
+              (.responseChunk streamId previous false))
+          let nextState : Http.H2.Server.State := stepped.1
+          let error? : Option Http.H2.Server.ServerError := stepped.2
+          match error? with
+          | some error => return (.failed nextState error)
+          | .none =>
+              let state := nextState
+              let held := some piece
+              recurse
 
 /-- Deliver one inline handler's response on the owner lane with the route's response policy: the
 same status validation, HEAD/no-body/205 handling, bodyless head, response head then body source
 pumped on the blocking pool, and the same response head and chunk events stepped through the pure
 core as the mailbox path's delivery. A pre-byte policy failure stays stream-local; a body-source
 failure after the head has started is connection-level. -/
-private partial def deliverInlineResponse {Context : Type} {cap : Nat}
-    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
+private async def deliverInlineResponseMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (ticket : Nat)
     (state : Http.H2.Server.State) (streamId : UInt32) (method : Http.Method)
-    (response : Http.Server.Response) :
-    LeanIn.Runtime.Pinned InlineResponseOutcome := do
-  if response.status.code < 100 || response.status.code > 999 then
-    pure (.streamFailure
-      s!"the response status {response.status.code} is outside 100 through 999")
-  else if response.status.isInformational then
-    pure (.streamFailure
-      s!"the response status {response.status.code} is informational; this route writes one final response")
-  else do
-    let headOnly := method == .head || response.status.isNoBody || response.status.code == 205
-    match response.body with
-    | none =>
-        match ← stepInlineServerEvent pc executor pool hooks context handler dispatch events
-            streamsRef inlineRef state
-            (.responseHead streamId response.status response.headers true) with
-        | (nextState, some error) => pure (.connectionFailure nextState error)
-        | (nextState, none) => pure (.done nextState)
-    | some source =>
-        if headOnly then
-          match ← stepInlineServerEvent pc executor pool hooks context handler dispatch events
-              streamsRef inlineRef state
-              (.responseHead streamId response.status response.headers true) with
-          | (nextState, some error) => pure (.connectionFailure nextState error)
-          | (nextState, none) => pure (.done nextState)
-        else do
-          match ← stepInlineServerEvent pc executor pool hooks context handler dispatch events
-              streamsRef inlineRef state
-              (.responseHead streamId response.status response.headers false) with
-          | (nextState, some error) => pure (.connectionFailure nextState error)
-          | (nextState, none) => do
-              let opened ← pinnedBlockingIO pc pool source.openReader
-              match opened with
-              | .error error =>
-                  pure (.connectionFailure nextState (.invalidEvent (toString error)))
-              | .ok reader =>
-                  match ← pumpInlineBody pc executor pool hooks context handler dispatch events
-                      streamsRef inlineRef streamId reader nextState none with
-                  | .done finalState => pure (.done finalState)
-                  | .failed finalState error =>
-                      pure (.connectionFailure finalState error)
+    (response : Http.Server.Response) : InlineResponseOutcome := do
+  let _unused := pc
+  match response.status.code < 100 || response.status.code > 999 with
+  | Bool.true =>
+      return (.streamFailure
+        s!"the response status {response.status.code} is outside 100 through 999")
+  | Bool.false =>
+      match response.status.isInformational with
+      | Bool.true =>
+          return (.streamFailure
+            s!"the response status {response.status.code} is informational; this route writes one final response")
+      | Bool.false =>
+          let headOnly :=
+            method == .head || response.status.isNoBody || response.status.code == 205
+          match response.body with
+          | .none =>
+              stageRecord connection.stage? ticket stageIndexResponseEncode
+              let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+                await (stepInlineServerEventMachine.run pc connection state
+                  (.responseHead streamId response.status response.headers true))
+              let nextState : Http.H2.Server.State := stepped.1
+              let error? : Option Http.H2.Server.ServerError := stepped.2
+              match error? with
+              | some error => return (.connectionFailure nextState error)
+              | .none =>
+                  stageRecord connection.stage? ticket stageIndexWriteComplete
+                  return (.done nextState)
+          | some source0 =>
+              let source : Http.BodySource := source0
+              match headOnly with
+              | Bool.true =>
+                  stageRecord connection.stage? ticket stageIndexResponseEncode
+                  let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+                    await (stepInlineServerEventMachine.run pc connection state
+                      (.responseHead streamId response.status response.headers true))
+                  let nextState : Http.H2.Server.State := stepped.1
+                  let error? : Option Http.H2.Server.ServerError := stepped.2
+                  match error? with
+                  | some error => return (.connectionFailure nextState error)
+                  | .none =>
+                      stageRecord connection.stage? ticket stageIndexWriteComplete
+                      return (.done nextState)
+              | Bool.false =>
+                  stageRecord connection.stage? ticket stageIndexResponseEncode
+                  let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+                    await (stepInlineServerEventMachine.run pc connection state
+                      (.responseHead streamId response.status response.headers false))
+                  let nextState : Http.H2.Server.State := stepped.1
+                  let error? : Option Http.H2.Server.ServerError := stepped.2
+                  match error? with
+                  | some error => return (.connectionFailure nextState error)
+                  | .none =>
+                      let opened : Except IO.Error Http.BodyReader :=
+                        await (LeanIn.Async.awaitOp connection.push
+                          (blockingPoolIO connection.pool connection.hooks source.openReader))
+                      match opened with
+                      | .error error =>
+                          return (.connectionFailure nextState (.invalidEvent (toString error)))
+                      | .ok reader =>
+                          let pumped : InlineProgress :=
+                            await (pumpInlineBodyMachine.run pc connection streamId reader
+                              nextState none)
+                          match pumped with
+                          | .done finalState =>
+                              stageRecord connection.stage? ticket stageIndexWriteComplete
+                              return (.done finalState)
+                          | .failed finalState error =>
+                              return (.connectionFailure finalState error)
 
 /-- What running one ready inline stream's handler did: its response was delivered, its
 pre-response-byte handler or response-policy failure must be handled as a stream-local failure, or
@@ -1213,82 +2043,118 @@ private inductive InlineRunResult where
   | streamFailure (streamId : UInt32) (detail : String) (state : Http.H2.Server.State)
   | failed (state : Http.H2.Server.State) (error : Http.H2.Server.ServerError)
 
+/-- The pinned-body machine for one inline handler run: awaits the handler computation through the
+route's owner-lane machine-await under the connection's stop registration, records the handler
+start and done instants, and returns the handler's outcome. -/
+private async def runInlineHandlerMachine (pc : LeanIn.Runtime.PinnedConn)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (handler : H2Request → LeanIn.Task.EAsync IO.Error Http.Server.Response)
+    (request : H2Request) (stage? : Option StageConnection) (ticket : Nat) :
+    Except IO.Error Http.Server.Response := do
+  let _unused := pc
+  stageRecord stage? ticket stageIndexHandlerStart
+  stageBump stage? ticket stageIndexOutcomeAwaits
+  let outcome : Except IO.Error Http.Server.Response :=
+    await (LeanIn.Async.awaitOp push (handler request))
+  stageRecord stage? ticket stageIndexHandlerDone
+  return outcome
+
 /-- Run one ready inline stream's handler on the connection's owner lane and deliver its response.
 No mailbox channel, no worker computation, and no channel work item are created: the handler
 computation starts on the owner lane over the owner-buffered request body, and the owner lane
-waits for its outcome before starting any other inline stream's handler. -/
-private partial def runReadyInlineHandler {Context : Type} {cap : Nat}
-    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
-    (state : Http.H2.Server.State) (streamId : UInt32)
-    (head : Http.H2.Server.RequestHead) (cursor : InlineBodyCursor) :
-    LeanIn.Runtime.Pinned InlineRunResult := do
+waits for its outcome before starting any other inline stream's handler. A handler failure
+remains the stream-local pre-response failure (`streamFailure streamId`), preserving the
+RST_STREAM(INTERNAL_ERROR) stream-scoped policy. -/
+private async def runReadyInlineHandlerMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (streamId : UInt32) (head : Http.H2.Server.RequestHead)
+    (cursor : InlineBodyCursor) : InlineRunResult := do
+  let _unused := pc
   let request : H2Request :=
     { streamId := streamId, head := head, body := { next := cursor.next } }
-  let outcome : Except IO.Error Http.Server.Response ←
-    try
-      pure (.ok (← LeanIn.Runtime.Pinned.awaitShared
-        (LeanIn.Runtime.Shared.ofEAsync (handler context request))))
-    catch error =>
-      pure (.error error)
+  let outcome : Except IO.Error Http.Server.Response :=
+    await (runInlineHandlerMachine.run pc connection.push connection.handler request
+      connection.stage? cursor.stageTicket)
   match outcome with
   | .error error =>
-      pure (.streamFailure streamId (toString error) state)
+      return (.streamFailure streamId (toString error) state)
   | .ok response =>
-      match ← deliverInlineResponse pc executor pool hooks context handler dispatch events
-          streamsRef inlineRef state streamId head.method response with
-      | .done nextState => pure (.done nextState)
+      let delivered : InlineResponseOutcome :=
+        await (deliverInlineResponseMachine.run pc connection cursor.stageTicket state streamId
+          head.method response)
+      match delivered with
+      | .done nextState => return (.done nextState)
       | .streamFailure detail =>
-          pure (.streamFailure streamId detail state)
-      | .connectionFailure nextState error => pure (.failed nextState error)
+          return (.streamFailure streamId detail state)
+      | .connectionFailure nextState error => return (.failed nextState error)
+
+/-- What draining the inline work produced: the core state and deferred stream failures, or the
+connection-level failure and the deferred entries queued at that point. -/
+private inductive InlineDrainOutcome where
+  | done (state : Http.H2.Server.State) (deferred : Array (UInt32 × String))
+  | failed (state : Http.H2.Server.State) (deferred : Array (UInt32 × String))
+      (error : Http.H2.Server.ServerError)
 
 /-- Apply the inline stream bookkeeping for the owner lane: report buffered request-body octets
 as consumed to the pure core, then run every ready inline stream's handler on the owner lane in
 arrival order, each waiting for the previous handler to return before starting. -/
-private partial def drainInline {Context : Type} {cap : Nat}
-    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
-    (deferred : IO.Ref (Array (UInt32 × String)))
-    (state : Http.H2.Server.State) (onFailure : H2Failure → IO Unit) :
-    LeanIn.Runtime.Pinned InlineProgress := do
-  match ← ownerIO pc (takeInlineWorkIO inlineRef) with
-  | .credit streamId octets =>
-      match Http.H2.Server.step state (.bodyConsumed streamId octets) with
-      | .error error => pure (.failed state error)
-      | .ok (nextState, actions) =>
-          match ← performActions pc executor pool hooks context handler dispatch events streamsRef
-              inlineRef nextState actions.toList with
-          | some error => pure (.failed nextState error)
-          | none =>
-              drainInline pc executor pool hooks context handler dispatch events streamsRef
-                inlineRef deferred nextState onFailure
-  | .ready streamId head cursor =>
-      match ← runReadyInlineHandler pc executor pool hooks context handler dispatch events
-          streamsRef inlineRef state streamId head cursor with
-      | .done nextState =>
-          drainInline pc executor pool hooks context handler dispatch events streamsRef
-            inlineRef deferred nextState onFailure
-      | .failed failedState error => pure (.failed failedState error)
-      | .streamFailure streamId detail failedState =>
-          match ← handleStreamFailure pc executor pool hooks context handler dispatch events
-              streamsRef inlineRef failedState streamId detail onFailure with
-          | .deferred => do
-              ownerIO pc (deferred.modify fun entries => entries.push (streamId, detail))
-              ownerIO pc (retryPendingIO executor streamsRef)
-              drainInline pc executor pool hooks context handler dispatch events streamsRef
-                inlineRef deferred failedState onFailure
-          | .failed error => pure (.failed failedState error)
-          | .handled nextState => do
-              ownerIO pc (retryPendingIO executor streamsRef)
-              drainInline pc executor pool hooks context handler dispatch events streamsRef
-                inlineRef deferred nextState onFailure
-  | .none => pure (.done state)
+private async def drainInlineMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (deferred : Array (UInt32 × String)) : InlineDrainOutcome := do
+  let _unused := pc
+  let workResult : Except IO.Error InlineWork :=
+    await (LeanIn.Async.awaitOp connection.push
+      (liftedIO (takeInlineWorkIO connection.inlineRef connection.sharedPush
+        connection.stage?)))
+  match workResult with
+  | .error error => throw error
+  | .ok work =>
+      match work with
+      | .credit creditStreamId creditOctets =>
+          let streamId : UInt32 := creditStreamId
+          let octets : Nat := creditOctets
+          match Http.H2.Server.step state (.bodyConsumed streamId octets) with
+          | .error error => return (.failed state deferred error)
+          | .ok stepped =>
+              let nextState : Http.H2.Server.State := stepped.1
+              let actions : Array Http.H2.Server.Action := stepped.2
+              let failure? : Option Http.H2.Server.ServerError :=
+                await (performActionsMachine.run pc connection nextState actions.toList)
+              match failure? with
+              | some error => return (.failed nextState deferred error)
+              | .none =>
+                  let state := nextState
+                  recurse
+      | .ready readyStreamId readyHead readyCursor =>
+          let streamId : UInt32 := readyStreamId
+          let head : Http.H2.Server.RequestHead := readyHead
+          let cursor : InlineBodyCursor := readyCursor
+          let runResult : InlineRunResult :=
+            await (runReadyInlineHandlerMachine.run pc connection state streamId head cursor)
+          match runResult with
+          | .done nextState =>
+              let state := nextState
+              recurse
+          | .failed failedState error =>
+              return (.failed failedState deferred error)
+          | .streamFailure failedStreamId failedDetail failureState =>
+              let streamId : UInt32 := failedStreamId
+              let detail : String := failedDetail
+              let failedState : Http.H2.Server.State := failureState
+              let handled : StreamFailureOutcome :=
+                await (handleStreamFailureMachine.run pc connection failedState streamId detail)
+              match handled with
+              | .deferred =>
+                  retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
+                  let deferred := deferred.push (streamId, detail)
+                  recurse
+              | .failed error =>
+                  return (.failed failedState deferred error)
+              | .handled nextState =>
+                  retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
+                  let state := nextState
+                  recurse
+      | .none => return (.done state deferred)
 
 /-! ## Handshake and frame loop -/
 
@@ -1313,74 +2179,104 @@ private def parseOneFrame (buffer : ByteArray) (maxFrameSize : Nat) : FrameParse
         | .error error => .malformed error
         | .ok (frame, consumed) => .ok frame consumed
 
-/-- Encode and write the server's handshake answer frames on the owner lane. -/
-private partial def sendAnswerFrames (pc : LeanIn.Runtime.PinnedConn)
-    (frames : List Http.H2.Codec.Frame) : LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
+/-- Encode the handshake answer frames, collecting chunks until the first encode refusal. -/
+private partial def answerFrameChunks (frames : List Http.H2.Codec.Frame)
+    (chunks : Array ByteArray := #[]) : Array ByteArray × Option IO.Error :=
   match frames with
-  | [] => pure (.ok ())
+  | [] => (chunks, none)
   | frame :: rest =>
       match Http.H2.Codec.encode frame Http.H2.Codec.defaultMaxFrameSize with
       | .error error =>
-          pure (.error (.userError
+          (chunks, some (.userError
             s!"cannot encode the HTTP/2 handshake answer: {reprStr error}"))
-      | .ok bytes =>
-          let sent : Except IO.Error Unit ←
-            try
-              LeanIn.Runtime.PinnedConn.send pc bytes
-              pure (.ok ())
-            catch error =>
-              pure (.error error)
-          match sent with
-          | .error error => pure (.error error)
-          | .ok () => sendAnswerFrames pc rest
+      | .ok bytes => answerFrameChunks rest (chunks.push bytes)
+
+/-- Encode and write the server's handshake answer frames as one coalesced write, preserving the
+sequential encode refusal as the error when a frame cannot be encoded. -/
+private async def sendAnswerFramesMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (frames : List Http.H2.Codec.Frame) :
+    Except IO.Error Unit := do
+  let _unused := pc
+  let batch := answerFrameChunks frames
+  let chunks : Array ByteArray := batch.1
+  let encodeError? : Option IO.Error := batch.2
+  if chunks.isEmpty then
+    match encodeError? with
+    | some error => return (.error error)
+    | .none => return (.ok ())
+  else do
+    let sent : Except IO.Error Unit :=
+      await (writeChunksMachine.run pc connection chunks)
+    match sent with
+    | .error error => return (.error error)
+    | .ok () =>
+        match encodeError? with
+        | some error => return (.error error)
+        | .none => return (.ok ())
 
 private def handshakeEofError (detail : Option String) :
     Http.H2.Server.ServerError :=
   .transport (match detail with
-    | none => .closed
+    | .none => .closed
     | some text => .readFailed text)
 
 /-- Read the client's 24-octet connection preface and initial SETTINGS frame from the event
 channel, validate them through `acceptClientHandshake`, and write the server's SETTINGS and the
-SETTINGS acknowledgement. Returns the initial client settings and the octets already read past the
-handshake, or the typed connection-level failure that ends the connection. -/
-private partial def readHandshake (pc : LeanIn.Runtime.PinnedConn)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
+SETTINGS acknowledgement through the connection writer. Returns the initial client settings and
+the octets already read past the handshake, or the typed connection-level failure that ends the
+connection. -/
+private async def readHandshakeMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime)
     (serverSettings : Http.H2.ServerSettings) (buffer : ByteArray) :
-    LeanIn.Runtime.Pinned (Except Http.H2.Server.ServerError
-      (Http.H2.Server.ClientSettings × ByteArray)) := do
+    Except Http.H2.Server.ServerError
+      (Http.H2.Server.ClientSettings × ByteArray) := do
+  let _unused := pc
   if buffer.size < 24 then
-    match ← recvEvent events with
-    | some (.bytes chunk) => readHandshake pc events serverSettings (buffer ++ chunk)
-    | some (.eof detail) => pure (.error (handshakeEofError detail))
-    | some _ => pure (.error (.invalidEvent
+    let received : Option ServerEvent :=
+      await (recvEventMachine.run pc connection.push connection.events connection.stage?)
+    match received with
+    | some (.bytes chunk) =>
+        let buffer := buffer ++ chunk
+        recurse
+    | some (.eof detail) => return (.error (handshakeEofError detail))
+    | some _ => return (.error (.invalidEvent
         "the connection handshake received an event that was not raw connection octets"))
-    | none => pure (.error (.transport .closed))
+    | .none => return (.error (.transport .closed))
   else do
-    let preface := buffer.extract 0 24
+    let preface : ByteArray := buffer.extract 0 24
     match Http.H2.Server.validateClientPreface preface with
-    | .error error => pure (.error error)
-    | .ok () => do
-        let after := buffer.extract 24 buffer.size
+    | .error error => return (.error error)
+    | .ok () =>
+        let after : ByteArray := buffer.extract 24 buffer.size
         match parseOneFrame after serverSettings.maxFrameSize with
         | .incomplete =>
-            match ← recvEvent events with
+            let received : Option ServerEvent :=
+              await (recvEventMachine.run pc connection.push connection.events
+                connection.stage?)
+            match received with
             | some (.bytes chunk) =>
-                readHandshake pc events serverSettings (buffer ++ chunk)
-            | some (.eof detail) => pure (.error (handshakeEofError detail))
-            | some _ => pure (.error (.invalidEvent
+                let buffer := buffer ++ chunk
+                recurse
+            | some (.eof detail) => return (.error (handshakeEofError detail))
+            | some _ => return (.error (.invalidEvent
                 "the connection handshake received an event that was not raw connection octets"))
-            | none => pure (.error (.transport .closed))
-        | .malformed error => pure (.error (.protocol (.malformedFrame error)))
+            | .none => return (.error (.transport .closed))
+        | .malformed error => return (.error (.protocol (.malformedFrame error)))
         | .ok frame consumed =>
-            match Http.H2.Server.acceptClientHandshake serverSettings preface frame with
-            | .error error => pure (.error error)
-            | .ok (client, answer) =>
-                match ← sendAnswerFrames pc answer.toList with
+            let frameValue : Http.H2.Codec.Frame := frame
+            let consumedCount : Nat := consumed
+            match Http.H2.Server.acceptClientHandshake serverSettings preface frameValue with
+            | .error error => return (.error error)
+            | .ok accepted =>
+                let client : Http.H2.Server.ClientSettings := accepted.1
+                let answer : Array Http.H2.Codec.Frame := accepted.2
+                let sent : Except IO.Error Unit :=
+                  await (sendAnswerFramesMachine.run pc connection answer.toList)
+                match sent with
                 | .error error =>
-                    pure (.error (.transport (.writeFailed (toString error))))
+                    return (.error (.transport (.writeFailed (toString error))))
                 | .ok () =>
-                    pure (.ok (client, after.extract consumed after.size))
+                    return (.ok (client, after.extract consumedCount after.size))
 
 /-- What scanning the owner's byte buffer for frames produced: no complete frame yet with the
 remaining partial buffer, or the typed connection failure and the state it applies to. -/
@@ -1390,53 +2286,86 @@ private inductive FrameProgress where
 
 /-- Process every complete frame in `buffer` in wire order through `step`, performing each
 step's actions before reading the next frame. -/
-private partial def processFrames {Context : Type} {cap : Nat}
-    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
-    (state : Http.H2.Server.State) (buffer : ByteArray) :
-    LeanIn.Runtime.Pinned FrameProgress := do
+private async def processFramesMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (buffer : ByteArray) : FrameProgress := do
+  let _unused := pc
   let maxFrame := Http.H2.Server.State.maxReceiveFrameSize state
   match parseOneFrame buffer maxFrame with
-  | .incomplete => do
+  | .incomplete =>
       -- The batch of complete frames is drained: offer every stream's queued work item and
       -- pending deliveries in order before waiting for more connection input. Inline dispatch
       -- creates no per-stream mailbox, so there is no pending queue to re-offer.
-      match dispatch with
-      | .mailbox => ownerIO pc (retryPendingIO executor streamsRef)
+      match connection.dispatch with
+      | .mailbox =>
+          retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
       | .inline => pure ()
-      pure (.needMore state buffer)
-  | .malformed error => pure (.failed state (.protocol (.malformedFrame error)))
+      return (.needMore state buffer)
+  | .malformed error => return (.failed state (.protocol (.malformedFrame error)))
   | .ok frame consumed =>
-      let rest := buffer.extract consumed buffer.size
+      let rest : ByteArray := buffer.extract consumed buffer.size
       match Http.H2.Server.step state (.frame frame) with
-      | .error error => pure (.failed state error)
-      | .ok (nextState, actions) =>
-          match ← performActions pc executor pool hooks context handler dispatch events streamsRef
-              inlineRef nextState actions.toList with
-          | some error => pure (.failed nextState error)
-          | none =>
-              processFrames pc executor pool hooks context handler dispatch events streamsRef
-                inlineRef nextState rest
+      | .error error => return (.failed state error)
+      | .ok stepped =>
+          let nextState : Http.H2.Server.State := stepped.1
+          let actions : Array Http.H2.Server.Action := stepped.2
+          let failure? : Option Http.H2.Server.ServerError :=
+            await (performActionsMachine.run pc connection nextState actions.toList)
+          match failure? with
+          | some error => return (.failed nextState error)
+          | .none =>
+              let state := nextState
+              let buffer := rest
+              recurse
 
 /-- Write a GOAWAY frame for a connection-level failure as a best-effort last frame: the carrier
 may already be closed, and a carrier write failure is swallowed because the connection is ending.
-Returns after the write attempt whether or not it succeeded. -/
-private def writeGoAwayBestEffort (pc : LeanIn.Runtime.PinnedConn)
-    (state : Http.H2.Server.State) (error : Http.H2.Server.ServerError) :
-    LeanIn.Runtime.Pinned Unit := do
+The write goes through the connection's writer so FIFO ordering with earlier frames holds, and its
+completion is awaited before the connection closes. -/
+private async def writeGoAwayBestEffortMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (error : Http.H2.Server.ServerError) : Unit := do
+  let _unused := pc
   match Http.H2.Codec.encode (goAwayFrame state error) Http.H2.Codec.defaultMaxFrameSize with
-  | .error _ => pure ()
+  | .error _ => return ()
   | .ok bytes =>
-      let _ : Except IO.Error Unit ←
-        try
-          LeanIn.Runtime.PinnedConn.send pc bytes
-          pure (.ok ())
-        catch ioError =>
-          pure (.error ioError)
-      pure ()
+      let _outcome : Except IO.Error Unit :=
+        await (writeChunksMachine.run pc connection #[bytes])
+      return ()
+
+/-- Owner-lane teardown on a connection-level failure: set every active stream's reset flag,
+clear pending mailboxes, close every mailbox, clear inline state, and close the event channel. -/
+private def finishFailureBookkeepingIO (connection : ConnectionRuntime) : IO Unit := do
+  let streams ← connection.streamsRef.get
+  for runtime in streams do
+    runtime.reset.set true
+    runtime.pending.set []
+    LeanIn.Task.Sync.Channel.close runtime.mailbox
+  connection.streamsRef.set #[]
+  let inline ← connection.inlineRef.get
+  for runtime in inline.streams do
+    runtime.reset.set true
+    runtime.ready.set false
+  connection.inlineRef.set {}
+  LeanIn.Task.Sync.Channel.close connection.events
+
+/-- Report a connection-level failure through the required callback: one stream-scoped row per
+`failAll` stream outcome (carrying a deferred stream failure's own detail when that stream already
+failed locally) followed by one connection-scoped row. -/
+private def finishFailureCallbacksIO (connection : ConnectionRuntime)
+    (outcomes : Array (UInt32 × Except Http.H2.Server.ServerError Unit))
+    (deferred : Array (UInt32 × String)) (error : Http.H2.Server.ServerError) : IO Unit := do
+  for entry in outcomes do
+    match entry.2 with
+    | .error streamError =>
+        let detail :=
+          match deferred.findSome? fun pending =>
+              if pending.1 == entry.1 then some pending.2 else none with
+          | some detail => detail
+          | .none => describeServerError streamError
+        connection.onFailure (.stream entry.1 detail)
+    | .ok () => pure ()
+  connection.onFailure (.connection (describeServerError error))
 
 /-- Stop the connection on a connection-level failure: write a GOAWAY carrying the failure's
 mapped RFC 9113 error code before anything closes (best effort, because the carrier may already be
@@ -1446,170 +2375,316 @@ through the required `onFailure` callback: one `H2Failure.stream` per active str
 outcome (carrying a deferred stream failure's own detail when that stream already failed locally)
 and one `H2Failure.connection` for the connection-level failure. No frame is written after the
 GOAWAY. -/
-private def finishFailure
-    (pc : LeanIn.Runtime.PinnedConn)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime))
-    (inlineRef : IO.Ref InlineState)
-    (deferred : IO.Ref (Array (UInt32 × String)))
-    (state : Http.H2.Server.State) (error : Http.H2.Server.ServerError)
-    (onFailure : H2Failure → IO Unit) :
-    LeanIn.Runtime.Pinned Unit := do
-  let deferredEntries ← ownerIO pc deferred.get
-  ownerIO pc (deferred.set #[])
-  writeGoAwayBestEffort pc state error
-  let (_, outcomes) := Http.H2.Server.failAll state error
-  ownerIO pc do
-    let streams ← streamsRef.get
-    for runtime in streams do
-      runtime.reset.set true
-      runtime.pending.set []
-      LeanIn.Task.Sync.Channel.close runtime.mailbox
-    streamsRef.set #[]
-    let inline ← inlineRef.get
-    for runtime in inline.streams do
-      runtime.reset.set true
-      runtime.ready.set false
-    inlineRef.set {}
-    LeanIn.Task.Sync.Channel.close events
-  ownerIO pc do
-    for entry in outcomes do
-      match entry.2 with
-      | .error streamError =>
-          let detail :=
-            match deferredEntries.findSome? fun pending =>
-                if pending.1 == entry.1 then some pending.2 else none with
-            | some detail => detail
-            | none => describeServerError streamError
-          onFailure (.stream entry.1 detail)
-      | .ok () => pure ()
-    onFailure (.connection (describeServerError error))
-  pure ()
+private async def finishFailureMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (error : Http.H2.Server.ServerError)
+    (deferred : Array (UInt32 × String)) : Unit := do
+  let _unused := pc
+  let _goAway : Unit :=
+    await (writeGoAwayBestEffortMachine.run pc connection state error)
+  let failedResult :
+      Http.H2.Server.State × Array (UInt32 × Except Http.H2.Server.ServerError Unit) :=
+    Http.H2.Server.failAll state error
+  let outcomes : Array (UInt32 × Except Http.H2.Server.ServerError Unit) :=
+    failedResult.2
+  let bookkeeping : Except IO.Error Unit :=
+    await (LeanIn.Async.awaitOp connection.push
+      (liftedIO (finishFailureBookkeepingIO connection)))
+  match bookkeeping with
+  | .ok () => pure ()
+  | .error error => throw error
+  let callbacks : Except IO.Error Unit :=
+    await (LeanIn.Async.awaitOp connection.push
+      (liftedIO (finishFailureCallbacksIO connection outcomes deferred error)))
+  match callbacks with
+  | .ok () => return ()
+  | .error error => throw error
+
+/-- Record the owner-lane channel receive for one request event and the write-completion instant
+for one response event that the owner has just written. -/
+private def stageNoteOwnerEvent (stage? : Option StageConnection)
+    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
+    (event : ServerEvent) : IO Unit := do
+  match stage? with
+  | none => pure ()
+  | some _ =>
+      let streamId? : Option UInt32 :=
+        match event with
+        | .responseHead streamId _ _ _ => some streamId
+        | .responseChunk streamId _ _ => some streamId
+        | .bodyConsumed streamId _ => some streamId
+        | _ => none
+      match streamId? with
+      | none => pure ()
+      | some streamId =>
+          let streams ← streamsRef.get
+          let ticket? : Option Nat := streams.findSome? fun runtime =>
+            if runtime.streamId == streamId then
+              if runtime.stageTicket == 0 then none else some runtime.stageTicket
+            else none
+          let inline ← inlineRef.get
+          let ticket? : Option Nat := match ticket? with
+            | some ticket => some ticket
+            | none => inline.streams.findSome? fun runtime =>
+                if runtime.streamId == streamId then
+                  if runtime.stageTicket == 0 then none else some runtime.stageTicket
+                else none
+          match ticket? with
+          | none => pure ()
+          | some ticket =>
+              stageBump stage? ticket stageIndexChannelCrossings
+              match event with
+              | .responseHead _ _ _ _ =>
+                  stageRecord stage? ticket stageIndexWriteComplete
+              | .responseChunk _ _ _ =>
+                  stageRecord stage? ticket stageIndexWriteComplete
+              | _ => pure ()
+
+/-- What handling one connection event did: the connection ended after its failure teardown, or
+the loop continues with the next core state, buffer and deferred failures. -/
+private inductive LoopStep where
+  | finish
+  | continue (state : Http.H2.Server.State) (buffer : ByteArray)
+      (deferred : Array (UInt32 × String))
+
+/-- Wait for the next connection event and apply it to the protocol: EOF and stop events finish
+the connection with the typed transport failure; handler events step the pure core and perform
+the resulting actions; a deferred stream failure advances the state through its reset and its
+retry path. -/
+private async def connectionEventMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (remaining : ByteArray) (deferred : Array (UInt32 × String)) : LoopStep := do
+  let _unused := pc
+  let event? : Option ServerEvent :=
+    await (recvEventMachine.run pc connection.push connection.events connection.stage?)
+  match event? with
+  | .none =>
+      await (finishFailureMachine.run pc connection state (.transport .closed) deferred)
+      return .finish
+  | some (.bytes chunk) =>
+      return (.continue state (remaining ++ chunk) deferred)
+  | some (.eof eofDetail) =>
+      let detail : Option String := eofDetail
+      let error : Http.H2.Server.ServerError :=
+        .transport (match detail with
+          | .none => .closed
+          | some text => .readFailed text)
+      await (finishFailureMachine.run pc connection state error deferred)
+      return .finish
+  | some eventValue =>
+      let event : ServerEvent := eventValue
+      match event with
+      | .responseFailed failedStreamId failedDetail false =>
+          let streamId : UInt32 := failedStreamId
+          let detail : String := failedDetail
+          let handled : StreamFailureOutcome :=
+            await (handleStreamFailureMachine.run pc connection state streamId detail)
+          match handled with
+          | .deferred =>
+              retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
+              return (.continue state remaining (deferred.push (streamId, detail)))
+          | .failed error =>
+              await (finishFailureMachine.run pc connection state error deferred)
+              return .finish
+          | .handled nextState =>
+              retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
+              return (.continue nextState remaining deferred)
+      | _ =>
+          let decoded : Except Http.H2.Server.ServerError Http.H2.Server.Event :=
+            match event with
+            | .bodyConsumed streamId octets => .ok (.bodyConsumed streamId octets)
+            | .responseHead streamId status headers endStream =>
+                .ok (.responseHead streamId status headers endStream)
+            | .responseChunk streamId piece last =>
+                .ok (.responseChunk streamId piece last)
+            | .responseFailed _ detail true => .error (.invalidEvent detail)
+            | .bytes _ => .error (.invalidEvent "the byte event reached the handler dispatch")
+            | .eof _ => .error (.invalidEvent
+                "the end-of-stream event reached the handler dispatch")
+            | .responseFailed _ _ false => .error (.invalidEvent
+                "the pre-byte failure event reached the handler dispatch")
+          match decoded with
+          | .error error =>
+              await (finishFailureMachine.run pc connection state error deferred)
+              return .finish
+          | .ok serverEvent =>
+              match Http.H2.Server.step state serverEvent with
+              | .error error =>
+                  await (finishFailureMachine.run pc connection state error deferred)
+                  return .finish
+              | .ok stepped =>
+                  let nextState : Http.H2.Server.State := stepped.1
+                  let actions : Array Http.H2.Server.Action := stepped.2
+                  let failure? : Option Http.H2.Server.ServerError :=
+                    await (performActionsMachine.run pc connection nextState actions.toList)
+                  match failure? with
+                  | some error =>
+                      await (finishFailureMachine.run pc connection nextState error deferred)
+                      return .finish
+                  | .none =>
+                      retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
+                      stageNoteOwnerEvent connection.stage? connection.streamsRef
+                        connection.inlineRef event
+                      return (.continue nextState remaining deferred)
 
 /-- The owner lane's protocol loop: scan the buffer, wait for the next event when no frame is
 complete, apply handler events through the pure core, and perform every returned action. -/
-private partial def ownerLoop {Context : Type} {cap : Nat}
-    (pc : LeanIn.Runtime.PinnedConn) (executor : LeanIn.Runtime.Executor cap)
-    (pool : LeanIn.Runtime.BlockingPool) (hooks : LeanIn.Runtime.Hooks)
-    (context : Context) (handler : H2Handler Context) (dispatch : H2Dispatch)
-    (events : LeanIn.Task.Sync.Channel ServerEvent)
-    (streamsRef : IO.Ref (Array StreamRuntime)) (inlineRef : IO.Ref InlineState)
-    (deferred : IO.Ref (Array (UInt32 × String)))
-    (state : Http.H2.Server.State) (buffer : ByteArray)
-    (onFailure : H2Failure → IO Unit) :
-    LeanIn.Runtime.Pinned Unit := do
-  match ← processFrames pc executor pool hooks context handler dispatch events streamsRef inlineRef
-      state buffer with
-  | .failed failedState error =>
-      finishFailure pc events streamsRef inlineRef deferred failedState error onFailure
-  | .needMore currentState remaining =>
-      match ← flushDeferredFailures pc executor pool hooks context handler dispatch events streamsRef
-          inlineRef currentState deferred onFailure with
-      | .error error =>
-          finishFailure pc events streamsRef inlineRef deferred currentState error onFailure
-      | .ok flushedState =>
-        let drained : InlineProgress ←
-          match dispatch with
-          | .mailbox => pure (.done flushedState)
-          | .inline =>
-              drainInline pc executor pool hooks context handler dispatch events streamsRef
-                inlineRef deferred flushedState onFailure
-        match drained with
-        | .failed failedState error =>
-            finishFailure pc events streamsRef inlineRef deferred failedState error onFailure
-        | .done drainedState =>
-          match ← recvEvent events with
-          | none =>
-              finishFailure pc events streamsRef inlineRef deferred drainedState
-                (.transport .closed) onFailure
-          | some (.bytes chunk) =>
-              ownerLoop pc executor pool hooks context handler dispatch events streamsRef inlineRef
-                deferred drainedState (remaining ++ chunk) onFailure
-          | some (.eof detail) =>
-              let error : Http.H2.Server.ServerError :=
-                .transport (match detail with
-                  | none => .closed
-                  | some text => .readFailed text)
-              finishFailure pc events streamsRef inlineRef deferred drainedState error onFailure
-          | some event =>
-              match event with
-              | .responseFailed streamId detail false =>
-                  match ← handleStreamFailure pc executor pool hooks context handler dispatch events
-                      streamsRef inlineRef drainedState streamId detail onFailure with
-                  | .deferred => do
-                      ownerIO pc (deferred.modify fun entries => entries.push (streamId, detail))
-                      ownerIO pc (retryPendingIO executor streamsRef)
-                      ownerLoop pc executor pool hooks context handler dispatch events streamsRef
-                        inlineRef deferred drainedState remaining onFailure
-                  | .failed error =>
-                      finishFailure pc events streamsRef inlineRef deferred drainedState error
-                        onFailure
-                  | .handled nextState => do
-                      ownerIO pc (retryPendingIO executor streamsRef)
-                      ownerLoop pc executor pool hooks context handler dispatch events streamsRef
-                        inlineRef deferred nextState remaining onFailure
-              | _ =>
-                  let decoded : Except Http.H2.Server.ServerError Http.H2.Server.Event :=
-                    match event with
-                    | .bodyConsumed streamId octets => .ok (.bodyConsumed streamId octets)
-                    | .responseHead streamId status headers endStream =>
-                        .ok (.responseHead streamId status headers endStream)
-                    | .responseChunk streamId piece last =>
-                        .ok (.responseChunk streamId piece last)
-                    | .responseFailed _ detail true => .error (.invalidEvent detail)
-                    | .bytes _ => .error (.invalidEvent "the byte event reached the handler dispatch")
-                    | .eof _ => .error (.invalidEvent
-                        "the end-of-stream event reached the handler dispatch")
-                    | .responseFailed _ _ false => .error (.invalidEvent
-                        "the pre-byte failure event reached the handler dispatch")
-                  match decoded with
-                  | .error error =>
-                      finishFailure pc events streamsRef inlineRef deferred drainedState error
-                        onFailure
-                  | .ok serverEvent =>
-                      match Http.H2.Server.step drainedState serverEvent with
-                      | .error error =>
-                          finishFailure pc events streamsRef inlineRef deferred drainedState error
-                            onFailure
-                      | .ok (nextState, actions) =>
-                          match ← performActions pc executor pool hooks context handler dispatch events
-                              streamsRef inlineRef nextState actions.toList with
-                          | some error =>
-                              finishFailure pc events streamsRef inlineRef deferred nextState error
-                                onFailure
-                          | none => do
-                              ownerIO pc (retryPendingIO executor streamsRef)
-                              ownerLoop pc executor pool hooks context handler dispatch events
-                                streamsRef inlineRef deferred nextState remaining onFailure
+private async def connectionLoopMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (buffer : ByteArray) (deferred : Array (UInt32 × String)) : Unit := do
+  let _unused := pc
+  let progress : FrameProgress :=
+    await (processFramesMachine.run pc connection state buffer)
+  match progress with
+  | .failed failureStateValue failureErrorValue =>
+      let failedState : Http.H2.Server.State := failureStateValue
+      let failureError : Http.H2.Server.ServerError := failureErrorValue
+      await (finishFailureMachine.run pc connection failedState failureError deferred)
+      return ()
+  | .needMore currentStateValue remainingValue =>
+      let currentState : Http.H2.Server.State := currentStateValue
+      let remaining : ByteArray := remainingValue
+      let flushed : FlushOutcome :=
+        await (flushDeferredFailuresMachine.run pc connection currentState deferred)
+      match flushed with
+      | .failed flushErrorValue flushDeferredValue =>
+          let flushError : Http.H2.Server.ServerError := flushErrorValue
+          let flushDeferred : Array (UInt32 × String) := flushDeferredValue
+          await (finishFailureMachine.run pc connection currentState flushError flushDeferred)
+          return ()
+      | .ok flushedStateValue flushedDeferredValue =>
+          let flushedState : Http.H2.Server.State := flushedStateValue
+          let flushedDeferred : Array (UInt32 × String) := flushedDeferredValue
+          if connection.dispatch == .inline then
+            let drained : InlineDrainOutcome :=
+              await (drainInlineMachine.run pc connection flushedState flushedDeferred)
+            match drained with
+            | .failed drainedFailureState drainedFailureDeferred drainedFailureError =>
+                let failedState : Http.H2.Server.State := drainedFailureState
+                let failedDeferred : Array (UInt32 × String) := drainedFailureDeferred
+                let failureError : Http.H2.Server.ServerError := drainedFailureError
+                await (finishFailureMachine.run pc connection failedState failureError
+                  failedDeferred)
+                return ()
+            | .done drainedStateValue drainedDeferredValue =>
+                let drainedState : Http.H2.Server.State := drainedStateValue
+                let drainedDeferred : Array (UInt32 × String) := drainedDeferredValue
+                let step : LoopStep :=
+                  await (connectionEventMachine.run pc connection drainedState remaining
+                    drainedDeferred)
+                match step with
+                | .finish => return ()
+                | .continue nextState nextBuffer nextDeferred =>
+                    let state := nextState
+                    let buffer := nextBuffer
+                    let deferred := nextDeferred
+                    recurse
+          else
+            let step : LoopStep :=
+              await (connectionEventMachine.run pc connection flushedState remaining
+                flushedDeferred)
+            match step with
+            | .finish => return ()
+            | .continue nextState nextBuffer nextDeferred =>
+                let state := nextState
+                let buffer := nextBuffer
+                let deferred := nextDeferred
+                recurse
 
-/-- Serve one accepted HTTP/2 connection on its owner lane: create the event channel and reader
-child, perform the handshake, and run the frame loop. -/
+/-- The connection's one long-lived compiled machine: spawn the connection reader as a compiled
+child on the owner lane, read and validate the client handshake, and run the frame loop. -/
+private async def connectionMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime)
+    (serverSettings : Http.H2.ServerSettings) : Unit := do
+  let _readerCell : LeanIn.Runtime.RawCell (Except IO.Error Unit) :=
+    await (readerLoopMachine.spawn connection.push pc connection.push connection.events
+      connection.clock connection.readControls)
+  let handshake : Except Http.H2.Server.ServerError
+      (Http.H2.Server.ClientSettings × ByteArray) :=
+    await (readHandshakeMachine.run pc connection serverSettings ByteArray.empty)
+  match handshake with
+  | .error error =>
+      let state : Http.H2.Server.State :=
+        Http.H2.Server.initialState serverSettings {}
+      await (finishFailureMachine.run pc connection state error #[])
+      return ()
+  | .ok accepted =>
+      let client : Http.H2.Server.ClientSettings := accepted.1
+      let rest : ByteArray := accepted.2
+      let state : Http.H2.Server.State :=
+        Http.H2.Server.initialState serverSettings client
+      await (connectionLoopMachine.run pc connection state rest #[])
+      return ()
+
+/-- Serve one accepted HTTP/2 connection on its owner lane: create the event and write channels,
+spawn the persistent owner-lane writer child, and launch the connection's one long-lived compiled
+machine through the connection route. The writer channel closes and the writer child settles
+before this returns. -/
 private def serveConnection {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
     (context : Context) (handler : H2Handler Context)
     (onFailure : H2Failure → IO Unit) (options : H2Options)
+    (instrument? : Option StageInstrument)
     (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
-  let hooks ← ownerIO pc LeanIn.Runtime.Hooks.new
+  let (hooks, stage?) ← ownerIO pc do
+    let hooks ← LeanIn.Runtime.Hooks.new
+    match instrument? with
+    | none => pure (hooks, (none : Option StageConnection))
+    | some instrument =>
+        let stage ← instrument.beginConnection
+        pure (hooks, some stage)
   let events ← ownerIO pc (LeanIn.Task.Sync.Channel.new ServerEvent eventChannelCapacity)
+  let writes ← ownerIO pc (LeanIn.Task.Sync.Channel.new WriteRequest writeChannelCapacity)
   let streamsRef ← ownerIO pc (IO.mkRef (#[] : Array StreamRuntime))
   let inlineRef ← ownerIO pc (IO.mkRef ({} : InlineState))
-  let deferred ← ownerIO pc (IO.mkRef (#[] : Array (UInt32 × String)))
-  let _ ← LeanIn.Runtime.Pinned.spawn (readerLoop pc events)
-  match ← readHandshake pc events options.serverSettings ByteArray.empty with
-  | .error error =>
-      let state := Http.H2.Server.initialState options.serverSettings {}
-      finishFailure pc events streamsRef inlineRef deferred state error onFailure
-  | .ok (client, rest) =>
-      let state := Http.H2.Server.initialState options.serverSettings client
-      ownerLoop pc executor pool hooks context handler options.dispatch events streamsRef inlineRef
-        deferred state rest onFailure
+  let clock := options.readControls.clock?.getD (LeanIn.Runtime.Clock.live hooks)
+  let readControls : LeanIn.Runtime.PinnedRecvControls :=
+    { size := 65536
+      deadline := options.readControls.readDeadline?
+      stop := options.readControls.stop? }
+  let push := ownerPush pc
+  let sharedPush := LeanIn.Runtime.sharedPush executor
+  let routeHandler : H2Request → LeanIn.Task.EAsync IO.Error Http.Server.Response :=
+    fun request => handler context request
+  let spawnWorker : LeanIn.Task.Async (Except IO.Error Unit) → IO Unit :=
+    fun work => do
+      let _ ← LeanIn.Runtime.spawnShared executor work
+      pure ()
+  let connection : ConnectionRuntime :=
+    { handler := routeHandler, pool := pool, hooks := hooks, dispatch := options.dispatch
+      events := events, writes := writes, streamsRef := streamsRef, inlineRef := inlineRef
+      stage? := stage?, onFailure := onFailure, clock := clock, readControls := readControls
+      push := push, sharedPush := sharedPush, spawnWorker := spawnWorker }
+  let writerTask ← LeanIn.Runtime.Pinned.spawn
+    (writerLoop pc push writes
+      (none : Option (LeanIn.Task.Join (Except IO.Error Unit) × Except IO.Error Unit)))
+  let closeWriter : LeanIn.Runtime.Pinned Unit := do
+    let _ ← LeanIn.Runtime.Pinned.awaitShared
+      (LeanIn.Runtime.Shared.ofEAsync
+        (LeanIn.Task.EAsync.ofAsync
+          (LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close writes))))
+    let _ ← LeanIn.Runtime.Pinned.await writerTask
+    pure ()
+  let run : LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
+    runPinnedMachine pc (fun pc' done abort =>
+      connectionMachine.runWithAbort pc' connection options.serverSettings done abort)
+  try
+    let outcome ← run
+    closeWriter
+    match outcome with
+    | .ok () => pure ()
+    | .error error => throw error
+  catch error => do
+    try closeWriter catch _writerError => pure ()
+    throw error
 
 end H2Internal
 
 /-- Serve HTTP/2 on LeanIn's pinned group-carrier route. The group binds `address` on `p`
 carriers of `executor`, and every accepted connection is a `PinnedConn` body owned by the loop
-that accepted it. One connection owns the HTTP/2 protocol on its owner lane: it answers the
-client's connection preface and initial SETTINGS with the server's SETTINGS and SETTINGS
+that accepted it. One connection owns the HTTP/2 protocol on its owner lane through one
+long-lived compiled connection machine and one persistent writer child: it answers the client's
+connection preface and initial SETTINGS with the server's SETTINGS and SETTINGS
 acknowledgement, reads frames in wire order through the pure `Http.H2.Server` core, and writes
 every frame the core emits (only the owner writes). `options.dispatch` selects how each request
 stream's handler work runs. Under the default `.mailbox`, each request stream's handler work is
@@ -1646,8 +2721,17 @@ def serveH2 {cap : Nat} {Context : Type}
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ()) :
-    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
-  servePinned executor p address count? forceHandoff announce (fun pool pc =>
-    H2Internal.serveConnection executor pool handlerContext handler onFailure options pc)
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
+  let instrument ← H2Internal.StageInstrument.start
+  let result ←
+    try
+      servePinned executor p address count? forceHandoff announce (fun pool pc =>
+        H2Internal.serveConnection executor pool handlerContext handler onFailure options
+          instrument pc)
+    catch error =>
+      H2Internal.StageInstrument.dump instrument
+      throw error
+  H2Internal.StageInstrument.dump instrument
+  pure result
 
 end HttpServerLeanin

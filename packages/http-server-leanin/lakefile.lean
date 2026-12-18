@@ -5,7 +5,7 @@ open Lake DSL
 The `http-server-leanin` package. `HttpServerLeanin` is the library and the default target.
 
 The package requires the root `http` package, the `transport-leanin` path dependency, and LeanIn
-directly at the v0.18.0 release tag. The path dependency's workspace and pin are not edited here.
+directly at the v0.22.1 release tag. The path dependency's workspace and pin are not edited here.
 -/
 
 package «http-server-leanin» where
@@ -21,8 +21,8 @@ require http from "../.."
 /-- The existing LeanIn HTTP adapter. -/
 require «transport-leanin» from "../transport-leanin"
 
-/-- LeanIn, pinned to the v0.18.0 release tag. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.18.0"
+/-- LeanIn, pinned to the v0.22.1 release tag. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.22.1"
 
 /-- The library. The root module is `HttpServerLeanin`, and the submodule glob adds every module
 under `HttpServerLeanin/`. `precompileModules := true` builds and loads the module precompilation
@@ -238,5 +238,13 @@ then returns its own scripted response. It is not a default target and links wit
 arguments as the route checks. -/
 lean_exe «http-server-leanin-h2-outbound-seam-contract» where
   root := `H2OutboundSeamContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The H1 machine-seam contract: the scheduled `recvTimed` branch at the public H1 route over
+check-owned loopback sockets under a non-swept harness clock, and the `Server.liftIO`
+IO-exception capture at the public buffered route with a scripted throwing response body source.
+It is not a default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h1-machine-contract» where
+  root := `H1MachineContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

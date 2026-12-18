@@ -30,10 +30,10 @@ package «transport-leanin» where
 /-- The shared HTTP package, whose values, wire codecs and exchange engine this adapter pumps. -/
 require http from "../.."
 
-/-- LeanIn is the concurrency runtime this adapter carries its exchange over, pinned to the `v0.18.0`
+/-- LeanIn is the concurrency runtime this adapter carries its exchange over, pinned to the `v0.22.1`
 release tag. The carrier failure mapping keeps a cancellation and a deadline distinct in the detail
 it reports, though both surface as `TransportLeanin.Error.connectFailed`. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.18.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.22.1"
 
 /-- The shared TLS session, pinned to its release tag. It performs no transport I/O; this package
 keeps the socket and feeds the session. -/
@@ -240,6 +240,37 @@ Its root module arrives with the check source, and the executable links the same
 as `transport-leanin-check`. -/
 lean_exe «transport-leanin-connect-budget-contract» where
   root := `contracts.ConnectBudgetContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned connect-side resolution-race behavior contract: a parked resolver over the public
+`TransportLeanin.connect` entry fails with the typed connect-deadline refusal without a socket, a
+resolver delivering one loopback listener address completes the connect with a live pinned
+connection, and the cancelled resolution child's cancellation and settlement are observed before
+the typed deadline failure returns. Its root module arrives with the check source, and the
+executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-connect-race-contract» where
+  root := `ConnectResolutionRaceContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned send-side admission behavior contract: a gated source callback is entered before
+its piece reaches the peer, a gated callback withholds further writes while the while-sending
+route delivers the response head and leaves no queued byte beyond the prefix, and a source step
+refusal surfaces at the public entry as the typed send failure. Its root module arrives with the
+check source, and the executable links the same system libraries as `transport-leanin-check`. -/
+lean_exe «transport-leanin-send-admission-contract» where
+  root := `SendAdmissionContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The pinned shared-pool raw-`IO.Error` rethrow behavior contract: through the public
+`sharedPooledPool` entry, a caller-supplied resolver program throws a raw `IO.Error` and the
+caller observes that exact error rethrown unchanged on its own channel. Its root module
+arrives with the check source, and the executable links the same system libraries as
+`transport-leanin-check`. -/
+lean_exe «transport-leanin-pool-wait-contract» where
+  root := `PoolWaitContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 /-- The pinned outbound HTTP/2 redirect-following behavior contract: against the package-local
