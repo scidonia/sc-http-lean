@@ -210,28 +210,6 @@ whatever its framing — the mailbox selection sends response-source work throug
 way — so no producer's blocking IO parks its connection's owner lane. -/
 private def streamingPoolWidth : Nat := 4
 
-/-- Whether a header with this name is already present, matched case-insensitively. -/
-private def hasHeader (headers : Array Http.Header) (name : String) : Bool :=
-  headers.any fun header => header.nameEq name
-
-/-- Whether a `Connection` field's value names the `close` option among its comma-separated
-options, matched case-insensitively. -/
-private def connectionHasClose (headers : Array Http.Header) : Bool :=
-  headers.any fun header =>
-    header.nameEq "connection" &&
-      (header.value.splitOn ",").any (fun option =>
-        option.trimAscii.toString.toLower == "close")
-
-/-- Whether the route may reuse this connection after the current exchange. Persistence here is
-HTTP/1.1 on both sides: an HTTP/1.0 request, or a handler response that names any version other
-than HTTP/1.1, ends the connection, and either side may ask to close. -/
-private def reusableConnection (head : Http.H1.RequestHead) (response : Http.Server.Response) :
-    Bool :=
-  head.version == Version.http11
-    && response.version == Version.http11
-    && !connectionHasClose head.headers
-    && !connectionHasClose response.headers
-
 /-- Build one response header, or report loudly on a name or value this wire cannot carry. -/
 private def makeHeaderValue (name value : String) : Except IO.Error Http.Header :=
   match Http.Header.of? name value with
@@ -297,17 +275,46 @@ private partial def readHead? (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runti
   `Transfer-Encoding` is defined only for HTTP/1.1. The shared framing verdict reads the framing
   fields alone, so a request that names another version and carries the field is refused here. -/
 
+/-- One request head's framing verdict, transfer-coding presence, and connection-close fact,
+computed once from the head's fields and reused for every route decision about the request. -/
+private structure RequestHeadScan where
+  /-- The request line version. -/
+  version : Http.Version
+  /-- The single framing verdict for the head's field lines. -/
+  framing : Except Http.Wire.WireError Http.Wire.RequestFraming
+  /-- Whether any field names `Transfer-Encoding`, matched case-insensitively. -/
+  hasTransferEncoding : Bool
+  /-- Whether a `Connection` field names the `close` option, matched case-insensitively. -/
+  clientRequestsClose : Bool
+
+/-- Read one request head's framing, transfer-coding presence, and client close request once. -/
+private def requestHeadScan (head : Http.H1.RequestHead) : RequestHeadScan :=
+  let (hasTransferEncoding, clientRequestsClose) := Id.run do
+    let mut hasTransferEncoding := false
+    let mut clientRequestsClose := false
+    for header in head.headers do
+      if header.nameEq "transfer-encoding" then
+        hasTransferEncoding := true
+      if header.nameEq "connection" then
+        if (header.value.splitOn ",").any (fun option =>
+            option.trimAscii.toString.toLower == "close") then
+          clientRequestsClose := true
+    return (hasTransferEncoding, clientRequestsClose)
+  { version := head.version
+    framing := Http.H1.requestBodyFraming head
+    hasTransferEncoding := hasTransferEncoding
+    clientRequestsClose := clientRequestsClose }
+
 /-- The status a route answers when the request's framing fields are not one it can process, or
 `none` when they are. The final transfer coding decides whether the body's framing is one this
 server can be asked to read: a list that does not end in `chunked` is a request the client framed
 wrongly (400), as is a `chunked` coding placed before the final one. A final `chunked` preceded by
 a coding this server does not decode is a capability it does not implement (501). -/
-private def framingRefusal? (head : Http.H1.RequestHead) : Option Http.Status :=
-  let transferEncoding := Http.Wire.headerValues head.headers "transfer-encoding"
-  if !transferEncoding.isEmpty && head.version != Version.http11 then
+private def RequestHeadScan.refusal? (scan : RequestHeadScan) : Option Http.Status :=
+  if scan.hasTransferEncoding && scan.version != Version.http11 then
     some { code := 400 }
   else
-    match Http.H1.requestBodyFraming head with
+    match scan.framing with
     | .ok _ => none
     | .error (.unsupportedTransferCoding codings) =>
         let codings := codings.toList
@@ -319,26 +326,40 @@ private def framingRefusal? (head : Http.H1.RequestHead) : Option Http.Status :=
         else some { code := 501 }
     | .error _ => some { code := 400 }
 
-/-- The final response a route writes for a request it refuses before reading its body: the
-request's own version, the refusal status, no body, and a close. -/
-private def refusalResponse (head : Http.H1.RequestHead) (status : Http.Status) :
-    Http.Server.Response :=
-  { version := head.version, status := status, headers := #[], body := none }
-
 /-- The body length the head declares before any body byte is read. A chunked body's decoded
 length is not known in advance, and a body with no framing declares none. -/
-private def declaredBodyLength? (head : Http.H1.RequestHead) : Option Nat :=
-  match Http.H1.requestBodyFraming head with
+private def RequestHeadScan.declaredBodyLength? (scan : RequestHeadScan) : Option Nat :=
+  match scan.framing with
   | .ok (.fixed length) => some length
   | _ => none
 
 /-- Whether the configured request-body cap refuses this head's declared fixed length before the
 handler is invoked. A chunked or absent framing cannot be decided from the head alone. -/
-private def fixedBodyOverLimit (requestLimits : RequestLimits)
-    (head : Http.H1.RequestHead) : Bool :=
-  match requestLimits.maxBodyBytes, declaredBodyLength? head with
+private def RequestHeadScan.fixedBodyOverLimit (scan : RequestHeadScan)
+    (requestLimits : RequestLimits) : Bool :=
+  match requestLimits.maxBodyBytes, scan.declaredBodyLength? with
   | some maxBytes, some length => length > maxBytes
   | _, _ => false
+
+/-- A decoder positioned at the start of this head's request body. -/
+private def RequestHeadScan.decoder? (scan : RequestHeadScan) :
+    Except Http.Wire.WireError Http.Wire.RequestBody.State :=
+  match scan.framing with
+  | .ok framing => .ok (Http.Wire.RequestBody.initial framing)
+  | .error error => .error error
+
+/-- Whether the head's validated framing carries no request entity bytes. -/
+private def RequestHeadScan.bodyless (scan : RequestHeadScan) : Bool :=
+  match scan.framing with
+  | .ok Http.Wire.RequestFraming.none => true
+  | .ok (.fixed 0) => true
+  | _ => false
+
+/-- The final response a route writes for a request it refuses before reading its body: the
+request's own version, the refusal status, no body, and a close. -/
+private def refusalResponse (head : Http.H1.RequestHead) (status : Http.Status) :
+    Http.Server.Response :=
+  { version := head.version, status := status, headers := #[], body := none }
 
 /-- The final response a route writes for a request head over its configured head-byte or
 field-count bound before any request is parsed: 431 Request Header Fields Too Large, no body, and
@@ -411,14 +432,9 @@ incomplete. Each decoded piece is checked against the configured body cap before
 so the route never buffers entity octets beyond that cap. The bytes beyond the completed body are
 returned for the next request on the connection; a trailer section over the field cap is
 reported as `.trailerLimit` rather than as a malformed body. -/
-private partial def readBody (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
-    (requestLimits : RequestLimits) (head : Http.H1.RequestHead) (input : ByteArray) :
-    LeanIn.Task.EAsync IO.Error BufferedBody := do
-  let state ←
-    match Http.H1.requestBodyDecoder head with
-    | .ok state => pure state
-    | .error error =>
-        throw (.userError s!"request body framing refused: {reprStr error}")
+private def readBody (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+    (requestLimits : RequestLimits) (state : Http.Wire.RequestBody.State) (input : ByteArray) :
+    LeanIn.Task.EAsync IO.Error BufferedBody :=
   readBodyPieces conn hooks requestLimits state input #[] 0
 
 /-- A request body reader over already-received bytes: one piece, then the end. -/
@@ -432,21 +448,55 @@ private def readerOver (bytes : ByteArray) :
       else pure (.piece bytes)
   }
 
-/-- Pull a response body reader to its end, concatenating its pieces in delivery order. A
-reader that reports an error fails the route rather than yielding a partial body. -/
-private partial def drainReader (reader : Http.BodyReader) (acc : ByteArray) :
-    LeanIn.Task.EAsync IO.Error ByteArray := do
-  match ← liftIO reader.next with
-  | .piece piece => drainReader reader (acc ++ piece)
+/-- The constant request body reader for a head whose framing carries no entity bytes: its first
+pull is the end. -/
+private def emptyBodyReader : Http.BodyReader :=
+  { next := pure .end }
+
+/-- Pull a response body reader to its end, concatenating its pieces in delivery order. A reader
+that reports an error fails the route rather than yielding a partial body. -/
+private partial def drainSourceReader (reader : Http.BodyReader) (acc : ByteArray) : IO ByteArray := do
+  match ← reader.next with
+  | .piece piece => drainSourceReader reader (acc ++ piece)
   | .end => pure acc
   | .error detail =>
       throw (.userError s!"the response body source failed: {detail}")
 
-/-- Drain a response body source into one body array. -/
-private def drainBodySource (source : Http.BodySource) :
+/-- Pull an exact-length response body until exactly `remaining` more bytes have arrived, without a
+terminal pull when the count is reached. A reader that ends first returns the bytes it supplied;
+a piece that crosses the declared count continues to the end so the whole delivery is kept. -/
+private partial def readExactSourceReader (reader : Http.BodyReader) (remaining : Nat)
+    (acc : ByteArray) : IO ByteArray := do
+  if remaining == 0 then pure acc
+  else
+    match ← reader.next with
+    | .piece piece =>
+        if piece.size <= remaining then
+          readExactSourceReader reader (remaining - piece.size) (acc ++ piece)
+        else
+          drainSourceReader reader (acc ++ piece)
+    | .end => pure acc
+    | .error detail =>
+        throw (.userError s!"the response body source failed: {detail}")
+
+/-- Read one response body source inside a single `liftIO` action: a known positive length stops
+once the declared count is delivered, while an unknown or zero length drains to its end. -/
+private def readBodySource (source : Http.BodySource) :
     LeanIn.Task.EAsync IO.Error ByteArray := do
-  let reader ← liftIO source.openReader
-  drainReader reader ByteArray.empty
+  match source.length with
+  | some length =>
+      if length > 0 then
+        liftIO do
+          let reader ← source.openReader
+          readExactSourceReader reader length ByteArray.empty
+      else
+        liftIO do
+          let reader ← source.openReader
+          drainSourceReader reader ByteArray.empty
+  | none =>
+      liftIO do
+        let reader ← source.openReader
+        drainSourceReader reader ByteArray.empty
 
 /-! ## The final-response status policy
 
@@ -457,33 +507,72 @@ private def drainBodySource (source : Http.BodySource) :
   framing is `Content-Length: 0` unless the handler already declared a zero, and any other
   declared length is refused before the head. -/
 
-/-- The handler's declared `Content-Length`, or a loud failure for more than one field or a value
-that is not a decimal count. A response carries at most one `Content-Length`, so even two identical
-fields are refused rather than folded into one. -/
-private def declaredContentLengthValue (headers : Array Http.Header) :
-    Except IO.Error (Option Nat) :=
-  let values := headers.filterMap fun header =>
-    if header.nameEq "content-length" then some header.value else none
-  if values.size > 1 then
-    .error (.userError
-      s!"the response carries {values.size} Content-Length fields; a response must carry at most one")
-  else
-    match values[0]? with
-    | none => .ok none
-    | some text =>
-        match text.trimAscii.toString.toNat? with
-        | some length => .ok (some length)
-        | none =>
-            .error (.userError
-              s!"the response declares an invalid Content-Length: {reprStr text}")
+/-- One response head's field facts, computed once from one read of the handler's headers: the
+transfer-coding presence, the declared `Content-Length` verdict, the connection-close request, and
+the headers with the route-owned `Connection` fields already removed. -/
+private structure ResponseHeadScan where
+  /-- Whether any field names `Transfer-Encoding`, matched case-insensitively. -/
+  hasTransferEncoding : Bool
+  /-- The handler's declared `Content-Length`, or the duplicate or non-decimal refusal. -/
+  declaredLength : Except IO.Error (Option Nat)
+  /-- Whether a `Connection` field names the `close` option, matched case-insensitively. -/
+  connectionClose : Bool
+  /-- The handler's headers without any `Connection` field. -/
+  headers : Array Http.Header
+
+/-- Read one response head's header fields once. -/
+private def scanResponseHeaders (headers : Array Http.Header) : ResponseHeadScan :=
+  Id.run do
+    let mut hasTransferEncoding := false
+    let mut contentLengths : Array String := #[]
+    let mut connectionClose := false
+    let mut kept : Array Http.Header := #[]
+    for header in headers do
+      if header.nameEq "transfer-encoding" then
+        hasTransferEncoding := true
+      if header.nameEq "content-length" then
+        contentLengths := contentLengths.push header.value
+      if header.nameEq "connection" then
+        if (header.value.splitOn ",").any (fun option =>
+            option.trimAscii.toString.toLower == "close") then
+          connectionClose := true
+      else
+        kept := kept.push header
+    let declaredLength : Except IO.Error (Option Nat) :=
+      if contentLengths.size > 1 then
+        .error (.userError
+          s!"the response carries {contentLengths.size} Content-Length fields; a response must carry at most one")
+      else
+        match contentLengths[0]? with
+        | none => .ok none
+        | some text =>
+            match text.trimAscii.toString.toNat? with
+            | some length => .ok (some length)
+            | none =>
+                .error (.userError
+                  s!"the response declares an invalid Content-Length: {reprStr text}")
+    return { hasTransferEncoding := hasTransferEncoding
+             declaredLength := declaredLength
+             connectionClose := connectionClose
+             headers := kept }
 
 /-- The handler's declared `Content-Length`, or a loud failure for more than one field or a value
 that is not a decimal count. -/
-private def declaredContentLength? (headers : Array Http.Header) :
+private def ResponseHeadScan.requireDeclaredLength (scan : ResponseHeadScan) :
     LeanIn.Task.EAsync IO.Error (Option Nat) :=
-  match declaredContentLengthValue headers with
+  match scan.declaredLength with
   | .ok value => pure value
   | .error error => throw error
+
+/-- Whether the route may reuse this connection after the current exchange. Persistence here is
+HTTP/1.1 on both sides: an HTTP/1.0 request, or a handler response that names any version other
+than HTTP/1.1, ends the connection, and either side may ask to close. -/
+private def reusableConnection (requestScan : RequestHeadScan)
+    (responseVersion : Version) (responseScan : ResponseHeadScan) : Bool :=
+  requestScan.version == Version.http11
+    && responseVersion == Version.http11
+    && !requestScan.clientRequestsClose
+    && !responseScan.connectionClose
 
 /-- Refuse a handler-returned informational status before the route writes any response byte. -/
 private def refuseInformational (status : Http.Status) :
@@ -528,69 +617,73 @@ shared H1 encoder and the route writes the connection field itself: a response t
 connection reusable carries none, and one that ends it carries exactly `Connection: close`.
 Returns whether the connection remains reusable after the response. -/
 private def writeResponseBuffered (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
-    (method : Http.Method) (persist : Bool) (response : Http.Server.Response) :
-    LeanIn.Task.EAsync IO.Error Bool := do
+    (method : Http.Method) (reuseRequest? : Option RequestHeadScan)
+    (response : Http.Server.Response) : LeanIn.Task.EAsync IO.Error Bool := do
   refuseInformational response.status
-  if hasHeader response.headers "transfer-encoding" then
+  let responseScan := scanResponseHeaders response.headers
+  if responseScan.hasTransferEncoding then
     throw (.userError
       "the response carries Transfer-Encoding, which this route does not write")
+  let persist :=
+    match reuseRequest? with
+    | none => false
+    | some requestScan => reusableConnection requestScan response.version responseScan
   if response.status.code == 204 then do
-    let declared ← declaredContentLength? response.headers
+    let declared ← responseScan.requireDeclaredLength
     match declared with
     | some length =>
         throw (.userError
           s!"a 204 response must not declare Content-Length {length}; it carries no content")
     | none => pure ()
-    let mut headers := response.headers
-    headers := headers.filter fun header => !header.nameEq "connection"
+    let mut headers := responseScan.headers
     if !persist then
       headers := headers.push (← makeHeader "Connection" "close")
     match Http.H1.encodeResponseHead response.status headers response.version "" with
     | .error error =>
         throw (.userError s!"cannot encode the response head: {reprStr error}")
     | .ok head =>
-        LeanIn.Runtime.Conn.send conn hooks head
+        LeanIn.Runtime.Conn.sendAll conn hooks #[head]
         pure persist
   else if statusForbidsContent response.status then do
-    let declared ← declaredContentLength? response.headers
+    let declared ← responseScan.requireDeclaredLength
     checkNoContentLength? declared
-    let mut headers := response.headers
+    let mut headers := responseScan.headers
     match noContentFramingHeader declared with
     | some (name, value) => headers := headers.push (← makeHeader name value)
     | none => pure ()
-    headers := headers.filter fun header => !header.nameEq "connection"
     if !persist then
       headers := headers.push (← makeHeader "Connection" "close")
     match Http.H1.encodeResponseHead response.status headers response.version "" with
     | .error error =>
         throw (.userError s!"cannot encode the response head: {reprStr error}")
     | .ok head =>
-        LeanIn.Runtime.Conn.send conn hooks head
+        LeanIn.Runtime.Conn.sendAll conn hooks #[head]
         pure persist
   else do
-    let declared ← declaredContentLength? response.headers
+    let declared ← responseScan.requireDeclaredLength
     let body ← match response.body with
       | none => pure ByteArray.empty
-      | some source => drainBodySource source
+      | some source => readBodySource source
     match declared with
     | some length =>
         if length != body.size then
           throw (.userError
             s!"the response declares Content-Length {length}, but its body supplies {body.size} bytes")
     | none => pure ()
-    let mut headers := response.headers
+    let mut headers := responseScan.headers
     if declared.isNone then
       headers := headers.push (← makeHeader "Content-Length" (toString body.size))
-    headers := headers.filter fun header => !header.nameEq "connection"
     if !persist then
       headers := headers.push (← makeHeader "Connection" "close")
     match Http.H1.encodeResponseHead response.status headers response.version "" with
     | .error error =>
         throw (.userError s!"cannot encode the response head: {reprStr error}")
     | .ok head =>
-        LeanIn.Runtime.Conn.send conn hooks head
-        if method != .head && !response.status.isNoBody && body.size > 0 then
-          LeanIn.Runtime.Conn.send conn hooks body
+        let chunks :=
+          if body.size > 0 && method != .head && !response.status.isNoBody then
+            #[head, body]
+          else #[head]
+        LeanIn.Runtime.Conn.sendAll conn hooks chunks
         pure persist
 
 /-! ## The response body framing
@@ -684,35 +777,48 @@ private partial def handleConnectionBuffered {cap : Nat} (context : ServerContex
   match ← readHead? conn hooks requestLimits pending with
   | .endOfConnection => pure ()
   | .limit => do
-      let _ ← writeResponseBuffered conn hooks .get false headLimitRefusal
+      let _ ← writeResponseBuffered conn hooks .get none headLimitRefusal
       pure ()
   | .ok head afterHead => do
-      match framingRefusal? head with
+      let requestScan := requestHeadScan head
+      match requestScan.refusal? with
       | some status => do
-          let _ ← writeResponseBuffered conn hooks head.method false
+          let _ ← writeResponseBuffered conn hooks head.method none
             (refusalResponse head status)
           pure ()
       | none => do
-          if fixedBodyOverLimit requestLimits head then do
+          if requestScan.fixedBodyOverLimit requestLimits then do
             -- A declared fixed length beyond the body cap is refused with 413 and a close
             -- before the body is read and before the handler runs.
-            let _ ← writeResponseBuffered conn hooks head.method false
+            let _ ← writeResponseBuffered conn hooks head.method none
               (refusalResponse head { code := 413 })
             pure ()
+          else if requestScan.bodyless then do
+            let reader := emptyBodyReader
+            let response ← handler context { head := head, body := reader }
+            let reusable ←
+              writeResponseBuffered conn hooks head.method (some requestScan) response
+            if reusable then
+              handleConnectionBuffered context hooks handler requestLimits conn afterHead
+            else pure ()
           else do
-            match ← readBody conn hooks requestLimits head afterHead with
+            let decoder ←
+              match requestScan.decoder? with
+              | .ok state => pure state
+              | .error error =>
+                  throw (.userError s!"request body framing refused: {reprStr error}")
+            match ← readBody conn hooks requestLimits decoder afterHead with
             | .trailerLimit => do
                 -- A chunked trailer section over the configured field cap is refused with 431
                 -- and a close before the body is dispatched to the handler.
-                let _ ← writeResponseBuffered conn hooks head.method false
+                let _ ← writeResponseBuffered conn hooks head.method none
                   (refusalResponse head { code := 431 })
                 pure ()
             | .ok body rest => do
                 let reader ← readerOver body
                 let response ← handler context { head := head, body := reader }
                 let reusable ←
-                  writeResponseBuffered conn hooks head.method
-                    (reusableConnection head response) response
+                  writeResponseBuffered conn hooks head.method (some requestScan) response
                 if reusable then
                   handleConnectionBuffered context hooks handler requestLimits conn rest
                 else pure ()
@@ -1206,16 +1312,18 @@ The status, framing, connection-field and length policies are the buffered write
 difference is the transport: the head and pieces are the connection's owner-lane sends, and every
 source pull is the route's blocking-pool work. -/
 private def writeResponsePinned (pc : LeanIn.Runtime.PinnedConn)
-    (pool : LeanIn.Runtime.BlockingPool) (method : Http.Method) (persist : Bool)
-    (response : Http.Server.Response) : LeanIn.Runtime.Pinned Bool := do
+    (pool : LeanIn.Runtime.BlockingPool) (method : Http.Method)
+    (reuseRequest? : Option RequestHeadScan) (response : Http.Server.Response) :
+    LeanIn.Runtime.Pinned Bool := do
   if response.status.isInformational then
     throw (.userError
       s!"the response status {response.status.code} is informational; this route writes one final response")
-  if hasHeader response.headers "transfer-encoding" then
+  let responseScan := scanResponseHeaders response.headers
+  if responseScan.hasTransferEncoding then
     throw (.userError
       "the response carries Transfer-Encoding, which this route does not write")
   let declared ←
-    match declaredContentLengthValue response.headers with
+    match responseScan.declaredLength with
     | .ok value => pure value
     | .error error => throw error
   let (framing, framingHeader?) ←
@@ -1251,11 +1359,15 @@ private def writeResponsePinned (pc : LeanIn.Runtime.PinnedConn)
                   "the response declares Content-Length, but its body source does not know its length")
       | none => pure ()
       pure (chooseFraming headOnly forbidsContentLength declared response)
+  let persist :=
+    match reuseRequest? with
+    | none => false
+    | some requestScan => reusableConnection requestScan response.version responseScan
   let keepAlive :=
     match framing with
     | .closeDelimited => false
     | _ => persist
-  let mut headers := response.headers
+  let mut headers := responseScan.headers
   match framingHeader? with
   | some (name, value) =>
       let header ←
@@ -1267,7 +1379,6 @@ private def writeResponsePinned (pc : LeanIn.Runtime.PinnedConn)
   -- The connection's semantics are the route's, not the handler's: every handler-supplied
   -- Connection field is removed, and a connection that ends carries exactly one `Connection:
   -- close`. A response that leaves the connection reusable carries no Connection field at all.
-  headers := headers.filter fun header => !header.nameEq "connection"
   if !keepAlive then do
     let closeHeader ←
       match makeHeaderValue "Connection" "close" with
@@ -1307,7 +1418,7 @@ Returns the next request's already-read bytes when the connection stays in HTTP 
 private def finishResponsePinned (pc : LeanIn.Runtime.PinnedConn)
     (pool : LeanIn.Runtime.BlockingPool) (_clock : LeanIn.Runtime.Clock)
     (_controls : LeanIn.Runtime.PinnedRecvControls)
-    (head : Http.H1.RequestHead) (_afterHead : ByteArray)
+    (head : Http.H1.RequestHead) (requestScan : RequestHeadScan) (_afterHead : ByteArray)
     (cursor : PinnedBodyCursor) (response : Http.Server.Response) :
     LeanIn.Runtime.Pinned (Option ByteArray) := do
   -- The body must complete before the response's connection field is decided: a response that
@@ -1327,11 +1438,10 @@ private def finishResponsePinned (pc : LeanIn.Runtime.PinnedConn)
     match rest? with
     | some rest => do
         let reusable ←
-          writeResponsePinned pc pool head.method
-            (reusableConnection head response) response
+          writeResponsePinned pc pool head.method (some requestScan) response
         if reusable then pure (some rest) else pure none
     | none => do
-        let _ ← writeResponsePinned pc pool head.method false response
+        let _ ← writeResponsePinned pc pool head.method none response
         pure none
 
 /-- Run one valid handover on the pinned connection: validate the request's framing and the
@@ -1343,18 +1453,14 @@ private def handOverPinned {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
     (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls)
     (onRefusal : HandoverRefusal → IO Unit)
-    (head : Http.H1.RequestHead)
+    (framing : Http.Wire.RequestFraming)
     (afterHead : ByteArray) (handover : PinnedHandover (UpgradeChannel cap)) :
     LeanIn.Runtime.Pinned Unit := do
-  match Http.H1.requestBodyFraming head with
-  | .error error =>
-      throw (.userError s!"request body framing refused: {reprStr error}")
-  | .ok framing =>
-      match handoverRefusal? framing handover.response with
-      | some refusal => pinnedBlocking pc pool (onRefusal refusal)
-      | none => do
-          writeHandoverHead pc handover.response
-          handover.continuation afterHead (UpgradeChannel.ofConn pc clock controls)
+  match handoverRefusal? framing handover.response with
+  | some refusal => pinnedBlocking pc pool (onRefusal refusal)
+  | none => do
+      writeHandoverHead pc handover.response
+      handover.continuation afterHead (UpgradeChannel.ofConn pc clock controls)
 
 /-- Finish one result of a pinned upgrade handler: an ordinary response follows the ordinary
 response policy, while a handover writes its head and runs its pinned continuation. A connection a
@@ -1363,15 +1469,20 @@ private def finishUpgradePinned {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
     (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls)
     (onRefusal : HandoverRefusal → IO Unit)
-    (head : Http.H1.RequestHead) (afterHead : ByteArray) (cursor : PinnedBodyCursor)
+    (head : Http.H1.RequestHead) (requestScan : RequestHeadScan)
+    (afterHead : ByteArray) (cursor : PinnedBodyCursor)
     (result : PinnedHandlerResult (UpgradeChannel cap)) :
     LeanIn.Runtime.Pinned (Option ByteArray) :=
   match result with
   | .response response =>
-      finishResponsePinned pc pool clock controls head afterHead cursor response
-  | .handover handover => do
-      handOverPinned pc pool clock controls onRefusal head afterHead handover
-      pure none
+      finishResponsePinned pc pool clock controls head requestScan afterHead cursor response
+  | .handover handover =>
+      match requestScan.framing with
+      | .error error =>
+          throw (.userError s!"request body framing refused: {reprStr error}")
+      | .ok framing => do
+          handOverPinned pc pool clock controls onRefusal framing afterHead handover
+          pure none
 
 /-- Serve one accepted connection on a pinned route: read one request head, hand the route's
 `handle` a live body cursor on the connection's owner lane, and let `finish` write the result.
@@ -1384,7 +1495,7 @@ private partial def handleConnectionPinned {Result : Type}
     (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls)
     (handle : Http.H1.RequestHead → PinnedBodyCursor → LeanIn.Runtime.Pinned Result)
-    (finish : Http.H1.RequestHead → ByteArray → PinnedBodyCursor → Result →
+    (finish : Http.H1.RequestHead → RequestHeadScan → ByteArray → PinnedBodyCursor → Result →
       LeanIn.Runtime.Pinned (Option ByteArray))
     (requestLimits : RequestLimits)
     (pc : LeanIn.Runtime.PinnedConn) (pending : ByteArray) :
@@ -1392,24 +1503,25 @@ private partial def handleConnectionPinned {Result : Type}
   match ← readHeadPinned pc clock controls requestLimits pending with
   | .endOfConnection => pure ()
   | .limit => do
-      let _ ← writeResponsePinned pc pool .get false headLimitRefusal
+      let _ ← writeResponsePinned pc pool .get none headLimitRefusal
       pure ()
   | .ok head afterHead => do
-      match framingRefusal? head with
+      let requestScan := requestHeadScan head
+      match requestScan.refusal? with
       | some status => do
-          let _ ← writeResponsePinned pc pool head.method false
+          let _ ← writeResponsePinned pc pool head.method none
             (refusalResponse head status)
           pure ()
       | none => do
-          if fixedBodyOverLimit requestLimits head then do
+          if requestScan.fixedBodyOverLimit requestLimits then do
             -- A declared fixed length beyond the body cap is refused with 413 and a close
             -- before the body is read and before the handler runs.
-            let _ ← writeResponsePinned pc pool head.method false
+            let _ ← writeResponsePinned pc pool head.method none
               (refusalResponse head { code := 413 })
             pure ()
           else do
             let decoder ←
-              match Http.H1.requestBodyDecoder head with
+              match requestScan.decoder? with
               | .ok state => pure state
               | .error error =>
                   throw (.userError s!"request body framing refused: {reprStr error}")
@@ -1417,7 +1529,7 @@ private partial def handleConnectionPinned {Result : Type}
               (PinnedBodyCursor.new pc clock controls requestLimits.wire requestLimits.maxBodyBytes
                 decoder afterHead)
             let result ← handle head cursor
-            match ← finish head afterHead cursor result with
+            match ← finish head requestScan afterHead cursor result with
             | some rest =>
                 handleConnectionPinned pool clock controls handle finish requestLimits pc rest
             | none => pure ()
@@ -2642,26 +2754,27 @@ private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
         pinnedLiftIO pc (route.counts.recordOutcome .refused)
         pure ()
       else do
-        let _ ← writeResponsePinned pc route.pool .get false headLimitRefusal
+        let _ ← writeResponsePinned pc route.pool .get none headLimitRefusal
         pure ()
   | .ok head afterHead => do
       if ← pinnedLiftIO pc route.coordinator.isStopped then
         pinnedLiftIO pc (route.counts.recordOutcome .refused)
         pure ()
       else do
-        match framingRefusal? head with
+        let requestScan := requestHeadScan head
+        match requestScan.refusal? with
         | some status => do
-            let _ ← writeResponsePinned pc route.pool head.method false
+            let _ ← writeResponsePinned pc route.pool head.method none
               (refusalResponse head status)
             pure ()
         | none => do
-            if fixedBodyOverLimit route.requestLimits head then do
-              let _ ← writeResponsePinned pc route.pool head.method false
+            if requestScan.fixedBodyOverLimit route.requestLimits then do
+              let _ ← writeResponsePinned pc route.pool head.method none
                 (refusalResponse head { code := 413 })
               pure ()
             else do
               let decoder ←
-                match Http.H1.requestBodyDecoder head with
+                match requestScan.decoder? with
                 | .ok state => pure state
                 | .error error =>
                     throw (.userError s!"request body framing refused: {reprStr error}")
@@ -2679,10 +2792,10 @@ private partial def handleDispatchedConnection {cap : Nat} {Context : Type}
                         match pendingResponse with
                         | .inline cursor response =>
                             finishResponsePinned pc route.pool route.clock route.recvControls
-                              head afterHead cursor response
+                              head requestScan afterHead cursor response
                         | .mailbox rest response => do
                             let reusable ← writeResponsePinned pc route.pool head.method
-                              (reusableConnection head response) response
+                              (some requestScan) response
                             pure (if reusable then some rest else none)
                       pure (.ok rest?)
                     catch error => pure (.error error)
