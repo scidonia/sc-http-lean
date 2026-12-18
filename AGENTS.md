@@ -1380,7 +1380,7 @@ and outbound mailbox revert (LeanIn v0.22.1)**.
 The adapter and server packages pin their native dependencies. The suite and bench require them by
 path, so their manifests inherit the adapters' resolved pins; the nested
 `http-server-leanin/check/contracts` package carries its own LeanIn requirement at the same
-`v0.22.1` tag.
+`v0.23.0` tag.
 
 - `sc_tls` is pinned to the `v0.7.0` release tag (`bc21224`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -1411,13 +1411,13 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
 
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.22.1`
-  release tag (`cc6a4c3987580e1473dd51e3fe70974e92933d1b`). It carries `cancelled` in
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.23.0`
+  release tag (`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`). It carries `cancelled` in
   `LeanIn.Net.Error`, reported distinctly from `deadline` (`v0.15.0` re-typed the
   `ConnectedStream` error channel from `IO.Error` to `Net.Error`); the carrier failure mapping
   keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.22.1` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.23.0` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -1576,6 +1576,32 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   leanin's CMS2 check. No source adoption of #223/#224/#225 at keep-list sites or of the
   LaneHandoff common core (#214/#215) is made in this pin update; those remain follow-up scope,
   and the `v0.22.1` tag with the #229 fix satisfies the LaneHandoff prerequisite.
+
+  LeanIn `v0.23.0` is the release at commit
+  `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` (`docs/releases/0.23.0.md`), which adds the
+  machine-awaitable pinned send surface and pins the remaining M4 machine-effects scope
+  (#185 S0). `PinnedConn.sendAsync (pc : PinnedConn) (data : ByteArray) :
+  Task.EAsync LeanIn.Net.Error Unit` and `PinnedConn.sendAllAsync (pc : PinnedConn)
+  (chunks : Array ByteArray) : Task.EAsync LeanIn.Net.Error Unit` are machine-ops through
+  `Machine.awaitOp`/`Task.Async.await` and lower through `(PinnedConn.route c).awaitOp` with no
+  compiler or classifier change; the existing `PinnedConn.send`/`sendAll` signatures and
+  behavior remain unchanged. Success is `.ok ()` only for a full write in order; an empty
+  `ByteArray` or empty chunks array is an explicit `.ok ()` no-op after the owner-lane check,
+  without a socket submission or stop registration. The typed `LeanIn.Net.Error` channel covers
+  `closed` (owner-stop settlement), `cancelled` (operation-context cancellation), and `io`
+  (raw write/loop failure, refused submission, absent/foreign-lane refusal); an explicit
+  live-owner `PinnedConn.close` leaves a later send to submit against the closed handle and
+  report `.io detail`, and no `deadline` or `busy` is produced. One call is one write submission
+  in program order, with no hidden coalescing, reordering, retry or resend; cleanup withdraws
+  the Lean write registration once, late completions are inert, and a native accepted write
+  cannot be recalled. The #185 S0 scope pins the remaining M4 socket-ownership scope as an
+  ownership-and-outcome contract over existing machine-operable socket paths, not a new
+  compiler form, public effect verb, resource-lifetime type or awaitability row: compiled
+  machines keep the existing machine-direct raw leaves and typed op-route operations, pinned
+  operations validate owner lane and executor before socket work, close and shutdown stay
+  explicit, short writes preserve the accepted prefix and remaining suffix without hidden
+  retry or coalescing, and no socket refinement proof is claimed. The owner-origin commit fast
+  path (#232 S2) remains deferred.
 
 ### LeanIn 0.10 follow-ups
 
