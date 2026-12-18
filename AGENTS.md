@@ -274,12 +274,13 @@ zero.
   `PinnedConn` owns the protocol on its owner lane: one long-lived compiled machine per connection
   runs the handshake and frame/event loop through the connection route's `route.run`, launched
   once in `serveConnection`. A compiled reader child spawned on that lane awaits
-  `PinnedConn.recvWith?` and forwards octets into the connection's event channel, and a persistent
-  owner-lane `Pinned` writer child owns the socket write side over a bounded FIFO channel with
-  coalesced `sendAll` batches and awaited completion cells because `PinnedConn.send`/`sendAll`
-  are `Pinned`-monad only. It answers the 24-octet client connection preface and initial SETTINGS
-  with the server's SETTINGS and the SETTINGS acknowledgement, reads frames in wire order through
-  the pure `Http.H2.Server` core, and writes every frame the core emits (only the owner writes).
+  `PinnedConn.recvWith?` and forwards octets into the connection's event channel, and the
+  compiled connection machine awaits each coalesced write batch through `PinnedConn.sendAsync`
+  (one chunk) or `PinnedConn.sendAllAsync` (several chunks) on the owner lane's machine-await, so
+  only the owner writes and every frame keeps its wire order. It answers the 24-octet client
+  connection preface and initial SETTINGS with the server's SETTINGS and the SETTINGS
+  acknowledgement, reads frames in wire order through the pure `Http.H2.Server` core, and submits
+  every frame the core emits through those awaited batches (only the owner writes).
   `H2Options.readControls` shares the `PinnedReadControls` surface and its default empty value
   preserves the existing read behavior.
   `H2Options.dispatch` selects how each request stream's handler computation runs. Under the
@@ -1488,12 +1489,13 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   package's HTTP/2 route now runs one long-lived compiled connection machine per connection
   (handshake and frame/event loop in one machine, launched once through the connection route's
   `route.run` from the single `runPinnedMachine` site in `serveConnection`, with compiled
-  event-loop children called recursively and the reader spawned as a compiled child) plus a
-  persistent owner-lane `Pinned` writer child over a bounded FIFO channel with coalesced
-  `sendAll` batches and awaited completion cells, because `PinnedConn.send`/`sendAll` are
-  `Pinned`-monad only; the per-event route-event awaits and the interim CPS retention comment and
-  its flip condition are retired. The compiled-machine/finalizer work (#205) is now adopted for
-  response-delivery, per-stream worker, server-shell, Exchange watcher and Exchange send shells:
+  event-loop children called recursively and the reader spawned as a compiled child), and awaits
+  each coalesced write batch from that compiled machine through `PinnedConn.sendAsync` (one
+  chunk) or `PinnedConn.sendAllAsync` (several chunks) on the owner lane's machine-await, so no
+  owner-lane writer child or write channel remains; the per-event route-event awaits and the
+  interim CPS retention comment and its flip condition are retired. The compiled-machine/finalizer
+  work (#205) is now adopted for response-delivery, per-stream worker, server-shell, Exchange
+  watcher and Exchange send shells:
   `pumpBody` and `deliverResponse` run as compiled machines whose blocking-pool awaits go through
   `LeanIn.Async.awaitOp` on the route's shared push; `streamWorker` is a compiled machine
   launched through `spawnShared` with the ordinary join/withdrawal task handle; `serveShared`
@@ -1505,14 +1507,15 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   remaining retained sites name their real remaining prerequisites: H2 `readerLoopMachine` runs
   as a compiled pinned-body child spawned from the connection's long-lived compiled machine
   through the connection route's owner-lane machine-await using `PinnedConn.recvWith?` with the
-  route's clock and per-call controls, feeding the event channel, while `serveConnection`'s
-  `Pinned.spawn` starts only the persistent owner-lane writer child, whose `Pinned` form remains
-  because `PinnedConn.send`/`sendAll` are `Pinned`-monad only; Exchange `settleAsData` keeps its
-  item guard because raw IO step throws remain outside compiled finalizers and caller-supplied
-  resolver children can throw, so its prerequisite is a compiled item-guard/finalizer covering
-  raw step throws or a changed caller-child contract; and `spawnSendStep`'s raw `pool.submit`
-  throw remains outside the finalizer guarantee, an unreachable path after pool shutdown on the
-  public entries. The `v0.21.0` `ConnectedStream.recv?` field is advertised by
+  route's clock and per-call controls, feeding the event channel, and `serveConnection` starts no
+  writer child (`Pinned.spawn` no longer starts any writer child at `serveH2`, because the
+  compiled connection machine awaits `PinnedConn.sendAsync`/`sendAllAsync` directly); Exchange
+  `settleAsData` keeps its item guard because raw IO step throws remain outside compiled
+  finalizers and caller-supplied resolver children can throw, so its prerequisite is a compiled
+  item-guard/finalizer covering raw step throws or a changed caller-child contract; and
+  `spawnSendStep`'s raw `pool.submit` throw remains outside the finalizer guarantee, an
+  unreachable path after pool shutdown on the public entries. The `v0.21.0`
+  `ConnectedStream.recv?` field is advertised by
   `packages/websocket-leanin`'s `Socket.stream`
   over `Socket.readWith?`, carrying each receive's stop token and relative deadline through
   `ReceiveControls` — outer `none` for a caller stop, `some none` for end of stream,
@@ -1520,7 +1523,8 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   `check/SocketStreamRecvContract.lean`. `PinnedConn.recvWith?` itself (#209) is now adopted at
   the remaining pinned-conn read sites: H2 `readerLoopMachine` via the owner-route machine-await,
   spawned as a compiled child of the connection's long-lived compiled machine (`Pinned.spawn`
-  starts only the persistent owner-lane writer child), the server pinned route read sites
+  starts no writer child at `serveH2`; the compiled connection machine awaits writes through
+  `PinnedConn.sendAsync`/`sendAllAsync`), the server pinned route read sites
   (`readHeadPinned`, `PinnedBodyCursor.next`) and
   `UpgradeChannel` (`recv` through `recvWith?`; additive `UpgradeChannel.recvWith?` with the typed
   receive outcome), with the additive route `PinnedReadControls` (`clock?`, `stop?`,
