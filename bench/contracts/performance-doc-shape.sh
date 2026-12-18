@@ -12,10 +12,13 @@
 # symmetry citation, the reference-instance cadence, the hyper runtime-model
 # gap framing, the workstation-baseline caveat, the carrier-snapshot
 # Construction corroboration and cadence), carries the paired workstation
-# section heading and its construction facts, names the real reproduction
-# commands including both paired commands, keeps the historical cross-run note
-# with its old figures and commits, contains no superseded busy-spin figures,
-# no process vocabulary, and no cross-run two-column h2-serve-4 headline row.
+# section heading and its construction facts, the W14 machine-line attribution
+# section heading with its section-scoped construction, attribution,
+# measurement, residual, and limits facts, names the real reproduction
+# commands including both paired commands and the three-arm paired command,
+# keeps the historical cross-run note with its old figures and commits,
+# contains no superseded busy-spin figures, no process vocabulary, and no
+# cross-run two-column h2-serve-4 headline row.
 # Run from the repository root.
 set -u
 
@@ -100,7 +103,7 @@ if [ "$fail" -eq 0 ]; then
   printf 'PASS facts: required construction facts present\n'
 fi
 
-paired_section="$(sed -n '/^## Paired workstation run: h2-serve-4 (LeanIn v0\.20\.0 vs v0\.21\.0)$/,/^## Reproducing$/{/^## Reproducing$/d;p}' "$doc")"
+paired_section="$(awk '/^## Paired workstation run: h2-serve-4 \(LeanIn v0\.20\.0 vs v0\.21\.0\)$/ {on=1; next} on && /^## / {exit} on' "$doc")"
 require_paired_fact() {
   if ! printf '%s\n' "$paired_section" | grep -qF -- "$2"; then
     printf 'FAIL paired-facts: missing %s\n' "$1" >&2
@@ -285,6 +288,156 @@ require_reproducing_h1_command h1-decomp-run 'lake exe bench-h1-decomp --port'
 require_reproducing_h1_command h1-contract 'bench/contracts/h1-decomp-shape.sh'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS reproducing-h1: h1 peer, instrument, and contract named\n'
+fi
+
+require_heading w14 '## Paired workstation run: h2-serve-4 machine-line attribution and fix measurement'
+require_heading w14-factorial '### 2x2 factorial attribution'
+require_heading w14-fix '### Same-session three-arm fix measurement'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS headings-w14: w14 heading and subsections present\n'
+fi
+
+w14_section="$(awk '/^## Paired workstation run: h2-serve-4 machine-line attribution and fix measurement$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+require_w14_fact() {
+  if ! printf '%s\n' "$w14_section" | grep -qF -- "$2"; then
+    printf 'FAIL w14-facts: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_w14_fact w14-caveat 'workstation development-loop run, carrying the caveat'
+require_w14_fact w14-canonical-unchanged 'historical, paired `v0.20.0`/`v0.21.0` and HTTP/1.1'
+require_w14_fact w14-sections-unchanged 'serving-cost decomposition sections above are unchanged.'
+require_w14_fact w14-factorial-not-rederived 'sourced from the earlier factorial records and is not'
+require_w14_fact w14-factorial-not-rederived-here 're-derived here.'
+require_w14_fact w14-arm-a 'A `397cca4`'
+require_w14_fact w14-arm-a-leanin-pin 'b9ec88b8493b9e88fd1b176dc33f65e44a869aac'
+require_w14_fact w14-arm-b 'B `b09aa43`'
+require_w14_fact w14-arm-c 'C `a90b7cb`'
+require_w14_fact w14-arm-cd-leanin-pin '65072940b3526cebdc3ae7163676362059f760ce'
+require_w14_fact w14-arm-d 'D `028bf27`'
+require_w14_fact w14-arm-c-only-pin 'only pin files differ from B.'
+require_w14_fact w14-arm-d-only-h2 'only `H2.lean` differs from'
+require_w14_fact w14-c-vs-d-result 'D slower in 9/9 rounds across three sessions; median drop ~35% / ~23% / ~26%'
+require_w14_fact w14-pin-bump-pair 'pin bump `v0.20.0` -> `v0.21.0` at identical source, retention both'
+require_w14_fact w14-pin-bump-no-drop 'pin bump shows no throughput drop'
+require_w14_fact w14-ownerpush-not-implicated 'ownerPush route is not'
+require_w14_fact w14-leanin-231-closed '`leanin#231` was closed as not-LeanIn'
+require_w14_fact w14-causal-flip 'the machine-line flip of `recvEvent`/`sendEventPinned` is the causal factor.'
+require_w14_fact w14-caveat-host-not-idle 'Factorial caveats: the host was not idle'
+require_w14_fact w14-caveat-no-v020-flip 'no `v0.20.0`+flip arm exists'
+require_w14_fact w14-caveat-timeouts 'two intermittent 120s `h2load` timeouts occurred'
+require_w14_fact w14-caveat-no-rederivation 'No re-derivation is claimed.'
+require_w14_fact w14-fix-timestamp '2026-12-18T00:10:43Z'
+require_w14_fact w14-fix-arm-a-commit 'Arm A is commit `a90b7cb`'
+require_w14_fact w14-fix-arm-b-commit 'arm B is commit `028bf27`'
+require_w14_fact w14-fix-arm-c-commit '4452bc993ea9e28e735420d2730e02fe8196d49d'
+require_w14_fact w14-fix-shared-leanin 'All three pin LeanIn'
+require_w14_fact w14-fix-shared-sctls 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_w14_fact w14-fix-warmup 'one discard 1000-request warmup'
+require_w14_fact w14-fix-rounds 'then 10 measured rounds'
+require_w14_fact w14-fix-rotation 'arm order rotated per round'
+require_w14_fact w14-fix-rotation-abc 'round 1 A B'
+require_w14_fact w14-fix-rotation-bca-cab 'C, round 2 B C A, round 3 C A B, repeating).'
+require_w14_fact w14-fix-h2load 'h2load -n 4000 -p h2c -m 8 -c 4'
+require_w14_fact w14-fix-workers 'bench-serving --mode h2-serve --workers 4'
+require_w14_fact w14-fix-all-30-clean 'All 30 measured runs completed 4000 succeeded of'
+require_w14_fact w14-fix-clean-fields '4000 with 0 failed, 0 errored and 0 timeout, and server exit 0.'
+require_w14_fact w14-headline-median 'Headline: median req/s across the 10 rounds (midpoint of the two central values) with min–max.'
+require_w14_fact w14-headline-arm-a 'Arm A retention median req/s (min–max)'
+require_w14_fact w14-headline-arm-b 'Arm B flip median req/s (min–max)'
+require_w14_fact w14-headline-arm-c 'Arm C fix median req/s (min–max)'
+require_w14_fact w14-headline-raw-note 'Rounds are shown raw below and never averaged.'
+require_w14_fact w14-raw-header '| Round | Arm | req/s | p50 | p99 | Load before | Load after |'
+require_w14_fact w14-observed-9-of-10 'fix arm C beat the pre-fix flip arm B in 9 of the 10'
+require_w14_fact w14-observed-36-percent 'alternating rounds, with a median gain of ~36% over the flip'
+require_w14_fact w14-observed-5-percent 'C trails the median by ~5%'
+require_w14_fact w14-no-causal 'No causal attribution beyond these paired numbers is claimed.'
+require_w14_fact w14-residual-heading '**Residual and upstream ask:**'
+require_w14_fact w14-residual-route-awaitop '`route.awaitOp` stop-registration and'
+require_w14_fact w14-residual-owner-lane 'owner-lane commit per machine await'
+require_w14_fact w14-residual-pinned-only-send 'Pinned-only send constraint'
+require_w14_fact w14-residual-writer-bridge 'persistent `Pinned` writer bridge costs one'
+require_w14_fact w14-residual-channel-join '`Channel` offer/`Join` completion crossing'
+require_w14_fact w14-residual-posted-123 'posted on #123 and reported upstream to the LeanIn'
+require_w14_fact w14-residual-upstream-ask 'with the upstream ask: a machine-awaitable pinned send alongside `recvWith?` and/or'
+require_w14_fact w14-residual-lower-cost-await 'lower-cost pinned-body await.'
+require_w14_fact w14-multicarrier-heading '**Multi-carrier reproduction:**'
+require_w14_fact w14-multicarrier-workers '`workers=1`, `workers=2`, `workers=4` and'
+require_w14_fact w14-multicarrier-workers-warmup '`workers=8` ran 10 consecutive fresh server processes with FIFO-held stdin under'
+require_w14_fact w14-multicarrier-h2load '`timeout --kill-after=1s 10s h2load -n 200 -p h2c -m 8 -c 4`'
+require_w14_fact w14-multicarrier-40-clean 'all 40/40 runs were clean'
+require_w14_fact w14-multicarrier-40-fields 'succeeded, 0 failed, 0 errored, 0 timeout, server exit 0).'
+require_w14_fact w14-multicarrier-workers4-bar 'The `workers=4` set is 10 consecutive'
+require_w14_fact w14-multicarrier-workers4-bar-complete 'clean runs, covering the `>=10` consecutive clean runs bar'
+require_w14_fact w14-limits-heading '**Limits:** these are workstation development-loop numbers on a shared host with background'
+require_w14_fact w14-limits-no-pinning 'no CPU pinning and ambient noise'
+require_w14_fact w14-limits-rounds 'the paired session has 10 measured rounds per arm and each median is the midpoint of the two'
+require_w14_fact w14-limits-no-cross-run-causal 'no cross-run causal attribution beyond the paired numbers is claimed'
+require_w14_fact w14-limits-production-bytes 'the production bytes are fixed at'
+require_w14_fact w14-limits-later-docs 'later bench/docs changes do not alter `H2.lean`.'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS w14-facts: w14 section facts present\n'
+fi
+
+require_w14_doc_fact() {
+  if ! grep -qF -- "$2" "$doc"; then
+    printf 'FAIL w14-doc-facts: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_w14_doc_fact w14-construction-bullet '**Three-arm paired h2-serve-4 rows (req/s).**'
+require_w14_doc_fact w14-intro 'a same-session paired `h2-serve-4` machine-line attribution and fix measurement is'
+require_w14_doc_fact w14-intro-heading 'recorded under **Paired workstation run: h2-serve-4 machine-line attribution and fix'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS w14-doc-facts: construction bullet and intro mention present\n'
+fi
+
+two_arm_repro="$(awk '
+  /^## Reproducing$/ {inrep=1; next}
+  inrep && /^## / {exit}
+  inrep && /^- Paired `h2-serve-4` run/ {on=1}
+  on && /^- Three-arm paired/ {exit}
+  on {print}
+' "$doc")"
+require_two_arm_repro_fact() {
+  if ! printf '%s\n' "$two_arm_repro" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-paired: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_two_arm_repro_fact two-arm-driver 'bench/scripts/run-paired-h2-serve-4.sh'
+require_two_arm_repro_fact two-arm-rounds '--rounds 3 --nrequests 4000 --warmup 1000'
+require_two_arm_repro_fact two-arm-out '--out bench/results/paired-h2-serve-4'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS reproducing-paired-command: two-arm command preserved\n'
+fi
+
+three_arm_repro="$(awk '
+  /^## Reproducing$/ {inrep=1; next}
+  inrep && /^## / {exit}
+  inrep && /^- Three-arm paired `h2-serve-4` run/ {on=1}
+  on && /^- Serving matrix/ {exit}
+  on {print}
+' "$doc")"
+require_three_arm_repro_fact() {
+  if ! printf '%s\n' "$three_arm_repro" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-w14: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_three_arm_repro_fact three-arm-driver 'bench/scripts/run-paired-h2-serve-4.sh'
+require_three_arm_repro_fact three-arm-server-a '--server-a "$TREE_RETENTION/bench/.lake/build/bin/bench-serving"'
+require_three_arm_repro_fact three-arm-server-b '--server-b "$TREE_FLIP/bench/.lake/build/bin/bench-serving"'
+require_three_arm_repro_fact three-arm-server-c '--server-c "$TREE_FIX/bench/.lake/build/bin/bench-serving"'
+require_three_arm_repro_fact three-arm-git-head-c '--git-head-c 4452bc993ea9e28e735420d2730e02fe8196d49d'
+require_three_arm_repro_fact three-arm-leanin-c '--leanin-c 65072940b3526cebdc3ae7163676362059f760ce'
+require_three_arm_repro_fact three-arm-rounds '--rounds 10 --nrequests 4000 --warmup 1000'
+require_three_arm_repro_fact three-arm-out '--out bench/results/paired-h2-serve-4-w14'
+require_three_arm_repro_fact three-arm-tree-retention '$TREE_RETENTION'
+require_three_arm_repro_fact three-arm-tree-flip '$TREE_FLIP'
+require_three_arm_repro_fact three-arm-tree-fix '$TREE_FIX'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS reproducing-w14: three-arm invocation facts present\n'
 fi
 
 exit "$fail"

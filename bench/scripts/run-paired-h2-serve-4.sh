@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 # Paired h2-serve-4 driver: runs two bench-serving binaries in alternation on
-# the same host in one session, each fresh per run with --mode h2-serve
-# --workers 4 under h2load -p h2c -m 8 -c 4, discards one warmup pass per arm,
-# and prints keyed metadata plus one paired line per measured run with the host
-# load average before and after load. Raw h2load output is kept per
-# (round, arm) in the output directory.
+# the same host in one session (or three when the optional C arm flags are
+# supplied), each fresh per run with --mode h2-serve --workers 4 under h2load
+# -p h2c -m 8 -c 4, discards one warmup pass per arm, and prints keyed metadata
+# plus one paired line per measured run with the host load average before and
+# after load. Raw h2load output is kept per (round, arm) in the output
+# directory.
+#
+# Without --server-c, --git-head-c, and --leanin-c, rounds run A then B. When
+# all three C flags are supplied, warmup runs A, B, then C, and measured rounds
+# rotate A B C by one position each round (round 1 A B C, round 2 B C A, round
+# 3 C A B). All three C flags are required together.
 #
 # Run from the repository root through the dev shell:
 #   nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serve-4.sh
@@ -15,10 +21,14 @@ set -u
 
 server_a="bench/.lake/build/bin/bench-serving"
 server_b="bench/.lake/build/bin/bench-serving"
+server_c=""
 git_head_a=""
 git_head_b=""
+git_head_c=""
 leanin_a="unknown"
 leanin_b="unknown"
+leanin_c=""
+c_flags_supplied=0
 rounds=3
 nrequests=4000
 warmup=1000
@@ -40,7 +50,7 @@ server_out=""
 server_fd_open=0
 
 usage() {
-  printf 'usage: bash bench/scripts/run-paired-h2-serve-4.sh [--server-a PATH] [--server-b PATH] [--git-head-a REV] [--git-head-b REV] [--leanin-a REV] [--leanin-b REV] [--rounds N] [--nrequests N] [--warmup N] [--out DIR]\n' >&2
+  printf 'usage: bash bench/scripts/run-paired-h2-serve-4.sh [--server-a PATH] [--server-b PATH] [--server-c PATH] [--git-head-a REV] [--git-head-b REV] [--git-head-c REV] [--leanin-a REV] [--leanin-b REV] [--leanin-c REV] [--rounds N] [--nrequests N] [--warmup N] [--out DIR]\n' >&2
 }
 
 cleanup_current() {
@@ -94,6 +104,17 @@ while [ "$#" -gt 0 ]; do
     server_b="${1#--server-b=}"
     shift
     ;;
+  --server-c)
+    [ "$#" -ge 2 ] || fail "--server-c expects a path"
+    server_c="$2"
+    c_flags_supplied=1
+    shift 2
+    ;;
+  --server-c=*)
+    server_c="${1#--server-c=}"
+    c_flags_supplied=1
+    shift
+    ;;
   --git-head-a)
     [ "$#" -ge 2 ] || fail "--git-head-a expects a revision"
     git_head_a="$2"
@@ -112,6 +133,17 @@ while [ "$#" -gt 0 ]; do
     git_head_b="${1#--git-head-b=}"
     shift
     ;;
+  --git-head-c)
+    [ "$#" -ge 2 ] || fail "--git-head-c expects a revision"
+    git_head_c="$2"
+    c_flags_supplied=1
+    shift 2
+    ;;
+  --git-head-c=*)
+    git_head_c="${1#--git-head-c=}"
+    c_flags_supplied=1
+    shift
+    ;;
   --leanin-a)
     [ "$#" -ge 2 ] || fail "--leanin-a expects a revision"
     leanin_a="$2"
@@ -128,6 +160,17 @@ while [ "$#" -gt 0 ]; do
     ;;
   --leanin-b=*)
     leanin_b="${1#--leanin-b=}"
+    shift
+    ;;
+  --leanin-c)
+    [ "$#" -ge 2 ] || fail "--leanin-c expects a revision"
+    leanin_c="$2"
+    c_flags_supplied=1
+    shift 2
+    ;;
+  --leanin-c=*)
+    leanin_c="${1#--leanin-c=}"
+    c_flags_supplied=1
     shift
     ;;
   --rounds)
@@ -200,6 +243,14 @@ fi
 [ -n "$server_b" ] || fail "--server-b expects a non-empty path"
 [ -n "$leanin_a" ] || fail "--leanin-a expects a non-empty revision"
 [ -n "$leanin_b" ] || fail "--leanin-b expects a non-empty revision"
+if [ "$c_flags_supplied" -eq 1 ]; then
+  [ -n "$server_c" ] ||
+    fail "--server-c is required with the C arm (needs --server-c, --git-head-c, --leanin-c)"
+  [ -n "$git_head_c" ] ||
+    fail "--git-head-c is required with the C arm (needs --server-c, --git-head-c, --leanin-c)"
+  [ -n "$leanin_c" ] ||
+    fail "--leanin-c is required with the C arm (needs --server-c, --git-head-c, --leanin-c)"
+fi
 
 if ! [ -f bench/lakefile.lean ] || ! [ -f bench/ServeBench.lean ]; then
   fail "run from the repository root (bench/lakefile.lean not found under $PWD)"
@@ -220,6 +271,9 @@ nproc_value="$(nproc 2>/dev/null)" || fail "nproc failed"
 
 [ -x "$server_a" ] || fail "server A binary missing or not executable: $server_a"
 [ -x "$server_b" ] || fail "server B binary missing or not executable: $server_b"
+if [ "$c_flags_supplied" -eq 1 ]; then
+  [ -x "$server_c" ] || fail "server C binary missing or not executable: $server_c"
+fi
 
 if [ -z "$git_head_a" ]; then
   git_head_a="$(git rev-parse --short HEAD 2>/dev/null)" ||
@@ -247,10 +301,19 @@ printf 'paired-meta cpu_model=%s\n' "$cpu_model"
 printf 'paired-meta governor=%s\n' "$governor"
 printf 'paired-meta git_head_a=%s\n' "$git_head_a"
 printf 'paired-meta git_head_b=%s\n' "$git_head_b"
+if [ "$c_flags_supplied" -eq 1 ]; then
+  printf 'paired-meta git_head_c=%s\n' "$git_head_c"
+fi
 printf 'paired-meta leanin_a=%s\n' "$leanin_a"
 printf 'paired-meta leanin_b=%s\n' "$leanin_b"
+if [ "$c_flags_supplied" -eq 1 ]; then
+  printf 'paired-meta leanin_c=%s\n' "$leanin_c"
+fi
 printf 'paired-meta server_a=%s\n' "$server_a"
 printf 'paired-meta server_b=%s\n' "$server_b"
+if [ "$c_flags_supplied" -eq 1 ]; then
+  printf 'paired-meta server_c=%s\n' "$server_c"
+fi
 printf 'paired-meta mode=%s\n' "$mode"
 printf 'paired-meta workers=%s\n' "$workers"
 printf 'paired-meta requests=%s\n' "$nrequests"
@@ -377,8 +440,8 @@ loadavg_first() {
 }
 
 run_measurement() {
-  # $1 = round token, $2 = arm (A or B), $3 = request count, $4 = raw output
-  # path (empty to discard), $5 = emit paired line (1 or 0).
+  # $1 = round token, $2 = arm (A, B, or C), $3 = request count, $4 = raw
+  # output path (empty to discard), $5 = emit paired line (1 or 0).
   local round="$1" arm="$2" requests="$3" raw_out="$4" emit="$5"
   local label="round=$round arm=$arm"
   local binary capture port load_out rc parse_result detail
@@ -387,6 +450,7 @@ run_measurement() {
   case "$arm" in
   A) binary="$server_a" ;;
   B) binary="$server_b" ;;
+  C) binary="$server_c" ;;
   *) fail "$label: unknown arm $arm" ;;
   esac
 
@@ -469,7 +533,20 @@ run_measurement() {
 run_measurement warmup A "$warmup" "" 0
 run_measurement warmup B "$warmup" "" 0
 
-for ((round = 1; round <= rounds; round++)); do
-  run_measurement "$round" A "$nrequests" "$out_dir/A-r$round.txt" 1
-  run_measurement "$round" B "$nrequests" "$out_dir/B-r$round.txt" 1
-done
+if [ "$c_flags_supplied" -eq 1 ]; then
+  run_measurement warmup C "$warmup" "" 0
+  arms=(A B C)
+  for ((round = 1; round <= rounds; round++)); do
+    offset=$(((round - 1) % 3))
+    for ((slot = 0; slot < 3; slot++)); do
+      idx=$(((offset + slot) % 3))
+      arm="${arms[$idx]}"
+      run_measurement "$round" "$arm" "$nrequests" "$out_dir/$arm-r$round.txt" 1
+    done
+  done
+else
+  for ((round = 1; round <= rounds; round++)); do
+    run_measurement "$round" A "$nrequests" "$out_dir/A-r$round.txt" 1
+    run_measurement "$round" B "$nrequests" "$out_dir/B-r$round.txt" 1
+  done
+fi

@@ -13,7 +13,9 @@ LeanIn v0.20.0**, and a workstation development-loop run at LeanIn `v0.21.0` pai
 `v0.20.0` seam-migration row-set is recorded under **Recorded workstation development-loop run
 at LeanIn v0.21.0**, and a same-session paired `h2-serve-4` run at LeanIn `v0.20.0` versus
 `v0.21.0` is recorded under **Paired workstation run: h2-serve-4 (LeanIn v0.20.0 vs
-v0.21.0)**, and a recorded workstation development-loop HTTP/1.1 serving-cost decomposition is
+v0.21.0)**, a same-session paired `h2-serve-4` machine-line attribution and fix measurement is
+recorded under **Paired workstation run: h2-serve-4 machine-line attribution and fix
+measurement**, and a recorded workstation development-loop HTTP/1.1 serving-cost decomposition is
 recorded under **Recorded workstation development-loop HTTP/1.1 serving-cost decomposition**.
 
 ## Construction
@@ -65,6 +67,19 @@ What is measured, and what every row carries in common:
   the per-run row. Rounds are shown raw and never averaged; each arm's headline is the median
   across the three rounds with min–max, and the figures are workstation development-loop baselines
   whose values are never asserted.
+- **Three-arm paired h2-serve-4 rows (req/s).** Three repository trees — arm A at commit
+  `a90b7cb` with LeanIn pin `65072940b3526cebdc3ae7163676362059f760ce` (`v0.21.0`, CPS retention
+  at `recvEvent`/`sendEventPinned`, post-W2-tail), arm B at commit `028bf27` with LeanIn pin
+  `65072940b3526cebdc3ae7163676362059f760ce` (`v0.21.0`, machine-line flip), and arm C at commit
+  `4452bc993ea9e28e735420d2730e02fe8196d49d` with LeanIn pin
+  `65072940b3526cebdc3ae7163676362059f760ce` (`v0.21.0`, W14 fix: one long-lived compiled
+  connection event-loop machine launched once per connection through `route.run`, handshake and
+  frame loop in one machine, persistent owner-lane `Pinned` writer bridge with a bounded FIFO
+  channel, coalesced `sendAll` batches and awaited completion cells), all with `sc_tls` at
+  `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` — A and B are the existing exported factorial trees,
+  exported outside the repository with `git archive`, and C is the W14 worktree at commit
+  `4452bc993ea9e28e735420d2730e02fe8196d49d` built in place; each tree was built with its own
+  flake (`nix develop path:$TREE -c bash -c 'cd bench && lake build bench-serving'`). One session rotates the three arms per round (round 1 A B C, round 2 B C A, round 3 C A B, repeating) for 10 measured rounds on the same host, with one discard 1000-request warmup on each arm before round 1. Every measured run starts a fresh server process `bench-serving --mode h2-serve --workers 4` (4 carriers) and drives it with `h2load -n 4000 -p h2c -m 8 -c 4` on loopback; no CPU pinning is used. The host load average (`/proc/loadavg`, first field) is read before and after every run and recorded with the per-run row. Rounds are shown raw and never averaged; each arm's headline is the median across the 10 rounds (the midpoint of the two central values) with min–max, and the figures are workstation development-loop baselines whose values are never asserted.
 - **Dispatcher rows (streams/s and per-stream latency).** One pass submits 200 bodyless `GET /`
   requests over one freshly connected pinned HTTP/2 session to a `bench-serving --mode h2-serve`
   peer serving the same fixed body. Submission is made from four dedicated non-owner OS threads,
@@ -1266,6 +1281,152 @@ Per-round raw h2load figures bound to the same runs:
 | 3 | A | 8693.72 | 2.99ms | 7.35ms | 1.21 | 1.21 |
 | 3 | B | 4265.93 | 5.97ms | 16.93ms | 1.21 | 1.21 |
 
+## Paired workstation run: h2-serve-4 machine-line attribution and fix measurement
+
+This is a workstation development-loop run, carrying the caveat: these are workstation
+development-loop baselines; canonical figures come from the leased reference instance. The
+canonical reference-instance rows and the historical, paired `v0.20.0`/`v0.21.0` and HTTP/1.1
+serving-cost decomposition sections above are unchanged.
+
+### 2x2 factorial attribution
+
+The attribution records the earlier 2x2 factorial over four existing exported trees on one host
+(alternating same-host `h2-serve-4`, 3 rounds of 4000 requests after a 1000-request discard
+warmup, fresh server per run); it is sourced from the earlier factorial records and is not
+re-derived here. Arms:
+
+- A `397cca4`: LeanIn `v0.20.0` pin `b9ec88b8493b9e88fd1b176dc33f65e44a869aac`, interim CPS
+  retention at `recvEvent`/`sendEventPinned`, pre-W2-tail.
+- B `b09aa43`: LeanIn `v0.20.0` pin, retention, post-W2-tail.
+- C `a90b7cb`: LeanIn `v0.21.0` pin `65072940b3526cebdc3ae7163676362059f760ce`, retention,
+  post-W2-tail; only pin files differ from B.
+- D `028bf27`: LeanIn `v0.21.0` pin, machine-line flip, post-W2-tail; only `H2.lean` differs from
+  C.
+
+| Pair | What it isolates | Result |
+| --- | --- | --- |
+| C vs D | flip at `v0.21.0` pin, identical content | D slower in 9/9 rounds across three sessions; median drop ~35% / ~23% / ~26% (C 4708.67 vs D 3061.79; 6301.08 vs 4872.13; 7418.77 vs 5494.88 req/s); p50/p99 worse on D throughout |
+| A vs B | W2-tail at `v0.20.0` pin, retention both | no consistent drop (medians 6032/6529 and 7301/7176, round order flips both ways) |
+| B vs C | pin bump `v0.20.0` -> `v0.21.0` at identical source, retention both | no drop (5876/6563 and 6962/6586; set 3 partial) |
+| A vs D (sanity) | recap of W10 | ~39% and ~45% drop, matching W10's ~44% at low load |
+
+Conclusion: **the machine-line flip of `recvEvent`/`sendEventPinned` is the causal factor.**
+The `v0.21.0` pin bump shows no throughput drop, so `leanin#217`'s ownerPush route is not
+implicated and `leanin#231` was closed as not-LeanIn; the W2-tail shows no consistent drop. The
+flip replaces the two per-event CPS `Pinned.awaitShared` seams with compiled
+`PinnedConn.route.run` machines; that hot-path change is where the cost lives.
+
+Factorial caveats: the host was not idle (a W12 build ran during sets 1-2; load 8.2 -> 1.9 across
+the session), so magnitudes are noisy (D medians 3062-5495 across sessions); a smaller pin x flip
+interaction cannot be excluded with these four trees (no `v0.20.0`+flip arm exists, the
+known-hanging configuration); two intermittent 120s `h2load` timeouts occurred on `v0.20.0`-pin
+servers (A in set 2, B in set 3), both after `PORT`, with no residual processes and not isolated.
+No re-derivation is claimed.
+
+### Same-session three-arm fix measurement
+
+Construction: one session at timestamp `2026-12-18T00:10:43Z` on the same host, rotating three
+arms in one session with no CPU pinning. Host facts: `uname` `Linux 6.18.67`, CPU AMD Ryzen 9
+7950X3D 16-Core Processor, `nproc=32`, governor `performance`, Lean `4.35.0` (commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), `h2load nghttp2/1.70.0`; host load average
+(`/proc/loadavg`, first field) was 2.35–3.19 before/after each run (host shared with other work).
+Arm A is commit `a90b7cb` (LeanIn `v0.21.0` pin
+`65072940b3526cebdc3ae7163676362059f760ce`, CPS retention at `recvEvent`/`sendEventPinned`,
+post-W2-tail); arm B is commit `028bf27` (LeanIn `v0.21.0` pin, machine-line flip); arm C is
+commit `4452bc993ea9e28e735420d2730e02fe8196d49d` (W14 fix: one long-lived compiled connection
+event-loop machine launched once per connection through the route's `route.run`, handshake and
+frame loop in one machine, persistent owner-lane `Pinned` writer bridge with a bounded FIFO
+channel, coalesced `sendAll` batches and awaited completion cells). All three pin LeanIn
+`65072940b3526cebdc3ae7163676362059f760ce` and `sc_tls`
+`bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`. A and B are the existing exported factorial trees,
+exported outside the repository with `git archive`, and C is the W14 worktree at commit `4452bc9`
+built in place; each tree was built with its own flake (`nix develop path:$TREE -c bash -c 'cd bench && lake build bench-serving'`). The driver's three-arm mode runs one discard 1000-request warmup
+per arm before round 1, then 10 measured rounds with the arm order rotated per round (round 1 A B
+C, round 2 B C A, round 3 C A B, repeating). Every measured run starts a fresh server process
+`bench-serving --mode h2-serve --workers 4` (4 carriers) and drives it with
+`h2load -n 4000 -p h2c -m 8 -c 4` on loopback. All 30 measured runs completed 4000 succeeded of
+4000 with 0 failed, 0 errored and 0 timeout, and server exit 0.
+
+Headline: median req/s across the 10 rounds (midpoint of the two central values) with min–max.
+Rounds are shown raw below and never averaged.
+
+| Row | Arm A retention median req/s (min–max) | Arm B flip median req/s (min–max) | Arm C fix median req/s (min–max) | Construction delta |
+| --- | --- | --- | --- | --- |
+| `h2-serve-4` | 7015.005 (5909.78–7887.69) | 4880.965 (3594.33–7634.11) | 6650.29 (5372.83–8155.97) | A: `a90b7cb` CPS retention at `recvEvent`/`sendEventPinned`, 4 carriers; B: `028bf27` machine-line flip, 4 carriers; C: `4452bc9` W14 fix with one long-lived connection event-loop machine and persistent `Pinned` writer bridge, 4 carriers; `-p h2c -m 8`, rotating A B C per round |
+
+Per-round raw h2load figures bound to the same runs:
+
+| Round | Arm | req/s | p50 | p99 | Load before | Load after |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | A | 7305.83 | 3.10ms | 8.65ms | 2.35 | 2.35 |
+| 1 | B | 4683.17 | 5.81ms | 9.71ms | 2.35 | 2.35 |
+| 1 | C | 8155.97 | 2.84ms | 6.10ms | 2.40 | 2.40 |
+| 2 | B | 7634.11 | 3.99ms | 6.23ms | 2.40 | 2.40 |
+| 2 | C | 5588.13 | 5.61ms | 7.44ms | 2.40 | 2.40 |
+| 2 | A | 7788.51 | 3.99ms | 6.21ms | 2.40 | 2.40 |
+| 3 | C | 7958.73 | 2.89ms | 7.37ms | 2.40 | 2.40 |
+| 3 | A | 6494.57 | 4.30ms | 7.16ms | 2.40 | 2.40 |
+| 3 | B | 5737.91 | 3.80ms | 12.57ms | 2.40 | 2.85 |
+| 4 | A | 6754.19 | 3.15ms | 10.89ms | 2.85 | 2.85 |
+| 4 | B | 4505.11 | 5.98ms | 11.54ms | 2.85 | 2.85 |
+| 4 | C | 6668.77 | 3.47ms | 9.92ms | 2.85 | 2.85 |
+| 5 | B | 3594.33 | 7.88ms | 16.19ms | 2.85 | 2.85 |
+| 5 | C | 6026.31 | 4.24ms | 9.39ms | 2.85 | 2.94 |
+| 5 | A | 6035.11 | 4.13ms | 9.89ms | 2.94 | 2.94 |
+| 6 | C | 6602.94 | 3.47ms | 10.06ms | 2.94 | 2.94 |
+| 6 | A | 6405.35 | 3.43ms | 10.43ms | 2.94 | 2.94 |
+| 6 | B | 4999.84 | 4.50ms | 14.35ms | 2.94 | 2.94 |
+| 7 | A | 7275.82 | 3.06ms | 8.87ms | 2.94 | 2.94 |
+| 7 | B | 4563.79 | 5.90ms | 11.61ms | 3.03 | 3.03 |
+| 7 | C | 6631.81 | 4.06ms | 9.01ms | 3.03 | 3.03 |
+| 8 | B | 4997.10 | 4.34ms | 15.06ms | 3.03 | 3.03 |
+| 8 | C | 7739.41 | 2.94ms | 8.01ms | 3.03 | 3.03 |
+| 8 | A | 7887.69 | 2.82ms | 6.33ms | 3.03 | 3.03 |
+| 9 | C | 7986.92 | 3.80ms | 7.10ms | 3.03 | 3.19 |
+| 9 | A | 7291.98 | 3.06ms | 9.41ms | 3.19 | 3.19 |
+| 9 | B | 7070.51 | 4.12ms | 9.13ms | 3.19 | 3.19 |
+| 10 | A | 5909.78 | 5.05ms | 9.73ms | 3.19 | 3.19 |
+| 10 | B | 4764.83 | 4.53ms | 14.92ms | 3.19 | 3.19 |
+| 10 | C | 5372.83 | 5.79ms | 9.32ms | 3.19 | 3.19 |
+
+Among the ten paired rounds, the fix arm C beat the pre-fix flip arm B in 9 of the 10
+alternating rounds, with a median gain of ~36% over the flip (6650.29 vs 4880.965 req/s). Against
+the CPS-retention baseline A, C trails the median by ~5% (6650.29 vs 7015.005 req/s); C is
+higher in 4 of the 10 rounds and its p99 latency is lower in 6 of the 10 rounds. The fix recovers
+most of the flip regression. No causal attribution beyond these paired numbers is claimed.
+
+**Residual and upstream ask:** the residual ~5% median gap against the CPS-retention baseline
+lies in LeanIn `v0.21.0`'s compiled pinned-body await path (`route.awaitOp` stop-registration and
+owner-lane commit per machine await) and in the Pinned-only send constraint (`PinnedConn.send`
+and `PinnedConn.sendAll` are `Pinned`-monad only; the persistent `Pinned` writer bridge costs one
+`Channel` offer/`Join` completion crossing plus a writer `awaitShared` per write, where the
+baseline CPS used `awaitShared` event waits and direct `PinnedConn.send` with no per-write
+crossing). Source anchors in `packages/http-server-leanin/HttpServerLeanin/H2.lean`:
+`connectionEventMachine` and `recvEventMachine` (`:2454-2459`, `:613-619`) route each event
+receive through `awaitOp` and `Channel.recv`; `writeChunksMachine` and `writeRequestOp`
+(`:1683-1689`, `:640-648`) with `writerLoop` (`:671-694`) cross the channel and `awaitShared` per
+write; `performActionsMachine` lifts IO actions through `liftedIO` (`:1729-1800`, `:568`); and
+`readerLoopMachine` (`:712-738`) awaits `recvWith?` and sends events with `Channel.send`. The
+residual and this reproduction are posted on #123 and reported upstream to the LeanIn
+maintainers, with the upstream ask: a machine-awaitable pinned send alongside `recvWith?` and/or
+a lower-cost pinned-body await.
+
+**Multi-carrier reproduction:** on the fix bytes at commit
+`4452bc993ea9e28e735420d2730e02fe8196d49d`, each of `workers=1`, `workers=2`, `workers=4` and
+`workers=8` ran 10 consecutive fresh server processes with FIFO-held stdin under
+`timeout --kill-after=1s 10s h2load -n 200 -p h2c -m 8 -c 4`; all 40/40 runs were clean (200
+succeeded, 0 failed, 0 errored, 0 timeout, server exit 0). The `workers=4` set is 10 consecutive
+clean runs, covering the `>=10` consecutive clean runs bar; the host load average was ~3.1–3.6
+during those checks.
+
+**Limits:** these are workstation development-loop numbers on a shared host with background
+workload (load average 2.35–3.19 during the paired session), no CPU pinning and ambient noise;
+the paired session has 10 measured rounds per arm and each median is the midpoint of the two
+central values; no cross-run causal attribution beyond the paired numbers is claimed; the
+canonical reference-instance rows and the historical, paired `v0.20.0`/`v0.21.0` and HTTP/1.1
+decomposition sections above are unchanged; the production bytes are fixed at
+`4452bc993ea9e28e735420d2730e02fe8196d49d`, and later bench/docs changes do not alter `H2.lean`.
+
 ## Reproducing
 
 Run every command through the flake from the repository root. Raw benchmark output under
@@ -1309,6 +1470,30 @@ flake.
     --leanin-b 65072940b3526cebdc3ae7163676362059f760ce \
     --rounds 3 --nrequests 4000 --warmup 1000 \
     --out bench/results/paired-h2-serve-4
+  ```
+
+- Three-arm paired `h2-serve-4` run (each tree exported outside the repository with
+  `git archive`, its `bench/.lake/packages/leanin` materialized at its manifest pin and
+  `bench/.lake/packages/sc_tls` at `bc21224`, and each built with its own flake
+  `nix develop "path:$TREE" -c bash -c 'cd bench && lake build bench-serving'`; the driver
+  rotates the three server binaries A, B, C per round with a fresh server per run, one discard
+  warmup per arm, `bench-serving --mode h2-serve --workers 4` and
+  `h2load -n 4000 -p h2c -m 8 -c 4`, and writes raw per-(round, arm) files under the output
+  directory):
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serve-4.sh \
+    --server-a "$TREE_RETENTION/bench/.lake/build/bin/bench-serving" \
+    --server-b "$TREE_FLIP/bench/.lake/build/bin/bench-serving" \
+    --server-c "$TREE_FIX/bench/.lake/build/bin/bench-serving" \
+    --git-head-a a90b7cb \
+    --git-head-b 028bf27 \
+    --git-head-c 4452bc993ea9e28e735420d2730e02fe8196d49d \
+    --leanin-a 65072940b3526cebdc3ae7163676362059f760ce \
+    --leanin-b 65072940b3526cebdc3ae7163676362059f760ce \
+    --leanin-c 65072940b3526cebdc3ae7163676362059f760ce \
+    --rounds 10 --nrequests 4000 --warmup 1000 \
+    --out bench/results/paired-h2-serve-4-w14
   ```
 
 - Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-serve`;
