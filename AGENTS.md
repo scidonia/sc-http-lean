@@ -1584,9 +1584,7 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   LeanIn `v0.23.0` is the release at commit
   `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` (`docs/releases/0.23.0.md`), which adds the
   machine-awaitable pinned send surface and pins the remaining M4 machine-effects scope
-  (#185 S0). `PinnedConn.sendAsync (pc : PinnedConn) (data : ByteArray) :
-  Task.EAsync LeanIn.Net.Error Unit` and `PinnedConn.sendAllAsync (pc : PinnedConn)
-  (chunks : Array ByteArray) : Task.EAsync LeanIn.Net.Error Unit` are machine-ops through
+  (#185 S0). `PinnedConn.sendAsync (pc : PinnedConn) (data : ByteArray) : Task.EAsync LeanIn.Net.Error Unit` and `PinnedConn.sendAllAsync (pc : PinnedConn) (chunks : Array ByteArray) : Task.EAsync LeanIn.Net.Error Unit` are machine-ops through
   `Machine.awaitOp`/`Task.Async.await` and lower through `(PinnedConn.route c).awaitOp` with no
   compiler or classifier change; the existing `PinnedConn.send`/`sendAll` signatures and
   behavior remain unchanged. Success is `.ok ()` only for a full write in order; an empty
