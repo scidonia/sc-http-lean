@@ -53,8 +53,9 @@ implements those decisions.
   p-carrier accept, each accepted connection handled by one owner worker inline, plus the
   caller-owned/shared entry the runtime supports), and its benchmarking half is split to
   H2B (#159, the multi-worker h2-inline / h2-shared bench arm and serving-matrix contracts).
-  H2S follows F2/F4/S2 because it owns the shared H2/Server imports and docs; H2B follows
-  H2S/B1 because it edits the bench driver and scripts.
+  H2S follows S2 for the shared Server interface it imports; H2B follows H2S for the route
+  it benchmarks. Shared README/AGENTS/bench-script surfaces are advisory overlaps, not
+  consumption edges; F2/F4 client work and B1's H1 fixture are not dependencies of H2S/H2B.
 - S3 owns `packages/http-server-leanin/lakefile.lean` for its new check-target registration
  (the same additive target surface S1/S2/H2S use), and the reader-facing check inventory in
  `packages/http-server-leanin/README.md` and `AGENTS.md`; those docs are shared with the
@@ -257,6 +258,8 @@ implements those decisions.
     },
     {
       "id": "C2",
+      "overlap": "advisory",
+      "overlapNote": "Http/H1.lean is shared with C3: encode and parse regions are disjoint; advisory, reconcile at acceptance.",
       "title": "Build encodeResponseHead directly",
       "outcome": "Http.H1.encodeResponseHead builds the head directly into one ByteArray with a single validation pass, preserving output bytes, status/reason/version handling, header order and errors; callgrind encodeResponseHead cost and response-encode allocations drop; tests/server and conformance checks green; full gate green; #145 closes.",
       "dependsOn": [
@@ -277,6 +280,8 @@ implements those decisions.
     },
     {
       "id": "C3",
+      "overlap": "advisory",
+      "overlapNote": "Http/H1.lean is shared with C2: parse and encode regions are disjoint; advisory, reconcile at acceptance.",
       "title": "Make parseRequestHead allocation-light",
       "outcome": "Http.H1.parseRequestHead uses byte-index scans and single-pass validation while keeping RequestHead/Header types and the current strict limits/validation semantics; callgrind parseRequestHead cost and parser small-object allocations drop materially; malformed/limit/UTF-8/target tests, conformance suite and full gate green; #146 closes.",
       "dependsOn": [
@@ -297,6 +302,8 @@ implements those decisions.
     },
     {
       "id": "S1",
+      "overlap": "advisory",
+      "overlapNote": "packages/http-server-leanin/lakefile.lean is shared with S3/H2S for additive check-target registrations; advisory, reconcile at acceptance.",
       "title": "Shared H1 response/body and header-scan fast path",
       "outcome": "The shared-core H1 server sends response head+body in one Conn.sendAll/writev, makes the request body reader lazy (no IO.Ref/closure for bodyless GET), skips BodySource/drain/liftIO for exact-length in-memory responses, and computes framing/keep-alive/declared-length checks once instead of repeating header scans; contracts C4/C6/C7/C8/C9, conformance suite and full gate green; #147 closes.",
       "dependsOn": [
@@ -318,6 +325,8 @@ implements those decisions.
     },
     {
       "id": "S2",
+      "overlap": "advisory",
+      "overlapNote": "packages/http-server-leanin/lakefile.lean is shared with S3/H2S for additive check-target registrations; advisory, reconcile at acceptance.",
       "title": "Compile the shared H1 connection loop off CPS EAsync",
       "outcome": "handleConnectionBuffered runs as a compiled async def/machine loop instead of recursive partial def EAsync while preserving Shared.ofEAsync and the serveShared one-final-response/failure-containment/lane contract; contracts C4/C5/C6/C7/C8/C9, conformance suite and full gate green; callgrind delivery/wrapper costs drop; #148 closes.",
       "dependsOn": [
@@ -338,6 +347,8 @@ implements those decisions.
     },
     {
       "id": "S3",
+      "overlap": "advisory",
+      "overlapNote": "lakefile.lean target rows and reader-facing README/AGENTS inventory entries are shared with S1/S2/H2S/U25 and F2/L1/F3A/F3B/F4/F3V/H2B; additive rows, advisory reconcile at acceptance.",
       "title": "Compile compat H1 loop and cut VM overhead",
       "outcome": "HttpServerLeanin.H1.serveConnFrom runs as a compiled async def/machine loop and per-request VM writer/body-reader IO.Ref/Std.Mutex allocations drop, with the per-request VM.runAsync RawCell allocation held at no increase (1.00/request; user-approved Option A narrowing), preserving the pinned v0.9.2 compatibility policy; C10/C11/H1Machine/StdHandler/Compat checks, conformance suite and full gate green; callgrind H1-compat cost/alloc/mutex counts drop; #149 closes.",
       "dependsOn": [],
@@ -358,6 +369,8 @@ implements those decisions.
     },
     {
       "id": "B1",
+      "overlap": "advisory",
+      "overlapNote": "bench/scripts/ is shared with H2B (separate H2 arm scripts); advisory, reconcile at acceptance.",
       "title": "Reusable Gavin-shape and callgrind verification fixture",
       "outcome": "A repo-root reproducible fixture runs the old-shape harness (d1/p16/churn, C=1/8/32, pinned cores, Node anchor, h1-shared and H1-compat arms) and a gated callgrind 200-request workload with Ir/req and category/alloc summary; fixture contract/checks green; baseline and commands documented; #150 closes.",
       "dependsOn": [],
@@ -378,6 +391,8 @@ implements those decisions.
     },
     {
       "id": "L1",
+      "overlap": "advisory",
+      "overlapNote": "Outbound.lean is shared with F1 (wake path vs stream policy; F1 notified, reconcile at acceptance); AGENTS/README/PERFORMANCE/transport README entries are shared additively with F2/F3A/F3B/F4/F3V/U25/H2S/H2B.",
       "title": "Outbound H2 CommandMailbox LaneHandoff wake path",
       "outcome": "The outbound H2 CommandMailbox uses a LaneHandoff-based wake design chosen and validated by paired measurement (dispatcher/h2-serve/outbound arms), with the dispatch mailbox pool remaining as landed in W13; before/after rows recorded in docs/PERFORMANCE.md; transport contracts and full gate green; #121 closes.",
       "dependsOn": [
@@ -408,6 +423,8 @@ implements those decisions.
     },
     {
       "id": "F1",
+      "overlap": "advisory",
+      "overlapNote": "packages/transport-leanin/TransportLeanin/H2/Outbound.lean is shared with L1 (stream policy vs LaneHandoff wake path; L1 landed first; reconcile at acceptance).",
       "title": "Protocol-neutral stream/session policy for h2 duplex and subscriptions",
       "outcome": "One Http.Session/stream capability and policy path (retry, redirect, trace, body bounds) drives h1.1 exchanges, h2 await streams, duplex bodies and subscriptions; Outbound/Pool adapters align under the pure interface; existing and new contracts plus full gate green; #153 closes.",
       "dependsOn": [
@@ -434,6 +451,8 @@ implements those decisions.
     },
     {
       "id": "F2",
+      "overlap": "advisory",
+      "overlapNote": "README.md, AGENTS.md, transport-leanin README and transport-std README are shared with later L1/F3T/U25/H2S/H2B doc entries; additive, advisory.",
       "title": "Transport protocol negotiation seam and explicit protocol preference",
       "outcome": "Client protocol preference .negotiate chooses the best supported protocol per destination (ALPN h2 over TLS, h2c upgrade/prior knowledge cleartext, h1.1 fallback, h3 reserved) and explicit .http1/.http2/.http3 forces one with a typed refusal before writing when unsupported; pure Http layer stays runtime-free; loopback checks cover negotiate/override/refusal without public network; full gate green; #154 closes.",
       "dependsOn": [
@@ -461,6 +480,8 @@ implements those decisions.
     },
     {
       "id": "F3A",
+      "overlap": "advisory",
+      "overlapNote": "README.md and AGENTS.md are shared with later client/U25/H2S/H2B doc and inventory entries; additive, advisory; source paths are disjoint.",
       "title": "Client core: pure config, request, defaults profile and header policy",
       "outcome": "Pure core Http client surface: canonical-origin destination config (protocol strategy, connection-level TLS/mTLS/verification types, retry/redirect/body limits), request builder, lightweight defaults/profile view (default headers/auth/signer hook/overrides), deterministic header merge (request overrides defaults case-insensitively; deterministic final order) with existing cross-origin redirect credential stripping applied to the merged header set and non-credential defaults retained; no LeanIn/Std.Async/runtime imports; pure/contract checks and full gate green; #165 closes.",
       "dependsOn": [
@@ -486,6 +507,8 @@ implements those decisions.
     },
     {
       "id": "F3B",
+      "overlap": "advisory",
+      "overlapNote": "transport-leanin README/lakefile and root README/AGENTS are shared with U25/H2S/H2B/L1 doc and inventory entries; additive, advisory; reconcile at acceptance.",
       "title": "LeanIn per-worker Client, OriginPool, standalone pinned connection and lifecycle",
       "outcome": "LeanIn adapter client facade implementing the design: multi-worker Client resolving current owner lane per call; per-worker h2 single connection and h1.1 pool (maxConnections default 1, lazy growth, bounded FIFO queue/typed busy) with flow-control backpressure; internal owner-lane protocol loop and per-worker negotiation; lazy single-flight open, no idle eviction/background reconnect, GOAWAY no-overlap drain/lastStreamID replayable retry/drain deadline, typed transport loss; Client.close across workers; OriginPool refcount/compatibility key (origin+connection security/protocol config); worker-bound standalone pinned connection; owner-bound stream handles and P252 pinned entry; loopback contracts and full gate green; #166 closes.",
       "dependsOn": [
@@ -515,6 +538,8 @@ implements those decisions.
     },
     {
       "id": "F3T",
+      "overlap": "advisory",
+      "overlapNote": "packages/transport-std/README.md is shared with F2 docs; dependency order, additive, advisory.",
       "title": "TransportStd standalone-shaped client support",
       "outcome": "TransportStd standalone client/connection shape using pure F3A request/defaults/profile/header policy and F2/F4 negotiation/signer hooks in a single-context non-worker connection; no per-worker Client or OriginPool; per-worker Client typed unsupported on TransportStd; loopback standalone contract and full gate green; #167 closes.",
       "dependsOn": [
@@ -538,6 +563,8 @@ implements those decisions.
     },
     {
       "id": "F4",
+      "overlap": "advisory",
+      "overlapNote": "README.md and AGENTS.md are shared with other L1/F3A/F3B/U25/H2S/H2B doc and inventory entries; additive, advisory.",
       "title": "Request signer injection per attempt/hop with destination binding and streaming digest",
       "outcome": "A Client/profile request signer injects headers per attempt and per hop after redirect resolution and cross-origin credential stripping, bound to its destination unless explicitly allowed; streaming bodies expose a streaming or precomputed digest, unbufferable whole-body signers get a typed refusal, and signer failure is a typed request failure before writing; retries after GOAWAY/transport loss only when replayable/idempotent and signer permits; contracts and full gate green; #156 closes.",
       "dependsOn": [
@@ -560,6 +587,8 @@ implements those decisions.
     },
     {
       "id": "F3V",
+      "overlap": "advisory",
+      "overlapNote": "docs/PERFORMANCE.md and AGENTS.md are shared with L1/U25/H2S/H2B benchmark and check entries; additive, advisory; reconcile at acceptance.",
       "title": "Client facade verification contracts and post-implementation benchmark",
       "outcome": "Loopback verification suite and measurements for the client facade per design item 9: per-worker connection counts/h1.1 maxConnections queue/standalone/OriginPool refcount+compatibility; owner/wrong-worker refusals and owner-pinned stream handles; flow-control/backpressure, GOAWAY no-overlap drain/lastStreamID retry/drain deadline, transport loss vs clean close, Client.close/worker-stop; per-worker negotiation, defaults/redirect strip, signer per hop/destination; TransportStd standalone/per-worker unsupported; benchmark rows recorded with exact commands/host in docs/PERFORMANCE.md and AGENTS check inventory; full gate green; #168 closes.",
       "dependsOn": [
@@ -585,6 +614,8 @@ implements those decisions.
     },
     {
       "id": "U25",
+      "overlap": "advisory",
+      "overlapNote": "lakefiles/manifests and reader-facing docs (README/AGENTS/package READMEs/PERFORMANCE) are shared with S3/F2/F3A/F3B/F4/F3V/L1/H2S/H2B; additive pin and doc updates, advisory reconcile at acceptance.",
       "title": "Upgrade to LeanIn v0.25.0 and adopt P252/F246 fast paths",
       "outcome": "Prerequisite: LeanIn v0.25.0 tag/release exists (currently release/0.25.0 PR #245 draft; if absent item is blocked and DAG waits). Pin all LeanIn surfaces to v0.25.0 with rev read-back; adopt public P252 pinned entry (leanin#252) for client streaming, F246 single-owner raw fast path (#152/leanin#246) and VM no-scope/single-owner fast path (#160/leanin#251) in H1 paths with re-measurement using #150 fixture, and Async.currentOwnerLane?/leanin#249 where needed; update docs/PERFORMANCE.md, READMEs and AGENTS check inventory; full gate green; closes #152, #160, #169.",
       "dependsOn": [
@@ -625,11 +656,11 @@ implements those decisions.
     },
     {
       "id": "H2S",
+      "overlap": "advisory",
+      "overlapNote": "lakefile and reader-facing README/AGENTS entries are shared with S3/U25/F2/F3A/F3B/F4/F3V/L1/H2B; additive, advisory; H2S consumes only S2's shared Server interface, not client signer/protocol docs.",
       "title": "H2 serving variants and h2-shared route",
       "outcome": "Adds the missing non-dispatched HTTP/2 serving variants from #103 on the shared pure core: a first-class h2-shared route with p-carrier accept and per-connection owner-lane inline handling (no per-stream mailbox dispatch), plus the caller-owned/shared entry the runtime supports, with public contract checks; existing serveH2/serveDispatched behavior unchanged; full gate green; #103 closes.",
       "dependsOn": [
-        "F2",
-        "F4",
         "S2"
       ],
       "ownedPaths": [
@@ -650,10 +681,12 @@ implements those decisions.
     },
     {
       "id": "H2B",
+      "overlap": "advisory",
+      "overlapNote": "bench/scripts/ is shared with B1 (separate H2 arm scripts) and AGENTS.md with S3/L1/F2/F3A/F3B/F4/F3V/U25/H2S; additive, advisory; consumes the H2S route and imports F1 Http.Session.Pool.",
       "title": "Add H2 serving-shape benchmark arms",
       "outcome": "bench-serving and the serving-matrix contracts expose multi-worker h2-inline / h2-shared arms (including the route from #103) with --workers N, preserving h2-serve/h2-serve-4; loopback bench shape contract/check green from repo root; help/docs updated; #159 closes.",
       "dependsOn": [
-        "B1",
+        "F1",
         "H2S"
       ],
       "ownedPaths": [
@@ -674,6 +707,8 @@ implements those decisions.
     },
     {
       "id": "V1",
+      "overlap": "advisory",
+      "overlapNote": "docs/PERFORMANCE.md and AGENTS.md are shared with L1/F3V/U25 final performance and check entries; V1 is last and additive, advisory.",
       "title": "Final H1 verification and performance record update",
       "outcome": "After all items land, the fixture and gated callgrind workload run on the merged collector; before/after rows and host/construction details are recorded in docs/PERFORMANCE.md with doc contracts updated; full gate and conformance suite green on final bytes; #151 closes.",
       "dependsOn": [
