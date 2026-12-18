@@ -1876,13 +1876,18 @@ private async def serveSharedConnectionMachine
     return ()
 
 /-- Serve on the caller-owned loop with the caller's `ServerContext`. The route binds `address` on
-`context.loop`, announces the bound address and the listener route through `announce`, and places
-every admitted connection's body — and its accepted-`Conn` completion — on the calling thread's
-worker-0 lane. `count? = some n` stops accepting after `n` admissions; the unbounded form keeps
-accepting until an accept failure stops it. The call returns with its serving result. The caller
-creates and owns the loop and executor with `Runtime.withCarrierLoop` and calls this route on that
-owning thread; the package starts no loop, executor, or carrier, and this route binds no listener
-other than its own.
+`context.loop`, announces the bound address and the listener route through `announce`, and on
+LeanIn's single-owner direct route schedules each admitted connection's compiled body on worker
+0's pinned lane from the body callback; the body returns after scheduling and the route drains its
+per-connection slot until the body delivers its terminal completion. The accepted `Conn` and its
+completion stay on the calling thread's worker-0 lane. A qualifying accepted connection is a
+direct view whose raw receive and send leaves take the owner-only direct slot table when the
+worker-0 step runs on the loop owner thread, and every other shape falls back to the unchanged
+general path. `count? = some n` stops accepting after `n` admissions; the unbounded form keeps
+accepting until an accept failure or a route-terminal failure stops it. The call returns with its
+serving result. The caller creates and owns the loop and executor with `Runtime.withCarrierLoop`
+and calls this route on that owning thread; the package starts no loop, executor, or carrier, and
+this route binds no listener other than its own.
 
 The handler is a `SharedHandler (ServerContext cap)`: it reads the complete request body before
 dispatch and its response body is drained before the head declares its size. The handler enters on
@@ -1908,22 +1913,30 @@ connections `count?` admits and its result stays `.ok`; startup, accept and clos
 surface as the call's error. `onBodyFailure` is required, so every caller names its failure
 policy, and a failure the callback itself raises is not contained: it fails that connection and
 the call reports it as the route's error. This is this adapter's compatibility
-behavior, and it differs from upstream `Runtime.serveShared`, which stops accepting on the first
-admitted-body failure and reports it as the call's error. Upstream's fail-stop is available only
-by not using this adapter route.
+behavior, and it differs from LeanIn's bare single-owner route, whose body terminal failure
+records the route's terminal error and stops accepting. The route's compatibility containment is
+what lets it continue after a contained connection failure; the callback's own error reaches the
+route terminal through the body's failure channel.
 Mapping note: the per-connection body is the compiled `serveSharedConnectionMachine`, which sets
 up the per-connection cancellation and push state once, runs the compiled
 `handleConnectionBuffered` loop machine as a machine call through a `try`/`catch`, and reports a
-contained connection failure to `onBodyFailure`; `Shared.ofEAsync` remains because it is the
-required public `Shared` constructor. Each request runs through one raw completion cell and one
-per-request pending exchange slot whose plain IO head/body callbacks use manual `Io.recvRaw`
-leaves, the handler is stepped directly on a fresh per-request task context routed through the
-shared push with a slot-bound raw-throw wrapper, the response is prepared in plain IO and written
-with one `Io.sendAllRaw` leaf, and the loop's `recurse` rebinds the pending bytes for a reusable
-connection. A first raw throw while the exchange is pending settles that request's cell error and
-is contained to the connection; a raw throw after settlement rethrows unchanged as the route's
-error. A handler failure still reaches `onBodyFailure` and is contained to that connection, and a
-failure raised by the callback itself propagates as the route's error. -/
+contained connection failure to `onBodyFailure`. The `Runtime.serveSingleOwner` body schedules
+the compiled machine on worker 0's pinned lane with public
+`Runtime.Spawn.spawnCallerLane` and returns after scheduling; a wrapper forwards the machine's
+typed completion and failure to the route's `CompletionOf`, and a raw throw before that terminal
+becomes the body's failure while a throw after it rethrows unchanged. When the accept launch runs
+on the loop owner thread, the body receives the route's direct-view `Conn`, so the worker-0
+machine step runs on that owner thread and qualifying raw leaves take the owner-only direct
+table; otherwise the body receives the general `Conn` and falls back unchanged. Each request runs
+through one raw completion cell and one per-request pending exchange slot whose plain IO head/body
+callbacks use manual `Io.recvRaw` leaves, the handler is stepped directly on a fresh per-request
+task context routed through the shared push with a slot-bound raw-throw wrapper, the response is
+prepared in plain IO and written with one `Io.sendAllRaw` leaf, and the loop's `recurse` rebinds
+the pending bytes for a reusable connection. A first raw throw while the exchange is pending
+settles that request's cell error and is contained to the connection; a raw throw after
+settlement rethrows unchanged as the route's error. A handler failure still reaches
+`onBodyFailure` and is contained to that connection, and a failure raised by the callback itself
+propagates as the route's error. -/
 def serveShared {cap : Nat} (context : ServerContext cap)
     (address : Std.Net.SocketAddress) (count? : Option Nat := none)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
@@ -1934,11 +1947,31 @@ def serveShared {cap : Nat} (context : ServerContext cap)
     IO (Except IO.Error Unit) := do
   let hooks ← LeanIn.Runtime.Hooks.new
   let push := LeanIn.Runtime.sharedPush context.executor
-  let body : LeanIn.Runtime.Conn → LeanIn.Runtime.Shared (Except IO.Error Unit) :=
-    fun client => LeanIn.Runtime.Shared.ofEAsync
-      (serveSharedConnectionMachine client cap context handler requestLimits
-        onBodyFailure push)
-  LeanIn.Runtime.serveShared context.loop context.executor hooks address count? announce body
+  let body : LeanIn.Runtime.Conn → LeanIn.Async.CompletionOf IO.Error Unit → IO Unit :=
+    fun client completion => do
+      let running : LeanIn.Task.Async Unit :=
+        ⟨fun k ctx => do
+          let delivered ← IO.mkRef (false : Bool)
+          let machine :=
+            serveSharedConnectionMachine client cap context handler requestLimits onBodyFailure push
+          let finish (outcome : Except IO.Error Unit) (ctx' : LeanIn.Task.Ctx) : IO Unit := do
+            delivered.set true
+            match outcome with
+            | .ok () => completion.done ()
+            | .error error => completion.fail error
+            k () ctx'
+          try
+            machine.step finish ctx
+          catch error =>
+            if ← delivered.get then
+              throw error
+            else do
+              delivered.set true
+              completion.fail error
+              k () ctx⟩
+      let _ ← LeanIn.Runtime.Spawn.spawnCallerLane context.executor running
+      pure ()
+  LeanIn.Runtime.serveSingleOwner context.loop context.executor hooks address count? announce body
 
 
 /-- The admission counter of one dispatched route: the bound and the occupancy of connections
