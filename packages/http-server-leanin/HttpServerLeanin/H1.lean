@@ -839,6 +839,18 @@ private def exchange (config : Config) (clock : LeanIn.Runtime.Clock)
 
 /-! ## Connection handling -/
 
+/-- Map the raw-send refusal texts back to the `Io.Conn.send` texts these former `Io.send` sites
+carried, leaving every other error unchanged. -/
+private def compatSendError (error : IO.Error) : IO.Error :=
+  match error with
+  | .userError message =>
+      if message == "Io.sendRaw: the registration-ticket space is exhausted" then
+        .userError "Io.Conn.send: the registration-ticket space is exhausted"
+      else if message == "Io.sendRaw: the loop refused a write submission" then
+        .userError "Io.Conn.send: the loop refused a write submission"
+      else error
+  | other => other
+
 /-- A read bounded by the connection's stall deadline, awaited on the compiled machine: `none`
 when the deadline expired, `some none` at end of stream, and `some bytes` otherwise. The swept clock
 uses the raw stall read; a scheduled clock arms `clock.schedule` once for the deadline race. -/
@@ -891,7 +903,7 @@ private async def refuseMachine (conn : LeanIn.Runtime.Conn)
       await (closeThenMachine.run conn none)
       return ()
   | .error error =>
-      await (closeThenMachine.run conn (some error))
+      await (closeThenMachine.run conn (some (compatSendError error)))
       return ()
 
 /-- Serve one accepted connection: parse one request head, dispatch its handler as soon as the
@@ -953,7 +965,7 @@ private async def serveConnFrom (conn : LeanIn.Runtime.Conn)
         match sent with
         | .ok () => pure ()
         | .error error =>
-            await (closeThenMachine.run conn (some error))
+            await (closeThenMachine.run conn (some (compatSendError error)))
       let outcome : Outcome (Bool × ByteArray × Bool × Bool) :=
         await (LeanIn.Runtime.VM.runAsync (LeanIn.Runtime.VM.requestScope
           (exchange config clock conn handler reqHead initial)))
