@@ -1178,10 +1178,11 @@ not checks.
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/microbench-structure.sh
   ```
-- Serving modes: asserts every plain serving mode announces its port, serves a small h2load load
-  cleanly bound to the announced port, and exits 0 on stdin EOF, and adds one `h2-serve --metered`
-  run; asserts the `serve-carrier` row count, carrier-to-worker binding, cadence, and metered flag,
-  with snapshot values never asserted:
+- Serving modes: asserts each plain HTTP serving mode it drives announces its port, serves a small
+  h2load load cleanly bound to the announced port, and exits 0 on stdin EOF, and adds one
+  `h2-serve --metered` run; the `ws-serve` upgrade mode is covered by the WebSocket shape contract
+  instead; asserts the `serve-carrier` row count, carrier-to-worker binding, cadence, and metered
+  flag, with snapshot values never asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
   ```
@@ -1223,6 +1224,15 @@ not checks.
   row pass binding and adjacency to the summary lines, with snapshot values never asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/dispatcher-shape.sh
+  ```
+- WebSocket shape: asserts the WebSocket bench driver builds and runs `bench-serving --mode ws-serve` and the raw TCP octet echo ceiling peer (`bench/scripts/ws-ceiling-peer.c`), prints
+  the keyed `wsbench-meta` lines with required keys once, one `wsbench validation <arm>=ok` line
+  per declared arm, and the measured upgrade, echo, socket, and ceiling lines in declared arm
+  order across rounds with their `peer` bindings, while asserting output shape only and never
+  asserting measured values; covers `bench-websocket`,
+  `bench/scripts/run-websocket-bench.sh`, and the `ws-serve` mode:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh
   ```
 - Performance doc shape: asserts `docs/PERFORMANCE.md` carries its construction, fairness,
   cadence, and reproduction sections with the recorded facts and no process vocabulary:

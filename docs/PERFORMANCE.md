@@ -15,7 +15,9 @@ at LeanIn v0.21.0**, and a same-session paired `h2-serve-4` run at LeanIn `v0.20
 `v0.21.0` is recorded under **Paired workstation run: h2-serve-4 (LeanIn v0.20.0 vs
 v0.21.0)**, a same-session paired `h2-serve-4` machine-line attribution and fix measurement is
 recorded under **Paired workstation run: h2-serve-4 machine-line attribution and fix
-measurement**, and a recorded workstation development-loop HTTP/1.1 serving-cost decomposition is
+measurement**, a recorded workstation development-loop WebSocket echo and throughput run is
+recorded under **Recorded workstation development-loop WebSocket echo and throughput**, and a
+recorded workstation development-loop HTTP/1.1 serving-cost decomposition is
 recorded under **Recorded workstation development-loop HTTP/1.1 serving-cost decomposition**.
 
 ## Construction
@@ -129,12 +131,30 @@ What is measured, and what every row carries in common:
   the `IO.getNumHeartbeats` per-thread small-object allocation event count read outside the
   timed intervals. Passes are shown raw and never averaged; the headline is the median across
   the two passes (the midpoint of the two values) with min–max.
-- **Payload.** Every arm on every server returns status 200, keep-alive, an explicit
+- **WebSocket echo and throughput rows (msgs/s and p50/p99 latency).** The server peer is
+  `bench-serving --mode ws-serve` over `HttpServerLeanin.serveUpgrade` (1 pinned carrier, RFC 6455
+  handshake validated by `validateServerRequest` and echo continuation over `UpgradeChannel`).
+  `bench-websocket` drives the message arms through `WebSocketLeanin.connect`
+  (`sendBinary`/`receive?`) on `TransportLeanin.Config.clientKind` pinned and ordinary, the socket
+  arms through `WebSocketLeanin.Socket.connect` + `Socket.write` + `Socket.stream` +
+  `LeanIn.Net.BufReader` pinned, the upgrade arms as fresh-connection
+  connect-to-validated-handshake latency (1 discard warmup connection then 100 measured fresh
+  connections per pass, clean close each), and the ceiling control through
+  `bench/scripts/ws-ceiling-peer.c`, a raw TCP `127.0.0.1` octet echo peer using the same
+  masked-frame encode/write/read/decode loop per size, with no HTTP upgrade and no `serveUpgrade`
+  route. Sizes are `16`, `64`, `256`, `512`, and `65536` bytes across 22 declared arms; each round
+  runs all 22 arms in declared order. Echo, socket, and ceiling arms open one fresh connection per
+  (arm, round), discard 20 warmup echoes, then run 500 sequential one-in-flight echoes validating
+  each echoed payload byte-for-byte. Host load is the first field of `/proc/loadavg`, read before
+  and after every pass. p50 and p99 are nearest-rank percentiles over the pass's samples, and
+  `msgs_s` is messages divided by elapsed time; no CPU pinning is used. These are workstation
+  development-loop baselines whose values are never asserted in contracts.
+- **Payload.** Every HTTP serving arm on every server returns status 200, keep-alive, an explicit
   `Content-Length`, and the same fixed 200-byte body: the repeated prefix `sc-http-lean bench-serving fixed 200-byte response body ` padded with `x`, whose SHA-256 digest is
   `9b91e8309abf484f604c37fc6794310bb18cd8e554d45a26316104d903e312e2`. The body is byte-identical
-  across every arm: all seven bench-serving modes and both anchors on both protocols.
-  `bench/contracts/anchor-servers.sh` compares each anchor's served body digest against the
-  bench-serving reference digest.
+  across every HTTP serving arm: all seven HTTP bench-serving modes and both anchors on both
+  protocols. `bench/contracts/anchor-servers.sh` compares each anchor's served body digest against
+  the bench-serving reference digest.
 - **Carrier snapshot rows (diagnostic, never asserted).** `bench-serving`, `bench-dispatcher`,
   and `run-serving-matrix.sh` read `Executor.carrierSnapshot`/`Executor.carrierSnapshots` from the
   plain-executor snapshot API (LeanIn `v0.21.0`, upstream #212) per carrier alongside the
@@ -180,7 +200,9 @@ Per headline row, the event that produces its re-measurement is whichever comes 
 1. any change lands on the row's measured surface — the serving routes, dispatcher, or runtime for
    serving and dispatcher rows; the anchors or the anchor toolchains for anchor rows; the pure
    codecs for microbenchmark rows; the decomposition mirror or instrument for decomposition rows;
-   or
+   the serveUpgrade WebSocket upgrade route/handover or `UpgradeChannel`, the WebSocket frame
+   codec/handshake, the `WebSocketLeanin` client or `Socket` view, or the `TransportLeanin` client
+   path/`openStream`/`takeover?` for WebSocket rows; or
 1. the next run on the leased reference gcloud instance, whose figures replace these workstation
    baselines as the canonical rows (the workstation figures remain recorded here as the
    development-loop baseline with this caveat).
@@ -1427,6 +1449,210 @@ canonical reference-instance rows and the historical, paired `v0.20.0`/`v0.21.0`
 decomposition sections above are unchanged; the production bytes are fixed at
 `4452bc993ea9e28e735420d2730e02fe8196d49d`, and later bench/docs changes do not alter `H2.lean`.
 
+## Recorded workstation development-loop WebSocket echo and throughput
+
+This is a workstation development-loop run, carrying the caveat: these are workstation
+development-loop baselines; canonical figures come from the leased reference instance. The
+canonical reference-instance rows and the historical sections above are unchanged; no cross-run
+causal attribution is claimed.
+
+Construction: recorded by `bench-websocket` run `2026-12-18T01:43:12Z` at git head `b562323`
+against a `bench-serving --mode ws-serve` peer and the `ws-ceiling-peer` raw TCP octet echo peer on
+loopback, driven by `bench/scripts/run-websocket-bench.sh`, which exited 0. Host facts: `uname`
+`Linux 6.18.67`, CPU AMD Ryzen 9 7950X3D 16-Core Processor, `nproc=32`, governor `performance`,
+Lean `4.35.0` (commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), and host load average
+(`/proc/loadavg`, first field) observed between 2.00 and 2.23 across the per-arm load-before and
+load-after readings. Command:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --out bench/results/websocket
+```
+
+The `ws-serve` peer serves over `HttpServerLeanin.serveUpgrade` on 1 pinned carrier with an
+RFC 6455 handshake validated by `validateServerRequest` and an echo continuation over
+`UpgradeChannel`. `bench-websocket` drives the message arms through `WebSocketLeanin.connect`
+(`sendBinary`/`receive?`) on `TransportLeanin.Config.clientKind` pinned and ordinary, the socket
+arms through `WebSocketLeanin.Socket.connect` + `Socket.write` + `Socket.stream` +
+`LeanIn.Net.BufReader` pinned, the upgrade arms as fresh-connection
+connect-to-validated-handshake latency (1 discard warmup connection then 100 measured fresh
+connections per pass, clean close each), and the ceiling control through
+`bench/scripts/ws-ceiling-peer.c`, a raw TCP `127.0.0.1` octet echo peer using the same
+masked-frame encode/write/read/decode loop per size with no HTTP upgrade and no `serveUpgrade`
+route. Sizes are `16`, `64`, `256`, `512`, and `65536` bytes across 22 declared arms; each of the
+three rounds runs all 22 arms in declared order. Bounds and payload validation match the
+Construction bullet: echo, socket, and ceiling arms open one fresh connection per (arm, round),
+discard 20 warmup echoes, then run 500 sequential one-in-flight echoes validating each echoed
+payload byte-for-byte. Host load is the first field of `/proc/loadavg`, read before and after
+every pass; p50 and p99 are nearest-rank percentiles, and `msgs_s` is messages divided by elapsed
+time. No CPU pinning is used, and these workstation development-loop baseline values are never
+asserted in contracts.
+
+Median across the three rounds (the middle value sorted) with min–max; rounds are shown raw below
+and never averaged.
+
+Upgrade latency:
+
+| Arm | Median p50 (min–max) | Median p99 (min–max) |
+| --- | --- | --- |
+| `upgrade-pinned` | 269.393us (256.388us–272.348us) | 325.811us (325.720us–426.703us) |
+| `upgrade-ordinary` | 264.834us (259.815us–265.215us) | 324.308us (305.783us–329.587us) |
+
+Echo message arms:
+
+| Arm | Median msgs/s (min–max) | Median p50 (min–max) | Median p99 (min–max) |
+| --- | --- | --- | --- |
+| `pinned-16` | 13466.38 (12637.39–13635.92) | 70.655us (69.823us–76.666us) | 113.787us (94.229us–117.213us) |
+| `ordinary-16` | 13611.22 (12971.29–13758.08) | 72.438us (71.697us–76.125us) | 109.268us (90.963us–115.090us) |
+| `pinned-64` | 13300.80 (13079.18–13585.03) | 72.779us (71.045us–75.914us) | 101.493us (95.673us–104.268us) |
+| `ordinary-64` | 13164.16 (12461.59–13388.10) | 73.179us (73.129us–73.560us) | 104.599us (102.355us–126.671us) |
+| `pinned-256` | 12275.16 (10992.77–12501.43) | 79.260us (78.790us–82.267us) | 106.243us (100.001us–145.026us) |
+| `ordinary-256` | 13031.77 (12488.76–13043.13) | 75.013us (74.512us–78.379us) | 94.951us (93.689us–97.736us) |
+| `pinned-512` | 12167.81 (9518.09–12472.84) | 79.562us (77.628us–84.130us) | 107.645us (101.814us–151.819us) |
+| `ordinary-512` | 12416.92 (12073.83–12893.49) | 77.167us (75.554us–79.392us) | 109.198us (95.492us–113.947us) |
+| `pinned-65536` | 1460.14 (1266.87–1468.74) | 672.290us (660.758us–730.782us) | 851.743us (819.661us–1.125ms) |
+| `ordinary-65536` | 1439.93 (1423.94–1454.94) | 682.681us (669.936us–685.806us) | 903.651us (879.856us–919.481us) |
+
+Socket view arms:
+
+| Arm | Median msgs/s (min–max) | Median p50 (min–max) | Median p99 (min–max) |
+| --- | --- | --- | --- |
+| `socket-16` | 12982.20 (12594.74–13061.94) | 73.580us (73.010us–74.752us) | 107.925us (104.199us–108.757us) |
+| `socket-64` | 12776.64 (12500.57–13169.50) | 73.099us (71.256us–73.340us) | 109.278us (102.135us–115.861us) |
+| `socket-256` | 12196.23 (11844.83–12241.88) | 77.117us (76.666us–77.687us) | 116.572us (108.577us–143.944us) |
+| `socket-512` | 12095.46 (12076.31–12481.27) | 79.301us (78.019us–82.117us) | 111.683us (103.327us–115.731us) |
+| `socket-65536` | 1468.97 (1448.62–1487.77) | 660.679us (657.282us–674.965us) | 863.926us (815.534us–894.764us) |
+
+Ceiling control arms:
+
+| Arm | Median msgs/s (min–max) | Median p50 (min–max) | Median p99 (min–max) |
+| --- | --- | --- | --- |
+| `ceiling-16` | 17310.75 (17073.56–17522.67) | 55.396us (54.213us–56.719us) | 77.137us (67.639us–89.110us) |
+| `ceiling-64` | 16801.97 (16585.09–17324.70) | 57.430us (54.123us–58.591us) | 77.127us (72.077us–90.493us) |
+| `ceiling-256` | 16426.88 (16151.17–16719.75) | 58.953us (55.916us–60.395us) | 81.255us (73.610us–95.231us) |
+| `ceiling-512` | 16023.99 (15578.10–16099.75) | 60.265us (59.603us–60.936us) | 86.585us (76.696us–99.690us) |
+| `ceiling-65536` | 2752.88 (2717.13–2797.81) | 362.120us (353.243us–367.089us) | 396.927us (389.112us–398.980us) |
+
+Median msgs/s comparison against the ceiling control at each size. Share is the arm's median
+msgs/s divided by the ceiling median msgs/s at the same size, computed from the medians above:
+
+| Size | `pinned` share | `ordinary` share | `socket` share | Ceiling median msgs/s |
+| --- | --- | --- | --- | --- |
+| 16 | 77.79% | 78.63% | 75.00% | 17310.75 |
+| 64 | 79.16% | 78.35% | 76.04% | 16801.97 |
+| 256 | 74.73% | 79.33% | 74.25% | 16426.88 |
+| 512 | 75.93% | 77.49% | 75.48% | 16023.99 |
+| 65536 | 53.04% | 52.31% | 53.36% | 2752.88 |
+
+Raw per-round upgrade rows:
+
+| Round | Arm | Upgrades | p50 | p99 | Load before | Load after |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `upgrade-pinned` | 100 | 272.348us | 426.703us | 2.00 | 2.00 |
+| 1 | `upgrade-ordinary` | 100 | 265.215us | 324.308us | 2.00 | 2.00 |
+| 2 | `upgrade-pinned` | 100 | 256.388us | 325.720us | 2.08 | 2.08 |
+| 2 | `upgrade-ordinary` | 100 | 264.834us | 329.587us | 2.08 | 2.08 |
+| 3 | `upgrade-pinned` | 100 | 269.393us | 325.811us | 2.08 | 2.08 |
+| 3 | `upgrade-ordinary` | 100 | 259.815us | 305.783us | 2.08 | 2.08 |
+
+Raw per-round echo, socket, and ceiling rows:
+
+| Round | Arm | Kind | Size | Messages | msgs/s | p50 | p99 | Load before | Load after | Peer |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `pinned-16` | echo | 16 | 500 | 13635.92 | 70.655us | 94.229us | 2.00 | 2.00 | ws-serve |
+| 1 | `ordinary-16` | echo | 16 | 500 | 13758.08 | 71.697us | 90.963us | 2.00 | 2.00 | ws-serve |
+| 1 | `pinned-64` | echo | 64 | 500 | 13585.03 | 71.045us | 95.673us | 2.00 | 2.00 | ws-serve |
+| 1 | `ordinary-64` | echo | 64 | 500 | 12461.59 | 73.129us | 126.671us | 2.00 | 2.00 | ws-serve |
+| 1 | `pinned-256` | echo | 256 | 500 | 12275.16 | 79.260us | 106.243us | 2.00 | 2.00 | ws-serve |
+| 1 | `ordinary-256` | echo | 256 | 500 | 13043.13 | 75.013us | 93.689us | 2.00 | 2.00 | ws-serve |
+| 1 | `pinned-512` | echo | 512 | 500 | 12167.81 | 79.562us | 107.645us | 2.00 | 2.00 | ws-serve |
+| 1 | `ordinary-512` | echo | 512 | 500 | 12893.49 | 75.554us | 95.492us | 2.00 | 2.00 | ws-serve |
+| 1 | `pinned-65536` | echo | 65536 | 500 | 1468.74 | 660.758us | 819.661us | 2.00 | 2.08 | ws-serve |
+| 1 | `ordinary-65536` | echo | 65536 | 500 | 1454.94 | 669.936us | 903.651us | 2.08 | 2.08 | ws-serve |
+| 1 | `socket-16` | socket | 16 | 500 | 12594.74 | 74.752us | 108.757us | 2.08 | 2.08 | ws-serve |
+| 1 | `socket-64` | socket | 64 | 500 | 12776.64 | 73.099us | 109.278us | 2.08 | 2.08 | ws-serve |
+| 1 | `socket-256` | socket | 256 | 500 | 12196.23 | 77.687us | 108.577us | 2.08 | 2.08 | ws-serve |
+| 1 | `socket-512` | socket | 512 | 500 | 12481.27 | 78.019us | 103.327us | 2.08 | 2.08 | ws-serve |
+| 1 | `socket-65536` | socket | 65536 | 500 | 1487.77 | 657.282us | 863.926us | 2.08 | 2.08 | ws-serve |
+| 1 | `ceiling-16` | ceiling | 16 | 500 | 17073.56 | 56.719us | 89.110us | 2.08 | 2.08 | raw-echo |
+| 1 | `ceiling-64` | ceiling | 64 | 500 | 16801.97 | 57.430us | 90.493us | 2.08 | 2.08 | raw-echo |
+| 1 | `ceiling-256` | ceiling | 256 | 500 | 16426.88 | 58.953us | 95.231us | 2.08 | 2.08 | raw-echo |
+| 1 | `ceiling-512` | ceiling | 512 | 500 | 16099.75 | 59.603us | 99.690us | 2.08 | 2.08 | raw-echo |
+| 1 | `ceiling-65536` | ceiling | 65536 | 500 | 2797.81 | 353.243us | 398.980us | 2.08 | 2.08 | raw-echo |
+| 2 | `pinned-16` | echo | 16 | 500 | 13466.38 | 69.823us | 113.787us | 2.08 | 2.08 | ws-serve |
+| 2 | `ordinary-16` | echo | 16 | 500 | 13611.22 | 72.438us | 109.268us | 2.08 | 2.08 | ws-serve |
+| 2 | `pinned-64` | echo | 64 | 500 | 13300.80 | 72.779us | 101.493us | 2.08 | 2.08 | ws-serve |
+| 2 | `ordinary-64` | echo | 64 | 500 | 13388.10 | 73.179us | 102.355us | 2.08 | 2.08 | ws-serve |
+| 2 | `pinned-256` | echo | 256 | 500 | 12501.43 | 78.790us | 100.001us | 2.08 | 2.08 | ws-serve |
+| 2 | `ordinary-256` | echo | 256 | 500 | 13031.77 | 74.512us | 97.736us | 2.08 | 2.08 | ws-serve |
+| 2 | `pinned-512` | echo | 512 | 500 | 12472.84 | 77.628us | 101.814us | 2.08 | 2.08 | ws-serve |
+| 2 | `ordinary-512` | echo | 512 | 500 | 12416.92 | 77.167us | 109.198us | 2.08 | 2.08 | ws-serve |
+| 2 | `pinned-65536` | echo | 65536 | 500 | 1460.14 | 672.290us | 851.743us | 2.08 | 2.08 | ws-serve |
+| 2 | `ordinary-65536` | echo | 65536 | 500 | 1439.93 | 685.806us | 879.856us | 2.08 | 2.08 | ws-serve |
+| 2 | `socket-16` | socket | 16 | 500 | 13061.94 | 73.580us | 104.199us | 2.08 | 2.08 | ws-serve |
+| 2 | `socket-64` | socket | 64 | 500 | 12500.57 | 73.340us | 115.861us | 2.08 | 2.08 | ws-serve |
+| 2 | `socket-256` | socket | 256 | 500 | 11844.83 | 77.117us | 143.944us | 2.08 | 2.08 | ws-serve |
+| 2 | `socket-512` | socket | 512 | 500 | 12076.31 | 79.301us | 115.731us | 2.08 | 2.08 | ws-serve |
+| 2 | `socket-65536` | socket | 65536 | 500 | 1448.62 | 674.965us | 894.764us | 2.08 | 2.08 | ws-serve |
+| 2 | `ceiling-16` | ceiling | 16 | 500 | 17522.67 | 55.396us | 67.639us | 2.08 | 2.08 | raw-echo |
+| 2 | `ceiling-64` | ceiling | 64 | 500 | 16585.09 | 58.591us | 72.077us | 2.08 | 2.08 | raw-echo |
+| 2 | `ceiling-256` | ceiling | 256 | 500 | 16151.17 | 60.395us | 73.610us | 2.08 | 2.08 | raw-echo |
+| 2 | `ceiling-512` | ceiling | 512 | 500 | 16023.99 | 60.936us | 76.696us | 2.08 | 2.08 | raw-echo |
+| 2 | `ceiling-65536` | ceiling | 65536 | 500 | 2717.13 | 367.089us | 396.927us | 2.08 | 2.08 | raw-echo |
+| 3 | `pinned-16` | echo | 16 | 500 | 12637.39 | 76.666us | 117.213us | 2.08 | 2.08 | ws-serve |
+| 3 | `ordinary-16` | echo | 16 | 500 | 12971.29 | 76.125us | 115.090us | 2.08 | 2.08 | ws-serve |
+| 3 | `pinned-64` | echo | 64 | 500 | 13079.18 | 75.914us | 104.268us | 2.08 | 2.08 | ws-serve |
+| 3 | `ordinary-64` | echo | 64 | 500 | 13164.16 | 73.560us | 104.599us | 2.08 | 2.08 | ws-serve |
+| 3 | `pinned-256` | echo | 256 | 500 | 10992.77 | 82.267us | 145.026us | 2.08 | 2.08 | ws-serve |
+| 3 | `ordinary-256` | echo | 256 | 500 | 12488.76 | 78.379us | 94.951us | 2.08 | 2.08 | ws-serve |
+| 3 | `pinned-512` | echo | 512 | 500 | 9518.09 | 84.130us | 151.819us | 2.08 | 2.08 | ws-serve |
+| 3 | `ordinary-512` | echo | 512 | 500 | 12073.83 | 79.392us | 113.947us | 2.08 | 2.08 | ws-serve |
+| 3 | `pinned-65536` | echo | 65536 | 500 | 1266.87 | 730.782us | 1.125ms | 2.08 | 2.08 | ws-serve |
+| 3 | `ordinary-65536` | echo | 65536 | 500 | 1423.94 | 682.681us | 919.481us | 2.08 | 2.08 | ws-serve |
+| 3 | `socket-16` | socket | 16 | 500 | 12982.20 | 73.010us | 107.925us | 2.08 | 2.08 | ws-serve |
+| 3 | `socket-64` | socket | 64 | 500 | 13169.50 | 71.256us | 102.135us | 2.08 | 2.08 | ws-serve |
+| 3 | `socket-256` | socket | 256 | 500 | 12241.88 | 76.666us | 116.572us | 2.08 | 2.08 | ws-serve |
+| 3 | `socket-512` | socket | 512 | 500 | 12095.46 | 82.117us | 111.683us | 2.08 | 2.08 | ws-serve |
+| 3 | `socket-65536` | socket | 65536 | 500 | 1468.97 | 660.679us | 815.534us | 2.08 | 2.23 | ws-serve |
+| 3 | `ceiling-16` | ceiling | 16 | 500 | 17310.75 | 54.213us | 77.137us | 2.23 | 2.23 | raw-echo |
+| 3 | `ceiling-64` | ceiling | 64 | 500 | 17324.70 | 54.123us | 77.127us | 2.23 | 2.23 | raw-echo |
+| 3 | `ceiling-256` | ceiling | 256 | 500 | 16719.75 | 55.916us | 81.255us | 2.23 | 2.23 | raw-echo |
+| 3 | `ceiling-512` | ceiling | 512 | 500 | 15578.10 | 60.265us | 86.585us | 2.23 | 2.23 | raw-echo |
+| 3 | `ceiling-65536` | ceiling | 65536 | 500 | 2752.88 | 362.120us | 389.112us | 2.23 | 2.23 | raw-echo |
+
+**Server-bound evidence:** comparing each WebSocket arm against the same-invocation ceiling
+control at the same size, with each arm at its own recorded host load (an arm and its ceiling
+counterpart are not load-matched): every WebSocket arm is below the raw TCP octet echo ceiling. At
+the 16-byte through 512-byte sizes the echo medians range from 12167.81 to 13611.22 msgs/s and the
+socket medians from 12095.46 to 12982.20 msgs/s against ceiling medians from 16023.99 to 17310.75
+msgs/s; at 65536 bytes the echo medians are 1460.14 (pinned) and 1439.93 (ordinary) and the socket
+median is 1468.97 msgs/s against a ceiling median of 2752.88 msgs/s. The shares are 74.25%–79.33%
+at the small sizes and 52.31%–53.36% at 65536 bytes. Because the ceiling peer is a raw TCP octet
+echo with no HTTP upgrade and no server WebSocket codec, it bounds the generator's frame
+encode/decode and loopback exchange; the WebSocket arms' lower rates show the generator ceiling
+sits above the measured server routes, supporting a server-bound reading for these arms. No
+per-event attribution is claimed, and the ceiling is a bench control, not a route.
+
+**Limits:** these are workstation development-loop baselines on a shared host with background
+load; no CPU pinning was used; each arm runs a single connection with one message in flight at a
+time and a sequential single binary-frame workload (65536 bytes uses the 64-bit extended length
+and reassembly across reads, with no fragmented-message sequence); the raw TCP octet echo ceiling
+is a bench measurement control, not a route claim and not a WebSocket server; the measured values
+are never asserted in contracts; host metadata varies between runs and is recorded from the run's
+own metadata lines.
+
+**#123/#124 relation:** the `ws-serve` echo continuation runs one `UpgradeChannel.recv`/send pair
+per echoed frame on the pinned owner lane. This run measured whole round-trip latency and
+throughput only; it did not isolate a per-event machine or await cost pattern like #123, so no
+such pattern was observed in this measurement and no #123/#124 causal claim is made. No route or
+source workaround was applied.
+
+**Re-measure cadence:** per row, the event that produces its re-measurement is whichever comes
+first: any change to the `serveUpgrade` WebSocket upgrade route/handover or `UpgradeChannel`, the
+WebSocket frame codec/handshake, the `WebSocketLeanin` client or `Socket` view, or the
+`TransportLeanin` client path/`openStream`/`takeover?`; or the next run on the leased reference
+gcloud instance, whose figures replace these workstation baselines as the canonical rows (the
+workstation figures remain recorded here as the development-loop baseline with this caveat).
+
 ## Reproducing
 
 Run every command through the flake from the repository root. Raw benchmark output under
@@ -1494,6 +1720,16 @@ flake.
     --leanin-c 65072940b3526cebdc3ae7163676362059f760ce \
     --rounds 10 --nrequests 4000 --warmup 1000 \
     --out bench/results/paired-h2-serve-4-w14
+  ```
+
+- WebSocket echo and throughput run (builds `bench-serving` and `bench-websocket`, compiles
+  `bench/scripts/ws-ceiling-peer.c` into a temporary directory, starts
+  `bench-serving --mode ws-serve` with FIFO-held stdin and the raw TCP octet echo peer on loopback,
+  and runs `bench-websocket` against both, printing keyed `wsbench-meta`, `wsbench validation`,
+  and raw per-round measured lines while writing the output log under the `--out` directory):
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --out bench/results/websocket
   ```
 
 - Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-serve`;
@@ -1618,5 +1854,6 @@ flake.
   nix develop "path:$PWD" -c bash bench/contracts/dispatcher-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/decomp-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/h1-decomp-shape.sh
+  nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
   ```

@@ -13,11 +13,13 @@
   overrides it), `h1-dispatched-mailbox` drives `serveDispatched`'s mailbox selection on one
   carrier through a `RequestMailbox` whose defaults are one mailbox of capacity 64, `h2-serve`
   drives the h2c `serveH2` route with its default mailbox dispatch on N carriers (`N = 1` by
-  default, `--workers` overrides it), and `h2-inline` drives `serveH2`'s inline dispatch selection
-  on one carrier. Every mode binds `127.0.0.1` on an
-  ephemeral port, announces `PORT <n>` on stdout before serving, and answers every request with
+  default, `--workers` overrides it), `h2-inline` drives `serveH2`'s inline dispatch selection
+  on one carrier, and `ws-serve` drives `serveUpgrade` on one pinned carrier with an RFC 6455
+  handshake and an echo continuation over the upgrade channel. Every HTTP mode binds `127.0.0.1` on
+  an ephemeral port, announces `PORT <n>` on stdout before serving, and answers every request with
   status 200, a fixed 200-byte body, an explicit `Content-Length` naming that body, and the route's
-  keep-alive reuse policy.
+  keep-alive reuse policy. `ws-serve` answers a validated upgrade with `101 Switching Protocols`
+  and echoes client data frames over the upgraded connection.
 
   Termination: the process serves until its standard input reaches EOF. A monitor thread reading
   stdin calls `LeanIn.Runtime.Io.stop` on EOF, which aborts the route's parked accept; the route
@@ -29,6 +31,8 @@
 import Http.H1
 import Http.Server
 import Http.Session.Pool
+import Http.WebSocket.Frame
+import Http.WebSocket.Handshake
 import HttpServerLeanin
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Clock
@@ -127,6 +131,93 @@ def h2FailureLine : H2Failure → IO Unit
   | .connection detail =>
       IO.eprintln s!"bench-serving h2 connection failure: {detail}"
 
+/-! ## WebSocket upgrade handler and echo continuation -/
+
+/-- Build the `101 Switching Protocols` fields from a validated server handshake: `Upgrade:
+websocket`, `Connection: Upgrade`, `Sec-WebSocket-Accept`, and the selected subprotocol when the
+server chose one. No body and no `Content-Length` or `Transfer-Encoding` field is included. -/
+private def wsHandshakeHeaders
+    (handshake : Http.WebSocket.Handshake.ServerHandshake) :
+    Except String (Array Http.Header) := do
+  let mut fields : Array (String × String) :=
+    #[("Upgrade", "websocket"),
+      ("Connection", "Upgrade"),
+      ("Sec-WebSocket-Accept", handshake.acceptValue)]
+  match handshake.selectedProtocol with
+  | some protocol => fields := fields.push ("Sec-WebSocket-Protocol", protocol)
+  | none => pure ()
+  let mut headers : Array Http.Header := #[]
+  for (name, value) in fields do
+    match Http.Header.of? name value with
+    | .ok header => headers := headers.push header
+    | .error error =>
+        throw s!"the 101 response field {name} is invalid: {reprStr error}"
+  pure headers
+
+/-- Write one server frame on the upgrade channel, reporting an encode refusal as a named failure. -/
+private def wsSendServerFrame (channel : UpgradeChannel 256) (frame : Http.WebSocket.Frame) :
+    LeanIn.Runtime.Pinned Unit := do
+  match Http.WebSocket.encodeServer frame with
+  | .error error =>
+      throw (.userError s!"bench-serving ws-serve: frame encode refused: {reprStr error}")
+  | .ok bytes => UpgradeChannel.send channel bytes
+
+/-- Echo loop over the upgrade channel: decode client frames from the accumulated buffer,
+buffering partial frames across channel reads, echoing data frames with the same FIN and opcode,
+answering a ping with its pong payload, answering a close with a close frame and returning, and
+ignoring pong frames. -/
+private partial def wsEchoLoop (channel : UpgradeChannel 256) (buffer : ByteArray) :
+    LeanIn.Runtime.Pinned Unit := do
+  match Http.WebSocket.decodeClient buffer with
+  | .error error =>
+      throw (.userError s!"bench-serving ws-serve: client frame refused: {reprStr error}")
+  | .ok .incomplete =>
+      match ← UpgradeChannel.recv channel 65536 with
+      | some bytes => wsEchoLoop channel (buffer ++ bytes)
+      | none => pure ()
+  | .ok (.complete frame rest) =>
+      match frame.opcode with
+      | .ping =>
+          wsSendServerFrame channel
+            { fin := true, opcode := .pong, payload := frame.payload }
+          wsEchoLoop channel rest
+      | .pong =>
+          wsEchoLoop channel rest
+      | .close =>
+          let closeFrame : Http.WebSocket.Frame :=
+            match Http.WebSocket.encodeServer
+                { fin := true, opcode := .close, payload := frame.payload } with
+            | .ok _ => { fin := true, opcode := .close, payload := frame.payload }
+            | .error _ => { fin := true, opcode := .close, payload := ByteArray.empty }
+          wsSendServerFrame channel closeFrame
+      | .text | .binary | .continuation =>
+          wsSendServerFrame channel
+            { fin := frame.fin, opcode := frame.opcode, payload := frame.payload }
+          wsEchoLoop channel rest
+
+/-- The pinned handover continuation: start from the bytes already read past the request head
+and run the echo loop on the upgrade channel. -/
+private def wsEchoContinuation (afterHead : ByteArray) (channel : UpgradeChannel 256) :
+    LeanIn.Runtime.Pinned Unit :=
+  wsEchoLoop channel afterHead
+
+/-- The upgrade route handler: validate the RFC 6455 handshake request, answer with the computed
+`101` fields and no body, and hand over to the pinned echo continuation. -/
+def wsUpgradeHandler : PinnedUpgradeHandler HandlerContext (UpgradeChannel 256) :=
+  fun _context request => do
+    match Http.WebSocket.Handshake.validateServerRequest request.head with
+    | .error error =>
+        throw (.userError
+          s!"bench-serving ws-serve: handshake request refused: {reprStr error}")
+    | .ok handshake =>
+        match wsHandshakeHeaders handshake with
+        | .error message => throw (.userError s!"bench-serving ws-serve: {message}")
+        | .ok headers =>
+            pure (.handover
+              { response :=
+                  { status := { code := 101 }, headers := headers, body := none }
+                continuation := wsEchoContinuation })
+
 /-! ## Command line -/
 
 /-- The serving arm selected by `--mode`. -/
@@ -138,6 +229,7 @@ inductive Mode where
   | h1DispatchedMailbox
   | h2Serve
   | h2Inline
+  | wsServe
 deriving BEq, Repr
 
 def Mode.name : Mode → String
@@ -148,6 +240,7 @@ def Mode.name : Mode → String
   | .h1DispatchedMailbox => "h1-dispatched-mailbox"
   | .h2Serve => "h2-serve"
   | .h2Inline => "h2-inline"
+  | .wsServe => "ws-serve"
 
 def parseMode? : String → Option Mode
   | "h1-serve" => some .h1Serve
@@ -157,6 +250,7 @@ def parseMode? : String → Option Mode
   | "h1-dispatched-mailbox" => some .h1DispatchedMailbox
   | "h2-serve" => some .h2Serve
   | "h2-inline" => some .h2Inline
+  | "ws-serve" => some .wsServe
   | _ => none
 
 /-- The default carrier count of the `h1-dispatched-n` arm. -/
@@ -179,7 +273,7 @@ def Options.workersOrDefault (options : Options) (default : Nat) : Nat :=
   options.workers.getD default
 
 def usage : String :=
-  "usage: bench-serving --mode <h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline> [--workers N] [--count N] [--metered]"
+  "usage: bench-serving --mode <h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline|ws-serve> [--workers N] [--count N] [--metered]"
 
 private def parseNatural (flag value : String) : IO Nat := do
   match value.toNat? with
@@ -397,6 +491,25 @@ def runH1DispatchedMailbox (options : Options) (context : HandlerContext) (shutd
   shutdown.stopExecutorOnce
   pure outcome
 
+/-- The pinned `serveUpgrade` route on one carrier: validates the handshake request, writes the
+`101` head, and runs the echo continuation over the accepted connection. -/
+def runWsServe (options : Options) (context : HandlerContext) (shutdown : Shutdown)
+    (watchStdin : Bool) : IO (Except IO.Error Unit) := do
+  let p := 1
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
+  shutdown.registerExecutor executor.stop true
+  let (_carriers, outcome) ←
+    HttpServerLeanin.serveUpgrade executor context p (LeanIn.Runtime.loopback 0)
+      wsUpgradeHandler
+      (fun refusal =>
+        IO.eprintln s!"bench-serving ws-serve: handover refused: {reprStr refusal}")
+      (count? := options.count?)
+      (announce := announcePort shutdown watchStdin)
+  printCarrierSnapshots options.mode options.metered executor
+  shutdown.stopExecutorOnce
+  pure outcome
+
+
 /-- The h2c `serveH2` route on `p` carriers with the given dispatch selection. -/
 def runH2Serve (p : Nat) (dispatch : H2Dispatch) (options : Options) (context : HandlerContext)
     (shutdown : Shutdown) (watchStdin : Bool) : IO (Except IO.Error Unit) := do
@@ -454,6 +567,7 @@ def runMode (options : Options) : IO UInt32 := do
         runH2Serve (options.workersOrDefault defaultH2Workers) .mailbox options context shutdown
           watchStdin
     | .h2Inline => runH2Serve 1 .inline options context shutdown watchStdin
+    | .wsServe => runWsServe options context shutdown watchStdin
   shutdown.stopExecutorOnce
   shutdown.awaitMonitor
   shutdown.stopRuntimeOnce
