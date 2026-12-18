@@ -32,14 +32,16 @@ collapse (LeanIn v0.23.0)**.
 ## Construction
 
 The machine and toolchain for the canonical rows are the ones the drivers report in their
-metadata: the serving-matrix run of `2026-12-16T21:55:34Z` at git head `817a454` and the dispatcher
-run of `2026-12-16T19:28:55Z` at git head `a2f047e` recorded `uname` `Linux 6.18.64` (x86_64), Lean `4.35.0` (commit
-`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), `h2load nghttp2/1.70.0`, Node `v24.21.0`, `cargo 1.98.0`, `rustc 1.98.1`, and the hyper anchor lockfile's `hyper 1.13.1` and `tokio 1.54.2`. The
-microbenchmark executables ran on the same machine and toolchain immediately after the dispatcher
-measurement, at git head `a2f047e`. The decomposition run of `2026-12-16T23:23:07Z` at git head
-`9eb0111` ran on the same reference instance whose `uname` `Linux 6.18.64` (x86_64) the
-serving-matrix and dispatcher runs recorded, and its metadata records Lean `4.35.0` (commit
-`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`).
+metadata: the serving-matrix run of `2026-12-18T13:06:31Z` at git head `87c1a32`, the dispatcher
+run of `2026-12-18T13:07:41Z`, the decomposition run of `2026-12-18T13:07:47Z`, and the WebSocket
+runs of `2026-12-18T13:07:55Z` and `2026-12-18T13:08:16Z`, all at git head `87c1a32`
+(`87c1a325e12733ed172bf65b8bfb837d2351d561`) on one reference instance. The drivers recorded
+`uname` `Linux 6.18.64` (x86_64), `nproc` 7 on the 8-vCPU shape, CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, Lean `4.35.0` (commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`),
+`h2load nghttp2/1.70.0`, Node `v24.21.0`, `cargo 1.98.0`, `rustc 1.98.1`, and the hyper anchor
+lockfile's `hyper 1.13.1` and `tokio 1.54.2`. The microbenchmark executables ran on the same
+machine and toolchain immediately before the serving matrix, at git head `87c1a32`. The host load
+average (`/proc/loadavg`, first field) observed during the run was 0.77 at start and 1.44–1.88
+during and after the measured stages.
 
 What is measured, and what every row carries in common:
 
@@ -262,13 +264,19 @@ What is measured, and what every row carries in common:
 
 The canonical figures come from a leased reference gcloud instance with a fixed machine shape, no
 background noise, no user-profile inheritance, and a reproducible environment others can
-re-measure against: the serving-matrix run of `2026-12-16T21:55:34Z` at git head `817a454`, the
-dispatcher run of `2026-12-16T19:28:55Z` at git head `a2f047e` (v0.22.0), and the decomposition
-run of `2026-12-16T23:23:07Z` at git head `9eb0111`, all on a spot `c4-highcpu-8` (8 vCPU, 16 GB)
-in `europe-west9-a`, booted from the `nixos-x86-64` image with kernel `Linux 6.18.64` (x86_64). The machine has no desktop session or background load; the Lean
-toolchain was provided from a copied Nix store closure, the bench package's git dependencies were
-materialized from a local checkout, and executables were linked with `LEAN_CC` pointing at the dev
-shell's gcc wrapper so they carry the Nix store glibc interpreter.
+re-measure against: the serving-matrix run of `2026-12-18T13:06:31Z` at git head `87c1a32`, the
+dispatcher run of `2026-12-18T13:07:41Z` at git head `87c1a32`, the decomposition run of
+`2026-12-18T13:07:47Z` at git head `87c1a32`, and the WebSocket runs of `2026-12-18T13:07:55Z`
+and `2026-12-18T13:08:16Z` at git head `87c1a32`, all on a spot `c4-highcpu-8` (8 vCPU, 16 GB,
+guest `nproc` 7) in `europe-west9-a`, booted from the `nixos-x86-64` image with kernel `Linux 6.18.64` (x86_64) and CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`. The machine has no
+desktop session or background load; the Lean toolchain was provided from a copied Nix store
+closure (Nix 2.34.9), the bench package's git dependencies (`leanin` `60324d8b` = v0.23.0,
+`sc_tls` `bc21224` = v0.7.0) were materialized from a local checkout, and executables were linked
+with `LEAN_CC` pointing at the dev shell's gcc wrapper so they carry the Nix store glibc
+interpreter. The host load average (`/proc/loadavg`, first field) was 0.77 at start and 1.44–1.88
+during and after the serving matrix and later stages. This run replaces the earlier canonical
+reference-instance run of `2026-12-16`; the superseded 9-arm table is retained below as recorded,
+and the workstation development-loop baselines remain recorded under their own sections.
 
 The workstation development-loop baselines are retained under **Recorded workstation
 development-loop baseline**. They are workstation development-loop baselines, with the caveat
@@ -293,7 +301,7 @@ Per headline row, the event that produces its re-measurement is whichever comes 
 The earlier reference-instance serving run of `2026-12-16T19:23:51Z` at git head `a2f047e`
 recorded the nine-arm table below under a mixed-concurrency construction: h2 arms at `-p h2c -m 8`
 without matched `-m 1` rows. It is kept as recorded and is superseded by the 16-arm run of
-`2026-12-16T21:55:34Z` whose canonical rows are under **Headline rows**.
+`2026-12-18T13:06:31Z` whose canonical rows are under **Headline rows**.
 
 Headline: median req/s across three rounds with min–max. All rows: `h2load -n 10000 -c 4`,
 keep-alive, loopback, fixed 200-byte body, one discard 1000-request warmup on `h1-serve`.
@@ -387,75 +395,75 @@ keep-alive, loopback, fixed 200-byte body, one discard 1000-request warmup on `h
 
 | Row | Median req/s (min–max) | Round 1 | Round 2 | Round 3 | Construction delta |
 | --- | --- | --- | --- | --- | --- |
-| `h1-serve` | 9824.68 (9791.38–10155.57) | 9791.38 | 9824.68 | 10155.57 | `HttpServerLeanin.serve`, pinned group carriers, 1 carrier; `--h1` |
-| `node-h1` | 51966.68 (49294.59–53408.53) | 53408.53 | 51966.68 | 49294.59 | anchor: `node:http`, Node v24.21.0; `--h1` |
-| `h1-shared` | 22203.67 (22173.24–22542.68) | 22173.24 | 22542.68 | 22203.67 | `serveShared` on the caller-owned carrier loop with `ServerContext`, 1 carrier; `--h1` |
-| `hyper-h1` | 140922.48 (140692.49–145511.69) | 140692.49 | 145511.69 | 140922.48 | anchor: hyper 1.13.1 on Tokio 1.54.2; `--h1` |
-| `h1-dispatched-1` | 9874.61 (9522.54–10010.63) | 9522.54 | 10010.63 | 9874.61 | `serveDispatched` inline selection, 1 carrier; `--h1` |
-| `h1-dispatched-n` | 9227.91 (9015.84–13791.71) | 9015.84 | 9227.91 | 13791.71 | `serveDispatched` inline selection, 4 carriers (default N); `--h1` |
-| `h1-dispatched-mailbox` | 8335.36 (8233.48–8618.78) | 8335.36 | 8233.48 | 8618.78 | `serveDispatched` mailbox selection on 1 carrier and 1 mailbox (capacity 64); `--h1` |
-| `h2-serve` | 5679.67 (5650.63–5876.16) | 5650.63 | 5876.16 | 5679.67 | `serveH2` h2c route, per-stream mailbox dispatch, 1 carrier; `-p h2c -m 8` |
-| `h2-serve-m1` | 6168.19 (5760.29–6343.98) | 5760.29 | 6343.98 | 6168.19 | `serveH2` h2c route, per-stream mailbox dispatch, 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
-| `h2-serve-4` | 3949.01 (3528.10–4565.30) | 3949.01 | 3528.10 | 4565.30 | `serveH2` per-stream mailbox dispatch, 4 carriers (`bench-serving --mode h2-serve --workers 4`); `-p h2c -m 8` |
-| `h2-inline` | 8696.91 (8583.69–8850.53) | 8583.69 | 8696.91 | 8850.53 | `serveH2` inline selection (no per-stream mailbox), 1 carrier; `-p h2c -m 8` |
-| `h2-inline-m1` | 7837.25 (7612.54–7841.46) | 7612.54 | 7837.25 | 7841.46 | `serveH2` inline selection (no per-stream mailbox), 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
-| `node-h2` | 52635.18 (51694.28–52838.20) | 51694.28 | 52635.18 | 52838.20 | anchor: `node:http2`, Node v24.21.0; `-p h2c -m 8` |
-| `node-h2-m1` | 36094.57 (33561.89–36828.34) | 36094.57 | 33561.89 | 36828.34 | anchor: `node:http2`, Node v24.21.0; matched `-p h2c -m 1 -c 4` (4 outstanding) |
-| `hyper-h2` | 288176.13 (285046.46–293849.73) | 285046.46 | 293849.73 | 288176.13 | anchor: hyper 1.13.1 on Tokio 1.54.2; `-p h2c -m 8` |
-| `hyper-h2-m1` | 117005.59 (114420.40–122583.57) | 122583.57 | 114420.40 | 117005.59 | anchor: hyper 1.13.1 on Tokio 1.54.2; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+| `h1-serve` | 7767.55 (7758.93–7847.61) | 7767.55 | 7847.61 | 7758.93 | `HttpServerLeanin.serve`, pinned group carriers, 1 carrier; `--h1` |
+| `node-h1` | 48291.45 (43544.71–53231.41) | 43544.71 | 53231.41 | 48291.45 | anchor: `node:http`, Node v24.21.0; `--h1` |
+| `h1-shared` | 24120.56 (24017.16–24233.67) | 24120.56 | 24233.67 | 24017.16 | `serveShared` on the caller-owned carrier loop with `ServerContext`, 1 carrier; `--h1` |
+| `hyper-h1` | 141406.71 (135047.54–143465.85) | 135047.54 | 141406.71 | 143465.85 | anchor: hyper 1.13.1 on Tokio 1.54.2; `--h1` |
+| `h1-dispatched-1` | 5415.68 (5288.16–5640.62) | 5415.68 | 5288.16 | 5640.62 | `serveDispatched` inline selection, 1 carrier; `--h1` |
+| `h1-dispatched-n` | 4298.52 (3113.68–4302.80) | 4298.52 | 4302.80 | 3113.68 | `serveDispatched` inline selection, 4 carriers (default N); `--h1` |
+| `h1-dispatched-mailbox` | 4591.00 (4405.86–4619.59) | 4619.59 | 4405.86 | 4591.00 | `serveDispatched` mailbox selection on 1 carrier and 1 mailbox (capacity 64); `--h1` |
+| `h2-serve` | 6383.96 (6187.74–6410.50) | 6410.50 | 6187.74 | 6383.96 | `serveH2` h2c route, per-stream mailbox dispatch, 1 carrier; `-p h2c -m 8` |
+| `h2-serve-m1` | 4952.59 (4929.23–5121.18) | 4952.59 | 5121.18 | 4929.23 | `serveH2` h2c route, per-stream mailbox dispatch, 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+| `h2-serve-4` | 6320.27 (6268.10–6383.77) | 6268.10 | 6383.77 | 6320.27 | `serveH2` per-stream mailbox dispatch, 4 carriers (`bench-serving --mode h2-serve --workers 4`); `-p h2c -m 8` |
+| `h2-inline` | 6878.76 (6834.16–7122.16) | 6878.76 | 6834.16 | 7122.16 | `serveH2` inline selection (no per-stream mailbox), 1 carrier; `-p h2c -m 8` |
+| `h2-inline-m1` | 6066.58 (6057.54–6108.47) | 6066.58 | 6108.47 | 6057.54 | `serveH2` inline selection (no per-stream mailbox), 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+| `node-h2` | 55442.51 (53630.81–56048.16) | 53630.81 | 56048.16 | 55442.51 | anchor: `node:http2`, Node v24.21.0; `-p h2c -m 8` |
+| `node-h2-m1` | 36656.35 (34102.34–36682.98) | 36656.35 | 34102.34 | 36682.98 | anchor: `node:http2`, Node v24.21.0; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+| `hyper-h2` | 272360.82 (270182.64–282781.44) | 272360.82 | 282781.44 | 270182.64 | anchor: hyper 1.13.1 on Tokio 1.54.2; `-p h2c -m 8` |
+| `hyper-h2-m1` | 114854.08 (114822.43–120864.91) | 114854.08 | 114822.43 | 120864.91 | anchor: hyper 1.13.1 on Tokio 1.54.2; matched `-p h2c -m 1 -c 4` (4 outstanding) |
 
 Per-round raw h2load figures bound to the same runs:
 
 | Round | Arm | req/s | p50 | p99 |
 | --- | --- | --- | --- | --- |
-| 1 | `h1-serve` | 9791.38 | 406us | 456us |
-| 1 | `node-h1` | 53408.53 | 50us | 246us |
-| 1 | `h1-shared` | 22173.24 | 179us | 203us |
-| 1 | `hyper-h1` | 140692.49 | 26us | 48us |
-| 1 | `h1-dispatched-1` | 9522.54 | 415us | 540us |
-| 1 | `h1-dispatched-n` | 9015.84 | 336us | 637us |
-| 1 | `h1-dispatched-mailbox` | 8335.36 | 477us | 551us |
-| 1 | `h2-serve` | 5650.63 | 5.58ms | 6.75ms |
-| 1 | `h2-serve-m1` | 5760.29 | 683us | 835us |
-| 1 | `h2-serve-4` | 3949.01 | 5.69ms | 13.23ms |
-| 1 | `h2-inline` | 8583.69 | 3.71ms | 3.98ms |
-| 1 | `h2-inline-m1` | 7612.54 | 520us | 643us |
-| 1 | `node-h2` | 51694.28 | 463us | 2.30ms |
-| 1 | `node-h2-m1` | 36094.57 | 68us | 416us |
-| 1 | `hyper-h2` | 285046.46 | 87us | 159us |
-| 1 | `hyper-h2-m1` | 122583.57 | 24us | 47us |
-| 2 | `h1-serve` | 9824.68 | 405us | 471us |
-| 2 | `node-h1` | 51966.68 | 48us | 244us |
-| 2 | `h1-shared` | 22542.68 | 177us | 200us |
-| 2 | `hyper-h1` | 145511.69 | 25us | 47us |
-| 2 | `h1-dispatched-1` | 10010.63 | 399us | 451us |
-| 2 | `h1-dispatched-n` | 9227.91 | 330us | 634us |
-| 2 | `h1-dispatched-mailbox` | 8233.48 | 484us | 564us |
-| 2 | `h2-serve` | 5876.16 | 5.42ms | 6.38ms |
-| 2 | `h2-serve-m1` | 6343.98 | 630us | 713us |
-| 2 | `h2-serve-4` | 3528.10 | 7.54ms | 13.89ms |
-| 2 | `h2-inline` | 8696.91 | 3.69ms | 4.02ms |
-| 2 | `h2-inline-m1` | 7837.25 | 508us | 614us |
-| 2 | `node-h2` | 52635.18 | 452us | 2.32ms |
-| 2 | `node-h2-m1` | 33561.89 | 79us | 390us |
-| 2 | `hyper-h2` | 293849.73 | 84us | 156us |
-| 2 | `hyper-h2-m1` | 114420.40 | 26us | 48us |
-| 3 | `h1-serve` | 10155.57 | 395us | 439us |
-| 3 | `node-h1` | 49294.59 | 56us | 264us |
-| 3 | `h1-shared` | 22203.67 | 179us | 201us |
-| 3 | `hyper-h1` | 140922.48 | 26us | 50us |
-| 3 | `h1-dispatched-1` | 9874.61 | 404us | 453us |
-| 3 | `h1-dispatched-n` | 13791.71 | 285us | 373us |
-| 3 | `h1-dispatched-mailbox` | 8618.78 | 467us | 529us |
-| 3 | `h2-serve` | 5679.67 | 5.55ms | 7.11ms |
-| 3 | `h2-serve-m1` | 6168.19 | 639us | 754us |
-| 3 | `h2-serve-4` | 4565.30 | 6.85ms | 9.23ms |
-| 3 | `h2-inline` | 8850.53 | 3.59ms | 4.18ms |
-| 3 | `h2-inline-m1` | 7841.46 | 507us | 633us |
-| 3 | `node-h2` | 52838.20 | 420us | 2.50ms |
-| 3 | `node-h2-m1` | 36828.34 | 68us | 379us |
-| 3 | `hyper-h2` | 288176.13 | 85us | 165us |
-| 3 | `hyper-h2-m1` | 117005.59 | 25us | 48us |
+| 1 | `h1-serve` | 7767.55 | 513us | 575us |
+| 1 | `node-h1` | 43544.71 | 58us | 256us |
+| 1 | `h1-shared` | 24120.56 | 165us | 182us |
+| 1 | `hyper-h1` | 135047.54 | 28us | 47us |
+| 1 | `h1-dispatched-1` | 5415.68 | 732us | 831us |
+| 1 | `h1-dispatched-n` | 4298.52 | 686us | 1.22ms |
+| 1 | `h1-dispatched-mailbox` | 4619.59 | 870us | 973us |
+| 1 | `h2-serve` | 6410.50 | 4.58ms | 7.81ms |
+| 1 | `h2-serve-m1` | 4952.59 | 790us | 1.38ms |
+| 1 | `h2-serve-4` | 6268.10 | 3.64ms | 7.43ms |
+| 1 | `h2-inline` | 6878.76 | 4.65ms | 5.11ms |
+| 1 | `h2-inline-m1` | 6066.58 | 651us | 815us |
+| 1 | `node-h2` | 53630.81 | 450us | 2.02ms |
+| 1 | `node-h2-m1` | 36656.35 | 67us | 411us |
+| 1 | `hyper-h2` | 272360.82 | 92us | 161us |
+| 1 | `hyper-h2-m1` | 114854.08 | 24us | 48us |
+| 2 | `h1-serve` | 7847.61 | 508us | 559us |
+| 2 | `node-h1` | 53231.41 | 43us | 222us |
+| 2 | `h1-shared` | 24233.67 | 164us | 182us |
+| 2 | `hyper-h1` | 141406.71 | 26us | 47us |
+| 2 | `h1-dispatched-1` | 5288.16 | 760us | 814us |
+| 2 | `h1-dispatched-n` | 4302.80 | 680us | 1.21ms |
+| 2 | `h1-dispatched-mailbox` | 4405.86 | 901us | 1.03ms |
+| 2 | `h2-serve` | 6187.74 | 4.77ms | 8.07ms |
+| 2 | `h2-serve-m1` | 5121.18 | 763us | 1.24ms |
+| 2 | `h2-serve-4` | 6383.77 | 3.59ms | 7.40ms |
+| 2 | `h2-inline` | 6834.16 | 4.67ms | 5.11ms |
+| 2 | `h2-inline-m1` | 6108.47 | 644us | 842us |
+| 2 | `node-h2` | 56048.16 | 431us | 2.08ms |
+| 2 | `node-h2-m1` | 34102.34 | 79us | 398us |
+| 2 | `hyper-h2` | 282781.44 | 88us | 163us |
+| 2 | `hyper-h2-m1` | 114822.43 | 25us | 47us |
+| 3 | `h1-serve` | 7758.93 | 515us | 561us |
+| 3 | `node-h1` | 48291.45 | 56us | 241us |
+| 3 | `h1-shared` | 24017.16 | 166us | 182us |
+| 3 | `hyper-h1` | 143465.85 | 26us | 45us |
+| 3 | `h1-dispatched-1` | 5640.62 | 702us | 826us |
+| 3 | `h1-dispatched-n` | 3113.68 | 1.19ms | 1.62ms |
+| 3 | `h1-dispatched-mailbox` | 4591.00 | 867us | 981us |
+| 3 | `h2-serve` | 6383.96 | 4.62ms | 7.82ms |
+| 3 | `h2-serve-m1` | 4929.23 | 796us | 1.25ms |
+| 3 | `h2-serve-4` | 6320.27 | 3.62ms | 7.40ms |
+| 3 | `h2-inline` | 7122.16 | 4.46ms | 4.93ms |
+| 3 | `h2-inline-m1` | 6057.54 | 652us | 833us |
+| 3 | `node-h2` | 55442.51 | 431us | 2.02ms |
+| 3 | `node-h2-m1` | 36682.98 | 62us | 424us |
+| 3 | `hyper-h2` | 270182.64 | 93us | 165us |
+| 3 | `hyper-h2-m1` | 120864.91 | 23us | 45us |
 
 On the product question recorded on issue #107 — whether a trivial h2 handler pays a mailbox hop —
 the inline selection's row sits beside `h2-serve`'s on this machine. `h2-inline` runs
@@ -466,9 +474,13 @@ dispatch, offering each stream's `H2WorkItem` to a per-stream bounded mailbox re
 per-stream worker. Handshake, pure-core feeding, event channel, blocking pool, and response framing
 are shared; the dispatch selection is the difference. On this machine the inline selection is
 faster than the per-stream mailbox in both the `-m 8` and matched `-m 1` pairs: at `-p h2c -m 8`,
-`h2-inline` median 8696.91 req/s (8583.69–8850.53) against `h2-serve` median 5679.67 req/s
-(5650.63–5876.16); at `-p h2c -m 1 -c 4`, `h2-inline-m1` median 7837.25 req/s (7612.54–7841.46)
-against `h2-serve-m1` median 6168.19 req/s (5760.29–6343.98).
+`h2-inline` median 6878.76 req/s (6834.16–7122.16) against `h2-serve` median 6383.96 req/s
+(6187.74–6410.50); at `-p h2c -m 1 -c 4`, `h2-inline-m1` median 6066.58 req/s (6057.54–6108.47)
+against `h2-serve-m1` median 4952.59 req/s (4929.23–5121.18).
+
+An immediate repeat of the full serving matrix on the same reference instance reproduced every
+arm's median within ±3% except `h1-dispatched-n` (the noisiest arm in both runs) and `node-h1`
+(+7.4%), with `h1-serve`, `h1-shared`, `h2-serve`, `h2-serve-4` and `h2-inline` within ±2%.
 
 ### Outbound dispatcher
 
@@ -478,25 +490,25 @@ twice per run, fixed 200-byte body from a `bench-serving --mode h2-serve` peer.
 
 | Row | Median streams/s (min–max) | Pass 1 | Pass 2 | Construction delta |
 | --- | --- | --- | --- | --- |
-| `baseline` | 5123.29 (4988.96–5257.62) | 5257.62 | 4988.96 | No saturator on the loop owner |
-| `worker0-contention` | 394.915 (394.23–395.60) | 394.23 | 395.60 | Calibrated worker-0 pinned-lane saturator: 24 `parseRequestHead` iterations per ~100 us slice (~97 us measured per slice), re-submitted via `Executor.pushPinnedRaw` during the pass |
+| `baseline` | 4837.765 (4796.50–4879.03) | 4879.03 | 4796.50 | No saturator on the loop owner |
+| `worker0-contention` | 364.6 (363.84–365.36) | 365.36 | 363.84 | Calibrated worker-0 pinned-lane saturator: 24 `parseRequestHead` iterations per ~100 us slice (~97 us measured per slice), re-submitted via `Executor.pushPinnedRaw` during the pass |
 
 Per-pass raw dispatcher figures:
 
 | Arm | Pass | streams/s | p50 | p99 |
 | --- | --- | --- | --- | --- |
-| `baseline` | 1 | 5257.62 | 754.616us | 1.031ms |
-| `baseline` | 2 | 4988.96 | 793.573us | 1.057ms |
-| `worker0-contention` | 1 | 394.23 | 10.200ms | 10.606ms |
-| `worker0-contention` | 2 | 395.60 | 10.169ms | 10.683ms |
+| `baseline` | 1 | 4879.03 | 797.411us | 1.135ms |
+| `baseline` | 2 | 4796.50 | 803.343us | 1.158ms |
+| `worker0-contention` | 1 | 365.36 | 10.932ms | 11.582ms |
+| `worker0-contention` | 2 | 363.84 | 11.024ms | 12.298ms |
 
 The contention arm measures what occupying the loop owner's lane costs under disclosed CPU work: the
 saturator's slices run the repository's own request-head parse (`Http.H1.parseRequestHead`,
 calibrated at 24 iterations per ~100 us slice) as a stand-in for application CPU work — a
 client-side dispatcher has no literal HTTP handler, and a server-side handler's cost under real
 load is what the serving matrix measures. With the loop owner occupied by those slices, throughput
-falls from the baseline median 5123.29 streams/s to 394.915 streams/s, per-stream p50 latency
-moves from 754.616–793.573us to 10.169–10.200ms, and p99 moves to 10.606–10.683ms.
+falls from the baseline median 4837.765 streams/s to 364.6 streams/s, per-stream p50 latency
+moves from 797.411–803.343us to 10.932–11.024ms, and p99 moves to 11.582–12.298ms.
 
 ### Pure-core microbenchmarks
 
@@ -506,19 +518,19 @@ index, every timed call sanity-checked and checksummed.
 
 | Row | Arm | Median ns/op (min–max) | Pass 1 | Pass 2 | Construction delta |
 | --- | --- | --- | --- | --- | --- |
-| `bench-h1-head-parse` | `parseRequestHead` | 8235.5 (8215–8256) | 8256 | 8215 | `Http.H1.parseRequestHead` over one of four fixed in-memory GET request heads (4 headers), default `Http.Wire.Limits`; one parse per op |
-| `bench-h2-frame-decode` | `decodeHeader` | 119 (119–119) | 119 | 119 | `Http.H2.Codec.decodeHeader` over four fixed frame headers in a rotation selected by the iteration index; one op covers four header decodes |
-| `bench-h2-frame-decode` | `decode` | 448 (447–449) | 447 | 449 | `Http.H2.Codec.decode` over the same four fixed frames (SETTINGS, HEADERS, DATA, WINDOW_UPDATE) in a rotated order; one op covers four frame decodes |
-| `bench-hpack-encode` | `encodeHeaderList` | 2782.5 (2782–2783) | 2783 | 2782 | `Http.H2.Codec.Hpack.encodeHeaderList` over one of four fixed 7-field header lists with a fresh empty dynamic table per call; one header list per op |
-| `bench-hpack-encode` | `encodeHeadersDynamic` | 2786 (2778–2794) | 2794 | 2778 | `Http.H2.Codec.Hpack.encodeHeadersDynamic` over the same four 7-field lists with a fresh empty dynamic table per call; one header list per op |
-| `bench-hpack-decode` | `decodeHeaders` | 2646 (2645–2647) | 2645 | 2647 | `Http.H2.Codec.Hpack.decodeHeaders` over one of four fixed pre-encoded 7-field blocks with a fresh default dynamic table per call and `maxHeaderListSize` 65536; one block per op |
+| `bench-h1-head-parse` | `parseRequestHead` | 8944 (8939–8949) | 8939 | 8949 | `Http.H1.parseRequestHead` over one of four fixed in-memory GET request heads (4 headers), default `Http.Wire.Limits`; one parse per op |
+| `bench-h2-frame-decode` | `decodeHeader` | 128 (127–129) | 127 | 129 | `Http.H2.Codec.decodeHeader` over four fixed frame headers in a rotation selected by the iteration index; one op covers four header decodes |
+| `bench-h2-frame-decode` | `decode` | 596 (595–597) | 595 | 597 | `Http.H2.Codec.decode` over the same four fixed frames (SETTINGS, HEADERS, DATA, WINDOW_UPDATE) in a rotated order; one op covers four frame decodes |
+| `bench-hpack-encode` | `encodeHeaderList` | 2838 (2813–2863) | 2813 | 2863 | `Http.H2.Codec.Hpack.encodeHeaderList` over one of four fixed 7-field header lists with a fresh empty dynamic table per call; one header list per op |
+| `bench-hpack-encode` | `encodeHeadersDynamic` | 2833.5 (2830–2837) | 2830 | 2837 | `Http.H2.Codec.Hpack.encodeHeadersDynamic` over the same four 7-field lists with a fresh empty dynamic table per call; one header list per op |
+| `bench-hpack-decode` | `decodeHeaders` | 2720.5 (2715–2726) | 2715 | 2726 | `Http.H2.Codec.Hpack.decodeHeaders` over one of four fixed pre-encoded 7-field blocks with a fresh default dynamic table per call and `maxHeaderListSize` 65536; one block per op |
 
 ### HTTP/2 serving-cost decomposition
 
-Recorded by the `bench-h2-decomp` instrument run of `2026-12-16T23:23:07Z` at git head
-`9eb0111` on the leased reference instance (spot `c4-highcpu-8`, 8 vCPU, 16 GB, `europe-west9-a`,
-`Linux 6.18.64`, x86_64) with Lean `4.35.0` (commit
-`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), against a `bench-serving --mode h2-serve` peer
+Recorded by the `bench-h2-decomp` instrument run of `2026-12-18T13:07:47Z` at git head
+`87c1a32` on the leased reference instance (spot `c4-highcpu-8`, 8 vCPU, 16 GB, `europe-west9-a`,
+`Linux 6.18.64`, x86_64, CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`) with Lean `4.35.0`
+(commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), against a `bench-serving --mode h2-serve` peer
 (1 carrier, fixed 200-byte body). The instrument exited 0 and the peer exited 0 after stdin EOF.
 
 The six component rows are an in-memory, single-threaded mirror of the shipped `serveH2` route's
@@ -534,12 +546,12 @@ the median across the two passes (the midpoint of the two values) with min–max
 
 | Row | Median ns/op (min–max) | Pass 1 | Pass 2 | Construction delta |
 | --- | --- | --- | --- | --- |
-| `frame-decode` | 229.5 (184–275) | 184 | 275 | `Http.H2.Codec.decodeHeader` plus `Http.H2.Codec.decode` over the fixed request HEADERS frame (END_STREAM and END_HEADERS), rotated across stream identifiers 1, 3, 5, 7; the handshake SETTINGS frame is decoded once outside the timed op — the mirror of the route's `parseOneFrame` |
-| `hpack-decode` | 2795.5 (2616–2975) | 2616 | 2975 | `Http.H2.Server.decodeRequestHead` over the fixed request header block with one connection-wide dynamic table held across the pass; the block is encoded `withoutIndexing`, so the held table stays at its steady-state empty contents — the mirror of the route's connection-wide table |
-| `stream-state-offer` | 3046.5 (2970–3123) | 2970 | 3123 | `Http.H2.Server.step` over the request HEADERS event from the post-handshake state, plus `LeanIn.Task.Sync.Channel.new` at the route's per-stream mailbox capacity (8) and a `trySend`-only offer of a work-item-shaped message — the mirror of `openStreamIO`; the handshake SETTINGS is stepped once outside the timed op |
-| `drain-await-handler` | 1010 (988–1032) | 988 | 1032 | one `Channel.recv` of the offered item, the trivial handler call returning the prebuilt fixed response, the drain-after-work `recv` returning closed for a bodyless request, and a per-stream outcome cell resolve/await shaped like the route's publish handling |
-| `response-encode` | 1412 (1408–1416) | 1408 | 1416 | `Http.H2.Server.encodeResponseHead` for the fixed response head plus `Http.H2.Codec.encode` of the response HEADERS frame and the one END_STREAM DATA frame, rotated across stream identifiers 1, 3, 5, 7 |
-| `socket-write` | 19971.5 (19629–20314) | 20314 | 19629 | the response-side core work through `Http.H2.Server.step` over the response events (`responseHead`, `responseChunk` carrying the 200-byte body, `bodyConsumed` of 0 octets), producing the HEADERS and END_STREAM DATA write actions, plus a real loopback TCP write of the encoded response frame bytes to a draining peer opened once per pass (LeanIn listener plus outbound connect inside the executable; the pass validates total drained octets equal the encoded response octets). For the bodyless payload the shipped route emits no `WINDOW_UPDATE`: the credit-return path runs through the `bodyConsumed` bookkeeping and produces no frame |
+| `frame-decode` | 221 (217–225) | 225 | 217 | `Http.H2.Codec.decodeHeader` plus `Http.H2.Codec.decode` over the fixed request HEADERS frame (END_STREAM and END_HEADERS), rotated across stream identifiers 1, 3, 5, 7; the handshake SETTINGS frame is decoded once outside the timed op — the mirror of the route's `parseOneFrame` |
+| `hpack-decode` | 3077 (3059–3095) | 3095 | 3059 | `Http.H2.Server.decodeRequestHead` over the fixed request header block with one connection-wide dynamic table held across the pass; the block is encoded `withoutIndexing`, so the held table stays at its steady-state empty contents — the mirror of the route's connection-wide table |
+| `stream-state-offer` | 3932 (3888–3976) | 3976 | 3888 | `Http.H2.Server.step` over the request HEADERS event from the post-handshake state, plus `LeanIn.Task.Sync.Channel.new` at the route's per-stream mailbox capacity (8) and a `trySend`-only offer of a work-item-shaped message — the mirror of `openStreamIO`; the handshake SETTINGS is stepped once outside the timed op |
+| `drain-await-handler` | 887.5 (865–910) | 865 | 910 | one `Channel.recv` of the offered item, the trivial handler call returning the prebuilt fixed response, the drain-after-work `recv` returning closed for a bodyless request, and a per-stream outcome cell resolve/await shaped like the route's publish handling |
+| `response-encode` | 1583 (1540–1626) | 1626 | 1540 | `Http.H2.Server.encodeResponseHead` for the fixed response head plus `Http.H2.Codec.encode` of the response HEADERS frame and the one END_STREAM DATA frame, rotated across stream identifiers 1, 3, 5, 7 |
+| `socket-write` | 24513 (24413–24613) | 24413 | 24613 | the response-side core work through `Http.H2.Server.step` over the response events (`responseHead`, `responseChunk` carrying the 200-byte body, `bodyConsumed` of 0 octets), producing the HEADERS and END_STREAM DATA write actions, plus a real loopback TCP write of the encoded response frame bytes to a draining peer opened once per pass (LeanIn listener plus outbound connect inside the executable; the pass validates total drained octets equal the encoded response octets). For the bodyless payload the shipped route emits no `WINDOW_UPDATE`: the credit-return path runs through the `bodyConsumed` bookkeeping and produces no frame |
 
 The bench-side message offered through the mailbox is the instrument's own work-item-shaped
 value (a stream identifier and the decoded request head): the route's `H2WorkItem` and
@@ -566,8 +578,8 @@ them (W2's stage-timing ring).
 
 | Pass | Cycle p50 | In-memory stage sum (5 rows) | Socket/loopback row | Corrected remainder ns | (Original remainder ns) |
 | --- | --- | --- | --- | --- | --- |
-| 1 | 304.508us | 8,493.5 | 19,971.5 | 296,014.5 | 276,028 |
-| 2 | 272.892us | 7,688 | 19,629 | 265,204 | 244,442 |
+| 1 | 359.560us | 9,787 | 24,413 | 349,773 | 325,360 |
+| 2 | 389.873us | 9,614 | 24,613 | 380,259 | 355,646 |
 
 The corrected remainder subtracts only the five in-memory stage rows (frame-decode, hpack-decode,
 stream-state-offer, drain-await-handler, response-encode) from the cycle p50; the socket/loopback
@@ -584,6 +596,46 @@ and everything else the in-memory mirror does not model.
 is claimed.
 
 The instrument's caveat line reads `these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance`, printed unconditionally as both existing drivers (the serving-matrix and dispatcher drivers) print theirs; on the leased reference instance the recorded figures are the canonical rows under the Reference-instance cadence.
+
+### WebSocket rows
+
+Recorded by the two `bench-websocket` runs of `2026-12-18T13:07:55Z` (sequential arms) and
+`2026-12-18T13:08:16Z` (concurrent arms) at git head `87c1a32` on the same reference instance
+(kernel `Linux 6.18.64`, x86_64, guest `nproc` 7, CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`, Lean `4.35.0` commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), against a
+`bench-serving --mode ws-serve` peer and the `ws-ceiling-peer` raw TCP octet echo peer on
+loopback, with the same construction as the workstation WebSocket sections (three rounds, 500
+messages per round, 100 fresh upgrade connections, 20 discard warmup echoes, no CPU pinning; the
+concurrent arms run `--connections 4 --in-flight 4 --workers 4` with 2000 messages per round
+across the four connections). Headline: median across three rounds with min–max; rounds are shown
+raw in the recorded logs and never averaged. These figures are recorded documentation facts and
+are never asserted in contracts.
+
+Upgrade latency (connect to validated handshake):
+
+| Arm | Median p50 (min–max) | Median p99 (min–max) |
+| --- | --- | --- |
+| `upgrade-pinned` | 395.871us (382.173us–400.069us) | 459.934us (445.885us–524.693us) |
+| `upgrade-ordinary` | 379.810us (369.738us–384.995us) | 473.905us (427.077us–496.486us) |
+
+Echo message arms, socket view arms and ceiling control arms (msgs/s):
+
+| Size | `pinned` msgs/s (min–max) | `ordinary` msgs/s (min–max) | `socket` msgs/s (min–max) | `ceiling` msgs/s (min–max) |
+| --- | --- | --- | --- | --- |
+| 16 | 13281.57 (13251.94–13831.05) | 13750.56 (13372.50–13800.38) | 12879.77 (12444.24–12988.86) | 16185.76 (16029.07–16444.20) |
+| 64 | 13359.42 (13302.88–13568.24) | 13324.09 (13186.26–13383.95) | 12668.19 (12663.97–12796.88) | 16655.28 (15834.64–16742.07) |
+| 256 | 12680.46 (12494.56–12855.26) | 12839.89 (12289.63–12847.79) | 12336.75 (12171.78–12588.35) | 15781.09 (15195.06–15914.55) |
+| 512 | 12202.68 (12024.22–12319.13) | 12296.32 (11992.89–12691.79) | 11870.42 (11641.24–12140.11) | 15135.60 (14665.98–15741.65) |
+| 65536 | 1085.96 (1073.26–1095.32) | 1074.18 (1072.35–1093.41) | 1076.91 (1072.11–1084.12) | 1859.39 (1831.23–1900.80) |
+
+Concurrent multi-connection arms (`connections=4`, `in_flight=4`, 2000 messages per round):
+
+| Size | `concurrent-pinned` msgs/s (min–max) | `concurrent-ordinary` msgs/s (min–max) |
+| --- | --- | --- |
+| 16 | 17945.72 (17914.93–22503.28) | 18776.54 (13035.25–18920.16) |
+| 64 | 18014.13 (17130.06–19480.02) | 18527.09 (18085.39–18934.19) |
+| 256 | 19299.74 (16534.59–19876.13) | 16640.70 (15211.66–16955.07) |
+| 512 | 18008.59 (16946.87–18178.67) | 17909.64 (17732.18–18583.97) |
+| 65536 | 2281.66 (2270.83–2293.00) | 2300.98 (2282.56–2317.88) |
 
 ## Recorded workstation development-loop baseline
 
