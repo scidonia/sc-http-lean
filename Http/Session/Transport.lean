@@ -113,6 +113,138 @@ def h2StreamHandle (streamId : UInt32) (handle : StreamHandle Http.H2.StreamErro
     StreamHandle Http.H2.StreamError :=
   { handle with unprocessed? := h2Unprocessed? streamId }
 
+/-! ## Owner-lane identity and stream capability -/
+
+/-- One owner worker's identity: the executor instance and the worker index within it. The
+constructor and fields are private; `OwnerToken.ofWorker` is the only way to mint one, so an
+adapter cannot fabricate a token by matching another worker's internals. -/
+structure OwnerToken where
+  private mk ::
+  private instanceId : Nat
+  private index : Nat
+deriving Repr, BEq, DecidableEq
+
+namespace OwnerToken
+
+/-- Mint worker `index` of executor instance `instanceId`. -/
+def ofWorker (instanceId index : Nat) : OwnerToken := ⟨instanceId, index⟩
+
+end OwnerToken
+
+/-- A resource's owner-lane binding: `.shared` admits any context; `.bound owner` requires the
+observed current token to equal `owner`. -/
+inductive OwnerGuard where
+  | shared
+  | bound (owner : OwnerToken)
+deriving Repr, BEq, DecidableEq
+
+/-- Typed owner-lane refusal. -/
+inductive OwnerRefusal where
+  /-- The observed lane belongs to a different worker than the owner the resource is bound to. -/
+  | wrongWorker
+  /-- No owner-lane identity is available in the current context. -/
+  | unboundContext
+deriving Repr, BEq, DecidableEq
+
+/-- Check `guard` against the owner token observed in the current context. `.shared` admits every
+observation without reading it; `.bound owner` requires an observed token equal to `owner`. -/
+def OwnerGuard.check (guard : OwnerGuard) (observed : Option OwnerToken) :
+    Except OwnerRefusal Unit :=
+  match guard, observed with
+  | .shared, _ => .ok ()
+  | .bound owner, some token => if token == owner then .ok () else .error .wrongWorker
+  | .bound _, none => .error .unboundContext
+
+/-- Adapter observation of the current owner lane, read at every use (never cached). -/
+structure OwnerLane where
+  /-- The owning worker token of the caller's current context, or `none` when no lane identity is
+  available. -/
+  current? : IO (Option OwnerToken)
+
+namespace OwnerLane
+
+/-- Require an observed owner lane in the caller's current context. -/
+def require (lane : OwnerLane) : IO (Except OwnerRefusal OwnerToken) := do
+  match ← lane.current? with
+  | some token => pure (.ok token)
+  | none => pure (.error .unboundContext)
+
+end OwnerLane
+
+/-- Which response-stream shape a unified stream request asks for. -/
+inductive StreamKind where
+  /-- A single response, awaited as one whole response. -/
+  | awaitOnly
+  /-- A duplex exchange whose response body is delivered incrementally while the request is live. -/
+  | duplex
+  /-- A subscription whose message payloads are delivered incrementally. -/
+  | subscription
+deriving Repr, BEq, DecidableEq
+
+/-- One increment observed on a unified incremental stream. -/
+inductive StreamEvent where
+  /-- A raw response-body piece, carrying data bytes or trailing fields. -/
+  | piece (piece : Http.StreamPiece)
+  /-- One subscription message payload. -/
+  | message (payload : ByteArray)
+
+/-- Typed refusal raised by the unified stream policy before or during a stream operation. This
+type is distinct from the legacy `StreamFailure` vocabulary, whose constructor set is unchanged. -/
+inductive StreamRefusal where
+  /-- The current owner lane is a different worker than the resource's owner. -/
+  | wrongWorker
+  /-- No owner-lane identity is available in the current context. -/
+  | unboundContext
+  /-- The delivered or assembled body exceeded the selected `limit` octets. -/
+  | bodyTooLarge (limit : Nat)
+  /-- A followable redirect response's `Location` value is not representable by the shared `Url`
+  model. The raw header value is preserved. -/
+  | unsupportedLocation (value : String)
+  /-- The transport does not serve the requested `kind` of stream. -/
+  | unsupportedKind (kind : StreamKind)
+deriving Repr, BEq, DecidableEq
+
+/-- Why a unified stream operation produced no result: the adapter's own typed stream failure, or
+a policy refusal raised by the owner guard, body bound, redirect resolution or stream kind. -/
+inductive StreamPolicyFailure (Error : Type) where
+  /-- The adapter's typed stream failure. -/
+  | stream (failure : StreamFailure Error)
+  /-- The policy refused the operation with a typed stream refusal. -/
+  | refusal (refusal : StreamRefusal)
+deriving Repr, BEq
+
+/-- Per-call unified stream controls. -/
+structure StreamOptions where
+  /-- Whether a followable redirect response's `Location` is followed to the next hop. -/
+  followRedirects : Bool := true
+  /-- The most response-body octets the policy will deliver or return, counting content-encoded
+  bytes as delivered without decoding; `none` leaves the body unbounded. -/
+  maxBodyBytes : Option Nat := none
+  /-- The owner-lane binding the handle is checked against at open and at every operation. -/
+  ownerGuard : OwnerGuard := .shared
+deriving Repr, BEq, DecidableEq
+
+/-- The raw handle one adapter returns for one unified stream attempt. Its operations are typed in
+the transport monad `m`; returned refusals are passed through unchanged by the policy, while a
+thrown adapter error is reported as `StreamFailure.adapterFailure`. -/
+structure RawStream (Error : Type) (m : Type → Type := IO) where
+  /-- The stream identifier once the adapter allocated one, or `none` while the request waits for
+  admission. -/
+  streamId? : m (Except (StreamPolicyFailure Error) (Option UInt32))
+  /-- Wait for this attempt's terminal response or failure. -/
+  await : m (Except (StreamPolicyFailure Error) Response)
+  /-- Read the next incremental stream event, when the adapter serves one. -/
+  next? : Option (m (Except (StreamPolicyFailure Error) (Option StreamEvent))) := none
+  /-- Complete the client side of the stream, when the adapter serves that operation. -/
+  complete? : Option (m (Except (StreamPolicyFailure Error) Unit)) := none
+  /-- Cancel this handle. -/
+  cancel : m (Except (StreamPolicyFailure Error) Unit)
+  /-- Deliver the caller's deadline signal to this handle. -/
+  deadline : m (Except (StreamPolicyFailure Error) Unit)
+  /-- Whether `error` proves the peer did not process this stream's request, which makes the
+  request safe to replay even when its method is not idempotent. -/
+  unprocessed? : Error → Bool := fun _ => false
+
 /-- How a session sends one exchange. -/
 structure Transport (Error : Type) (m : Type → Type := IO) where
   /-- Send `request` and return the whole response, or the transport's typed failure. This legacy
@@ -143,5 +275,10 @@ structure Transport (Error : Type) (m : Type → Type := IO) where
   exchange. -/
   openStream? :
     Option (Request → m (Except (StreamFailure Error) (StreamHandle Error m))) := none
+  /-- Unified raw stream capability. When absent, `.awaitOnly` falls back to `openStream?` and
+  `.duplex`/`.subscription` refuse with `StreamRefusal.unsupportedKind`. -/
+  openStreamPolicy? :
+    Option (Request → StreamKind → m (Except (StreamPolicyFailure Error) (RawStream Error m))) :=
+    none
 
 end Http.Session
