@@ -27,7 +27,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 
 | Package | Runtime | Role |
 | --- | --- | --- |
-| root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors |
+| root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, pure client core, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
 | `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session, outbound dispatcher and redirect-following route, and subscription streams over one long-lived connection |
 | `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`, dispatched `serveDispatched`/`serveDispatchedWithReport` with route-owned teardown and report, caller-owned `serveShared` taking its address, `count?` bound, and `announce` callback; listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 route `serveH2` |
@@ -35,10 +35,10 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
 
 The pure core — request and response values, the exchange engine, the wire codecs, the policy
-decisions, `Http.Time`, and the WebSocket handshake and frame codecs — imports no runtime, invokes
-no `IO` action, reads no clock, and opens no socket. `Http.Engine` states the boundary directly:
-deadline and cancellation reach it as explicit input values, and it emits the actions a transport
-must perform rather than performing them itself.
+decisions, the pure client core `Http.Client`, `Http.Time`, and the WebSocket handshake and frame
+codecs — imports no runtime, invokes no `IO` action, reads no clock, and opens no socket.
+`Http.Engine` states the boundary directly: deadline and cancellation reach it as explicit input
+values, and it emits the actions a transport must perform rather than performing them itself.
 
 The session driver and connection pool also import no runtime adapter, but they are not pure. The
 session performs its effects through the injected `Http.Session.Transport` and `Config` hooks, and
@@ -55,6 +55,7 @@ operations the caller supplies or overrides.
 | `Http.Wire` | The request-head renderer, the response-head parser, fixed-length, chunked, close-delimited and no-body framing, trailers, and typed refusals for malformed, smuggling and injection cases. `Http.Wire.Coding` is an opt-in one-shot gzip decode over a body that has already ended. |
 | `Http.Engine` | The pure exchange state machine: request write actions, response head, body chunks, trailers, completion, protocol switching, and typed wire, deadline and cancellation failures. |
 | `Http.Policy` | Retry (attempt budget, idempotence, jitter), redirect (method and body rewriting, cross-origin credential stripping, hop limit) and connection reuse (version, `Connection` tokens, body state). |
+| `Http.Client` | The pure client core facade: destination configuration, a request builder, deterministic header merging with cross-origin credential stripping, and a lightweight defaults/profile view. `Http.Client.Config` defines `Origin` canonical by construction through `Origin.ofUrl?` (lowercased scheme and host with the effective port, ignoring path and query, refusing non-`http`/`https` schemes and empty hosts), `Verification` (optional additional CA file; verification is always enabled), `ClientIdentity`, `TlsConfig` (verification, client identity, opt-in post-handshake authentication), and `DestinationConfig` (`origin`, protocol `Preference`, TLS settings, `Retry.Policy`, `Redirect.Limits`, `maxBodyBytes` defaulting to `Http.Wire.defaultMaxBodyBytes`), with `DestinationConfig.ofUrl?` and `protocolPlan` through `Http.Protocol.decide`. `Http.Client.Request` defines `RequestBuilder` with readable `method`/`url`/`headers`, private body and body-source fields so the two body forms stay mutually exclusive, case-insensitive header replacement and append, `fromRequest` refusing a conflicting request with the `Request.bodyConflict?` detail, and `build`. `Http.Client.HeaderPolicy` defines `isCredentialField`, `stripCredentials`, deterministic `merge` (request headers override defaults case-insensitively, ascending by lowercased name, stable) and `headersForHop` (cross-origin stripping over the merged set through `Http.Policy.Redirect.sameOrigin`, retaining non-credential defaults). `Http.Client.Profile` defines `Auth` (bearer and basic), the pure destination-bound `Signer` hook with `Signer.apply` and its typed refusals, `Profile` defaults/auth/signer/overrides layers, `resolvedDefaults?`, and `prepareHop` (defaults and override merge, cross-origin strip before signing, then destination-bound signing). The facade imports no runtime, reads no clock, and opens no socket. |
 | `Http.Session` | The session driver over an injected transport, including RFC 3986 `Location` resolution (with public `resolveLocation?`), an ordered trace, retry and redirect application, a bounded whole-response route, and the unified stream policy: `Session.openStreamWith`, `openDuplex` and `openSubscription` over `Transport.openStreamPolicy?`/`RawStream` for `StreamKind.awaitOnly`, `.duplex` and `.subscription`; `StreamOptions` (redirect following, body bound, `OwnerGuard`); `PolicyStream` and `SubscriptionHandle`; typed `StreamRefusal` and `StreamPolicyFailure` (including `.deliveryFailed`); `Config.ownerLane?`; and pure `OwnerToken`/`OwnerGuard`/`OwnerLane` observation re-read at open and at every handle operation. |
 | `Http.Session.Pool` | A connection pool keyed by `(OwnerToken, Origin)` in its default `OwnershipMode.perOwner` mode or by origin alone with explicit `.shared`; per-key idle bounds, coalesced lazy multiplexed opens with one connection per key, owner-bound handles refusing `wrongWorker`/`unboundContext`, shared FIFO stream admission bounded by `maxConcurrentStreamsPerOrigin` and the peer's `MAX_CONCURRENT_STREAMS` across await, duplex and subscription streams, `ConnectionState` and adapter-hooked `ConnectionEnd` (`graceful`/`goAway`/`transportLost`) retirement with graceful close and `muxIdleTtlMs` idle retention, a stream route via `openStream`/`openStreamRaw`, `connectionState?`, a bounded whole-response route, and an adapter veto that can only refuse reuse. |
 | `Http.Time` | Pure UTC formatting from epoch seconds as RFC 1123 IMF-fixdate, ISO 8601 basic date-time, or ISO 8601 basic date. It reads no clock. |
@@ -415,8 +416,21 @@ call `serveH2` with the executor, handler context, carrier count, address, handl
 own listener. The package READMEs document their configuration
 and event surfaces.
 
+To build client values without a connection, `import Http.Client` and use
+`Http.Client.Origin.ofUrl?` or `Http.Client.DestinationConfig.ofUrl?` for canonical-origin
+destination configuration, `Http.Client.RequestBuilder` for requests,
+`Http.Client.HeaderPolicy.merge`/`headersForHop` for deterministic header merging and
+cross-origin credential stripping, and `Http.Client.Profile`/`Http.Client.Profile.prepareHop`
+for default headers, auth, overrides and a pure destination-bound signer. This surface opens no
+socket, reads no clock, and carries no connection, transport or lifecycle handle; connection
+state belongs to the client adapters.
+
 ## Scope and limitations
 
+- `Http.Client` is the pure client core: destination configuration, request builder, header
+  policy and defaults/profile values. It opens no socket, reads no clock, and carries no
+  connection, transport or lifecycle handle; connection and lifecycle state stay with the client
+  adapters.
 - The client adapters speak HTTP/1.1 over their exchange routes; the `transport-leanin` session and
   outbound dispatcher also open HTTP/2 streams over one pinned connection, and the outbound
   dispatcher's redirect route follows redirect chains over cleartext h2c sessions (opening a new
@@ -450,6 +464,13 @@ cases, the trace-pair oracle case, the `std` and `leanin` public routes, and the
 
 ```bash
 nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake exe http-suite'
+```
+
+The pure client core contract runs directly through `lake env lean`, starts no peer, and prints
+one `PASS` line per assertion:
+
+```bash
+nix develop "path:$PWD" -c lake env lean --run tests/client/ClientCoreContract.lean
 ```
 
 The linked package READMEs describe their APIs and configuration; see [Further reading](#further-reading).
