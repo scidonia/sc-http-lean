@@ -14,14 +14,20 @@
 
   `exchange` refuses every call: the pinned route delivers whole responses only through the
   multiplexed `openStream` capability, and the two routes use separate connection records by
-  design (the pool keeps one multiplexed connection per canonical origin, owns it through its mux
-  generations, and closes it when the last stream ends). `reusable?` answers `.ok false` so an
-  idle-bucket retention decision can never retain a pinned H2 connection. The pool's buffered
-  `send`, `sendBounded`, and `sendStream` routes therefore never carry an exchange over this
-  carrier; a caller uses `Http.Session.Pool.toTransport` / `Pool.openStream` (hence
-  `Http.Session.Session.openStream`) instead. The local refusal is reported on the adapter's typed
-  channel as `Error.protocolFailed (.invalidRequestBody detail)`, the same class the pinned
-  carrier uses for a local request refusal, with the detail naming the exclusivity.
+  design. The pool keys multiplexed connections per `Key`: the canonical origin plus the owner
+  token in `perOwner` mode, and the canonical origin only in `shared` mode. It owns each
+  connection through its mux generations, and `Pool.Config.muxIdleTtlMs` controls its lifecycle:
+  the default `0` removes and closes the connection immediately when its active stream count
+  reaches zero, while a positive value retains the idle entry until the pool evicts and closes it
+  on lazy reuse or `sweep`. Stream handles are owner-bound and re-observe the owner lane at every
+  operation. The carrier supplies an await-only multiplex capability and refuses duplex and
+  subscription streams typed with `unsupportedKind` before any acquire. `reusable?` answers
+  `.ok false` so an idle-bucket retention decision can never retain a pinned H2 connection. The
+  pool's buffered `send`, `sendBounded`, and `sendStream` routes therefore never carry an
+  exchange over this carrier; a caller uses `Http.Session.Pool.toTransport` / `Pool.openStream`
+  (hence `Http.Session.Session.openStream`) instead. The local refusal is reported on the
+  adapter's typed channel as `Error.protocolFailed (.invalidRequestBody detail)`, the same class
+  the pinned carrier uses for a local request refusal, with the detail naming the exclusivity.
 
   ## Stream handle adaptation
 
@@ -205,14 +211,22 @@ def ownerLane {cap : Nat} (executor : LeanIn.Runtime.Executor cap)
     (lp : LeanIn.Runtime.Io.CarrierLoop) : Http.Session.OwnerLane :=
   { current? := currentOwnerLane? executor lp }
 
-/-- The pinned H2 pool as an `Http.Session.Pool.Pool`. The pool keeps one multiplexed connection
-per canonical origin through its mux generations and supplies `openStream?` through
-`Http.Session.Pool.toTransport` / `Http.Session.Session.openStream`; its buffered routes have no
-exchange implementation on this carrier (`exchange` refuses). The caller supplies the carrier loop
-it owns and the executor whose worker drives it, and must drive every operation from the loop's
-owner thread inside the same `Runtime.withCarrierLoop` continuation. When the caller supplies no
-`ownerLane?` observation, the pool receives `some (ownerLane executor lp)`, so its default
-`perOwner` partitioning keys connections by the real worker identity. -/
+/-- The pinned H2 pool as an `Http.Session.Pool.Pool`. The pool keys multiplexed connections per
+`Key`: the canonical origin plus the owner token in `perOwner` mode, and the canonical origin
+only in `shared` mode. It owns each connection through its mux generations, and
+`Pool.Config.muxIdleTtlMs` controls its lifecycle: the default `0` removes and closes the
+connection immediately when its active stream count reaches zero, while a positive value retains
+the idle entry until the pool evicts and closes it on lazy reuse or `sweep`. The carrier supplies
+an await-only multiplex capability that serves `openStream?` through
+`Http.Session.Pool.toTransport` / `Http.Session.Session.openStream`, and refuses duplex and
+subscription streams typed with `unsupportedKind`; its buffered routes have no exchange
+implementation on this carrier (`exchange` refuses). Stream handles are owner-bound and re-observe
+the owner lane at every operation. The caller supplies the carrier loop it owns and the executor
+whose worker drives it, and must drive every operation from the loop's owner thread inside the
+same `Runtime.withCarrierLoop` continuation. When `Config.ownerLane?` is `none`, this function
+injects `some (ownerLane executor lp)`, so the default `perOwner` mode partitions connections per
+observed worker with exactly one connection per key; a pool config whose `ownerLane?` stays
+`none` uses the implicit session-owner fallback token. -/
 def h2Pool {cap : Nat} (poolConfig : Http.Session.Pool.Config Error) (config : Config)
     (executor : LeanIn.Runtime.Executor cap)
     (lp : LeanIn.Runtime.Io.CarrierLoop)
