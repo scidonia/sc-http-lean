@@ -4242,6 +4242,41 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
   let req := requestOf guardRequestUrl
   let callbackLog ← IO.mkRef (#[] : Array ByteArray)
 
+  -- Normal delivery still returns the response and completes with .ok ().
+  let liveHooks ← Hooks.new
+  let liveRc ← RawCounters.new
+  let liveIndex ← IO.mkRef (0 : Nat)
+  let liveRaw : Http.Session.RawStream FixtureError :=
+    { (makeRaw liveRc (.ok (some 5))
+        (.ok (responseOf 200 (utf8 "live-body")))
+        none (some (.ok ()))) with
+      next? := some (scriptedSubscriptionNext liveRc liveIndex #[
+        .ok (some (.message (utf8 "m1"))),
+        .ok (some (.message (utf8 "m2"))),
+        .ok none]) }
+  let liveTransport := makeTransport liveHooks (some fun _ _ => pure (.ok liveRaw))
+  let liveSession := sessionOf liveHooks liveTransport (makeConfig liveHooks)
+  let liveDone ← (IO.Promise.new : IO (IO.Promise Unit))
+  match ← Http.Session.Session.openSubscription liveSession req (fun payload => do
+      callbackLog.modify (·.push payload)
+      if bytesEq payload (utf8 "m2") then
+        IO.Promise.resolve () liveDone) (options := {}) with
+  | .error failure => fail failures s!"subscription live control: open refused: {repr failure}"
+  | .ok handle => do
+      let _ ← IO.wait liveDone.result?
+      checkPayloads failures
+        "subscription live control: ordered messages delivered"
+        #[utf8 "m1", utf8 "m2"] (← callbackLog.get)
+      checkResponseResult failures
+        "subscription live control: await returns response"
+        (← handle.await) 200 (utf8 "live-body")
+      checkOkUnit failures
+        "subscription live control: complete returns ok" (← handle.complete)
+      checkEq failures
+        "subscription live control: no best-effort cancel" 0
+        (← liveRc.cancelCalls.get)
+  let knownPositiveCallbacks ← callbackLog.get
+
   -- Callback throw after a first message records one typed failure over a raw success response,
   -- stops delivery, cancels the raw stream best-effort, and is reported by await and complete.
   let throwHooks ← Hooks.new
@@ -4308,6 +4343,9 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
   let refusalTransport := makeTransport refusalHooks (some fun _ _ => pure (.ok refusalRaw))
   let refusalSession := sessionOf refusalHooks refusalTransport (makeConfig refusalHooks)
   let refusalCallbacksBefore ← callbackLog.get
+  checkPayloads failures
+    "subscription refusal: callback log baseline is known-positive"
+    knownPositiveCallbacks refusalCallbacksBefore
   match ← Http.Session.Session.openSubscription refusalSession req
       (fun payload => callbackLog.modify (·.push payload)) (options := {}) with
   | .error failure => fail failures s!"subscription refusal: open refused: {repr failure}"
@@ -4317,7 +4355,7 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
         (← handle.await) (.refusal .wrongWorker)
       checkPayloads failures
         "subscription refusal: callback log unchanged by next? failure"
-        refusalCallbacksBefore (← callbackLog.get)
+        knownPositiveCallbacks (← callbackLog.get)
 
   -- A raw next? transport failure is reported unchanged by await, with no callback.
   let transportHooks ← Hooks.new
@@ -4334,6 +4372,9 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
   let transport := makeTransport transportHooks (some fun _ _ => pure (.ok transportRaw))
   let transportSession := sessionOf transportHooks transport (makeConfig transportHooks)
   let transportCallbacksBefore ← callbackLog.get
+  checkPayloads failures
+    "subscription transport failure: callback log baseline is known-positive"
+    knownPositiveCallbacks transportCallbacksBefore
   match ← Http.Session.Session.openSubscription transportSession req
       (fun payload => callbackLog.modify (·.push payload)) (options := {}) with
   | .error failure => fail failures s!"subscription transport failure: open refused: {repr failure}"
@@ -4343,7 +4384,7 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
         (← handle.await) (.stream (.transport transportFailure))
       checkPayloads failures
         "subscription transport failure: callback log unchanged by next? failure"
-        transportCallbacksBefore (← callbackLog.get)
+        knownPositiveCallbacks (← callbackLog.get)
 
   -- A later callback throw does not replace the first recorded failure, and the worker stops.
   let firstHooks ← Hooks.new
@@ -4391,6 +4432,9 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
     (some fun _ _ => pure (.ok missingRaw))
   let missingSession := sessionOf missingHooks missingTransport (makeConfig missingHooks)
   let missingCallbacksBefore ← callbackLog.get
+  checkPayloads failures
+    "subscription missing next?: callback log baseline is known-positive"
+    knownPositiveCallbacks missingCallbacksBefore
   match ← Http.Session.Session.openSubscription missingSession req
       (fun payload => callbackLog.modify (·.push payload)) (options := {}) with
   | .error failure => fail failures s!"subscription missing next?: open refused: {repr failure}"
@@ -4400,7 +4444,7 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
         (← handle.await) (.refusal (.unsupportedKind .subscription))
       checkPayloads failures
         "subscription missing next?: callback log unchanged without next?"
-        missingCallbacksBefore (← callbackLog.get)
+        knownPositiveCallbacks (← callbackLog.get)
       checkEq failures
         "subscription missing next?: one best-effort cancel" 1
         (← missingRc.cancelCalls.get)
@@ -4409,7 +4453,7 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
         (← handle.complete) (.refusal (.unsupportedKind .subscription))
       checkPayloads failures
         "subscription missing next?: callback log unchanged by complete"
-        missingCallbacksBefore (← callbackLog.get)
+        knownPositiveCallbacks (← callbackLog.get)
 
   -- A thrown raw next? is converted into a typed delivery failure, with one best-effort cancel
   -- from the inner failure path rather than only the worker catch, and the raw next? is unread.
@@ -4437,6 +4481,9 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
     (makeConfig thrownHooks (lane? := some thrownLane))
   let thrownOptions : Http.Session.StreamOptions := { ownerGuard := .bound thrownToken }
   let thrownCallbacksBefore ← callbackLog.get
+  checkPayloads failures
+    "subscription thrown next?: callback log baseline is known-positive"
+    knownPositiveCallbacks thrownCallbacksBefore
   match ← Http.Session.Session.openSubscription thrownSession req
       (fun payload => callbackLog.modify (·.push payload)) (options := thrownOptions) with
   | .error failure => fail failures s!"subscription thrown next?: open refused: {repr failure}"
@@ -4454,13 +4501,13 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
         (← thrownRc.nextCalls.get)
       checkPayloads failures
         "subscription thrown next?: callback log unchanged by await"
-        thrownCallbacksBefore (← callbackLog.get)
+        knownPositiveCallbacks (← callbackLog.get)
       checkFailureResult failures
         "subscription thrown next?: complete reports recorded failure"
         (← handle.complete) (.deliveryFailed (toString thrownNext))
       checkPayloads failures
         "subscription thrown next?: callback log unchanged by complete"
-        thrownCallbacksBefore (← callbackLog.get)
+        knownPositiveCallbacks (← callbackLog.get)
 
   -- A typed cancellation failure does not replace the primary raw next? stream failure.
   let typedCancelHooks ← Hooks.new
@@ -4482,6 +4529,9 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
   let typedCancelSession := sessionOf typedCancelHooks typedCancelTransport
     (makeConfig typedCancelHooks)
   let typedCancelCallbacksBefore ← callbackLog.get
+  checkPayloads failures
+    "subscription typed cancel failure: callback log baseline is known-positive"
+    knownPositiveCallbacks typedCancelCallbacksBefore
   match ← Http.Session.Session.openSubscription typedCancelSession req
       (fun payload => callbackLog.modify (·.push payload)) (options := {}) with
   | .error failure => fail failures s!"subscription typed cancel failure: open refused: {repr failure}"
@@ -4497,7 +4547,7 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
         (← typedCancelRc.nextCalls.get)
       checkPayloads failures
         "subscription typed cancel failure: callback log unchanged"
-        typedCancelCallbacksBefore (← callbackLog.get)
+        knownPositiveCallbacks (← callbackLog.get)
 
   -- A thrown cancellation failure does not replace the primary raw next? stream failure.
   let thrownCancelHooks ← Hooks.new
@@ -4519,6 +4569,9 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
   let thrownCancelSession := sessionOf thrownCancelHooks thrownCancelTransport
     (makeConfig thrownCancelHooks)
   let thrownCancelCallbacksBefore ← callbackLog.get
+  checkPayloads failures
+    "subscription thrown cancel failure: callback log baseline is known-positive"
+    knownPositiveCallbacks thrownCancelCallbacksBefore
   match ← Http.Session.Session.openSubscription thrownCancelSession req
       (fun payload => callbackLog.modify (·.push payload)) (options := {}) with
   | .error failure => fail failures s!"subscription thrown cancel failure: open refused: {repr failure}"
@@ -4534,41 +4587,7 @@ def subscriptionDeliveryFailureRow : IO (Array String) := do
         (← thrownCancelRc.nextCalls.get)
       checkPayloads failures
         "subscription thrown cancel failure: callback log unchanged"
-        thrownCancelCallbacksBefore (← callbackLog.get)
-
-  -- Normal delivery still returns the response and completes with .ok ().
-  let liveHooks ← Hooks.new
-  let liveRc ← RawCounters.new
-  let liveIndex ← IO.mkRef (0 : Nat)
-  let liveRaw : Http.Session.RawStream FixtureError :=
-    { (makeRaw liveRc (.ok (some 5))
-        (.ok (responseOf 200 (utf8 "live-body")))
-        none (some (.ok ()))) with
-      next? := some (scriptedSubscriptionNext liveRc liveIndex #[
-        .ok (some (.message (utf8 "m1"))),
-        .ok (some (.message (utf8 "m2"))),
-        .ok none]) }
-  let liveTransport := makeTransport liveHooks (some fun _ _ => pure (.ok liveRaw))
-  let liveSession := sessionOf liveHooks liveTransport (makeConfig liveHooks)
-  let liveDone ← (IO.Promise.new : IO (IO.Promise Unit))
-  match ← Http.Session.Session.openSubscription liveSession req (fun payload => do
-      callbackLog.modify (·.push payload)
-      if bytesEq payload (utf8 "m2") then
-        IO.Promise.resolve () liveDone) (options := {}) with
-  | .error failure => fail failures s!"subscription live control: open refused: {repr failure}"
-  | .ok handle => do
-      let _ ← IO.wait liveDone.result?
-      checkPayloads failures
-        "subscription live control: ordered messages delivered"
-        #[utf8 "m1", utf8 "m2"] (← callbackLog.get)
-      checkResponseResult failures
-        "subscription live control: await returns response"
-        (← handle.await) 200 (utf8 "live-body")
-      checkOkUnit failures
-        "subscription live control: complete returns ok" (← handle.complete)
-      checkEq failures
-        "subscription live control: no best-effort cancel" 0
-        (← liveRc.cancelCalls.get)
+        knownPositiveCallbacks (← callbackLog.get)
 
   failures.get
 
