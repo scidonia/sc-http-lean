@@ -74,6 +74,10 @@ implements those decisions.
  `H1SharedFastPathContract` target alongside the shared lakefile target registration; those
  docs are shared additively with later S2/H2S/client/V1 entries and were granted at the S1
  wiki stage. S1's boundary ownership amendment adds those two paths.
+- S2 owns the package README and AGENTS check-inventory updates for its new
+ `H1SharedLoopContract` target alongside the shared lakefile target registration; both doc
+ paths were granted before dispatch from the S1 wiki-stage lesson, and later S2/H2S/client/V1
+ doc entries land additively.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
  (#150); the final verification item (#151) records the measured rows and updates the
  performance record after all code items land.
@@ -260,6 +264,31 @@ implements those decisions.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 7,
+      "source": "#proposal",
+      "reason": "S2 registers a new H1SharedLoopContract check target and needs the package README and AGENTS check-inventory/build-block entries; grant both proactively before dispatch per the S1 wiki-stage lesson.",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/check/H1SharedLoopContract.lean",
+            "packages/http-server-leanin/lakefile.lean"
+          ],
+          "to": [
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/check/H1SharedLoopContract.lean",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/v025-now",
@@ -362,7 +391,9 @@ implements those decisions.
       "ownedPaths": [
         "packages/http-server-leanin/HttpServerLeanin/Server.lean",
         "packages/http-server-leanin/check/H1SharedLoopContract.lean",
-        "packages/http-server-leanin/lakefile.lean"
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/README.md",
+        "AGENTS.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
