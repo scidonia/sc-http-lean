@@ -214,12 +214,58 @@ zero.
   `DispatchReport.mailbox?` is `some MailboxCloseReport` (`loopsStopped` and `withheldDrained`)
   for a `.mailbox` selection whose `closeMailboxes` step is clean and `none` for the inline
   selection (step `notNeeded`) or a failed mailbox close (the failed step and outcome carry the
-  error). The mailbox lifecycle surface is additive: `Mailbox.shutdown` refuses later offers with
-  the named `IO.userError` `HttpServerLeanin.Dispatch.Mailbox.offer: the mailbox has been shut down`, drains every queued and withheld job without dropping any, closes the channels and waits
-  for every drain loop to exit; `Mailbox.counts` and clock-free `Mailbox.waitFor` observe
+  error). The mailbox pool runs each mailbox on `LeanIn.Runtime.LaneHandoff.Mpsc` with one
+  `LeanIn.Runtime.SharedWake` registration per mailbox on executor worker `i % workerCount`: each
+  mailbox carries a data ring of the pool's capacity and a control ring of capacity 1, with one
+  drain loop per mailbox awaiting owner work and taking one job at a time, and `Mailbox` is
+  exposed through an opaque wrapper over a private implementation with no public signature change,
+  so no public constructor, field, eliminator or recursor reaches the queues, wake registrations,
+  or pool bookkeeping. `Mailbox.new` refuses a zero mailbox count and a zero capacity with the
+  named messages; offers rotate from the rotation cursor across the mailboxes and return
+  `admitted` when a mailbox takes the job or `withheld` when every mailbox is full, registering
+  the job at the back of the withheld FIFO without consuming a mailbox slot; each drain loop runs
+  one job to completion and performs a withheld FIFO reoffer from the front until an offer is
+  withheld again; per-mailbox and withheld order stay FIFO. The mailbox lifecycle surface is
+  additive: `Mailbox.shutdown` refuses later offers with the named `IO.userError`
+  `HttpServerLeanin.Dispatch.Mailbox.offer: the mailbox has been shut down`, drains every queued
+  and withheld job without dropping any, seals each mailbox queue, waits for every drain loop to
+  exit, finishes and destroys the queues, and closes the wake registrations, returning
+  `MailboxCloseReport` with the lossless drain/report; concurrent or later shutdown calls return
+  the same report. `Mailbox.counts` (`MailboxCounts`) and clock-free `Mailbox.waitFor` observe
   `admitted`, `withheld`, `running` and `completed`; `Mailbox.closeChannels` is the non-waiting
-  close for the route's pre-carrier startup-error path. `OfferOutcome` and pre-shutdown
-  `Mailbox.offer` behavior are unchanged.
+  close for the route's pre-carrier startup-error path, destroying the queues and closing the wake
+  registrations without waiting for drain loops. `OfferOutcome` and pre-shutdown `Mailbox.offer`
+  behavior are unchanged. The paired measurement kept the `Mpsc` + `SharedWake` shape: the primary
+  `h1-dispatched-mailbox` arm showed no consistent regression (initial `6038.18 to 6087.64 req/s (+0.82%, lower in 2/5 rounds)` and reverted confirmation `6547.75 to 6640.83 req/s (+1.42%, lower in 2/5 rounds)`), while the initial `bench-dispatcher` regression belongs to the outbound
+  crossing; `h2-serve-4` did not regress in either pair (initial `8825.72 to 9448.67 req/s (+7.06%)` and reverted confirmation `10017.25 to 9961.20 req/s (-0.56%)`). The raw paired
+  tables and the decision are in `docs/PERFORMANCE.md` under **Paired workstation run: Dispatch
+  mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)**.
+- `TransportLeanin.H2.Outbound` keeps its private `CommandMailbox` and remains the base
+  hand-rolled bounded FIFO queue over `Std.Mutex` and `Std.Condvar`: a capacity of 64 commands
+  stored in `MailboxState`
+  with a `LeanIn.Task.Join` wake cell, non-blocking `offer` returning `.sent`, `.full`, or
+  `.closed` with the exact refusal details, `drain` taking every queued command in FIFO order and
+  replacing the wake cell only when commands were taken, `currentWake` exposing the cell the
+  lane's wake arm awaits on the `LeanIn.Runtime.select` over the connection read cell and the
+  mailbox wake cell, idempotent `close` waking the parked wake arm and signalling the space
+  condition variable, and blocking `offerWaiting` parking an off-lane body worker on the space
+  condition variable until a drain frees room or the mailbox closes. The public outbound session
+  surface, command order, streamed-body admission and close refusals are unchanged. The outbound
+  `CommandMailbox` adoption on LeanIn `Runtime.LaneHandoff.Mpsc` at commit `954428d` was measured
+  and rejected: the same-session paired `bench-dispatcher` run, whose peer is a fixed base-built
+  `h2-serve` server and which exercises only the outbound `CommandMailbox`, showed a reproducible
+  regression (baseline median 5635.39 to 5355.00 streams/s (-4.98%), lower in 4/6 pass rows;
+  worker0-contention median 635.87 to 576.72 streams/s (-9.30%), lower in 6/6 pass rows with
+  non-overlapping ranges and every after row below every base row), so
+  `TransportLeanin/H2/Outbound.lean` was restored to its base hand-rolled bytes at commit
+  `599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5` and the reverted confirmation returned the
+  dispatcher to the base range (baseline median 5664.60 to 5785.89 streams/s (+2.14%);
+  worker0-contention 648.36 to 663.17 streams/s (+2.28%)). The honest negative paired result, raw
+  tables, and revert decision are recorded in `docs/PERFORMANCE.md` under **Paired workstation
+  run: Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)**, and
+  the implementation-agnostic `OutboundMailboxContract` remains in place with the public behavior
+  pinned for the restored mailbox. The Dispatch mailbox crossing is adopted and the outbound
+  crossing is examined and rejected on measurement and reverted; not both crossings adopted.
 - `serveH2` serves h2c HTTP/2 over the same pinned group-carrier entrypoint: the caller supplies
   the executor, its own handler context, the carrier count, the address, an `H2Handler` and the
   required `onFailure : H2Failure → IO Unit`, with `H2Options.serverSettings`,
@@ -455,6 +501,8 @@ Run every command through the flake from the repository root.
     timeout --kill-after=1s 40s lake exe http-server-leanin-c4-admission-contract &&
     lake build http-server-leanin-d1-drain-contract &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-d1-drain-contract &&
+    lake build http-server-leanin-mailbox-lanehandoff-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-mailbox-lanehandoff-contract &&
     lake build http-server-leanin-server-pinned-recv-contract &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-server-pinned-recv-contract &&
     lake build http-server-leanin-h2-pinned-recv-contract &&
@@ -483,6 +531,23 @@ Run every command through the flake from the repository root.
   the pre-carrier startup-error cleanup with post-close offer refusal, and the already-set
   stop-token startup path. Its `.cancelAfter` cases read only the harness clock, and each
   executable runs under an outer timeout.
+
+  The `MailboxLaneHandoffContract` (`mailbox-lanehandoff-contract`) covers the bounded dispatch
+  mailbox pool's observable behavior behind the opaque `Mailbox` type: two capacity-1 mailboxes
+  with six gated jobs show offer rotation, `admitted` versus `withheld` outcomes, per-mailbox FIFO
+  and withheld FIFO re-offer, with every job starting and completing exactly once and each
+  withheld job starting only after the running job's completion; `Mailbox.counts` (`MailboxCounts`)
+  and `Mailbox.waitFor` observe exact `admitted`, `withheld`, `running` and `completed`
+  transitions bound to the oldest withheld job's own start tally; two concurrent
+  `Mailbox.shutdown` calls and a later call return equal `MailboxCloseReport` values whose
+  `loopsStopped` equals the mailbox count and whose `withheldDrained` equals the observed
+  withheld count, every job drains exactly once, a post-shutdown offer throws the exact named
+  refusal, and post-shutdown counts are exact, a shutdown lossless drain and report; and with no
+  carriers started, the `Mailbox.closeChannels` startup-error close returns normally without
+  waiting, leaves counts and the queued job untouched, a later offer throws the exact shutdown
+  refusal, and `Mailbox.new` refuses a zero mailbox count and a zero capacity with their exact
+  named messages. The check uses no external network, model, live clock, or socket (predicate
+  waits only) and runs under an outer timeout.
 
 - `http-server-leanin` pinned-receive contracts. The `server-pinned-recv-contract` and
   `h2-pinned-recv-contract` executables in `check/contracts/` cover the additive pinned-route read
@@ -741,6 +806,56 @@ Run every command through the flake from the repository root.
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
       --run check/contracts/OutboundPinnedRecvContract.lean "$artifacts/peer"'
+  ```
+
+- `transport-leanin` outbound mailbox contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after
+  `lake build TransportLeanin`; its check-owned loopback h2c peer
+  `check/contracts/OutboundMailboxPeer.c` is compiled into a temporary directory outside the
+  repository with `-pthread` and no TLS library, and the check executable takes the compiled peer
+  as its argument. The rows cover capacity-64 full refusal/FIFO, cross-thread wake cycles,
+  blocking body offer and close, and closed refusal/idempotence. It drives only the public
+  outbound session boundary (`Outbound.connect`,
+  `Session.openStream`, `openStreamDuplex`, `openSubscription`, `Session.close`,
+  `StreamHandle.await`/`cancel`/`deadline`, `SubscriptionHandle.await`/`complete`) beside the
+  peer and caller-owned body sources and gates; no private command mailbox, queue, or wake state
+  is named or reached. It covers four rows: `outbound-mailbox-capacity-full-fifo` (with the peer
+  withholding ordinal 65, 64 bodyless opens fill the capacity-64 mailbox before lane drive, the
+  65th open and a cancel while full return the exact full-mailbox refusal, awaiting handles 0..63
+  yields status 200, version major 2 and each handle's decimal ordinal body in FIFO order, a later
+  open yields `64`, cancelling `/sig` before any await yields canceled while `/keep` completes,
+  and the peer observes REQ 0..66 and one RST 65 8), `outbound-mailbox-wake-cycles-cross-thread`
+  (four cycles where a dedicated non-owner OS thread opens a bodyless stream while the owner
+  drives no lane until `StreamHandle.await`, yielding 200/version 2 and the cycle's ordinal body
+  in order), `outbound-mailbox-body-offer-waiting` (a gated three-piece streamed body parks an
+  off-lane worker, observes no further pull and a full-mailbox refusal while the body offer waits,
+  drains 64 queued opens and echoes the joined body with one `openReader` and four `next`
+  observations; and in a second phase closing the session while the body offer waits is
+  idempotent, fails the streamed handle with `.error (.connectionLost "the outbound HTTP/2 session was closed before the stream completed")`, and produces no wire for the queued opens),
+  and `outbound-mailbox-close-closed-refusal-idempotent` (two bodyless streams and a bodyless
+  subscription open before lane drive, first and second `Session.close` both return `none`,
+  post-close open/cancel/deadline return the exact closed-session failures,
+  `SubscriptionHandle.complete` returns `.ok ()`, awaiting the handles fails with the exact
+  closed-before-complete failure, and the peer prints no REQ or RST). Each row runs on the carrier
+  loop's owning thread with an executor that starts no background carriers, so the lane is driven
+  only by `StreamHandle.await` and `Session.close`; the peer binds only `127.0.0.1`, no public
+  network is used, and the standalone interpreter run runs under a 60-second outer timeout. The
+  contract is implementation-agnostic and remains green on the restored hand-rolled mailbox bytes.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build TransportLeanin &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-mailbox.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&
+    timeout --kill-after=1s 60s lake env lean \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+      --run check/contracts/OutboundMailboxContract.lean "$artifacts/peer"'
   ```
 
 - `transport-leanin` pinned HTTP/2 contracts. Each pinned h2 route contract is its own check
@@ -1165,7 +1280,11 @@ Run every command through the flake from the repository root.
 The benchmark surface has its own advisory (non-gating) checks, which assert the benches'
 observable structure and are not part of the gating set; the recorded figures and each bench's
 construction live in `docs/PERFORMANCE.md`, and the benchmarks themselves are measurement tools,
-not checks.
+not checks. The paired serving and dispatcher drivers (`bench/scripts/run-paired-serving.sh` and
+`bench/scripts/run-paired-dispatcher.sh`) measure two exported trees in one session beside the
+paired `h2-serve-4` driver, and the recorded LaneHandoff paired results and revert decision live
+in `docs/PERFORMANCE.md` under **Paired workstation run: Dispatch mailbox LaneHandoff adoption
+and outbound mailbox revert (LeanIn v0.22.1)**.
 
 - Dev-shell anchor toolchains: asserts the dev shell resolves `node`, `cargo`, and `rustc`
   hermetically under `/nix/store` with `h2load` present; invoked with plain bash from the
@@ -1199,6 +1318,22 @@ not checks.
   values never asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serve-4-shape.sh
+  ```
+- Paired serving-arm shape: asserts `bench/scripts/run-paired-serving.sh` prints keyed
+  `pairsrv-meta` metadata bound to the inputs and alternating A/B `pairsrv` lines with load before
+  and after, mode, workers, request and warmup counts, clean server runs and raw per-(round, arm)
+  files for `h1-dispatched-mailbox`, with observed values never asserted:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/paired-serving-shape.sh
+  ```
+- Paired dispatcher shape: asserts `bench/scripts/run-paired-dispatcher.sh` prints keyed
+  `pairdisp-meta` metadata bound to the inputs, alternating tree order across rounds (A then B on
+  odd rounds, B then A on even rounds), four pass rows per tree run in baseline pass 1,
+  worker0-contention pass 1, baseline pass 2, worker0-contention pass 2 order, load before and
+  after, clean peer/client runs and raw per-(round, tree) files, with observed values never
+  asserted:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/paired-dispatcher-shape.sh
   ```
 - Decomposition shape: asserts the decomposition instrument builds natively and prints its keyed
   meta lines, one validation line per component row, the six component rows in pipeline order over

@@ -7,7 +7,9 @@
 # record and the documented entry point for reproducing it.
 # Boundary: the document's bytes — headings, required facts, reproduction
 # commands, vocabulary. Figure values are workstation baselines that shift and
-# are deliberately never asserted.
+# are deliberately never asserted (the new recorded LaneHandoff figures are
+# asserted as recorded documentation facts; existing historical values and all
+# bench driver shape values remain unasserted).
 # Outcome: the document exists, is mdformat-clean, carries the required
 # headings and facts (the byte-identical body digest, the verified TCP_NODELAY
 # symmetry citation, the reference-instance cadence, the hyper runtime-model
@@ -19,7 +21,10 @@
 # commands including both paired commands and the three-arm paired command,
 # keeps the historical cross-run note with its old figures and commits,
 # contains no superseded busy-spin figures, no process vocabulary, and no
-# cross-run two-column h2-serve-4 headline row.
+# cross-run two-column h2-serve-4 headline row. It also carries the Paired
+# LaneHandoff mailbox run heading, its construction bullet and intro mention,
+# its raw tables, medians, decision/attribution, limits and cadence facts, its
+# reproducing commands, and the added whole-document guards.
 # Run from the repository root.
 set -u
 
@@ -588,6 +593,445 @@ require_ws_command ws-contract 'bench/contracts/websocket-shape.sh'
 require_ws_command ws-contract-command 'nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS ws-repro: WebSocket driver and shape contract commands present\n'
+fi
+
+# --- Paired LaneHandoff mailbox run document facts ---
+lh_heading='## Paired workstation run: Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)'
+group_fail=0
+if ! grep -qxF -- "$lh_heading" "$doc"; then
+  printf 'FAIL headings-lh: missing new section heading\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-lh: Paired LaneHandoff mailbox run heading present\n'
+fi
+
+opening_flat="$(awk '/^## Construction$/ {exit} {print}' "$doc" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+construction_flat="$(awk '/^## Construction$/ {on=1; next} on && /^## / {exit} on' "$doc" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+group_fail=0
+require_lh_intro_fact() {
+  if ! printf '%s' "$opening_flat" | grep -qF -- "$2"; then
+    printf 'FAIL lh-doc-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_construction_fact() {
+  if ! printf '%s' "$construction_flat" | grep -qF -- "$2"; then
+    printf 'FAIL lh-doc-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_intro_fact lh-intro 'is recorded under **Paired workstation run: Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)**'
+require_lh_construction_fact lh-construction-bullet '**Paired LaneHandoff mailbox rows (req/s and streams/s).**'
+require_lh_construction_fact lh-base-commit '83a423e3ad321f13e5a42c25b731d78f18943d02'
+require_lh_construction_fact lh-initial-commit 'ba21375cbd3a9e48f7c9e42476b0b946bf9fd9eb'
+require_lh_construction_fact lh-reverted-commit '599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5'
+require_lh_construction_fact lh-outbound-commit '954428dd745ed7669bc697e6dd7978187005622a'
+require_lh_construction_fact lh-dispatch-commit 'e3e20b3864fc9bf387c5535523516fcc1c87b101'
+require_lh_construction_fact lh-leanin-pin 'cc6a4c3987580e1473dd51e3fe70974e92933d1b'
+require_lh_construction_fact lh-leanin-version 'v0.22.1'
+require_lh_construction_fact lh-sctls-pin 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_lh_construction_fact lh-reverted-outbound-commandmailbox 'CommandMailbox'
+require_lh_construction_fact lh-reverted-dispatch-mpsc 'Mpsc'
+require_lh_construction_fact lh-reverted-dispatch-sharedwake 'SharedWake'
+require_lh_construction_fact lh-build-command "nix develop \"path:\$TREE\" -c bash -c 'cd bench && lake build bench-serving bench-dispatcher'"
+require_lh_construction_fact lh-h2-driver 'bench/scripts/run-paired-h2-serve-4.sh'
+require_lh_construction_fact lh-h2-server 'bench-serving --mode h2-serve --workers 4'
+require_lh_construction_fact lh-h2-h2load 'h2load -n 4000 -p h2c -m 8 -c 4'
+require_lh_construction_fact lh-h2-rounds '3 rounds alternating A then B'
+require_lh_construction_fact lh-h2-warmup 'one discard 1000-request warmup per arm'
+require_lh_construction_fact lh-h1-driver 'bench/scripts/run-paired-serving.sh'
+require_lh_construction_fact lh-h1-mode '--mode h1-dispatched-mailbox --workers 1'
+require_lh_construction_fact lh-h1-fifo 'FIFO-held stdin'
+require_lh_construction_fact lh-h1-h2load 'h2load --h1 -n 4000 -c 4'
+require_lh_construction_fact lh-h1-rounds '5 rounds alternating A then B'
+require_lh_construction_fact lh-dispatcher-driver 'bench/scripts/run-paired-dispatcher.sh'
+require_lh_construction_fact lh-dispatcher-peer 'fixed base-built `bench-serving --mode h2-serve` peer per run'
+require_lh_construction_fact lh-dispatcher-clients 'bench-dispatcher --streams 200'
+require_lh_construction_fact lh-dispatcher-pass-order 'baseline pass 1, worker0-contention pass 1, baseline pass 2, worker0-contention pass 2'
+require_lh_construction_fact lh-dispatcher-rounds '3 paired rounds'
+require_lh_construction_fact lh-dispatcher-tree-order 'A then B, B then A, A then B'
+require_lh_construction_fact lh-loadavg '/proc/loadavg'
+require_lh_construction_fact lh-loadavg-first 'first field'
+require_lh_construction_fact lh-load-before-after 'before and after every measured run'
+require_lh_construction_fact lh-no-pinning 'no CPU pinning'
+require_lh_construction_fact lh-raw-never-averaged 'never averaged'
+require_lh_construction_fact lh-h2-median '3-round median'
+require_lh_construction_fact lh-h1-median '5-round median'
+require_lh_construction_fact lh-dispatcher-median '6-pass-row median'
+require_lh_construction_fact lh-median-midpoint 'midpoint of the two central values'
+require_lh_construction_fact lh-values-never-asserted 'never asserted'
+require_lh_construction_fact lh-workstation-baselines 'workstation development-loop baselines'
+require_lh_construction_fact lh-path-h1-dispatch 'exercises `Dispatch.Mailbox`'
+require_lh_construction_fact lh-path-request-mailbox 'RequestMailbox'
+require_lh_construction_fact lh-path-mailbox-new 'Mailbox.new'
+require_lh_construction_fact lh-path-h1-not-outbound 'not the outbound `CommandMailbox`'
+require_lh_construction_fact lh-path-dispatcher-outbound 'exercises the outbound `CommandMailbox`'
+require_lh_construction_fact lh-path-dispatcher-not-dispatch 'not `Dispatch.Mailbox`'
+require_lh_construction_fact lh-path-h2-channel 'Task.Sync.Channel'
+require_lh_construction_fact lh-path-h2-separate 'separate per-stream'
+require_lh_construction_fact lh-path-h2-neither 'neither crossing'
+require_lh_construction_fact lh-diff-initial 'production diff is limited to `Outbound.lean` and `Dispatch.lean`'
+require_lh_construction_fact lh-diff-reverted 'production diff is limited to `Dispatch.lean`'
+require_lh_construction_fact lh-diff-restored 'outbound restored to base bytes'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS lh-doc-facts: Paired LaneHandoff mailbox construction bullet and intro mention present\n'
+fi
+
+lh_section="$(awk '/^## Paired workstation run: Dispatch mailbox LaneHandoff adoption and outbound mailbox revert \(LeanIn v0\.22\.1\)$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+lh_flat="$(printf '%s\n' "$lh_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+group_fail=0
+require_lh_fact() {
+  if ! printf '%s' "$lh_flat" | grep -qF -- "$2"; then
+    printf 'FAIL lh-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_line() {
+  if ! printf '%s\n' "$lh_section" | grep -Fqx -- "$1"; then
+    printf 'FAIL lh-facts: missing exact line %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_row() {
+  if ! printf '%s\n' "$lh_section" | grep -Fqx -- "$1"; then
+    printf 'FAIL lh-facts: missing raw row %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_caveat() {
+  if ! printf '%s' "$lh_flat" | grep -qF -- "$2"; then
+    printf 'FAIL lh-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_caveat 'lh-caveat' 'This is a workstation development-loop run, carrying the caveat: these are workstation development-loop baselines; canonical figures come from the leased reference instance.'
+require_lh_caveat 'lh-canonical-unchanged' 'canonical reference-instance rows and the historical sections above are unchanged; no cross-run causal attribution beyond the paired numbers is claimed.'
+require_lh_fact lh-timestamp-initial-start '2026-12-18T08:01:14Z'
+require_lh_fact lh-timestamp-initial-end '2026-12-18T08:01:45Z'
+require_lh_fact lh-timestamp-reverted-start '2026-12-18T08:07:12Z'
+require_lh_fact lh-timestamp-reverted-end '2026-12-18T08:07:36Z'
+require_lh_fact lh-lean-version 'Lean `4.35.0`'
+require_lh_fact lh-lean-commit 'eb6cafb7290e8bd5f2937522d8d804f58f02bafc'
+require_lh_fact lh-h2load-version 'h2load nghttp2/1.70.0'
+require_lh_fact lh-kernel 'Linux 6.18.67'
+require_lh_fact lh-arch 'x86_64'
+require_lh_fact lh-cpu 'AMD Ryzen 9 7950X3D 16-Core Processor'
+require_lh_fact lh-nproc 'nproc=32'
+require_lh_fact lh-governor 'governor `performance`'
+require_lh_fact lh-pinning-none 'pinning=none'
+require_lh_fact lh-load-initial '0.73-0.99'
+require_lh_fact lh-load-reverted '1.95-2.55'
+require_lh_fact lh-provenance-base '83a423e3ad321f13e5a42c25b731d78f18943d02'
+require_lh_fact lh-provenance-initial 'ba21375cbd3a9e48f7c9e42476b0b946bf9fd9eb'
+require_lh_fact lh-provenance-reverted '599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5'
+require_lh_fact lh-provenance-leanin 'cc6a4c3987580e1473dd51e3fe70974e92933d1b'
+require_lh_fact lh-provenance-sctls 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_lh_fact lh-section-h2-driver 'bench/scripts/run-paired-h2-serve-4.sh'
+require_lh_fact lh-section-h2load 'h2load -n 4000 -p h2c -m 8 -c 4'
+require_lh_fact lh-section-h1-driver 'bench/scripts/run-paired-serving.sh --mode h1-dispatched-mailbox --workers 1'
+require_lh_fact lh-section-h1-h2load 'h2load --h1 -n 4000 -c 4'
+require_lh_fact lh-section-dispatcher-driver 'bench/scripts/run-paired-dispatcher.sh'
+require_lh_fact lh-section-dispatcher-clients 'bench-dispatcher --streams 200'
+require_lh_fact lh-section-fifo 'FIFO-held stdin'
+require_lh_fact lh-section-peer 'fixed base-built `bench-serving --mode h2-serve` peer per run'
+require_lh_fact lh-section-pass-order 'baseline pass 1, worker0-contention pass 1, baseline pass 2, worker0-contention pass 2'
+require_lh_fact lh-section-task-channel 'Task.Sync.Channel'
+require_lh_fact lh-section-dispatch-mailbox '`Dispatch.Mailbox`'
+require_lh_fact lh-section-command-mailbox '`CommandMailbox`'
+require_lh_fact lh-section-path-neither 'neither crossing'
+require_lh_line '| Round | Arm | req/s | p50 | p99 | Load before | Load after |'
+require_lh_line '| Round | Tree | Pass | streams/s | p50 | p99 | Load before | Load after |'
+arm_header_count="$(printf '%s\n' "$lh_section" | grep -cF -- '| Round | Arm | req/s | p50 | p99 | Load before | Load after |' || true)"
+if [ "${arm_header_count:-0}" -lt 4 ]; then
+  printf 'FAIL lh-facts: separate arm raw tables (%s headers)\n' "${arm_header_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+tree_header_count="$(printf '%s\n' "$lh_section" | grep -cF -- '| Round | Tree | Pass | streams/s | p50 | p99 | Load before | Load after |' || true)"
+if [ "${tree_header_count:-0}" -lt 4 ]; then
+  printf 'FAIL lh-facts: separate baseline and worker0-contention dispatcher tables (%s headers)\n' "${tree_header_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+while IFS= read -r row; do
+  [ -n "$row" ] && require_lh_row "$row"
+done <<'LH_RAW_ROWS'
+| 1 | A | 9486.54 | 2.43ms | 6.17ms | 0.73 | 0.73 |
+| 1 | B | 9890.00 | 2.36ms | 4.78ms | 0.73 | 0.73 |
+| 2 | A | 8825.72 | 2.56ms | 7.91ms | 0.73 | 0.73 |
+| 2 | B | 9448.67 | 2.33ms | 4.93ms | 0.73 | 0.83 |
+| 3 | A | 7033.85 | 3.59ms | 10.01ms | 0.83 | 0.83 |
+| 3 | B | 8897.95 | 2.62ms | 6.02ms | 0.83 | 0.83 |
+| 1 | A | 6038.18 | 661us | 747us | 0.86 | 0.86 |
+| 1 | B | 5891.37 | 672us | 784us | 0.86 | 0.86 |
+| 2 | A | 5832.01 | 673us | 909us | 0.86 | 0.86 |
+| 2 | B | 6072.82 | 652us | 899us | 0.86 | 0.86 |
+| 3 | A | 6071.32 | 655us | 800us | 0.86 | 0.86 |
+| 3 | B | 6378.46 | 620us | 793us | 0.86 | 0.87 |
+| 4 | A | 6475.59 | 610us | 799us | 0.87 | 0.87 |
+| 4 | B | 6087.64 | 649us | 848us | 0.87 | 0.87 |
+| 5 | A | 5818.52 | 683us | 871us | 0.87 | 0.87 |
+| 5 | B | 6579.29 | 587us | 796us | 0.87 | 0.87 |
+| 1 | A | 1 | 5400.33 | 735.340us | 1.159ms | 0.82 | 0.82 |
+| 1 | A | 2 | 5040.06 | 741.813us | 1.528ms | 0.82 | 0.82 |
+| 1 | B | 1 | 5477.47 | 744.347us | 888.482us | 0.82 | 0.82 |
+| 1 | B | 2 | 5482.08 | 735.140us | 948.065us | 0.82 | 0.82 |
+| 2 | B | 1 | 5386.49 | 733.968us | 1.037ms | 0.82 | 0.99 |
+| 2 | B | 2 | 5251.56 | 756.160us | 936.824us | 0.82 | 0.99 |
+| 2 | A | 1 | 5674.29 | 672.621us | 1.058ms | 0.99 | 0.99 |
+| 2 | A | 2 | 6029.25 | 636.422us | 911.717us | 0.99 | 0.99 |
+| 3 | A | 1 | 5596.48 | 690.374us | 895.536us | 0.99 | 0.99 |
+| 3 | A | 2 | 5848.80 | 682.350us | 904.222us | 0.99 | 0.99 |
+| 3 | B | 1 | 5102.26 | 755.559us | 1.204ms | 0.99 | 0.99 |
+| 3 | B | 2 | 5323.51 | 690.465us | 935.953us | 0.99 | 0.99 |
+| 1 | A | 1 | 634.89 | 6.244ms | 7.048ms | 0.82 | 0.82 |
+| 1 | A | 2 | 636.85 | 6.189ms | 7.069ms | 0.82 | 0.82 |
+| 1 | B | 1 | 593.43 | 6.625ms | 7.831ms | 0.82 | 0.82 |
+| 1 | B | 2 | 588.41 | 6.803ms | 7.572ms | 0.82 | 0.82 |
+| 2 | B | 1 | 560.05 | 7.076ms | 8.205ms | 0.82 | 0.99 |
+| 2 | B | 2 | 541.31 | 7.221ms | 10.780ms | 0.82 | 0.99 |
+| 2 | A | 1 | 644.99 | 6.137ms | 6.810ms | 0.99 | 0.99 |
+| 2 | A | 2 | 631.65 | 6.314ms | 7.187ms | 0.99 | 0.99 |
+| 3 | A | 1 | 633.71 | 6.233ms | 7.165ms | 0.99 | 0.99 |
+| 3 | A | 2 | 649.83 | 6.105ms | 6.881ms | 0.99 | 0.99 |
+| 3 | B | 1 | 583.05 | 6.819ms | 7.751ms | 0.99 | 0.99 |
+| 3 | B | 2 | 570.40 | 6.996ms | 7.644ms | 0.99 | 0.99 |
+| 1 | A | 10244.85 | 2.27ms | 4.63ms | 2.55 | 2.55 |
+| 1 | B | 13281.14 | 2.33ms | 3.35ms | 2.55 | 2.55 |
+| 2 | A | 9955.50 | 2.32ms | 6.97ms | 2.55 | 2.55 |
+| 2 | B | 7867.48 | 3.53ms | 6.02ms | 2.55 | 2.55 |
+| 3 | A | 10017.25 | 2.36ms | 4.59ms | 2.55 | 2.55 |
+| 3 | B | 9961.20 | 3.15ms | 4.68ms | 2.55 | 2.55 |
+| 1 | A | 6547.75 | 606us | 761us | 2.31 | 2.31 |
+| 1 | B | 6309.63 | 638us | 744us | 2.31 | 2.31 |
+| 2 | A | 5843.88 | 675us | 868us | 2.31 | 2.31 |
+| 2 | B | 6674.21 | 596us | 673us | 2.31 | 2.31 |
+| 3 | A | 6172.69 | 638us | 821us | 2.31 | 2.31 |
+| 3 | B | 6667.49 | 588us | 773us | 2.13 | 2.13 |
+| 4 | A | 6803.74 | 574us | 726us | 2.13 | 2.13 |
+| 4 | B | 6640.83 | 599us | 686us | 2.13 | 2.13 |
+| 5 | A | 6564.45 | 608us | 691us | 2.13 | 2.13 |
+| 5 | B | 6600.34 | 589us | 732us | 2.13 | 2.13 |
+| 1 | A | 1 | 5937.76 | 673.874us | 830.242us | 2.04 | 2.04 |
+| 1 | A | 2 | 6280.17 | 622.657us | 765.949us | 2.04 | 2.04 |
+| 1 | B | 1 | 5613.90 | 690.545us | 870.088us | 2.04 | 1.95 |
+| 1 | B | 2 | 5852.39 | 666.199us | 933.088us | 2.04 | 1.95 |
+| 2 | B | 1 | 5886.84 | 664.827us | 863.285us | 1.95 | 1.95 |
+| 2 | B | 2 | 6037.16 | 664.125us | 851.182us | 1.95 | 1.95 |
+| 2 | A | 1 | 5453.17 | 737.686us | 871.991us | 1.95 | 1.95 |
+| 2 | A | 2 | 5364.71 | 728.388us | 1.058ms | 1.95 | 1.95 |
+| 3 | A | 1 | 5647.64 | 718.860us | 862.905us | 1.95 | 1.95 |
+| 3 | A | 2 | 5681.57 | 700.595us | 919.081us | 1.95 | 1.95 |
+| 3 | B | 1 | 5719.39 | 684.454us | 888.653us | 1.95 | 1.95 |
+| 3 | B | 2 | 5510.86 | 728.688us | 887.331us | 1.95 | 1.95 |
+| 1 | A | 1 | 641.03 | 6.060ms | 6.803ms | 2.04 | 2.04 |
+| 1 | A | 2 | 653.89 | 6.094ms | 6.705ms | 2.04 | 2.04 |
+| 1 | B | 1 | 659.85 | 6.035ms | 6.738ms | 2.04 | 1.95 |
+| 1 | B | 2 | 663.95 | 6.024ms | 6.559ms | 2.04 | 1.95 |
+| 2 | B | 1 | 662.39 | 6.047ms | 6.598ms | 1.95 | 1.95 |
+| 2 | B | 2 | 667.50 | 5.929ms | 6.601ms | 1.95 | 1.95 |
+| 2 | A | 1 | 658.35 | 6.008ms | 6.724ms | 1.95 | 1.95 |
+| 2 | A | 2 | 670.03 | 5.952ms | 6.688ms | 1.95 | 1.95 |
+| 3 | A | 1 | 637.41 | 6.278ms | 7.187ms | 1.95 | 1.95 |
+| 3 | A | 2 | 642.82 | 6.181ms | 6.925ms | 1.95 | 1.95 |
+| 3 | B | 1 | 678.49 | 5.848ms | 6.530ms | 1.95 | 1.95 |
+| 3 | B | 2 | 643.08 | 6.177ms | 6.623ms | 1.95 | 1.95 |
+LH_RAW_ROWS
+
+require_lh_fact lh-initial-h2-a-median 'Arm A median 8825.72 (7033.85-9486.54)'
+require_lh_fact lh-initial-h2-b-median 'Arm B median 9448.67 (8897.95-9890.00)'
+require_lh_fact lh-initial-h2-direction 'B higher in 3/3 rounds'
+require_lh_fact lh-initial-h2-delta 'median +7.06%'
+require_lh_fact lh-initial-h2-no-regression 'no regression'
+require_lh_fact lh-initial-h1-a-median 'Arm A median 6038.18 (5818.52-6475.59)'
+require_lh_fact lh-initial-h1-b-median 'Arm B median 6087.64 (5891.37-6579.29)'
+require_lh_fact lh-initial-h1-lower 'B lower in 2/5 rounds'
+require_lh_fact lh-initial-h1-higher 'higher in 3/5'
+require_lh_fact lh-initial-h1-delta 'median +0.82%'
+require_lh_fact lh-initial-h1-no-consistent-regression 'no consistent regression'
+require_lh_fact lh-initial-dispatcher-base-a-median 'Arm A median 5635.39 (5040.06-6029.25)'
+require_lh_fact lh-initial-dispatcher-base-b-median 'Arm B median 5355.00 (5102.26-5482.08)'
+require_lh_fact lh-initial-dispatcher-base-lower 'B lower in 4/6 pass-paired rows'
+require_lh_fact lh-initial-dispatcher-base-delta 'median -4.98%'
+require_lh_fact lh-initial-dispatcher-contention-a-median 'Arm A median 635.87 (631.65-649.83)'
+require_lh_fact lh-initial-dispatcher-contention-b-median 'Arm B median 576.72 (541.31-593.43)'
+require_lh_fact lh-initial-dispatcher-contention-lower 'B lower in 6/6 pass-paired rows'
+require_lh_fact lh-initial-dispatcher-contention-below 'every B row is below every A row'
+require_lh_fact lh-initial-dispatcher-contention-delta 'median -9.30%'
+require_lh_fact lh-reverted-h2-a-median 'Arm A median 10017.25 (9955.50-10244.85)'
+require_lh_fact lh-reverted-h2-b-median 'Arm B median 9961.20 (7867.48-13281.14)'
+require_lh_fact lh-reverted-h2-lower 'B lower in 2/3 rounds'
+require_lh_fact lh-reverted-h2-delta 'median -0.56%'
+require_lh_fact lh-reverted-h2-noise 'noise, not a regression'
+require_lh_fact lh-reverted-h1-a-median 'Arm A median 6547.75 (5843.88-6803.74)'
+require_lh_fact lh-reverted-h1-b-median 'Arm B median 6640.83 (6309.63-6674.21)'
+require_lh_fact lh-reverted-h1-lower 'B lower in 2/5 rounds'
+require_lh_fact lh-reverted-h1-higher 'higher in 3/5'
+require_lh_fact lh-reverted-h1-delta 'median +1.42%'
+require_lh_fact lh-reverted-h1-no-consistent-regression 'no consistent regression'
+require_lh_fact lh-reverted-dispatcher-base-a-median 'Arm A median 5664.60 (5364.71-6280.17)'
+require_lh_fact lh-reverted-dispatcher-base-b-median 'Arm B median 5785.89 (5510.86-6037.16)'
+require_lh_fact lh-reverted-dispatcher-base-delta 'median +2.14%'
+require_lh_fact lh-reverted-dispatcher-base-restored 'restored to the base range'
+require_lh_fact lh-reverted-dispatcher-contention-a-median 'Arm A median 648.36 (637.41-670.03)'
+require_lh_fact lh-reverted-dispatcher-contention-b-median 'Arm B median 663.17 (643.08-678.49)'
+require_lh_fact lh-reverted-dispatcher-contention-delta 'median +2.28%'
+require_lh_fact lh-reverted-dispatcher-contention-restored 'restored to the base range'
+require_lh_fact lh-decision-stays 'stays on LeanIn `LaneHandoff.Mpsc` with `SharedWake`'
+require_lh_fact lh-decision-framing 'the Dispatch mailbox crossing is adopted and the outbound mailbox crossing is examined and rejected on measurement and reverted'
+require_lh_fact lh-decision-not-both 'This is not both crossings adopted.'
+require_lh_fact lh-decision-reverted-commit 'measured, rejected, and reverted at commit `599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5`'
+require_lh_fact lh-decision-restored-queue 'the base hand-rolled `Std.Mutex`/`Std.Condvar` bounded queue is restored'
+require_lh_fact lh-decision-no-silent-revert 'no silent revert'
+require_lh_fact lh-decision-attribution 'the initial `bench-dispatcher` regression belongs to the outbound `CommandMailbox` crossing, not `Dispatch.Mailbox`'
+require_lh_fact lh-decision-no-causal 'no cross-run causal attribution beyond the paired numbers is claimed'
+lh_limits_flat="$(printf '%s\n' "$lh_section" | awk '/^\*\*Limits:\*\*/ {on=1} on && /^$/ {exit} on {print}' | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+require_lh_limits_fact() {
+  if ! printf '%s' "$lh_limits_flat" | grep -qF -- "$2"; then
+    printf 'FAIL lh-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_limits_match() {
+  if ! printf '%s' "$lh_limits_flat" | grep -qE -- "$2"; then
+    printf 'FAIL lh-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_limits_fact lh-limits-heading '**Limits:**'
+require_lh_limits_fact lh-limits-shared 'shared'
+require_lh_limits_fact lh-limits-load-initial '0.73-0.99'
+require_lh_limits_fact lh-limits-load-reverted '1.95-2.55'
+require_lh_limits_fact lh-limits-no-pinning 'no CPU pinning'
+require_lh_limits_fact lh-limits-ambient-noise 'ambient noise'
+require_lh_limits_fact lh-limits-isolated 'isolated one-crossing tree'
+require_lh_limits_fact lh-limits-small 'small'
+require_lh_limits_match lh-limits-samples '([Ss]amples are small|small samples)'
+require_lh_limits_fact lh-limits-overlap 'overlap'
+require_lh_limits_match lh-limits-baseline-direction 'direction is (non-uniform|not uniform)'
+require_lh_limits_fact lh-limits-contention-uniform 'uniform'
+require_lh_limits_fact lh-limits-reverted-spread '2.55'
+require_lh_limits_fact lh-limits-no-cross-run 'cross-run'
+require_lh_limits_fact lh-limits-causal 'causal attribution'
+require_lh_limits_fact lh-limits-never-asserted 'never asserted'
+require_lh_fact lh-cadence '**Re-measure cadence:** per row, the event that produces its re-measurement is whichever comes first: any change to `packages/transport-leanin/TransportLeanin/H2/Outbound.lean`, `packages/http-server-leanin/HttpServerLeanin/Dispatch.lean`, or their LeanIn runtime/wake dependencies; or the next run on the leased reference gcloud instance, whose figures replace these workstation baselines as the canonical rows (the workstation figures remain recorded here as the development-loop baseline with this caveat).'
+require_lh_fact lh-cadence-decision 'The Dispatch mailbox shape decision is re-evaluated from the paired h1-dispatched-mailbox arm and the attributed guard arms whenever either crossing changes.'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS lh-facts: Paired LaneHandoff mailbox run section facts present\n'
+fi
+
+lh_repro="$(awk '
+  /^## Reproducing$/ {inrep=1; next}
+  inrep && /^## / {exit}
+  inrep && /^- Paired LaneHandoff mailbox run/ {on=1}
+  on && (/^- WebSocket/ || /^- Serving matrix/) {exit}
+  on {print}
+' "$doc")"
+lh_repro_flat="$(printf '%s\n' "$lh_repro" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+repro_section="$(sed -n '/^## Reproducing$/,$p' "$doc")"
+group_fail=0
+require_lh_repro_fact() {
+  if ! printf '%s' "$lh_repro_flat" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-lh: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_lh_repro_fact lh-repro-tree-base 'TREE_BASE'
+require_lh_repro_fact lh-repro-tree-initial 'TREE_INITIAL'
+require_lh_repro_fact lh-repro-tree-reverted 'TREE_REVERTED'
+require_lh_repro_fact lh-repro-base-commit '83a423e3ad321f13e5a42c25b731d78f18943d02'
+require_lh_repro_fact lh-repro-initial-commit 'ba21375cbd3a9e48f7c9e42476b0b946bf9fd9eb'
+require_lh_repro_fact lh-repro-reverted-commit '599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5'
+require_lh_repro_fact lh-repro-git-archive 'git archive'
+require_lh_repro_fact lh-repro-tar 'tar -x -C "$TREE"'
+require_lh_repro_fact lh-repro-mktemp 'mktemp -d'
+require_lh_repro_fact lh-repro-leanin-copy 'bench/.lake/packages/leanin'
+require_lh_repro_fact lh-repro-sctls-copy 'bench/.lake/packages/sc_tls'
+require_lh_repro_fact lh-repro-leanin-pin 'cc6a4c3987580e1473dd51e3fe70974e92933d1b'
+require_lh_repro_fact lh-repro-leanin-version 'v0.22.1'
+require_lh_repro_fact lh-repro-sctls-pin 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_lh_repro_fact lh-repro-build "nix develop \"path:\$TREE\" -c bash -c 'cd bench && lake build bench-serving bench-dispatcher'"
+require_lh_repro_fact lh-repro-h2-driver 'bench/scripts/run-paired-h2-serve-4.sh'
+require_lh_repro_fact lh-repro-h2-server-a '--server-a "$TREE_BASE/bench/.lake/build/bin/bench-serving"'
+require_lh_repro_fact lh-repro-h2-server-b '--server-b "$TREE_REVERTED/bench/.lake/build/bin/bench-serving"'
+require_lh_repro_fact lh-repro-git-head-a '--git-head-a 83a423e3ad321f13e5a42c25b731d78f18943d02'
+require_lh_repro_fact lh-repro-git-head-b '--git-head-b 599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5'
+require_lh_repro_fact lh-repro-leanin-a '--leanin-a cc6a4c3987580e1473dd51e3fe70974e92933d1b'
+require_lh_repro_fact lh-repro-leanin-b '--leanin-b cc6a4c3987580e1473dd51e3fe70974e92933d1b'
+require_lh_repro_fact lh-repro-h2-rounds '--rounds 3 --nrequests 4000 --warmup 1000'
+require_lh_repro_fact lh-repro-h2-out '--out bench/results/paired-h2-serve-4-lanehandoff-reverted'
+require_lh_repro_fact lh-repro-h1-driver 'bench/scripts/run-paired-serving.sh'
+require_lh_repro_fact lh-repro-h1-mode '--mode h1-dispatched-mailbox --workers 1'
+require_lh_repro_fact lh-repro-h1-rounds '--rounds 5 --nrequests 4000 --warmup 1000'
+require_lh_repro_fact lh-repro-h1-out '--out bench/results/paired-h1-dispatched-mailbox-reverted'
+require_lh_repro_fact lh-repro-dispatcher-driver 'bench/scripts/run-paired-dispatcher.sh'
+require_lh_repro_fact lh-repro-dispatcher-peer '--peer "$TREE_BASE/bench/.lake/build/bin/bench-serving"'
+require_lh_repro_fact lh-repro-dispatcher-client-a '--client-a "$TREE_BASE/bench/.lake/build/bin/bench-dispatcher"'
+require_lh_repro_fact lh-repro-dispatcher-client-b '--client-b "$TREE_REVERTED/bench/.lake/build/bin/bench-dispatcher"'
+require_lh_repro_fact lh-repro-dispatcher-streams '--rounds 3 --streams 200'
+require_lh_repro_fact lh-repro-dispatcher-out '--out bench/results/paired-dispatcher-reverted'
+require_lh_repro_fact lh-repro-initial-tree '$TREE_INITIAL'
+require_lh_repro_fact lh-repro-initial-head-b '--git-head-b ba21375cbd3a9e48f7c9e42476b0b946bf9fd9eb'
+require_lh_repro_fact lh-repro-initial-h2-out 'bench/results/paired-h2-serve-4-lanehandoff-initial'
+require_lh_repro_fact lh-repro-initial-h1-out 'bench/results/paired-h1-dispatched-mailbox-initial'
+require_lh_repro_fact lh-repro-initial-dispatcher-out 'bench/results/paired-dispatcher-initial'
+serving_shape_cmd='nix develop "path:$PWD" -c bash bench/contracts/paired-serving-shape.sh'
+dispatcher_shape_cmd='nix develop "path:$PWD" -c bash bench/contracts/paired-dispatcher-shape.sh'
+serving_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- "$serving_shape_cmd" || true)"
+if [ "${serving_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-lh: paired-serving-shape command in Reproducing appears %s times, expected exactly 1\n' "${serving_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+dispatcher_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- "$dispatcher_shape_cmd" || true)"
+if [ "${dispatcher_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-lh: paired-dispatcher-shape command in Reproducing appears %s times, expected exactly 1\n' "${dispatcher_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-lh: Paired LaneHandoff mailbox run commands and facts present\n'
+fi
+
+group_fail=0
+if grep -qE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b' "$doc"; then
+  printf 'FAIL guards-lh: forbidden process or plan vocabulary\n' >&2
+  fail=1
+  group_fail=1
+fi
+if grep -qF -- '/home/maren' "$doc"; then
+  printf 'FAIL guards-lh: machine-local /home/maren path\n' >&2
+  fail=1
+  group_fail=1
+fi
+if grep -qF -- 'dag-v023' "$doc"; then
+  printf 'FAIL guards-lh: workflow dag-v023 path\n' >&2
+  fail=1
+  group_fail=1
+fi
+if grep -qF -- 'scratch/' "$doc"; then
+  printf 'FAIL guards-lh: scratch path\n' >&2
+  fail=1
+  group_fail=1
+fi
+if grep -qF -e '\u2014' -e '\u2192' "$doc"; then
+  printf 'FAIL guards-lh: escape artifact in document\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-lh: no forbidden vocabulary, local paths, or escape artifacts\n'
 fi
 
 exit "$fail"
