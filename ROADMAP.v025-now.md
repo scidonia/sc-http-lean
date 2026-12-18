@@ -1,38 +1,51 @@
 # v0.25.0 now wave: H1 performance, outbound LaneHandoff, client facade
 
 This wave takes the `now`-labelled work left after v0.24.0: the H1 performance
-investigation and its fix slices, the remaining outbound LaneHandoff crossing, and the
-client facade split into stream policy, protocol negotiation, Client/Subclient lifecycle
-and request signing. It also adds a reusable Gavin-shape/callgrind verification fixture and
-runs the final measurement pass on the merged collector.
+investigation and its fix slices, the remaining outbound LaneHandoff crossing, the H2
+serving variants/benchmark arms, and the client facade split into stream policy,
+negotiation, pure client policy, LeanIn per-worker Client/OriginPool/standalone, TransportStd
+standalone support, request signing, and client verification. It also adds a reusable
+Gavin-shape/callgrind verification fixture, upgrades to LeanIn v0.25.0 (a blocking item), and
+runs the final measurement pass on the merged collector. The full client design is recorded
+in the run-state scratch doc `design-per-worker-client.md` (decisions S1-S29); this roadmap
+implements those decisions.
 
 ## Decisions
 
 - The H1 A/B showed the old-codec H1-compat route on the current runtime still costs
   ~238.6k Ir/req versus 48.4k for the old LeanIn `554e3b0` server; the runtime/delivery
   path dominates, while the H1 parser/encoder/header layer is a secondary independent
-  improvement. Both land here; #152 (adopt leanin#246 single-owner machine-direct raw fast
-  path) stays blocked on upstream #246 and is not in this wave.
+  improvement. Both land here; the single-owner raw/VM fast-path and P252 adoptions are
+  folded into U25 (LeanIn v0.25.0 upgrade), which is blocked on the upstream tag/release.
 - H1 codec slices stay on the existing String `RequestHead`/`Header` types; a slice-backed
   representation change is not part of this wave. `Header.nameEq` (C1, `Http/Value.lean`)
   lands first because `Http/H1.lean` and the shared server depend on that module; C2/C3
   then edit disjoint regions of `Http/H1.lean` concurrently. S1/S2 depend on C2/C3 because
   `Server.lean` imports `Http.H1`; S1 precedes S2 because both own `Server.lean`.
 - The compatibility H1 driver (S3) owns its own file and runs in parallel. The shared
-  `Http/Session` modules depend on `Http/Value.lean`, so F1 follows C1; F1 and F2 both
-  produce inputs for F3, and F4 follows F3. This gives dependency widths 4,4,2,2,1 without
-  inventing edges for files that share no surface.
+  `Http/Session` modules depend on `Http/Value.lean`, so F1 follows C1; F1 and F2 produce
+  inputs for F3A/F4. U25 (LeanIn v0.25.0 upgrade) depends on C2/C3/S1/S2/S3 and is the
+  blocking item for the LeanIn client implementation F3B/F3V; the DAG grinds to a halt at
+  U25 if the upstream v0.25.0 tag is not available yet.
 - #121 is brought in for the remaining outbound `CommandMailbox` wake design; the dispatch
   mailbox pool already landed in W13 on `Mpsc + SharedWake`, and the earlier outbound Mpsc
   swap was measured and reverted. #153 shares `TransportLeanin/H2/Outbound.lean` with #121;
   their overlap is advisory and re-gated at acceptance.
-- #128 is split into #153 (unified stream/session policy), #154 (negotiation seam), #155
-  (Client/Subclient lifecycle and defaults, depends on #153/#154) and #156 (signer
-  injection, depends on #155). WebSocket facade, cookies/compression, actual h3 transport
-  and the GraphQL/OpenAPI clients remain non-goals.
+- #128 is split into #153 (stream/session policy), #154 (negotiation seam, done), and the
+  design-driven slices now tracked as #165 F3A (pure Client config/request/defaults-profile/
+  header policy, depends F1/F2), #156 F4 (signer per attempt/hop, depends F1/F3A), #166 F3B
+  (LeanIn per-worker Client/OriginPool/standalone/lifecycle, depends F1/F2/F3A/F4/U25), #167
+  F3T (TransportStd standalone-shaped client, depends F2/F3A/F4), #168 F3V (loopback
+  verification contracts and post-implementation benchmark, depends F3A/F3B/F3T/F4), and
+  #169 U25 (pin LeanIn v0.25.0 and adopt P252/F246 fast paths, depends C2/C3/S1/S2/S3 and
+  externally blocked on the v0.25.0 tag). Public Subclient is dropped; Client is program-
+  level/closeable with per-worker internal connections, standalone constructor is a
+  worker-bound pinned connection, TransportStd remains standalone-shaped. WebSocket facade,
+  cookies/compression, actual h3 transport and the GraphQL/OpenAPI clients remain non-goals.
 - F2 owns the reader-facing documentation for its public protocol/negotiation surface
-  (`README.md`, the transport-std and transport-leanin READMEs, and `AGENTS.md`); those
-  surfaces are shared with the later docs of F3/F4/V1, which land on top after F2. The
+  (  `README.md`, the transport-std and transport-leanin READMEs, and `AGENTS.md`); those
+  surfaces are shared with the later docs of F3A/F3B/F3T/F4/F3V/U25/V1, which land on top
+  after F2. The
   amendment adding them to F2's owned paths records the wiki-stage decision that an item
   introducing a public module/field/check must be able to repair every page asserting the
   old contract.
@@ -41,7 +54,7 @@ runs the final measurement pass on the merged collector.
   caller-owned/shared entry the runtime supports), and its benchmarking half is split to
   H2B (#159, the multi-worker h2-inline / h2-shared bench arm and serving-matrix contracts).
   H2S follows F2/F4/S2 because it owns the shared H2/Server imports and docs; H2B follows
-  H2S/B1/F3 because it edits the bench driver and scripts.
+  H2S/B1 because it edits the bench driver and scripts.
 - S3 owns `packages/http-server-leanin/lakefile.lean` for its new check-target registration
  (the same additive target surface S1/S2/H2S use), and the reader-facing check inventory in
  `packages/http-server-leanin/README.md` and `AGENTS.md`; those docs are shared with the
@@ -55,8 +68,10 @@ runs the final measurement pass on the merged collector.
 
 ## Not in this wave
 
-- **#152 — adopt leanin#246 single-owner machine-direct raw fast path.** Blocked on
-  upstream `scidonia/leanin#246` (queued after LeanIn 0.25 #243/#244); stays `blocked,next`.
+- **U25 / #152 / #160 are not deferred:** U25 is in this wave but is blocked on the
+  upstream LeanIn v0.25.0 tag/release (currently draft PR #245); F3B (#166) and F3V (#168)
+  depend on U25 and wait. U25 adopts `leanin#252`/P252, `leanin#246`/#152 and
+  `leanin#251`/#160 together.
 - **#58** (awaiting a use case) and **#70** (provisioning decision) remain `later`.
 - No HTTP/3 transport implementation; the protocol preference reserves the seam.
 
@@ -375,7 +390,9 @@ runs the final measurement pass on the merged collector.
       "id": "F2",
       "title": "Transport protocol negotiation seam and explicit protocol preference",
       "outcome": "Client protocol preference .negotiate chooses the best supported protocol per destination (ALPN h2 over TLS, h2c upgrade/prior knowledge cleartext, h1.1 fallback, h3 reserved) and explicit .http1/.http2/.http3 forces one with a typed refusal before writing when unsupported; pure Http layer stays runtime-free; loopback checks cover negotiate/override/refusal without public network; full gate green; #154 closes.",
-      "dependsOn": [],
+      "dependsOn": [
+        "C1"
+      ],
       "ownedPaths": [
         "Http/Protocol.lean",
         "packages/transport-leanin/TransportLeanin/Config.lean",
@@ -397,40 +414,94 @@ runs the final measurement pass on the merged collector.
       "commit": "http: add client protocol negotiation seam and preference"
     },
     {
-      "id": "F3",
-      "title": "Destination Client and per-worker Subclient with lifecycle and default headers",
-      "outcome": "Client.open and Client.subclient provide a destination client with protocol/connection/default-header/retry/redirect/body-limit config, cheap per-worker subclients with overrides, and client-owned connection lifecycle (refcounted close, idle sweep, GOAWAY handling); one destination serves buffered and streaming/duplex/subscription requests through the same client; loopback contracts and full gate green; #155 closes.",
+      "id": "F3A",
+      "title": "Client core: pure config, request, defaults profile and header policy",
+      "outcome": "Pure core Http client surface: canonical-origin destination config (protocol strategy, connection-level TLS/mTLS/verification types, retry/redirect/body limits), request builder, lightweight defaults/profile view (default headers/auth/signer hook/overrides), deterministic header merge (request overrides defaults case-insensitively; deterministic final order) with existing cross-origin redirect credential stripping applied to the merged header set and non-credential defaults retained; no LeanIn/Std.Async/runtime imports; pure/contract checks and full gate green; #165 closes.",
       "dependsOn": [
         "F1",
         "F2"
       ],
       "ownedPaths": [
         "Http/Client.lean",
-        "Http/Client/",
-        "Http/Session.lean",
-        "Http/Session/Pool.lean",
+        "Http/Client/Config.lean",
+        "Http/Client/Profile.lean",
+        "Http/Client/HeaderPolicy.lean",
+        "Http/Client/Request.lean",
         "README.md",
         "AGENTS.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "Client/Subclient contracts over loopback: shared connection, subclient defaults/overrides, close/idle sweep/GOAWAY",
-        "one destination carries buffered and streaming/duplex/subscription requests through the client; full gate green"
+        "pure client config/profile/header-policy contracts including request-overrides-defaults, deterministic order and cross-origin credential stripping",
+        "full gate green; root Http library import closure remains free of LeanIn/Std.Async"
       ],
-      "commit": "http: add destination client and per-worker subclients"
+      "commit": "http: add pure client config defaults profile and header policy"
+    },
+    {
+      "id": "F3B",
+      "title": "LeanIn per-worker Client, OriginPool, standalone pinned connection and lifecycle",
+      "outcome": "LeanIn adapter client facade implementing the design: multi-worker Client resolving current owner lane per call; per-worker h2 single connection and h1.1 pool (maxConnections default 1, lazy growth, bounded FIFO queue/typed busy) with flow-control backpressure; internal owner-lane protocol loop and per-worker negotiation; lazy single-flight open, no idle eviction/background reconnect, GOAWAY no-overlap drain/lastStreamID replayable retry/drain deadline, typed transport loss; Client.close across workers; OriginPool refcount/compatibility key (origin+connection security/protocol config); worker-bound standalone pinned connection; owner-bound stream handles and P252 pinned entry; loopback contracts and full gate green; #166 closes.",
+      "dependsOn": [
+        "F1",
+        "F2",
+        "F3A",
+        "F4",
+        "U25"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/TransportLeanin/Client.lean",
+        "packages/transport-leanin/TransportLeanin/Client/",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/transport-leanin/check/ClientFacadeContract.lean",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/README.md",
+        "README.md",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "loopback contracts for per-worker connection counts/ownership/queue/backpressure/GOAWAY/loss/close/OriginPool/standalone/negotiation",
+        "full gate green; P252 pinned entry exercised when U25 lands"
+      ],
+      "commit": "transport-leanin: add per-worker client origin pool and standalone connection"
+    },
+    {
+      "id": "F3T",
+      "title": "TransportStd standalone-shaped client support",
+      "outcome": "TransportStd standalone client/connection shape using pure F3A request/defaults/profile/header policy and F2/F4 negotiation/signer hooks in a single-context non-worker connection; no per-worker Client or OriginPool; per-worker Client typed unsupported on TransportStd; loopback standalone contract and full gate green; #167 closes.",
+      "dependsOn": [
+        "F2",
+        "F3A",
+        "F4"
+      ],
+      "ownedPaths": [
+        "packages/transport-std/TransportStd/Client.lean",
+        "packages/transport-std/TransportStd/Pool.lean",
+        "packages/transport-std/check/ClientStandaloneContract.lean",
+        "packages/transport-std/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "loopback standalone client contract over TransportStd with negotiation/defaults/redirect/signer policy",
+        "per-worker Client typed unsupported; full gate green"
+      ],
+      "commit": "transport-std: add standalone client shape"
     },
     {
       "id": "F4",
       "title": "Request signer injection per attempt/hop with destination binding and streaming digest",
-      "outcome": "A client/subclient signer injects headers per attempt and per hop after redirect resolution and cross-origin credential stripping, bound to its destination unless explicitly allowed; streaming bodies expose a streaming or precomputed digest, unbufferable whole-body signers get a typed refusal, and signer failure is a typed request failure before writing; contracts and full gate green; #156 closes.",
+      "outcome": "A Client/profile request signer injects headers per attempt and per hop after redirect resolution and cross-origin credential stripping, bound to its destination unless explicitly allowed; streaming bodies expose a streaming or precomputed digest, unbufferable whole-body signers get a typed refusal, and signer failure is a typed request failure before writing; retries after GOAWAY/transport loss only when replayable/idempotent and signer permits; contracts and full gate green; #156 closes.",
       "dependsOn": [
-        "F3"
+        "F1",
+        "F3A"
       ],
       "ownedPaths": [
         "Http/Client/Signer.lean",
-        "Http/Client/",
         "Http/Session.lean",
+        "README.md",
         "AGENTS.md"
       ],
       "profile": "Assurance",
@@ -440,6 +511,71 @@ runs the final measurement pass on the merged collector.
         "full gate green on final bytes"
       ],
       "commit": "http: add request signer injection for client attempts and hops"
+    },
+    {
+      "id": "F3V",
+      "title": "Client facade verification contracts and post-implementation benchmark",
+      "outcome": "Loopback verification suite and measurements for the client facade per design item 9: per-worker connection counts/h1.1 maxConnections queue/standalone/OriginPool refcount+compatibility; owner/wrong-worker refusals and owner-pinned stream handles; flow-control/backpressure, GOAWAY no-overlap drain/lastStreamID retry/drain deadline, transport loss vs clean close, Client.close/worker-stop; per-worker negotiation, defaults/redirect strip, signer per hop/destination; TransportStd standalone/per-worker unsupported; benchmark rows recorded with exact commands/host in docs/PERFORMANCE.md and AGENTS check inventory; full gate green; #168 closes.",
+      "dependsOn": [
+        "F3A",
+        "F3B",
+        "F3T",
+        "F4"
+      ],
+      "ownedPaths": [
+        "packages/transport-leanin/check/ClientVerificationContract.lean",
+        "packages/transport-std/check/ClientStandaloneVerification.lean",
+        "bench/contracts/client-facade-bench.sh",
+        "docs/PERFORMANCE.md",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "all design-item-9 loopback contracts green from the repository root; benchmark rows recorded with exact commands/host",
+        "full gate green on final bytes"
+      ],
+      "commit": "check: verify client facade contracts and record measurements"
+    },
+    {
+      "id": "U25",
+      "title": "Upgrade to LeanIn v0.25.0 and adopt P252/F246 fast paths",
+      "outcome": "Prerequisite: LeanIn v0.25.0 tag/release exists (currently release/0.25.0 PR #245 draft; if absent item is blocked and DAG waits). Pin all LeanIn surfaces to v0.25.0 with rev read-back; adopt public P252 pinned entry (leanin#252) for client streaming, F246 single-owner raw fast path (#152/leanin#246) and VM no-scope/single-owner fast path (#160/leanin#251) in H1 paths with re-measurement using #150 fixture, and Async.currentOwnerLane?/leanin#249 where needed; update docs/PERFORMANCE.md, READMEs and AGENTS check inventory; full gate green; closes #152, #160, #169.",
+      "dependsOn": [
+        "C2",
+        "C3",
+        "S1",
+        "S2",
+        "S3"
+      ],
+      "ownedPaths": [
+        "bench/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "tests/suite/lakefile.lean",
+        "tests/suite/lake-manifest.json",
+        "packages/http-server-leanin/HttpServerLeanin/H1.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/check/H1FastPathAdoptionContract.lean",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "packages/http-server-leanin/README.md",
+        "packages/transport-leanin/README.md",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "LeanIn pin at v0.25.0 with read-back; P252/F246/VM fast-path adoption contracts and before/after callgrind rows recorded",
+        "full gate, conformance suite and docs contracts green on final bytes"
+      ],
+      "commit": "leanin: pin v0.25.0 and adopt P252/F246 fast paths"
     },
     {
       "id": "H2S",
@@ -472,7 +608,6 @@ runs the final measurement pass on the merged collector.
       "outcome": "bench-serving and the serving-matrix contracts expose multi-worker h2-inline / h2-shared arms (including the route from #103) with --workers N, preserving h2-serve/h2-serve-4; loopback bench shape contract/check green from repo root; help/docs updated; #159 closes.",
       "dependsOn": [
         "B1",
-        "F3",
         "H2S"
       ],
       "ownedPaths": [
@@ -506,8 +641,12 @@ runs the final measurement pass on the merged collector.
         "L1",
         "F1",
         "F2",
-        "F3",
+        "F3A",
+        "F3B",
+        "F3T",
+        "F3V",
         "F4",
+        "U25",
         "H2S",
         "H2B"
       ],
