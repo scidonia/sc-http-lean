@@ -373,8 +373,8 @@ claimed.
 Run the build and the package checks from the repository root through the root dev shell. No check
 target is a default target and none takes arguments. The C3–C12 route checks, the W2 upgrade
 contract, the C2 pinned-upgrade contract, the H1 machine-seam contract, the H1 compatibility
-fast-path contract, the six HTTP/2 route contracts, and the two pinned-receive contracts under
-`check/contracts/` each bind a loopback
+fast-path contract, the H1 shared fast-path contract, the six HTTP/2 route contracts, and the two
+pinned-receive contracts under `check/contracts/` each bind a loopback
 listener with a check-owned client; the HTTP/2 seam contract binds one `127.0.0.1` listener per
 scenario and drives it with the repository's own HTTP/2 client stack, and the HTTP/2 outbound seam
 contract pairs that stack's dispatched client `TransportLeanin.H2.Outbound` with one `serveH2`
@@ -389,14 +389,19 @@ pinning keep-alive and message/close rules, request-body framing and limits, the
 field-line bound, automatic and application `100-continue`, streamed request and response bodies
 and status/body policy, refusals and handler failure mapping, public reader/writer operation
 errors and writer status, raw response-head interpolation, and repeated bodyless keep-alive
-responses with a body-bearing control; the dispatch contracts under `check/contracts/` each bind
+responses with a body-bearing control; the H1 shared fast-path contract drives the public
+`HttpServerLeanin.serveShared` route over check-owned loopback, pinning the bodyless request
+reader, exact-length and unknown-length response bodies, bodyless and `HEAD` responses,
+`Content-Length` refusal, and the connection-reuse policy; the dispatch contracts under
+`check/contracts/` each bind
 a loopback listener, D1 drives `.cancelAfter` with `HarnessClock` only, and the pinned-receive
 contracts use loopback-only clients and a wrapped non-swept `HarnessClock` for their deadline
 rows; the import-closure check binds no listener and instead resolves every package library and
 check module with `Lean.importModules`. Because it resolves
 every check module, the block below builds every check target before it, including
-`http-server-leanin-h1-machine-contract`, `http-server-leanin-h1-compat-fastpath-contract`, and
-`http-server-leanin-c12-check`. No external network,
+`http-server-leanin-h1-machine-contract`, `http-server-leanin-h1-compat-fastpath-contract`,
+`http-server-leanin-h1-shared-fastpath-contract`, and `http-server-leanin-c12-check`. No external
+network,
 external peer process, or fixture file is involved; `lake` may fetch the pinned LeanIn and
 `sc_tls` dependencies on first use, so the build is not necessarily offline.
 
@@ -419,6 +424,8 @@ nix develop "path:$PWD" -c bash -c '
   done &&
   lake build http-server-leanin-h1-compat-fastpath-contract &&
   lake exe http-server-leanin-h1-compat-fastpath-contract &&
+  lake build http-server-leanin-h1-shared-fastpath-contract &&
+  lake exe http-server-leanin-h1-shared-fastpath-contract &&
   lake build http-server-leanin-h1-machine-contract &&
   lake exe http-server-leanin-h1-machine-contract &&
   lake build http-server-leanin-c12-check &&
@@ -480,6 +487,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-import-closure-check` | Every package library and check module resolves without any `LeanIn.Http` module in its compiler-resolved import closure. |
 | `http-server-leanin-h1-machine-contract` | Check-owned contract for the scheduled `HttpServerLeanin.H1.serveConn` route over check-owned loopback sockets under a non-swept harness clock: deadline expiry, bytes, and end-of-stream branches; and the buffered `serveShared` route's `Server.liftIO` IO-exception capture with a scripted throwing response body source (control response intact, throwing connection zero response bytes, route result `.ok ()`, `onBodyFailure` receives the exact thrown `IO.Error`). |
 | `http-server-leanin-h1-compat-fastpath-contract` | Check-owned loopback contract for the public `HttpServerLeanin.H1.serveConn` route under the live swept clock: keep-alive reuse and `maxMessages`/close rules including a response-only `Connection: close` not stopping reuse, request-body framing and limits including trailers beyond `maxHeaders` and a colon-less malformed trailer consumed, the header field-line bound with no head-byte cap, automatic and application `Expect: 100-continue`, streamed request and response bodies and status/body policy, refusals and handler failure mapping, public reader/writer operation errors and writer status, raw response-head interpolation, and repeated bodyless keep-alive responses with a body-bearing control. |
+| `http-server-leanin-h1-shared-fastpath-contract` | Check-owned loopback contract for the public `HttpServerLeanin.serveShared` route: the bodyless request reader's first pull is the end with a body-bearing `POST` control, exact-length multi-piece and unknown-length response bodies, bodyless `body := none` and `HEAD` responses, a declared `Content-Length` mismatch refused before any response byte with a same-run 200 control, and the connection-reuse policy including `Connection: close`. |
 | `http-server-leanin-w2-upgrade-contract` | Check-owned contract for pinned handover bytes, refusal paths, bare-101 behavior, and the `serveDispatched` alternate-route exclusion pins. |
 | `http-server-leanin-d1-drain-contract` | Check-owned loopback contract for the dispatched route's teardown report: stop-token refusal with accepted and settled group connections, fixed step order, lossless `.settle` handler and mailbox close, typed `.abort` and `HarnessClock`-driven `.cancelAfter` cancellation outcomes, inline failure propagation with cooperative sibling cancellation, mailbox failure containment, pre-carrier startup-error cleanup at `p = 0` with post-close offer refusal, the already-set stop-token startup path, and `DispatchReport.mailbox?` bound to `Mailbox.counts`/`waitFor` observations. |
 | `http-server-leanin-server-pinned-recv-contract` | Check-owned loopback contract for the server and upgrade-channel pinned receive controls: `serve`'s request-head read stop and deadline with default-control serving; `request.body.next` stop and deadline with each handler response still parsing on the wire; the inline selection on `serveDispatchedWithReport` observing the head and body stop and deadline bounds, `serveDispatched` forwarding the trailing controls, and a default-control keep-alive pair; `UpgradeChannel.recvWith?` typed data, clean end of stream, per-call stop and per-call deadline outcomes beside `UpgradeChannel.recv`'s named user errors for a stopped or expired receive. |

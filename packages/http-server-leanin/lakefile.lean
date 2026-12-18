@@ -257,3 +257,13 @@ lean_exe «http-server-leanin-h1-compat-fastpath-contract» where
   root := `H1CompatFastPathContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 shared-route fast-path check: loopback exchanges through the public
+`HttpServerLeanin.serveShared` route observe the bodyless request reader, exact-length and
+unknown-length response bodies, bodyless and HEAD responses, Content-Length refusal, and the
+connection reuse policy. It is not a default target and links with the same native arguments as
+the route checks. -/
+lean_exe «http-server-leanin-h1-shared-fastpath-contract» where
+  root := `H1SharedFastPathContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
