@@ -267,3 +267,15 @@ lean_exe «http-server-leanin-h1-shared-fastpath-contract» where
   root := `H1SharedFastPathContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 shared-loop check: loopback scenarios through the public
+`HttpServerLeanin.serveShared` route observe multi-request keep-alive reuse across bodyless,
+fixed-length and chunked requests with an explicit close; the head, framing, body and trailer
+refusal paths with a same-run valid control; per-connection failure containment and a throwing
+`onBodyFailure` callback; handler entry on the caller's worker-0 lane; and the informational
+refusal with exactly one complete framed normal response. It is not a default target and links
+with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h1-shared-loop-contract» where
+  root := `H1SharedLoopContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
