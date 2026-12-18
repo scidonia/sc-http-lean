@@ -390,6 +390,20 @@ implements those decisions.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 11,
+      "source": "#user",
+      "reason": "LeanIn v0.25.0 is tagged on b79cb0d (release ddc9463, PR #245 merged) and S2 has landed; U25's external prerequisite is satisfied and dispatchable.",
+      "changes": [
+        {
+          "item": "U25",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "Prerequisite: LeanIn v0.25.0 tag/release exists (currently release/0.25.0 PR #245 draft; if absent item is blocked and DAG waits). Pin all LeanIn surfaces to v0.25.0 with rev read-back; adopt public P252 pinned entry (leanin#252) for client streaming, F246 single-owner raw fast path (#152/leanin#246) and VM no-scope/single-owner fast path (#160/leanin#251) in H1 paths with re-measurement using #150 fixture, and Async.currentOwnerLane?/leanin#249 where needed; update docs/PERFORMANCE.md, READMEs and AGENTS check inventory; full gate green; closes #152, #160, #169.",
+          "to": "Prerequisite satisfied: LeanIn v0.25.0 is tagged on merge commit b79cb0d (release commit ddc9463, PR #245 merged, including #243/#244/#249/#246/#251/#252). Pin all LeanIn surfaces to v0.25.0 with rev read-back; adopt public P252 pinned entry (leanin#252) for client streaming, F246 single-owner raw fast path (#152/leanin#246) and VM no-scope/single-owner fast path (#160/leanin#251) in H1 paths with re-measurement using #150 fixture, and Async.currentOwnerLane?/leanin#249 where needed; update docs/PERFORMANCE.md, READMEs and AGENTS check inventory; full gate green; closes #152, #160, #169."
+        }
+      ]
     }
   ],
   "collector": "dag/v025-now",
@@ -777,7 +791,7 @@ implements those decisions.
       "overlap": "advisory",
       "overlapNote": "lakefiles/manifests and reader-facing docs (README/AGENTS/package READMEs/PERFORMANCE) are shared with S3/F2/F3A/F3B/F4/F3V/L1/H2S/H2B; additive pin and doc updates, advisory reconcile at acceptance.",
       "title": "Upgrade to LeanIn v0.25.0 and adopt P252/F246 fast paths",
-      "outcome": "Prerequisite: LeanIn v0.25.0 tag/release exists (currently release/0.25.0 PR #245 draft; if absent item is blocked and DAG waits). Pin all LeanIn surfaces to v0.25.0 with rev read-back; adopt public P252 pinned entry (leanin#252) for client streaming, F246 single-owner raw fast path (#152/leanin#246) and VM no-scope/single-owner fast path (#160/leanin#251) in H1 paths with re-measurement using #150 fixture, and Async.currentOwnerLane?/leanin#249 where needed; update docs/PERFORMANCE.md, READMEs and AGENTS check inventory; full gate green; closes #152, #160, #169.",
+      "outcome": "Prerequisite satisfied: LeanIn v0.25.0 is tagged on merge commit b79cb0d (release commit ddc9463, PR #245 merged, including #243/#244/#249/#246/#251/#252). Pin all LeanIn surfaces to v0.25.0 with rev read-back; adopt public P252 pinned entry (leanin#252) for client streaming, F246 single-owner raw fast path (#152/leanin#246) and VM no-scope/single-owner fast path (#160/leanin#251) in H1 paths with re-measurement using #150 fixture, and Async.currentOwnerLane?/leanin#249 where needed; update docs/PERFORMANCE.md, READMEs and AGENTS check inventory; full gate green; closes #152, #160, #169.",
       "dependsOn": [
         "C2",
         "C3",
