@@ -87,8 +87,10 @@ implements those decisions.
  `tests/client/ClientCoreContract.lean` in addition to the core client modules and shared
  README/AGENTS docs; the test path was granted during the item before completion.
 - F4 owns `tests/client/` for its signer contract alongside `Http/Client/Signer.lean`,
- `Http/Session.lean` and the shared README/AGENTS docs; the test path was granted
- proactively before dispatch after F3A landed the area.
+  `Http/Session.lean` and the shared README/AGENTS docs; at implementation the conductor
+  also granted `Http/Client.lean` (one-line re-export), `tests/session/Check.lean` and
+  `tests/suite/EngineCases.lean` (minimal `.signer` exhaustive-match arms); `Transport.lean`
+  stays unchanged with stream signer failures mapped to `StreamPolicyFailure`.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
  (#150); the final verification item (#151) records the measured rows and updates the
  performance record after all code items land.
@@ -402,6 +404,36 @@ implements those decisions.
           "kind": "criterion",
           "from": "Prerequisite: LeanIn v0.25.0 tag/release exists (currently release/0.25.0 PR #245 draft; if absent item is blocked and DAG waits). Pin all LeanIn surfaces to v0.25.0 with rev read-back; adopt public P252 pinned entry (leanin#252) for client streaming, F246 single-owner raw fast path (#152/leanin#246) and VM no-scope/single-owner fast path (#160/leanin#251) in H1 paths with re-measurement using #150 fixture, and Async.currentOwnerLane?/leanin#249 where needed; update docs/PERFORMANCE.md, READMEs and AGENTS check inventory; full gate green; closes #152, #160, #169.",
           "to": "Prerequisite satisfied: LeanIn v0.25.0 is tagged on merge commit b79cb0d (release commit ddc9463, PR #245 merged, including #243/#244/#249/#246/#251/#252). Pin all LeanIn surfaces to v0.25.0 with rev read-back; adopt public P252 pinned entry (leanin#252) for client streaming, F246 single-owner raw fast path (#152/leanin#246) and VM no-scope/single-owner fast path (#160/leanin#251) in H1 paths with re-measurement using #150 fixture, and Async.currentOwnerLane?/leanin#249 where needed; update docs/PERFORMANCE.md, READMEs and AGENTS check inventory; full gate green; closes #152, #160, #169."
+        }
+      ]
+    },
+    {
+      "revision": 12,
+      "source": "#proposal",
+      "reason": "F4 required minimal exhaustive-match arms for the new Session.Failure.signer in two test files and a one-line Http.Client.Signer import in Http/Client.lean; conductor granted those paths during the item.",
+      "changes": [
+        {
+          "item": "F4",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Http/Client/Signer.lean",
+            "Http/Session.lean",
+            "README.md",
+            "AGENTS.md",
+            "tests/client"
+          ],
+          "to": [
+            "Http/Client/Signer.lean",
+            "Http/Client.lean",
+            "Http/Session.lean",
+            "tests/session/Check.lean",
+            "tests/suite/EngineCases.lean",
+            "tests/client",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
         }
       ]
     }
@@ -746,10 +778,13 @@ implements those decisions.
       ],
       "ownedPaths": [
         "Http/Client/Signer.lean",
+        "Http/Client.lean",
         "Http/Session.lean",
+        "tests/session/Check.lean",
+        "tests/suite/EngineCases.lean",
+        "tests/client",
         "README.md",
-        "AGENTS.md",
-        "tests/client"
+        "AGENTS.md"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
