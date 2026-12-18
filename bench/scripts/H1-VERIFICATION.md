@@ -137,6 +137,11 @@ All meta and table rows are single keyed lines on stdout; errors go to stderr an
   `requests`, `path`, `server_cpu`, `client_cpu`, `pinning`, `valgrind_version`, `lean_version`,
   `node_version`, `uname`, `nproc`, `cpu_model`, `governor`, `profile`, `instrumentation`,
   `caveat`.
+- `cg-event seq=<1..9> name=<name> ts_ns=<positive integer>` emits exactly nine boundary
+  lines in strict sequence on success: `ready`, `instrument_on`, `go`, `done_validated`,
+  `instrument_off`, `client_stdin_closed`, `client_exit`, `server_stdin_closed`, `server_exit`.
+  `ts_ns` is read from the monotonic clock via
+  `python3 -c 'import time; print(time.monotonic_ns())'` and is nondecreasing in `seq` order.
 - `cg Ir total=<int> requests=<N> ir_per_req=<one-decimal>`.
 - `cg category <http|runtime|alloc|system|other> ir=<int> share_pct=<one-decimal>` emits five
   lines in that fixed order; category Ir sums exactly to `total`, and each share is
@@ -170,25 +175,40 @@ Instrumentation window construction:
    `valgrind --tool=callgrind --instr-atstart=no --callgrind-out-file=<profile>` and FIFO-held
    stdin; wait bounded for exactly one `PORT <n>`.
 1. Start the pinned sequential client with `--gate-stdin` and its stdin as a FIFO; wait bounded
-   for `READY`, which means the TCP connection is established. Connection setup is therefore
-   before instrumentation starts.
-1. Run `callgrind_control -i on <server_pid>` and require exit 0.
-1. Write `GO` to the client stdin FIFO and keep the write end open. The client sends 200
-   sequential keep-alive requests and prints `DONE` while the connection remains open.
+   for `READY`, which means the TCP connection is established, then emit `cg-event seq=1 name=ready`. Connection setup is therefore before instrumentation starts.
+1. Run `callgrind_control -i on <server_pid>` and require exit 0, then emit `cg-event seq=2 name=instrument_on`.
+1. Write `GO` to the client stdin FIFO and keep the write end open, then emit `cg-event seq=3 name=go`. The client sends 200 sequential keep-alive requests and prints `DONE` while the
+   connection remains open (its `closeGracefully` path waits for stdin EOF).
 1. Wait bounded for the `DONE` line while the client process is alive and the connection is still
    open; validate exactly one bound
-   `DONE requests=<N> completed=<N> errors=0` row and confirm the client is still alive.
-1. Immediately run `callgrind_control -i off <server_pid>` and require exit 0.
-1. Close the client stdin FIFO (EOF): the client now runs `closeGracefully` and exits 0. Wait
-   bounded for client exit 0 and reconfirm exactly one `DONE` row.
-1. Close the server stdin FIFO, wait bounded for server exit 0, verify the profile is non-empty,
-   and run the summarizer.
+   `DONE requests=<N> completed=<N> errors=0` row and confirm the client is still alive, then
+   emit `cg-event seq=4 name=done_validated`.
+1. Immediately run `callgrind_control -i off <server_pid>` and require exit 0, then emit
+   `cg-event seq=5 name=instrument_off`.
+1. Close the client stdin FIFO (EOF), emit `cg-event seq=6 name=client_stdin_closed`, and let the
+   client run `closeGracefully` and exit 0. Wait bounded for client exit 0, reconfirm exactly one
+   `DONE` row, and emit `cg-event seq=7 name=client_exit`.
+1. Close the server stdin FIFO, emit `cg-event seq=8 name=server_stdin_closed`, wait bounded for
+   server exit 0, emit `cg-event seq=9 name=server_exit`, verify the profile is non-empty, and
+   run the summarizer.
 
 Instrumentation is on only from `callgrind_control -i on before GO` until
 `callgrind_control -i off after DONE is validated while the connection is still open`. Connection
 setup before `-i on` and client close plus server shutdown after `-i off` are excluded. On any
 failure after `-i on` the cleanup trap still attempts `callgrind_control -i off` while the server
 is alive.
+
+Window evidence: the nine `cg-event` lines record the observed boundaries with a monotonic
+clock. The wrapper-observed `-i on` timestamp lies within `[ready, instrument_on]`, and the
+wrapper-observed `-i off` timestamp lies within `[done_validated, instrument_off]`. The event
+timestamps are nondecreasing along the chain `instrument_off`, `client_stdin_closed`,
+`client_exit`, `server_stdin_closed`, `server_exit`, so instrumentation is switched off before the
+client stdin EOF, client exit, and server shutdown. The gated sequential client prints `DONE` while the keep-alive connection is
+still open and waits for stdin EOF before closing; a loopback peer serving the gated requests
+observes the client EOF only after the stdin close. Event lines use the `cg-event ` prefix, not
+`cg ` or `cg-meta `, so the meta and summary parsers are unaffected; the event lines are printed
+only on the success path. The summary blocks below were recorded from the baseline run and are
+unchanged by the added event lines.
 
 ## Recorded workstation development-loop baseline
 
@@ -275,7 +295,7 @@ cg alloc-symbol symbol=malloc calls=11201 ir=405547
 cg alloc-symbol symbol=free calls=11200 ir=470400
 cg alloc-symbol symbol=operator%20new(unsigned%20long) calls=9200 ir=101200
 cg alloc-symbol symbol=operator%20delete(void*) calls=9200 ir=18400
-cg alloc-symbol symbol=operator%20delete(void,%20unsigned%20long) calls=9200 ir=9200
+cg alloc-symbol symbol=operator%20delete(void*,%20unsigned%20long) calls=9200 ir=9200
 cg call total_calls=1768683 edges=1675
 cg call-symbol symbol=mi_free calls=172488 ir=3451360
 cg call-symbol symbol=lean_dec_ref_cold calls=166899 ir=4331837
@@ -314,7 +334,7 @@ cg alloc-symbol symbol=free calls=8677 ir=356458
 cg alloc-symbol symbol=malloc calls=8677 ir=313843
 cg alloc-symbol symbol=operator%20delete(void*) calls=6877 ir=13754
 cg alloc-symbol symbol=operator%20new(unsigned%20long) calls=6876 ir=75636
-cg alloc-symbol symbol=operator%20delete(void,%20unsigned%20long) calls=6439 ir=6439
+cg alloc-symbol symbol=operator%20delete(void*,%20unsigned%20long) calls=6439 ir=6439
 cg call total_calls=1761030 edges=2330
 cg call-symbol symbol=lean_dec_ref_cold calls=184137 ir=4134173
 cg call-symbol symbol=mi_free calls=179759 ir=3595656

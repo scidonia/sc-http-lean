@@ -97,6 +97,16 @@ fail() {
   exit 1
 }
 
+emit_cg_event() {
+  local seq="$1" name="$2" ts
+  ts="$(python3 -c 'import time; print(time.monotonic_ns())')" ||
+    fail "python3 could not read the monotonic clock for cg-event seq=$seq"
+  if ! [[ $ts =~ ^[1-9][0-9]*$ ]]; then
+    fail "monotonic clock returned an invalid timestamp '$ts' for cg-event seq=$seq"
+  fi
+  printf 'cg-event seq=%s name=%s ts_ns=%s\n' "$seq" "$name" "$ts"
+}
+
 gate_fail() {
   local label="$1" tool="$2"
   printf 'FAIL callgrind-tooling-unavailable: %s not found (%s); callgrind profiling needs host-gated tools not supplied by the flake dev shell (valgrind, callgrind_control, util-linux taskset) plus node and python3\n' \
@@ -463,6 +473,7 @@ if ! wait_for_ready "$client_pid" "$client_out"; then
   tail -n 20 "$server_out" >&2 || true
   fail "client did not report READY within ${ready_wait_seconds}s"
 fi
+emit_cg_event 1 ready
 
 on_rc=0
 "$callgrind_control_bin" -i on "$server_pid" >>"$control_log" 2>&1 || on_rc=$?
@@ -471,8 +482,10 @@ if [ "$on_rc" -ne 0 ]; then
   fail "callgrind_control -i on failed for pid $server_pid (exit $on_rc)"
 fi
 instrumentation_on=1
+emit_cg_event 2 instrument_on
 
 printf 'GO\n' >&4
+emit_cg_event 3 go
 
 done_rc=0
 wait_for_done "$client_pid" "$client_out" || done_rc=$?
@@ -504,6 +517,7 @@ fi
 if ! kill -0 "$client_pid" 2>/dev/null; then
   fail "client exited before instrumentation stopped (connection close must wait for stdin EOF)"
 fi
+emit_cg_event 4 done_validated
 
 off_rc=0
 "$callgrind_control_bin" -i off "$server_pid" >>"$control_log" 2>&1 || off_rc=$?
@@ -512,9 +526,11 @@ if [ "$off_rc" -ne 0 ]; then
   fail "callgrind_control -i off failed for pid $server_pid (exit $off_rc)"
 fi
 instrumentation_on=0
+emit_cg_event 5 instrument_off
 
 exec 4>&-
 client_fd_open=0
+emit_cg_event 6 client_stdin_closed
 if ! wait_for_exit_seconds "$client_pid" "$client_exit_wait_seconds"; then
   printf 'client capture:\n' >&2
   tail -n 20 "$client_out" >&2 || true
@@ -534,9 +550,11 @@ if [ "$final_done_count" -ne 1 ]; then
   tail -n 20 "$client_out" >&2 || true
   fail "client printed $final_done_count DONE rows after exit, expected exactly one"
 fi
+emit_cg_event 7 client_exit
 
 exec 3>&-
 server_fd_open=0
+emit_cg_event 8 server_stdin_closed
 if ! wait_for_exit_seconds "$server_pid" "$server_exit_wait_seconds"; then
   printf 'server capture:\n' >&2
   tail -n 20 "$server_out" >&2 || true
@@ -550,6 +568,7 @@ if [ "$server_rc" -ne 0 ]; then
   tail -n 20 "$server_out" >&2 || true
   fail "server exited with status $server_rc under valgrind"
 fi
+emit_cg_event 9 server_exit
 
 if ! [ -s "$profile" ]; then
   fail "callgrind profile missing or empty at $profile"

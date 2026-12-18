@@ -8,8 +8,9 @@
 # Actor: a developer running the contract from the repository root through the
 # dev shell; the contract builds the two bench binaries once, starts the fixture
 # drivers and their loopback server processes, runs the direct h1-compat health
-# and gated-client checks, and writes synthetic raw-callgrind profiles in a
-# temporary directory.
+# check and a gated-client check against a generated minimal loopback ordering
+# peer, and writes synthetic raw-callgrind profiles plus a delegating
+# callgrind_control wrapper in a temporary directory.
 # Boundary: process boundaries only — stdout, stderr, and exit status of the
 # fixture drivers, bench-h1-compat, the Node clients, and the Python summarizer;
 # temporary output files; loopback TCP sockets on 127.0.0.1. Nothing inside the
@@ -19,15 +20,18 @@
 # positive requests, zero errors, elapsed/req_s relations, and non-empty per-point
 # captures; invalid driver inputs exit nonzero with their diagnostics; h1-compat
 # announces one PORT, completes 150 sequential keep-alive requests (past the
-# default 100-message limit), exits 0 on stdin EOF, refuses bad arguments, and in
-# --gate-stdin mode prints DONE while the connection and client stdin are still
-# open and then exits 0 after stdin EOF with no second DONE line; the summarizer
+# default 100-message limit), exits 0 on stdin EOF, and refuses bad arguments;
+# the generated ordering peer observes 5 served requests with no PEER_EOF while
+# the gated client's stdin is open and the client is alive at DONE, then PEER_EOF
+# only after stdin EOF releases the clean exit 0; the summarizer
 # accepts a synthetic summary:0 profile with matching totals: and refuses
 # malformed or inconsistent profiles with empty stdout; the callgrind driver
 # refuses missing host tools with exit 2 before any build or run; and, when host
-# tools are present, both arms run 200 gated sequential requests and report bound
-# cg-meta keys, one DONE capture, one PORT capture, and complete related cg
-# summary rows. Observed benchmark figures are deliberately never asserted.
+# tools are present, both arms run 200 gated sequential requests through the
+# delegating callgrind_control wrapper and report bound cg-meta keys, nine ordered
+# monotonic cg-event boundary lines, wrapper on/off timestamps relative to those
+# events, one DONE capture, one PORT capture, and complete related cg summary
+# rows. Observed benchmark figures are deliberately never asserted.
 # Run from the repository root.
 set -u
 
@@ -43,14 +47,15 @@ server_fd_open=0
 client_pid=""
 client_fifo=""
 client_fd_open=0
+ordering_pid=""
 
 cleanup_children() {
   if [ "$client_fd_open" -eq 1 ]; then
-    exec 9>&- 2>/dev/null || true
+    { exec 9>&-; } 2>/dev/null || true
     client_fd_open=0
   fi
   if [ "$server_fd_open" -eq 1 ]; then
-    exec 8>&- 2>/dev/null || true
+    { exec 8>&-; } 2>/dev/null || true
     server_fd_open=0
   fi
   if [ -n "$client_pid" ]; then
@@ -66,6 +71,13 @@ cleanup_children() {
     fi
     wait "$server_pid" 2>/dev/null || true
     server_pid=""
+  fi
+  if [ -n "$ordering_pid" ]; then
+    if kill -0 "$ordering_pid" 2>/dev/null; then
+      kill "$ordering_pid" 2>/dev/null || true
+    fi
+    wait "$ordering_pid" 2>/dev/null || true
+    ordering_pid=""
   fi
   if [ -n "$client_fifo" ]; then
     rm -f "$client_fifo"
@@ -290,6 +302,26 @@ cg_call_symbol_fields() {
   fi
 }
 
+cg_event_fields() {
+  local line="$1"
+  local re='^cg-event seq=([1-9][0-9]*) name=(ready|instrument_on|go|done_validated|instrument_off|client_stdin_closed|client_exit|server_stdin_closed|server_exit) ts_ns=([1-9][0-9]*)$'
+  if [[ $line =~ $re ]]; then
+    printf '%s %s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+  else
+    return 1
+  fi
+}
+
+wrapper_log_fields() {
+  local line="$1"
+  local re='^ts_ns=([1-9][0-9]*) -i (on|off) ([1-9][0-9]*)$'
+  if [[ $line =~ $re ]]; then
+    printf '%s %s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+  else
+    return 1
+  fi
+}
+
 valid_rate_2dp() {
   # $1 = requests, $2 = elapsed_ms, $3 = req_s. The client prints elapsed_ms
   # rounded to one decimal and req_s rounded to two decimals from the unrounded
@@ -374,6 +406,53 @@ shares_sum_ok() {
     if (diff < 0) diff = -diff
     exit !(diff <= 0.5)
   }' "$@"
+}
+
+peer_log_state() {
+  # $1 = peer log path; echoes "<reqs> <eofs> <valid>" where valid=1 means the
+  # log consists only of PEER_REQ 1..n in order and optional PEER_EOF records.
+  local log="$1" line reqs=0 eofs=0 valid=1
+  if [ -f "$log" ]; then
+    while IFS= read -r line; do
+      case "$line" in
+      "")
+        continue
+        ;;
+      "PEER_REQ "*)
+        reqs=$((reqs + 1))
+        if [ "$line" != "PEER_REQ $reqs" ] || [ "$eofs" -ne 0 ]; then
+          valid=0
+        fi
+        ;;
+      "PEER_EOF")
+        eofs=$((eofs + 1))
+        ;;
+      *)
+        valid=0
+        ;;
+      esac
+    done <"$log"
+  fi
+  printf '%s %s %s\n' "$reqs" "$eofs" "$valid"
+}
+
+check_ordering_peer_open() {
+  local state reqs eofs valid
+  state="$(peer_log_state "$1")"
+  read -r reqs eofs valid <<<"$state"
+  if [ "$valid" -ne 1 ]; then
+    printf 'FAIL compat-gated-ordering: malformed ordering peer log before stdin close\n' >&2
+    return 1
+  fi
+  if [ "$reqs" -ne 5 ]; then
+    printf 'FAIL compat-gated-ordering: ordering peer logged %s PEER_REQ rows before stdin close, expected exactly 5\n' "$reqs" >&2
+    return 1
+  fi
+  if [ "$eofs" -ne 0 ]; then
+    printf 'FAIL compat-gated-ordering: ordering peer logged PEER_EOF before client stdin was closed\n' >&2
+    return 1
+  fi
+  return 0
 }
 
 symbol_order_violation() {
@@ -619,6 +698,71 @@ if cg_call_symbol_fields "cg call-symbol symbol=Http.Serve.handle calls=1" >/dev
   fail=$((fail + 1))
 fi
 
+if [ "$(cg_event_fields "cg-event seq=4 name=done_validated ts_ns=1234567890")" != "4 done_validated 1234567890" ]; then
+  printf 'FAIL parser: cg_event_fields positive control failed\n' >&2
+  fail=$((fail + 1))
+fi
+if cg_event_fields "cg-event seq=0 name=ready ts_ns=1" >/dev/null 2>&1; then
+  printf 'FAIL parser: cg_event_fields negative control accepted seq=0\n' >&2
+  fail=$((fail + 1))
+fi
+if cg_event_fields "cg-event seq=1 name=bogus ts_ns=1" >/dev/null 2>&1; then
+  printf 'FAIL parser: cg_event_fields negative control accepted an unknown event name\n' >&2
+  fail=$((fail + 1))
+fi
+if cg_event_fields "cg-event seq=1 name=ready ts_ns=0" >/dev/null 2>&1; then
+  printf 'FAIL parser: cg_event_fields negative control accepted zero ts_ns\n' >&2
+  fail=$((fail + 1))
+fi
+if cg_event_fields "cg-event seq=1 name=ready" >/dev/null 2>&1; then
+  printf 'FAIL parser: cg_event_fields negative control accepted a missing ts_ns\n' >&2
+  fail=$((fail + 1))
+fi
+
+if [ "$(wrapper_log_fields "ts_ns=123456 -i on 7890")" != "123456 on 7890" ]; then
+  printf 'FAIL parser: wrapper_log_fields positive control failed for -i on\n' >&2
+  fail=$((fail + 1))
+fi
+if [ "$(wrapper_log_fields "ts_ns=123457 -i off 7890")" != "123457 off 7890" ]; then
+  printf 'FAIL parser: wrapper_log_fields positive control failed for -i off\n' >&2
+  fail=$((fail + 1))
+fi
+if wrapper_log_fields "ts_ns=0 -i on 7890" >/dev/null 2>&1; then
+  printf 'FAIL parser: wrapper_log_fields negative control accepted zero ts_ns\n' >&2
+  fail=$((fail + 1))
+fi
+if wrapper_log_fields "ts_ns=123 -i toggle 7890" >/dev/null 2>&1; then
+  printf 'FAIL parser: wrapper_log_fields negative control accepted an unknown action\n' >&2
+  fail=$((fail + 1))
+fi
+if wrapper_log_fields "ts_ns=123 -i on" >/dev/null 2>&1; then
+  printf 'FAIL parser: wrapper_log_fields negative control accepted a missing pid\n' >&2
+  fail=$((fail + 1))
+fi
+
+peer_open_log="$tmp_dir/peer-open.log"
+peer_after_log="$tmp_dir/peer-after.log"
+peer_bad_log="$tmp_dir/peer-bad.log"
+: >"$peer_open_log"
+for i in 1 2 3 4 5; do
+  printf 'PEER_REQ %s\n' "$i" >>"$peer_open_log"
+done
+cp "$peer_open_log" "$peer_after_log"
+printf 'PEER_EOF\n' >>"$peer_after_log"
+printf '%s\n' 'PEER_REQ 2' >"$peer_bad_log"
+if [ "$(peer_log_state "$peer_open_log")" != "5 0 1" ]; then
+  printf 'FAIL parser: peer_log_state positive control did not report five requests and no EOF\n' >&2
+  fail=$((fail + 1))
+fi
+if [ "$(peer_log_state "$peer_after_log")" != "5 1 1" ]; then
+  printf 'FAIL parser: peer_log_state positive control did not report the trailing PEER_EOF\n' >&2
+  fail=$((fail + 1))
+fi
+if [ "$(peer_log_state "$peer_bad_log")" != "1 0 0" ]; then
+  printf 'FAIL parser: peer_log_state negative control accepted out-of-sequence PEER_REQ lines\n' >&2
+  fail=$((fail + 1))
+fi
+
 sort_pos="$tmp_dir/sort-positive.txt"
 sort_neg_calls="$tmp_dir/sort-neg-calls.txt"
 sort_neg_ir="$tmp_dir/sort-neg-ir.txt"
@@ -639,7 +783,7 @@ for neg in calls ir sym; do
   fi
 done
 
-pass_if_phase_clean "$parser_before" "parser: meta, row, client, DONE, PORT, cg summary, relation, and symbol-order controls passed"
+pass_if_phase_clean "$parser_before" "parser: meta, row, client, DONE, PORT, cg summary, cg-event, wrapper, peer-log, relation, and symbol-order controls passed"
 
 # ---------------------------------------------------------------------------
 # Build once.
@@ -999,7 +1143,6 @@ pass_if_phase_clean "$compat_cli_before" "compat-cli: --help exits 0 with usage;
 
 compat_running=0
 health_bad=1
-gate_bad=1
 compat_server_out="$tmp_dir/compat.server.txt"
 server_fifo="$tmp_dir/compat.fifo"
 mkfifo "$server_fifo" || {
@@ -1020,7 +1163,6 @@ if [ "$port_rc" -ne 0 ] || [ -z "$port" ]; then
 else
   compat_running=1
   health_bad=0
-  gate_bad=0
 
   # Direct health: 150 sequential keep-alive requests (past the 100-message default cap).
   health_rc=0
@@ -1051,113 +1193,9 @@ else
     fi
   fi
 
-  # Gated-client ordering check: DONE must be visible while the client is alive
-  # and its stdin FIFO remains open; EOF then releases closeGracefully and exit 0.
-  gate_client_out="$tmp_dir/compat-gated.client.txt"
-  client_fifo="$tmp_dir/compat-gated.fifo"
-  mkfifo "$client_fifo" || {
-    printf 'FAIL compat-gated-ordering: could not create client FIFO\n' >&2
-    fail=$((fail + 1))
-    gate_bad=1
-    client_fifo=""
-  }
-  if [ -n "$client_fifo" ]; then
-    node bench/scripts/h1-sequential-client.mjs --port "$port" --requests 5 --path / --gate-stdin \
-      <"$client_fifo" >"$gate_client_out" 2>&1 &
-    client_pid=$!
-    exec 9>"$client_fifo"
-    client_fd_open=1
-
-    ready_rc=0
-    wait_for_line "$gate_client_out" '^READY$' "$client_pid" 30 || ready_rc=$?
-    if [ "$ready_rc" -ne 0 ]; then
-      printf 'FAIL compat-gated-ordering: READY not observed within 30s\n' >&2
-      tail -n 20 "$gate_client_out" >&2 || true
-      fail=$((fail + 1))
-      gate_bad=1
-    else
-      ready_count="$(grep -c '^READY$' "$gate_client_out" 2>/dev/null || true)"
-      if [ "$ready_count" -ne 1 ]; then
-        printf 'FAIL compat-gated-ordering: %s READY rows, expected exactly one\n' "$ready_count" >&2
-        fail=$((fail + 1))
-        gate_bad=1
-      fi
-      printf 'GO\n' >&9
-      done_rc=0
-      wait_for_line "$gate_client_out" '^DONE ' "$client_pid" 30 || done_rc=$?
-      if [ "$done_rc" -ne 0 ]; then
-        printf 'FAIL compat-gated-ordering: DONE not observed within 30s while stdin FIFO was open\n' >&2
-        tail -n 20 "$gate_client_out" >&2 || true
-        fail=$((fail + 1))
-        gate_bad=1
-      else
-        gate_done_count="$(grep -c '^DONE ' "$gate_client_out" 2>/dev/null || true)"
-        gate_done="$(grep '^DONE ' "$gate_client_out" | head -n 1)"
-        if [ "$gate_done_count" -ne 1 ]; then
-          printf 'FAIL compat-gated-ordering: %s DONE rows, expected exactly one\n' "$gate_done_count" >&2
-          fail=$((fail + 1))
-          gate_bad=1
-        fi
-        if [ "$gate_done" != "DONE requests=5 completed=5 errors=0" ] ||
-          ! valid_done_row "$gate_done"; then
-          printf 'FAIL compat-gated-ordering: DONE row is %s, expected DONE requests=5 completed=5 errors=0\n' \
-            "$gate_done" >&2
-          fail=$((fail + 1))
-          gate_bad=1
-        fi
-        sleep 0.3
-        if ! kill -0 "$client_pid" 2>/dev/null; then
-          printf 'FAIL compat-gated-ordering: client exited after DONE while its stdin FIFO was still open (must wait for stdin EOF before closing)\n' >&2
-          fail=$((fail + 1))
-          gate_bad=1
-        fi
-      fi
-      # Close client stdin (EOF) and require a clean bounded exit with one DONE.
-      if [ "$client_fd_open" -eq 1 ]; then
-        exec 9>&- 2>/dev/null || true
-        client_fd_open=0
-      fi
-      if ! wait_exit_seconds "$client_pid" 30; then
-        printf 'FAIL compat-gated-ordering: client did not exit within 30s after stdin EOF\n' >&2
-        fail=$((fail + 1))
-        gate_bad=1
-      else
-        gate_client_rc=0
-        wait "$client_pid" || gate_client_rc=$?
-        client_pid=""
-        if [ "$gate_client_rc" -ne 0 ]; then
-          printf 'FAIL compat-gated-ordering: client exited %d after stdin EOF, expected 0\n' \
-            "$gate_client_rc" >&2
-          fail=$((fail + 1))
-          gate_bad=1
-        fi
-      fi
-      final_done_count="$(grep -c '^DONE ' "$gate_client_out" 2>/dev/null || true)"
-      if [ "$final_done_count" -ne 1 ]; then
-        printf 'FAIL compat-gated-ordering: capture has %s DONE rows after exit, expected exactly one\n' \
-          "$final_done_count" >&2
-        fail=$((fail + 1))
-        gate_bad=1
-      fi
-    fi
-    if [ -n "$client_pid" ]; then
-      if [ "$client_fd_open" -eq 1 ]; then
-        exec 9>&- 2>/dev/null || true
-        client_fd_open=0
-      fi
-      if kill -0 "$client_pid" 2>/dev/null; then
-        kill "$client_pid" 2>/dev/null || true
-      fi
-      wait "$client_pid" 2>/dev/null || true
-      client_pid=""
-    fi
-    rm -f "$client_fifo"
-    client_fifo=""
-  fi
-
   # Server clean exit after stdin EOF.
   if [ "$server_fd_open" -eq 1 ]; then
-    exec 8>&- 2>/dev/null || true
+    { exec 8>&-; } 2>/dev/null || true
     server_fd_open=0
   fi
   if ! wait_exit_seconds "$server_pid" 30; then
@@ -1181,10 +1219,202 @@ fi
 if [ "$compat_running" -eq 1 ] && [ "$health_bad" -eq 0 ]; then
   printf 'PASS compat-health: one PORT announced, 150 sequential keep-alive requests completed, clean stdin-EOF exit 0\n'
 fi
-if [ "$compat_running" -eq 1 ] && [ "$gate_bad" -eq 0 ]; then
-  printf 'PASS compat-gated-ordering: DONE observed while client alive and stdin open, then EOF-gated exit 0 with one DONE\n'
-fi
 cleanup_children
+
+# ---------------------------------------------------------------------------
+# Phase 3b: gated sequential-client ordering check against a generated minimal
+# loopback ordering peer. The peer serves five fixed 200-byte keep-alive
+# responses, logs PEER_REQ <n> for each served request, and logs PEER_EOF only
+# when the client socket closes/EOF is observed.
+# ---------------------------------------------------------------------------
+
+ordering_before=$fail
+ordering_script="$tmp_dir/ordering-peer.mjs"
+ordering_log="$tmp_dir/ordering-peer.log"
+ordering_out="$tmp_dir/ordering-peer.stdout"
+cat >"$ordering_script" <<'EOF'
+import fs from "node:fs";
+import net from "node:net";
+
+const logPath = process.argv[2];
+if (!logPath) {
+  process.stderr.write("ordering-peer: missing log path\n");
+  process.exit(2);
+}
+const baseBody = "sc-http-lean bench-serving fixed 200-byte response body ";
+const body = Buffer.from(baseBody + "x".repeat(200 - baseBody.length), "latin1");
+if (body.length !== 200) {
+  process.stderr.write("ordering-peer: fixed body is not 200 bytes\n");
+  process.exit(2);
+}
+const log = (line) => fs.appendFileSync(logPath, `${line}\n`);
+let served = 0;
+const server = net.createServer((socket) => {
+  let buffer = Buffer.alloc(0);
+  let eofLogged = false;
+  socket.on("data", (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    for (;;) {
+      const headEnd = buffer.indexOf("\r\n\r\n");
+      if (headEnd === -1) break;
+      buffer = buffer.subarray(headEnd + 4);
+      served += 1;
+      log(`PEER_REQ ${served}`);
+      if (served <= 5) {
+        const head = Buffer.from(
+          "HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n",
+          "latin1",
+        );
+        socket.write(Buffer.concat([head, body]));
+      }
+    }
+  });
+  const markEof = () => {
+    if (!eofLogged) {
+      eofLogged = true;
+      log("PEER_EOF");
+    }
+  };
+  socket.on("end", markEof);
+  socket.on("close", markEof);
+  socket.on("error", () => {});
+});
+server.listen(0, "127.0.0.1", () => {
+  const address = server.address();
+  fs.writeSync(1, `PORT ${address.port}\n`);
+});
+EOF
+: >"$ordering_log"
+node "$ordering_script" "$ordering_log" >"$ordering_out" 2>&1 &
+ordering_pid=$!
+
+order_port_rc=0
+order_port="$(wait_for_port "$ordering_out" "$ordering_pid" 30)" || order_port_rc=$?
+if [ "$order_port_rc" -ne 0 ] || [ -z "$order_port" ]; then
+  printf 'FAIL compat-gated-ordering: ordering peer did not announce exactly one PORT within 30s\n' >&2
+  tail -n 20 "$ordering_out" >&2 || true
+  fail=$((fail + 1))
+else
+  gate_client_out="$tmp_dir/compat-gated.client.txt"
+  client_fifo="$tmp_dir/compat-gated.fifo"
+  mkfifo "$client_fifo" || {
+    printf 'FAIL compat-gated-ordering: could not create client FIFO\n' >&2
+    fail=$((fail + 1))
+    client_fifo=""
+  }
+  if [ -n "$client_fifo" ]; then
+    node bench/scripts/h1-sequential-client.mjs --port "$order_port" --requests 5 --path / --gate-stdin \
+      <"$client_fifo" >"$gate_client_out" 2>&1 &
+    client_pid=$!
+    exec 9>"$client_fifo"
+    client_fd_open=1
+
+    ready_rc=0
+    wait_for_line "$gate_client_out" '^READY$' "$client_pid" 30 || ready_rc=$?
+    if [ "$ready_rc" -ne 0 ]; then
+      printf 'FAIL compat-gated-ordering: READY not observed within 30s\n' >&2
+      tail -n 20 "$gate_client_out" >&2 || true
+      fail=$((fail + 1))
+    else
+      ready_count="$(grep -c '^READY$' "$gate_client_out" 2>/dev/null || true)"
+      if [ "$ready_count" -ne 1 ]; then
+        printf 'FAIL compat-gated-ordering: %s READY rows, expected exactly one\n' "$ready_count" >&2
+        fail=$((fail + 1))
+      fi
+      printf 'GO\n' >&9
+      done_rc=0
+      wait_for_line "$gate_client_out" '^DONE ' "$client_pid" 30 || done_rc=$?
+      if [ "$done_rc" -ne 0 ]; then
+        printf 'FAIL compat-gated-ordering: DONE not observed within 30s while stdin FIFO was open\n' >&2
+        tail -n 20 "$gate_client_out" >&2 || true
+        fail=$((fail + 1))
+      else
+        gate_done_count="$(grep -c '^DONE ' "$gate_client_out" 2>/dev/null || true)"
+        gate_done="$(grep '^DONE ' "$gate_client_out" | head -n 1)"
+        if [ "$gate_done_count" -ne 1 ]; then
+          printf 'FAIL compat-gated-ordering: %s DONE rows, expected exactly one\n' "$gate_done_count" >&2
+          fail=$((fail + 1))
+        fi
+        if [ "$gate_done" != "DONE requests=5 completed=5 errors=0" ] ||
+          ! valid_done_row "$gate_done"; then
+          printf 'FAIL compat-gated-ordering: DONE row is %s, expected DONE requests=5 completed=5 errors=0\n' \
+            "$gate_done" >&2
+          fail=$((fail + 1))
+        fi
+        if ! check_ordering_peer_open "$ordering_log"; then
+          fail=$((fail + 1))
+        fi
+        sleep 0.3
+        if ! kill -0 "$client_pid" 2>/dev/null; then
+          printf 'FAIL compat-gated-ordering: client exited after DONE while its stdin FIFO was still open (must wait for stdin EOF before closing)\n' >&2
+          fail=$((fail + 1))
+        fi
+        if ! check_ordering_peer_open "$ordering_log"; then
+          fail=$((fail + 1))
+        fi
+      fi
+    fi
+    # Close client stdin (EOF) and require a clean bounded exit with one DONE.
+    if [ "$client_fd_open" -eq 1 ]; then
+      { exec 9>&-; } 2>/dev/null || true
+      client_fd_open=0
+    fi
+    if [ -n "$client_pid" ]; then
+      if ! wait_exit_seconds "$client_pid" 30; then
+        printf 'FAIL compat-gated-ordering: client did not exit within 30s after stdin EOF\n' >&2
+        fail=$((fail + 1))
+      else
+        gate_client_rc=0
+        wait "$client_pid" || gate_client_rc=$?
+        client_pid=""
+        if [ "$gate_client_rc" -ne 0 ]; then
+          printf 'FAIL compat-gated-ordering: client exited %d after stdin EOF, expected 0\n' \
+            "$gate_client_rc" >&2
+          fail=$((fail + 1))
+        fi
+      fi
+    fi
+    final_done_count="$(grep -c '^DONE ' "$gate_client_out" 2>/dev/null || true)"
+    if [ "$final_done_count" -ne 1 ]; then
+      printf 'FAIL compat-gated-ordering: capture has %s DONE rows after exit, expected exactly one\n' \
+        "$final_done_count" >&2
+      fail=$((fail + 1))
+    fi
+    if ! wait_for_line "$ordering_log" '^PEER_EOF$' "" 10; then
+      printf 'FAIL compat-gated-ordering: ordering peer logged no PEER_EOF within 10s after client stdin close\n' >&2
+      fail=$((fail + 1))
+    fi
+    final_peer_state="$(peer_log_state "$ordering_log")"
+    read -r final_peer_reqs final_peer_eofs final_peer_valid <<<"$final_peer_state"
+    if [ "$final_peer_valid" -ne 1 ] || [ "$final_peer_reqs" -ne 5 ] ||
+      [ "$final_peer_eofs" -ne 1 ]; then
+      printf 'FAIL compat-gated-ordering: peer log after close has reqs=%s eofs=%s valid=%s, expected five PEER_REQ rows followed by one PEER_EOF\n' \
+        "$final_peer_reqs" "$final_peer_eofs" "$final_peer_valid" >&2
+      fail=$((fail + 1))
+    fi
+    if [ -n "$client_pid" ]; then
+      if [ "$client_fd_open" -eq 1 ]; then
+        { exec 9>&-; } 2>/dev/null || true
+        client_fd_open=0
+      fi
+      if kill -0 "$client_pid" 2>/dev/null; then
+        kill "$client_pid" 2>/dev/null || true
+      fi
+      wait "$client_pid" 2>/dev/null || true
+      client_pid=""
+    fi
+    rm -f "$client_fifo"
+    client_fifo=""
+  fi
+fi
+if [ -n "$ordering_pid" ]; then
+  if kill -0 "$ordering_pid" 2>/dev/null; then
+    kill "$ordering_pid" 2>/dev/null || true
+  fi
+  wait "$ordering_pid" 2>/dev/null || true
+  ordering_pid=""
+fi
+pass_if_phase_clean "$ordering_before" "compat-gated-ordering: ordering peer served 5 requests with no PEER_EOF while stdin stayed open, DONE seen while client alive, then EOF-gated exit 0 and PEER_EOF only after close"
 
 # ---------------------------------------------------------------------------
 # Phase 4: callgrind summarizer positive and negative controls.
@@ -1457,6 +1687,25 @@ if [ -n "$missing_tools" ]; then
   fi
   pass_if_phase_clean "$recipe_before" "callgrind-recipe: documented gate branch"
 else
+  real_callgrind_control="$(command -v callgrind_control)"
+  wrapper_script="$tmp_dir/callgrind_control.wrapper.py"
+  wrapper_log="$tmp_dir/callgrind_control.wrapper.log"
+  cat >"$wrapper_script" <<EOF
+#!/usr/bin/env python3
+import os
+import sys
+import time
+
+LOG_PATH = "$wrapper_log"
+REAL = "$real_callgrind_control"
+args = sys.argv[1:]
+ts_ns = time.monotonic_ns()
+with open(LOG_PATH, "a", encoding="utf-8") as handle:
+    handle.write("ts_ns=%d %s\\n" % (ts_ns, " ".join(args)))
+    handle.flush()
+os.execv(REAL, [REAL] + args)
+EOF
+  chmod +x "$wrapper_script"
   for arm in h1-shared h1-compat; do
     if [ "$arm" = "h1-shared" ]; then
       cg_out="$tmp_dir/cg-shared"
@@ -1465,10 +1714,12 @@ else
       cg_out="$tmp_dir/cg-compat"
       expected_server_bin="bench/.lake/build/bin/bench-h1-compat"
     fi
+    : >"$wrapper_log"
     cg_log="$tmp_dir/callgrind-$arm.log"
     run_captured "$cg_log" 240 nix develop "path:$PWD" -c bash \
       bench/scripts/run-h1-callgrind.sh --arm "$arm" --requests 200 --path /bench \
-      --server-cpu 2 --client-cpu 3 --out "$cg_out" --no-build
+      --server-cpu 2 --client-cpu 3 --out "$cg_out" --no-build \
+      --callgrind-control "$wrapper_script"
     if [ "$run_rc" -ne 0 ]; then
       printf 'FAIL callgrind-recipe-%s: driver exited %d within the 240s bound\n' \
         "$arm" "$run_rc" >&2
@@ -1579,6 +1830,138 @@ else
             "$arm" "$cap_port_line" >&2
           fail=$((fail + 1))
         fi
+      fi
+    fi
+
+    # Observed boundary events (cg-event) and wrapper instrumentation window.
+    cg_events_file="$tmp_dir/cg-events-$arm.txt"
+    grep '^cg-event ' "$cg_log" >"$cg_events_file" 2>/dev/null || true
+    cg_event_lines=()
+    mapfile -t cg_event_lines <"$cg_events_file"
+    event_n=${#cg_event_lines[@]}
+    declare -A event_ts=()
+    expected_event_names=(ready instrument_on go done_validated instrument_off client_stdin_closed client_exit server_stdin_closed server_exit)
+    if [ "$event_n" -ne 9 ]; then
+      printf 'FAIL callgrind-events-%s: %d cg-event rows, expected exactly 9\n' "$arm" "$event_n" >&2
+      fail=$((fail + 1))
+    fi
+    event_parse_count=$event_n
+    if [ "$event_parse_count" -gt 9 ]; then
+      event_parse_count=9
+    fi
+    prev_event_ts=""
+    for ((i = 0; i < event_parse_count; i++)); do
+      e_line="${cg_event_lines[$i]}"
+      if ! e_fields="$(cg_event_fields "$e_line")"; then
+        printf 'FAIL callgrind-events-%s: malformed cg-event row: %s\n' "$arm" "$e_line" >&2
+        fail=$((fail + 1))
+        continue
+      fi
+      read -r e_seq e_name e_ts <<<"$e_fields"
+      expected_seq=$((i + 1))
+      expected_name="${expected_event_names[$i]}"
+      if [ "$e_seq" -ne "$expected_seq" ] || [ "$e_name" != "$expected_name" ]; then
+        printf 'FAIL callgrind-events-%s: row %d is seq=%s name=%s, expected seq=%s name=%s\n' \
+          "$arm" "$expected_seq" "$e_seq" "$e_name" "$expected_seq" "$expected_name" >&2
+        fail=$((fail + 1))
+      fi
+      if [ -n "$prev_event_ts" ] && [ "$e_ts" -lt "$prev_event_ts" ]; then
+        printf 'FAIL callgrind-events-%s: ts_ns decreases at seq=%s (%s < %s)\n' \
+          "$arm" "$e_seq" "$e_ts" "$prev_event_ts" >&2
+        fail=$((fail + 1))
+      fi
+      prev_event_ts="$e_ts"
+      event_ts[$e_name]="$e_ts"
+    done
+
+    wrapper_lines_file="$tmp_dir/cg-wrapper-$arm.txt"
+    cp "$wrapper_log" "$wrapper_lines_file" 2>/dev/null || : >"$wrapper_lines_file"
+    wrapper_lines=()
+    mapfile -t wrapper_lines <"$wrapper_lines_file"
+    wrapper_n=${#wrapper_lines[@]}
+    on_ts=""
+    on_pid=""
+    off_ts=""
+    off_pid=""
+    if [ "$wrapper_n" -ne 2 ]; then
+      printf 'FAIL callgrind-wrapper-%s: wrapper log has %d rows, expected exactly two (-i on then -i off)\n' \
+        "$arm" "$wrapper_n" >&2
+      fail=$((fail + 1))
+    fi
+    if [ "$wrapper_n" -ge 1 ]; then
+      if ! w_fields="$(wrapper_log_fields "${wrapper_lines[0]}")"; then
+        printf 'FAIL callgrind-wrapper-%s: malformed wrapper row 1: %s\n' \
+          "$arm" "${wrapper_lines[0]}" >&2
+        fail=$((fail + 1))
+      else
+        read -r on_ts on_action on_pid <<<"$w_fields"
+        if [ "$on_action" != "on" ]; then
+          printf 'FAIL callgrind-wrapper-%s: wrapper row 1 is -i %s, expected -i on\n' \
+            "$arm" "$on_action" >&2
+          fail=$((fail + 1))
+        fi
+      fi
+    fi
+    if [ "$wrapper_n" -ge 2 ]; then
+      if ! w_fields="$(wrapper_log_fields "${wrapper_lines[1]}")"; then
+        printf 'FAIL callgrind-wrapper-%s: malformed wrapper row 2: %s\n' \
+          "$arm" "${wrapper_lines[1]}" >&2
+        fail=$((fail + 1))
+      else
+        read -r off_ts off_action off_pid <<<"$w_fields"
+        if [ "$off_action" != "off" ]; then
+          printf 'FAIL callgrind-wrapper-%s: wrapper row 2 is -i %s, expected -i off\n' \
+            "$arm" "$off_action" >&2
+          fail=$((fail + 1))
+        fi
+      fi
+    fi
+    if [ -n "$on_pid" ] && [ -n "$off_pid" ] && [ "$on_pid" -ne "$off_pid" ]; then
+      printf 'FAIL callgrind-wrapper-%s: wrapper on pid %s and off pid %s differ, expected the same server pid\n' \
+        "$arm" "$on_pid" "$off_pid" >&2
+      fail=$((fail + 1))
+    fi
+
+    ready_ts="${event_ts[ready]:-}"
+    instrument_on_ts="${event_ts[instrument_on]:-}"
+    done_validated_ts="${event_ts[done_validated]:-}"
+    instrument_off_ts="${event_ts[instrument_off]:-}"
+    if [ -z "$on_ts" ] || [ -z "$ready_ts" ] || [ -z "$instrument_on_ts" ]; then
+      printf 'FAIL callgrind-window-%s: cannot assert wrapper -i on interval because on timestamp or cg-event ready/instrument_on timestamp is missing\n' \
+        "$arm" >&2
+      fail=$((fail + 1))
+    elif [ "$ready_ts" -gt "$on_ts" ] || [ "$on_ts" -gt "$instrument_on_ts" ]; then
+      printf 'FAIL callgrind-window-%s: wrapper -i on ts_ns=%s is outside [ready=%s, instrument_on=%s]\n' \
+        "$arm" "$on_ts" "$ready_ts" "$instrument_on_ts" >&2
+      fail=$((fail + 1))
+    fi
+    if [ -z "$off_ts" ] || [ -z "$done_validated_ts" ] || [ -z "$instrument_off_ts" ]; then
+      printf 'FAIL callgrind-window-%s: cannot assert wrapper -i off interval because off timestamp or cg-event done_validated/instrument_off timestamp is missing\n' \
+        "$arm" >&2
+      fail=$((fail + 1))
+    elif [ "$done_validated_ts" -gt "$off_ts" ] || [ "$off_ts" -gt "$instrument_off_ts" ]; then
+      printf 'FAIL callgrind-window-%s: wrapper -i off ts_ns=%s is outside [done_validated=%s, instrument_off=%s]\n' \
+        "$arm" "$off_ts" "$done_validated_ts" "$instrument_off_ts" >&2
+      fail=$((fail + 1))
+    fi
+    if [ "$event_n" -eq 9 ]; then
+      chain_ok=1
+      chain_prev=""
+      for chain_name in instrument_off client_stdin_closed client_exit server_stdin_closed server_exit; do
+        chain_ts="${event_ts[$chain_name]:-}"
+        if [ -z "$chain_ts" ]; then
+          chain_ok=0
+          break
+        fi
+        if [ -n "$chain_prev" ] && [ "$chain_ts" -lt "$chain_prev" ]; then
+          chain_ok=0
+        fi
+        chain_prev="$chain_ts"
+      done
+      if [ "$chain_ok" -ne 1 ]; then
+        printf 'FAIL callgrind-window-%s: cg-event chain instrument_off -> client_stdin_closed -> client_exit -> server_stdin_closed -> server_exit is missing or not nondecreasing\n' \
+          "$arm" >&2
+        fail=$((fail + 1))
       fi
     fi
 
