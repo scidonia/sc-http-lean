@@ -149,12 +149,12 @@ What is measured, and what every row carries in common:
   and after every pass. p50 and p99 are nearest-rank percentiles over the pass's samples, and
   `msgs_s` is messages divided by elapsed time; no CPU pinning is used. These are workstation
   development-loop baselines whose values are never asserted in contracts.
-- **Payload.** Every arm on every server returns status 200, keep-alive, an explicit
+- **Payload.** Every HTTP serving arm on every server returns status 200, keep-alive, an explicit
   `Content-Length`, and the same fixed 200-byte body: the repeated prefix `sc-http-lean bench-serving fixed 200-byte response body ` padded with `x`, whose SHA-256 digest is
   `9b91e8309abf484f604c37fc6794310bb18cd8e554d45a26316104d903e312e2`. The body is byte-identical
-  across every arm: all seven bench-serving modes and both anchors on both protocols.
-  `bench/contracts/anchor-servers.sh` compares each anchor's served body digest against the
-  bench-serving reference digest.
+  across every HTTP serving arm: all seven HTTP bench-serving modes and both anchors on both
+  protocols. `bench/contracts/anchor-servers.sh` compares each anchor's served body digest against
+  the bench-serving reference digest.
 - **Carrier snapshot rows (diagnostic, never asserted).** `bench-serving`, `bench-dispatcher`,
   and `run-serving-matrix.sh` read `Executor.carrierSnapshot`/`Executor.carrierSnapshots` from the
   plain-executor snapshot API (LeanIn `v0.21.0`, upstream #212) per carrier alongside the
