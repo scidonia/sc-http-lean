@@ -62,6 +62,13 @@ implements those decisions.
  narrows S3's RawCell claim to no increase at 1.00/request while retaining the measured
  232.8k -> 160.2k Ir/req, `Std_Mutex_new` 28.55 -> 11.24 and `lean_st_mk_ref` 30.55 ->
  12.24 drops; the revision log records this as `#user`.
+- L1 owns the outbound mailbox wake code and contract plus the reader-facing and inventory
+ surfaces its wiki stage needed to keep the change truthful: `AGENTS.md`,
+ `packages/transport-leanin/README.md`, `README.md`, `docs/PERFORMANCE.md`,
+ `bench/contracts/agents-inventory.sh`, the three standalone contract header commands
+ (`ConnectPlacementContract`, `ConnectWakeKeyContract`, `OutboundPinnedRecvContract`), and
+ `tests/suite/TracePair.lean` comments; later docs/AGENTS/PERFORMANCE entries (F3/F4/V1)
+ land after L1, and V1 owns further performance-doc section assertions.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
  (#150); the final verification item (#151) records the measured rows and updates the
  performance record after all code items land.
@@ -190,6 +197,37 @@ implements those decisions.
           "kind": "criterion",
           "from": "HttpServerLeanin.H1.serveConnFrom runs as a compiled async def/machine loop and per-request VM writer/body-reader IO.Ref/Std.Mutex/RawCell allocations drop, preserving the pinned v0.9.2 compatibility policy; C10/C11/H1Machine/StdHandler/Compat checks, conformance suite and full gate green; callgrind H1-compat cost/alloc/mutex counts drop; #149 closes.",
           "to": "HttpServerLeanin.H1.serveConnFrom runs as a compiled async def/machine loop and per-request VM writer/body-reader IO.Ref/Std.Mutex allocations drop, with the per-request VM.runAsync RawCell allocation held at no increase (1.00/request; user-approved Option A narrowing), preserving the pinned v0.9.2 compatibility policy; C10/C11/H1Machine/StdHandler/Compat checks, conformance suite and full gate green; callgrind H1-compat cost/alloc/mutex counts drop; #149 closes."
+        }
+      ]
+    },
+    {
+      "revision": 5,
+      "source": "#proposal",
+      "reason": "L1's wiki stage required reader-facing documentation, inventory and contract-header updates for the outbound CommandMailbox LaneHandoff wake change; conductor granted those paths during the item.",
+      "changes": [
+        {
+          "item": "L1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/transport-leanin/check/H2OutboundLaneHandoffContract.lean",
+            "docs/PERFORMANCE.md"
+          ],
+          "to": [
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/transport-leanin/check/H2OutboundLaneHandoffContract.lean",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "packages/transport-leanin/README.md",
+            "bench/contracts/agents-inventory.sh",
+            "packages/transport-leanin/check/contracts/ConnectPlacementContract.lean",
+            "packages/transport-leanin/check/contracts/ConnectWakeKeyContract.lean",
+            "packages/transport-leanin/check/contracts/OutboundPinnedRecvContract.lean",
+            "README.md",
+            "tests/suite/TracePair.lean"
+          ],
+          "basis": "boundary"
         }
       ]
     }
@@ -348,7 +386,15 @@ implements those decisions.
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
         "packages/transport-leanin/check/H2OutboundLaneHandoffContract.lean",
-        "docs/PERFORMANCE.md"
+        "docs/PERFORMANCE.md",
+        "AGENTS.md",
+        "packages/transport-leanin/README.md",
+        "bench/contracts/agents-inventory.sh",
+        "packages/transport-leanin/check/contracts/ConnectPlacementContract.lean",
+        "packages/transport-leanin/check/contracts/ConnectWakeKeyContract.lean",
+        "packages/transport-leanin/check/contracts/OutboundPinnedRecvContract.lean",
+        "README.md",
+        "tests/suite/TracePair.lean"
       ],
       "overlap": "advisory",
       "overlapNote": "TransportLeanin/H2/Outbound.lean is shared with F1; conductor merges at acceptance",
