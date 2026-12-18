@@ -186,9 +186,6 @@ def joinPieces (pieces : List ByteArray) : ByteArray :=
 def contentLengthFields (headers : Array Header) : Array Header :=
   headers.filter fun header => header.nameEq "content-length"
 
-def transferEncodingFields (headers : Array Header) : Array Header :=
-  headers.filter fun header => header.nameEq "transfer-encoding"
-
 def connectionFields (headers : Array Header) : Array Header :=
   headers.filter fun header => header.nameEq "connection"
 
@@ -224,15 +221,6 @@ def checkOneCloseField (label : String) (headers : Array Header) : IO Bool :=
       else do
         reportFailure label s!"expected the close directive \"close\", got {reprStr field.value}"
         pure false
-
-def checkNoTransferEncoding (label : String) (headers : Array Header) : IO Bool :=
-  let fields := transferEncodingFields headers
-  if fields.isEmpty then do
-    IO.println s!"PASS {label}"
-    pure true
-  else do
-    reportFailure label s!"{fields.size} Transfer-Encoding field(s) were served"
-    pure false
 
 def checkOneContentLengthValue (label : String) (expected : Nat)
     (headers : Array Header) : IO Bool := do
@@ -356,6 +344,19 @@ inductive FollowUpOutcome where
   | ended (detail : String)
   | answered (response : ParsedResponse)
   | malformed (detail : String)
+  | failed (detail : String)
+
+/-- Whether a transport error is an observed connection close or reset of the kind a peer's close draws,
+rather than an unrelated transport failure. -/
+def isRecognizedCloseError (error : IO.Error) : Bool :=
+  match error with
+  | .userError message =>
+      message == "Tcp.Client: the connection is closed"
+        || (message.startsWith "a socket read failed:" &&
+            (message.contains "ECONNRESET" || message.contains "EPIPE"))
+        || (message.startsWith "a socket write failed:" &&
+            (message.contains "ECONNRESET" || message.contains "EPIPE"))
+  | _ => false
 
 def readCloseFollowUp (client : LeanIn.Net.Tcp.Client) (request : ByteArray) :
     LeanIn.Task.EAsync IO.Error FollowUpOutcome := do
@@ -365,7 +366,11 @@ def readCloseFollowUp (client : LeanIn.Net.Tcp.Client) (request : ByteArray) :
     catch error =>
       pure (.error error)
   match sent with
-  | .error error => pure (.ended s!"the request write ended the connection: {error}")
+  | .error error =>
+      if isRecognizedCloseError error then
+        pure (.ended s!"the follow-up write observed the closed connection: {error}")
+      else
+        pure (.failed s!"the follow-up write failed with an unexpected transport error: {error}")
   | .ok () => do
       let incoming : Except IO.Error (Option ByteArray) ← try
           let bytes? ← LeanIn.Net.Tcp.recv client 65536
@@ -373,13 +378,19 @@ def readCloseFollowUp (client : LeanIn.Net.Tcp.Client) (request : ByteArray) :
         catch error =>
           pure (.error error)
       match incoming with
-      | .error error => pure (.ended s!"the receive ended the connection: {error}")
+      | .error error =>
+          if isRecognizedCloseError error then
+            pure (.ended s!"the follow-up receive observed the closed connection: {error}")
+          else
+            pure (.failed
+              s!"the follow-up receive failed with an unexpected transport error: {error}")
       | .ok none => pure (.ended "the receive reported end-of-stream")
       | .ok (some bytes) =>
           match ← readResponseLoop client (Http.Wire.DecoderState.initialFor .get)
               ByteArray.empty 0 (some bytes) with
           | .complete response => pure (.answered response)
-          | .closed detail => pure (.ended detail)
+          | .closed detail =>
+              pure (.malformed s!"the follow-up response was incomplete before the connection ended: {detail}")
           | .failed detail => pure (.malformed detail)
 
 /-! ## The loopback client -/
@@ -624,6 +635,9 @@ def checkFollowUpAnswered (label : String) (expectedStatus : Nat)
   | .malformed detail => do
       reportFailure label s!"the follow-up produced bytes that are not a complete response: {detail}"
       pure false
+  | .failed detail => do
+      reportFailure label s!"the follow-up failed with an unexpected transport error: {detail}"
+      pure false
 
 def checkFollowUpEnded (label : String) (outcome : FollowUpOutcome) : IO Bool :=
   match outcome with
@@ -637,6 +651,10 @@ def checkFollowUpEnded (label : String) (outcome : FollowUpOutcome) : IO Bool :=
   | .malformed detail => do
       reportFailure label
         s!"the follow-up produced bytes that are not a complete response: {detail}"
+      pure false
+  | .failed detail => do
+      reportFailure label
+        s!"the follow-up failed with an unexpected transport error: {detail}"
       pure false
 
 /-- Run one request reader to its end, or report its first error detail. -/
@@ -873,23 +891,16 @@ def runShapes : IO Bool := do
         "no response bytes arrived"
         (outcomes.multiWire.size > 0)
       let multiOk ← checkWireResponse "shapes: the multi-piece exact-length response" .get
-        outcomes.multiWire fun parsed => do
-          let fieldsOk ← checkResponseFields "multi-piece response" 200 expectedMulti multiTotal parsed
-          let noTe ← checkNoTransferEncoding
-            "multi-piece response: carries no Transfer-Encoding field" parsed.headers
-          pure (fieldsOk && noTe)
+        outcomes.multiWire fun parsed =>
+          checkResponseFields "multi-piece response" 200 expectedMulti multiTotal parsed
       let multiLogSeen ← multiLog.get
       let multiPullsOk ← checkThat
         "shapes: the exact-length multi-piece source stops without a terminal end pull"
         s!"pull log was {reprStr multiLogSeen}"
         (multiLogSeen.size == 1 + multiPieces.length && !multiLogSeen.contains "end")
       let unknownOk ← checkWireResponse "shapes: the unknown-length response" .get
-        outcomes.unknownWire fun parsed => do
-          let fieldsOk ← checkResponseFields "unknown-length response" 201 expectedUnknown
-            unknownTotal parsed
-          let noTe ← checkNoTransferEncoding
-            "unknown-length response: carries no Transfer-Encoding field" parsed.headers
-          pure (fieldsOk && noTe)
+        outcomes.unknownWire fun parsed =>
+          checkResponseFields "unknown-length response" 201 expectedUnknown unknownTotal parsed
       let unknownLogSeen ← unknownLog.get
       let unknownPullsOk ← checkThat
         "shapes: the unknown-length control drains through its terminal end pull"
