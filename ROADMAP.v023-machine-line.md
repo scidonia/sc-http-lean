@@ -80,6 +80,13 @@ pins move `v0.18.0` (`1fabec3`) to `v0.20.0` (`b9ec88b`).
   transport; records the rows in docs/PERFORMANCE.md with construction, load, and re-measure
   cadence, behind a shape-only bench contract. Follows W12 and W14 (shared bench/docs/AGENTS
   paths).
+- The LeanIn v0.22.0 pin bump (W16): v0.22.0 is tagged at
+  `1970f969e747ee680efae4af3e7a5a50bb4c753b` and carries the direct-machine fast path, the compiled
+  item guard (#223), plain machine-awaitable pinned receive (#224), bracket settlement (#225) and
+  the #229 fix. W16 moves all six pin surfaces (four lakefiles, six manifests, README/AGENTS/
+  THIRD_PARTY pin statements) to the tag with rev read-back and the full gate + bench contracts
+  green. W13 (LaneHandoff adoption) follows W16 on the bumped tree; its gate (the v0.22.0 tag and
+  leanin#229) is now satisfied.
 - What stays blocked, unchanged: #15 and #14 (their blocker is Lean core `Std.Async`, unfiled
   upstream — leanin 0.20.0 does not touch it) and #70 (provisioning decision, ours).
 
@@ -989,6 +996,41 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
         "full check gate green; #125 closes with the merge"
       ],
       "commit": "bench: add the WebSocket echo and throughput arms"
+    },
+    {
+      "id": "W16",
+      "title": "Bump the LeanIn pins to v0.22.0 (tag-verified)",
+      "outcome": "All six LeanIn pin surfaces move to v0.22.0 (tag commit 1970f969e747ee680efae4af3e7a5a50bb4c753b, rev read back from each manifest and materialized checkout): the four adapter/contracts lakefiles, the six manifests (three adapters, nested contracts, tests/suite, bench), the pin statements in the READMEs/AGENTS/THIRD_PARTY, and the full check gate plus bench contracts are green at the new pin. W13 (LaneHandoff adoption) follows on the bumped tree, its gate (the tag and leanin#229) now satisfied.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "tests/suite/lakefile.lean",
+        "tests/suite/lake-manifest.json",
+        "bench/lakefile.lean",
+        "bench/lake-manifest.json",
+        "README.md",
+        "packages/http-server-leanin/README.md",
+        "packages/transport-leanin/README.md",
+        "packages/websocket-leanin/README.md",
+        "AGENTS.md",
+        "THIRD_PARTY.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "all six manifests and materialized checkouts read back to the v0.22.0 tag commit 1970f969e747ee680efae4af3e7a5a50bb4c753b",
+        "full check gate green at the bumped pin (root build/checks/suite plus the route/dispatch/h2 and adapter contracts)",
+        "pin statements in the READMEs/AGENTS/THIRD_PARTY updated to v0.22.0",
+        "bench contracts and the agents inventory green"
+      ],
+      "commit": "leanin: pin v0.22.0"
     }
   ]
 }
@@ -1048,6 +1090,8 @@ accurate notes and their blockers: H2 `readerLoop` + `serveConnection` (awaitabl
   h2-serve-4 machine-line regression; records the 2x2 factorial attribution and paired measurement.
 - **W15 — WebSocket bench arm (Standard).** #125: echo and small-message throughput over the
   pinned upgrade route and the Socket view, recorded in docs/PERFORMANCE.md.
+- **W16 — LeanIn v0.22.0 pin bump (Standard).** Six pin surfaces to the v0.22.0 tag commit with
+  rev read-back, full gate + bench contracts green; W13 follows on the bumped tree.
 
 The width-one chain W1 → W2 → {W5} → {W3, W4, W6, W7, W8} → W9 is intentional: W1 is forced and
 reshapes the surface W2 migrates; W5 moves the pins and flips the two retained awaits so the
