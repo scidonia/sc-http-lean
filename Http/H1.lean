@@ -374,11 +374,108 @@ private def isReasonPhraseByte (b : UInt8) : Bool :=
   let n := b.toNat
   n == 9 || n == 32 || (33 ≤ n && n ≤ 126) || (128 ≤ n && n ≤ 255)
 
-/-- A field value's octets: each character's code point is written as the octet of the same code
-point, so a `Header.value` holding `U+0080` writes the single octet `0x80` rather than its UTF-8
-pair. -/
-private def fieldValueBytes (value : String) : ByteArray :=
-  ByteArray.mk (value.toList.map (fun c => UInt8.ofNat c.toNat)).toArray
+/-- Whether a byte is an RFC 9110 token character. A token name is ASCII, so checking a name's
+UTF-8 bytes one at a time matches checking its characters. -/
+private def isTokenOctet (b : UInt8) : Bool :=
+  isTokenChar (Char.ofNat b.toNat)
+
+/-- The exact octet count of every field line from index `i` on, plus `acc`: each field is its
+name's UTF-8 octets, `": "`, the value's one-character-per-octet carrier length, and CRLF. The
+accumulator keeps the index walk tail-recursive. -/
+private def headersByteSize (headers : Array Header) (i acc : Nat) : Nat :=
+  if h : i < headers.size then
+    let header := headers[i]
+    headersByteSize headers (i + 1)
+      (acc + header.name.utf8ByteSize + 2 + header.value.length + 2)
+  else
+    acc
+termination_by headers.size - i
+decreasing_by omega
+
+/-- Which part of the remaining response head the direct encoder is writing. -/
+private inductive EncodePhase where
+  | reason
+  | name
+  | value
+
+/-- Validate and append the rest of a response head in one left-to-right pass: the reason
+phrase's UTF-8 octets, each field's token name and one-character-per-octet value, and the
+terminators. `out` has capacity for the whole head, so an accepted octet is appended in place and
+the first refused octet returns its typed error, discarding the partial buffer. `phase` names the
+part under inspection, `hi` names the field, and `pos` is the byte position in `reason`, `name`,
+or `value` according to the phase. -/
+private def encodeResponseHeadRest
+    (reason : String) (headers : Array Header)
+    (hi : Nat) (name value : String) (pos : String.Pos.Raw)
+    (phase : EncodePhase) (out : ByteArray) : Except Error ByteArray :=
+  match phase with
+  | .reason =>
+    if h : pos.byteIdx < reason.utf8ByteSize then
+      let b := String.getUTF8Byte reason pos (by
+        simpa [String.rawEndPos, String.Pos.Raw.lt_iff] using h)
+      if isReasonPhraseByte b then
+        encodeResponseHeadRest reason headers 0 "" "" ⟨pos.byteIdx + 1⟩ .reason
+          (out.push b)
+      else
+        .error (.invalidReasonPhrase reason)
+    else
+      let out := (out.push 13).push 10
+      if h0 : 0 < headers.size then
+        let header := headers[0]
+        if header.name.utf8ByteSize == 0 then
+          .error (.invalidHeader .emptyName)
+        else
+          encodeResponseHeadRest reason headers 0 header.name header.value ⟨0⟩ .name out
+      else
+        .ok ((out.push 13).push 10)
+  | .name =>
+    if h : pos.byteIdx < name.utf8ByteSize then
+      let b := String.getUTF8Byte name pos (by
+        simpa [String.rawEndPos, String.Pos.Raw.lt_iff] using h)
+      if isTokenOctet b then
+        encodeResponseHeadRest reason headers hi name value ⟨pos.byteIdx + 1⟩ .name
+          (out.push b)
+      else
+        .error (.invalidHeader (.nonTokenName name))
+    else
+      let out := (out.push 58).push 32
+      encodeResponseHeadRest reason headers hi name value ⟨0⟩ .value out
+  | .value =>
+    if h : pos.byteIdx < value.utf8ByteSize then
+      let c := String.Pos.Raw.get value pos
+      have hc : 0 < (String.Pos.Raw.get value pos).utf8Size := Char.utf8Size_pos _
+      let next := pos.byteIdx + c.utf8Size
+      if isFieldValueChar c then
+        encodeResponseHeadRest reason headers hi name value ⟨next⟩ .value
+          (out.push (UInt8.ofNat c.toNat))
+      else
+        .error (.invalidHeader (.controlInValue name))
+    else
+      let out := (out.push 13).push 10
+      let nextHi := hi + 1
+      if hn : nextHi < headers.size then
+        let header := headers[nextHi]
+        if header.name.utf8ByteSize == 0 then
+          .error (.invalidHeader .emptyName)
+        else
+          encodeResponseHeadRest reason headers nextHi header.name header.value ⟨0⟩ .name out
+      else
+        .ok ((out.push 13).push 10)
+termination_by
+  (match phase with | .reason => headers.size | _ => headers.size - hi,
+   match phase with | .reason => 2 | .name => 1 | .value => 0,
+   match phase with
+   | .reason => reason.utf8ByteSize - pos.byteIdx
+   | .name => name.utf8ByteSize - pos.byteIdx
+   | .value => value.utf8ByteSize - pos.byteIdx)
+decreasing_by
+  all_goals
+    first
+    | apply Prod.Lex.left <;> omega
+    | apply Prod.Lex.right
+      first
+      | apply Prod.Lex.left <;> omega
+      | apply Prod.Lex.right <;> omega
 
 /-- Write one response head: the status line, the fields in the order given, and the terminating
 empty line. The status line is `<version> SP status-code SP reason-phrase CRLF`, with the separator
@@ -392,27 +489,32 @@ This encoder writes exactly the fields it is given. Body framing — `Content-Le
 know how the body will be delivered, so this function neither adds nor removes a framing field. -/
 def encodeResponseHead (status : Status) (headers : Array Header := #[])
     (version : Version := Version.http11) (reasonPhrase : String := "") :
-    Except Error ByteArray := do
-  if !isH1VersionToken version.toString then
-    throw (.invalidVersion version.toString)
-  if !(100 ≤ status.code && status.code ≤ 999) then
-    throw (.statusOutOfRange status.code)
-  let reasonBytes := reasonPhrase.toUTF8
-  if !reasonBytes.toList.all isReasonPhraseByte then
-    throw (.invalidReasonPhrase reasonPhrase)
-  let mut lines : Array ByteArray :=
-    #[String.toUTF8 s!"{version.toString} {status.toString} {reasonPhrase}"]
-  for header in headers do
-    match header.validate with
-    | .error error => throw (.invalidHeader error)
-    | .ok () =>
-      lines := lines.push
-        (header.name.toUTF8 ++ String.toUTF8 ": " ++ fieldValueBytes header.value)
-  let crlf := String.toUTF8 "\r\n"
-  let mut pieces : Array ByteArray := #[]
-  for line in lines do
-    pieces := pieces.push line
-    pieces := pieces.push crlf
-  pure (concatBytes (pieces.push crlf))
+    Except Error ByteArray :=
+  let total := 15 + reasonPhrase.utf8ByteSize + 2 + headersByteSize headers 0 0
+  let out := ByteArray.emptyWithCapacity total
+  match version.minor with
+  | some minor =>
+    let major := version.major
+    if major < 10 && minor < 10 then
+      let out :=
+        out.push 72 |>.push 84 |>.push 84 |>.push 80 |>.push 47
+          |>.push (UInt8.ofNat (48 + major))
+          |>.push 46
+          |>.push (UInt8.ofNat (48 + minor))
+          |>.push 32
+      let code := status.code
+      if 100 ≤ code && code ≤ 999 then
+        let out :=
+          out.push (UInt8.ofNat (48 + code / 100))
+            |>.push (UInt8.ofNat (48 + (code / 10) % 10))
+            |>.push (UInt8.ofNat (48 + code % 10))
+            |>.push 32
+        encodeResponseHeadRest reasonPhrase headers 0 "" "" ⟨0⟩ .reason out
+      else
+        .error (.statusOutOfRange code)
+    else
+      .error (.invalidVersion version.toString)
+  | none =>
+    .error (.invalidVersion version.toString)
 
 end Http.H1
