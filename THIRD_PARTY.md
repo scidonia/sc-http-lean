@@ -107,7 +107,7 @@ modules are outside the copied set.
 
 The `HttpServerLeanin` compatibility driver adapts the HTTP/1.1 handling of the `LeanIn.Http` tree
 that LeanIn `v0.11.0` removes, so the adapted sources above stay at `v0.10.1` while the dependency
-itself is pinned at `v0.22.0` (`1970f969e747ee680efae4af3e7a5a50bb4c753b`). The local code is an adaptation, not a byte-for-byte
+itself is pinned at `v0.22.1` (`cc6a4c3987580e1473dd51e3fe70974e92933d1b`). The local code is an adaptation, not a byte-for-byte
 copy: its declarations are re-expressed over this package's own runtime and connection types, and
 the upstream connection machine, middleware, contract, and stock-host modules are not carried.
 `leanin` is a Lake dependency for its concurrency runtime and TCP carrier; no local module imports
