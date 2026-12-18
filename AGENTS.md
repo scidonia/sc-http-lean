@@ -250,32 +250,34 @@ zero.
   crossing; `h2-serve-4` did not regress in either pair (initial `8825.72 to 9448.67 req/s (+7.06%)` and reverted confirmation `10017.25 to 9961.20 req/s (-0.56%)`). The raw paired
   tables and the decision are in `docs/PERFORMANCE.md` under **Paired workstation run: Dispatch
   mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)**.
-- `TransportLeanin.H2.Outbound` keeps its private `CommandMailbox` and remains the base
-  hand-rolled bounded FIFO queue over `Std.Mutex` and `Std.Condvar`: a capacity of 64 commands
-  stored in `MailboxState`
-  with a `LeanIn.Task.Join` wake cell, non-blocking `offer` returning `.sent`, `.full`, or
-  `.closed` with the exact refusal details, `drain` taking every queued command in FIFO order and
-  replacing the wake cell only when commands were taken, `currentWake` exposing the cell the
-  lane's wake arm awaits on the `LeanIn.Runtime.select` over the connection read cell and the
-  mailbox wake cell, idempotent `close` waking the parked wake arm and signalling the space
-  condition variable, and blocking `offerWaiting` parking an off-lane body worker on the space
-  condition variable until a drain frees room or the mailbox closes. The public outbound session
-  surface, command order, streamed-body admission and close refusals are unchanged. The outbound
-  `CommandMailbox` adoption on LeanIn `Runtime.LaneHandoff.Mpsc` at commit `954428d` was measured
-  and rejected: the same-session paired `bench-dispatcher` run, whose peer is a fixed base-built
-  `h2-serve` server and which exercises only the outbound `CommandMailbox`, showed a reproducible
-  regression (baseline median 5635.39 to 5355.00 streams/s (-4.98%), lower in 4/6 pass rows;
-  worker0-contention median 635.87 to 576.72 streams/s (-9.30%), lower in 6/6 pass rows with
-  non-overlapping ranges and every after row below every base row), so
-  `TransportLeanin/H2/Outbound.lean` was restored to its base hand-rolled bytes at commit
-  `599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5` and the reverted confirmation returned the
-  dispatcher to the base range (baseline median 5664.60 to 5785.89 streams/s (+2.14%);
-  worker0-contention 648.36 to 663.17 streams/s (+2.28%)). The honest negative paired result, raw
-  tables, and revert decision are recorded in `docs/PERFORMANCE.md` under **Paired workstation
-  run: Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)**, and
-  the implementation-agnostic `OutboundMailboxContract` remains in place with the public behavior
-  pinned for the restored mailbox. The Dispatch mailbox crossing is adopted and the outbound
-  crossing is examined and rejected on measurement and reverted; not both crossings adopted.
+- `TransportLeanin.H2.Outbound` keeps its private `CommandMailbox` on
+  `LeanIn.Runtime.LaneHandoff.Mpsc`: a data ring of capacity 64 for commands beside a control
+  ring of capacity 1 carrying the outstanding read arm's typed outcome. The session body attaches
+  a retained pinned-connection wake registration (`PinnedConn.attachWake`) and hands its strict
+  target to the queue (`Mpsc.attachOwner`); `offer` maps `Mpsc.tryOffer`'s
+  `.accepted`/`.full`/`.closed` to `.sent`/`.full`/`.closed` with the exact refusal details,
+  `takeIntake` drains the control ring and one FIFO command batch and settles its in-flight
+  count, and `offerWaiting` runs `Mpsc.offer` on a dedicated body-worker local driver so a body
+  worker parks without blocking a carrier. `close` destroys the queue idempotently, refusing
+  later offers, waking an armed owner wait, and releasing queued commands. The read arm offers
+  its controlled receive's typed outcome into the control ring instead of resolving a per-read
+  join cell; the lane waits for owner work through `PinnedConn.awaitLeaf` running
+  `Mpsc.awaitOwner` under an unbound context whose push is the connection's foreign-safe owner
+  push and which is registered under the connection owner stop. There is no per-drain wake cell
+  and no `Runtime.select` read/wake park. The public outbound session surface, command order,
+  streamed-body admission and close refusals are unchanged. The earlier `Mpsc` wake-bridge
+  attempt at commit `954428d` was measured and reverted at commit
+  `599814a6ddb0b9ad2d5a0e7c1682d8b4b66285a5`; the current owner-wake design at commit
+  `8d792e64bd8b7317572a7424904734a4f15c26b7` was validated by same-session paired measurement:
+  10-round `bench-dispatcher` baseline median 5492.42 to 5613.73 streams/s (+2.21%, arm B higher
+  11/20 pass rows), worker0-contention median 597.81 to 703.68 streams/s (+17.71%, arm B higher
+  20/20), `h2-serve-4` guard 5552.63 to 7116.74 req/s (+28.17%, arm B higher 3/3, no causal
+  attribution), and `h1-dispatched-mailbox` guard 5546.67 to 5673.20 req/s (+2.28%, arm B higher
+  3/5, dispatch pool unchanged). Raw paired tables, limits and the re-measure cadence are in
+  `docs/PERFORMANCE.md` under **Paired workstation run: outbound CommandMailbox LaneHandoff wake
+  path (LeanIn v0.23.0)**. The implementation-agnostic `OutboundMailboxContract` remains green
+  on these bytes, and the new `H2OutboundLaneHandoffContract` pins cross-thread open wake while
+  the read is parked and owner close wake with a live withheld stream.
 - `serveH2` serves h2c HTTP/2 over the same pinned group-carrier entrypoint: the caller supplies
   the executor, its own handler context, the carrier count, the address, an `H2Handler` and the
   required `onFailure : H2Failure → IO Unit`, with `H2Options.serverSettings`,
@@ -845,6 +847,8 @@ Run every command through the flake from the repository root.
     trap "rm -rf \"$artifacts\"" EXIT &&
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundPinnedRecvPeer.c &&
     timeout --kill-after=1s 60s lake env lean \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
@@ -883,7 +887,8 @@ Run every command through the flake from the repository root.
   loop's owning thread with an executor that starts no background carriers, so the lane is driven
   only by `StreamHandle.await` and `Session.close`; the peer binds only `127.0.0.1`, no public
   network is used, and the standalone interpreter run runs under a 60-second outer timeout. The
-  contract is implementation-agnostic and remains green on the restored hand-rolled mailbox bytes.
+  contract is implementation-agnostic and remains green on the current `Mpsc` owner-wake mailbox
+  bytes.
 
   ```bash
   nix develop "path:$PWD" -c bash -c '
@@ -899,6 +904,41 @@ Run every command through the flake from the repository root.
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
       --run check/contracts/OutboundMailboxContract.lean "$artifacts/peer"'
+  ```
+
+- `transport-leanin` outbound lane-handoff wake contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after
+  `lake build TransportLeanin`; its check-owned loopback h2c peer
+  `check/contracts/OutboundMailboxPeer.c` is compiled into a temporary directory outside the
+  repository with `-pthread` and no TLS library, and the check executable takes the compiled peer
+  as its argument. It drives only the public outbound session boundary (`Outbound.connect`,
+  `Session.openStream`, `Session.close`, `StreamHandle.await`) and covers two rows:
+  `outbound-lane-wake-while-read-parked` (a peer withholding ordinal 0 leaves stream 0 live with
+  its response withheld while a dedicated non-owner OS thread observes `REQ 0`, opens stream 1,
+  awaits its own 200/version-major-2/body `"1"` response, and closes the session while the
+  owner's stream-0 await returns the exact closed-before-complete failure) and
+  `outbound-lane-close-wakes-parked-owner` (a helper stream 1 completes while stream 0 is
+  withheld and the owner's `Session.close` returns `none`, waking the parked lane and failing
+  stream 0 with the exact closed-before-complete detail); both rows expect peer lines
+  `["REQ 0", "REQ 1"]` with no `RST` and peer exit 0. Each row runs on the carrier loop's owner
+  thread with an executor that starts no background carriers and no sleeping, passes the compiled
+  peer as its first argument or through `TRANSPORT_LEANIN_PEER`, and runs under a 60-second outer
+  timeout; the peer binds only `127.0.0.1` and no public network is used.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build TransportLeanin &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-lane-handoff.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundMailboxPeer.c &&
+    timeout --kill-after=1s 60s lake env lean \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+      --run check/H2OutboundLaneHandoffContract.lean "$artifacts/peer"'
   ```
 
 - `transport-leanin` pinned HTTP/2 contracts. Each pinned h2 route contract is its own check
@@ -1120,7 +1160,7 @@ Run every command through the flake from the repository root.
     artifacts=$(mktemp -d /tmp/transport-leanin-connect-placement.XXXXXX) &&
     trap "rm -rf \"$artifacts\"" EXIT &&
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
-    timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectPlacementContract.lean "$artifacts/h2-peer"'
+    timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectPlacementContract.lean "$artifacts/h2-peer"'
   ```
 
 - `transport-leanin` connect-wake-key standalone contract. Runs from the package directory through
@@ -1136,7 +1176,7 @@ Run every command through the flake from the repository root.
     artifacts=$(mktemp -d /tmp/transport-leanin-connect-wake-key.XXXXXX) &&
     trap "rm -rf \"$artifacts\"" EXIT &&
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
-    timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectWakeKeyContract.lean "$artifacts/h2-peer"'
+    timeout --kill-after=1s 20s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/ConnectWakeKeyContract.lean "$artifacts/h2-peer"'
   ```
 
 - `transport-leanin` owner-affinity-pool standalone contract. Runs from the package directory through
@@ -1347,9 +1387,10 @@ observable structure and are not part of the gating set; the recorded figures an
 construction live in `docs/PERFORMANCE.md`, and the benchmarks themselves are measurement tools,
 not checks. The paired serving and dispatcher drivers (`bench/scripts/run-paired-serving.sh` and
 `bench/scripts/run-paired-dispatcher.sh`) measure two exported trees in one session beside the
-paired `h2-serve-4` driver, and the recorded LaneHandoff paired results and revert decision live
-in `docs/PERFORMANCE.md` under **Paired workstation run: Dispatch mailbox LaneHandoff adoption
-and outbound mailbox revert (LeanIn v0.22.1)**.
+paired `h2-serve-4` driver, and the recorded LaneHandoff paired results, revert decision, and
+outbound wake-path measurement live in `docs/PERFORMANCE.md` under **Paired workstation run:
+Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)** and
+**Paired workstation run: outbound CommandMailbox LaneHandoff wake path (LeanIn v0.23.0)**.
 
 - Dev-shell anchor toolchains: asserts the dev shell resolves `node`, `cargo`, and `rustc`
   hermetically under `/nix/store` with `h2load` present; invoked with plain bash from the
@@ -1544,8 +1585,8 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   and the replacement selection API is `LeanIn.Runtime.select` over `SelectArm` cell and
   timer arms, pinned by `tests/select-contract.md` and `tests/persistent-read-probe.md`
   (`docs/releases/0.20.0.md`, section "Machine target (M1–M5)", item M5 "migrated-surface
-  cutover and `Pinned.race2` retirement"). The outbound h2 dispatcher
-  (`TransportLeanin/H2/Outbound.lean`) adopts the replacement: its lane park awaits
+  cutover and `Pinned.race2` retirement"). At the `v0.20.0` pin the outbound h2 dispatcher
+  (`TransportLeanin/H2/Outbound.lean`) adopted that replacement: its lane park awaited
   `LeanIn.Runtime.select` over the connection read cell and the mailbox wake cell through the
   connection route's machine-await (`PinnedConn.route`), which delivers the resumed lane step
   on the owner lane and registers the parked await under the connection's owner stop, so a
@@ -1553,8 +1594,10 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   cell completion runs no lane continuation (composition in `docs/design/12-machine-spec.md`,
   sections "Spawn, select, and timer forms", "Composition: machine-to-machine call as
   semantics", and "The await story: context-independence and delivery"). The `v0.18.0`
-  `race2` adoption noted above is therefore superseded. This note records the upstream
-  retirement and the dispatcher's adoption.
+  `race2` adoption noted above was therefore superseded. That `Runtime.select` lane park is
+  itself superseded at the current `v0.23.0` pin by the `LaneHandoff.Mpsc` owner-wake path
+  described above, which removes the read cell, wake cell and `Runtime.select` park. This
+  note records the upstream retirement and the dispatcher's historical adoption.
 
   LeanIn `v0.21.0` carries the awaited-pinned-connection waiter-delivery fix (#217): awaited
   `Io.recv`, `recvOnRegistered`, `send`, `sendAll`, `sendAllWithRefusal`, `shutdown`,

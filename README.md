@@ -175,7 +175,8 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   unrepresentable `Location` values report typed `RedirectFailure.unsupportedLocation`, and the
   additive `onTrace` callback reports `RedirectTrace` events in h/1.1 order; early responses
   surface through `StreamHandle.await` with the body gate finished. The route's behavior is pinned
-  by the eleven outbound contracts registered in `AGENTS.md`, and the
+  by the eleven outbound route contracts plus the outbound mailbox and outbound lane-handoff wake
+  standalone contracts registered in `AGENTS.md`, and the
   [package README](packages/transport-leanin/README.md) documents the detailed route inventory.
 
 ### WebSocket clients
