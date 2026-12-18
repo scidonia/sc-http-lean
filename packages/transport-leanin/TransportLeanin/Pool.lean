@@ -507,8 +507,9 @@ That wait is the route's precondition:
   outstanding; nothing in this module drives them, so a call issued with no active driver cannot complete;
 * only the thread that owns `lp` and callers that own no carrier loop are supported. A LeanIn carrier task
   is not a supported caller and must not invoke this API;
-* only worker 0 is addressed. There is no nonzero-worker selection, no self-servicing, and no server-group
-  or per-worker capability at this pin (LeanIn 0.10);
+* this route addresses only worker 0: it takes no worker-selection argument, never self-services a call on the
+  caller's own root, and exposes no server-group or per-worker capability. It does not use the pinned LeanIn v0.23.0
+  `Pinned.placeOn` placement or `Runtime.serveGroupCarriers` routes;
 * every in-flight call must finish before the loop and the executor are shut down, because the runtime
   exposes no timed wait and no shutdown admission that a reply wait could observe.
 
