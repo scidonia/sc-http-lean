@@ -70,6 +70,10 @@ implements those decisions.
  (`ConnectPlacementContract`, `ConnectWakeKeyContract`, `OutboundPinnedRecvContract`), and
  `tests/suite/TracePair.lean` comments; later docs/AGENTS/PERFORMANCE entries (F3/F4/V1)
  land after L1, and V1 owns further performance-doc section assertions.
+- S1 owns the package README and AGENTS check-inventory updates for its new
+ `H1SharedFastPathContract` target alongside the shared lakefile target registration; those
+ docs are shared additively with later S2/H2S/client/V1 entries and were granted at the S1
+ wiki stage. S1's boundary ownership amendment adds those two paths.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
  (#150); the final verification item (#151) records the measured rows and updates the
  performance record after all code items land.
@@ -231,6 +235,31 @@ implements those decisions.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 6,
+      "source": "#proposal",
+      "reason": "S1's wiki stage required the new H1SharedFastPathContract check target in the package README and AGENTS check inventories/build blocks; conductor granted both doc paths.",
+      "changes": [
+        {
+          "item": "S1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/check/H1SharedFastPathContract.lean",
+            "packages/http-server-leanin/lakefile.lean"
+          ],
+          "to": [
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/check/H1SharedFastPathContract.lean",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/v025-now",
@@ -259,7 +288,7 @@ implements those decisions.
     {
       "id": "C2",
       "overlap": "advisory",
-      "overlapNote": "Http/H1.lean is shared with C3: encode and parse regions are disjoint; advisory, reconcile at acceptance.",
+      "overlapNote": "Http/H1.lean parse region is shared with C3; encode region is disjoint",
       "title": "Build encodeResponseHead directly",
       "outcome": "Http.H1.encodeResponseHead builds the head directly into one ByteArray with a single validation pass, preserving output bytes, status/reason/version handling, header order and errors; callgrind encodeResponseHead cost and response-encode allocations drop; tests/server and conformance checks green; full gate green; #145 closes.",
       "dependsOn": [
@@ -268,8 +297,6 @@ implements those decisions.
       "ownedPaths": [
         "Http/H1.lean"
       ],
-      "overlap": "advisory",
-      "overlapNote": "Http/H1.lean parse region is shared with C3; encode region is disjoint",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -281,7 +308,7 @@ implements those decisions.
     {
       "id": "C3",
       "overlap": "advisory",
-      "overlapNote": "Http/H1.lean is shared with C2: parse and encode regions are disjoint; advisory, reconcile at acceptance.",
+      "overlapNote": "Http/H1.lean encode region is shared with C2; parse region is disjoint",
       "title": "Make parseRequestHead allocation-light",
       "outcome": "Http.H1.parseRequestHead uses byte-index scans and single-pass validation while keeping RequestHead/Header types and the current strict limits/validation semantics; callgrind parseRequestHead cost and parser small-object allocations drop materially; malformed/limit/UTF-8/target tests, conformance suite and full gate green; #146 closes.",
       "dependsOn": [
@@ -290,8 +317,6 @@ implements those decisions.
       "ownedPaths": [
         "Http/H1.lean"
       ],
-      "overlap": "advisory",
-      "overlapNote": "Http/H1.lean encode region is shared with C2; parse region is disjoint",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -313,7 +338,9 @@ implements those decisions.
       "ownedPaths": [
         "packages/http-server-leanin/HttpServerLeanin/Server.lean",
         "packages/http-server-leanin/check/H1SharedFastPathContract.lean",
-        "packages/http-server-leanin/lakefile.lean"
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/README.md",
+        "AGENTS.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
@@ -392,7 +419,7 @@ implements those decisions.
     {
       "id": "L1",
       "overlap": "advisory",
-      "overlapNote": "Outbound.lean is shared with F1 (wake path vs stream policy; F1 notified, reconcile at acceptance); AGENTS/README/PERFORMANCE/transport README entries are shared additively with F2/F3A/F3B/F4/F3V/U25/H2S/H2B.",
+      "overlapNote": "TransportLeanin/H2/Outbound.lean is shared with F1; conductor merges at acceptance",
       "title": "Outbound H2 CommandMailbox LaneHandoff wake path",
       "outcome": "The outbound H2 CommandMailbox uses a LaneHandoff-based wake design chosen and validated by paired measurement (dispatcher/h2-serve/outbound arms), with the dispatch mailbox pool remaining as landed in W13; before/after rows recorded in docs/PERFORMANCE.md; transport contracts and full gate green; #121 closes.",
       "dependsOn": [
@@ -411,8 +438,6 @@ implements those decisions.
         "README.md",
         "tests/suite/TracePair.lean"
       ],
-      "overlap": "advisory",
-      "overlapNote": "TransportLeanin/H2/Outbound.lean is shared with F1; conductor merges at acceptance",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -424,7 +449,7 @@ implements those decisions.
     {
       "id": "F1",
       "overlap": "advisory",
-      "overlapNote": "packages/transport-leanin/TransportLeanin/H2/Outbound.lean is shared with L1 (stream policy vs LaneHandoff wake path; L1 landed first; reconcile at acceptance).",
+      "overlapNote": "TransportLeanin/H2/Outbound.lean is shared with L1; conductor merges at acceptance",
       "title": "Protocol-neutral stream/session policy for h2 duplex and subscriptions",
       "outcome": "One Http.Session/stream capability and policy path (retry, redirect, trace, body bounds) drives h1.1 exchanges, h2 await streams, duplex bodies and subscriptions; Outbound/Pool adapters align under the pure interface; existing and new contracts plus full gate green; #153 closes.",
       "dependsOn": [
@@ -439,8 +464,6 @@ implements those decisions.
         "packages/transport-leanin/TransportLeanin/H2/Pool.lean",
         "packages/transport-leanin/check/ClientStreamPolicyContract.lean"
       ],
-      "overlap": "advisory",
-      "overlapNote": "TransportLeanin/H2/Outbound.lean is shared with L1; conductor merges at acceptance",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
