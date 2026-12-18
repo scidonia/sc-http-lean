@@ -83,6 +83,9 @@ implements those decisions.
  alongside its code paths; those docs are shared additively with L1 and later client/V1
  entries. F1 also owns the H2/Pool docstring correction; its boundary amendment adds the
  three doc paths.
+- F3A owns `tests/client/` for its pure client-core contract
+ `tests/client/ClientCoreContract.lean` in addition to the core client modules and shared
+ README/AGENTS docs; the test path was granted during the item before completion.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
  (#150); the final verification item (#151) records the measured rows and updates the
  performance record after all code items land.
@@ -325,6 +328,37 @@ implements those decisions.
             "AGENTS.md"
           ],
           "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 9,
+      "source": "#proposal",
+      "reason": "F3A's pure core contract needs tests/client/ for tests/client/ClientCoreContract.lean; conductor granted the new test path before completion.",
+      "changes": [
+        {
+          "item": "F3A",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            "Http/Client.lean",
+            "Http/Client/Config.lean",
+            "Http/Client/Profile.lean",
+            "Http/Client/HeaderPolicy.lean",
+            "Http/Client/Request.lean",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "Http/Client.lean",
+            "Http/Client/Config.lean",
+            "Http/Client/Profile.lean",
+            "Http/Client/HeaderPolicy.lean",
+            "Http/Client/Request.lean",
+            "README.md",
+            "AGENTS.md",
+            "tests/client"
+          ]
         }
       ]
     }
@@ -590,7 +624,8 @@ implements those decisions.
         "Http/Client/HeaderPolicy.lean",
         "Http/Client/Request.lean",
         "README.md",
-        "AGENTS.md"
+        "AGENTS.md",
+        "tests/client"
       ],
       "profile": "Standard",
       "workflow": "build-first",
