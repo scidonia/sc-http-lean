@@ -29,7 +29,10 @@ same-session paired `h2-serve-4` run comparing the W14 writer-bridge tree with t
 collapse at LeanIn `v0.23.0` is recorded under **Paired workstation run: h2-serve-4 writer-bridge
 collapse (LeanIn v0.23.0)**. A same-session paired outbound `CommandMailbox` wake-path run at
 LeanIn `v0.23.0`, with the dispatch mailbox pool unchanged, is recorded under **Paired workstation
-run: outbound CommandMailbox LaneHandoff wake path (LeanIn v0.23.0)**.
+run: outbound CommandMailbox LaneHandoff wake path (LeanIn v0.23.0)**. A recorded workstation
+development-loop H1 fast-path adoption run at LeanIn `v0.25.0`, comparing the H1 shared and
+compatibility routes against the base pin, is recorded under **Recorded workstation
+development-loop H1 fast-path adoption (LeanIn v0.25.0)**.
 
 ## Construction
 
@@ -2479,6 +2482,140 @@ Per-round raw `h1-dispatched-mailbox` figures bound to the same runs:
 | 4 | B | 4200.26 | 751us | 2.97ms | 17.62 | 17.62 |
 | 5 | A | 3648.73 | 894us | 3.64ms | 17.81 | 17.81 |
 | 5 | B | 4340.94 | 864us | 2.04ms | 17.81 | 17.81 |
+
+## Recorded workstation development-loop H1 fast-path adoption (LeanIn v0.25.0)
+
+A same-host before/after callgrind comparison of the two H1 serving arms at the LeanIn `v0.25.0`
+pin, recorded on 2026-12-18 from the #150 H1 verification fixture. The before tree is the item's
+base commit `b6baef65a4f5a303dd19420b19807642d16de4d3` with LeanIn `v0.23.0`
+(`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`), exported with `git archive` to a temporary
+directory outside the repository and built there with its own flake; the after tree is the
+worktree at commit `bdcf89e40049ad6b513270bb4a51acdf4654fc50` with LeanIn `v0.25.0`
+(`b79cb0d482c651a50b30d4999c8f9fa90b429cb0`) and `sc_tls` `v0.7.0`
+(`bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`), built in place. The after tree's `serveShared`
+route runs on LeanIn's single-owner direct route and schedules its compiled connection body on
+worker 0's pinned lane; the H1 compatibility route keeps its compiled loop and uses the pinned
+LeanIn VM no-scope path. The measured tree is the code state at `bdcf89e`; documentation edits
+made after that commit do not alter the bench binaries or their sources.
+
+Construction and host metadata, as printed by the fixture driver: `uname` `Linux 6.18.68`,
+`nproc` 32, `cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor`, `governor=performance`, Lean
+`4.35.0` (commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), valgrind `3.27.1`, Node `v24.21.0`,
+`server_cpu=2`, `client_cpu=3`, `pinning=taskset -c 2 server; taskset -c 3 client (disjoint)`,
+`requests=200`, `path=/bench`, `valgrind_version=valgrind-3.27.1`. The host load average
+(`/proc/loadavg`) was 11.78 17.45 21.96 before the before runs, 9.51 15.91 21.16 between the
+before and after runs, and 7.10 14.29 20.33 after the after runs. The four run timestamps were
+`2026-12-18T23:14:26Z` (before `h1-shared`), `2026-12-18T23:14:34Z` (before `h1-compat`),
+`2026-12-18T23:14:59Z` (after `h1-shared`), and `2026-12-18T23:15:28Z` (after `h1-compat`).
+Each profile starts from server startup with `--instr-atstart=no`; instrumentation is on only
+from `callgrind_control -i on` before `GO` until `callgrind_control -i off` after the client's
+`DONE requests=200 completed=200 errors=0` row is validated while the connection remains open,
+so connection setup and shutdown are excluded. The after profile's raw rows were printed by the
+same summarizer as the before profile.
+
+Exact commands, run from the respective repository root through the flake:
+
+```bash
+# Before tree (git archive b6baef65a4f5a303dd19420b19807642d16de4d3 extracted outside the repository)
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
+
+# After tree (worktree at bdcf89e40049ad6b513270bb4a51acdf4654fc50)
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
+```
+
+Summary rows:
+
+| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `h1-shared` | before (`v0.23.0`) | 20,767,899 | 103,839.5 | 154,396 | 2,519,240 | 12,596.2 |
+| `h1-shared` | after (`v0.25.0`) | 14,706,984 | 73,534.9 | 117,606 | 1,940,720 | 9,703.6 |
+| `h1-compat` | before (`v0.23.0`) | 31,851,239 | 159,256.2 | 297,843 | 4,631,719 | 23,158.6 |
+| `h1-compat` | after (`v0.25.0`) | 22,246,146 | 111,230.7 | 214,856 | 3,330,283 | 16,651.4 |
+
+The observed `h1-shared` deltas are -6,060,915 Ir (-29.2%), -30,304.6 Ir/req (-29.2%), -36,790
+allocation calls (-23.8%), and -578,520 allocation Ir (-23.0%, -2,892.6 Ir/req). The observed
+`h1-compat` deltas are -9,605,093 Ir (-30.2%), -48,025.5 Ir/req (-30.2%), -82,987 allocation
+calls (-27.9%), and -1,301,436 allocation Ir (-28.1%, -6,507.2 Ir/req). Both arms keep the same
+`cg-meta caveat` line (`these are workstation development-loop baselines; values are recorded, never asserted`); the rows record one before/after pair each on a shared host and support no
+timing or causal attribution beyond the instruction and allocation counts shown.
+
+Raw `h1-shared` summary rows:
+
+```text
+# before
+cg Ir total=20767899 requests=200 ir_per_req=103839.5
+cg category http ir=4038600 share_pct=19.4
+cg category runtime ir=8646662 share_pct=41.6
+cg category alloc ir=2519240 share_pct=12.1
+cg category system ir=3360480 share_pct=16.2
+cg category other ir=2202917 share_pct=10.6
+cg alloc calls=154396 ir=2519240 ir_per_req=12596.2
+cg alloc-symbol symbol=mi_free calls=62730 ir=1255000
+cg alloc-symbol symbol=lean_alloc_small_object_core calls=49429 ir=843741
+cg alloc-symbol symbol=mi_malloc calls=13301 ir=199077
+cg call total_calls=728140 edges=1181
+cg call-symbol symbol=pthread_mutex_lock@@GLIBC_2.2.5 calls=25563 ir=894705
+cg call-symbol symbol=__pthread_mutex_unlock_usercnt calls=25563 ir=613512
+cg call-symbol symbol=pthread_mutex_unlock@@GLIBC_2.2.5 calls=25563 ir=76689
+
+# after
+cg Ir total=14706984 requests=200 ir_per_req=73534.9
+cg category http ir=4038600 share_pct=27.5
+cg category runtime ir=5706629 share_pct=38.8
+cg category alloc ir=1940720 share_pct=13.2
+cg category system ir=1127190 share_pct=7.7
+cg category other ir=1893845 share_pct=12.9
+cg alloc calls=117606 ir=1940720 ir_per_req=9703.6
+cg alloc-symbol symbol=mi_free calls=49232 ir=985440
+cg alloc-symbol symbol=lean_alloc_small_object_core calls=39784 ir=680260
+cg alloc-symbol symbol=mi_malloc calls=9448 ir=141356
+cg call total_calls=467860 edges=943
+```
+
+Raw `h1-compat` summary rows:
+
+```text
+# before
+cg Ir total=31851239 requests=200 ir_per_req=159256.2
+cg category http ir=3054431 share_pct=9.6
+cg category runtime ir=16226027 share_pct=50.9
+cg category alloc ir=4631719 share_pct=14.5
+cg category system ir=5579095 share_pct=17.5
+cg category other ir=2359967 share_pct=7.4
+cg alloc calls=297843 ir=4631719 ir_per_req=23158.6
+cg alloc-symbol symbol=mi_free calls=109384 ir=2188134
+cg alloc-symbol symbol=lean_alloc_small_object_core calls=76057 ir=1296301
+cg alloc-symbol symbol=mi_malloc calls=33332 ir=498990
+cg call total_calls=1179773 edges=1895
+cg call-symbol symbol=pthread_mutex_lock@@GLIBC_2.2.5 calls=43138 ir=1509830
+cg call-symbol symbol=__pthread_mutex_unlock_usercnt calls=43137 ir=1035288
+cg call-symbol symbol=pthread_mutex_unlock@@GLIBC_2.2.5 calls=43137 ir=129411
+
+# after
+cg Ir total=22246146 requests=200 ir_per_req=111230.7
+cg category http ir=2823831 share_pct=12.7
+cg category runtime ir=11323224 share_pct=50.9
+cg category alloc ir=3330283 share_pct=15.0
+cg category system ir=2683701 share_pct=12.1
+cg category other ir=2085107 share_pct=9.4
+cg alloc calls=214856 ir=3330283 ir_per_req=16651.4
+cg alloc-symbol symbol=mi_free calls=80922 ir=1618840
+cg alloc-symbol symbol=lean_alloc_small_object_core calls=55722 ir=949298
+cg alloc-symbol symbol=mi_malloc calls=25206 ir=377282
+cg call total_calls=783591 edges=1712
+cg call-symbol symbol=pthread_mutex_lock@@GLIBC_2.2.5 calls=21652 ir=757820
+cg call-symbol symbol=__pthread_mutex_unlock_usercnt calls=21652 ir=519648
+cg call-symbol symbol=pthread_mutex_unlock@@GLIBC_2.2.5 calls=21652 ir=64956
+```
+
+Limits and cadence: both arms use a single loopback `127.0.0.1` connection, 200 sequential
+keep-alive requests, one server process and one client, one host, and one before/after pair; the
+values are workstation development-loop baselines recorded and never asserted, and the shared
+host's load average was non-zero during the runs. Re-measure with the same fixture whenever the
+H1 serving path or its LeanIn dependency changes; a later reference-instance run replaces these
+baselines.
 
 ## Reproducing
 

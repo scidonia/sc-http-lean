@@ -213,10 +213,16 @@ zero.
   `serveShared` is called directly on the `withCarrierLoop`
   owning thread; it binds its own listener on that loop, announces the bound address, stops
   accepting when `count?` is reached or an accept failure stops it, and returns with its
-  serving result. A per-connection body failure is contained: the connection closes and its error
-  is passed to the required `onBodyFailure` callback; the route keeps accepting if it returns
-  normally, and a callback error becomes the route's error. Upstream `Runtime.serveShared` stops
-  accepting on the first body failure. `StdHandler` and `Compat` pass the caller-bound listener to
+  serving result. It runs on LeanIn's single-owner direct route: the route body schedules the
+  compiled connection machine on worker 0's pinned lane through public
+  `Runtime.Spawn.spawnCallerLane` and returns after scheduling, forwarding the machine's terminal
+  to the route `CompletionOf`; a qualifying connection accepted on the loop owner thread is a
+  direct view whose raw receive/send leaves take the owner-only direct slot table, and other
+  shapes fall back to the general path. A per-connection body failure is contained: the
+  connection closes and its error is passed to the required `onBodyFailure` callback; the route
+  keeps accepting if it returns normally, and a callback error becomes the route's error. LeanIn's
+  bare single-owner route stops accepting on the first body failure. `StdHandler` and `Compat`
+  pass the caller-bound listener to
   `Runtime.serveUntilStopped`; the package starts no loop or executor, and the pinned routes'
   group and `serveShared` bind the callers' addresses.
 - `serveDispatched` serves through a `DispatchSelection`: `.inline` gives the handler the
@@ -475,7 +481,7 @@ Run every command through the flake from the repository root.
 - `http-server-leanin` server routes. The build, the C3–C12 route checks, the C2 pinned-upgrade
   contract, the W2 upgrade contract, the SSE/WebSocket interleaving contract, the H1
   machine-seam contract, the H1 compatibility fast-path contract, the H1 shared fast-path
-  contract, the H1 shared-loop check, and the import-closure check
+  contract, the H1 shared-loop check, the H1 fast-path adoption contract, and the import-closure check
   run from the package directory; each route check binds `127.0.0.1` and
   drives the route with a check-owned TCP client, while the import-closure check binds nothing and
   resolves every package library and check module with `Lean.importModules`. No external network,
@@ -502,6 +508,8 @@ Run every command through the flake from the repository root.
     lake exe http-server-leanin-h1-shared-fastpath-contract &&
     lake build http-server-leanin-h1-shared-loop-contract &&
     lake exe http-server-leanin-h1-shared-loop-contract &&
+    lake build http-server-leanin-h1-fastpath-adoption-contract &&
+    lake exe http-server-leanin-h1-fastpath-adoption-contract &&
     lake build http-server-leanin-h1-machine-contract &&
     lake exe http-server-leanin-h1-machine-contract &&
     lake build http-server-leanin-c12-check &&
@@ -539,11 +547,19 @@ Run every command through the flake from the repository root.
   one complete framed response, and the late raw-failure paths
   (a pending raw item throw contained to its connection with a same-run control, and a synchronous
   or scheduled raw throw after settlement becoming the route's exact error without calling
-  `onBodyFailure`). The import-closure check
+  `onBodyFailure`). The H1 fast-path adoption contract drives the public `Runtime.Pinned.start`/
+  `startOn`/`startShared`/`startOnShared` and `PinnedEntry.await`/`awaitShared`/`cancelShared`
+  entry with loopback client streaming over a check-owned loopback peer, the public
+  `Task.Async.currentOwnerLane?`/`worker?` observations on live carriers, synthetic and compiled
+  ownerless contexts, typed refusal/cancel settlements, and the qualifying
+  `HttpServerLeanin.serveShared` direct-op counts (`Io.CarrierLoop.directOpCounts`) with a
+  same-run non-direct connection control; it prints one `PASS`/`FAIL` line per assertion and
+  exits nonzero on failure. The import-closure check
   verifies that no package library or check module reaches a `LeanIn.Http` module; it resolves
   every check module with `Lean.importModules`, so it runs after every other check target is
   built, and the block above builds the H1 machine-seam contract, the H1 compatibility fast-path
-  contract, the H1 shared fast-path contract, the H1 shared-loop check and `c12`'s check module
+  contract, the H1 shared fast-path contract, the H1 shared-loop check, the H1 fast-path adoption
+  contract and `c12`'s check module
   for it, without running the `c12` check. The `c12` event-stream check then
   runs on its own under an outer `timeout`,
   because its own ten-second watchdog releases the gated producer and the guard ends a route that
@@ -1586,7 +1602,7 @@ Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.
 The adapter and server packages pin their native dependencies. The suite and bench require them by
 path, so their manifests inherit the adapters' resolved pins; the nested
 `http-server-leanin/check/contracts` package carries its own LeanIn requirement at the same
-`v0.23.0` tag.
+`v0.25.0` tag.
 
 - `sc_tls` is pinned to the `v0.7.0` release tag (`bc21224`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -1617,13 +1633,13 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
 
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.23.0`
-  release tag (`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`). It carries `cancelled` in
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.25.0`
+  release tag (`b79cb0d482c651a50b30d4999c8f9fa90b429cb0`). It carries `cancelled` in
   `LeanIn.Net.Error`, reported distinctly from `deadline` (`v0.15.0` re-typed the
   `ConnectedStream` error channel from `IO.Error` to `Net.Error`); the carrier failure mapping
   keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.23.0` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.25.0` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -1683,7 +1699,7 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   sections "Spawn, select, and timer forms", "Composition: machine-to-machine call as
   semantics", and "The await story: context-independence and delivery"). The `v0.18.0`
   `race2` adoption noted above was therefore superseded. That `Runtime.select` lane park is
-  itself superseded at the current `v0.23.0` pin by the `LaneHandoff.Mpsc` owner-wake path
+  itself superseded at the current `v0.25.0` pin by the `LaneHandoff.Mpsc` owner-wake path
   described above, which removes the read cell, wake cell and `Runtime.select` park. This
   note records the upstream retirement and the dispatcher's historical adoption.
 
@@ -1706,10 +1722,11 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   `pumpBody` and `deliverResponse` run as compiled machines whose blocking-pool awaits go through
   `LeanIn.Async.awaitOp` on the route's shared push; `streamWorker` is a compiled machine
   launched through `spawnShared` with the ordinary join/withdrawal task handle; `serveShared`
-  runs a compiled per-connection body whose `handleConnectionBuffered` loop is itself a compiled
-  `async def`/`recurse` machine with a per-request `RawCell` exchange slot and raw receive/send
-  leaves, through the required `Shared.ofEAsync` constructor, and `mailboxJobWithState` offers a
-  compiled job through the
+  schedules a compiled per-connection body whose `handleConnectionBuffered` loop is itself a
+  compiled `async def`/`recurse` machine with a per-request `RawCell` exchange slot and raw
+  receive/send leaves on worker 0's pinned lane through public
+  `Runtime.Spawn.spawnCallerLane` inside `Runtime.serveSingleOwner`, and `mailboxJobWithState`
+  offers a compiled job through the
   `Task.Async Unit` mailbox seam; and Exchange `wakeOn` and `startStopWatcher` are compiled
   machine children started through `Task.Async.spawn`, with `spawnSendStep` a compiled machine
   whose top-level `finally do` finalizer closes the exactly-once admission announcement. The
@@ -1813,6 +1830,24 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   explicit, short writes preserve the accepted prefix and remaining suffix without hidden
   retry or coalescing, and no socket refinement proof is claimed. The owner-origin commit fast
   path (#232 S2) remains deferred.
+
+  LeanIn `v0.24.0` and `v0.25.0` are the releases on the current line; the current pin is
+  `v0.25.0` at commit `b79cb0d482c651a50b30d4999c8f9fa90b429cb0` (release commit `ddc9463`).
+  `v0.24.0` adds controlled no-loss UDP receive and caches the
+  `NETUV_RAW_CHECK` flag at context init. `v0.25.0` adds echo-path allocation/refcount/GC and
+  lock/waiter-registration reductions (#243, #244), the public `Task.Async.currentOwnerLane?` and
+  `worker?` observations (#249), `Runtime.serveSingleOwner` with
+  `Io.CarrierLoop.directOpCounts` (#246), the VM no-scope leaf path and lock-free `VM.runAsync`
+  cell with direct `VM.attempt` `.tryE` (#251), and the public
+  `Pinned.start`/`startOn`/`startShared`/`startOnShared` entry with opaque `PinnedEntry.await`/
+  `awaitShared`/`cancel`/`cancelShared` and the typed `PinnedEntryRefusal`/`PinnedEntrySettlement`/
+  `PinnedEntryCancel` vocabularies (#252). `HttpServerLeanin.serveShared` adopts
+  `Runtime.serveSingleOwner` and schedules its compiled connection body on worker 0's pinned lane
+  through `Runtime.Spawn.spawnCallerLane`; the H1 compatibility route keeps its compiled loop and
+  uses the VM no-scope path. The adoption contract
+  `http-server-leanin-h1-fastpath-adoption-contract` pins the public pinned entry, the
+  worker/owner-lane observations and the qualifying `serveShared` direct-op counts. No production
+  client facade consuming `Pinned.start` is changed by this pin move.
 
 ### LeanIn 0.10 follow-ups
 

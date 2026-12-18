@@ -243,10 +243,12 @@ typed receive outcome unchanged. On `serveH2` they govern the connection reader,
 `serveShared` is the caller-owned route: it is called on the caller's `withCarrierLoop`
 thread, binds and announces its own listener, places each admitted connection's body and completion
 on that caller lane, reads the whole request body before dispatch, and drains the response body
-before the head declares its size. A refusal while serving one connection is contained to that
-connection: the required `onBodyFailure` callback receives the error and the route keeps accepting
-(an error the callback raises is the route's error), unlike upstream `Runtime.serveShared`, whose
-fail-stop policy is available only by not using this adapter route.
+before the head declares its size. It runs on LeanIn's single-owner direct route and schedules its
+compiled connection body on worker 0's pinned lane, so a qualifying connection takes the direct
+raw receive/send path; LeanIn's bare single-owner route stops accepting on the first body failure.
+A refusal while serving one connection is contained to that connection: the required
+`onBodyFailure` callback receives the error and the route keeps accepting (an error the callback
+raises is the route's error).
 
 `serveDispatched` serves HTTP/1.1 through a `DispatchSelection`: `.inline` gives the handler the
 connection's owner lane and `serve`'s pipeline, refusal, limits, framing, reuse and handler-error
@@ -398,15 +400,15 @@ re-export the negotiation seam, so import `TransportStd.Negotiation` and call
 `TransportLeanin.Negotiation` and call `TransportLeanin.Negotiation.openStream`/`openExchange`
 (with `Config.protocol`, default `.negotiate`, or `.http1`/`.http2`/`.http3`);
 `TransportStd.Negotiation.plan`/`configure` and
-  `TransportLeanin.Negotiation.plan`/`configure`/`prepare` expose the pure `Http.Protocol` decision
-  (`Http.Protocol.securityOfUrl`/`decide`) and plan-derived `tlsAlpn`, and an unsupported preference
-  or scheme returns a typed refusal before carrier work. To drive the unified session stream policy,
-  construct an `Http.Session.Session` over a transport exposing `openStreamPolicy?` (for example
-  `TransportLeanin.H2.Outbound.sessionTransport` or `Http.Session.Pool.toTransport`), optionally set
-  `Config.ownerLane?`, and call `Http.Session.Session.openStreamWith`, `openDuplex` or
-  `openSubscription`; `StreamOptions` selects redirect following, a finite `maxBodyBytes` bound and
-  an `OwnerGuard`, and the returned handles report typed `StreamPolicyFailure` values. To serve,
-  `import HttpServerLeanin`: call
+`TransportLeanin.Negotiation.plan`/`configure`/`prepare` expose the pure `Http.Protocol` decision
+(`Http.Protocol.securityOfUrl`/`decide`) and plan-derived `tlsAlpn`, and an unsupported preference
+or scheme returns a typed refusal before carrier work. To drive the unified session stream policy,
+construct an `Http.Session.Session` over a transport exposing `openStreamPolicy?` (for example
+`TransportLeanin.H2.Outbound.sessionTransport` or `Http.Session.Pool.toTransport`), optionally set
+`Config.ownerLane?`, and call `Http.Session.Session.openStreamWith`, `openDuplex` or
+`openSubscription`; `StreamOptions` selects redirect following, a finite `maxBodyBytes` bound and
+an `OwnerGuard`, and the returned handles report typed `StreamPolicyFailure` values. To serve,
+`import HttpServerLeanin`: call
 `HttpServerLeanin.serve`, `serveUpgrade`, `serveDispatched` or `serveDispatchedWithReport` with
 the executor, your own handler context, the carrier count and the address (plus a
 `DispatchSelection` and optional `DispatchOptions` for the dispatched routes),
@@ -479,7 +481,10 @@ suite trace contracts, the package seam contracts, and the `websocket-leanin` ch
 
 The root package has no dependencies. The client adapters pin the shared TLS session `sc_tls` at
 `v0.7.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin` and
-`http-server-leanin` pin LeanIn at `v0.23.0` (`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`). No tracked source imports a
+`http-server-leanin` pin LeanIn at `v0.25.0` (`b79cb0d482c651a50b30d4999c8f9fa90b429cb0`). The
+server package's `http-server-leanin-h1-fastpath-adoption-contract` pins the public
+`Pinned.start`/`startOn`/`PinnedEntry` entry, the worker/owner-lane observations and the qualifying
+`serveShared` direct-op counts. No tracked source imports a
 `LeanIn.Net.WebSocket` module; the WebSocket clients and handshake encode through the core
 `Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP carrier,
 runtime, and the server package's compatibility routes, whose package-local driver runs on those
