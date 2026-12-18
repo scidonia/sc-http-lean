@@ -16,14 +16,18 @@
   The lane loop runs inside `connectPinned`'s body, homed on the lane that issued the connect:
   worker 0 for a session opened by the carrier loop's owning thread, or the issuing task's own
   normalized worker index for a session opened from a driven lane. The root task is pushed onto
-  that lane's pinned queue, and every wake the session raises — mailbox offers and latch
-  settlements — pushes to that same lane rather than to worker 0 unconditionally. When it has no
-  buffered complete frame and no queued command it parks on a `LeanIn.Runtime.select` over the
-  connection read cell and the mailbox wake cell, awaited through the connection route's
-  machine-await (`PinnedConn.route`), which delivers the resumed lane step on that lane and
-  registers the parked await under the connection's owner stop, so a stop while parked aborts the
-  await once with the route's closed settlement error and a late cell completion runs no lane
-  continuation:
+  that lane's pinned queue, and every wake the session raises pushes to that same lane rather
+  than to worker 0 unconditionally. Commands cross to the lane through a bounded
+  `LeanIn.Runtime.LaneHandoff.Mpsc` data ring (capacity 64) carrying every open, streamed-body
+  and signal command in one FIFO; its control ring is unused. The connection attaches a
+  wake registration with `PinnedConn.attachWake` on the connection's owner lane and gives the
+  queue that registration's strict target with `Mpsc.attachOwner`. The lane takes queued commands
+  with `Mpsc.takeDataBatch` and accounts each processed batch with `Mpsc.settleInFlight`. When it
+  has no buffered complete frame and no queued command it parks on a `LeanIn.Runtime.select` over
+  the connection read cell and a wake cell, awaited through the connection route's machine-await
+  (`PinnedConn.route`), which delivers the resumed lane step on that lane and registers the parked
+  await under the connection's owner stop, so a stop while parked aborts the await once with the
+  route's closed settlement error and a late cell completion runs no lane continuation:
 
   * the read arm admits at most one controlled `PinnedConn.recvWith?` at a time under the
     caller's `Controls` (`clock`, `stop` and read deadline), run by a spawned pinned child that
@@ -32,9 +36,11 @@
     retains the outstanding read's cell and selects on that same cell until the read resolves; no
     second read is admitted while one is outstanding, so a parked losing read is never reticketed
     and no bytes are dropped;
-  * the wake arm observes the mailbox's current wake cell, which a cross-thread `openStream`
-    resolves after enqueuing its command. A wake cell is replaced only after the lane drains the
-    commands it signals, so a parked wake arm cannot consume a command meant for the lane.
+  * the wake arm observes a wake `Join` cell resolved by a bridge that awaits `Mpsc.awaitOwner`
+    on the owner lane. The bridge is started only when the current wake cell is unresolved and no
+    bridge is active, and the lane replaces the cell with a fresh one only after the wake arm
+    observes it and drains queued commands before parking again, so an offered or closed command
+    wakes the lane without lost or prematurely consumed wake.
 
   `Session.openStream` is callable from any thread. It validates and HPACK-encodes the request
   (`withoutIndexing`, so no connection-wide dynamic-table state is touched before the lane), adds
@@ -237,6 +243,7 @@ import Http.Value
 import LeanIn.Async
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Io
+import LeanIn.Runtime.LaneHandoff.Mpsc
 import LeanIn.Runtime.Net
 import LeanIn.Runtime.Time
 import LeanIn.Sched.Executor
@@ -586,104 +593,198 @@ private inductive OfferResult where
   | full
   | closed
 
-private structure MailboxState where
-  front : List Command := []
-  back : List Command := []
-  count : Nat := 0
-  closed : Bool := false
-  wake : LeanIn.Task.Join Unit
+/-- One dedicated worker thread's local async driver: the queued continuation steps and the
+condition variable its thread parks on while no step is queued. -/
+private structure LocalDriver where
+  pending : Std.Mutex (List LeanIn.Task.Item)
+  ready : Std.Condvar
+  cancel : LeanIn.Task.Cancel
+  push : LeanIn.Task.Item → BaseIO Unit
 
-private structure CommandMailbox where
-  state : Std.Mutex MailboxState
-  /-- Signalled when a drain makes room or the mailbox closes, so an off-lane body worker
-  waiting to offer its one piece resumes without spinning. -/
-  space : Std.Condvar
+namespace LocalDriver
 
+private def new : IO LocalDriver := do
+  let pending ← Std.Mutex.new ([] : List LeanIn.Task.Item)
+  let ready ← Std.Condvar.new
+  let cancel ← LeanIn.Task.Cancel.new
+  let push : LeanIn.Task.Item → BaseIO Unit := fun item => do
+    pending.atomically do
+      modify fun items => items ++ [item]
+    ready.notifyAll
+  pure { pending := pending, ready := ready, cancel := cancel, push := push }
+
+private partial def loop {α : Type} (driver : LocalDriver)
+    (result : LeanIn.Task.Join α) : IO α := do
+  match ← LeanIn.Task.Join.value? result with
+  | some value => pure value
+  | none =>
+      let item ← driver.pending.atomicallyOnce driver.ready
+        (pred := do return !(← get).isEmpty)
+        (k := do
+          let items ← get
+          match items with
+          | item :: rest =>
+              set rest
+              return item
+          | [] =>
+              throw (IO.userError
+                "TransportLeanin.H2.Outbound: local async driver woke with no queued step"))
+      item.fire
+      loop driver result
+
+/-- Run one `Task.Async` computation on this driver's thread until it completes, executing its
+queued continuation items there and parking the thread while none is queued. -/
+private def run {α : Type} (driver : LocalDriver) (op : LeanIn.Task.Async α) : IO α := do
+  let result ← (LeanIn.Task.Join.new : IO (LeanIn.Task.Join α))
+  let ctx := LeanIn.Task.Ctx.unbound driver.cancel driver.push
+  op.step (fun value _ => do
+    let _ ← LeanIn.Task.Join.resolveFirst? result driver.push value
+    pure ()) ctx
+  loop driver result
+
+end LocalDriver
+
+/-- The data ring carries every command in one FIFO at the dispatcher's bounded capacity; the
+control ring exists only because the queue shape requires one and is unused. -/
 private def commandMailboxCapacity : Nat := 64
+private def commandMailboxControlCapacity : Nat := 1
+
+/-- The lane's bounded command mailbox over `LeanIn.Runtime.LaneHandoff.Mpsc`. Producers offer
+commands into the shared data ring; the connection owner lane drains them, and the attached
+pinned-connection wake route wakes that lane through the queue's durable arm/wake protocol. -/
+private structure CommandMailbox where
+  queue : LeanIn.Runtime.LaneHandoff.Mpsc
 
 namespace CommandMailbox
 
 private def new : IO CommandMailbox := do
-  let wake ← LeanIn.Task.Join.new
-  let state ← Std.Mutex.new ({ wake := wake } : MailboxState)
-  let space ← Std.Condvar.new
-  pure { state, space }
+  let queue ← LeanIn.Runtime.LaneHandoff.Mpsc.new
+    commandMailboxCapacity commandMailboxControlCapacity
+  pure { queue := queue }
 
-/-- Offer one command without blocking. A full or closed mailbox refuses the command. -/
-private def offer (mailbox : CommandMailbox) (command : Command)
-    (push : LeanIn.Task.Item → BaseIO Unit) : IO OfferResult := do
-  let result : Except OfferResult (LeanIn.Task.Join Unit) ←
-    mailbox.state.atomically do
-      let st ← get
-      if st.closed then
-        pure (.error .closed)
-      else if st.count >= commandMailboxCapacity then
-        pure (.error .full)
-      else
-        set { st with back := command :: st.back, count := st.count + 1 }
-        pure (.ok st.wake)
-  match result with
-  | .error outcome => pure outcome
-  | .ok wake =>
-      let _ ← LeanIn.Task.Join.resolveFirst? wake push ()
-      pure .sent
+/-- Offer one command without blocking: `.accepted` maps to `.sent`, and `.full` or `.closed`
+to the existing refusal outcomes. An owed owner wake is pushed by the queue through its attached
+strict wake target. -/
+private def offer (mailbox : CommandMailbox) (command : Command) : IO OfferResult := do
+  match ← LeanIn.Runtime.LaneHandoff.Mpsc.tryOffer mailbox.queue command with
+  | .accepted => pure .sent
+  | .full => pure .full
+  | .closed => pure .closed
 
-/-- Take every queued command in FIFO order and report whether the mailbox is closed. The wake
-cell is replaced only when commands were taken, so a parked wake arm stays on the cell a later
-offer resolves. -/
-private def drain (mailbox : CommandMailbox) : IO (List Command × Bool) := do
-  let (result, took) ← mailbox.state.atomically do
-    let st ← get
-    if st.count == 0 then
-      pure (([], st.closed), false)
-    else
-      let commands := st.front ++ st.back.reverse
-      let fresh ← LeanIn.Task.Join.new
-      set ({ front := [], back := [], count := 0, closed := st.closed, wake := fresh } :
-        MailboxState)
-      pure ((commands, st.closed), true)
-  if took then
-    mailbox.space.notifyAll
-  pure result
+/-- Take every queued command in FIFO order and report whether the mailbox is closed. -/
+private def takeBatch (mailbox : CommandMailbox) : IO (List Command × Bool) := do
+  match ← LeanIn.Runtime.LaneHandoff.Mpsc.takeDataBatch (α := Command) mailbox.queue
+      commandMailboxCapacity with
+  | .batch commands => pure (commands, false)
+  | .empty => pure ([], false)
+  | .closed => pure ([], true)
 
-/-- The wake cell the lane's wake arm awaits. -/
-private def currentWake (mailbox : CommandMailbox) : IO (LeanIn.Task.Join Unit) :=
-  mailbox.state.atomically do pure (← get).wake
+/-- Account one processed command batch against the queue's in-flight count. -/
+private def settle (mailbox : CommandMailbox) (count : Nat) : IO Unit := do
+  let _ ← LeanIn.Runtime.LaneHandoff.Mpsc.settleInFlight mailbox.queue count
+  pure ()
 
-/-- Close the mailbox and wake the parked wake arm. Idempotent. -/
-private def close (mailbox : CommandMailbox)
-    (push : LeanIn.Task.Item → BaseIO Unit) : IO Unit := do
-  let wake? ← mailbox.state.atomically do
-    let st ← get
-    if st.closed then
-      pure none
-    else
-      set { st with closed := true }
-      pure (some st.wake)
-  mailbox.space.notifyAll
-  match wake? with
-  | none => pure ()
-  | some wake =>
-      let _ ← LeanIn.Task.Join.resolveFirst? wake push ()
-      pure ()
+/-- Close the mailbox idempotently: destroy the queue so later offers are refused closed,
+accepted-but-unprocessed commands are released, the lane wakes, and a body worker parked in the
+blocking offer settles closed. -/
+private def close (mailbox : CommandMailbox) : IO Unit :=
+  LeanIn.Runtime.LaneHandoff.Mpsc.destroy mailbox.queue
 
 /-- Offer one command, waiting for room when the mailbox is full. Used only by an off-lane body
 worker, whose offer may wait on a bounded mailbox; `openStream` keeps the non-blocking `offer`
-and its `.full` refusal. Returns `false` when the mailbox is closed. -/
-private partial def offerWaiting (mailbox : CommandMailbox) (command : Command)
-    (push : LeanIn.Task.Item → BaseIO Unit) : IO Bool := do
-  match ← offer mailbox command push with
-  | .sent => pure true
+and its `.full` refusal. The blocking offer runs `Mpsc.offer` on the worker thread's local async
+driver so the worker thread parks and no carrier blocks. Returns `false` when the mailbox is
+closed. -/
+private partial def offerWaiting (driver : LocalDriver) (mailbox : CommandMailbox)
+    (command : Command) : IO Bool := do
+  match ← driver.run (LeanIn.Runtime.LaneHandoff.Mpsc.offer mailbox.queue command) with
+  | .accepted => pure true
   | .closed => pure false
-  | .full =>
-      mailbox.state.atomicallyOnce mailbox.space
-        (pred := do
-          let st ← get
-          return st.closed || st.count < commandMailboxCapacity)
-        (k := pure ())
-      offerWaiting mailbox command push
+  | .full => offerWaiting driver mailbox command
 
 end CommandMailbox
+
+/-! ## Lane wake bridge -/
+
+/-- The lane's wake cell and the one owner-wake await that can resolve it. The lane selects over
+`cell`; when the cell is unresolved and no await is active, one `Mpsc.awaitOwner` await runs on
+the owner lane and resolves the cell through the lane push. The lane replaces the cell only after
+its wake arm observes the resolved cell and drains queued commands before parking again, so a
+wake is never lost or consumed ahead of a drain. -/
+private structure WakeState where
+  cell : LeanIn.Task.Join Unit
+  active : Bool := false
+  token : Option LeanIn.Task.Cancel := none
+
+private structure WakeBridge where
+  state : Std.Mutex WakeState
+
+namespace WakeBridge
+
+private def new : IO WakeBridge := do
+  let cell ← LeanIn.Task.Join.new
+  let state ← Std.Mutex.new ({ cell := cell } : WakeState)
+  pure { state := state }
+
+/-- The wake cell the lane's select waits on. -/
+private def cell (bridge : WakeBridge) : IO (LeanIn.Task.Join Unit) :=
+  bridge.state.atomically do pure (← get).cell
+
+/-- Claim the right to start one owner-wake await for the current cell when no await is active
+and the cell is unresolved, returning that cell and a fresh cancellation token. -/
+private def begin (bridge : WakeBridge) :
+    IO (Option (LeanIn.Task.Join Unit × LeanIn.Task.Cancel)) := do
+  let (active, currentCell) ← bridge.state.atomically do
+    let st ← get
+    pure (st.active, st.cell)
+  if active then
+    pure none
+  else
+    match ← LeanIn.Task.Join.value? currentCell with
+    | some _ => pure none
+    | none =>
+        let token ← LeanIn.Task.Cancel.new
+        let claimed ← bridge.state.atomically do
+          let st ← get
+          if st.active then pure false
+          else
+            set { st with active := true, token := some token }
+            pure true
+        if claimed then pure (some (currentCell, token)) else pure none
+
+/-- Record that the await carrying `token` finished after it resolved its cell. -/
+private def finish (bridge : WakeBridge) (token : LeanIn.Task.Cancel) : IO Unit :=
+  bridge.state.atomically do
+    let st ← get
+    match st.token with
+    | some current =>
+        if LeanIn.Task.Cancel.id current == LeanIn.Task.Cancel.id token then
+          set { st with active := false, token := none }
+    | none => pure ()
+
+/-- Replace the observed wake cell with a fresh one for the next park, retiring any token still
+attached to the old cell. -/
+private def reset (bridge : WakeBridge) : IO Unit := do
+  let fresh ← LeanIn.Task.Join.new
+  let token? ← bridge.state.atomically do
+    let st ← get
+    set { st with cell := fresh, active := false, token := none }
+    pure st.token
+  match token? with
+  | some token => BaseIO.toIO token.set
+  | none => pure ()
+
+/-- Retire the bridge when the lane ends: cancel a parked await and leave no live token. -/
+private def close (bridge : WakeBridge) : IO Unit := do
+  let token? ← bridge.state.atomically do
+    let st ← get
+    set { st with active := false, token := none }
+    pure st.token
+  match token? with
+  | some token => BaseIO.toIO token.set
+  | none => pure ()
+
+end WakeBridge
 
 /-! ## Body pull gate -/
 
@@ -882,11 +983,13 @@ end DuplexQueue
 owner-await driver and a condvar for a waiting non-owner thread. -/
 private abbrev StreamLatch := Latch Completion
 
-/-- The shared session resources: the bounded command mailbox, the live stream latches keyed by
-handle id, the body gates of streamed-body streams keyed by handle id, the final raw completions
-and typed loss of a failing connection episode, and the session's lane push and await token. -/
+/-- The shared session resources: the bounded command mailbox, the lane wake bridge, the live
+stream latches keyed by handle id, the body gates of streamed-body streams keyed by handle id, the
+final raw completions and typed loss of a failing connection episode, and the session's lane push
+and await token. -/
 private structure Core where
   mailbox : CommandMailbox
+  wake : WakeBridge
   live : Std.Mutex (List (Nat × StreamLatch))
   gates : Std.Mutex (List (Nat × BodyGate))
   duplexes : Std.Mutex (List (Nat × DuplexQueue))
@@ -1251,14 +1354,14 @@ private def handshake (pc : LeanIn.Runtime.PinnedConn) (core : Core) :
   | .error error => pure (.error error)
   | .ok () => readServerSettings pc core ByteArray.empty
 
-/-- One parked lane step's outcome: the read cell settled with its read outcome, or the mailbox
-wake cell signalled. -/
+/-- One parked lane step's outcome: the read cell settled with its read outcome, or the wake
+bridge's cell signalled. -/
 private inductive ParkOutcome where
   | read (outcome : Except LeanIn.Net.Error (Option (Option ByteArray)))
   | wake
 
 /-- The pinned-body machine for one lane park: awaits `Runtime.select` over the outstanding read
-cell and the mailbox wake cell through the route's owner-lane machine-await, so the resumed lane
+cell and the wake bridge's cell through the route's owner-lane machine-await, so the resumed lane
 step is delivered on the owner lane and a stop while parked aborts the await once with the route's
 closed error. -/
 private async def parkMachine (pc : LeanIn.Runtime.PinnedConn)
@@ -1280,18 +1383,41 @@ continuation after the abort. -/
 private def parkStep (pc : LeanIn.Runtime.PinnedConn)
     (push : LeanIn.Task.Item → BaseIO Unit)
     (readCell : LeanIn.Task.Join (Except LeanIn.Net.Error (Option (Option ByteArray))))
-    (wakeCell : LeanIn.Task.Join Unit) :
+    (wakeCell : LeanIn.Task.Join Unit)
+    (queue : LeanIn.Runtime.LaneHandoff.Mpsc)
+    (wake : WakeBridge) :
     LeanIn.Runtime.Pinned (Except IO.Error ParkOutcome) := do
   let route := LeanIn.Runtime.PinnedConn.route pc
   let body : LeanIn.Runtime.PinnedConn → LeanIn.Task.EAsync IO.Error ParkOutcome :=
     fun pc' =>
       ⟨fun k ctx => do
-        parkMachine.runWithAbort pc' push readCell wakeCell
-          ({ done := fun outcome => k (.ok outcome) ctx
-             fail := fun error => k (.error error) ctx } :
-            LeanIn.Async.CompletionOf IO.Error ParkOutcome)
-          (fun _ => pure ())
-      ⟩
+        let bridgeError : Option IO.Error ←
+          match ← wake.begin with
+          | none => pure none
+          | some (cell, token) =>
+              let bridgeCtx := (LeanIn.Runtime.PinnedConn.route pc').opCtx token push
+              let bridge : LeanIn.Task.Async Unit :=
+                ⟨fun resume ctx' =>
+                  (LeanIn.Runtime.LaneHandoff.Mpsc.awaitOwner queue).step
+                    (fun _ _ => do
+                      let _ ← LeanIn.Task.Join.resolveFirst? cell push ()
+                      wake.finish token
+                      resume () ctx')
+                    ctx'⟩
+              try
+                bridge.step (fun _ _ => pure ()) bridgeCtx
+                pure none
+              catch error =>
+                wake.finish token
+                pure (some error)
+        match bridgeError with
+        | some error => k (.error error) ctx
+        | none =>
+            parkMachine.runWithAbort pc' push readCell wakeCell
+              ({ done := fun outcome => k (.ok outcome) ctx
+                 fail := fun error => k (.error error) ctx } :
+                LeanIn.Async.CompletionOf IO.Error ParkOutcome)
+              (fun _ => pure ())⟩
   route.run body
 
 /-- The outstanding read's producer: one controlled receive whose outcome is resolved into the
@@ -1535,37 +1661,37 @@ private partial def processCommands (pc : LeanIn.Runtime.PinnedConn) (core : Cor
 
 /-- Offer one body worker command to the bounded mailbox, waiting for room when it is full. A
 finished gate or a closed mailbox stops the worker without an offer. -/
-private partial def offerBodyCommand (core : Core) (gate : BodyGate) (command : Command) :
-    IO Bool := do
+private partial def offerBodyCommand (core : Core) (gate : BodyGate) (driver : LocalDriver)
+    (command : Command) : IO Bool := do
   if ← gate.isFinished then
     pure false
   else
-    core.mailbox.offerWaiting command core.push
+    core.mailbox.offerWaiting driver command
 
 /-- Pull pieces from the caller's body source, one at a time, feeding the lane through the
 mailbox. A piece is pulled only after the gate admits the stream and every previously offered
 octet has been written by the lane; after offering a piece the worker records its octets and
 waits for those octets to leave the wire before pulling again. Octets between pieces stay in the
 caller's source. -/
-private partial def pullBody (core : Core) (gate : BodyGate) (handleId : Nat)
-    (reader : Http.BodyReader) : IO Unit := do
+private partial def pullBody (core : Core) (gate : BodyGate) (driver : LocalDriver)
+    (handleId : Nat) (reader : Http.BodyReader) : IO Unit := do
   if ← gate.waitReady then
     let observation ← reader.next
     match observation with
     | .piece bytes =>
         if bytes.isEmpty then
-          pullBody core gate handleId reader
+          pullBody core gate driver handleId reader
         else
-          if ← offerBodyCommand core gate (.bodyChunk handleId bytes) then
+          if ← offerBodyCommand core gate driver (.bodyChunk handleId bytes) then
             gate.noteOffered bytes.size
-            pullBody core gate handleId reader
+            pullBody core gate driver handleId reader
           else
             pure ()
     | .end =>
-        let _ ← offerBodyCommand core gate (.bodyEnd handleId)
+        let _ ← offerBodyCommand core gate driver (.bodyEnd handleId)
         pure ()
     | .error detail =>
-        let _ ← offerBodyCommand core gate
+        let _ ← offerBodyCommand core gate driver
           (.bodyFailed handleId s!"the request body source failed: {detail}")
         pure ()
 
@@ -1574,12 +1700,13 @@ the lane admits the stream, pulls pieces under the gate's credit rule, and repor
 pull failure through the lane's `bodyFailed` event. It never runs on the connection lane. -/
 private def bodyWorker (core : Core) (gate : BodyGate) (handleId : Nat)
     (source : Http.BodySource) : IO Unit := do
+  let driver ← LocalDriver.new
   try
     if ← gate.waitReady then
       let reader ← source.openReader
-      pullBody core gate handleId reader
+      pullBody core gate driver handleId reader
   catch error =>
-    let _ ← offerBodyCommand core gate
+    let _ ← offerBodyCommand core gate driver
       (.bodyFailed handleId s!"the request body source failed: {toString error}")
     pure ()
 
@@ -1604,13 +1731,15 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
       Option (LeanIn.Task.Join (Except LeanIn.Net.Error (Option (Option ByteArray)))))
     (active : List (UInt32 × Nat)) :
     LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
-  let (commands, mailboxClosed) ← ownerIO pc core.mailbox.drain
+  let (commands, mailboxClosed) ← ownerIO pc core.mailbox.takeBatch
   if mailboxClosed then
     -- The teardown step fails every live stream and closes the episode after the body returns;
     -- the lane itself wakes no awaiter before its teardown has run.
     pure (.ok ())
   else
-    match ← processCommands pc core state active [] commands with
+    let processed ← processCommands pc core state active [] commands
+    let _ ← ownerIO pc (core.mailbox.settle commands.length)
+    match processed with
     | .error (error, errorState, errorActive, errorPending) =>
         let final := failAllCompletions errorActive errorPending errorState error
         let _ ← ownerIO pc do
@@ -1632,7 +1761,7 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
               core.deliverPieces pieces
               if !pending'.isEmpty then core.deliverCompletions pending'
               core.admitGatesFor state' active'
-            let wakeCell ← ownerIO pc core.mailbox.currentWake
+            let wakeCell ← ownerIO pc core.wake.cell
             let readCell ←
               match outstandingRead? with
               | some readCell => pure readCell
@@ -1643,7 +1772,7 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
                         (Except LeanIn.Net.Error (Option (Option ByteArray)))))
                   let _ ← LeanIn.Runtime.Pinned.spawn (readChild pc readCell core)
                   pure readCell
-            match ← parkStep pc core.push readCell wakeCell with
+            match ← parkStep pc core.push readCell wakeCell core.mailbox.queue core.wake with
             | .error routeError =>
                 pure (.error routeError)
             | .ok (ParkOutcome.read readOutcome) =>
@@ -1668,12 +1797,11 @@ private partial def laneLoop (pc : LeanIn.Runtime.PinnedConn) (core : Core)
                           s!"reading from the HTTP/2 connection failed: {netMessage other}"
                     connectionLostEnd pc core detail (connectionLostLoss detail)
             | .ok ParkOutcome.wake =>
+                let _ ← ownerIO pc core.wake.reset
                 laneLoop pc core state' buffer' (some readCell) active'
 
-/-- The connection body: handshake, publish readiness, then run the lane loop for the
-connection's lifetime. A connection loss is returned as a body error so `connectPinned` reports
-its `.lost` arm; a session close returns normally. -/
-private def sessionBody (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+/-- Handshake, publish readiness, then run the lane loop for the connection's lifetime. -/
+private def runSession (pc : LeanIn.Runtime.PinnedConn) (core : Core)
     (setup : Latch (Except Error Unit)) :
     LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
   match ← handshake pc core with
@@ -1687,6 +1815,55 @@ private def sessionBody (pc : LeanIn.Runtime.PinnedConn) (core : Core)
       let _ ← ownerIO pc (setup.publish (.ok ()))
       let initial := Http.H2.Multiplexer.initialState server
       laneLoop pc core initial rest none []
+
+/-- The connection body: attach the owner-lane wake registration and mailbox wake route,
+handshake, publish readiness, then run the lane loop for the connection's lifetime, retiring the
+wake bridge and registration when the loop returns. A connection loss is returned as a body error
+so `connectPinned` reports its `.lost` arm; a session close returns normally. -/
+private def sessionBody (pc : LeanIn.Runtime.PinnedConn) (core : Core)
+    (setup : Latch (Except Error Unit)) :
+    LeanIn.Runtime.Pinned (Except IO.Error Unit) := do
+  match ← LeanIn.Runtime.PinnedConn.attachWake pc with
+  | .refused reason =>
+      let detail :=
+        s!"the outbound HTTP/2 dispatcher could not attach the connection owner-lane wake route: {reprStr reason}"
+      let failure := Error.connectFailed detail
+      let _ ← ownerIO pc do
+        core.recordLoss
+          { streamFailure := .connectionLost detail, error := failure }
+        setup.publish (.error failure)
+      pure (.error (.userError (Error.toString failure)))
+  | .attached registration =>
+      let attachment : Except IO.Error Unit ← ownerIO pc do
+        try
+          LeanIn.Runtime.LaneHandoff.Mpsc.attachOwner core.mailbox.queue
+            (LeanIn.Runtime.WakeRegistration.target registration)
+          pure (.ok ())
+        catch error => pure (.error error)
+      match attachment with
+      | .error error =>
+          let detail :=
+            s!"the outbound HTTP/2 dispatcher could not attach the connection owner-lane wake route: {causeText error}"
+          let failure := Error.connectFailed detail
+          let _ ← ownerIO pc do
+            LeanIn.Runtime.WakeRegistration.close registration
+            core.recordLoss
+              { streamFailure := .connectionLost detail, error := failure }
+            setup.publish (.error failure)
+          pure (.error (.userError (Error.toString failure)))
+      | .ok () =>
+          let outcome ←
+            try
+              runSession pc core setup
+            catch error =>
+              let _ ← ownerIO pc do
+                core.wake.close
+                LeanIn.Runtime.WakeRegistration.close registration
+              throw error
+          let _ ← ownerIO pc do
+            core.wake.close
+            LeanIn.Runtime.WakeRegistration.close registration
+          pure outcome
 
 /-! ## Typed public handles -/
 
@@ -1752,7 +1929,7 @@ mailbox returns the route's typed refusal, mirroring `openStream`. -/
 private def offerSignal (handle : StreamHandle) (command : Command) :
     IO (Except StreamFailure Unit) := do
   let impl := toImpl handle
-  match ← impl.core.mailbox.offer command impl.core.push with
+  match ← impl.core.mailbox.offer command with
   | .sent =>
       impl.core.finishGate impl.handleId
       pure (.ok ())
@@ -1940,7 +2117,7 @@ def complete (handle : SubscriptionHandle) : IO (Except StreamFailure Unit) := d
   match ← impl.core.findGate? impl.handleId with
   | none => pure (.ok ())
   | some _ =>
-      match ← impl.core.mailbox.offer (.bodyEnd impl.handleId) impl.core.push with
+      match ← impl.core.mailbox.offer (.bodyEnd impl.handleId) with
       | .sent =>
           impl.core.finishGate impl.handleId
           pure (.ok ())
@@ -2077,7 +2254,7 @@ private def openStreamInternal (session : Session) (request : Request) (duplex :
               let gate ← BodyGate.new
               impl.core.addGate handleId gate
               match ← impl.mailbox.offer
-                  (.open handleId block endStream body declared) impl.push with
+                  (.open handleId block endStream body declared) with
               | .sent =>
                   let _ ← IO.asTask (bodyWorker impl.core gate handleId source)
                     _root_.Task.Priority.dedicated
@@ -2092,7 +2269,7 @@ private def openStreamInternal (session : Session) (request : Request) (duplex :
                     "the outbound HTTP/2 session is closed"))
           | none =>
               match ← impl.mailbox.offer
-                  (.open handleId block endStream body declared) impl.push with
+                  (.open handleId block endStream body declared) with
               | .sent =>
                   pure (.ok (StreamHandle.ofImpl handleImpl, queue?))
               | .full =>
@@ -2262,6 +2439,7 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
             | .ok placement => pure placement
             | .error detail => return .error (.connectFailed detail)
           let mailbox ← CommandMailbox.new
+          let wake ← WakeBridge.new
           let live ← Std.Mutex.new ([] : List (Nat × StreamLatch))
           let gates ← Std.Mutex.new ([] : List (Nat × BodyGate))
           let duplexes ← Std.Mutex.new ([] : List (Nat × DuplexQueue))
@@ -2273,7 +2451,7 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
           let finalPending ← Std.Mutex.new ([] : List (Nat × Completion))
           let loss ← Std.Mutex.new (none : Option Loss)
           let core : Core :=
-            { mailbox := mailbox, live := live, gates := gates, duplexes := duplexes,
+            { mailbox := mailbox, wake := wake, live := live, gates := gates, duplexes := duplexes,
               pendingPieces := pendingPieces, nextId := nextId, push := push,
               cancelToken := cancelToken, finalPending := finalPending, loss := loss,
               clock := ctrl.clock, stop := ctrl.stop, readDeadline := ctrl.readDeadline,
@@ -2290,13 +2468,13 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
             program.step (fun outcome ctx' => do
               match outcome with
               | .ok (.done ()) =>
-                  CommandMailbox.close mailbox push
+                  CommandMailbox.close mailbox
                   core.failLive
                     (.connectionLost
                       "the outbound HTTP/2 session was closed before the stream completed")
                   exit.publish (.ok ())
               | .ok (.lost cause) =>
-                  CommandMailbox.close mailbox push
+                  CommandMailbox.close mailbox
                   let loss ←
                     match ← core.takeLoss with
                     | some loss => pure loss
@@ -2309,7 +2487,7 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
               | .error failure =>
                   let failureError := connectFailureError failure
                   let detail := Error.toString failureError
-                  CommandMailbox.close mailbox push
+                  CommandMailbox.close mailbox
                   let final ← core.takeFinalPending
                   core.deliverCompletions final
                   core.failLive (.connectionLost detail)
@@ -2375,7 +2553,7 @@ def connect {cap : Nat} (config : Config) (executor : LeanIn.Runtime.Executor ca
                 | .owner =>
                     let note ←
                       try do
-                        CommandMailbox.close mailbox push
+                        CommandMailbox.close mailbox
                         let outcome ←
                           if ← isOwner then
                             LeanIn.Runtime.runOn lp executor (Latch.awaitAsync exit)
