@@ -1402,11 +1402,15 @@ and outbound mailbox revert (LeanIn v0.22.1)**.
   nix develop "path:$PWD" -c bash bench/contracts/dispatcher-shape.sh
   ```
 - WebSocket shape: asserts the WebSocket bench driver builds and runs `bench-serving --mode ws-serve` and the raw TCP octet echo ceiling peer (`bench/scripts/ws-ceiling-peer.c`), prints
-  the keyed `wsbench-meta` lines with required keys once, one `wsbench validation <arm>=ok` line
-  per declared arm, and the measured upgrade, echo, socket, and ceiling lines in declared arm
-  order across rounds with their `peer` bindings, while asserting output shape only and never
-  asserting measured values; covers `bench-websocket`,
-  `bench/scripts/run-websocket-bench.sh`, and the `ws-serve` mode:
+  the keyed `wsbench-meta` lines with required keys once (including `connections`, `in_flight`,
+  `workers`, and `concurrent_construction`), one `wsbench validation <arm>=ok` line per declared
+  arm, and the measured upgrade, echo, concurrent, socket, and ceiling lines in declared arm
+  order across rounds with their `peer` bindings (including the `wsbench concurrent` lines with
+  their `size`, `connections`, `in_flight`, `messages`, and `peer` bindings), while asserting output shape only and never
+  asserting measured values; covers 32 declared arms (22 existing plus 10 concurrent), the wrapper and driver options
+  `--connections`, `--in-flight`, and `--workers` (each defaulting to `4`), both pinned and ordinary connection tasks
+  bound to their starting carrier lane, `bench-websocket`, `bench/scripts/run-websocket-bench.sh`, and the `ws-serve`
+  mode:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh
   ```

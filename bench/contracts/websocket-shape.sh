@@ -2,24 +2,29 @@
 # Contract: the WebSocket bench driver runs a small two-round measurement
 # against a loopback `bench-serving --mode ws-serve` peer and a raw TCP octet
 # echo peer, and emits keyed `wsbench-meta`, `wsbench validation`, and
-# measured `wsbench upgrade|echo|socket|ceiling` lines in declared order.
+# measured `wsbench upgrade|echo|concurrent|socket|ceiling` lines in declared
+# order.
 #
 # Actor: a caller running bench/contracts/websocket-shape.sh from the
 # repository root through the dev shell; the contract invokes
 # bench/scripts/run-websocket-bench.sh with --rounds 2 --messages 10
-# --upgrades 3 --warmup 2 --out <tmp>, and the driver starts the real ws-serve
-# and ceiling peers on loopback.
+# --upgrades 3 --warmup 2 --out <tmp> (no new option flags, so the driver's
+# default connections=4, in_flight=4, workers=4 are pinned), and the driver
+# starts the real ws-serve and ceiling peers on loopback.
 # Boundary: the driver's exit status within a bounded wait, its stdout, and
 # the --out copy at <out_dir>/websocket.log; nothing inside the server routes,
 # the runtime, the codec, the client library, or the harness is reached.
 # Outcome: the contract exits 0 iff its parser self-controls pass before any
-# executable output is inspected, the driver exits 0 within 600s, the 19
+# executable output is inspected, the driver exits 0 within 600s, the 23
 # required meta keys appear exactly once with non-empty values plus the exact
-# fixed descriptors and caveat wording, the 22 validation lines appear in
-# declared arm order before every measured line, the 44 measured lines appear
-# in exact round and declared arm order with exact key tuples and peer/input
-# bindings, the wsbench lines of stdout and the --out log are byte-identical,
-# and the vocabulary guard finds no restricted wording in the captured output.
+# fixed descriptors (including connections=4, in_flight=4, workers=4, and the
+# concurrent_construction descriptor) and caveat wording, the 32 validation
+# lines appear in declared arm order before every measured line, the 64
+# measured lines appear in exact round and declared arm order with exact key
+# tuples and peer/input bindings (concurrent lines bind size, connections=4,
+# in_flight=4, messages=40, peer=ws-serve), the wsbench lines of stdout and the
+# --out log are byte-identical, and the vocabulary guard finds no restricted
+# wording in the captured output.
 # Measured figures and host metadata values are deliberately never asserted.
 # Run from the repository root.
 set -u
@@ -28,19 +33,29 @@ rounds=2
 messages=10
 upgrades=3
 warmup=2
+connections=4
+in_flight=4
+workers=4
 sizes=(16 64 256 512 65536)
 arms=(
   upgrade-pinned upgrade-ordinary
   pinned-16 ordinary-16 pinned-64 ordinary-64 pinned-256 ordinary-256
   pinned-512 ordinary-512 pinned-65536 ordinary-65536
+  concurrent-pinned-16 concurrent-ordinary-16
+  concurrent-pinned-64 concurrent-ordinary-64
+  concurrent-pinned-256 concurrent-ordinary-256
+  concurrent-pinned-512 concurrent-ordinary-512
+  concurrent-pinned-65536 concurrent-ordinary-65536
   socket-16 socket-64 socket-256 socket-512 socket-65536
   ceiling-16 ceiling-64 ceiling-256 ceiling-512 ceiling-65536
 )
 meta_keys=(
   timestamp lean_version git_head uname nproc cpu_model governor
   peer ceiling_peer transport_modes sizes arms rounds messages upgrades
-  warmup socket_path ceiling_construction caveat
+  warmup connections in_flight workers concurrent_construction socket_path
+  ceiling_construction caveat
 )
+concurrent_construction='one shared executor with worker lanes; each concurrent arm pass opens fresh connections as concurrent connection tasks on that executor, with both pinned and ordinary connection tasks bound to the carrier lane where they start, discards per-connection warmup echoes, runs each connection'\''s message loop in batches of at most in_flight sends followed by receives with byte-for-byte echo validation, closes cleanly, and reports messages as the total connections x messages across all connections'
 
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/bench-websocket-shape.XXXXXX")" || {
   printf 'FAIL setup: could not create a temporary directory\n' >&2
@@ -68,7 +83,7 @@ check_meta() {
   local -A meta_seen=()
   # The patterns are fixed program constants, not expressions of this shell.
   # shellcheck disable=SC2016
-  local fixed_keys=(peer ceiling_peer transport_modes sizes arms rounds messages upgrades warmup socket_path ceiling_construction)
+  local fixed_keys=(peer ceiling_peer transport_modes sizes arms rounds messages upgrades warmup connections in_flight workers concurrent_construction socket_path ceiling_construction)
   # shellcheck disable=SC2016
   local fixed_lines=(
     "wsbench-meta peer=bench-serving --mode ws-serve"
@@ -80,6 +95,10 @@ check_meta() {
     "wsbench-meta messages=$messages"
     "wsbench-meta upgrades=$upgrades"
     "wsbench-meta warmup=$warmup"
+    "wsbench-meta connections=$connections"
+    "wsbench-meta in_flight=$in_flight"
+    "wsbench-meta workers=$workers"
+    "wsbench-meta concurrent_construction=$concurrent_construction"
     "wsbench-meta socket_path=WebSocketLeanin.Socket.connect + Socket.write + Socket.stream + LeanIn.Net.BufReader pinned"
     "wsbench-meta ceiling_construction=raw TCP octet echo peer on 127.0.0.1; masked client binary frame encoded with Http.WebSocket.encode, written, exact echoed count read, decoded with Http.WebSocket.decodeClient and payload validated; no HTTP upgrade and no WebSocket server route"
   )
@@ -119,8 +138,8 @@ check_meta() {
       ;;
     esac
   done <"$log"
-  if [ "$meta_total" -ne 19 ]; then
-    printf 'FAIL meta: %s %d wsbench-meta lines, expected exactly 19\n' \
+  if [ "$meta_total" -ne 23 ]; then
+    printf 'FAIL meta: %s %d wsbench-meta lines, expected exactly 23\n' \
       "$label" "$meta_total" >&2
     ok=0
   fi
@@ -179,15 +198,15 @@ check_validation() {
         ok=0
       fi
       ;;
-    "wsbench upgrade "* | "wsbench echo "* | "wsbench socket "* | "wsbench ceiling "*)
+    "wsbench upgrade "* | "wsbench echo "* | "wsbench concurrent "* | "wsbench socket "* | "wsbench ceiling "*)
       if [ "$first_measured_line" -eq 0 ]; then
         first_measured_line=$lineno
       fi
       ;;
     esac
   done <"$log"
-  if [ "$val_line_count" -ne 22 ]; then
-    printf 'FAIL validation: %s %d validation lines, expected exactly 22\n' \
+  if [ "$val_line_count" -ne 32 ]; then
+    printf 'FAIL validation: %s %d validation lines, expected exactly 32\n' \
       "$label" "$val_line_count" >&2
     ok=0
   fi
@@ -273,7 +292,7 @@ report_malformed_measured() {
     fi
   fi
   case "$kind" in
-  echo | socket) expected_peer=ws-serve ;;
+  echo | concurrent | socket) expected_peer=ws-serve ;;
   ceiling) expected_peer=raw-echo ;;
   esac
   if [ -n "$expected_peer" ]; then
@@ -301,18 +320,21 @@ check_measured() {
   local log="$1" label="$2"
   local line lineno=0 ok=1 measured_count=0
   local expected_total=$((rounds * ${#arms[@]}))
-  local per_upgrade=0 per_echo=0 per_socket=0 per_ceiling=0
-  local upgrade_count=0 echo_count=0 socket_count=0 ceiling_count=0
+  local per_upgrade=0 per_echo=0 per_concurrent=0 per_socket=0 per_ceiling=0
+  local upgrade_count=0 echo_count=0 concurrent_count=0 socket_count=0 ceiling_count=0
   local kind idx expected_round expected_arm expected_kind a pair
   local parsed_arm parsed_round parsed_size parsed_messages parsed_msgs_s
+  local parsed_connections parsed_in_flight
   local parsed_p50 parsed_p99 parsed_load_before parsed_load_after parsed_upgrades
-  local arm_size expected_size r_index=1
+  local arm_size expected_size expected_concurrent_messages r_index=1
   local -A pair_seen=()
   # The patterns are fixed program constants, not expressions of this shell.
   # shellcheck disable=SC2016
   local upgrade_re='^wsbench upgrade arm=(upgrade-pinned|upgrade-ordinary) round=([1-9][0-9]*) upgrades=([0-9]+) p50=([^ ]+) p99=([^ ]+) load_before=([^ ]+) load_after=([^ ]+)$'
   # shellcheck disable=SC2016
   local echo_re='^wsbench echo arm=((pinned|ordinary)-(16|64|256|512|65536)) round=([1-9][0-9]*) size=(16|64|256|512|65536) messages=([0-9]+) msgs_s=([0-9]+\.[0-9]{2}) p50=([^ ]+) p99=([^ ]+) load_before=([^ ]+) load_after=([^ ]+) peer=ws-serve$'
+  # shellcheck disable=SC2016
+  local concurrent_re='^wsbench concurrent arm=(concurrent-(pinned|ordinary)-(16|64|256|512|65536)) round=([1-9][0-9]*) size=(16|64|256|512|65536) connections=([0-9]+) in_flight=([0-9]+) messages=([0-9]+) msgs_s=([0-9]+\.[0-9]{2}) p50=([^ ]+) p99=([^ ]+) load_before=([^ ]+) load_after=([^ ]+) peer=ws-serve$'
   # shellcheck disable=SC2016
   local socket_re='^wsbench socket arm=(socket-(16|64|256|512|65536)) round=([1-9][0-9]*) size=(16|64|256|512|65536) messages=([0-9]+) msgs_s=([0-9]+\.[0-9]{2}) p50=([^ ]+) p99=([^ ]+) load_before=([^ ]+) load_after=([^ ]+) peer=ws-serve$'
   # shellcheck disable=SC2016
@@ -321,6 +343,7 @@ check_measured() {
     case "$a" in
     upgrade-*) per_upgrade=$((per_upgrade + 1)) ;;
     pinned-* | ordinary-*) per_echo=$((per_echo + 1)) ;;
+    concurrent-*) per_concurrent=$((per_concurrent + 1)) ;;
     socket-*) per_socket=$((per_socket + 1)) ;;
     ceiling-*) per_ceiling=$((per_ceiling + 1)) ;;
     esac
@@ -339,6 +362,7 @@ check_measured() {
     case "$line" in
     "wsbench upgrade "*) kind=upgrade ;;
     "wsbench echo "*) kind="echo" ;;
+    "wsbench concurrent "*) kind=concurrent ;;
     "wsbench socket "*) kind=socket ;;
     "wsbench ceiling "*) kind=ceiling ;;
     *)
@@ -353,6 +377,7 @@ check_measured() {
     case "$kind" in
     upgrade) upgrade_count=$((upgrade_count + 1)) ;;
     echo) echo_count=$((echo_count + 1)) ;;
+    concurrent) concurrent_count=$((concurrent_count + 1)) ;;
     socket) socket_count=$((socket_count + 1)) ;;
     ceiling) ceiling_count=$((ceiling_count + 1)) ;;
     esac
@@ -365,6 +390,7 @@ check_measured() {
       case "$expected_arm" in
       upgrade-*) expected_kind=upgrade ;;
       pinned-* | ordinary-*) expected_kind="echo" ;;
+      concurrent-*) expected_kind=concurrent ;;
       socket-*) expected_kind=socket ;;
       ceiling-*) expected_kind=ceiling ;;
       esac
@@ -381,6 +407,8 @@ check_measured() {
     parsed_arm=""
     parsed_round=""
     parsed_size=""
+    parsed_connections=""
+    parsed_in_flight=""
     parsed_messages=""
     parsed_msgs_s=""
     parsed_p50=""
@@ -414,6 +442,24 @@ check_measured() {
         parsed_p99="${BASH_REMATCH[9]}"
         parsed_load_before="${BASH_REMATCH[10]}"
         parsed_load_after="${BASH_REMATCH[11]}"
+      else
+        report_malformed_measured "$label" "$kind" "$line" "$lineno"
+        ok=0
+      fi
+      ;;
+    concurrent)
+      if [[ $line =~ $concurrent_re ]]; then
+        parsed_arm="${BASH_REMATCH[1]}"
+        parsed_round="${BASH_REMATCH[4]}"
+        parsed_size="${BASH_REMATCH[5]}"
+        parsed_connections="${BASH_REMATCH[6]}"
+        parsed_in_flight="${BASH_REMATCH[7]}"
+        parsed_messages="${BASH_REMATCH[8]}"
+        parsed_msgs_s="${BASH_REMATCH[9]}"
+        parsed_p50="${BASH_REMATCH[10]}"
+        parsed_p99="${BASH_REMATCH[11]}"
+        parsed_load_before="${BASH_REMATCH[12]}"
+        parsed_load_after="${BASH_REMATCH[13]}"
       else
         report_malformed_measured "$label" "$kind" "$line" "$lineno"
         ok=0
@@ -503,6 +549,43 @@ check_measured() {
         ok=0
       fi
       ;;
+    concurrent)
+      expected_concurrent_messages=$((messages * connections))
+      if [ "$parsed_connections" != "$connections" ]; then
+        printf 'FAIL measured: %s connections binding mismatch at line %d: got connections=%s, expected connections=%s\n' \
+          "$label" "$lineno" "$parsed_connections" "$connections" >&2
+        ok=0
+      fi
+      if [ "$parsed_in_flight" != "$in_flight" ]; then
+        printf 'FAIL measured: %s in_flight binding mismatch at line %d: got in_flight=%s, expected in_flight=%s\n' \
+          "$label" "$lineno" "$parsed_in_flight" "$in_flight" >&2
+        ok=0
+      fi
+      if [ "$parsed_messages" != "$expected_concurrent_messages" ]; then
+        printf 'FAIL measured: %s messages binding mismatch at line %d: got messages=%s, expected messages=%s\n' \
+          "$label" "$lineno" "$parsed_messages" "$expected_concurrent_messages" >&2
+        ok=0
+      fi
+      arm_size="${parsed_arm##*-}"
+      if [ "$parsed_size" != "$arm_size" ]; then
+        printf 'FAIL measured: %s size binding mismatch at line %d: arm %s carries size=%s, expected size=%s\n' \
+          "$label" "$lineno" "$parsed_arm" "$parsed_size" "$arm_size" >&2
+        ok=0
+      fi
+      if [ -n "$expected_arm" ]; then
+        expected_size="${expected_arm##*-}"
+        if [ "$parsed_size" != "$expected_size" ]; then
+          printf 'FAIL measured: %s size binding mismatch at line %d: got size=%s, expected size=%s for round %s arm %s\n' \
+            "$label" "$lineno" "$parsed_size" "$expected_size" "$expected_round" "$expected_arm" >&2
+          ok=0
+        fi
+      fi
+      if ! is_rate "$parsed_msgs_s"; then
+        printf 'FAIL measured: %s msgs_s format invalid at line %d: %s\n' \
+          "$label" "$lineno" "$parsed_msgs_s" >&2
+        ok=0
+      fi
+      ;;
     esac
     if ! is_latency "$parsed_p50"; then
       printf 'FAIL measured: %s p50 format invalid at line %d: %s\n' \
@@ -538,6 +621,11 @@ check_measured() {
   if [ "$echo_count" -ne $((rounds * per_echo)) ]; then
     printf 'FAIL measured: %s %d echo lines, expected exactly %d\n' \
       "$label" "$echo_count" "$((rounds * per_echo))" >&2
+    ok=0
+  fi
+  if [ "$concurrent_count" -ne $((rounds * per_concurrent)) ]; then
+    printf 'FAIL measured: %s %d concurrent lines, expected exactly %d\n' \
+      "$label" "$concurrent_count" "$((rounds * per_concurrent))" >&2
     ok=0
   fi
   if [ "$socket_count" -ne $((rounds * per_socket)) ]; then
@@ -629,6 +717,10 @@ write_positive_control() {
     printf 'wsbench-meta messages=%s\n' "$messages"
     printf 'wsbench-meta upgrades=%s\n' "$upgrades"
     printf 'wsbench-meta warmup=%s\n' "$warmup"
+    printf 'wsbench-meta connections=%s\n' "$connections"
+    printf 'wsbench-meta in_flight=%s\n' "$in_flight"
+    printf 'wsbench-meta workers=%s\n' "$workers"
+    printf 'wsbench-meta concurrent_construction=%s\n' "$concurrent_construction"
     printf 'wsbench-meta socket_path=WebSocketLeanin.Socket.connect + Socket.write + Socket.stream + LeanIn.Net.BufReader pinned\n'
     printf 'wsbench-meta ceiling_construction=raw TCP octet echo peer on 127.0.0.1; masked client binary frame encoded with Http.WebSocket.encode, written, exact echoed count read, decoded with Http.WebSocket.decodeClient and payload validated; no HTTP upgrade and no WebSocket server route\n'
     printf 'wsbench-meta caveat=these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance\n'
@@ -647,6 +739,11 @@ write_positive_control() {
           size="${arm##*-}"
           printf 'wsbench echo arm=%s round=%s size=%s messages=%s msgs_s=1000.00 p50=1.000us p99=2.000us load_before=0.00 load_after=0.00 peer=ws-serve\n' \
             "$arm" "$round" "$size" "$messages"
+          ;;
+        concurrent-*)
+          size="${arm##*-}"
+          printf 'wsbench concurrent arm=%s round=%s size=%s connections=%s in_flight=%s messages=%s msgs_s=1000.00 p50=1.000us p99=2.000us load_before=0.00 load_after=0.00 peer=ws-serve\n' \
+            "$arm" "$round" "$size" "$connections" "$in_flight" "$((messages * connections))"
           ;;
         socket-*)
           size="${arm##*-}"
@@ -833,7 +930,39 @@ neg="$controls_dir/control-20.log"
 } >"$neg"
 expect_rejection 20 vocabulary "$neg" vocabulary
 
-printf 'PASS self-control: 20 negative controls rejected with named diagnostics\n'
+neg="$controls_dir/control-21.log"
+sed '/^wsbench-meta connections=/d' "$positive" >"$neg"
+expect_rejection 21 meta "$neg" connections
+
+neg="$controls_dir/control-22.log"
+sed 's/^wsbench-meta concurrent_construction=.*$/wsbench-meta concurrent_construction=control wording/' "$positive" >"$neg"
+expect_rejection 22 meta "$neg" concurrent_construction
+
+neg="$controls_dir/control-23.log"
+sed '/^wsbench concurrent arm=concurrent-pinned-16 round=1 /s/ connections=4 / connections=3 /' "$positive" >"$neg"
+expect_rejection 23 measured "$neg" connections
+
+neg="$controls_dir/control-24.log"
+sed '/^wsbench concurrent arm=concurrent-pinned-16 round=1 /s/ in_flight=4 / in_flight=3 /' "$positive" >"$neg"
+expect_rejection 24 measured "$neg" in_flight
+
+neg="$controls_dir/control-25.log"
+awk '
+/^wsbench concurrent arm=concurrent-pinned-16 round=1 / { sub(/arm=concurrent-pinned-16/, "arm=concurrent-ordinary-16"); print; next }
+/^wsbench concurrent arm=concurrent-ordinary-16 round=1 / { sub(/arm=concurrent-ordinary-16/, "arm=concurrent-pinned-16"); print; next }
+{ print }
+' "$positive" >"$neg"
+expect_rejection 25 measured "$neg" "expected round 1 arm concurrent-pinned-16"
+
+neg="$controls_dir/control-26.log"
+sed '/^wsbench concurrent arm=concurrent-pinned-16 round=1 /s/ messages=40 / messages=10 /' "$positive" >"$neg"
+expect_rejection 26 measured "$neg" messages
+
+neg="$controls_dir/control-27.log"
+sed '/^wsbench concurrent arm=concurrent-pinned-16 round=1 /s/ size=16 / size=64 /' "$positive" >"$neg"
+expect_rejection 27 measured "$neg" size
+
+printf 'PASS self-control: 27 negative controls rejected with named diagnostics\n'
 
 # Phase: driver run, bounded and with separate stdout and stderr captures.
 driver_log="$work_dir/driver.log"
@@ -867,19 +996,19 @@ if ! check_caveat "$driver_log" log; then
   meta_ok=0
 fi
 if [ "$meta_ok" -eq 1 ]; then
-  printf 'PASS meta: 19 required keys once, fixed descriptors and bindings exact, caveat wording exact\n'
+  printf 'PASS meta: 23 required keys once, fixed descriptors and bindings exact, caveat wording exact\n'
 else
   fail=1
 fi
 
 if check_validation "$driver_log" log; then
-  printf 'PASS validation: 22 validation lines in declared arm order before measured lines\n'
+  printf 'PASS validation: 32 validation lines in declared arm order before measured lines\n'
 else
   fail=1
 fi
 
 if check_measured "$driver_log" log; then
-  printf 'PASS measured: 44 measured lines in declared round and arm order with shapes and bindings bound\n'
+  printf 'PASS measured: 64 measured lines in declared round and arm order with shapes and bindings bound\n'
 else
   fail=1
 fi

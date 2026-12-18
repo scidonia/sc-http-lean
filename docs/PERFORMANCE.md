@@ -23,7 +23,8 @@ same-session
 paired LaneHandoff `CommandMailbox` and `Dispatch.Mailbox` run at LeanIn `v0.22.1`, which adopted
 the dispatch mailbox crossing and rejected the outbound mailbox crossing on measurement, is
 recorded under **Paired workstation run: Dispatch mailbox LaneHandoff adoption and outbound
-mailbox revert (LeanIn v0.22.1)**.
+mailbox revert (LeanIn v0.22.1)**. A recorded workstation development-loop WebSocket concurrent
+echo run is recorded under **Recorded workstation development-loop WebSocket concurrent echo**.
 
 ## Construction
 
@@ -181,13 +182,30 @@ What is measured, and what every row carries in common:
   connections per pass, clean close each), and the ceiling control through
   `bench/scripts/ws-ceiling-peer.c`, a raw TCP `127.0.0.1` octet echo peer using the same
   masked-frame encode/write/read/decode loop per size, with no HTTP upgrade and no `serveUpgrade`
-  route. Sizes are `16`, `64`, `256`, `512`, and `65536` bytes across 22 declared arms; each round
-  runs all 22 arms in declared order. Echo, socket, and ceiling arms open one fresh connection per
+  route. Sizes are `16`, `64`, `256`, `512`, and `65536` bytes across 32 declared arms: the 22
+  original upgrade, sequential message, socket, and ceiling arms plus 10 concurrent arms
+  (`concurrent-pinned-16`, `concurrent-ordinary-16`, `concurrent-pinned-64`,
+  `concurrent-ordinary-64`, `concurrent-pinned-256`, `concurrent-ordinary-256`,
+  `concurrent-pinned-512`, `concurrent-ordinary-512`, `concurrent-pinned-65536`, and
+  `concurrent-ordinary-65536`) inserted after the sequential message arms and before the socket
+  arms; each round runs all 32 arms in declared order (upgrade, sequential echo, concurrent,
+  socket, ceiling). Echo, socket, and ceiling arms open one fresh connection per
   (arm, round), discard 20 warmup echoes, then run 500 sequential one-in-flight echoes validating
   each echoed payload byte-for-byte. Host load is the first field of `/proc/loadavg`, read before
   and after every pass. p50 and p99 are nearest-rank percentiles over the pass's samples, and
   `msgs_s` is messages divided by elapsed time; no CPU pinning is used. These are workstation
-  development-loop baselines whose values are never asserted in contracts.
+  development-loop baselines whose values are never asserted in contracts. Concurrent arms add
+  `--connections` (default `4`), `--in-flight` (default `4`), and `--workers` (default `4`); each
+  concurrent arm pass spawns 4 fresh connections as concurrent connection tasks on one shared
+  executor with 4 worker lanes, with both pinned and ordinary connection tasks bound to the
+  carrier lane where they start, discards 20 warmup echoes per connection, runs 500 messages per
+  connection in batches of 4 in-flight sends-then-receives with byte-for-byte echo validation,
+  and closes cleanly. For concurrent arms `messages` is the total across connections (4 × 500 =
+  2000), per-message send-to-validation latency runs from each send to its echo validation,
+  `msgs_s` is total messages over global elapsed from the earliest first send start to the
+  latest last echo completion, and p50/p99 are nearest-rank percentiles over all per-message
+  samples across all connections. Host load is read before and after every pass and the values
+  are never asserted. The driver's `concurrent_construction` meta line states: `one shared executor with worker lanes; each concurrent arm pass opens fresh connections as concurrent connection tasks on that executor, with both pinned and ordinary connection tasks bound to the carrier lane where they start, discards per-connection warmup echoes, runs each connection's message loop in batches of at most in_flight sends followed by receives with byte-for-byte echo validation, closes cleanly, and reports messages as the total connections x messages across all connections`.
 - **Payload.** Every HTTP serving arm on every server returns status 200, keep-alive, an explicit
   `Content-Length`, and the same fixed 200-byte body: the repeated prefix `sc-http-lean bench-serving fixed 200-byte response body ` padded with `x`, whose SHA-256 digest is
   `9b91e8309abf484f604c37fc6794310bb18cd8e554d45a26316104d903e312e2`. The body is byte-identical
@@ -241,7 +259,8 @@ Per headline row, the event that produces its re-measurement is whichever comes 
    codecs for microbenchmark rows; the decomposition mirror or instrument for decomposition rows;
    the serveUpgrade WebSocket upgrade route/handover or `UpgradeChannel`, the WebSocket frame
    codec/handshake, the `WebSocketLeanin` client or `Socket` view, or the `TransportLeanin` client
-   path/`openStream`/`takeover?` for WebSocket rows; or
+   path/`openStream`/`takeover?` for WebSocket rows; or the concurrent arm's
+   connection-task/executor-worker/scheduling path; or
 1. the next run on the leased reference gcloud instance, whose figures replace these workstation
    baselines as the canonical rows (the workstation figures remain recorded here as the
    development-loop baseline with this caveat).
@@ -1692,6 +1711,108 @@ WebSocket frame codec/handshake, the `WebSocketLeanin` client or `Socket` view, 
 gcloud instance, whose figures replace these workstation baselines as the canonical rows (the
 workstation figures remain recorded here as the development-loop baseline with this caveat).
 
+## Recorded workstation development-loop WebSocket concurrent echo
+
+This is a workstation development-loop run, carrying the caveat: these are workstation
+development-loop baselines; canonical figures come from the leased reference instance. The
+canonical reference-instance rows and the historical sections above are unchanged; no cross-run
+causal attribution is claimed.
+
+Construction: recorded by `bench-websocket` run `2026-12-18T10:41:24Z` at git head `2efa327`
+against a `bench-serving --mode ws-serve` peer and the `ws-ceiling-peer` raw TCP octet echo peer on
+loopback, driven by `bench/scripts/run-websocket-bench.sh`, which exited 0. Host facts: `uname`
+`Linux 6.18.67`, CPU AMD Ryzen 9 7950X3D 16-Core Processor, `nproc=32`, governor `performance`,
+Lean `4.35.0` (commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), and host load average
+(`/proc/loadavg`, first field) observed between 17.24 and 17.70 across the per-arm load-before and
+load-after readings. Command:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --connections 4 --in-flight 4 --workers 4 --out bench/results/websocket-concurrent
+```
+
+The `ws-serve` peer serves over `HttpServerLeanin.serveUpgrade` on 1 pinned carrier with an
+RFC 6455 handshake validated by `validateServerRequest` and an echo continuation over
+`UpgradeChannel`, and the run's 32 declared arms cover the 22 original arms plus the 10 concurrent
+arms. Each concurrent arm pass spawns 4 fresh connections as concurrent connection tasks on one
+shared executor with 4 worker lanes (`--connections 4 --in-flight 4 --workers 4`), with both
+pinned and ordinary connection tasks bound to the carrier lane where they start; each connection
+discards 20 warmup echoes, then runs 500 messages per connection in batches of 4 in-flight
+sends-then-receives, validating each echoed payload byte-for-byte and closing cleanly.
+Messages are the total across all connections (4 × 500 = 2000 per arm pass); per-message
+send-to-validation latency runs from just before each `sendBinary` to its echo validation, and
+`msgs_s` is total messages divided by global elapsed from the earliest first send start to the
+latest last echo completion, with p50 and p99 nearest-rank percentiles over all per-message
+samples across all connections. Host load is the first field of `/proc/loadavg`, read before and
+after every pass; no CPU pinning is used, and these workstation development-loop baseline values
+are never asserted in contracts. The driver's `concurrent_construction` meta line states: `one shared executor with worker lanes; each concurrent arm pass opens fresh connections as concurrent connection tasks on that executor, with both pinned and ordinary connection tasks bound to the carrier lane where they start, discards per-connection warmup echoes, runs each connection's message loop in batches of at most in_flight sends followed by receives with byte-for-byte echo validation, closes cleanly, and reports messages as the total connections x messages across all connections`.
+
+Median across the three rounds (the middle value sorted) with min–max; rounds are shown raw below
+and never averaged.
+
+| Arm | Median msgs/s (min–max) | Median p50 (min–max) | Median p99 (min–max) |
+| --- | --- | --- | --- |
+| `concurrent-pinned-16` | 17060.59 (16161.38–17691.74) | 589.804us (548.655us–629.338us) | 951.272us (860.940us–1.071ms) |
+| `concurrent-ordinary-16` | 15361.31 (14661.88–15741.69) | 617.096us (513.889us–683.702us) | 1.142ms (1.120ms–1.192ms) |
+| `concurrent-pinned-64` | 18633.51 (16346.80–20065.89) | 501.335us (478.511us–603.700us) | 1.311ms (903.000us–1.681ms) |
+| `concurrent-ordinary-64` | 20622.48 (17306.09–21618.03) | 434.337us (421.603us–547.262us) | 1.033ms (1.028ms–1.107ms) |
+| `concurrent-pinned-256` | 18337.12 (17106.57–20899.82) | 477.310us (428.657us–583.492us) | 961.201us (782.210us–1.022ms) |
+| `concurrent-ordinary-256` | 14994.17 (14560.11–16944.38) | 634.989us (513.148us–654.547us) | 1.127ms (1.062ms–1.281ms) |
+| `concurrent-pinned-512` | 16120.74 (14983.73–17920.70) | 570.016us (519.289us–571.188us) | 1.300ms (1.107ms–1.737ms) |
+| `concurrent-ordinary-512` | 15619.86 (12232.78–23170.76) | 662.632us (422.725us–782.470us) | 860.009us (680.526us–1.915ms) |
+| `concurrent-pinned-65536` | 2356.56 (1624.63–3011.15) | 4.188ms (3.469ms–6.524ms) | 7.296ms (6.080ms–11.422ms) |
+| `concurrent-ordinary-65536` | 2708.24 (2620.26–2841.30) | 3.850ms (3.719ms–3.890ms) | 6.551ms (5.929ms–8.279ms) |
+
+Raw per-round concurrent rows:
+
+| Round | Arm | Size | Connections | In flight | Messages | msgs/s | p50 | p99 | Load before | Load after |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `concurrent-pinned-16` | 16 | 4 | 4 | 2000 | 16161.38 | 629.338us | 1.071ms | 17.70 | 17.70 |
+| 1 | `concurrent-ordinary-16` | 16 | 4 | 4 | 2000 | 14661.88 | 683.702us | 1.192ms | 17.70 | 17.70 |
+| 1 | `concurrent-pinned-64` | 64 | 4 | 4 | 2000 | 18633.51 | 501.335us | 1.311ms | 17.70 | 17.70 |
+| 1 | `concurrent-ordinary-64` | 64 | 4 | 4 | 2000 | 20622.48 | 434.337us | 1.107ms | 17.70 | 17.70 |
+| 1 | `concurrent-pinned-256` | 256 | 4 | 4 | 2000 | 17106.57 | 583.492us | 1.022ms | 17.70 | 17.70 |
+| 1 | `concurrent-ordinary-256` | 256 | 4 | 4 | 2000 | 14994.17 | 654.547us | 1.281ms | 17.70 | 17.70 |
+| 1 | `concurrent-pinned-512` | 512 | 4 | 4 | 2000 | 14983.73 | 571.188us | 1.107ms | 17.70 | 17.70 |
+| 1 | `concurrent-ordinary-512` | 512 | 4 | 4 | 2000 | 15619.86 | 662.632us | 860.009us | 17.70 | 17.70 |
+| 1 | `concurrent-pinned-65536` | 65536 | 4 | 4 | 2000 | 1624.63 | 6.524ms | 11.422ms | 17.70 | 17.70 |
+| 1 | `concurrent-ordinary-65536` | 65536 | 4 | 4 | 2000 | 2708.24 | 3.850ms | 6.551ms | 17.70 | 17.56 |
+| 2 | `concurrent-pinned-16` | 16 | 4 | 4 | 2000 | 17060.59 | 589.804us | 951.272us | 17.56 | 17.56 |
+| 2 | `concurrent-ordinary-16` | 16 | 4 | 4 | 2000 | 15361.31 | 617.096us | 1.120ms | 17.56 | 17.56 |
+| 2 | `concurrent-pinned-64` | 64 | 4 | 4 | 2000 | 16346.80 | 603.700us | 1.681ms | 17.56 | 17.56 |
+| 2 | `concurrent-ordinary-64` | 64 | 4 | 4 | 2000 | 21618.03 | 421.603us | 1.033ms | 17.56 | 17.56 |
+| 2 | `concurrent-pinned-256` | 256 | 4 | 4 | 2000 | 18337.12 | 477.310us | 961.201us | 17.56 | 17.56 |
+| 2 | `concurrent-ordinary-256` | 256 | 4 | 4 | 2000 | 16944.38 | 513.148us | 1.127ms | 17.56 | 17.56 |
+| 2 | `concurrent-pinned-512` | 512 | 4 | 4 | 2000 | 16120.74 | 570.016us | 1.737ms | 17.56 | 17.56 |
+| 2 | `concurrent-ordinary-512` | 512 | 4 | 4 | 2000 | 12232.78 | 782.470us | 1.915ms | 17.56 | 17.56 |
+| 2 | `concurrent-pinned-65536` | 65536 | 4 | 4 | 2000 | 2356.56 | 4.188ms | 7.296ms | 17.56 | 17.56 |
+| 2 | `concurrent-ordinary-65536` | 65536 | 4 | 4 | 2000 | 2620.26 | 3.890ms | 8.279ms | 17.56 | 17.52 |
+| 3 | `concurrent-pinned-16` | 16 | 4 | 4 | 2000 | 17691.74 | 548.655us | 860.940us | 17.52 | 17.52 |
+| 3 | `concurrent-ordinary-16` | 16 | 4 | 4 | 2000 | 15741.69 | 513.889us | 1.142ms | 17.52 | 17.52 |
+| 3 | `concurrent-pinned-64` | 64 | 4 | 4 | 2000 | 20065.89 | 478.511us | 903.000us | 17.52 | 17.52 |
+| 3 | `concurrent-ordinary-64` | 64 | 4 | 4 | 2000 | 17306.09 | 547.262us | 1.028ms | 17.52 | 17.52 |
+| 3 | `concurrent-pinned-256` | 256 | 4 | 4 | 2000 | 20899.82 | 428.657us | 782.210us | 17.52 | 17.52 |
+| 3 | `concurrent-ordinary-256` | 256 | 4 | 4 | 2000 | 14560.11 | 634.989us | 1.062ms | 17.52 | 17.52 |
+| 3 | `concurrent-pinned-512` | 512 | 4 | 4 | 2000 | 17920.70 | 519.289us | 1.300ms | 17.52 | 17.52 |
+| 3 | `concurrent-ordinary-512` | 512 | 4 | 4 | 2000 | 23170.76 | 422.725us | 680.526us | 17.52 | 17.52 |
+| 3 | `concurrent-pinned-65536` | 65536 | 4 | 4 | 2000 | 3011.15 | 3.469ms | 6.080ms | 17.52 | 17.52 |
+| 3 | `concurrent-ordinary-65536` | 65536 | 4 | 4 | 2000 | 2841.30 | 3.719ms | 5.929ms | 17.52 | 17.24 |
+
+**Limits:** these are workstation development-loop baselines on a shared host with background
+load; no CPU pinning was used; each concurrent arm runs 4 connections × 4 in-flight on one shared
+executor and the 1-pinned-carrier `ws-serve` server, with a batched send-then-receive workload
+(not per-message interleaved send/receive) and single binary-frame payloads (65536 bytes uses the
+64-bit extended length and reassembly across reads, with no fragmented-message sequence); the
+measured values are never asserted in contracts; host metadata varies between runs and is
+recorded from the run's own metadata lines.
+
+**Re-measure cadence:** per row, the event that produces its re-measurement is whichever comes
+first: any change to the `serveUpgrade` WebSocket upgrade route/handover or `UpgradeChannel`, the
+WebSocket frame codec/handshake, the `WebSocketLeanin` client or `Socket` view, the
+`TransportLeanin` client path/`openStream`/`takeover?`, the concurrent arm's
+connection-task/executor-worker/scheduling path, or the next run on the leased reference gcloud
+instance, whose figures replace these workstation baselines as the canonical rows (the
+workstation figures remain recorded here as the development-loop baseline with this caveat).
+
 ## Paired workstation run: Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)
 
 This is a workstation development-loop run, carrying the caveat: these are workstation
@@ -2101,6 +2222,13 @@ flake.
 
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --out bench/results/websocket
+  ```
+
+  The concurrent arms add `--connections N`, `--in-flight N`, and `--workers N` with defaults
+  `4`, `4`, and `4`; the recorded concurrent run uses:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --connections 4 --in-flight 4 --workers 4 --out bench/results/websocket-concurrent
   ```
 
 - Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-serve`;
