@@ -234,19 +234,16 @@ pass:
   accepts were drained, a late accept observed that connection within 3 s. Tracked connections and
   any pending accept are cleaned up within a 3 s bound. The pinned API also has no listener close,
   so the listener reference is dropped and its descriptor is left to the runtime finalizer.
-- A TLS peer that completes the handshake and then does not read kept a streamed 64 MiB request
-  write in flight past a 1 s exchange deadline: the exchange task was still pending after the
-  deadline. After the peer was released, the exchange returned the typed
-  `Error.deadlineExpired` within 15 s, but the peer observed an unclean end rather than a TLS
-  close: its drain read ended with `read=-1`, `SSL_ERROR_SYSCALL` (5), and
-  `SSL_RECEIVED_SHUTDOWN` unset (`received_shutdown=0`), and the peer exited 6. No `close_notify`
-  reached it on this abort path. `Std.Async` exposes no selector that cancels an in-flight socket
-  write and no full close for a client socket, so the adapter has no safe way to guarantee a TLS
-  close on this path. The check records that peer-observed outcome and makes no clean-close or
-  full local-release claim. The same strict peer detector also runs a separate explicit
-  `Exchange.close` control in the same run; it observes the client's clean `close_notify`
-  (`read=0`, `ssl_error=6`, `received_shutdown=1`), which is distinct from this deadline-aborted
-  target's unclean result and requires no server reply.
+- A TLS peer that completes the handshake and then does not read keeps a streamed 64 MiB request
+  write in flight past a 1 s exchange deadline: the exchange task remains pending after the
+  deadline because the deadline does not select on the in-flight native `sendAll`. After the peer
+  is released, the write returns and the next phase boundary observes the expired deadline, so the
+  exchange returns the typed `Error.deadlineExpired` within 15 s. The error path closes the carrier
+  through `Tls.Session.shutdown` on the at-rest session, which queues and sends `close_notify`
+  before the socket write-side shutdown; the strict peer then observes the clean close
+  (`read=0`, `ssl_error=6`, `received_shutdown=1`) and exits 0. The same strict peer detector also
+  runs a separate explicit `Exchange.close` control in the same run: closing an unpulled exchange
+  exercises `Exchange.close` and observes the same clean tuple and exit 0, with no server reply.
 
 The runtime executable is run under `timeout --kill-after=1s 75s`, and the focused `std-connect`
 suite child under `timeout --kill-after=1s 15s`. Because these cases wait on real operations, their

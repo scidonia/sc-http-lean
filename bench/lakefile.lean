@@ -75,8 +75,10 @@ lean_exe «bench-dispatcher» where
   root := `DispatcherBench
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
-/-- The WebSocket echo and throughput executable: upgrade, message, Socket+BufReader, and raw TCP
-ceiling arms against `bench-serving --mode ws-serve` and the loopback raw echo peer. -/
+/-- The WebSocket echo and throughput executable: upgrade, sequential message, concurrent
+multi-connection binary echo, Socket+BufReader, and raw TCP ceiling arms against
+`bench-serving --mode ws-serve` and the loopback raw echo peer. The concurrent arms take
+`--connections`, `--in-flight`, and `--workers` options, each defaulting to `4`. -/
 @[default_target]
 lean_exe «bench-websocket» where
   root := `WebSocketBench

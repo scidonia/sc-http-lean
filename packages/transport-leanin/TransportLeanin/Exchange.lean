@@ -20,7 +20,7 @@
   handle — and callers issue their exchanges through `Runtime.runOn` on the loop and executor they
   own. One definition, `closePinned`, is the package's only pinned teardown, reached through the
   pinned TCP record's `close`; on
-  LeanIn 0.10 it is the handle's owner-lane close, which is the only teardown the pinned surface
+  pinned LeanIn v0.23.0 it is the handle's owner-lane close, which is the only teardown the pinned surface
   offers, so a runtime that later gains a foreign close or cancel changes that definition alone.
 
   The carrier seam is one `Link`: a read reports data, a clean end, a stop, or an expiry; a write
@@ -352,7 +352,7 @@ private def writeTransport (transport : Transport) (bytes : ByteArray) :
 
 /-- The package's one PinnedClient teardown seam.
 
-LeanIn 0.10's pinned surface has no foreign close and no cancel: its close is owner-only and no
+The pinned LeanIn v0.23.0 surface has no foreign close and no cancel: its close is owner-only and no
 write is abortable, so the supported teardown is this owner-lane close, and it must be issued on
 the carrier that connected the handle. Every release in this package — a connect that failed or
 missed the absolute deadline, an exchange or stream failure, a takeover, and a pooled carrier's
@@ -459,50 +459,44 @@ private def resolveHostStep (resolver : LeanIn.Net.Resolver) (host : String) (po
   | .error (.failed message) => pure (.failed message)
   | .error (.local message) => pure (.local message)
 
-/-- Run one participant of the resolution race, keeping an `IO.Error` thrown while its step runs as the
-child's value.
+/-- Run one participant of the resolution race on the compiled item guard: await the caller-supplied
+program through `LeanIn.Async.awaitOp` on the shared push and return its value.
 
-A spawned child settles its handle from its own completion, and a throw that escapes any of its steps skips
-that completion: its `Join` cell is never resolved, so the race's select cannot return and the loser is never
-cancelled. The failure boundary is therefore the item, not the child's first step. Every item the program
-enqueues through its context is guarded: the local `resume`, every `routeAt i` (which `Ctx.rebind` reads at
-the firing worker), the shared `resumeShared`, and each owner-wake route. The guard preserves the item's own
-cancellation field and the context's executor token, worker identity, ambient local state, and routes, so the
-runtime's cancellation and delivery decisions are unchanged.
+Mapping note: the hand-written CPS item guard is replaced by this compiled `async def`
+participant, whose awaited program is guarded by LeanIn's compiled item guard. A raw `IO.Error`
+thrown by the program's first step or by an item pushed through its context routes reaches the
+machine failure channel once, so the machine entry delivers it as the spawned child's `.error`
+value and stock `Task.Async.spawn` settles the child's handle through `Task.settleCompleted`
+before the race's select can return. The awaited program keeps the spawned child's own
+cancellation token and ambient/identity fields; its pushed items use the guard's wrapped
+`resume`, `routeAt` and `resumeShared` routes over the shared push, with `ownerWake` at the
+guard's `none` so a channel wake falls back to the guarded shared route. -/
+private async def settleAsDataMachine (u : Unit) (α : Type)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (program : LeanIn.Task.Async α) : α := do
+  let _unused := u
+  let value : α := await (LeanIn.Async.awaitOp push program)
+  return value
 
-A throw from the first step calls the EAsync continuation with the original context; a throw from a resumed
-item calls it with the context re-bound at the worker that fired the item. Either way the stock
-`Task.Async.spawn` continuation settles the handle through `Task.settleCompleted`, which keeps completion
-first-wins without setting the child's cancellation flag. The typed resolver outcomes are untouched: they stay
-in the `ok` value, which is the existing channel.
+/-- Bind a fired race child's context into the compiled participant's awaited program.
 
-Retained in its item-guarded form: a raw throw from any item of a caller-supplied `Task.Async`
-computation (for example a configured resolver) must still settle the child's handle before the race's
-select can return, while LeanIn v0.21.0's compiled finalizers explicitly exclude raw IO step throws
-(`LeanIn/Net/Process.lean:356-358`, `LeanIn/Task/Basic.lean:1095-1111`) and add no item guard, so the
-failure boundary remains the item. Moving this guard to compiled form requires a compiled
-item-guard/finalizer covering raw step throws, or a changed caller-child contract that rules raw throws
-out of the spawned children. -/
+The thin one-purpose adapter runs `program.step` under the guard's wrapped context with the
+spawned child's own cancellation token and ambient/identity fields copied, so cancellation
+observers, registered cleanups, and a default resolver's submitted-owner token stay bound to
+the child. Its `resume`, `routeAt` and `resumeShared` routes come from the compiled guard over
+the shared push, so every pushed item's raw throw reaches the machine failure channel;
+`ownerWake` is the guard context's `none`, keeping a channel wake on the guarded shared route. -/
 private def settleAsData {α : Type} (program : LeanIn.Task.Async α) :
     LeanIn.Task.EAsync IO.Error α :=
-  ⟨fun k ctx => do
-    let guardItem (item : LeanIn.Task.Item) : LeanIn.Task.Item :=
-      { item with
-        act := fun worker => do
-          try
-            item.act worker
-          catch error =>
-            k (.error error) (ctx.rebind worker) }
-    let guarded : LeanIn.Task.Ctx :=
-      { ctx with
-        resume := fun item => ctx.resume (guardItem item)
-        routeAt := fun i item => ctx.routeAt i (guardItem item)
-        resumeShared := fun item => ctx.resumeShared (guardItem item)
-        ownerWake := ctx.ownerWake.map fun route => fun i item => route i (guardItem item) }
-    try
-      program.step (fun value ctx' => k (.ok value) ctx') guarded
-    catch error =>
-      k (.error error) ctx⟩
+  ⟨fun k ctx =>
+    let guarded : LeanIn.Task.Async α :=
+      ⟨fun k' guardCtx =>
+        program.step k' { ctx with
+          resume := guardCtx.resume
+          routeAt := guardCtx.routeAt
+          resumeShared := guardCtx.resumeShared
+          ownerWake := guardCtx.ownerWake }⟩
+    (settleAsDataMachine () α ctx.resumeShared guarded).step k ctx⟩
 
 /-- Which participant of the resolution race won: the lookup or the connect's deadline. -/
 private inductive RaceWinner (α : Type) where
@@ -519,8 +513,9 @@ Mapping note: the CPS `Leaf.race` composition (a `Task.select` over both handles
 `SelectArm.cell` arms; `Runtime.select` withdraws only its own losing arm registrations, so the loser's
 cancellation is caller-owned (`Leaf.cancel`), and the loser's value stays readable through its
 `Task.Join` cell. The machine's awaits go through `awaitOp` on the shared route; the child spawns remain in
-`raceChildren` so the children keep the caller's step context, and the `settleAsData` guard's executor token,
-worker identity, local state, and routes are preserved. -/
+`raceChildren` so the children keep the caller's step context, while `settleAsData` runs each child program
+through the compiled item guard with the spawned child's cancellation token, ambient local state, and
+identity fields preserved and its pushed items routed through the guarded shared push. -/
 private async def raceResolutionMachine (u : Unit) (α : Type)
     (push : LeanIn.Task.Item → BaseIO Unit) (hooks : LeanIn.Runtime.Hooks) (cancelled : α)
     (resolutionHandle : LeanIn.Task.Task (Except IO.Error α))
@@ -616,7 +611,7 @@ private structure OwnerIdentity where
 /-- The executing step's owner identity, read at that step.
 
 Kept in CPS form: no public machine-awaitable operation exposes the firing `Task.Ctx` identity
-(`executorToken`/`worker?`) at this LeanIn version, and a machine's `awaitOp` synthesizes an ownerless
+(`executorToken`/`worker?`) at pinned LeanIn v0.23.0, and a machine's `awaitOp` synthesizes an ownerless
 context, so a machine body cannot read the owner identity this step recorded. Flip when LeanIn ships a
 machine-awaitable current-step identity read or a context-preserving await. -/
 private def stepOwner? : LeanIn.Task.Async (Option OwnerIdentity) :=
@@ -2212,7 +2207,7 @@ announced reaches completion, failure or abort, so the exactly-once announce bra
 the four admission branches stay inline in the job with the same typed results and error text, and
 the pool submission is awaited through `LeanIn.Async.awaitOp` on the exchange's shared push. A raw
 IO step throw from the pool submission (`BlockingPool.submit`, which throws only once the pool is
-shutting down) lies outside the compiled finalizer guarantee because LeanIn's finalizer lowering does
+shutting down) lies outside the compiled finalizer guarantee because pinned LeanIn v0.23.0's finalizer lowering does
 not wrap a raw step throw, so that path escapes without the finalizer's false announcement. No public
 exchange entry reaches it: every `pool.shutdown` call site sets `sourceAbandoned` or `ended` before
 shutting down, and `startSourceStep` runs only from `sendingStep` when both flags are false. -/

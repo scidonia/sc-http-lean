@@ -29,11 +29,11 @@
                lets the earlier native connect complete, and a late accept observes it within 3 s.
     tls-stall  a TLS peer completes the handshake and then does not read; a streamed 64 MiB
                request write keeps the exchange task pending past its 1 s deadline, and after the
-               peer is released the strict peer observes the exact unclean client shutdown
-               (`read=-1`, `ssl_error=5`, `received_shutdown=0`) and exits 6 while the exchange
-               reports the typed `Error.deadlineExpired` within 15 s. The same detector's
+               peer is released the exchange reports the typed `Error.deadlineExpired` within
+               15 s and the strict peer observes the exact clean client shutdown
+               (`read=0`, `ssl_error=6`, `received_shutdown=1`) and exits 0. The same detector's
                explicit-close control, run as a second bounded case in the same run, observes the
-               client's `close_notify` and a clean exit.
+               same clean tuple and exit 0.
     tls        a chunked response with a trailer arrives over the shared TLS bridge peer, the
                response completes with no close error, and the peer exits 0 after the client's
                close_notify.
@@ -94,16 +94,17 @@
   earlier native connect finish, and a late accept must observe it within 3 s. `tls-stall` drives
   a streamed 64 MiB request write into a TLS peer that completes the handshake and then does not
   read: the exchange task must remain pending after the 1 s deadline, and after the peer is
-  released it must report the typed `Error.deadlineExpired` within 15 s. The strict peer then
-  reports the exact unclean shutdown it observed — `read=-1`, `ssl_error=5`,
-  `received_shutdown=0` — and exits 6; that exit is accepted only alongside the exact tuple and
-  the typed result, never as a generic nonzero status. The same detector runs an explicit-close
-  control in the same run: explicitly closing an unpulled exchange sends the client's
-  `close_notify`, after which the peer drains to the clean tuple and exits 0. This is the
-  adapter's documented limit: an in-flight native TLS write cannot be cancelled or safely
-  closed, so the timed-out exchange can end without `close_notify`. Neither case claims that the
-  native connect or write was preemptible, and neither interrupts an operation in flight; the
-  adapter documents that limit.
+  released it must report the typed `Error.deadlineExpired` within 15 s. The deadline does not
+  select on the in-flight native `sendAll`, so the released write returns first and the next
+  phase boundary observes the expired deadline. The error path then closes the carrier through
+  `Tls.Session.shutdown` on the at-rest session, which queues and sends `close_notify` before the
+  socket write-side shutdown. The strict peer therefore observes the exact clean shutdown -
+  `read=0`, `ssl_error=6`, `received_shutdown=1` - and exits 0; the exit is accepted only
+  alongside the exact tuple and the typed result, never as a generic nonzero status. The same
+  detector runs an explicit-close control in the same run: explicitly closing an unpulled
+  exchange sends the client's `close_notify`, and the peer drains to the same clean tuple and
+  exits 0. Neither case claims that the native connect or write was preemptible, and neither
+  interrupts an operation in flight; the adapter documents that limit.
 
   Elapsed-time waits in these cases use the real monotonic clock and are bounded per phase. A
   behaviour deadline under test (the 400 ms connect budget or the 1 s exchange deadline) is
@@ -1840,14 +1841,10 @@ def caseIncompleteClientIdentity (env : TlsEnv) : IO Bool :=
     attempt none (some env.client.key.toString) "key path only"
 
 /-- The clean tuple the strict no-read peer prints after the client's `close_notify` reached it:
-a zero read, `SSL_ERROR_ZERO_RETURN` (6), and `SSL_RECEIVED_SHUTDOWN` set. -/
+a zero read, `SSL_ERROR_ZERO_RETURN` (6), and `SSL_RECEIVED_SHUTDOWN` set. This is the exact tuple
+observed by both the explicit-close control and the released stall target, each with exit 0. -/
 def tlsCleanCloseResult : String :=
   "RESULT read=0 ssl_error=6 received_shutdown=1"
-
-/-- The exact unclean tuple the strict no-read peer prints when the deadline-aborted streamed write
-left no `close_notify`: a syscall error (`SSL_ERROR_SYSCALL` is 5) and no received shutdown. -/
-def tlsUncleanCloseResult : String :=
-  "RESULT read=-1 ssl_error=5 received_shutdown=0"
 
 /-- Start one strict no-read TLS peer compiled from `check/TlsStallPeer.c`. -/
 def startTlsStallPeer (env : TlsEnv) (executable : String) : IO ProbePeer :=
@@ -1906,9 +1903,12 @@ def runTlsCloseControl (env : TlsEnv) (executable : System.FilePath) : IO Unit :
         throw (IO.userError "the clean-close control peer did not exit within 3000 ms")
 
 /-- The target: a streamed 64 MiB request write must keep the exchange task pending past its 1 s
-deadline, and after the peer is released the strict peer must report the exact unclean tuple while
-the exchange reports the typed `Error.deadlineExpired` within 15 s. READY, DATA, the deadline
-observation, the released result and the peer reap each have their own real-clock bound. -/
+deadline, and after the peer is released the exchange must report the typed `Error.deadlineExpired`
+within 15 s while the strict peer reports the exact clean-close tuple and exits 0. The deadline is
+observed at the next phase boundary after the blocked native write returns; the error path closes
+the carrier through `Tls.Session.shutdown`, which queues and sends `close_notify` on the at-rest
+session. READY, DATA, the deadline observation, the released result and the peer reap each have
+their own real-clock bound. -/
 def runTlsWriteStallTarget (env : TlsEnv) (executable : System.FilePath) : IO Unit :=
   withTlsStallPeer env executable fun peer => do
     let total := 64 * 1024 * 1024
@@ -1960,12 +1960,12 @@ def runTlsWriteStallTarget (env : TlsEnv) (executable : System.FilePath) : IO Un
         throw (IO.userError
           "the released exchange returned a live exchange instead of the typed deadline")
     let result ← readLineWithin peer.stdout 3000 "the stalled peer's result line"
-    expectEq tlsUncleanCloseResult result
-      "the strict peer observed the exact unclean client shutdown after the deadline"
+    expectEq tlsCleanCloseResult result
+      "the strict peer observed the exact clean client shutdown after the deadline"
     match ← peer.waitExit 3000 with
     | some status =>
-        expectEq (6 : UInt32) status
-          "the stalled peer's exit status (accepted only with the exact unclean tuple)"
+        expectEq (0 : UInt32) status
+          "the stalled peer's exit status (accepted only with the exact clean tuple)"
     | none =>
         throw (IO.userError "the TLS stall peer did not exit within 3000 ms")
 
@@ -1973,7 +1973,7 @@ def runTlsWriteStallTarget (env : TlsEnv) (executable : System.FilePath) : IO Un
 def tlsCloseControlLabel : String :=
   "tls: an explicit Exchange.close delivers close_notify to the strict peer"
 
-/-- The label of the stalled-write target and its exact unclean result. -/
+/-- The label of the stalled-write target and its exact clean-close result. -/
 def tlsStallTargetLabel : String :=
   "tls: a stalled request write outlasts the deadline and the released exchange reports the typed deadline"
 
@@ -1993,12 +1993,15 @@ def prepareTlsStallPeer (dir : System.FilePath) : IO (Except String System.FileP
 
 /-- A TLS peer that completes the handshake and then does not read, compiled once and driven twice
 through the same strict detector. The explicit-close control must deliver the client's
-`close_notify` and observe a clean exit. The streamed 64 MiB write target must stay pending past
-the 1 s deadline, then report the typed `Error.deadlineExpired` within 15 s while the peer reports
-the exact unclean tuple and exits 6; the exit is accepted only with that tuple, never as a generic
-nonzero status. This records the adapter's documented limit: the in-flight native write cannot be
-cancelled or safely closed, so the timed-out exchange can end without `close_notify`. Each phase
-has its own real-clock bound, and a missed bound is a failure, never a pass. -/
+`close_notify` and observe the clean tuple with exit 0. The streamed 64 MiB write target must stay
+pending past the 1 s deadline, then report the typed `Error.deadlineExpired` within 15 s while the
+peer observes the same clean tuple and exits 0; the exit is accepted only with that tuple, never
+as a generic nonzero status. The documented limit is that an in-flight native write cannot be
+cancelled, so the exchange remains pending past the deadline until the peer releases the read
+side; the next phase boundary then observes the deadline, and the error close calls
+`Tls.Session.shutdown` on the at-rest session, which queues and sends `close_notify` before the
+socket write-side shutdown. Each phase has its own real-clock bound, and a missed bound is a
+failure, never a pass. -/
 def caseTlsWriteStall (dir : System.FilePath) (env : TlsEnv) : IO Bool := do
   match ← prepareTlsStallPeer dir with
   | .error detail => do

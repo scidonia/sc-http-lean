@@ -78,11 +78,20 @@ zero.
   reuse, a peer that closes, a request that asks to close, idle expiry, sweep, and exception
   safety — with accepts counted at the peer. It also checks a raw 302 response and the pure
   retry, redirect, and reuse decisions as separate surfaces. Adapter-driven redirect and retry
-  through a session are still not covered, and the suite does not claim them.
+  through a session are still not covered, and the suite does not claim them. The LeanIn pooled
+  route is built through the public `TransportLeanin.sharedPooledPool` entry, and `POOL5-leanin`
+  drives two loopless independent callers while the loop owner drives worker 0 until both
+  complete, so that row is a `PASS` rather than a `GAP`.
 - The session-only entrypoint is `tests/suite/SessionCheck.lean` as the `http-session-check`
   executable:
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build http-session-check && lake exe http-session-check'
+  ```
+- The `POOL5-leanin` row contract is `tests/suite/Pool5Contract.lean` as the
+  `http-pool5-contract` executable; it runs the built `http-suite` and asserts that the published
+  `POOL5-leanin` row is `PASS` with exit 0:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build http-suite http-pool5-contract && lake exe http-pool5-contract'
   ```
 - The HTTP/2-only entrypoint is `tests/suite/H2Check.lean` as the `http-h2-check`
   executable; it runs the HTTP/2 cases: the one-shot exchange and the multiplexer loopback
@@ -274,12 +283,13 @@ zero.
   `PinnedConn` owns the protocol on its owner lane: one long-lived compiled machine per connection
   runs the handshake and frame/event loop through the connection route's `route.run`, launched
   once in `serveConnection`. A compiled reader child spawned on that lane awaits
-  `PinnedConn.recvWith?` and forwards octets into the connection's event channel, and a persistent
-  owner-lane `Pinned` writer child owns the socket write side over a bounded FIFO channel with
-  coalesced `sendAll` batches and awaited completion cells because `PinnedConn.send`/`sendAll`
-  are `Pinned`-monad only. It answers the 24-octet client connection preface and initial SETTINGS
-  with the server's SETTINGS and the SETTINGS acknowledgement, reads frames in wire order through
-  the pure `Http.H2.Server` core, and writes every frame the core emits (only the owner writes).
+  `PinnedConn.recvWith?` and forwards octets into the connection's event channel, and the
+  compiled connection machine awaits each coalesced write batch through `PinnedConn.sendAsync`
+  (one chunk) or `PinnedConn.sendAllAsync` (several chunks) on the owner lane's machine-await, so
+  only the owner writes and every frame keeps its wire order. It answers the 24-octet client
+  connection preface and initial SETTINGS with the server's SETTINGS and the SETTINGS
+  acknowledgement, reads frames in wire order through the pure `Http.H2.Server` core, and submits
+  every frame the core emits through those awaited batches (only the owner writes).
   `H2Options.readControls` shares the `PinnedReadControls` surface and its default empty value
   preserves the existing read behavior.
   `H2Options.dispatch` selects how each request stream's handler computation runs. Under the
@@ -754,7 +764,9 @@ Run every command through the flake from the repository root.
   owner-TID check and `Runtime.runOn`) or a loopless non-carrier caller (dispatched to a worker),
   keeping worker 0 and its owner loop actively driven until calls finish; a caller owning a
   *different* loop is refused, and LeanIn carrier-task callers are avoided; the wrapper starts no
-  driver. Finish calls and close carriers on the owner lane before loop/executor shutdown.
+  driver. Finish calls and close carriers on the owner lane before loop/executor shutdown. The
+  conformance suite's `POOL5-leanin` case exercises the loopless non-carrier caller shape, with the
+  loop owner driving worker 0 and the loop until both callers complete.
 
   ```bash
   artifacts=$(mktemp -d /tmp/transport-leanin-check.XXXXXX)
@@ -1113,6 +1125,28 @@ Run every command through the flake from the repository root.
     timeout --kill-after=1s 30s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/contracts/OwnerAffinityContract.lean "$artifacts/peer"'
   ```
 
+- `transport-leanin` item-guard contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after
+  `lake build TransportLeanin`. It drives the production connect-race helper at the existing
+  package-local `TransportLeanin.InternalTesting.raceResolution` seam with an injected resolution
+  child and a parked deadline child, with no socket, DNS, real clock, sleep, peer, or external
+  file. Its two rows pin that a raw `IO.Error` thrown from the resolution child's first step
+  (`settle-guard-first-step-raw-error`) or from an item queued through its shared route
+  (`settle-guard-route-pushed-raw-error`) stays that child's settled `.error` value and the race
+  outcome, the cancelled deadline child settles with its token set while the winner's token is
+  unset, and no exception escapes the run.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build TransportLeanin &&
+    lake env lean \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+      --run check/SettleAsDataGuardContract.lean'
+  ```
+
 - `websocket-leanin` client check. The peer binds only `127.0.0.1` and uses the LeanIn
   fixtures directory; no public network. Its LeanIn deadline case is the third real-clock
   case (a 100 ms deadline under a 10 s outer ceiling), and the stop path is tested
@@ -1313,6 +1347,14 @@ and outbound mailbox revert (LeanIn v0.22.1)**.
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
   ```
+- Serving matrix build failure: asserts the matrix driver reports a failed `bench-serving` build or
+  a missing binary as an exact `FAIL` line on stderr and exits nonzero while keeping the stub build
+  marker and any `matrix-meta` or `matrix` line off stdout, with a same-run control that the shared
+  matrix-line detector matches `matrix-meta` and `matrix` samples and rejects carrier, indented,
+  and `PASS` samples:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-build-failure.sh
+  ```
 - Paired `h2-serve-4` driver shape: asserts the paired driver prints keyed metadata and
   alternating A/B paired lines with load before and after, clean counts, and raw files, with
   values never asserted:
@@ -1361,11 +1403,15 @@ and outbound mailbox revert (LeanIn v0.22.1)**.
   nix develop "path:$PWD" -c bash bench/contracts/dispatcher-shape.sh
   ```
 - WebSocket shape: asserts the WebSocket bench driver builds and runs `bench-serving --mode ws-serve` and the raw TCP octet echo ceiling peer (`bench/scripts/ws-ceiling-peer.c`), prints
-  the keyed `wsbench-meta` lines with required keys once, one `wsbench validation <arm>=ok` line
-  per declared arm, and the measured upgrade, echo, socket, and ceiling lines in declared arm
-  order across rounds with their `peer` bindings, while asserting output shape only and never
-  asserting measured values; covers `bench-websocket`,
-  `bench/scripts/run-websocket-bench.sh`, and the `ws-serve` mode:
+  the keyed `wsbench-meta` lines with required keys once (including `connections`, `in_flight`,
+  `workers`, and `concurrent_construction`), one `wsbench validation <arm>=ok` line per declared
+  arm, and the measured upgrade, echo, concurrent, socket, and ceiling lines in declared arm
+  order across rounds with their `peer` bindings (including the `wsbench concurrent` lines with
+  their `size`, `connections`, `in_flight`, `messages`, and `peer` bindings), while asserting output shape only and never
+  asserting measured values; covers 32 declared arms (22 existing plus 10 concurrent), the wrapper and driver options
+  `--connections`, `--in-flight`, and `--workers` (each defaulting to `4`), both pinned and ordinary connection tasks
+  bound to their starting carrier lane, `bench-websocket`, `bench/scripts/run-websocket-bench.sh`, and the `ws-serve`
+  mode:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh
   ```
@@ -1380,7 +1426,7 @@ and outbound mailbox revert (LeanIn v0.22.1)**.
 The adapter and server packages pin their native dependencies. The suite and bench require them by
 path, so their manifests inherit the adapters' resolved pins; the nested
 `http-server-leanin/check/contracts` package carries its own LeanIn requirement at the same
-`v0.22.1` tag.
+`v0.23.0` tag.
 
 - `sc_tls` is pinned to the `v0.7.0` release tag (`bc21224`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -1411,13 +1457,13 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
 
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.22.1`
-  release tag (`cc6a4c3987580e1473dd51e3fe70974e92933d1b`). It carries `cancelled` in
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.23.0`
+  release tag (`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`). It carries `cancelled` in
   `LeanIn.Net.Error`, reported distinctly from `deadline` (`v0.15.0` re-typed the
   `ConnectedStream` error channel from `IO.Error` to `Net.Error`); the carrier failure mapping
   keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.22.1` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.23.0` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -1488,12 +1534,13 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   package's HTTP/2 route now runs one long-lived compiled connection machine per connection
   (handshake and frame/event loop in one machine, launched once through the connection route's
   `route.run` from the single `runPinnedMachine` site in `serveConnection`, with compiled
-  event-loop children called recursively and the reader spawned as a compiled child) plus a
-  persistent owner-lane `Pinned` writer child over a bounded FIFO channel with coalesced
-  `sendAll` batches and awaited completion cells, because `PinnedConn.send`/`sendAll` are
-  `Pinned`-monad only; the per-event route-event awaits and the interim CPS retention comment and
-  its flip condition are retired. The compiled-machine/finalizer work (#205) is now adopted for
-  response-delivery, per-stream worker, server-shell, Exchange watcher and Exchange send shells:
+  event-loop children called recursively and the reader spawned as a compiled child), and awaits
+  each coalesced write batch from that compiled machine through `PinnedConn.sendAsync` (one
+  chunk) or `PinnedConn.sendAllAsync` (several chunks) on the owner lane's machine-await, so no
+  owner-lane writer child or write channel remains; the per-event route-event awaits and the
+  interim CPS retention comment and its flip condition are retired. The compiled-machine/finalizer
+  work (#205) is now adopted for response-delivery, per-stream worker, server-shell, Exchange
+  watcher and Exchange send shells:
   `pumpBody` and `deliverResponse` run as compiled machines whose blocking-pool awaits go through
   `LeanIn.Async.awaitOp` on the route's shared push; `streamWorker` is a compiled machine
   launched through `spawnShared` with the ordinary join/withdrawal task handle; `serveShared`
@@ -1505,14 +1552,15 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   remaining retained sites name their real remaining prerequisites: H2 `readerLoopMachine` runs
   as a compiled pinned-body child spawned from the connection's long-lived compiled machine
   through the connection route's owner-lane machine-await using `PinnedConn.recvWith?` with the
-  route's clock and per-call controls, feeding the event channel, while `serveConnection`'s
-  `Pinned.spawn` starts only the persistent owner-lane writer child, whose `Pinned` form remains
-  because `PinnedConn.send`/`sendAll` are `Pinned`-monad only; Exchange `settleAsData` keeps its
-  item guard because raw IO step throws remain outside compiled finalizers and caller-supplied
-  resolver children can throw, so its prerequisite is a compiled item-guard/finalizer covering
-  raw step throws or a changed caller-child contract; and `spawnSendStep`'s raw `pool.submit`
-  throw remains outside the finalizer guarantee, an unreachable path after pool shutdown on the
-  public entries. The `v0.21.0` `ConnectedStream.recv?` field is advertised by
+  route's clock and per-call controls, feeding the event channel, and `serveConnection` starts no
+  writer child (`Pinned.spawn` no longer starts any writer child at `serveH2`, because the
+  compiled connection machine awaits `PinnedConn.sendAsync`/`sendAllAsync` directly); Exchange
+  `settleAsData` keeps its item guard because raw IO step throws remain outside compiled
+  finalizers and caller-supplied resolver children can throw, so its prerequisite is a compiled
+  item-guard/finalizer covering raw step throws or a changed caller-child contract; and
+  `spawnSendStep`'s raw `pool.submit` throw remains outside the finalizer guarantee, an
+  unreachable path after pool shutdown on the public entries. The `v0.21.0`
+  `ConnectedStream.recv?` field is advertised by
   `packages/websocket-leanin`'s `Socket.stream`
   over `Socket.readWith?`, carrying each receive's stop token and relative deadline through
   `ReceiveControls` — outer `none` for a caller stop, `some none` for end of stream,
@@ -1520,7 +1568,8 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   `check/SocketStreamRecvContract.lean`. `PinnedConn.recvWith?` itself (#209) is now adopted at
   the remaining pinned-conn read sites: H2 `readerLoopMachine` via the owner-route machine-await,
   spawned as a compiled child of the connection's long-lived compiled machine (`Pinned.spawn`
-  starts only the persistent owner-lane writer child), the server pinned route read sites
+  starts no writer child at `serveH2`; the compiled connection machine awaits writes through
+  `PinnedConn.sendAsync`/`sendAllAsync`), the server pinned route read sites
   (`readHeadPinned`, `PinnedBodyCursor.next`) and
   `UpgradeChannel` (`recv` through `recvWith?`; additive `UpgradeChannel.recvWith?` with the typed
   receive outcome), with the additive route `PinnedReadControls` (`clock?`, `stop?`,
@@ -1577,6 +1626,30 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   LaneHandoff common core (#214/#215) is made in this pin update; those remain follow-up scope,
   and the `v0.22.1` tag with the #229 fix satisfies the LaneHandoff prerequisite.
 
+  LeanIn `v0.23.0` is the release at commit
+  `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` (`docs/releases/0.23.0.md`), which adds the
+  machine-awaitable pinned send surface and pins the remaining M4 machine-effects scope
+  (#185 S0). `PinnedConn.sendAsync (pc : PinnedConn) (data : ByteArray) : Task.EAsync LeanIn.Net.Error Unit` and `PinnedConn.sendAllAsync (pc : PinnedConn) (chunks : Array ByteArray) : Task.EAsync LeanIn.Net.Error Unit` are machine-ops through
+  `Machine.awaitOp`/`Task.Async.await` and lower through `(PinnedConn.route c).awaitOp` with no
+  compiler or classifier change; the existing `PinnedConn.send`/`sendAll` signatures and
+  behavior remain unchanged. Success is `.ok ()` only for a full write in order; an empty
+  `ByteArray` or empty chunks array is an explicit `.ok ()` no-op after the owner-lane check,
+  without a socket submission or stop registration. The typed `LeanIn.Net.Error` channel covers
+  `closed` (owner-stop settlement), `cancelled` (operation-context cancellation), and `io`
+  (raw write/loop failure, refused submission, absent/foreign-lane refusal); an explicit
+  live-owner `PinnedConn.close` leaves a later send to submit against the closed handle and
+  report `.io detail`, and no `deadline` or `busy` is produced. One call is one write submission
+  in program order, with no hidden coalescing, reordering, retry or resend; cleanup withdraws
+  the Lean write registration once, late completions are inert, and a native accepted write
+  cannot be recalled. The #185 S0 scope pins the remaining M4 socket-ownership scope as an
+  ownership-and-outcome contract over existing machine-operable socket paths, not a new
+  compiler form, public effect verb, resource-lifetime type or awaitability row: compiled
+  machines keep the existing machine-direct raw leaves and typed op-route operations, pinned
+  operations validate owner lane and executor before socket work, close and shutdown stay
+  explicit, short writes preserve the accepted prefix and remaining suffix without hidden
+  retry or coalescing, and no socket refinement proof is claimed. The owner-origin commit fast
+  path (#232 S2) remains deferred.
+
 ### LeanIn 0.10 follow-ups
 
 - #74: a write or close after its loop has been released now reports `.closed`; the fix landed in
@@ -1585,3 +1658,16 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   serving loop instead of opened on another.
 - #90: a deterministic clock seam for connect and accept, which the loopback server checks would
   use instead of the live clock.
+
+### LeanIn v0.22.1 compiled item guard adoption in Exchange
+
+The `Exchange.settleAsData` retention clause above and the note that #223 adoption at keep-list
+sites remains follow-up scope are superseded for this site: `settleAsData` now runs each
+connect-race child program through the compiled item guard shipped in LeanIn v0.22.0
+(`LeanIn.Async.awaitOp`, #223) on the v0.22.1 pin, awaiting the caller-supplied `Task.Async`
+program in a compiled `async def` participant.
+The participant keeps the spawned child's `Task.Ctx` cancellation token and ambient/identity
+fields, routes pushed items through the guard's wrapped `resume`/`routeAt`/`resumeShared` routes
+over the shared push with `ownerWake` at the guard's `none`, and delivers a raw `IO.Error` throw
+once into the machine failure channel so the spawned child handle settles with `.error` before the
+race select returns. The hand-written item guard and its flip-condition note are retired.

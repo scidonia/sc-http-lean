@@ -7,6 +7,9 @@
 # Run from the repository root through the dev shell:
 #   nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh
 #
+# The driver builds bench-serving once in the active dev shell and launches
+# the built binary directly for each Lean arm.
+#
 # The figures are workstation development-loop baselines; canonical figures come
 # from the leased reference gcloud instance.
 set -u
@@ -32,6 +35,7 @@ server_pid=""
 server_fifo=""
 server_out=""
 server_fd_open=0
+build_log=""
 
 usage() {
   printf 'usage: bash bench/scripts/run-serving-matrix.sh [--rounds N] [--nrequests N] [--out DIR] [--skip-arm NAME]\n' >&2
@@ -56,6 +60,10 @@ cleanup_current() {
   if [ -n "$server_out" ]; then
     rm -f "$server_out"
     server_out=""
+  fi
+  if [ -n "$build_log" ]; then
+    rm -f "$build_log"
+    build_log=""
   fi
 }
 
@@ -212,6 +220,20 @@ if ! [ -x "$hyper_anchor_bin" ]; then
   fail "hyper anchor binary missing at $hyper_anchor_bin after build"
 fi
 
+server_bin="$PWD/bench/.lake/build/bin/bench-serving"
+build_log="$(mktemp "${TMPDIR:-/tmp}/bench-matrix-build.XXXXXX")" || fail "could not create bench-serving build log"
+build_rc=0
+(cd bench && lake build bench-serving) >"$build_log" 2>&1 || build_rc=$?
+if [ "$build_rc" -ne 0 ]; then
+  cat "$build_log" >&2
+  fail "bench-serving build exited $build_rc"
+fi
+rm -f "$build_log"
+build_log=""
+if ! [ -x "$server_bin" ]; then
+  fail "bench-serving binary missing at $server_bin after build"
+fi
+
 if ! timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; then
   fail "date -u failed"
 fi
@@ -290,9 +312,9 @@ start_server() {
   esac
   case "$arm" in
   h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | h2-serve | h2-serve-m1 | h2-serve-4 | h2-inline | h2-inline-m1)
-    # The inner script is a program for that shell, not an expression of this one.
-    # shellcheck disable=SC2016
-    nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode "$1" "${@:2}"' _ "$mode" "${workers_args[@]}" \
+    # Launch the binary built once at driver start rather than starting a dev
+    # shell for every Lean arm.
+    "$server_bin" --mode "$mode" "${workers_args[@]}" \
       <"$server_fifo" >"$capture" 2>&1 &
     ;;
   node-h1 | node-h2 | node-h2-m1)

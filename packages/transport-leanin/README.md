@@ -200,12 +200,12 @@ The package depends on the root `http` package and two pinned runtime dependenci
 
 ```lean
 require http from "../.."
-require leanin from git "https://github.com/scidonia/leanin"@"v0.22.1"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.23.0"
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.7.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
-check executable needs. LeanIn is the `v0.22.1` release (`cc6a4c3987580e1473dd51e3fe70974e92933d1b`), which contains
+check executable needs. LeanIn is the `v0.23.0` release (`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`), which contains
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`. It supplies the concurrency runtime and
 the TCP carrier only: it declares no `sc_tls` requirement and ships no TLS module, so the
 `sc_tls` `v0.7.0` session above is this package's own direct dependency. The adapter keeps the
@@ -376,7 +376,7 @@ returned directly as `.protocolFailed .cancelled` or `.protocolFailed .deadlineE
 response-read failure triggers best-effort carrier cleanup — on the owning lane for the pinned
 client, and from whichever step runs the exchange for the ordinary client. For the pinned client,
 `Stream.close` and pool-driven teardown must also run on that lane; the ordinary client's release
-is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.22.1` compares
+is not owner-lane, and `Connection.close` admits any step. LeanIn `v0.23.0` compares
 executor tokens in `Pinned.cancel` and `Pinned.await`, so on the pinned client a cancellation from
 a same-numbered worker of a foreign executor is refused; a foreign pinned close and per-write
 cancellation remain absent, and the pinned close stays owner-affine. `Stream.close` awaits the
@@ -488,11 +488,12 @@ nix develop "path:$PWD" -c bash -c '
   lake exe transport-leanin-pool-wait-contract'
 ```
 
-Five standalone contracts carry their run commands in their file headers and have no `lake_exe`
-target, so each runs through `lake env lean ... --run` after `lake build TransportLeanin` and a
-peer compiled into a temporary directory outside the repository; each wraps its Lean program in a
-process timeout. The first four load the three LeanIn library `--load-dynlib` flags; the outbound
-mailbox contract also loads the LaneHandoff common and Mpsc libraries.
+Six standalone contracts carry their run commands in their file headers and have no `lake_exe`
+target, so each runs through `lake env lean ... --run` after `lake build TransportLeanin`; the
+five under `check/contracts/` also take a peer compiled into a temporary directory outside the
+repository, and each wraps its Lean program in a process timeout. The first four load the three
+LeanIn library `--load-dynlib` flags; the outbound mailbox contract also loads the LaneHandoff
+common and Mpsc libraries.
 `check/contracts/ConnectPlacementContract.lean` pins a driven-lane `Outbound.connect`: a lane-1
 task on a three-carrier executor, with lane 0's carrier thread held from the B-open wait through
 `Session.close` and lane 2 held across both stream outcomes, gets `.ok session` homed on lane 1,
@@ -599,6 +600,25 @@ nix develop "path:$PWD" -c bash -c '
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
     --run check/contracts/OutboundMailboxContract.lean "$artifacts/peer"'
+```
+
+`check/SettleAsDataGuardContract.lean` pins the compiled item guard on the connect race's spawned
+children through `TransportLeanin.InternalTesting.raceResolution`, with no socket, DNS, real clock,
+sleep, peer, or external file: a raw `IO.Error` thrown from the resolution child's first step or
+from an item queued through its shared route settles that child's handle and the race outcome with
+the injected error, the cancelled deadline child settles with its token set, the winner's token is
+not set, and no exception escapes the run. It loads the three LeanIn library `--load-dynlib` flags
+and runs in-process without a peer:
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build TransportLeanin &&
+  lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+    --run check/SettleAsDataGuardContract.lean'
 ```
 
 ## Scope

@@ -12,8 +12,11 @@
 # and paired-dispatcher-shape.sh) appear exactly once in the document and in
 # the advisory block; the advisory (non-gating) statement and the
 # PERFORMANCE.md pointer are present; the advisory block carries the WebSocket
-# shape entry, the serving-modes ws-serve coverage statement, and the two
-# paired driver shape bullets; the dispatch and outbound mailbox behavior
+# shape entry (including the 32 declared arms, the new meta keys, the
+# `wsbench concurrent` lines and bindings, the new options and defaults, and
+# both pinned and ordinary connection tasks lane-bound), the serving-modes
+# ws-serve coverage statement, and the two paired driver shape bullets; the
+# dispatch and outbound mailbox behavior
 # paragraphs, the outbound mailbox contract entry/command, the dispatch
 # mailbox-lanehandoff contract command and description, and the inventory's
 # existing anchors (the Checks heading, the Dependencies heading, and the last
@@ -30,6 +33,134 @@ if ! [ -f "$doc" ]; then
   printf 'FAIL doc: %s does not exist\n' "$doc" >&2
   exit 1
 fi
+
+# --- Same-run affirmative controls for absence detectors ---
+control_tmp="$(mktemp -d)"
+cleanup_control_tmp() {
+  rm -rf -- "$control_tmp"
+}
+trap cleanup_control_tmp EXIT
+control_clean="$control_tmp/clean.md"
+cp -- "$doc" "$control_clean"
+control_fail=0
+
+extract_block() {
+  sed -n '/^The benchmark surface has its own advisory/,/^## Dependencies$/{/^## Dependencies$/d;p}' "$1"
+}
+guard_block_process_vocab() {
+  local path="$1"
+  if grep -qF 'The benchmark surface has its own advisory' "$path"; then
+    extract_block "$path" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal)\b'
+  else
+    return 1
+  fi
+}
+guard_outbound_claims_lanehandoff() {
+  local path="$1" para
+  para="$(awk '
+    /^- `TransportLeanin\.H2\.Outbound` keeps its private `CommandMailbox`/ {on=1; print; next}
+    on && /^- / {exit}
+    on {print}
+  ' "$path")"
+  if [ -z "$para" ]; then
+    return 1
+  fi
+  printf '%s' "$para" | grep -qF -- 'LeanIn.Runtime.LaneHandoff.Mpsc'
+}
+guard_standalone_command_lanehandoff() {
+  local path="$1" contract="$2" block_text
+  block_text="$(awk -v p="$contract" '
+    /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
+    inblock && /^[[:space:]]*```[[:space:]]*$/ {
+      if (index(buf, p) > 0) print buf
+      inblock=0; buf=""; next
+    }
+    inblock {buf=buf $0 "\n"}
+  ' "$path")"
+  printf '%s\n' "$block_text" | grep -qF -- 'liblane_handoff'
+}
+guard_forbidden_vocab() {
+  grep -qE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b' "$1"
+}
+guard_local_home_path() {
+  grep -qF -- '/home/maren' "$1"
+}
+guard_dag_v023_path() {
+  grep -qF -- 'dag-v023' "$1"
+}
+guard_scratch_path() {
+  grep -qF -- 'scratch/' "$1"
+}
+guard_escape_artifacts() {
+  grep -qF -e '\u2014' -e '\u2192' "$1"
+}
+
+check_absence_control() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" ok=1
+  shift 4
+  if ! "$detector" "$dirty" "$@"; then
+    printf 'FAIL self-control: %s detector did not reject dirty text\n' "$name" >&2
+    ok=0
+  fi
+  if "$detector" "$clean" "$@"; then
+    printf 'FAIL self-control: %s detector rejected clean text\n' "$name" >&2
+    ok=0
+  fi
+  if [ "$ok" -eq 0 ]; then
+    control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control: %s detector rejects dirty and accepts clean\n' "$name"
+}
+
+cp -- "$control_clean" "$control_tmp/dirty-process-vocab.md"
+printf '\nplanner\n' >> "$control_tmp/dirty-process-vocab.md"
+check_absence_control forbidden-process-vocabulary guard_forbidden_vocab "$control_tmp/dirty-process-vocab.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-plan-vocab.md"
+printf '\nW13\n' >> "$control_tmp/dirty-plan-vocab.md"
+check_absence_control forbidden-plan-vocabulary guard_forbidden_vocab "$control_tmp/dirty-plan-vocab.md" "$control_clean"
+
+awk '/^## Dependencies$/{print "planner"; print; next} {print}' "$control_clean" > "$control_tmp/dirty-block-vocab.md"
+check_absence_control appended-block-vocabulary guard_block_process_vocab "$control_tmp/dirty-block-vocab.md" "$control_clean"
+
+awk '/^- `TransportLeanin\.H2\.Outbound` keeps its private `CommandMailbox`/ {print; print "LeanIn.Runtime.LaneHandoff.Mpsc"; next} {print}' "$control_clean" > "$control_tmp/dirty-outbound-para.md"
+check_absence_control outbound-paragraph-absence guard_outbound_claims_lanehandoff "$control_tmp/dirty-outbound-para.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-standalone.md"
+{
+  printf '\n```bash\n'
+  printf 'echo OutboundPinnedRecvContract.lean liblane_handoff\n'
+  printf '```\n'
+} >> "$control_tmp/dirty-standalone.md"
+check_absence_control standalone-command-lanehandoff guard_standalone_command_lanehandoff "$control_tmp/dirty-standalone.md" "$control_clean" 'OutboundPinnedRecvContract.lean'
+
+cp -- "$control_clean" "$control_tmp/dirty-local-path.md"
+printf '\n/home/maren/example\n' >> "$control_tmp/dirty-local-path.md"
+check_absence_control local-machine-path guard_local_home_path "$control_tmp/dirty-local-path.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-dag-path.md"
+printf '\ndag-v023\n' >> "$control_tmp/dirty-dag-path.md"
+check_absence_control dag-v023-path guard_dag_v023_path "$control_tmp/dirty-dag-path.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-scratch-path.md"
+printf '\nscratch/example\n' >> "$control_tmp/dirty-scratch-path.md"
+check_absence_control scratch-path guard_scratch_path "$control_tmp/dirty-scratch-path.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-escape-u2014.md"
+printf '%s\n' '\u2014' >> "$control_tmp/dirty-escape-u2014.md"
+check_absence_control escape-artifact-u2014 guard_escape_artifacts "$control_tmp/dirty-escape-u2014.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-escape-u2192.md"
+printf '%s\n' '\u2192' >> "$control_tmp/dirty-escape-u2192.md"
+check_absence_control escape-artifact-u2192 guard_escape_artifacts "$control_tmp/dirty-escape-u2192.md" "$control_clean"
+
+if [ "$control_fail" -ne 0 ]; then
+  printf 'FAIL self-control: absence detector control failed\n' >&2
+  exit 1
+fi
+rm -rf -- "$control_tmp"
+trap - EXIT
 
 for cmd in \
   bench/contracts/devshell-toolchains.sh \
@@ -49,7 +180,7 @@ for cmd in \
     fail=1
   fi
 done
-block="$(sed -n '/^The benchmark surface has its own advisory/,/^## Dependencies$/{/^## Dependencies$/d;p}' "$doc")"
+block="$(extract_block "$doc")"
 # shellcheck disable=SC2016
 block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serve-4-shape.sh' || true)"
 if [ "${block_command_count:-0}" -ne 1 ]; then
@@ -87,6 +218,14 @@ require_block_fact ws-shape-only 'while asserting output shape only and never'
 require_block_fact ws-executable '`bench-websocket`'
 require_block_fact ws-driver '`bench/scripts/run-websocket-bench.sh`'
 require_block_fact ws-serve-coverage 'the `ws-serve` upgrade mode is covered by the WebSocket shape contract'
+require_block_fact ws-arms 'covers 32 declared arms (22 existing plus 10 concurrent), the wrapper and driver options'
+require_block_fact ws-meta-connections 'the keyed `wsbench-meta` lines with required keys once (including `connections`, `in_flight`,'
+require_block_fact ws-meta-concurrent '`workers`, and `concurrent_construction`), one `wsbench validation <arm>=ok` line per declared'
+require_block_fact ws-measured-concurrent 'arm, and the measured upgrade, echo, concurrent, socket, and ceiling lines in declared arm'
+require_block_fact ws-concurrent-lines 'order across rounds with their `peer` bindings (including the `wsbench concurrent` lines with'
+require_block_fact ws-concurrent-bindings 'their `size`, `connections`, `in_flight`, `messages`, and `peer` bindings), while asserting output shape only and never'
+require_block_fact ws-options '`--connections`, `--in-flight`, and `--workers` (each defaulting to `4`), both pinned and ordinary connection tasks'
+require_block_fact ws-lane-bound 'bound to their starting carrier lane, `bench-websocket`, `bench/scripts/run-websocket-bench.sh`, and the `ws-serve`'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS ws-advisory: WebSocket advisory bullet and serving-modes coverage present\n'
 fi
@@ -120,11 +259,9 @@ fi
 
 # Vocabulary guard, scoped to the appended advisory block (lead-in line through
 # the Dependencies heading).
-if grep -qF 'The benchmark surface has its own advisory' "$doc"; then
-  if printf '%s\n' "$block" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal)\b'; then
-    printf 'FAIL vocabulary: process vocabulary in the appended block\n' >&2
-    fail=1
-  fi
+if guard_block_process_vocab "$doc"; then
+  printf 'FAIL vocabulary: process vocabulary in the appended block\n' >&2
+  fail=1
 fi
 if [ "$fail" -eq 0 ]; then
   printf 'PASS vocabulary: appended block clean\n'
@@ -252,7 +389,7 @@ if [ -z "$outbound_para" ]; then
   printf 'FAIL outbound-behavior: outbound paragraph anchor missing (bounds: "- TransportLeanin.H2.Outbound keeps its private CommandMailbox" through the next bullet)\n' >&2
   fail=1
   group_fail=1
-elif printf '%s' "$outbound_para" | grep -qF -- 'LeanIn.Runtime.LaneHandoff.Mpsc'; then
+elif guard_outbound_claims_lanehandoff "$doc"; then
   printf 'FAIL outbound-behavior: outbound paragraph claims LeanIn.Runtime.LaneHandoff.Mpsc\n' >&2
   fail=1
   group_fail=1
@@ -337,7 +474,7 @@ require_standalone_command() {
       group_fail=1
     fi
   done
-  if printf '%s\n' "$block_text" | grep -qF -- 'liblane_handoff'; then
+  if guard_standalone_command_lanehandoff "$doc" "$path"; then
     printf 'FAIL outbound-contract: standalone %s gained a liblane_handoff dynlib\n' "$path" >&2
     fail=1
     group_fail=1
@@ -444,27 +581,27 @@ fi
 
 # --- Whole-document guards ---
 group_fail=0
-if grep -qE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b' "$doc"; then
+if guard_forbidden_vocab "$doc"; then
   printf 'FAIL guards-lh: forbidden process or plan vocabulary\n' >&2
   fail=1
   group_fail=1
 fi
-if grep -qF -- '/home/maren' "$doc"; then
+if guard_local_home_path "$doc"; then
   printf 'FAIL guards-lh: machine-local /home/maren path\n' >&2
   fail=1
   group_fail=1
 fi
-if grep -qF -- 'dag-v023' "$doc"; then
+if guard_dag_v023_path "$doc"; then
   printf 'FAIL guards-lh: workflow dag-v023 path\n' >&2
   fail=1
   group_fail=1
 fi
-if grep -qF -- 'scratch/' "$doc"; then
+if guard_scratch_path "$doc"; then
   printf 'FAIL guards-lh: scratch path\n' >&2
   fail=1
   group_fail=1
 fi
-if grep -qF -e '\u2014' -e '\u2192' "$doc"; then
+if guard_escape_artifacts "$doc"; then
   printf 'FAIL guards-lh: escape artifact in document\n' >&2
   fail=1
   group_fail=1
