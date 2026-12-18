@@ -95,45 +95,75 @@ end RequestHead
 
 /-! ## Byte helpers -/
 
-/-- The index of the first `target` byte at or after `start`. -/
-private def findByte (bytes : ByteArray) (target : UInt8) (start : Nat := 0) : Option Nat :=
-  Id.run do
-    let mut i := start
-    while i < bytes.size do
-      if bytes.get! i == target then
-        return some i
-      i := i + 1
-    return none
+/-- The index of the first `target` byte in `[start, stop)`, or `none`. The scan walks indices
+without copying, so no slice is allocated to search. -/
+private def parseFindByteFrom (bytes : ByteArray) (target : UInt8) (i : Nat) (remaining : Nat) :
+    Option Nat :=
+  match remaining with
+  | 0 => none
+  | r + 1 =>
+    if bytes.get! i == target then
+      some i
+    else
+      parseFindByteFrom bytes target (i + 1) r
 
-/-- Whether a byte is an RFC 9110 token character. -/
-private def isTokenByte (b : UInt8) : Bool :=
-  isTokenChar (Char.ofNat b.toNat)
+private def parseFindByteInRange (bytes : ByteArray) (target : UInt8) (start stop : Nat) :
+    Option Nat :=
+  parseFindByteFrom bytes target start (stop - start)
 
-/-- Whether a byte is an RFC 9110 field-value octet: HTAB, SP, VCHAR, or obs-text. -/
-private def isFieldValueByte (b : UInt8) : Bool :=
-  isFieldValueChar (Char.ofNat b.toNat)
+/-- Whether any octet in `[start, stop)` is outside ASCII (`≥ 0x80`). A line of ASCII octets is
+valid UTF-8; a line carrying a higher octet takes the UTF-8 decoding path. -/
+private def parseHasNonAsciiFrom (bytes : ByteArray) (i : Nat) (remaining : Nat) : Bool :=
+  match remaining with
+  | 0 => false
+  | r + 1 =>
+    if 128 ≤ (bytes.get! i).toNat then true
+    else parseHasNonAsciiFrom bytes (i + 1) r
+
+private def parseHasNonAsciiInRange (bytes : ByteArray) (start stop : Nat) : Bool :=
+  parseHasNonAsciiFrom bytes start (stop - start)
 
 /-- Optional whitespace at a field value's edge: SP or HTAB only. -/
 private def isOptionalWhitespaceByte (b : UInt8) : Bool :=
   b == 32 || b == 9
 
-/-- Trim only SP and HTAB from both ends of a field value. Bytes other than those two are
-content, so a control octet at an edge is still malformed rather than trimmed away. -/
-private def trimFieldWhitespace (bytes : ByteArray) : ByteArray :=
-  Id.run do
-    let mut start := 0
-    let mut stop := bytes.size
-    while start < stop && isOptionalWhitespaceByte (bytes.get! start) do
-      start := start + 1
-    while start < stop && isOptionalWhitespaceByte (bytes.get! (stop - 1)) do
-      stop := stop - 1
-    return bytes.extract start stop
+/-- Advance past leading SP and HTAB in `[i, i + remaining)`. -/
+private def parseTrimLeftFrom (bytes : ByteArray) (i : Nat) (remaining : Nat) : Nat :=
+  match remaining with
+  | 0 => i
+  | r + 1 =>
+    if isOptionalWhitespaceByte (bytes.get! i) then
+      parseTrimLeftFrom bytes (i + 1) r
+    else i
 
-/-- Field octets as the one-character-per-octet carrier `Header.value` stores: each octet becomes
-the character of the same code point. No UTF-8 decoding happens, so a raw obs-text octet such as
-`0x80` stays `0x80` rather than becoming its two-octet UTF-8 spelling. -/
-private def octetsToFieldText (bytes : ByteArray) : String :=
-  String.ofList (bytes.toList.map fun b => Char.ofNat b.toNat)
+/-- Retreat from `stop` over trailing SP and HTAB, taking at most `remaining` steps. -/
+private def parseTrimRightFrom (bytes : ByteArray) (stop : Nat) (remaining : Nat) : Nat :=
+  match remaining with
+  | 0 => stop
+  | r + 1 =>
+    if isOptionalWhitespaceByte (bytes.get! (stop - 1)) then
+      parseTrimRightFrom bytes (stop - 1) r
+    else stop
+
+/-- The characters of `[start, start + remaining)` in order, built by walking the range from its
+last octet backward and consing each character onto the accumulator, so the recursion is
+tail-recursive and each octet becomes the character of the same code point. -/
+private def parseCharsFromBytesAux (bytes : ByteArray) (start : Nat) (remaining : Nat)
+    (acc : List Char) : List Char :=
+  match remaining with
+  | 0 => acc
+  | r + 1 =>
+    let b := bytes.get! (start + r)
+    parseCharsFromBytesAux bytes start r (Char.ofNat b.toNat :: acc)
+
+private def parseCharsFromBytes (bytes : ByteArray) (start stop : Nat) : List Char :=
+  parseCharsFromBytesAux bytes start (stop - start) []
+
+/-- The octets of `[start, stop)` as the one-character-per-octet carrier `Header.value` stores:
+each octet becomes the character of the same code point. No UTF-8 decoding happens, so a raw
+obs-text octet such as `0x80` stays U+0080 rather than becoming its two-octet UTF-8 spelling. -/
+private def parseRangeText (bytes : ByteArray) (start stop : Nat) : String :=
+  String.ofList (parseCharsFromBytes bytes start stop)
 
 /-- Decode bytes for an error diagnostic: valid UTF-8 text is preserved, and other bytes render as
 their decimal values so the diagnostic still names what arrived. -/
@@ -188,10 +218,477 @@ private def isH1VersionToken (token : String) : Bool :=
 
 /-! ## Request-head parsing -/
 
-/-- Parse the request line: exactly three SP-separated pieces — a method token, an origin-form
-target, and an HTTP-version token — each validated on its own. `String.splitOn` yields one more
-piece than there are separators, so the three-piece pattern admits exactly the two single SP
-octets the grammar has; a doubled or trailing separator is malformed rather than normalized. -/
+/-- Whether a byte is an ASCII hexadecimal digit, the only digit a percent escape may carry. -/
+private def parseIsAsciiHexDigitByte (b : UInt8) : Bool :=
+  isAsciiHexDigit (Char.ofNat b.toNat)
+
+/-- An RFC 3986 `pchar` tested on one octet. -/
+private def parseIsPcharByte (b : UInt8) : Bool :=
+  isPcharChar (Char.ofNat b.toNat)
+
+/-- An ASCII decimal digit octet. -/
+private def parseIsAsciiDecimalByte (b : UInt8) : Bool :=
+  let n := b.toNat
+  48 ≤ n && n ≤ 57
+
+/-- Whether the octets after the leading `/` are the rest of an origin-form target: `pchar` or
+`/`, plus `?`, and a `%` that begins exactly two hexadecimal digits. -/
+private def parseIsTargetTailBytesFrom (bytes : ByteArray) (i : Nat) (remaining : Nat) : Bool :=
+  match remaining with
+  | 0 => true
+  | r + 1 =>
+    let b := bytes.get! i
+    if b == 37 then
+      match r with
+      | 0 => false
+      | r1 + 1 =>
+        match r1 with
+        | 0 => false
+        | r2 + 1 =>
+          if parseIsAsciiHexDigitByte (bytes.get! (i + 1)) then
+            if parseIsAsciiHexDigitByte (bytes.get! (i + 2)) then
+              parseIsTargetTailBytesFrom bytes (i + 3) r2
+            else false
+          else false
+    else if parseIsPcharByte b || b == 47 || b == 63 then
+      parseIsTargetTailBytesFrom bytes (i + 1) r
+    else false
+
+/-- Whether `[start, stop)` is an origin-form target: a slash-led path with an optional query,
+reported without decoding or normalizing. -/
+private def parseIsOriginFormTargetRange (bytes : ByteArray) (start stop : Nat) : Bool :=
+  if start < stop then
+    if bytes.get! start == 47 then
+      parseIsTargetTailBytesFrom bytes (start + 1) (stop - start - 1)
+    else false
+  else false
+
+/-- The index of the first CRLFCRLF whose four octets all lie inside the first `limit` input
+octets. The scan walks indices only, so a large input is never copied to bound the head; a
+terminator ending exactly at `limit` is eligible. -/
+private def parseFindHeadEndFrom (input : ByteArray) (i : Nat) (remaining : Nat) : Option Nat :=
+  match remaining with
+  | 0 => none
+  | r + 1 =>
+    if input.get! i == 13 && input.get! (i + 1) == 10 &&
+        input.get! (i + 2) == 13 && input.get! (i + 3) == 10 then
+      some i
+    else
+      parseFindHeadEndFrom input (i + 1) r
+
+private def findHeadEndWithin (input : ByteArray) (limit : Nat) : Option Nat :=
+  let bound := min input.size limit
+  if bound < 4 then none
+  else parseFindHeadEndFrom input 0 (bound - 3)
+
+/-- Whether a line feed in `[0, stop)` is not immediately preceded by a carriage return. -/
+private def parseHasBareLfFrom (input : ByteArray) (i : Nat) (remaining : Nat) : Bool :=
+  match remaining with
+  | 0 => false
+  | r + 1 =>
+    if input.get! i == 10 && (i == 0 || input.get! (i - 1) != 13) then true
+    else parseHasBareLfFrom input (i + 1) r
+
+private def parseHasBareLfSlice (input : ByteArray) (stop : Nat) : Bool :=
+  parseHasBareLfFrom input 0 stop
+
+/-- Count line-feed octets in `[i, i + remaining)`. Callers have already refused any line feed
+that is not part of a CRLF, so this equals the number of CRLF pairs separating the lines. -/
+private def parseCountLfFrom (bytes : ByteArray) (i : Nat) (remaining : Nat) (acc : Nat) : Nat :=
+  match remaining with
+  | 0 => acc
+  | r + 1 =>
+    if bytes.get! i == 10 then
+      parseCountLfFrom bytes (i + 1) r (acc + 1)
+    else
+      parseCountLfFrom bytes (i + 1) r acc
+
+/-- The index of the carriage return of the first CRLF pair at or after `i` within `remaining`
+bytes. Callers have already refused any line feed that is not part of a CRLF, so the first line
+feed found starts a CRLF pair at the octet before it. -/
+private def parseFindCrlfFrom (bytes : ByteArray) (i : Nat) (remaining : Nat) : Option Nat :=
+  match parseFindByteFrom bytes 10 i remaining with
+  | some lf => some (lf - 1)
+  | none => none
+
+/-- A successful byte scan returns an index inside `[i, i + remaining)`. -/
+private theorem parseFindByteFrom_some_bounds (bytes : ByteArray) (target : UInt8) :
+    ∀ (i remaining j : Nat),
+      parseFindByteFrom bytes target i remaining = some j →
+      i ≤ j ∧ j < i + remaining := by
+  intro i remaining
+  induction remaining generalizing i with
+  | zero =>
+      intro j h
+      simp [parseFindByteFrom] at h
+  | succ r ih =>
+      intro j h
+      unfold parseFindByteFrom at h
+      by_cases hit : (bytes.get! i == target) = true
+      · simp only [hit, ite_true, Option.some.injEq] at h
+        subst h
+        constructor <;> omega
+      · simp only [hit, Bool.false_eq_true, ite_false] at h
+        have hb := ih (i + 1) j h
+        omega
+
+/-- A successful range scan returns an index inside `[start, stop)`. -/
+private theorem parseFindByteInRange_some_bounds (bytes : ByteArray) (target : UInt8)
+    (start stop j : Nat)
+    (h : parseFindByteInRange bytes target start stop = some j) :
+    start ≤ j ∧ j < stop := by
+  have hb := parseFindByteFrom_some_bounds bytes target start (stop - start) j h
+  omega
+
+/-- Whether an octet is an RFC 9110 token character. -/
+private def parseIsTokenByte (b : UInt8) : Bool :=
+  isTokenChar (Char.ofNat b.toNat)
+
+/-- Whether an octet is a permitted field-value octet: HTAB, SP, VCHAR, or obs-text. -/
+private def parseIsFieldValueByte (b : UInt8) : Bool :=
+  isFieldValueChar (Char.ofNat b.toNat)
+
+/-- Whether every octet in `[start, start + remaining)` is a token octet. -/
+private def parseAllTokenBytesFrom (bytes : ByteArray) (start : Nat) (remaining : Nat) : Bool :=
+  match remaining with
+  | 0 => true
+  | r + 1 =>
+    if parseIsTokenByte (bytes.get! (start + r)) then
+      parseAllTokenBytesFrom bytes start r
+    else false
+
+/-- Whether every octet in `[start, start + remaining)` is a permitted field-value octet. -/
+private def parseAllFieldValueBytesFrom (bytes : ByteArray) (start : Nat) (remaining : Nat) : Bool :=
+  match remaining with
+  | 0 => true
+  | r + 1 =>
+    if parseIsFieldValueByte (bytes.get! (start + r)) then
+      parseAllFieldValueBytesFrom bytes start r
+    else false
+
+/-- A token-byte range scan establishes that the character list built from that range carries
+only token characters. -/
+private theorem parseCharsAuxAllToken_of_bytes (bytes : ByteArray) (start : Nat) :
+    ∀ (remaining : Nat) (acc : List Char),
+      acc.all isTokenChar = true →
+      parseAllTokenBytesFrom bytes start remaining = true →
+      (parseCharsFromBytesAux bytes start remaining acc).all isTokenChar = true := by
+  intro remaining
+  induction remaining with
+  | zero =>
+      intro acc hAcc _
+      exact hAcc
+  | succ r ih =>
+      intro acc hAcc hBytes
+      unfold parseAllTokenBytesFrom at hBytes
+      by_cases hByte : parseIsTokenByte (bytes.get! (start + r)) = true
+      · simp only [hByte, ite_true] at hBytes
+        have hAcc' : (Char.ofNat (bytes.get! (start + r)).toNat :: acc).all isTokenChar = true := by
+          rw [List.all_cons]
+          have h1 : isTokenChar (Char.ofNat (bytes.get! (start + r)).toNat) = true := by
+            simpa [parseIsTokenByte] using hByte
+          simp [h1, hAcc]
+        have hTail := ih (Char.ofNat (bytes.get! (start + r)).toNat :: acc) hAcc' hBytes
+        unfold parseCharsFromBytesAux
+        exact hTail
+      · simp [hByte] at hBytes
+
+/-- A field-value-byte range scan establishes that the character list built from that range
+carries only permitted field-value characters. -/
+private theorem parseCharsAuxAllFieldValue_of_bytes (bytes : ByteArray) (start : Nat) :
+    ∀ (remaining : Nat) (acc : List Char),
+      acc.all isFieldValueChar = true →
+      parseAllFieldValueBytesFrom bytes start remaining = true →
+      (parseCharsFromBytesAux bytes start remaining acc).all isFieldValueChar = true := by
+  intro remaining
+  induction remaining with
+  | zero =>
+      intro acc hAcc _
+      exact hAcc
+  | succ r ih =>
+      intro acc hAcc hBytes
+      unfold parseAllFieldValueBytesFrom at hBytes
+      by_cases hByte : parseIsFieldValueByte (bytes.get! (start + r)) = true
+      · simp only [hByte, ite_true] at hBytes
+        have hAcc' : (Char.ofNat (bytes.get! (start + r)).toNat :: acc).all isFieldValueChar = true := by
+          rw [List.all_cons]
+          have h1 : isFieldValueChar (Char.ofNat (bytes.get! (start + r)).toNat) = true := by
+            simpa [parseIsFieldValueByte] using hByte
+          simp [h1, hAcc]
+        have hTail := ih (Char.ofNat (bytes.get! (start + r)).toNat :: acc) hAcc' hBytes
+        unfold parseCharsFromBytesAux
+        exact hTail
+      · simp [hByte] at hBytes
+
+/-- A successful field-value byte scan makes every scanned octet a permitted field-value octet. -/
+private theorem parseAllFieldValueBytes_check (bytes : ByteArray) :
+    ∀ (start remaining : Nat),
+      parseAllFieldValueBytesFrom bytes start remaining = true →
+      ∀ i, start ≤ i → i < start + remaining →
+        parseIsFieldValueByte (bytes.get! i) = true := by
+  intro start remaining
+  induction remaining generalizing start with
+  | zero =>
+      intro _ i _ hlt
+      omega
+  | succ r ih =>
+      intro h i hi hlt
+      unfold parseAllFieldValueBytesFrom at h
+      by_cases hByte : parseIsFieldValueByte (bytes.get! (start + r)) = true
+      · simp only [hByte, ite_true] at h
+        by_cases hEq : i = start + r
+        · simpa [hEq] using hByte
+        · exact ih start h i hi (by omega)
+      · simp [hByte] at h
+
+/-- A range whose every octet is a permitted field-value octet scans true. -/
+private theorem parseAllFieldValueBytes_of_forall (bytes : ByteArray) :
+    ∀ (start remaining : Nat),
+      (∀ i, start ≤ i → i < start + remaining →
+        parseIsFieldValueByte (bytes.get! i) = true) →
+      parseAllFieldValueBytesFrom bytes start remaining = true := by
+  intro start remaining
+  induction remaining generalizing start with
+  | zero =>
+      intro _
+      rfl
+  | succ r ih =>
+      intro h
+      unfold parseAllFieldValueBytesFrom
+      have hLast := h (start + r) (by omega) (by omega)
+      simp only [hLast, ite_true]
+      apply ih
+      intro i hi hlt
+      exact h i (by omega) (by omega)
+
+/-- A subrange of a valid field-value byte range is valid. -/
+private theorem parseAllFieldValueBytes_subrange (bytes : ByteArray) (a remaining : Nat)
+    (hAll : parseAllFieldValueBytesFrom bytes a remaining = true)
+    (a' count : Nat) (hle : a ≤ a') (hend : a' + count ≤ a + remaining) :
+    parseAllFieldValueBytesFrom bytes a' count = true := by
+  apply parseAllFieldValueBytes_of_forall bytes a' count
+  intro i hi hlt
+  exact parseAllFieldValueBytes_check bytes a remaining hAll i (by omega) (by omega)
+
+/-- Leading SP/HTAB trimming never moves the start before its input index. -/
+private theorem parseTrimLeftFrom_ge (bytes : ByteArray) (i remaining : Nat) :
+    i ≤ parseTrimLeftFrom bytes i remaining := by
+  induction remaining generalizing i with
+  | zero => exact Nat.le_refl i
+  | succ r ih =>
+    unfold parseTrimLeftFrom
+    by_cases hws : isOptionalWhitespaceByte (bytes.get! i) = true
+    · simp only [hws, ite_true]
+      exact Nat.le_trans (Nat.le_succ i) (ih (i + 1))
+    · simp [hws]
+
+/-- Leading SP/HTAB trimming consumes at most the given remaining octets. -/
+private theorem parseTrimLeftFrom_le (bytes : ByteArray) (i remaining : Nat) :
+    parseTrimLeftFrom bytes i remaining ≤ i + remaining := by
+  induction remaining generalizing i with
+  | zero => exact Nat.le_refl i
+  | succ r ih =>
+    unfold parseTrimLeftFrom
+    by_cases hws : isOptionalWhitespaceByte (bytes.get! i) = true
+    · simp only [hws, ite_true]
+      have := ih (i + 1)
+      omega
+    · simp [hws]
+
+/-- Trailing SP/HTAB trimming never moves the stop past its input index. -/
+private theorem parseTrimRightFrom_le (bytes : ByteArray) (stop remaining : Nat) :
+    parseTrimRightFrom bytes stop remaining ≤ stop := by
+  induction remaining generalizing stop with
+  | zero => exact Nat.le_refl stop
+  | succ r ih =>
+    unfold parseTrimRightFrom
+    by_cases hws : isOptionalWhitespaceByte (bytes.get! (stop - 1)) = true
+    · simp only [hws, ite_true]
+      have := ih (stop - 1)
+      omega
+    · simp [hws]
+
+/-- Trailing SP/HTAB trimming consumes at most the given remaining octets. -/
+private theorem parseTrimRightFrom_ge (bytes : ByteArray) (stop remaining : Nat)
+    (h : remaining ≤ stop) : stop - remaining ≤ parseTrimRightFrom bytes stop remaining := by
+  induction remaining generalizing stop with
+  | zero => simp [parseTrimRightFrom]
+  | succ r ih =>
+    have hpos : 1 ≤ stop := by omega
+    unfold parseTrimRightFrom
+    by_cases hws : isOptionalWhitespaceByte (bytes.get! (stop - 1)) = true
+    · simp only [hws, ite_true]
+      have h1 : r ≤ stop - 1 := by omega
+      have hres := ih (stop - 1) h1
+      omega
+    · simp [hws]
+
+/-- A positive-length character range is nonempty. -/
+private theorem parseCharsFromBytesAux_ne_nil (bytes : ByteArray) (start : Nat) :
+    ∀ (remaining : Nat) (acc : List Char), 0 < remaining →
+      parseCharsFromBytesAux bytes start remaining acc ≠ [] := by
+  intro remaining
+  induction remaining with
+  | zero => intro acc h; omega
+  | succ r ih =>
+    intro acc _
+    cases r with
+    | zero =>
+      simp [parseCharsFromBytesAux]
+    | succ r' =>
+      unfold parseCharsFromBytesAux
+      exact ih (Char.ofNat (bytes.get! (start + (r' + 1))).toNat :: acc) (by omega)
+
+/-- The validity proof for a header whose name and value char lists have already been checked:
+a nonempty token name and a value list whose every character is a permitted field octet.
+`String.toList_ofList` connects the `String.ofList` carrier back to those checked lists. -/
+private theorem parseHeaderValidOfLists (nameList valueList : List Char)
+    (hNonEmpty : nameList ≠ [])
+    (hToken : nameList.all isTokenChar = true)
+    (hValue : valueList.all isFieldValueChar = true) :
+    Header.Valid (String.ofList nameList) (String.ofList valueList) := by
+  unfold Header.Valid Header.validateNameValue
+  rw [String.toList_ofList, String.toList_ofList]
+  have hNotEmp : (String.ofList nameList).isEmpty = false := by
+    rw [String.isEmpty_eq_false_iff]
+    intro hEq
+    exact hNonEmpty ((String.ofList_eq_empty_iff (l := nameList)).mp hEq)
+  simp [hNotEmp, hToken, hValue]
+
+/-- Parse one field line range `[start, stop)` from its raw octets. A line starting with SP or
+HTAB is obsolete line folding (RFC 9112 §5.2), which is refused rather than joined. The name byte
+range must be a token and the raw value byte range may carry only permitted field octets; the raw
+value is validated before SP/HTAB are trimmed from its edges, and the trimmed value octets map one
+to one onto `Header.value` characters. Each final string is built once from its validated range,
+and the header is constructed through the validated public route with the proof of the byte-range
+checks. -/
+private def parseFieldLineAt (input : ByteArray) (start stop : Nat) : Except Error Header :=
+  if start == stop then
+    .error (.malformedFieldLine "an empty field line")
+  else if isOptionalWhitespaceByte (input.get! start) then
+    .error .obsFold
+  else
+    match hColon : parseFindByteInRange input 58 start stop with
+    | none =>
+      .error (.malformedFieldLine
+        s!"a field line has no colon: {reprStr (bytesText (input.extract start stop))}")
+    | some colon =>
+      have hBounds : start ≤ colon ∧ colon < stop :=
+        parseFindByteInRange_some_bounds input 58 start stop colon hColon
+      if hColonStart : colon = start then
+        .error (.malformedFieldLine
+          s!"a field line has an empty name: {reprStr (bytesText (input.extract start stop))}")
+      else
+        have hStartLtColon : start < colon := by omega
+        let nameLen := colon - start
+        if hTokenBytes : parseAllTokenBytesFrom input start nameLen then
+          let valueStart := colon + 1
+          let rawValueLen := stop - valueStart
+          if hRawValueBytes : parseAllFieldValueBytesFrom input valueStart rawValueLen then
+            let trimmedStart := parseTrimLeftFrom input valueStart rawValueLen
+            let trimmedStop := parseTrimRightFrom input stop (stop - trimmedStart)
+            have hStartGe : valueStart ≤ trimmedStart :=
+              parseTrimLeftFrom_ge input valueStart rawValueLen
+            have hStartLeStop : trimmedStart ≤ stop := by
+              have hle := parseTrimLeftFrom_le input valueStart rawValueLen
+              omega
+            have hStopLe : trimmedStop ≤ stop :=
+              parseTrimRightFrom_le input stop (stop - trimmedStart)
+            have hOrder : trimmedStart ≤ trimmedStop := by
+              have hge := parseTrimRightFrom_ge input stop (stop - trimmedStart)
+                (Nat.sub_le stop trimmedStart)
+              omega
+            have hTrimmedBytes : parseAllFieldValueBytesFrom input trimmedStart
+                (trimmedStop - trimmedStart) = true := by
+              apply parseAllFieldValueBytes_subrange input valueStart rawValueLen hRawValueBytes
+                trimmedStart (trimmedStop - trimmedStart) hStartGe
+              omega
+            let nameList := parseCharsFromBytes input start colon
+            have hNameList :=
+              parseCharsAuxAllToken_of_bytes input start nameLen [] (by rfl) hTokenBytes
+            let valueList := parseCharsFromBytes input trimmedStart trimmedStop
+            have hValueList :=
+              parseCharsAuxAllFieldValue_of_bytes input trimmedStart (trimmedStop - trimmedStart)
+                [] (by rfl) hTrimmedBytes
+            have hNameNonEmpty : nameList ≠ [] :=
+              parseCharsFromBytesAux_ne_nil input start nameLen [] (by omega)
+            let name := String.ofList nameList
+            let value := String.ofList valueList
+            .ok (Header.ofValid name value
+              (parseHeaderValidOfLists nameList valueList hNameNonEmpty hNameList hValueList))
+          else
+            .error (.malformedFieldLine
+              s!"a field value carries a control character: {reprStr (bytesText (input.extract start stop))}")
+        else
+          .error (.malformedFieldLine
+            s!"a field name is not a token: {reprStr (bytesText (input.extract start colon))}")
+
+/-- Parse `remaining` field lines in order from `cursor` within `[cursor, limit)`, appending each
+successful header and stopping at the first refusal. -/
+private def parseFieldLinesAt (input : ByteArray) (cursor limit : Nat) (remaining : Nat)
+    (headers : Array Header) : Except Error (Array Header) :=
+  match remaining with
+  | 0 => .ok headers
+  | r + 1 =>
+    match parseFindCrlfFrom input cursor (limit - cursor) with
+    | some c =>
+      match parseFieldLineAt input cursor c with
+      | .error e => .error e
+      | .ok header => parseFieldLinesAt input (c + 2) limit r (headers.push header)
+    | none =>
+      match parseFieldLineAt input cursor limit with
+      | .error e => .error e
+      | .ok header => parseFieldLinesAt input limit limit r (headers.push header)
+
+/-- A built-in method matching the exact ASCII spelling in `[start, stop)`, or `none`. -/
+private def parseBuiltinMethodFromRange (bytes : ByteArray) (start stop : Nat) : Option Method :=
+  match stop - start with
+  | 3 =>
+    let b0 := bytes.get! start
+    let b1 := bytes.get! (start + 1)
+    let b2 := bytes.get! (start + 2)
+    if b0 == 71 && b1 == 69 && b2 == 84 then some .get
+    else if b0 == 80 && b1 == 85 && b2 == 84 then some .put
+    else none
+  | 4 =>
+    let b0 := bytes.get! start
+    let b1 := bytes.get! (start + 1)
+    let b2 := bytes.get! (start + 2)
+    let b3 := bytes.get! (start + 3)
+    if b0 == 80 && b1 == 79 && b2 == 83 && b3 == 84 then some .post
+    else if b0 == 72 && b1 == 69 && b2 == 65 && b3 == 68 then some .head
+    else none
+  | 5 =>
+    if bytes.get! start == 80 && bytes.get! (start + 1) == 65 &&
+        bytes.get! (start + 2) == 84 && bytes.get! (start + 3) == 67 &&
+        bytes.get! (start + 4) == 72 then some .patch
+    else none
+  | 6 =>
+    if bytes.get! start == 68 && bytes.get! (start + 1) == 69 &&
+        bytes.get! (start + 2) == 76 && bytes.get! (start + 3) == 69 &&
+        bytes.get! (start + 4) == 84 && bytes.get! (start + 5) == 69 then some .delete
+    else none
+  | _ => none
+
+/-- The version for an exact `HTTP/<digit>.<digit>` token in `[start, stop)`, or `none`. -/
+private def parseH1VersionRange (bytes : ByteArray) (start stop : Nat) : Option Version :=
+  match stop - start with
+  | 8 =>
+    if bytes.get! start == 72 && bytes.get! (start + 1) == 84 &&
+        bytes.get! (start + 2) == 84 && bytes.get! (start + 3) == 80 &&
+        bytes.get! (start + 4) == 47 && bytes.get! (start + 6) == 46 then
+      let major := bytes.get! (start + 5)
+      let minor := bytes.get! (start + 7)
+      if parseIsAsciiDecimalByte major && parseIsAsciiDecimalByte minor then
+        some { major := major.toNat - 48, minor := some (minor.toNat - 48) }
+      else none
+    else none
+  | _ => none
+
+/-- Parse a request line carrying a non-ASCII octet or invalid UTF-8 by decoding the whole line,
+preserving the exact UTF-8 diagnostic and the `String.splitOn` / string-validation behavior of
+the text path. Accepted request lines are pure ASCII, so the byte scanner handles every accepted
+line. -/
 private def parseRequestLine (line : ByteArray) : Except Error (Method × String × Version) := do
   let text ←
     match String.fromUTF8? line with
@@ -218,57 +715,102 @@ private def parseRequestLine (line : ByteArray) : Except Error (Method × String
     throw (.malformedRequestLine
       s!"expected '<method> <target> HTTP-version': {reprStr text}")
 
-/-- Parse one field line from its raw octets. A line starting with SP or HTAB is obsolete line
-folding (RFC 9112 §5.2), which is refused rather than joined. The name must be a token and the
-value may carry only permitted field octets; the value's edge whitespace is trimmed after
-validation, and its remaining octets map one to one onto `Header.value` characters. -/
-private def parseFieldLine (line : ByteArray) : Except Error Header := do
-  if line.size == 0 then
-    throw (.malformedFieldLine "an empty field line")
-  if isOptionalWhitespaceByte (line.get! 0) then
-    throw .obsFold
-  let colon ←
-    match findByte line 58 with
-    | some colon => pure colon
-    | none =>
-      throw (.malformedFieldLine
-        s!"a field line has no colon: {reprStr (bytesText line)}")
-  let nameBytes := line.extract 0 colon
-  let valueBytes := line.extract (colon + 1) line.size
-  if nameBytes.size == 0 then
-    throw (.malformedFieldLine
-      s!"a field line has an empty name: {reprStr (bytesText line)}")
-  if !nameBytes.toList.all isTokenByte then
-    throw (.malformedFieldLine
-      s!"a field name is not a token: {reprStr (bytesText nameBytes)}")
-  if !valueBytes.toList.all isFieldValueByte then
-    throw (.malformedFieldLine
-      s!"a field value carries a control character: {reprStr (bytesText line)}")
-  let name := octetsToFieldText nameBytes
-  let value := octetsToFieldText (trimFieldWhitespace valueBytes)
-  match Header.of? name value with
-  | .ok header => pure header
-  | .error (.emptyName) =>
-    throw (.malformedFieldLine
-      s!"a field line has an empty name: {reprStr (bytesText line)}")
-  | .error (.nonTokenName name) =>
-    throw (.malformedFieldLine s!"a field name is not a token: {reprStr name}")
-  | .error (.controlInValue name) =>
-    throw (.malformedFieldLine
-      s!"a field value carries a control character: {reprStr name}")
+/-- Validate the request-line method token in `[start, stop)`: match a built-in spelling on
+bytes, otherwise build the token and take the validated extension route. -/
+private def parseRequestLineMethod (input : ByteArray) (start stop : Nat) :
+    Except Error Method :=
+  match parseBuiltinMethodFromRange input start stop with
+  | some method => .ok method
+  | none =>
+    let token := parseRangeText input start stop
+    match MethodToken.of? token with
+    | some methodToken => .ok (Method.extension methodToken)
+    | none => .error (.invalidMethod token)
 
-/-- The index of the first CRLFCRLF whose four octets all lie inside the first `limit` input
-octets. The scan walks indices only, so a large input is never copied to bound the head; a
-terminator ending exactly at `limit` is eligible. -/
-private def findHeadEndWithin (input : ByteArray) (limit : Nat) : Option Nat :=
-  Id.run do
-    let mut i := 0
-    while i + 3 < limit do
-      if input.get! i == 13 && input.get! (i + 1) == 10 &&
-          input.get! (i + 2) == 13 && input.get! (i + 3) == 10 then
-        return some i
-      i := i + 1
-    return none
+/-- Parse the request line range `[start, stop)`: exactly two SP octets separating a method
+token, origin-form target, and version token, each validated on its own. Any line carrying a
+non-ASCII octet takes the decoding path. -/
+private def parseRequestLineAt (input : ByteArray) (start stop : Nat) :
+    Except Error (Method × String × Version) :=
+  if parseHasNonAsciiInRange input start stop then
+    parseRequestLine (input.extract start stop)
+  else
+    match parseFindByteInRange input 32 start stop with
+    | none =>
+      .error (.malformedRequestLine
+        s!"expected '<method> <target> HTTP-version': {reprStr (parseRangeText input start stop)}")
+    | some sp1 =>
+      match parseFindByteInRange input 32 (sp1 + 1) stop with
+      | none =>
+        .error (.malformedRequestLine
+          s!"expected '<method> <target> HTTP-version': {reprStr (parseRangeText input start stop)}")
+      | some sp2 =>
+        match parseFindByteInRange input 32 (sp2 + 1) stop with
+        | some _ =>
+          .error (.malformedRequestLine
+            s!"expected '<method> <target> HTTP-version': {reprStr (parseRangeText input start stop)}")
+        | none =>
+          match parseRequestLineMethod input start sp1 with
+          | .error e => .error e
+          | .ok method =>
+            if parseIsOriginFormTargetRange input (sp1 + 1) sp2 then
+              match parseH1VersionRange input (sp2 + 1) stop with
+              | some version =>
+                .ok (method, parseRangeText input (sp1 + 1) sp2, version)
+              | none =>
+                .error (.invalidVersion (parseRangeText input (sp2 + 1) stop))
+            else
+              .error (.invalidTarget (parseRangeText input (sp1 + 1) sp2))
+
+/-- Parse the head content before its terminating CRLFCRLF: refuse more field lines than the
+caller allows before validating the request line or any field line, then parse the request line
+and each field line in received order. -/
+private def parseHeadContent (input : ByteArray) (idx fieldCount maxHeaderFields : Nat) :
+    Except Error RequestHead :=
+  if fieldCount > maxHeaderFields then
+    .error (.tooManyHeaderFields maxHeaderFields)
+  else
+    match parseFindCrlfFrom input 0 idx with
+    | none =>
+      match parseRequestLineAt input 0 idx with
+      | .error e => .error e
+      | .ok (method, target, version) =>
+        .ok ({ method := method, target := target, version := version, headers := #[] } : RequestHead)
+    | some firstCrlf =>
+      match parseRequestLineAt input 0 firstCrlf with
+      | .error e => .error e
+      | .ok (method, target, version) =>
+        match parseFieldLinesAt input (firstCrlf + 2) idx fieldCount #[] with
+        | .error e => .error e
+        | .ok headers =>
+          .ok { method := method, target := target, version := version, headers := headers }
+
+/-- Handle a head whose terminating CRLFCRLF starts at `idx`: refuse a bare LF in the head
+before counting field lines, then parse the head content and return the remaining bytes. -/
+private def parseRequestHeadFound (input : ByteArray) (maxHeaderFields idx : Nat) :
+    Except Error (RequestHead × ByteArray) :=
+  let size := idx + 4
+  if parseHasBareLfSlice input size then
+    .error .bareLf
+  else
+    let fieldCount := parseCountLfFrom input 0 idx 0
+    match parseHeadContent input idx fieldCount maxHeaderFields with
+    | .error e => .error e
+    | .ok head =>
+      let rest := if size == input.size then ByteArray.empty else input.extract size input.size
+      .ok (head, rest)
+
+/-- Refuse an input with no head terminator inside `maxHeadBytes`: past the octet bound is
+`.headTooLarge` even when a bare line feed is present, otherwise a bare line feed is `.bareLf`
+and a short input is `.headIncomplete`. -/
+private def parseRequestHeadNotFound (input : ByteArray) (maxHeadBytes : Nat) :
+    Except Error (RequestHead × ByteArray) :=
+  if input.size > maxHeadBytes then
+    .error (.headTooLarge maxHeadBytes)
+  else if parseHasBareLfSlice input input.size then
+    .error .bareLf
+  else
+    .error .headIncomplete
 
 /-- Parse one request head and return it with the bytes after it. The caller's `Limits` bound the
 head octets through the terminating CRLFCRLF and the number of field lines. A terminator counts
@@ -278,31 +820,11 @@ bound is complete and is never scanned past it. An input that ends inside the he
 after the head are returned as the remainder for the adapter's body reader or the connection
 owner, however many they are. The target is returned exactly as the request line carried it. -/
 def parseRequestHead (limits : Http.Wire.Limits) (input : ByteArray) :
-    Except Error (RequestHead × ByteArray) := do
+    Except Error (RequestHead × ByteArray) :=
   let limit := min input.size limits.maxHeadBytes
-  let (block, rest) ←
-    match findHeadEndWithin input limit with
-    | some idx =>
-      let size := idx + 4
-      if hasBareLf (input.extract 0 size) then
-        throw .bareLf
-      else
-        pure (input.extract 0 size, input.extract size input.size)
-    | none =>
-      if input.size > limits.maxHeadBytes then
-        throw (.headTooLarge limits.maxHeadBytes)
-      else if hasBareLf input then
-        throw .bareLf
-      else
-        throw .headIncomplete
-  let lines := splitCrlf (block.extract 0 (block.size - 4))
-  if lines.size - 1 > limits.maxHeaderFields then
-    throw (.tooManyHeaderFields limits.maxHeaderFields)
-  let (method, target, version) ← parseRequestLine (lines.getD 0 .empty)
-  let headers ← (lines.extract 1 lines.size).mapM parseFieldLine
-  let head : RequestHead :=
-    { method := method, target := target, version := version, headers := headers }
-  pure (head, rest)
+  match findHeadEndWithin input limit with
+  | some idx => parseRequestHeadFound input limits.maxHeaderFields idx
+  | none => parseRequestHeadNotFound input limits.maxHeadBytes
 
 /-! ## Request body framing and consumption -/
 
