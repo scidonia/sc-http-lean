@@ -60,6 +60,13 @@ lean_exe «http-session-check» where
   root := `SessionCheck
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The focused `POOL5-leanin` conformance-row contract: spawns the built `http-suite`
+executable from `tests/suite`, parses its per-case rows, and asserts that the process exits 0
+and that exactly one row binds the case name `POOL5-leanin` to `PASS`. -/
+lean_exe «http-pool5-contract» where
+  root := `Pool5Contract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The focused M1 shape-oracle contract: the dispatcher lane-park pairing control, the divergent
 rejection, the non-triviality witness rejection, and the pairing theorem's axiom report. -/

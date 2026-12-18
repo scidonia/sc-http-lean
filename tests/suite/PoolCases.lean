@@ -117,9 +117,11 @@ structure StreamLane (Error : Type) where
   /-- How many close failures the pool's configured sink has observed for this lane. -/
   closeFailureCount : IO Nat
 
-/-- One native adapter route: its row label, a factory for a fresh pooled transport, and a
-declared capability gap for the concurrency case when the adapter's public surface cannot
-observe it. -/
+/-- One session call's outcome: the completed response or the typed transport failure. -/
+abbrev SessionOutcome (Error : Type) := Except (Failure Error) Response
+
+/-- One native adapter route: its row label, a factory for a fresh pooled transport, an optional
+concurrent-request hook, and an optional pooled streaming lane. -/
 structure Routes (Error : Type) where
   label : String
   make : IO (Http.Session.Transport Error)
@@ -127,11 +129,14 @@ structure Routes (Error : Type) where
   for `protocolFailed (wire error)`, so a caller inspects the decoder's refusal instead of a
   rendered message. -/
   wireFailure? : Error → Option Http.Wire.WireError := fun _ => none
-  /-- When present, `POOL5` reports this as a declared `GAP` instead of driving two concurrent
-  session calls; used when the adapter's per-operation IO entry has no supported off-carrier
-  per-call submit-and-await bridge for independent callers. The sequential cases and `POOL5`'s
-  eligible control stay asserted. -/
-  concurrentGap : Option String := none
+  /-- When present, `POOL5` runs both `/concurrent` session calls through this hook instead of
+  spawning the first task and running the second on the calling thread. The hook receives the one
+  transport and the two requests, leaves both session calls outstanding together, and returns
+  their outcomes in request order. A carrier-loop route supplies it to keep worker 0 and its loop
+  driven while both callers await; absent keeps the first-task and second-on-calling-thread path. -/
+  concurrentRequests? :
+      Option (Transport Error → Request → Request → IO (SessionOutcome Error × SessionOutcome Error)) :=
+    none
   /-- A fresh pooled streaming lane for this adapter. Absent means a streamed case reports a
   named `GAP` for this route instead of passing. -/
   stream? : Option (IO (StreamLane Error)) := none
@@ -167,7 +172,7 @@ def closeRecords (events : Array PoolPeer.Event) : Array Nat :=
 /-- A session that sends each request once: every transport failure is permanent, no response
 status is listed as retryable, and no redirect is produced by these scripted responses. -/
 def runSession {Error : Type} (transport : Transport Error) (request : Request) :
-    IO (Except (Failure Error) Response) :=
+    IO (SessionOutcome Error) :=
   Session.run { config := { classify := fun _ => .permanent }, transport } request
 
 def requestFor (port : Nat) (path : String) (method : Method := .get) : Request :=
@@ -661,16 +666,21 @@ def waitTask {α : Type} (task : Task (Except IO.Error α)) : IO α := do
 
 def pool5 {Error : Type} [Repr Error] (routes : Routes Error) : IO Bool :=
   let label := s!"POOL5-{routes.label}"
-  match routes.concurrentGap with
-  | some detail => runGapCase label detail fun _ => pure true
-  | none => runCase label fun failures => do
+  runCase label fun failures => do
     PoolPeer.withPeer fun peer => do
       let transport ← routes.make
-      let firstTask ← IO.asTask
-        (runSession transport (requestFor peer.port "/concurrent"))
-        _root_.Task.Priority.dedicated
-      let second ← runSession transport (requestFor peer.port "/concurrent")
-      let first ← waitTask firstTask
+      let firstRequest := requestFor peer.port "/concurrent"
+      let secondRequest := requestFor peer.port "/concurrent"
+      let (first, second) ←
+        match routes.concurrentRequests? with
+        | some runConcurrent => runConcurrent transport firstRequest secondRequest
+        | none => do
+            let firstTask ← IO.asTask
+              (runSession transport firstRequest)
+              _root_.Task.Priority.dedicated
+            let second ← runSession transport secondRequest
+            let first ← waitTask firstTask
+            pure (first, second)
       let events ← peer.waitFor fun seen => (requestRecords seen).size >= 2
       match PoolPeer.peerFailure? events with
       | some detail => do
