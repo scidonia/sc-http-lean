@@ -1585,8 +1585,8 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   and the replacement selection API is `LeanIn.Runtime.select` over `SelectArm` cell and
   timer arms, pinned by `tests/select-contract.md` and `tests/persistent-read-probe.md`
   (`docs/releases/0.20.0.md`, section "Machine target (M1–M5)", item M5 "migrated-surface
-  cutover and `Pinned.race2` retirement"). The outbound h2 dispatcher
-  (`TransportLeanin/H2/Outbound.lean`) adopts the replacement: its lane park awaits
+  cutover and `Pinned.race2` retirement"). At the `v0.20.0` pin the outbound h2 dispatcher
+  (`TransportLeanin/H2/Outbound.lean`) adopted that replacement: its lane park awaited
   `LeanIn.Runtime.select` over the connection read cell and the mailbox wake cell through the
   connection route's machine-await (`PinnedConn.route`), which delivers the resumed lane step
   on the owner lane and registers the parked await under the connection's owner stop, so a
@@ -1594,8 +1594,10 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   cell completion runs no lane continuation (composition in `docs/design/12-machine-spec.md`,
   sections "Spawn, select, and timer forms", "Composition: machine-to-machine call as
   semantics", and "The await story: context-independence and delivery"). The `v0.18.0`
-  `race2` adoption noted above is therefore superseded. This note records the upstream
-  retirement and the dispatcher's adoption.
+  `race2` adoption noted above was therefore superseded. That `Runtime.select` lane park is
+  itself superseded at the current `v0.23.0` pin by the `LaneHandoff.Mpsc` owner-wake path
+  described above, which removes the read cell, wake cell and `Runtime.select` park. This
+  note records the upstream retirement and the dispatcher's historical adoption.
 
   LeanIn `v0.21.0` carries the awaited-pinned-connection waiter-delivery fix (#217): awaited
   `Io.recv`, `recvOnRegistered`, `send`, `sendAll`, `sendAllWithRefusal`, `shutdown`,
