@@ -1423,6 +1423,390 @@ def runCompiledOwnerlessAndRefusal : IO Bool := do
      | none => false)) && ok
   pure ok
 
+/-! ## Scenario `f246-shared-route-direct-op-fast-path` -/
+
+def f246Label : String := "f246-shared-route-direct-op-fast-path"
+
+def f246Target : String := "/f246/direct-op"
+def f246RequestBody : ByteArray := "f246-request-body-exact-bytes".toUTF8
+def f246Request : ByteArray :=
+  (("POST " ++ f246Target
+    ++ " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Length: "
+    ++ toString f246RequestBody.size ++ "\r\n\r\n").toUTF8 ++ f246RequestBody)
+def f246ResponseBody : ByteArray := "f246-handler-response-source-bytes".toUTF8
+def f246ResponseStatus : Nat := 209
+def f246ResponseHeaderName : String := "X-F246-Scripted"
+def f246ResponseHeaderValue : String := "f246-handler-response-source"
+def f246ControlGreeting : ByteArray := "f246-control-peer-greeting".toUTF8
+def f246ControlRequest : ByteArray := "f246-control-non-direct-request".toUTF8
+
+structure F246HandlerObservation where
+  runs : Nat := 0
+  entryTid : Option Nat := none
+  target : Option String := none
+  body : Option ByteArray := none
+  bodyEnded : Bool := false
+
+structure F246RunOutcome where
+  callerTid : Nat := 0
+  h0 : Nat := 0
+  f0 : Nat := 0
+  h1 : Nat := 0
+  f1 : Nat := 0
+  route : Except IO.Error Unit := .ok ()
+  failures : Array IO.Error := #[]
+  handler : F246HandlerObservation := {}
+  clientWire : Option ByteArray := none
+  clientFailure : Option String := none
+  controlConnected : Bool := false
+  controlReceive : Option ByteArray := none
+  controlServerError : Option String := none
+  controlPeerReceived : Option ByteArray := none
+  controlPeerFailure : Option String := none
+  cH0 : Nat := 0
+  cF0 : Nat := 0
+  cH1 : Nat := 0
+  cF1 : Nat := 0
+
+def f246UpdateHandler (state : Std.Mutex F246HandlerObservation)
+    (f : F246HandlerObservation → F246HandlerObservation) : IO Unit :=
+  state.atomically do
+    let current ← (get : Std.AtomicT F246HandlerObservation IO F246HandlerObservation)
+    set (f current)
+
+def f246ReadHandler (state : Std.Mutex F246HandlerObservation) :
+    IO F246HandlerObservation :=
+  state.atomically do
+    pure (← (get : Std.AtomicT F246HandlerObservation IO F246HandlerObservation))
+
+def f246OnePieceReader (bytes : ByteArray) : IO Http.BodyReader := do
+  let consumed ← IO.mkRef false
+  pure { next := do
+    let already ← consumed.modifyGet fun done => (done, true)
+    if already || bytes.isEmpty then pure .end
+    else pure (.piece bytes) }
+
+def f246Source (bytes : ByteArray) : Http.BodySource :=
+  { length := some bytes.size, openReader := f246OnePieceReader bytes }
+
+def f246HeaderFields (headers : Array Http.Header) (name : String) : Array Http.Header :=
+  headers.filter fun header => header.nameEq name
+
+def f246ScriptedHeader : IO Http.Header := do
+  match Http.Header.of? f246ResponseHeaderName f246ResponseHeaderValue with
+  | .ok header => pure header
+  | .error error =>
+      throw (IO.userError s!"the check's scripted header is invalid: {reprStr error}")
+
+structure F246ParsedResponse where
+  statusCode : Nat
+  headers : Array Http.Header
+  body : ByteArray
+
+def f246ParseResponse (wire : ByteArray) : Except String F246ParsedResponse := do
+  let start := Http.Wire.DecoderState.initialFor .post
+  match Http.Wire.Decoder.step {} start wire with
+  | .error error => throw s!"the served response does not parse: {repr error}"
+  | .needMore _ => throw s!"the served response is incomplete ({wire.size} bytes arrived)"
+  | .terminal _ => throw s!"the served response ended before a status line ({wire.size} bytes arrived)"
+  | .data body next =>
+    match next.head? with
+    | none => throw "the served response did not deliver a parsed head"
+    | some head =>
+      match Http.Wire.Decoder.endOfInput next with
+      | .terminal _ =>
+          pure { statusCode := head.status.code, headers := head.headers, body := body }
+      | .error error => throw s!"the served response body does not complete: {repr error}"
+      | _ => throw "the served response body did not reach its terminal state"
+
+def f246RouteOutcomeText : Except IO.Error Unit → String
+  | .ok () => "ok"
+  | .error error => s!"error:{errorText error}"
+
+def f246HttpClientTask (announce : Announce) (request : ByteArray)
+    (wireRef : Std.Mutex (Option ByteArray))
+    (failureRef : Std.Mutex (Option String)) : IO Unit := do
+  try
+    match ← Announce.wait announce with
+    | .error error => throw error
+    | .ok address => do
+        let sock ← Std.Async.TCP.Socket.Client.mk
+        Std.Async.Async.block (Std.Async.TCP.Socket.Client.connect sock address)
+        Std.Async.Async.block (Std.Async.TCP.Socket.Client.send sock request)
+        let mut wire := ByteArray.empty
+        let mut reading := true
+        while reading do
+          match ← Std.Async.Async.block (Std.Async.TCP.Socket.Client.recv? sock 65536) with
+          | none => reading := false
+          | some bytes => wire := wire ++ bytes
+        wireRef.atomically do
+          set (some wire : Option ByteArray)
+        Std.Async.Async.block (Std.Async.TCP.Socket.Client.shutdown sock)
+  catch error =>
+    failureRef.atomically do
+      let current ← (get : Std.AtomicT (Option String) IO (Option String))
+      if current.isNone then
+        set (some (toString error))
+
+structure F246ControlPeer where
+  port : Nat
+  received : Std.Mutex (Option ByteArray)
+  failure : Std.Mutex (Option String)
+  done : Event
+
+def startF246ControlPeer (greeting request : ByteArray) : IO F246ControlPeer := do
+  let server ← Std.Async.TCP.Socket.Server.mk
+  server.bind (LeanIn.Runtime.loopback 0)
+  server.listen 8
+  let bound ← server.getSockName
+  let receivedRef ← Std.Mutex.new (none : Option ByteArray)
+  let failureRef ← Std.Mutex.new (none : Option String)
+  let done ← Event.new
+  let _ ← IO.asTask (do
+      try
+        let client ← Std.Async.Async.block server.accept
+        Std.Async.Async.block (client.sendAll #[greeting])
+        let mut acc := ByteArray.empty
+        let mut complete := false
+        while !complete do
+          match ← Std.Async.Async.block (client.recv? 65536) with
+          | none => complete := true
+          | some bytes =>
+              acc := acc ++ bytes
+              if acc.size >= request.size then
+                complete := true
+        receivedRef.atomically do
+          set (some acc : Option ByteArray)
+        Std.Async.Async.block client.shutdown
+      catch error =>
+        failureRef.atomically do
+          let current ← (get : Std.AtomicT (Option String) IO (Option String))
+          if current.isNone then
+            set (some (toString error))
+      finally
+        Event.signal done) _root_.Task.Priority.dedicated
+  pure { port := portOf bound, received := receivedRef, failure := failureRef, done := done }
+
+def f246RecvRaw (c : LeanIn.Runtime.Conn) (size : UInt64) :
+    LeanIn.Task.EAsync IO.Error (Option ByteArray) :=
+  ⟨fun k ctx => LeanIn.Runtime.Io.recvRaw c size fun result => k result ctx⟩
+
+def f246SendAllRaw (c : LeanIn.Runtime.Conn) (chunks : Array ByteArray) :
+    LeanIn.Task.EAsync IO.Error Unit :=
+  ⟨fun k ctx => LeanIn.Runtime.Io.sendAllRaw c chunks fun result =>
+    k (match result with | .ok () => .ok () | .error error => .error error) ctx⟩
+
+/-- Drive one raw receive and raw send on an ordinary (non-direct-view) loopback connection on the
+caller's loop: read the peer's scripted greeting, send the scripted request bytes, and close with a
+raw close. -/
+def f246ControlProbe (c : LeanIn.Runtime.Conn) (greeting request : ByteArray) :
+    LeanIn.Task.EAsync IO.Error ByteArray := do
+  let mut received := ByteArray.empty
+  let mut complete := false
+  while !complete do
+    if received.size >= greeting.size then
+      complete := true
+    else
+      let chunk? ← f246RecvRaw c 65536
+      match chunk? with
+      | none => complete := true
+      | some chunk =>
+          if chunk.isEmpty then
+            complete := true
+          else
+            received := received ++ chunk
+  if received != greeting then
+    throw (IO.userError
+      s!"f246 control raw receive saw {received.size} bytes different from the peer greeting")
+  let _ ← f246SendAllRaw c #[request]
+  let closed ← monadLift (LeanIn.Runtime.Io.closeRaw c)
+  if closed then
+    return received
+  else
+    throw (IO.userError "f246 control raw exchange: the loop refused the close")
+
+def runF246SharedRouteDirectOpFastPath : IO Bool := do
+  let label := f246Label
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let handlerState ← Std.Mutex.new ({} : F246HandlerObservation)
+  let failuresRef ← IO.mkRef (#[] : Array IO.Error)
+  let clientWireRef ← Std.Mutex.new (none : Option ByteArray)
+  let clientFailureRef ← Std.Mutex.new (none : Option String)
+  let scriptedHeader ← f246ScriptedHeader
+  let responseSource := f246Source f246ResponseBody
+  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+    fun _context request => do
+      let entryTid ← (monadLift tidNow : LeanIn.Task.EAsync IO.Error Nat)
+      monadLift (f246UpdateHandler handlerState fun current =>
+        { current with runs := current.runs + 1, entryTid := some entryTid })
+      let target := request.head.target
+      let mut body := ByteArray.empty
+      let mut ended := false
+      while !ended do
+        let read : Http.BodyRead ←
+          (monadLift request.body.next : LeanIn.Task.EAsync IO.Error Http.BodyRead)
+        match read with
+        | .piece piece => body := body ++ piece
+        | .end => ended := true
+        | .error detail =>
+            throw (IO.userError s!"f246 handler request body failed: {detail}")
+      monadLift (f246UpdateHandler handlerState fun current =>
+        { current with target := some target, body := some body, bodyEnded := ended })
+      pure { status := { code := f246ResponseStatus }, headers := #[scriptedHeader],
+             body := some responseSource }
+  let outcome : F246RunOutcome ← LeanIn.Runtime.withCarrierLoop fun loop => do
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc
+      (LeanIn.Runtime.sharedPush executor)
+    let controls ← TransportLeanin.Controls.withoutStop hooks clock
+    let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
+      { maxIdlePerOrigin := 0, now := pure 0 }
+    let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
+    let callerTid := (← IO.getTID).toNat
+    let (h0, f0) ← LeanIn.Runtime.Io.CarrierLoop.directOpCounts context.loop
+    let clientTask ← IO.asTask
+      (f246HttpClientTask announce f246Request clientWireRef clientFailureRef)
+      _root_.Task.Priority.dedicated
+    let routeOutcome : Except IO.Error Unit ←
+      try
+        HttpServerLeanin.serveShared context (LeanIn.Runtime.loopback 0) (some 1)
+          (fun address _ => Announce.publish announce address) handler {} (fun error =>
+            failuresRef.modify fun failures => failures.push error)
+      catch error =>
+        Announce.fail announce error
+        pure (.error error)
+    let (h1, f1) ← LeanIn.Runtime.Io.CarrierLoop.directOpCounts context.loop
+    let _clientOutcome : Except IO.Error Unit ←
+      match ← IO.wait clientTask with
+      | .ok () => pure (.ok ())
+      | .error error => pure (.error error)
+    let (cH0, cF0) ← LeanIn.Runtime.Io.CarrierLoop.directOpCounts context.loop
+    let peer ← startF246ControlPeer f246ControlGreeting f246ControlRequest
+    let connected : Except IO.Error LeanIn.Runtime.Conn ←
+      try
+        LeanIn.Runtime.runOn context.loop context.executor
+          (LeanIn.Runtime.Io.connect (LeanIn.Runtime.loopback peer.port.toUInt16) 5000)
+      catch error => pure (.error error)
+    let mut controlConnected := false
+    let mut controlReceive : Option ByteArray := none
+    let mut controlServerError : Option String := none
+    match connected with
+    | .error error =>
+        controlServerError := some (errorText error)
+    | .ok conn =>
+        controlConnected := true
+        let exchange : Except IO.Error ByteArray ←
+          try
+            LeanIn.Runtime.runOn context.loop context.executor
+              (f246ControlProbe conn f246ControlGreeting f246ControlRequest)
+          catch error => pure (.error error)
+        match exchange with
+        | .ok received => controlReceive := some received
+        | .error error =>
+            controlServerError := some (errorText error)
+            try
+              let _ ← LeanIn.Runtime.Io.closeRaw conn
+              pure ()
+            catch _ => pure ()
+    if controlConnected then Event.wait peer.done else pure ()
+    let peerReceived ← peer.received.atomically do
+      pure (← (get : Std.AtomicT (Option ByteArray) IO (Option ByteArray)))
+    let peerFailure ← peer.failure.atomically do
+      pure (← (get : Std.AtomicT (Option String) IO (Option String)))
+    let (cH1, cF1) ← LeanIn.Runtime.Io.CarrierLoop.directOpCounts context.loop
+    executor.stop
+    let failures ← failuresRef.get
+    let handlerObs ← f246ReadHandler handlerState
+    let clientWire ← clientWireRef.atomically do
+      pure (← (get : Std.AtomicT (Option ByteArray) IO (Option ByteArray)))
+    let clientFailure ← clientFailureRef.atomically do
+      pure (← (get : Std.AtomicT (Option String) IO (Option String)))
+    pure ({
+      callerTid := callerTid, h0 := h0, f0 := f0, h1 := h1, f1 := f1,
+      route := routeOutcome, failures := failures, handler := handlerObs,
+      clientWire := clientWire, clientFailure := clientFailure,
+      controlConnected := controlConnected, controlReceive := controlReceive,
+      controlServerError := controlServerError, controlPeerReceived := peerReceived,
+      controlPeerFailure := peerFailure, cH0 := cH0, cF0 := cF0,
+      cH1 := cH1, cF1 := cF1 } : F246RunOutcome)
+  let mut ok := true
+  ok := (← checkThat s!"{label}: serveShared route returned .ok ()"
+    s!"route outcome: {f246RouteOutcomeText outcome.route}"
+    (match outcome.route with | .ok () => true | .error _ => false)) && ok
+  ok := (← checkThat s!"{label}: client exchange completed without error"
+    s!"client error: {optStringText outcome.clientFailure}"
+    outcome.clientFailure.isNone) && ok
+  ok := (← checkThat s!"{label}: onBodyFailure received no connection failure"
+    s!"{outcome.failures.size} failure(s) reported" outcome.failures.isEmpty) && ok
+  ok := (← checkEqNat s!"{label}: handler ran exactly once" 1 outcome.handler.runs) && ok
+  ok := (← checkThat s!"{label}: handler entry TID equals the caller worker-0 TID"
+    s!"handler {optNatText outcome.handler.entryTid}, caller {outcome.callerTid}"
+    (outcome.handler.entryTid == some outcome.callerTid)) && ok
+  ok := (← checkThat s!"{label}: handler observed the client-sent request target"
+    s!"handler target {optStringText outcome.handler.target}, expected {reprStr f246Target}"
+    (outcome.handler.target == some f246Target)) && ok
+  ok := (← checkThat s!"{label}: handler observed the client-sent request body bytes"
+    s!"handler body {optText describeBytes outcome.handler.body}, expected {describeBytes f246RequestBody}"
+    (match outcome.handler.body with
+     | some body => body == f246RequestBody
+     | none => false)) && ok
+  ok := (← checkThat s!"{label}: handler read the request body to its end"
+    "the handler did not observe the body end" outcome.handler.bodyEnded) && ok
+  match outcome.clientWire with
+  | none =>
+      ok := (← checkThat s!"{label}: parsed response status, headers and body bind to the handler source"
+        "the client captured no response wire" false) && ok
+  | some wire =>
+      match f246ParseResponse wire with
+      | .error detail =>
+          ok := (← checkThat s!"{label}: parsed response status, headers and body bind to the handler source"
+            detail false) && ok
+      | .ok parsed =>
+          ok := (← checkEqNat s!"{label}: response status equals the handler scripted status"
+            f246ResponseStatus parsed.statusCode) && ok
+          ok := (← checkEqBytes s!"{label}: response body equals the handler's scripted body-source bytes"
+            f246ResponseBody parsed.body) && ok
+          let scriptedFields := f246HeaderFields parsed.headers f246ResponseHeaderName
+          ok := (← checkThat s!"{label}: response carries one scripted header with the handler's value"
+            s!"expected one {f246ResponseHeaderName}: {f246ResponseHeaderValue}, got {scriptedFields.size} field(s)"
+            (scriptedFields.size == 1 &&
+              (match scriptedFields[0]? with
+               | some field => field.value == f246ResponseHeaderValue
+               | none => false))) && ok
+          let lengthFields := f246HeaderFields parsed.headers "content-length"
+          ok := (← checkThat s!"{label}: response declares the scripted body-source length"
+            s!"expected one Content-Length {f246ResponseBody.size}, got {lengthFields.size} field(s)"
+            (lengthFields.size == 1 &&
+              (match lengthFields[0]? with
+               | some field => field.value == toString f246ResponseBody.size
+               | none => false))) && ok
+  ok := (← checkThat s!"{label}: qualifying serveShared directOpCounts direct hits increase (h0={outcome.h0}, f0={outcome.f0}, h1={outcome.h1}, f1={outcome.f1})"
+    s!"expected h1 > h0, observed (h0,f0)=({outcome.h0},{outcome.f0}) and (h1,f1)=({outcome.h1},{outcome.f1})"
+    (outcome.h1 > outcome.h0)) && ok
+  ok := (← checkThat s!"{label}: qualifying serveShared directOpCounts fallbacks are unchanged (h0={outcome.h0}, f0={outcome.f0}, h1={outcome.h1}, f1={outcome.f1})"
+    s!"expected f1 == f0, observed (h0,f0)=({outcome.h0},{outcome.f0}) and (h1,f1)=({outcome.h1},{outcome.f1})"
+    (outcome.f1 == outcome.f0)) && ok
+  ok := (← checkThat s!"{label}: non-direct control connection opened on the caller's loop"
+    s!"control server error: {optStringText outcome.controlServerError}, connected {outcome.controlConnected}"
+    (outcome.controlConnected && outcome.controlServerError.isNone)) && ok
+  ok := (← checkThat s!"{label}: non-direct control raw receive observed the peer greeting bytes"
+    s!"received {optText describeBytes outcome.controlReceive}"
+    (match outcome.controlReceive with
+     | some bytes => bytes == f246ControlGreeting
+     | none => false)) && ok
+  ok := (← checkThat s!"{label}: non-direct control raw send delivered the scripted request to the peer"
+    s!"peer failure {optStringText outcome.controlPeerFailure}, received {optText describeBytes outcome.controlPeerReceived}"
+    (outcome.controlPeerFailure.isNone &&
+      (match outcome.controlPeerReceived with
+       | some bytes => bytes == f246ControlRequest
+       | none => false))) && ok
+  ok := (← checkThat s!"{label}: non-direct control raw receive/send leaves directOpCounts direct hits unchanged (ch0={outcome.cH0}, cf0={outcome.cF0}, ch1={outcome.cH1}, cf1={outcome.cF1})"
+    s!"expected control direct-hit delta 0, observed (ch0,cf0)=({outcome.cH0},{outcome.cF0}) and (ch1,cf1)=({outcome.cH1},{outcome.cF1})"
+    (outcome.cH1 == outcome.cH0)) && ok
+  pure ok
+
 end H1FastPathAdoptionContract
 
 def main : IO UInt32 := do
@@ -1433,4 +1817,5 @@ def main : IO UInt32 := do
   ok := (← H1FastPathAdoptionContract.runLiveCarrierIdentity) && ok
   ok := (← H1FastPathAdoptionContract.runUnboundSyntheticMetadata) && ok
   ok := (← H1FastPathAdoptionContract.runCompiledOwnerlessAndRefusal) && ok
+  ok := (← H1FastPathAdoptionContract.runF246SharedRouteDirectOpFastPath) && ok
   pure (if ok then 0 else 1)
