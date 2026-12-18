@@ -137,6 +137,24 @@ zero.
   read/write helpers, the one-shot `Http.H2.exchange` loop over the pure `Http.H2.Stream.step`,
   and the multiplexer's reading, serialized writing, task topology and per-stream completion
   cells. `import Http.H2` stays effect-free.
+- The pure client core is `Http/Client.lean` with `Http/Client/Config.lean`,
+  `Http/Client/Request.lean`, `Http/Client/HeaderPolicy.lean` and `Http/Client/Profile.lean`.
+  `Http.Client.Origin` is canonical by construction through its private constructor and
+  `Origin.ofUrl?`, which lowercases scheme and host, uses the effective port, ignores path and
+  query, and refuses non-`http`/`https` schemes and empty hosts. Destination configuration holds
+  protocol preference, connection-level TLS/mTLS/verification settings, retry, redirect and body
+  limits, and derives its plan through `Http.Protocol.decide`. `RequestBuilder` keeps whole-body
+  bytes and a body source mutually exclusive by construction and `fromRequest` refuses a
+  conflicting `Request` with the `Request.bodyConflict?` detail. `HeaderPolicy.merge` lets request
+  fields override defaults ASCII-case-insensitively in deterministic lowercased-name order, and
+  `headersForHop` strips credential fields (`Authorization`, `Cookie`, `Proxy-Authorization`)
+  from the merged set on cross-origin hops through `Http.Policy.Redirect.sameOrigin` while
+  retaining non-credential defaults. `Profile.prepareHop` layers defaults, auth and overrides,
+  applies cross-origin stripping before a destination-bound pure `Signer`, and refuses an
+  unresolved or foreign-origin destination without calling `sign`. The client core imports no
+  `LeanIn`, `Std.Async`, or runtime module; its pure contract is
+  `tests/client/ClientCoreContract.lean` under Checks and opens no socket, reads no clock, and
+  starts no peer.
 - The `http-contract` executable declared in the root `lakefile.lean` (root module `Main`,
   `srcDir := "tests/suite"`) is not the suite entry point: the root package does not depend on
   the adapter packages, so that target cannot link them. The suite is the `http-suite` executable
@@ -369,6 +387,16 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/policy/Check.lean
+  ```
+
+- Pure client core (canonical origin and destination configuration, request builder, header
+  merge and cross-origin credential stripping, defaults/profile and destination-bound signer).
+  The check exercises pure values through the public `Http.Client` entry points, opens no socket,
+  reads no clock, starts no peer, and prints one `PASS` line per assertion, exiting nonzero on a
+  mismatch:
+
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/client/ClientCoreContract.lean
   ```
 
 - UTC date and time formatting:
