@@ -266,7 +266,8 @@ structure PolicyStream (Error : Type) where
 
 /-- A subscription handle returned by `Session.openSubscription`. It delegates `await`,
 `complete`, `cancel` and `deadline` to the underlying unified stream under the same owner guard;
-messages are delivered in wire order by one dedicated worker per subscription. -/
+messages are delivered in wire order by one dedicated worker per subscription, and `await` and
+`complete` report a delivery failure recorded by that worker as a typed `StreamPolicyFailure`. -/
 structure SubscriptionHandle (Error : Type) where
   /-- Wait for the subscription's terminal response or failure. -/
   await : IO (Except (StreamPolicyFailure Error) Response)
@@ -760,6 +761,7 @@ returns its failure unchanged; `.unsupportedKind` maps to `.unsupported` and any
 private def streamFailureOfPolicyFailure {Error : Type} :
     StreamPolicyFailure Error → StreamFailure Error
   | .stream failure => failure
+  | .deliveryFailed detail => .adapterFailure detail
   | .refusal refusal =>
       match refusal with
       | .unsupportedKind _ => .unsupported
@@ -778,6 +780,7 @@ private def streamFailureDetail {Error : Type} : StreamFailure Error → String
 /-- A printable description of a unified policy failure for the legacy handle's error channel. -/
 private def policyFailureDetail {Error : Type} : StreamPolicyFailure Error → String
   | .stream failure => streamFailureDetail failure
+  | .deliveryFailed detail => detail
   | .refusal refusal => refusalDetail refusal
 
 /-- Map an owner-lane refusal onto the unified stream refusal vocabulary. -/
@@ -1292,27 +1295,99 @@ private def openPolicyCore (session : Session Error) (request : Request)
                   state := state }
                 pure (.ok (policyStreamOf ctx))
 
-/-- Open the subscription delivery worker: one dedicated task per subscription loops on the
-policy handle's `next?`, calling `onMessage` for each `.message` payload in wire order, and stops
-on `.ok none`, a failure or refusal, a thrown callback, or the subscription being retired. A
-thrown callback is contained to this worker. -/
-private partial def runSubscriptionWorker (stream : PolicyStream Error)
-    (onMessage : ByteArray → IO Unit) (stopped : IO.Ref Bool) : IO Unit := do
-  if ← stopped.get then
+/-- The shared delivery state of one subscription: the first delivery failure recorded by the
+worker, whether the worker finished, and whether the caller stopped it. -/
+private structure SubscriptionDeliveryState (Error : Type) where
+  failure : Option (StreamPolicyFailure Error) := none
+  done : Bool := false
+  stopped : Bool := false
+
+/-- Record the first delivery failure, leaving any earlier failure in place. -/
+private def recordSubscriptionFailure {Error : Type}
+    (state : Std.Mutex (SubscriptionDeliveryState Error))
+    (failure : StreamPolicyFailure Error) : IO Unit := do
+  state.atomically do
+    let current ← get
+    if current.failure.isNone then
+      set { current with failure := some failure }
+
+/-- Best-effort cancel of the underlying policy stream, ignoring a thrown or typed failure. -/
+private def bestEffortCancelPolicy {Error : Type} (stream : PolicyStream Error) : IO Unit := do
+  try
+    let _ ← stream.cancel
+    pure ()
+  catch _ => pure ()
+
+/-- Loop on the policy handle's `next?`, calling `onMessage` for each `.message` payload in wire
+order, until the stream ends, delivery fails, or the subscription is stopped. A callback throw
+records `.deliveryFailed (toString error)` and best-effort cancels the stream. Every `next?`
+failure, including a missing-`next?` `.refusal (.unsupportedKind _)` for a raw stream with no
+incremental surface, is recorded unchanged; a stream failure cancels the stream best-effort,
+while a policy refusal already refused before touching the stream or cancelled it on the policy
+path. -/
+private partial def subscriptionWorkerLoop {Error : Type} (stream : PolicyStream Error)
+    (onMessage : ByteArray → IO Unit)
+    (state : Std.Mutex (SubscriptionDeliveryState Error)) : IO Unit := do
+  let stopped ← state.atomically do pure (← get).stopped
+  if stopped then
     pure ()
   else
-    match ← stream.next? with
+    let outcome : Except (StreamPolicyFailure Error) (Option StreamEvent) ←
+      try
+        stream.next?
+      catch error => pure (.error (.deliveryFailed (toString error)))
+    match outcome with
     | .ok (some (.message payload)) => do
-        let failed ←
+        let failed : Option IO.Error ←
           try
             onMessage payload
-            pure false
-          catch _ => pure true
-        if failed then pure ()
-        else runSubscriptionWorker stream onMessage stopped
-    | .ok (some (.piece _)) => runSubscriptionWorker stream onMessage stopped
+            pure none
+          catch error => pure (some error)
+        match failed with
+        | some error => do
+            recordSubscriptionFailure state (.deliveryFailed (toString error))
+            bestEffortCancelPolicy stream
+        | none => subscriptionWorkerLoop stream onMessage state
+    | .ok (some (.piece _)) => subscriptionWorkerLoop stream onMessage state
     | .ok none => pure ()
-    | .error _ => pure ()
+    | .error failure => do
+        recordSubscriptionFailure state failure
+        match failure with
+        | .refusal _ => pure ()
+        | .stream _ | .deliveryFailed _ => bestEffortCancelPolicy stream
+
+/-- Run the subscription delivery worker, marking delivery done on every exit and containing an
+unexpected exception as a recorded `.deliveryFailed` rather than letting it escape the task. -/
+private def runSubscriptionWorker {Error : Type} (stream : PolicyStream Error)
+    (onMessage : ByteArray → IO Unit)
+    (state : Std.Mutex (SubscriptionDeliveryState Error))
+    (ready : Std.Condvar) : IO Unit := do
+  try
+    subscriptionWorkerLoop stream onMessage state
+  catch error =>
+    recordSubscriptionFailure state (.deliveryFailed (toString error))
+  finally
+    state.atomically do
+      let current ← get
+      set { current with done := true }
+    ready.notifyAll
+
+/-- Wait for the delivery worker to finish and report its recorded failure, if any. -/
+private def waitSubscriptionDone {Error : Type}
+    (state : Std.Mutex (SubscriptionDeliveryState Error))
+    (ready : Std.Condvar) : IO (Option (StreamPolicyFailure Error)) := do
+  let final ← state.atomicallyOnce ready
+    (pred := do
+      let current ← get
+      pure current.done)
+    (k := do pure (← get))
+  pure final.failure
+
+/-- Read the delivery failure recorded so far, without waiting for the worker. -/
+private def recordedSubscriptionFailure {Error : Type}
+    (state : Std.Mutex (SubscriptionDeliveryState Error)) :
+    IO (Option (StreamPolicyFailure Error)) :=
+  state.atomically do pure (← get).failure
 
 namespace Session
 
@@ -1486,29 +1561,53 @@ def openDuplex (session : Session Error) (request : Request)
   openPolicyCore session request .duplex options false
 
 /-- Open a unified subscription stream for `request`, delivering each message payload to
-`onMessage` on one dedicated per-subscription worker in wire order. A thrown callback stops only
-that subscription's worker and is contained there. -/
+`onMessage` on one dedicated per-subscription worker in wire order. A thrown callback or a typed
+`next?` failure stops the worker, is recorded as a delivery failure, and is reported by `await`
+and `complete`; a thrown callback is contained to the worker. -/
 def openSubscription (session : Session Error) (request : Request)
     (onMessage : ByteArray → IO Unit) (options : StreamOptions := {}) :
     IO (Except (StreamPolicyFailure Error) (SubscriptionHandle Error)) := do
   match ← openPolicyCore session request .subscription options false with
   | .error failure => pure (.error failure)
   | .ok stream => do
-      let stopped ← IO.mkRef false
-      let _ ← IO.asTask (runSubscriptionWorker stream onMessage stopped)
+      let delivery ← Std.Mutex.new ({} : SubscriptionDeliveryState Error)
+      let ready ← Std.Condvar.new
+      let _ ← IO.asTask (runSubscriptionWorker stream onMessage delivery ready)
       pure (.ok {
-        await := stream.await
-        complete := stream.complete
+        await := do
+          match ← stream.await with
+          | .ok response => do
+              match ← waitSubscriptionDone delivery ready with
+              | some failure => pure (.error failure)
+              | none => pure (.ok response)
+          | .error (.refusal .wrongWorker) => pure (.error (.refusal .wrongWorker))
+          | .error (.refusal .unboundContext) => pure (.error (.refusal .unboundContext))
+          | .error failure => do
+              match ← recordedSubscriptionFailure delivery with
+              | some recorded => pure (.error recorded)
+              | none => pure (.error failure)
+        complete := do
+          match ← stream.complete with
+          | .error (.refusal .wrongWorker) => pure (.error (.refusal .wrongWorker))
+          | .error (.refusal .unboundContext) => pure (.error (.refusal .unboundContext))
+          | outcome => do
+              match ← recordedSubscriptionFailure delivery with
+              | some failure => pure (.error failure)
+              | none => pure outcome
         cancel := do
           match ← stream.cancel with
           | .ok () => do
-              stopped.set true
+              delivery.atomically do
+                let current ← get
+                set { current with stopped := true }
               pure (.ok ())
           | .error failure => pure (.error failure)
         deadline := do
           match ← stream.deadline with
           | .ok () => do
-              stopped.set true
+              delivery.atomically do
+                let current ← get
+                set { current with stopped := true }
               pure (.ok ())
           | .error failure => pure (.error failure) })
 

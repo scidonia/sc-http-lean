@@ -1,5 +1,6 @@
 /-
-  A pool of reusable connections, keyed by canonical origin.
+  A pool of reusable connections, keyed by `Key`: a canonical origin, plus the owner worker token in
+  `perOwner` mode, and origin only in `shared` mode.
 
   The pool sits behind the `Http.Session.Transport` seam, so the session driver keeps deciding
   retry, redirect and trace behaviour while the pool decides which carrier carries one exchange.
@@ -39,9 +40,10 @@
   `.ok true` cannot revive a carrier the generic decision rejected. A probe veto leaves the
   completed response successful unless a close-failure hook raises an exception.
 
-  Idle carriers are held per canonical origin: lowercased scheme and host and the effective
-  port. Each bucket retains at most `Config.maxIdlePerOrigin` idle carriers; a release into a
-  full bucket closes the just-finished carrier. Checked-out carriers and carriers being opened
+  Idle carriers are held per key, each key carrying a canonical origin (lowercased scheme and host
+  and the effective port) plus the owner token in per-owner mode. Each bucket retains at most
+  `Config.maxIdlePerOrigin` idle carriers; a release into a full bucket closes the just-finished
+  carrier. Checked-out carriers and carriers being opened
   are not counted against the bound. A carrier carries one exchange at a time because the pool
   removes it from its bucket before the exchange and puts it back only after the post-drain
   checks.
@@ -49,19 +51,19 @@
   An idle carrier is also finite-lived. `Config.idleTtlMs` is how many monotonic milliseconds a
   carrier may stay idle, and it defaults to 30 seconds; `0` expires every idle entry before it
   can be selected, so such a pool reuses no idle carrier. Expiry is lazy on acquisition, in two
-  phases. One lock-guarded pass reads the injected clock, removes every entry of the origin whose
-  `now - since` has reached `idleTtlMs`, and removes no live entry; the removed carriers are
-  closed outside the state lock. Only after every close and close-failure hook in that batch has
-  succeeded does a second pass, under the lock and against a fresh clock reading, select the
-  oldest live entry that remains. A batch that throws leaves the live entries in their bucket and
-  consumes none of them, so the next acquisition can still select them. Expiry on acquisition
-  visits only the origin being acquired, so an origin that is never selected again is not
-  revisited. A long-lived caller that may stop selecting an origin should therefore call `sweep`:
-  one lock-guarded pass over every origin bucket removes every entry whose `now - since` has
-  reached `idleTtlMs`, drops buckets left empty, and closes the removed carriers outside the
-  lock, leaving every live entry and its order untouched. A sweep is a caller's explicit
-  whole-pool operation, not a timer or a background task; until one runs, the idle bound counts a
-  stale entry.
+  phases. One lock-guarded pass reads the injected clock, removes every entry of the key (canonical
+  origin in shared mode, owner × origin in `perOwner` mode) whose `now - since` has reached
+  `idleTtlMs`, and removes no live entry; the removed carriers are closed outside the state lock.
+  Only after every close and close-failure hook in that batch has succeeded does a second pass,
+  under the lock and against a fresh clock reading, select the oldest live entry that remains. A
+  batch that throws leaves the live entries in their bucket and consumes none of them, so the
+  next acquisition can still select them. Expiry on acquisition visits only the key being
+  acquired, so a key that is never selected again is not revisited. A long-lived caller that may
+  stop selecting a key should therefore call `sweep`: one lock-guarded pass over every key bucket
+  removes every entry whose `now - since` has reached `idleTtlMs`, drops buckets left empty, and
+  closes the removed carriers outside the lock, leaving every live entry and its order untouched.
+  A sweep is a caller's explicit whole-pool operation, not a timer or a background task; until one
+  runs, the idle bound counts a stale entry.
 
   Every pool-owned close of a rejected, overflowing, expired, or failed carrier runs through one
   helper.
@@ -71,8 +73,8 @@
   close failures visible supplies a logging sink.
 
   A carrier the pool drops on its own runs through that helper alone. Dropping a batch of
-  carriers, which is every expired entry of one origin on an acquisition or every expired entry
-  of every origin on a sweep, runs through a batch helper that attempts each close and each
+  carriers, which is every expired entry of one key on an acquisition or every expired entry of
+  every key on a sweep, runs through a batch helper that attempts each close and each
   close-failure hook even when an earlier attempt threw. The batch keeps the first exception and
   re-raises it only after the last entry has been attempted, so a later exception neither
   replaces it nor lets the batch finish as a success. The entries of such a batch have already
@@ -184,12 +186,12 @@ deriving Repr, BEq
 lifetime and the close-failure sink; the pool promises no total physical-connection limit,
 because checked-out carriers remain caller-concurrency controlled. -/
 structure Config (Error : Type) where
-  /-- The most idle carriers retained for one canonical origin. `0` retains none, so every
-  completed exchange closes its carrier. -/
+  /-- The most idle carriers retained for one key (canonical origin in shared mode, owner ×
+  origin in `perOwner` mode). `0` retains none, so every completed exchange closes its carrier. -/
   maxIdlePerOrigin : Nat
   /-- How long an idle carrier stays selectable, in monotonic milliseconds. The default is 30
-  seconds. Expiry is evaluated lazily when the origin is next selected, as
-  `now - since >= idleTtlMs`, and by `sweep` for every origin at once; `0` therefore expires every
+  seconds. Expiry is evaluated lazily when the key is next selected, as
+  `now - since >= idleTtlMs`, and by `sweep` for every key at once; `0` therefore expires every
   idle entry before it can be selected, and a pool with that value reuses no idle carrier. The
   injected clock is read before the state lock is taken, so clock I/O stays outside the critical
   section; that reading can be older than the moment expiry is applied, so lock contention can
@@ -202,12 +204,14 @@ structure Config (Error : Type) where
   release, and expiry is measured against it at selection. Injected so a caller can drive it
   deterministically. -/
   now : IO Nat := IO.monoMsNow
-  /-- The most concurrent multiplexed streams this pool opens for one canonical origin, or `none`
-  for no pool-imposed limit. The effective capacity is the minimum of this value and the peer's
-  `MAX_CONCURRENT_STREAMS`, read from the connection when admission is considered. A stream
-  beyond capacity is queued, not blocked, and its handle reports no stream identifier until it is
-  admitted. This bound applies only to the multiplexed `openStream` route; idle carriers and the
-  legacy whole-response exchange keep their existing rules. -/
+  /-- The most concurrent multiplexed streams this pool opens per key (owner × origin in
+  `perOwner` mode, origin only in `shared` mode), or `none` for no pool-imposed limit. The
+  effective capacity for a key is the minimum of this value and the peer's
+  `MAX_CONCURRENT_STREAMS`, read from the connection when admission is considered. The bound
+  applies to every multiplexed stream kind (await, duplex, and subscription), which share the
+  key's FIFO admission queue. A stream beyond capacity is queued, not blocked, and its handle
+  reports no stream identifier until it is admitted. Idle carriers and the legacy whole-response
+  exchange keep their existing rules. -/
   maxConcurrentStreamsPerOrigin : Option Nat := none
   /-- What to do with a close failure the adapter reports for a carrier the pool is dropping: a
   typed close failure or the adapter's close note. The default discards the diagnostic; a
@@ -245,9 +249,10 @@ structure CarrierStream (Error : Type) where
   close : IO Unit
 
 /-- The multiplexed-stream capability an adapter supplies for a connection type it already
-establishes. The pool holds one such connection per canonical origin and opens independent
-streams on it; the adapter reports the peer's current stream limit and returns a `StreamHandle`
-for each request, even when its own queue defers that request's HEADERS. -/
+establishes. The pool holds one such connection per key and opens independent await, duplex and
+subscription streams on it; those streams share the key's FIFO admission queue bounded by the
+effective capacity. The adapter reports the peer's current stream limit and returns a
+`StreamHandle` for each request, even when its own queue defers that request's HEADERS. -/
 structure Multiplex (Connection Error : Type) (m : Type → Type := IO) where
   /-- The peer's current `MAX_CONCURRENT_STREAMS`, or `none` when the peer has named no limit. -/
   maxConcurrentStreams? : Connection → IO (Option Nat)
@@ -343,7 +348,7 @@ private structure Idle (Connection : Type) where
   connection : Connection
   since : Nat
 
-/-- Where one queued multiplexed-stream request stands: waiting for a per-origin slot, being
+/-- Where one queued multiplexed-stream request stands: waiting for a per-key slot, being
 opened by the admission step, opened with its transport handle, or retired by a caller signal. A
 signal that arrives while the admission step is opening the request is recorded as retired; the
 admission step observes it after the adapter returns, forwards it to the raw stream, and does not
@@ -432,7 +437,7 @@ private inductive PolicyInstallDecision (Error : Type) where
 that no reachable status produces. -/
 private instance : Inhabited (PolicyInstallDecision Error) := ⟨.installed⟩
 
-/-- Where one queued raw-stream request stands: waiting for a per-origin slot, being opened by
+/-- Where one queued raw-stream request stands: waiting for a per-key slot, being opened by
 the admission step, opened with its transport raw handle, or retired by a caller signal or a
 connection end. -/
 private inductive PolicyPendingStatus (Error : Type) where
@@ -593,7 +598,7 @@ private def rawHandle (kind : StreamKind) (cell : PolicyPendingCell Error) : Raw
 
 end PolicyPendingCell
 
-/-- One request waiting in a per-origin stream queue: either a legacy await stream or a policy
+/-- One request waiting in a per-key stream queue: either a legacy await stream or a policy
 raw `.duplex`/`.subscription` stream, sharing one FIFO order. -/
 private inductive PendingOpen (Error : Type) where
   | awaitOnly (request : Request) (cell : PendingCell Error)
@@ -707,10 +712,12 @@ private partial def await (cell : OpeningCell Connection Error) :
 
 end OpeningCell
 
-/-- One multiplexed connection and its stream accounting: how many streams are admitted and
-which requests wait for a slot. `generation` is unique to this entry, so a reservation, claim, or
-release carries the entry it was taken on and cannot change a replacement's accounting. A queued
-request occupies no slot and is skipped if it was retired before admission. -/
+/-- One multiplexed connection for one key and its stream accounting: how many streams are
+admitted and which await or policy requests wait in the key's shared FIFO queue for a slot. The
+pool holds at most one such connection per key. `generation` is unique to this entry, so a
+reservation, claim, or release carries the entry it was taken on and cannot change a
+replacement's accounting. A queued request occupies no slot and is skipped if it was retired
+before admission. -/
 private structure MuxEntry (Connection Error : Type) where
   connection : Connection
   generation : Nat
@@ -718,9 +725,14 @@ private structure MuxEntry (Connection Error : Type) where
   queue : List (PendingOpen Error) := []
   state : ConnectionState := .active
   idleSince : Nat := 0
+  /-- Whether a graceful retirement driver has already claimed this closing entry. -/
+  closingDriven : Bool := false
+  /-- Whether this closing entry is retiring because the carrier was lost rather than gracefully. -/
+  closingForLoss : Bool := false
 
-/-- The pool's guarded state: one list of idle carriers per canonical origin, one multiplexed
-connection per origin together with its stream admissions and queue, the per-origin admission
+/-- The pool's guarded state, keyed by `Key` (canonical origin plus owner token in `perOwner`
+mode, origin only in `shared` mode): one list of idle carriers per key, one multiplexed
+connection per key together with its stream admissions and shared queue, the per-key admission
 mutex that serializes adapter starts, and the next connection generation. -/
 private structure State (Connection Error : Type) where
   buckets : List (Key × List (Idle Connection)) := []
@@ -731,7 +743,7 @@ private structure State (Connection Error : Type) where
 
 namespace State
 
-/-- Add `entry` at the end of `origin`'s bucket, preserving release order. -/
+/-- Add `entry` at the end of the key's bucket, preserving release order. -/
 private def addIdle (state : State Connection Error) (origin : Key)
     (entry : Idle Connection) : State Connection Error :=
   let rec go : List (Key × List (Idle Connection)) →
@@ -744,8 +756,8 @@ private def addIdle (state : State Connection Error) (origin : Key)
           (key, entries) :: go rest
   { state with buckets := go state.buckets }
 
-/-- Take the oldest idle carrier of `origin`, if any. Removing the last idle carrier of an origin
-also removes that origin's bucket, so an empty bucket does not outlive its last entry. -/
+/-- Take the oldest idle carrier of the key, if any. Removing the last idle carrier of a key also
+removes that key's bucket, so an empty bucket does not outlive its last entry. -/
 private def takeIdle (state : State Connection Error) (origin : Key) :
     Option (Idle Connection) × State Connection Error :=
   let rec go : List (Key × List (Idle Connection)) →
@@ -763,7 +775,7 @@ private def takeIdle (state : State Connection Error) (origin : Key) :
   let (taken, buckets) := go state.buckets
   (taken, { state with buckets })
 
-/-- Drop from `origin`'s bucket every entry whose `now - since` has reached `idleTtlMs`, returning
+/-- Drop from the key's bucket every entry whose `now - since` has reached `idleTtlMs`, returning
 those entries in release order. A bucket left with no entry is removed, the way `takeIdle` removes
 a bucket whose last entry it takes. `Nat` subtraction saturates, so a clock reading below an
 entry's stamp leaves it live unless `idleTtlMs` is `0`. -/
@@ -784,14 +796,14 @@ private def expireIdle (state : State Connection Error) (origin : Key) (now idle
               if key == origin then (key, live) else (key, entries))
         (expired, { state with buckets })
 
-/-- How many carriers are idle for `origin`. -/
+/-- How many carriers are idle for the key. -/
 private def idleCount (state : State Connection Error) (origin : Key) : Nat :=
   match state.buckets.find? (fun (key, _) => key == origin) with
   | some (_, entries) => entries.length
   | none => 0
 
-/-- Remove from every origin bucket the entries whose `now - since` has reached `idleTtlMs`,
-returning the removed `(origin, connection)` pairs in bucket and release order. A bucket left with
+/-- Remove from every key bucket the entries whose `now - since` has reached `idleTtlMs`,
+returning the removed `(key, connection)` pairs in bucket and release order. A bucket left with
 no entry is removed, the way `takeIdle` removes a bucket whose last entry it takes; every live
 entry stays in its bucket and in its order. `Nat` subtraction saturates, so a clock reading below
 an entry's stamp leaves it live unless `idleTtlMs` is `0`. -/
@@ -916,7 +928,10 @@ private def sweepMuxIdle (state : State Connection Error) (now muxIdleTtlMs : Na
     if entry.2.state == .idle && entry.2.active == 0 && entry.2.queue.isEmpty
         && now - entry.2.idleSince >= muxIdleTtlMs then
       (acc.1 ++ [(entry.1, entry.2.generation, entry.2.connection)],
-        (entry.1, { entry.2 with state := .closing }) :: acc.2)
+        (entry.1, { entry.2 with
+          state := .closing
+          closingDriven := false
+          closingForLoss := false }) :: acc.2)
     else
       (acc.1, entry :: acc.2)
   let (selected, entries) := state.multiplexed.foldl step ([], [])
@@ -948,8 +963,8 @@ def new (config : Config Error) (carrier : Carrier Connection Error) :
   let state ← Std.Mutex.new ({} : State Connection Error)
   pure { config, carrier, state }
 
-/-- One lock-guarded pass over `origin`'s bucket. When any entry has expired at the current clock
-reading, every expired entry of that origin is removed and returned, and no live entry is removed
+/-- One lock-guarded pass over the key's bucket. When any entry has expired at the current clock
+reading, every expired entry of that key is removed and returned, and no live entry is removed
 by that pass; when nothing has expired, the oldest live entry is removed and returned as taken.
 The clock is read before the state lock is taken, so clock I/O stays outside the critical
 section, and each call reads it afresh, so a caller that closes one batch and repeats the pass
@@ -1016,16 +1031,13 @@ every close, and every close-failure hook a close failure reaches, is attempted 
 earlier attempt threw. The first exception is kept and re-raised only after the last pair has
 been attempted, so a later exception neither replaces it nor leaves the batch looking
 successful. -/
-private def closeCarrierPairsWith (pool : Pool Connection Error) (graceful : Bool)
+private def closeCarrierPairs (pool : Pool Connection Error)
     (pairs : List (Option Origin × Connection)) : IO Unit := do
   let mut first : Option IO.Error := none
   for pair in pairs do
     let (origin, connection) := pair
     try
-      if graceful then
-        pool.closeGracefully origin connection
-      else
-        pool.closeCarrier origin connection
+      pool.closeCarrier origin connection
     catch error =>
       if first.isNone then
         first := some error
@@ -1033,61 +1045,12 @@ private def closeCarrierPairsWith (pool : Pool Connection Error) (graceful : Boo
   | some error => throw error
   | none => pure ()
 
-private def closeCarrierPairs (pool : Pool Connection Error)
-    (pairs : List (Option Origin × Connection)) : IO Unit :=
-  pool.closeCarrierPairsWith false pairs
-
-private def closeGracefulPairs (pool : Pool Connection Error)
-    (pairs : List (Option Origin × Connection)) : IO Unit :=
-  pool.closeCarrierPairsWith true pairs
-
 /-- Close a batch of carriers that all belong to `origin`. -/
 private def closeCarrierBatch (pool : Pool Connection Error) (origin : Option Origin)
     (connections : List Connection) : IO Unit :=
   pool.closeCarrierPairs (connections.map fun connection => (origin, connection))
 
-/-- Remove every expired idle carrier of every origin in one lock-guarded transition, then close
-them outside the lock. The injected clock is read once before the lock is taken, and an entry
-expires when `now - since >= idleTtlMs`; a bucket left empty is removed, and every live entry
-stays in its bucket and in its order. The removed `(origin, connection)` pairs form one batch:
-every close, and every close-failure hook a close failure reaches, is attempted even when an
-earlier attempt threw, the first exception is kept, and it is re-raised only after the last pair
-has been attempted. No carrier was left in shared state for an attempted pair, and no pair
-outside the batch is touched, so the sweep neither resurrects a carrier it attempted nor removes
-a live entry. A long-lived caller that may stop acquiring an origin should invoke this
-explicitly; the pool runs no timer or background task. -/
-def sweep (pool : Pool Connection Error) : IO Unit := do
-  let now ← pool.config.now
-  let idleTtlMs := pool.config.idleTtlMs
-  let muxIdleTtlMs := pool.config.muxIdleTtlMs
-  let (removed, muxClosing) ← pool.state.atomically do
-    let state ← get
-    let (removed, state) := State.sweep state now idleTtlMs
-    let (muxSelected, state) :=
-      if muxIdleTtlMs > 0 then State.sweepMuxIdle state now muxIdleTtlMs
-      else ([], state)
-    set state
-    return (removed, muxSelected)
-  pool.closeCarrierPairs
-    (removed.map fun pair => (some pair.1.origin, pair.2))
-  if muxIdleTtlMs > 0 then
-    try
-      pool.closeGracefulPairs
-        (muxClosing.map fun triple => (some triple.1.origin, triple.2.2))
-    finally
-      pool.state.atomically do
-        let state ← get
-        let mut next := state
-        for triple in muxClosing do
-          let (key, generation, _) := triple
-          match State.findMuxGeneration? next key generation with
-          | some _ =>
-              next := State.updateMuxGeneration next key generation fun entry =>
-                { entry with state := .closed }
-          | none => pure ()
-        set next
-
-/-- Return a carrier to `origin`'s bucket, or close it when that bucket already holds
+/-- Return a carrier to the key's bucket, or close it when that bucket already holds
 `maxIdlePerOrigin` idle carriers. The clock reading is recorded on the entry. -/
 private def releaseIdle (pool : Pool Connection Error) (origin : Key)
     (connection : Connection) : IO Unit := do
@@ -1112,10 +1075,10 @@ private def releaseIdle (pool : Pool Connection Error) (origin : Key)
     unless retained do
       pool.closeCarrier (some origin.origin) connection
 
-/-- Acquire a carrier for `request`: an idle one for the canonical origin when available,
-otherwise a fresh one from the adapter. Expiry is its own phase. Each pass over the origin is
+/-- Acquire a carrier for `request`: an idle one for the request's key when available,
+otherwise a fresh one from the adapter. Expiry is its own phase. Each pass over the key is
 lock-guarded; a pass that finds an expired entry removes and returns every expired entry of the
-origin without removing a live one, and those carriers are then closed outside the lock, through
+key without removing a live one, and those carriers are then closed outside the lock, through
 the shared batch close helper. Every close is attempted even when an earlier one throws, and the
 first exception is re-raised once the batch is done; because no live entry was removed before
 that batch, a raised batch consumes no live carrier and the next acquisition can still select it.
@@ -1292,7 +1255,7 @@ structure Stream (Error : Type) where
 
 /-- Apply the pool's reuse decision after a stream's reader reached `none`: the generic decision
 from the request and response head, then the adapter's post-drain veto. Only a positive generic
-decision reaches the veto, and only a positive veto releases the carrier into its origin bucket.
+decision reaches the veto, and only a positive veto releases the carrier into its key bucket.
 The close-failure behaviour is the buffered path's: a veto error closes the carrier and reports
 that exact diagnostic through the sink. -/
 private def originOfKey? : Option Key → Option Origin
@@ -1416,7 +1379,7 @@ its buffered `exchange`, exposing the whole body as one data piece; that path bu
 trailer pieces.
 
 Reuse is applied only when the reader reaches `none`: the generic decision from the request and
-response head, the adapter's post-drain veto, and then the origin bucket or a close, exactly as in
+response head, the adapter's post-drain veto, and then the key bucket or a close, exactly as in
 `send`. Closing the handle before completion abandons the exchange and closes the carrier without
 releasing it. A start failure, a typed read failure, or a thrown exception closes the carrier once
 and leaves the caller with the original failure.
@@ -1454,7 +1417,7 @@ def sendStream (pool : Pool Connection Error) (request : Request) :
             close := stopStream pool origin connection source state })
 
 /-- Decide reuse for a completed buffered response and return it: the generic decision, the
-adapter's post-drain veto, and then either the carrier's origin bucket or a close. The carrier is
+adapter's post-drain veto, and then either the carrier's key bucket or a close. The carrier is
 locally owned on entry and every path transfers it before returning. A veto preserves the
 completed response unless a hook raises an exception.
 
@@ -1494,7 +1457,7 @@ private def settleBuffered (pool : Pool Connection Error) (origin : Option Key)
 
 /-- Carry one exchange through the pool: acquire a carrier for the request's canonical origin,
 drain one response, decide reuse from the request and response, apply the adapter's post-drain
-veto, and either return the carrier to its origin bucket or close it. A transport failure
+veto, and either return the carrier to its key bucket or close it. A transport failure
 closes the carrier it was using and is returned unchanged. An operation that throws while the
 carrier is still locally owned — the exchange, the adapter's `reusable?`, or the release-time
 clock — closes the carrier once and then rethrows that exact error, even when the close or its
@@ -1563,7 +1526,7 @@ def sendBounded (pool : Pool Connection Error) (request : Request)
 
 /-! ## Multiplexed streams -/
 
-/-- The effective stream capacity for one origin: the smaller of the pool's configured bound and
+/-- The effective stream capacity for one key: the smaller of the pool's configured bound and
 the peer's current `MAX_CONCURRENT_STREAMS`, where `none` on either side means no limit from that
 source. -/
 private def effectiveCapacity (pool : Pool Connection Error) (peer : Option Nat) : Option Nat :=
@@ -1637,7 +1600,9 @@ private def unclaim (pool : Pool Connection Error) (origin : Key) (generation : 
         | .closing =>
             set (State.updateMuxGeneration state origin generation fun current =>
               { current with active := active })
-            if active == 0 then pure (.drained entry.connection) else pure .keep
+            if active == 0 && !entry.closingForLoss then
+              pure (.drained entry.connection)
+            else pure .keep
         | .active | .idle | .opening =>
             if active == 0 && entry.queue.isEmpty then
               if pool.config.muxIdleTtlMs == 0 then
@@ -1773,35 +1738,50 @@ private def driveOpening (pool : Pool Connection Error) (key : Key) (request : R
 
 /-- Find the one live multiplexed entry for `key`, join an in-flight opening, or install one
 opening cell and perform the single carrier acquire outside the lock. A closed tombstone is
-dropped so a later request opens lazily; `seed` pending requests are placed at the head of the
-fresh entry's queue before it becomes visible. -/
+dropped so a later request opens lazily, and any residual queue found on that tombstone is
+retired outside the lock with a typed failure rather than discarded; `seed` pending requests are
+placed at the head of the fresh entry's queue before it becomes visible. -/
 private partial def openFreshEntry (pool : Pool Connection Error) (key : Key)
     (request : Request) (seed : List (PendingOpen Error) := []) :
     IO (Except (StreamFailure Error) (Connection × Nat)) := do
-  let step : OpenStep Connection Error ← pool.state.atomically do
+  let (step, residual) : OpenStep Connection Error × List (PendingOpen Error) ←
+      pool.state.atomically do
     let state0 ← get
-    let state : State Connection Error :=
+    let (state, residual) : State Connection Error × List (PendingOpen Error) :=
       match State.findMux? state0 key with
       | some entry =>
-          if entry.state == .closed then (State.removeMuxKey state0 key).1 else state0
-      | none => state0
-    match State.findMux? state key with
-    | some entry =>
-        let state :=
-          if seed.isEmpty then state
-          else State.updateMuxGeneration state key entry.generation fun current =>
-            { current with queue := seed ++ current.queue }
-        set state
-        pure (.existing entry.connection entry.generation)
-    | none =>
-        match State.findOpening? state key with
-        | some cell =>
-            set state
-            pure (.join cell)
-        | none => do
-            let cell ← OpeningCell.new
-            set (State.installOpening state key cell)
-            pure (.open cell)
+          if entry.state == .closed then
+            let (next, removed) := State.removeMuxKey state0 key
+            let queued :=
+              match removed with
+              | some closedEntry => closedEntry.queue
+              | none => []
+            (next, queued)
+          else (state0, [])
+      | none => (state0, [])
+    let step : OpenStep Connection Error ←
+      match State.findMux? state key with
+      | some entry =>
+          let state :=
+            if seed.isEmpty then state
+            else State.updateMuxGeneration state key entry.generation fun current =>
+              { current with queue := seed ++ current.queue }
+          set state
+          pure (.existing entry.connection entry.generation)
+      | none =>
+          match State.findOpening? state key with
+          | some cell =>
+              set state
+              pure (.join cell)
+          | none => do
+              let cell ← OpeningCell.new
+              set (State.installOpening state key cell)
+              pure (.open cell)
+    pure (step, residual)
+  unless residual.isEmpty do
+    for pending in residual do
+      retirePending pending
+        (.adapterFailure "connection closed while request was queued")
   match step with
   | .existing connection generation => pure (.ok (connection, generation))
   | .join cell => joinOpening cell
@@ -1999,7 +1979,9 @@ private partial def releaseAndAdmit (pool : Pool Connection Error)
         | .closing =>
             set (State.updateMuxGeneration state origin generation fun current =>
               { current with active := active })
-            if active == 0 then pure (.closingDrained entry.connection) else pure .gone
+            if active == 0 && !entry.closingForLoss then
+              pure (.closingDrained entry.connection)
+            else pure .gone
         | .active | .idle | .opening =>
             if pool.carrier.connectionEnd?.isNone then
               if active == 0 && entry.queue.isEmpty then
@@ -2159,25 +2141,64 @@ private partial def wrapPolicyRaw (pool : Pool Connection Error)
          deadline := terminal raw.deadline
          unprocessed? := raw.unprocessed? }
 
-/-- Close a closing multiplexed entry gracefully, mark it closed, and re-admit its pending queue
-on a freshly lazily opened connection for the same key. The old connection is closed before the
-fresh acquire starts, so no two connections coexist for one key. When `admitHeld` is true the
-caller already holds the key's admission mutex. -/
+/-- Retire a closing multiplexed entry gracefully: claim the one driver for this closing entry
+(only while it still matches `key`/`generation` and is `.closing`), close the old connection
+gracefully outside the state lock while capturing any close exception, then atomically mark the
+entry closed with no active streams and take its queue, and re-admit every taken request
+oldest-first on one lazily opened replacement connection for the same key. The old connection is
+closed before the fresh acquire starts, so no two connections coexist for one key. A close
+exception is re-raised only after the transition and queue drain/re-open have completed. When
+`admitHeld` is true the caller already holds the key's admission mutex. -/
 private partial def driveClosing (pool : Pool Connection Error) (key : Key)
-    (generation : Nat) (connection : Connection) (admitHeld : Bool) : IO Unit := do
-  pool.closeGracefully (some key.origin) connection
-  let queued ← pool.state.atomically do
+    (generation : Nat) (_connection : Connection) (admitHeld : Bool) : IO Unit := do
+  let claimed? ← pool.state.atomically do
     let state ← get
     match State.findMuxGeneration? state key generation with
-    | none => pure []
     | some entry =>
-        set (State.updateMuxGeneration state key generation fun current =>
-          { current with state := .closed, queue := [], active := 0 })
-        pure entry.queue
-  if !queued.isEmpty then
-    match pool.carrier.multiplex? with
-    | some multiplex => pool.reopenAfterClose multiplex key queued admitHeld
-    | none => failPendingList queued .unsupported
+        if entry.state == .closing && !entry.closingDriven && !entry.closingForLoss then
+          set (State.updateMuxGeneration state key generation fun current =>
+            { current with closingDriven := true })
+          pure (some entry.connection)
+        else pure none
+    | none => pure none
+  match claimed? with
+  | none => pure ()
+  | some conn => do
+      let closeOutcome : Except IO.Error Unit ←
+        try
+          pool.closeGracefully (some key.origin) conn
+          pure (.ok ())
+        catch error => pure (.error error)
+      let queued ← pool.state.atomically do
+        let state ← get
+        match State.findMuxGeneration? state key generation with
+        | some entry =>
+            if entry.state == .closing then
+              set (State.updateMuxGeneration state key generation fun current =>
+                { current with
+                  state := .closed
+                  active := 0
+                  queue := []
+                  idleSince := 0
+                  closingDriven := false
+                  closingForLoss := false })
+              pure entry.queue
+            else pure []
+        | none => pure []
+      let reopenOutcome : Except IO.Error Unit ←
+        try
+          if !queued.isEmpty then
+            match pool.carrier.multiplex? with
+            | some multiplex => pool.reopenAfterClose multiplex key queued admitHeld
+            | none => failPendingList queued .unsupported
+          pure (.ok ())
+        catch error => pure (.error error)
+      match closeOutcome with
+      | .error error => throw error
+      | .ok () =>
+          match reopenOutcome with
+          | .error error => throw error
+          | .ok () => pure ()
 
 /-- Re-open the one multiplexed connection for `key` and admit `queued` pending requests on it,
 oldest first. A failed acquire retires the queued handles with the same typed failure. -/
@@ -2187,7 +2208,13 @@ private partial def reopenAfterClose (pool : Pool Connection Error)
   match queued with
   | [] => pure ()
   | first :: _ =>
-      match ← pool.openFreshEntry key first.request queued with
+      let opened ←
+        try
+          pool.openFreshEntry key first.request queued
+        catch error => do
+          failPendingList queued (.adapterFailure (toString error))
+          throw error
+      match opened with
       | .error failure => failPendingList queued failure
       | .ok (_, generation) =>
           if admitHeld then
@@ -2199,59 +2226,116 @@ private partial def reopenAfterClose (pool : Pool Connection Error)
 /-- Apply a typed connection end reported by `Carrier.connectionEnd?`. A graceful or GOAWAY end
 marks the entry closing and refuses new admissions; the connection closes only once no active
 stream remains, and queued pending requests are then re-admitted on a fresh connection. A
-transport loss fails queued pending handles with the adapter's typed error, closes the
-connection, and opens nothing until a later request lazily opens. Returns the typed failure for
-the caller whose admission observed the end, if any. -/
+transport loss marks the entry closing, closes the connection, then atomically marks the entry
+closed and fails every request queued before or during the close with the adapter's typed error;
+it opens nothing until a later request lazily opens. Returns the typed failure for the caller
+whose admission observed the end, if any. -/
 private partial def handleConnectionEnd (pool : Pool Connection Error) (key : Key)
     (generation : Nat) (connection : Connection) (ending : ConnectionEnd Error) :
     IO (Option (StreamFailure Error)) := do
   match ending with
   | .transportLost error => do
-      let queued ← pool.state.atomically do
+      let shouldDrive ← pool.state.atomically do
         let state ← get
         match State.findMuxGeneration? state key generation with
-        | none => pure []
+        | none => pure false
         | some entry =>
-            set (State.updateMuxGeneration state key generation fun current =>
-              { current with state := .closing, queue := [] })
-            pure entry.queue
-      failPendingList queued (.transport error)
-      pool.closeCarrier (some key.origin) connection
-      pool.state.atomically do
-        let state ← get
-        match State.findMuxGeneration? state key generation with
-        | some _ =>
-            set (State.updateMuxGeneration state key generation fun current =>
-              { current with state := .closed })
-        | none => pure ()
-      pure (some (.transport error))
-  | .graceful => do
-      let closeNow? ← pool.state.atomically do
+            if entry.state == .closed
+                || (entry.state == .closing && (entry.closingForLoss || entry.closingDriven)) then
+              pure false
+            else
+              set (State.updateMuxGeneration state key generation fun current =>
+                { current with state := .closing, closingForLoss := true })
+              pure true
+      match shouldDrive with
+      | false => pure (some (.transport error))
+      | true => do
+          let closeOutcome : Except IO.Error Unit ←
+            try
+              pool.closeCarrier (some key.origin) connection
+              pure (.ok ())
+            catch thrown => pure (.error thrown)
+          let queued ← pool.state.atomically do
+            let state ← get
+            match State.findMuxGeneration? state key generation with
+            | some entry =>
+                if entry.state == .closing then
+                  set (State.updateMuxGeneration state key generation fun current =>
+                    { current with
+                      state := .closed
+                      active := 0
+                      queue := []
+                      idleSince := 0
+                      closingDriven := false
+                      closingForLoss := false })
+                  pure entry.queue
+                else pure []
+            | none => pure []
+          failPendingList queued (.transport error)
+          match closeOutcome with
+          | .error thrown => throw thrown
+          | .ok () => pure (some (.transport error))
+  | .graceful | .goAway _ => do
+      let drive? ← pool.state.atomically do
         let state ← get
         match State.findMuxGeneration? state key generation with
         | none => pure none
         | some entry =>
-            set (State.updateMuxGeneration state key generation fun current =>
-              { current with state := .closing })
-            pure (some entry.connection)
-      match closeNow? with
-      | some conn => pool.driveClosing key generation conn false
-      | none => pure ()
-      pure none
-  | .goAway _ => do
-      let closeNow? ← pool.state.atomically do
-        let state ← get
-        match State.findMuxGeneration? state key generation with
-        | none => pure none
-        | some entry =>
-            set (State.updateMuxGeneration state key generation fun current =>
-              { current with state := .closing })
-            if entry.active == 0 then pure (some entry.connection) else pure none
-      match closeNow? with
+            if entry.state == .closed
+                || (entry.state == .closing && entry.closingForLoss) then
+              pure none
+            else
+              set (State.updateMuxGeneration state key generation fun current =>
+                { current with state := .closing, closingForLoss := false })
+              if entry.active == 0 then pure (some entry.connection) else pure none
+      match drive? with
       | some conn => pool.driveClosing key generation conn false
       | none => pure ()
       pure none
 end
+
+/-- Remove every expired idle carrier of every key in one lock-guarded transition, then close them
+outside the lock. The injected clock is read once before the lock is taken, and an entry expires
+when `now - since >= idleTtlMs`; a bucket left empty is removed, and every live entry stays in its
+bucket and in its order. The removed `(key, connection)` pairs form one batch: every close, and
+every close-failure hook a close failure reaches, is attempted even when an earlier attempt threw,
+the first exception is kept, and it is re-raised only after the last pair has been attempted. No
+carrier was left in shared state for an attempted pair, and no pair outside the batch is touched,
+so the sweep neither resurrects a carrier it attempted nor removes a live entry. A long-lived
+caller that may stop acquiring a key should invoke this explicitly; the pool runs no timer or
+background task. A positive `muxIdleTtlMs` also selects every idle multiplexed entry whose
+lifetime has ended, retires it gracefully, and re-opens its queued requests on one replacement
+connection; every selected entry is attempted and the first exception is re-raised after all
+entries are handled. -/
+def sweep (pool : Pool Connection Error) : IO Unit := do
+  let now ← pool.config.now
+  let idleTtlMs := pool.config.idleTtlMs
+  let muxIdleTtlMs := pool.config.muxIdleTtlMs
+  let (removed, muxClosing) ← pool.state.atomically do
+    let state ← get
+    let (removed, state) := State.sweep state now idleTtlMs
+    let (muxSelected, state) :=
+      if muxIdleTtlMs > 0 then State.sweepMuxIdle state now muxIdleTtlMs
+      else ([], state)
+    set state
+    return (removed, muxSelected)
+  let mut firstError : Option IO.Error := none
+  try
+    pool.closeCarrierPairs
+      (removed.map fun pair => (some pair.1.origin, pair.2))
+  catch error =>
+    firstError := some error
+  if muxIdleTtlMs > 0 then
+    for triple in muxClosing do
+      let (key, generation, connection) := triple
+      try
+        pool.driveClosing key generation connection false
+      catch error =>
+        if firstError.isNone then
+          firstError := some error
+  match firstError with
+  | some error => throw error
+  | none => pure ()
 
 /-- Start a direct submission for `key` while holding the key's admission mutex. The decision
 revalidates the connection generation, refuses to take a slot ahead of queued work or on a closing
@@ -2409,6 +2493,7 @@ private def policyFailureText : StreamPolicyFailure Error → String
       | .cancelled => "cancelled"
       | .deadline => "deadline"
       | .adapterFailure detail => detail
+  | .deliveryFailed detail => detail
   | .refusal refusal => streamRefusalDetail refusal
 
 /-- Project a raw handle back onto the legacy `StreamHandle` vocabulary, mapping an owner refusal
@@ -2424,6 +2509,7 @@ private def streamHandleOfRaw (raw : RawStream Error) : StreamHandle Error :=
       match ← raw.await with
       | .ok response => pure (.ok response)
       | .error (.stream failure) => pure (.error failure)
+      | .error (.deliveryFailed detail) => pure (.error (.adapterFailure detail))
       | .error (.refusal refusal) => pure (.error (.adapterFailure (streamRefusalDetail refusal)))
     cancel := do
       match ← raw.cancel with
@@ -2458,10 +2544,10 @@ private partial def submitMuxAwait (pool : Pool Connection Error)
         match entry.state with
         | .active => pure (.ready entry.connection entry.generation)
         | .idle =>
-            if pool.config.muxIdleTtlMs > 0
+            if pool.config.muxIdleTtlMs > 0 && entry.active == 0
                 && now - entry.idleSince >= pool.config.muxIdleTtlMs then
               set (State.updateMuxGeneration state key entry.generation fun current =>
-                { current with state := .closing })
+                { current with state := .closing, closingForLoss := false })
               pure (.evict entry.connection entry.generation)
             else
               set (State.updateMuxGeneration state key entry.generation fun current =>
@@ -2615,10 +2701,10 @@ private partial def submitMuxPolicy (pool : Pool Connection Error)
         match entry.state with
         | .active => pure (.ready entry.connection entry.generation)
         | .idle =>
-            if pool.config.muxIdleTtlMs > 0
+            if pool.config.muxIdleTtlMs > 0 && entry.active == 0
                 && now - entry.idleSince >= pool.config.muxIdleTtlMs then
               set (State.updateMuxGeneration state key entry.generation fun current =>
-                { current with state := .closing })
+                { current with state := .closing, closingForLoss := false })
               pure (.evict entry.connection entry.generation)
             else
               set (State.updateMuxGeneration state key entry.generation fun current =>
@@ -2851,12 +2937,13 @@ def connectionState? (pool : Pool Connection Error) (request : Request) :
                 | none => pure none
           pure (.ok state?)
 
-/-- Submit `request` as one stream over the pool's multiplexed connection for its canonical
-origin and return its handle without waiting for the response. A request joins the origin's FIFO
-queue when an older request is already queued or when the effective capacity, the smaller of
+/-- Submit `request` as one await-only stream over the pool's multiplexed connection for its key
+(its canonical origin, plus the owner token in `perOwner` mode) and return its handle without
+waiting for the response. A request joins the key's shared FIFO queue when an older await or
+policy request is already queued or when the effective capacity, the smaller of
 `Config.maxConcurrentStreamsPerOrigin` and the peer's `MAX_CONCURRENT_STREAMS`, is full; the
 queued handle reports no stream identifier until admission, and `cancel` or `deadline` retires it
-before any request octet is written. Admission for one origin is serialized, so queued submissions
+before any request octet is written. Admission for one key is serialized, so queued submissions
 reach the adapter in queue order, and every reservation, claim, and release carries the connection
 generation it was taken on. Each terminal observation releases its slot, and the next queued
 request is admitted in order. A carrier without `multiplex?`, or a request whose URL has no
@@ -2866,6 +2953,7 @@ def openStream (pool : Pool Connection Error) (request : Request) :
     IO (Except (StreamFailure Error) (StreamHandle Error)) := do
   match ← pool.openStreamRaw request .awaitOnly with
   | .error (.stream failure) => pure (.error failure)
+  | .error (.deliveryFailed detail) => pure (.error (.adapterFailure detail))
   | .error (.refusal .wrongWorker) => pure (.error (.adapterFailure "wrongWorker"))
   | .error (.refusal .unboundContext) => pure (.error (.adapterFailure "unboundContext"))
   | .error (.refusal (.unsupportedKind _)) => pure (.error .unsupported)

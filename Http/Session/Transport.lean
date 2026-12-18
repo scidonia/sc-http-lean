@@ -116,8 +116,9 @@ def h2StreamHandle (streamId : UInt32) (handle : StreamHandle Http.H2.StreamErro
 /-! ## Owner-lane identity and stream capability -/
 
 /-- One owner worker's identity: the executor instance and the worker index within it. The
-constructor and fields are private; `OwnerToken.ofWorker` is the only way to mint one, so an
-adapter cannot fabricate a token by matching another worker's internals. -/
+constructor and fields are private, but `OwnerToken.ofWorker` is public, so a token is an
+observation-level affinity value rather than an unforgeable capability or security boundary.
+Adapters mint tokens from the runtime identity they observe. -/
 structure OwnerToken where
   private mk ::
   private instanceId : Nat
@@ -126,13 +127,15 @@ deriving Repr, BEq, DecidableEq
 
 namespace OwnerToken
 
-/-- Mint worker `index` of executor instance `instanceId`. -/
+/-- Mint worker `index` of executor instance `instanceId`. The constructor is public, so the
+resulting token records an observed worker identity and is not a secret or capability. -/
 def ofWorker (instanceId index : Nat) : OwnerToken := ⟨instanceId, index⟩
 
 end OwnerToken
 
 /-- A resource's owner-lane binding: `.shared` admits any context; `.bound owner` requires the
-observed current token to equal `owner`. -/
+observed current token to equal `owner`. The guard enforces observation-level worker affinity at
+use time; it is not a security boundary, and adapters mint tokens from runtime identity. -/
 inductive OwnerGuard where
   | shared
   | bound (owner : OwnerToken)
@@ -155,7 +158,9 @@ def OwnerGuard.check (guard : OwnerGuard) (observed : Option OwnerToken) :
   | .bound owner, some token => if token == owner then .ok () else .error .wrongWorker
   | .bound _, none => .error .unboundContext
 
-/-- Adapter observation of the current owner lane, read at every use (never cached). -/
+/-- Adapter observation of the current owner lane, read at every use (never cached). An adapter
+mints the observed token from the runtime identity of the caller's current context; the token
+records that identity at observation level and is not an unforgeable capability. -/
 structure OwnerLane where
   /-- The owning worker token of the caller's current context, or `none` when no lane identity is
   available. -/
@@ -211,6 +216,9 @@ inductive StreamPolicyFailure (Error : Type) where
   | stream (failure : StreamFailure Error)
   /-- The policy refused the operation with a typed stream refusal. -/
   | refusal (refusal : StreamRefusal)
+  /-- The subscription delivery worker failed: a message callback threw or the worker exited
+  unexpectedly, with the worker's diagnostic text in `detail`. -/
+  | deliveryFailed (detail : String)
 deriving Repr, BEq
 
 /-- Per-call unified stream controls. -/

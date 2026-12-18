@@ -39,8 +39,16 @@
     redirect after delivery, missing raw `next?`, cancel recording `.cancelled` and preventing a
     pending replay, and duplex `complete` without the raw adapter.
   * `csp-unified-subscription-policy`: ordered message delivery and matching assembled response,
-    raw `complete?` delegation, throwing callback containment with usable handle, message body
-    bound before delivery, and owner guard before the raw handle or worker.
+    raw `complete?` delegation, throwing callback containment reporting the typed delivery failure
+    while cancel remains usable, message body bound before delivery, and owner guard before the raw
+    handle or worker.
+  * `csp-subscription-delivery-failure`: callback throw after a first message records one typed
+    delivery failure and stops further next?/callback calls with best-effort cancel, await and
+    complete report that recorded failure over a raw success response, raw next? owner-refusal and
+    transport failures pass through await unchanged with no callback, a missing raw next? records
+    `.refusal (.unsupportedKind .subscription)` reported by await and complete with one best-effort
+    cancel and no callback, the first failure wins, and a normal subscription still returns its
+    response and completes.
   * `csp-owner-guard-refusals`: pure owner-guard decisions and open-time/post-open typed refusals
     before any raw call, with live-path affirmative controls.
   * `csp-unsupported-kind-and-raw-errors`: capability fallback, typed refusal pass-through, thrown
@@ -63,6 +71,14 @@
     transport loss fails queued handles with the typed error and closes plainly with no reconnect
     until a later request, and an unprocessed retry happens only when the handle's `unprocessed?`
     allows it.
+  * `csp-pool-closure-drain`: a graceful connection end with an active stream marks closing
+    without closing until active streams drain and queues a new request until the close completes
+    and the queued request re-admits on one lazily opened replacement; a sweep racing a new request
+    closes once after the gate, transfers the queued request to the replacement, and a later
+    request after the closed transition lazily opens; a transport loss racing a new request retires
+    it with the typed transport failure, keeps a pre-admission cancel usable without replacing
+    that failure, acquires nothing during the loss close, and lets a later request lazily open
+    once.
   * `csp-pool-duplex-and-unsupported-kind`: a carrier's `exchangeStream` serves ordered duplex
     pieces and an assembled response under the existing reuse/close disposition with owner-bound
     handles, unsupported kinds refuse before any acquire, and a multiplexer's `openPolicyStream?`
@@ -111,8 +127,8 @@
           --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
           --run check/ClientStreamPolicyContract.lean "$artifacts/duplex-peer" "$artifacts/profile-peer" "$artifacts/h2-peer"'
 
-  The pure rows (the eleven in-memory session and pool rows and `csp-h2pool-owner-lane`) always run
-  regardless of peer arguments. Each missing loopback peer argument fails its row with a named
+  The pure rows (the thirteen in-memory session and pool rows and `csp-h2pool-owner-lane`) always
+  run regardless of peer arguments. Each missing loopback peer argument fails its row with a named
   `setup:` failure and makes the executable exit nonzero.
 -/
 import Http.Session
@@ -481,7 +497,7 @@ def awaitPolicyRow : IO (Array String) := do
         (.piece (.data (utf8 "x"))) (← stream.next?)
   checkEq failures "await retry: raw next? live control" 1 (← rc.nextCalls.get)
   let controlSubscriptionRaw := makeRaw rc (.ok (some 6)) (.ok (responseOf 200))
-    none (some (.ok ()))
+    (some (.ok none)) (some (.ok ()))
   let subTransport := makeTransport controlHooks (some fun _ _ => pure (.ok controlSubscriptionRaw))
   let subSession := sessionOf controlHooks subTransport (makeConfig controlHooks)
   let callbackCalls ← IO.mkRef (0 : Nat)
@@ -877,7 +893,7 @@ def duplexPolicyRow : IO (Array String) := do
   let completeRc ← RawCounters.new
   let completeHooks ← Hooks.new
   let completeRaw := makeRaw completeRc (.ok (some 1)) (.ok (responseOf 200))
-    none (some (.ok ()))
+    (some (.ok none)) (some (.ok ()))
   let completeTransport := makeTransport completeHooks (some fun _ _ => pure (.ok completeRaw))
   let completeSession := sessionOf completeHooks completeTransport (makeConfig completeHooks)
   match ← Http.Session.Session.openDuplex completeSession req (options := {}) with
@@ -944,7 +960,7 @@ def subscriptionPolicyRow : IO (Array String) := do
   let completeError := Http.Session.StreamPolicyFailure.stream
     (.transport (.permanent "subscription complete refused"))
   let completeRaw := makeRaw completeRc (.ok (some 1)) (.ok (responseOf 200))
-    none (some (.error completeError))
+    (some (.ok none)) (some (.error completeError))
   let completeTransport := makeTransport completeHooks
     (some fun _ _ => pure (.ok completeRaw))
   let completeSession := sessionOf completeHooks completeTransport (makeConfig completeHooks)
@@ -962,6 +978,7 @@ def subscriptionPolicyRow : IO (Array String) := do
   let throwHooks ← Hooks.new
   let throwRc ← RawCounters.new
   let throwIndex ← IO.mkRef (0 : Nat)
+  let callbackError : IO.Error := IO.userError "subscription callback failed"
   let throwRaw : Http.Session.RawStream FixtureError :=
     { (makeRaw throwRc (.ok (some 1))
         (.ok (responseOf 200 (utf8 "boom")))) with
@@ -976,15 +993,17 @@ def subscriptionPolicyRow : IO (Array String) := do
       throwDelivered.modify (·.push payload)
       if bytesEq payload (utf8 "boom") then do
         IO.Promise.resolve () threw
-        throw (IO.userError "subscription callback failed")
+        throw callbackError
       pure ()) (options := {}) with
   | .error failure => fail failures s!"subscription throw: open refused: {repr failure}"
   | .ok handle => do
       let _ ← IO.wait threw.result?
-      checkResponseResult failures "subscription throw: await remains usable"
-        (← handle.await) 200 (utf8 "boom")
+      checkFailureResult failures "subscription throw: await reports typed delivery failure"
+        (← handle.await) (.deliveryFailed (toString callbackError))
+      checkEq failures "subscription throw: best-effort raw cancel once" 1
+        (← throwRc.cancelCalls.get)
       checkOkUnit failures "subscription throw: cancel remains usable" (← handle.cancel)
-      checkEq failures "subscription throw: raw cancel forwarded" 1
+      checkEq failures "subscription throw: explicit cancel forwarded to raw" 2
         (← throwRc.cancelCalls.get)
       checkPayloads failures "subscription throw: worker stops after throwing callback"
         #[utf8 "boom"] (← throwDelivered.get)
@@ -1080,8 +1099,14 @@ def subscriptionPolicyRow : IO (Array String) := do
   let guardRc ← RawCounters.new
   let guardOpens ← IO.mkRef (0 : Nat)
   let guardCallbackCalls ← IO.mkRef (0 : Nat)
-  let guardRaw := makeRaw guardRc (.ok (some 1)) (.ok (responseOf 200 (utf8 "sub")))
-    (some (.ok none)) (some (.ok ()))
+  let guardWorkerNext ← (IO.Promise.new : IO (IO.Promise Unit))
+  let guardRaw :=
+    { (makeRaw guardRc (.ok (some 1)) (.ok (responseOf 200 (utf8 "sub")))
+        none (some (.ok ()))) with
+      next? := some do
+        guardRc.nextCalls.modify (· + 1)
+        IO.Promise.resolve () guardWorkerNext
+        pure (.ok none) }
   let guardTransport := makeTransport guardHooks (some fun _ _ => do
     guardOpens.modify (· + 1)
     pure (.ok guardRaw))
@@ -1124,6 +1149,7 @@ def subscriptionPolicyRow : IO (Array String) := do
   | .error failure => fail failures s!"subscription guard matching: open refused: {repr failure}"
   | .ok handle => do
       checkEq failures "subscription guard matching: one open" 1 (← guardOpens.get)
+      let _ ← IO.wait guardWorkerNext.result?
       laneRef.set (some wrongToken)
       checkFailureResult failures "subscription guard post-open await refuses"
         (← handle.await) (.refusal .wrongWorker)
@@ -1332,7 +1358,8 @@ def ownerGuardRow : IO (Array String) := do
             duplexBaseline (← duplexRc.nextCalls.get)
       laneRef.set (some tokenA)
       let subRc ← RawCounters.new
-      let subRaw := makeRaw subRc (.ok (some 13)) (.ok (responseOf 200)) none (some (.ok ()))
+      let subRaw := makeRaw subRc (.ok (some 13)) (.ok (responseOf 200))
+        (some (.ok none)) (some (.ok ()))
       let subTransport := makeTransport hooks (some fun _ _ => pure (.ok subRaw))
       let subSession := sessionOf hooks subTransport (makeConfig hooks (lane? := some lane))
       match ← Http.Session.Session.openSubscription subSession req
@@ -1430,7 +1457,7 @@ def unsupportedKindAndRawErrorsRow : IO (Array String) := do
   let refusalComplete : Http.Session.StreamRefusal := .bodyTooLarge 7
   let refusalCompleteRc ← RawCounters.new
   let refusalCompleteRaw := makeRaw refusalCompleteRc (.ok none) (.ok (responseOf 200))
-    none (some (.error (.refusal refusalComplete)))
+    (some (.ok none)) (some (.error (.refusal refusalComplete)))
   let refusalCompleteTransport := makeTransport passHooks
     (some fun _ _ => pure (.ok refusalCompleteRaw))
   let refusalCompleteSession := sessionOf passHooks refusalCompleteTransport
@@ -1524,7 +1551,8 @@ def unsupportedKindAndRawErrorsRow : IO (Array String) := do
       checkNextOkEvent failures "quiet duplex control: raw next? live"
         (.piece (.data (utf8 "q"))) (← stream.next?)
   checkEq failures "quiet raw next? live control" 1 (← quietRc.nextCalls.get)
-  let quietSubRaw := makeRaw quietRc (.ok (some 3)) (.ok (responseOf 200)) none (some (.ok ()))
+  let quietSubRaw := makeRaw quietRc (.ok (some 3)) (.ok (responseOf 200))
+    (some (.ok none)) (some (.ok ()))
   let quietSubTransport := makeTransport quietHooks
     (some fun _ _ => pure (.ok quietSubRaw))
   let quietSubSession := sessionOf quietHooks quietSubTransport (makeConfig quietHooks)
@@ -1597,7 +1625,8 @@ def makePoolCarrier
     (reusable : Nat → IO (Except FixtureError Bool) := fun _ => pure (.ok true))
     (graceful? : Option (Nat → IO (Option FixtureError)) := none)
     (ending? : Option (Nat → IO (Option (Http.Session.Pool.ConnectionEnd FixtureError))) := none)
-    (acquireHook? : Option (Nat → Request → IO Unit) := none) :
+    (acquireHook? : Option (Nat → Request → IO Unit) := none)
+    (closeHook? : Option (Nat → IO Unit) := none) :
     Http.Session.Pool.Carrier Nat FixtureError :=
   { acquire := fun request => do
       let connection ← nextConnection.modifyGet fun current => (current + 1, current + 1)
@@ -1618,6 +1647,9 @@ def makePoolCarrier
       poolEvents.closeCalls.modify (·.push connection)
       poolEvents.log s!"close:{connection}"
       poolEvents.markClosed connection
+      match closeHook? with
+      | some hook => hook connection
+      | none => pure ()
       pure none
     exchangeStream :=
       match exchangeStream? with
@@ -1790,7 +1822,7 @@ def poolOwnerSingleConnectionRow : IO (Array String) := do
   let pool ← Http.Session.Pool.new
     (makePoolConfig clock (lane? := some lane)) carrier
   let openOf (url : Url) : IO (Option (Http.Session.RawStream FixtureError)) := do
-    match ← expectRawOk failures "owner single: open" 
+    match ← expectRawOk failures "owner single: open"
         (← Http.Session.Pool.openStreamRaw pool (requestOf url) .awaitOnly) with
     | some raw => pure (some raw)
     | none => pure none
@@ -4183,6 +4215,528 @@ def h2PoolOwnerLaneRow (executor : LoopbackExecutor) : IO (Array String) := do
   catch error => fail failures s!"the scenario threw: {error}"
   failures.get
 
+/-! ## Subscription delivery fixtures -/
+
+/-- One scripted `next?` call sequence that serves explicit outcomes before reporting `.ok none`,
+counting each raw `next?` call on the fixture's own counter. -/
+def scriptedSubscriptionNext (rc : RawCounters) (index : IO.Ref Nat)
+    (steps : Array (Except (Http.Session.StreamPolicyFailure FixtureError)
+      (Option Http.Session.StreamEvent))) :
+    IO (Except (Http.Session.StreamPolicyFailure FixtureError)
+      (Option Http.Session.StreamEvent)) := do
+  rc.nextCalls.modify (· + 1)
+  let i ← index.get
+  index.set (i + 1)
+  match steps[i]? with
+  | some result => pure result
+  | none => pure (.ok none)
+
+/-! ## Row `csp-subscription-delivery-failure` -/
+
+def subscriptionDeliveryFailureRow : IO (Array String) := do
+  let failures ← IO.mkRef (#[] : Array String)
+  let req := requestOf guardRequestUrl
+
+  -- Callback throw after a first message records one typed failure over a raw success response,
+  -- stops delivery, cancels the raw stream best-effort, and is reported by await and complete.
+  let throwHooks ← Hooks.new
+  let throwRc ← RawCounters.new
+  let throwIndex ← IO.mkRef (0 : Nat)
+  let callbackError : IO.Error := IO.userError "subscription delivery boom"
+  let afterError : IO.Error := IO.userError "subscription later callback boom"
+  let throwRaw : Http.Session.RawStream FixtureError :=
+    { (makeRaw throwRc (.ok (some 1))
+        (.ok (responseOf 200 (utf8 "throw-response")))
+        none (some (.ok ()))) with
+      next? := some (scriptedSubscriptionNext throwRc throwIndex #[
+        .ok (some (.message (utf8 "first"))),
+        .ok (some (.message (utf8 "boom"))),
+        .ok (some (.message (utf8 "after"))),
+        .ok none]) }
+  let throwTransport := makeTransport throwHooks (some fun _ _ => pure (.ok throwRaw))
+  let throwSession := sessionOf throwHooks throwTransport (makeConfig throwHooks)
+  let throwDelivered ← IO.mkRef (#[] : Array ByteArray)
+  let threw ← (IO.Promise.new : IO (IO.Promise Unit))
+  match ← Http.Session.Session.openSubscription throwSession req (fun payload => do
+      throwDelivered.modify (·.push payload)
+      if bytesEq payload (utf8 "boom") then do
+        IO.Promise.resolve () threw
+        throw callbackError
+      if bytesEq payload (utf8 "after") then
+        throw afterError
+      pure ()) (options := {}) with
+  | .error failure => fail failures s!"subscription failure: open refused: {repr failure}"
+  | .ok handle => do
+      let _ ← IO.wait threw.result?
+      checkFailureResult failures
+        "subscription failure: await reports typed delivery failure"
+        (← handle.await) (.deliveryFailed (toString callbackError))
+      checkPayloads failures
+        "subscription failure: messages delivered before worker stop"
+        #[utf8 "first", utf8 "boom"] (← throwDelivered.get)
+      checkEq failures
+        "subscription failure: next? stops after callback throw" 2
+        (← throwRc.nextCalls.get)
+      checkEq failures
+        "subscription failure: best-effort raw cancel" 1
+        (← throwRc.cancelCalls.get)
+      checkFailureResult failures
+        "subscription failure: complete reports recorded failure"
+        (← handle.complete) (.deliveryFailed (toString callbackError))
+      checkOkUnit failures
+        "subscription failure: cancel usable after failure" (← handle.cancel)
+      checkEq failures
+        "subscription failure: explicit cancel forwarded" 2
+        (← throwRc.cancelCalls.get)
+
+  -- A raw next? owner refusal is reported unchanged by await, with no callback.
+  let refusalHooks ← Hooks.new
+  let refusalRc ← RawCounters.new
+  let refusalIndex ← IO.mkRef (0 : Nat)
+  let refusalRaw : Http.Session.RawStream FixtureError :=
+    { (makeRaw refusalRc (.ok (some 2))
+        (.ok (responseOf 200 (utf8 "refusal-response")))
+        none (some (.ok ()))) with
+      next? := some (scriptedSubscriptionNext refusalRc refusalIndex #[
+        .error (.refusal .wrongWorker),
+        .ok none]) }
+  let refusalTransport := makeTransport refusalHooks (some fun _ _ => pure (.ok refusalRaw))
+  let refusalSession := sessionOf refusalHooks refusalTransport (makeConfig refusalHooks)
+  let refusalDelivered ← IO.mkRef (#[] : Array ByteArray)
+  match ← Http.Session.Session.openSubscription refusalSession req
+      (fun payload => refusalDelivered.modify (·.push payload)) (options := {}) with
+  | .error failure => fail failures s!"subscription refusal: open refused: {repr failure}"
+  | .ok handle => do
+      checkFailureResult failures
+        "subscription refusal: await preserves raw wrongWorker refusal"
+        (← handle.await) (.refusal .wrongWorker)
+      checkPayloads failures
+        "subscription refusal: no callback for next? failure"
+        #[] (← refusalDelivered.get)
+
+  -- A raw next? transport failure is reported unchanged by await, with no callback.
+  let transportHooks ← Hooks.new
+  let transportRc ← RawCounters.new
+  let transportIndex ← IO.mkRef (0 : Nat)
+  let transportFailure := FixtureError.permanent "subscription stream transport lost"
+  let transportRaw : Http.Session.RawStream FixtureError :=
+    { (makeRaw transportRc (.ok (some 3))
+        (.ok (responseOf 200 (utf8 "transport-response")))
+        none (some (.ok ()))) with
+      next? := some (scriptedSubscriptionNext transportRc transportIndex #[
+        .error (.stream (.transport transportFailure)),
+        .ok none]) }
+  let transport := makeTransport transportHooks (some fun _ _ => pure (.ok transportRaw))
+  let transportSession := sessionOf transportHooks transport (makeConfig transportHooks)
+  let transportDelivered ← IO.mkRef (#[] : Array ByteArray)
+  match ← Http.Session.Session.openSubscription transportSession req
+      (fun payload => transportDelivered.modify (·.push payload)) (options := {}) with
+  | .error failure => fail failures s!"subscription transport failure: open refused: {repr failure}"
+  | .ok handle => do
+      checkFailureResult failures
+        "subscription transport failure: await preserves raw transport failure"
+        (← handle.await) (.stream (.transport transportFailure))
+      checkPayloads failures
+        "subscription transport failure: no callback for next? failure"
+        #[] (← transportDelivered.get)
+
+  -- A later callback throw does not replace the first recorded failure, and the worker stops.
+  let firstHooks ← Hooks.new
+  let firstRc ← RawCounters.new
+  let firstIndex ← IO.mkRef (0 : Nat)
+  let firstError : IO.Error := IO.userError "first subscription boom"
+  let laterError : IO.Error := IO.userError "later subscription boom"
+  let firstRaw : Http.Session.RawStream FixtureError :=
+    { (makeRaw firstRc (.ok (some 4))
+        (.ok (responseOf 200 (utf8 "first-response")))
+        none (some (.ok ()))) with
+      next? := some (scriptedSubscriptionNext firstRc firstIndex #[
+        .ok (some (.message (utf8 "boom-one"))),
+        .ok (some (.message (utf8 "boom-two"))),
+        .ok none]) }
+  let firstTransport := makeTransport firstHooks (some fun _ _ => pure (.ok firstRaw))
+  let firstSession := sessionOf firstHooks firstTransport (makeConfig firstHooks)
+  let firstDelivered ← IO.mkRef (#[] : Array ByteArray)
+  match ← Http.Session.Session.openSubscription firstSession req (fun payload => do
+      firstDelivered.modify (·.push payload)
+      if bytesEq payload (utf8 "boom-one") then
+        throw firstError
+      else
+        throw laterError) (options := {}) with
+  | .error failure => fail failures s!"subscription first failure: open refused: {repr failure}"
+  | .ok handle => do
+      checkFailureResult failures
+        "subscription first failure: await preserves first recorded failure"
+        (← handle.await) (.deliveryFailed (toString firstError))
+      checkPayloads failures
+        "subscription first failure: worker stops on first throw"
+        #[utf8 "boom-one"] (← firstDelivered.get)
+      checkEq failures
+        "subscription first failure: one next? call" 1
+        (← firstRc.nextCalls.get)
+
+  -- A subscription raw without next? records the typed unsupportedKind refusal, reported by
+  -- await and complete with one best-effort cancel and no callback.
+  let missingHooks ← Hooks.new
+  let missingRc ← RawCounters.new
+  let missingRaw := makeRaw missingRc (.ok (some 6))
+    (.ok (responseOf 200 (utf8 "missing-next-response")))
+    none (some (.ok ()))
+  let missingTransport := makeTransport missingHooks
+    (some fun _ _ => pure (.ok missingRaw))
+  let missingSession := sessionOf missingHooks missingTransport (makeConfig missingHooks)
+  let missingDelivered ← IO.mkRef (#[] : Array ByteArray)
+  match ← Http.Session.Session.openSubscription missingSession req
+      (fun payload => missingDelivered.modify (·.push payload)) (options := {}) with
+  | .error failure => fail failures s!"subscription missing next?: open refused: {repr failure}"
+  | .ok handle => do
+      checkFailureResult failures
+        "subscription missing next?: await reports unsupportedKind refusal"
+        (← handle.await) (.refusal (.unsupportedKind .subscription))
+      checkPayloads failures
+        "subscription missing next?: no callback without next?"
+        #[] (← missingDelivered.get)
+      checkEq failures
+        "subscription missing next?: one best-effort cancel" 1
+        (← missingRc.cancelCalls.get)
+      checkFailureResult failures
+        "subscription missing next?: complete reports unsupportedKind refusal"
+        (← handle.complete) (.refusal (.unsupportedKind .subscription))
+
+  -- Normal delivery still returns the response and completes with .ok ().
+  let liveHooks ← Hooks.new
+  let liveRc ← RawCounters.new
+  let liveIndex ← IO.mkRef (0 : Nat)
+  let liveRaw : Http.Session.RawStream FixtureError :=
+    { (makeRaw liveRc (.ok (some 5))
+        (.ok (responseOf 200 (utf8 "live-body")))
+        none (some (.ok ()))) with
+      next? := some (scriptedSubscriptionNext liveRc liveIndex #[
+        .ok (some (.message (utf8 "m1"))),
+        .ok (some (.message (utf8 "m2"))),
+        .ok none]) }
+  let liveTransport := makeTransport liveHooks (some fun _ _ => pure (.ok liveRaw))
+  let liveSession := sessionOf liveHooks liveTransport (makeConfig liveHooks)
+  let liveDelivered ← IO.mkRef (#[] : Array ByteArray)
+  let liveDone ← (IO.Promise.new : IO (IO.Promise Unit))
+  match ← Http.Session.Session.openSubscription liveSession req (fun payload => do
+      liveDelivered.modify (·.push payload)
+      if bytesEq payload (utf8 "m2") then
+        IO.Promise.resolve () liveDone) (options := {}) with
+  | .error failure => fail failures s!"subscription live control: open refused: {repr failure}"
+  | .ok handle => do
+      let _ ← IO.wait liveDone.result?
+      checkPayloads failures
+        "subscription live control: ordered messages delivered"
+        #[utf8 "m1", utf8 "m2"] (← liveDelivered.get)
+      checkResponseResult failures
+        "subscription live control: await returns response"
+        (← handle.await) 200 (utf8 "live-body")
+      checkOkUnit failures
+        "subscription live control: complete returns ok" (← handle.complete)
+      checkEq failures
+        "subscription live control: no best-effort cancel" 0
+        (← liveRc.cancelCalls.get)
+
+  failures.get
+
+/-! ## Row `csp-pool-closure-drain` -/
+
+def poolClosureDrainRow : IO (Array String) := do
+  let failures ← IO.mkRef (#[] : Array String)
+
+  -- Graceful end with an active stream marks closing, keeps the connection open while the active
+  -- stream drains, queues a new request pending, then closes once and re-admits the queued request
+  -- on one lazily opened replacement after the close.
+  let gracefulEvents ← PoolEvents.new
+  let gracefulNext ← IO.mkRef (0 : Nat)
+  let gracefulClock ← IO.mkRef (0 : Nat)
+  let gracefulEnding : Nat → IO (Option (Http.Session.Pool.ConnectionEnd FixtureError)) :=
+    fun connection => do
+      if connection == 1 then pure (some (.graceful)) else pure none
+  let gracefulMux := makeMultiplex gracefulEvents (fun _ => pure none) fun connection request =>
+    pure (.ok (fixedHandle
+      (responseOf 200 (utf8 s!"{connection}:{request.url.path}"))
+      (some (if connection == 1 then (1 : UInt32) else 3))))
+  let gracefulCarrier := makePoolCarrier gracefulEvents gracefulNext
+    (multiplex? := some gracefulMux)
+    (graceful? := some fun _ => pure none)
+    (ending? := some gracefulEnding)
+  let gracefulPool ← Http.Session.Pool.new
+    (makePoolConfig gracefulClock (maxConcurrentStreamsPerOrigin := some 1)) gracefulCarrier
+  let gracefulReqA : Request := requestOf
+    { scheme := "http", host := "drain.example", path := "/a" }
+  let gracefulReqB : Request := requestOf
+    { scheme := "http", host := "drain.example", path := "/b" }
+  match ← expectRawOk failures "graceful drain: open A"
+      (← Http.Session.Pool.openStreamRaw gracefulPool gracefulReqA .awaitOnly) with
+  | none => pure ()
+  | some rawA => do
+      checkOkStreamId failures "graceful drain: A allocated id" (some 1)
+        (← rawA.streamId?)
+      checkConnectionState failures "graceful drain: connection active" (some .active)
+        (← Http.Session.Pool.connectionState? gracefulPool gracefulReqA)
+      match ← expectRawOk failures "graceful drain: open B while A active"
+          (← Http.Session.Pool.openStreamRaw gracefulPool gracefulReqB .awaitOnly) with
+      | none => pure ()
+      | some rawB => do
+          checkOkStreamId failures "graceful drain: B pending has no stream id" none
+            (← rawB.streamId?)
+          checkConnectionState failures "graceful drain: closing while A active" (some .closing)
+            (← Http.Session.Pool.connectionState? gracefulPool gracefulReqA)
+          checkEq failures "graceful drain: no graceful close while A active" #[]
+            (← gracefulEvents.gracefulCloseCalls.get)
+          checkEq failures "graceful drain: no plain close while A active" #[]
+            (← gracefulEvents.closeCalls.get)
+          checkEq failures "graceful drain: events while closing"
+            #["acquire:1", "openStream:1:/a", "connectionEnd:1:graceful"]
+            (← gracefulEvents.events.get)
+          checkEq failures "graceful drain: one connection acquired" 1
+            (← gracefulEvents.acquires.get)
+          checkEq failures "graceful drain: one live connection" 1
+            (← gracefulEvents.maxLive.get)
+          checkResponseResult failures "graceful drain: A own response"
+            (← rawA.await) 200 (utf8 "1:/a")
+          checkEq failures "graceful drain: close before acquisition and B open"
+            #["acquire:1", "openStream:1:/a", "connectionEnd:1:graceful",
+              "closeGracefully:1", "acquire:2", "openStream:2:/b"]
+            (← gracefulEvents.events.get)
+          checkOkStreamId failures "graceful drain: B admitted on replacement" (some 3)
+            (← rawB.streamId?)
+          checkEq failures "graceful drain: graceful close once" #[1]
+            (← gracefulEvents.gracefulCloseCalls.get)
+          checkEq failures "graceful drain: acquired ids" #[1, 2]
+            (← gracefulEvents.acquiredIds.get)
+          checkEq failures "graceful drain: no extra acquire" 2
+            (← gracefulEvents.acquires.get)
+          checkEq failures "graceful drain: one live at a time" 1
+            (← gracefulEvents.maxLive.get)
+          checkResponseResult failures "graceful drain: B own response"
+            (← rawB.await) 200 (utf8 "2:/b")
+          checkEq failures "graceful drain: final events"
+            #["acquire:1", "openStream:1:/a", "connectionEnd:1:graceful",
+              "closeGracefully:1", "acquire:2", "openStream:2:/b",
+              "connectionEnd:2:none", "close:2"]
+            (← gracefulEvents.events.get)
+          checkEq failures "graceful drain: plain close only replacement" #[2]
+            (← gracefulEvents.closeCalls.get)
+          checkConnectionState failures "graceful drain: no entry after B completes" none
+            (← Http.Session.Pool.connectionState? gracefulPool gracefulReqA)
+
+  -- Sweep racing a new request: the idle connection is selected and its graceful close is held;
+  -- a request issued while the close is in flight queues on the closing entry; after release the
+  -- old connection is closed once and the request is transferred to one lazily opened replacement;
+  -- a later sweep closes that idle replacement and a request after the closed transition opens
+  -- lazily once.
+  let sweepEvents ← PoolEvents.new
+  let sweepNext ← IO.mkRef (0 : Nat)
+  let sweepClock ← IO.mkRef (0 : Nat)
+  let closeEntered ← (IO.Promise.new : IO (IO.Promise Unit))
+  let releaseClose ← (IO.Promise.new : IO (IO.Promise Unit))
+  let gateClose ← IO.mkRef true
+  let sweepMux := makeMultiplex sweepEvents (fun _ => pure none) fun connection request =>
+    pure (.ok (fixedHandle
+      (responseOf 200 (utf8 s!"{connection}:{request.url.path}"))
+      (some (if connection == 1 then (1 : UInt32) else if connection == 2 then 3 else 5))))
+  let sweepCarrier := makePoolCarrier sweepEvents sweepNext
+    (multiplex? := some sweepMux)
+    (graceful? := some fun _ => do
+      let shouldGate ← gateClose.modifyGet fun active => (active, false)
+      if shouldGate then do
+        IO.Promise.resolve () closeEntered
+        let _ ← IO.wait releaseClose.result?
+        pure none
+      else pure none)
+  let sweepPool ← Http.Session.Pool.new
+    (makePoolConfig sweepClock (muxIdleTtlMs := 100)
+      (maxConcurrentStreamsPerOrigin := some 1)) sweepCarrier
+  let sweepReqA : Request := requestOf
+    { scheme := "http", host := "sweep.example", path := "/a" }
+  let sweepReqB : Request := requestOf
+    { scheme := "http", host := "sweep.example", path := "/b" }
+  let sweepReqC : Request := requestOf
+    { scheme := "http", host := "sweep.example", path := "/c" }
+  match ← expectRawOk failures "sweep race: open A"
+      (← Http.Session.Pool.openStreamRaw sweepPool sweepReqA .awaitOnly) with
+  | none => pure ()
+  | some rawA => do
+      checkOkStreamId failures "sweep race: A allocated id" (some 1)
+        (← rawA.streamId?)
+      checkResponseResult failures "sweep race: A own response"
+        (← rawA.await) 200 (utf8 "1:/a")
+      checkConnectionState failures "sweep race: idle after A" (some .idle)
+        (← Http.Session.Pool.connectionState? sweepPool sweepReqA)
+      checkEq failures "sweep race: events after A"
+        #["acquire:1", "openStream:1:/a"] (← sweepEvents.events.get)
+      sweepClock.set 100
+      let sweepTask ← IO.asTask (Http.Session.Pool.sweep sweepPool)
+      let _ ← IO.wait closeEntered.result?
+      checkEq failures "sweep race: close in flight events"
+        #["acquire:1", "openStream:1:/a", "closeGracefully:1"]
+        (← sweepEvents.events.get)
+      checkEq failures "sweep race: graceful close selected" #[1]
+        (← sweepEvents.gracefulCloseCalls.get)
+      match ← expectRawOk failures "sweep race: open B while close in flight"
+          (← Http.Session.Pool.openStreamRaw sweepPool sweepReqB .awaitOnly) with
+      | none => pure ()
+      | some rawB => do
+          checkOkStreamId failures "sweep race: B pending has no stream id" none
+            (← rawB.streamId?)
+          checkEq failures "sweep race: zero acquires while close blocked" 1
+            (← sweepEvents.acquires.get)
+          checkEq failures "sweep race: no acquire event while close blocked"
+            #["acquire:1", "openStream:1:/a", "closeGracefully:1"]
+            (← sweepEvents.events.get)
+          IO.Promise.resolve () releaseClose
+          match ← IO.wait sweepTask with
+          | .error error => fail failures s!"sweep race: sweep task threw: {error}"
+          | .ok () => pure ()
+          checkEq failures "sweep race: close before replacement acquire and B open"
+            #["acquire:1", "openStream:1:/a", "closeGracefully:1",
+              "acquire:2", "openStream:2:/b"]
+            (← sweepEvents.events.get)
+          checkEq failures "sweep race: old close once" #[1]
+            (← sweepEvents.gracefulCloseCalls.get)
+          checkEq failures "sweep race: acquired ids" #[1, 2]
+            (← sweepEvents.acquiredIds.get)
+          checkEq failures "sweep race: two acquires" 2
+            (← sweepEvents.acquires.get)
+          checkEq failures "sweep race: one live at a time" 1
+            (← sweepEvents.maxLive.get)
+          checkOkStreamId failures "sweep race: B admitted on replacement" (some 3)
+            (← rawB.streamId?)
+          checkResponseResult failures "sweep race: B own response"
+            (← rawB.await) 200 (utf8 "2:/b")
+          checkConnectionState failures "sweep race: replacement idle after B" (some .idle)
+            (← Http.Session.Pool.connectionState? sweepPool sweepReqA)
+          sweepClock.set 200
+          Http.Session.Pool.sweep sweepPool
+          checkEq failures "sweep race: second idle close" #[1, 2]
+            (← sweepEvents.gracefulCloseCalls.get)
+          checkConnectionState failures "sweep race: closed after idle sweep" (some .closed)
+            (← Http.Session.Pool.connectionState? sweepPool sweepReqA)
+          checkEq failures "sweep race: no acquire during idle sweep" 2
+            (← sweepEvents.acquires.get)
+          match ← expectRawOk failures "sweep race: later request after closed"
+              (← Http.Session.Pool.openStreamRaw sweepPool sweepReqC .awaitOnly) with
+          | none => pure ()
+          | some rawC => do
+              checkEq failures "sweep race: later request acquires one" 3
+                (← sweepEvents.acquires.get)
+              checkEq failures "sweep race: acquired ids after later request" #[1, 2, 3]
+                (← sweepEvents.acquiredIds.get)
+              checkOkStreamId failures "sweep race: later request admitted" (some 5)
+                (← rawC.streamId?)
+              checkResponseResult failures "sweep race: later request response"
+                (← rawC.await) 200 (utf8 "3:/c")
+              checkEq failures "sweep race: final events"
+                #["acquire:1", "openStream:1:/a", "closeGracefully:1",
+                  "acquire:2", "openStream:2:/b", "closeGracefully:2",
+                  "acquire:3", "openStream:3:/c"]
+                (← sweepEvents.events.get)
+              checkEq failures "sweep race: max live connection one" 1
+                (← sweepEvents.maxLive.get)
+
+  -- Transport loss racing a new request: the active stream's release observes the loss and holds
+  -- its plain close; a request joining the closing queue while the close is blocked is retired
+  -- with the typed transport failure after release, a pre-admission cancel stays usable without
+  -- replacing that failure, no acquire happens during the loss close, and a later request after
+  -- the closed transition opens one replacement lazily.
+  let lossEvents ← PoolEvents.new
+  let lossNext ← IO.mkRef (0 : Nat)
+  let lossClock ← IO.mkRef (0 : Nat)
+  let lossEntered ← (IO.Promise.new : IO (IO.Promise Unit))
+  let releaseLoss ← (IO.Promise.new : IO (IO.Promise Unit))
+  let lossGate ← IO.mkRef true
+  let lossError := FixtureError.permanent "closure transport lost"
+  let expectedLossEvent := s!"connectionEnd:1:transportLost:{repr lossError}"
+  let lossEnding : Nat → IO (Option (Http.Session.Pool.ConnectionEnd FixtureError)) :=
+    fun connection => do
+      if connection == 1 then pure (some (.transportLost lossError)) else pure none
+  let lossMux := makeMultiplex lossEvents (fun _ => pure none) fun connection request =>
+    pure (.ok (fixedHandle
+      (responseOf 200 (utf8 s!"{connection}:{request.url.path}"))
+      (some (if connection == 1 then (1 : UInt32) else 3))))
+  let lossCarrier := makePoolCarrier lossEvents lossNext
+    (multiplex? := some lossMux)
+    (ending? := some lossEnding)
+    (closeHook? := some fun _ => do
+      let shouldGate ← lossGate.modifyGet fun active => (active, false)
+      if shouldGate then do
+        IO.Promise.resolve () lossEntered
+        let _ ← IO.wait releaseLoss.result?
+        pure ()
+      else pure ())
+  let lossPool ← Http.Session.Pool.new
+    (makePoolConfig lossClock (maxConcurrentStreamsPerOrigin := some 1)) lossCarrier
+  let lossReqA : Request := requestOf
+    { scheme := "http", host := "closure-loss.example", path := "/a" }
+  let lossReqB : Request := requestOf
+    { scheme := "http", host := "closure-loss.example", path := "/b" }
+  let lossReqC : Request := requestOf
+    { scheme := "http", host := "closure-loss.example", path := "/c" }
+  match ← expectRawOk failures "loss race: open A"
+      (← Http.Session.Pool.openStreamRaw lossPool lossReqA .awaitOnly) with
+  | none => pure ()
+  | some rawA => do
+      checkOkStreamId failures "loss race: A allocated id" (some 1)
+        (← rawA.streamId?)
+      let aTask ← IO.asTask rawA.await
+      let _ ← IO.wait lossEntered.result?
+      checkEq failures "loss race: close in flight events"
+        #["acquire:1", "openStream:1:/a", expectedLossEvent, "close:1"]
+        (← lossEvents.events.get)
+      checkEq failures "loss race: no acquire during loss close" 1
+        (← lossEvents.acquires.get)
+      match ← expectRawOk failures "loss race: open B during loss close"
+          (← Http.Session.Pool.openStreamRaw lossPool lossReqB .awaitOnly) with
+      | none => pure ()
+      | some rawB => do
+          checkOkStreamId failures "loss race: B pending has no stream id" none
+            (← rawB.streamId?)
+          checkEq failures "loss race: still one acquire while close blocked" 1
+            (← lossEvents.acquires.get)
+          IO.Promise.resolve () releaseLoss
+          match ← IO.wait aTask with
+          | .error error => fail failures s!"loss race: A await task threw: {error}"
+          | .ok result =>
+              checkResponseResult failures "loss race: A own response" result
+                200 (utf8 "1:/a")
+          checkEq failures "loss race: still one acquire after close" 1
+            (← lossEvents.acquires.get)
+          checkConnectionState failures "loss race: closed after loss" (some .closed)
+            (← Http.Session.Pool.connectionState? lossPool lossReqA)
+          checkOkUnit failures "loss race: pre-admission cancel returns ok"
+            (← rawB.cancel)
+          checkFailureResult failures "loss race: B retires with typed transport failure"
+            (← rawB.await) (.stream (.transport lossError))
+          checkEq failures "loss race: no acquire after B retires" 1
+            (← lossEvents.acquires.get)
+          match ← expectRawOk failures "loss race: later request after closed"
+              (← Http.Session.Pool.openStreamRaw lossPool lossReqC .awaitOnly) with
+          | none => pure ()
+          | some rawC => do
+              checkEq failures "loss race: later request acquires one" 2
+                (← lossEvents.acquires.get)
+              checkEq failures "loss race: acquired ids" #[1, 2]
+                (← lossEvents.acquiredIds.get)
+              checkOkStreamId failures "loss race: later request admitted" (some 3)
+                (← rawC.streamId?)
+              checkResponseResult failures "loss race: later request response"
+                (← rawC.await) 200 (utf8 "2:/c")
+              checkEq failures "loss race: final events"
+                #["acquire:1", "openStream:1:/a", expectedLossEvent, "close:1",
+                  "acquire:2", "openStream:2:/c", "connectionEnd:2:none", "close:2"]
+                (← lossEvents.events.get)
+              checkEq failures "loss race: plain closes" #[1, 2]
+                (← lossEvents.closeCalls.get)
+              checkEq failures "loss race: max live connection one" 1
+                (← lossEvents.maxLive.get)
+              checkConnectionState failures "loss race: no entry after later completes" none
+                (← Http.Session.Pool.connectionState? lossPool lossReqA)
+
+  failures.get
+
 /-! ## Report and entry point -/
 
 def run (args : List String) : IO UInt32 := do
@@ -4217,7 +4771,9 @@ def run (args : List String) : IO UInt32 := do
     ("csp-loopback-owner-guard",
       loopbackOwnerGuardRow executor h2Peer?),
     ("csp-h2pool-owner-lane", h2PoolOwnerLaneRow executor),
-    ("csp-pool-policy-stream-limit", poolPolicyStreamLimitRow)]
+    ("csp-pool-policy-stream-limit", poolPolicyStreamLimitRow),
+    ("csp-subscription-delivery-failure", subscriptionDeliveryFailureRow),
+    ("csp-pool-closure-drain", poolClosureDrainRow)]
   let mut ok := true
   for (id, row) in rows do
     let failures ← row
