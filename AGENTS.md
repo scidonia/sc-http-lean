@@ -1245,7 +1245,7 @@ not checks.
 The adapter and server packages pin their native dependencies. The suite and bench require them by
 path, so their manifests inherit the adapters' resolved pins; the nested
 `http-server-leanin/check/contracts` package carries its own LeanIn requirement at the same
-`v0.21.0` tag.
+`v0.22.0` tag.
 
 - `sc_tls` is pinned to the `v0.7.0` release tag (`bc21224`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -1276,13 +1276,13 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
 
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.21.0`
-  release tag (`65072940b3526cebdc3ae7163676362059f760ce`). It carries `cancelled` in
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.22.0`
+  release tag (`1970f969e747ee680efae4af3e7a5a50bb4c753b`). It carries `cancelled` in
   `LeanIn.Net.Error`, reported distinctly from `deadline` (`v0.15.0` re-typed the
   `ConnectedStream` error channel from `IO.Error` to `Net.Error`); the carrier failure mapping
   keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.21.0` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.22.0` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -1412,6 +1412,30 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   baseline pass 0), and leave the metered `Metrics.carriers` counters untouched. This note
   records the upstream fix and the route's adoption, together with the benchmark drivers' snapshot
   adoption.
+
+  LeanIn `v0.22.0` is the release at commit
+  `1970f969e747ee680efae4af3e7a5a50bb4c753b` (PR #221,
+  `docs/releases/0.22.0.md`). It adds a backend-neutral lower-layer runtime contract and
+  abstract Lean protocol model (#218/#228; an abstract protocol model, with no weak-memory or
+  implementation proof claimed), a pure-Lean wake/waiter wrapper pass preserving owner-lane,
+  cancellation and typed-outcome semantics (#219), and a pinned-lane foreign batch detach that
+  keeps the owner FIFO mutex-free (#125). Compiled machines gain a direct-machine fast path (#220
+  evaluation, #227 implementation: ready-first `select` lowering, in-step ready
+  channel/mutex/semaphore paths, and immediate single-use `spawn`+`join` collapse to
+  `spawnAwait`), while parked/cancellation direct waiter descriptors remain deferred and CPS
+  remains reference semantics. The release adds a compiled item guard that routes raw `IO.Error`
+  throws from caller-supplied `Task.Async` computations, awaited-token entries and pushed
+  context-route entries once into the machine failure channel and settles spawned child handles
+  (#223), the plain machine-awaitable pinned receive `PinnedConn.recvAsync` alongside
+  `recvWith?` (#224), machine-awaitable bracket settlement preserving ordinary-completion
+  finalizer-failure precedence through an optional failure sink on `Async.finallyWith` (#225),
+  and machine-typed callback interface guidance (#226). The fixed-worker 0.22 rerun (#222) fixes
+  the intermittent SPSC benchmark hang and pins it by the handoff-hang contract (#229); the
+  fixed-worker Node/Tokio comparison (#230) records device, commit, load and limits; software-only
+  perfstat and the separate-host echo limits are recorded in #213. No source adoption of
+  #223/#224/#225 at keep-list sites or of the LaneHandoff common core (#214/#215) is made in this
+  pin update; those remain follow-up scope, and the `v0.22.0` tag with the #229 fix satisfies the
+  LaneHandoff prerequisite.
 
 ### LeanIn 0.10 follow-ups
 
