@@ -81,8 +81,9 @@ guard_standalone_command_lanehandoff() {
 }
 guard_forbidden_vocab() {
   # The upstream LeanIn issue label "(#232 S2)" is a repository fact, not a plan id.
-  grep -E '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b' "$1" |
-    grep -vF -- '(#232 S2) remains deferred.' >/dev/null
+  # Strip only that exact label before scanning so other tokens on the same line stay checked.
+  sed 's/(#232 S2)/(#232)/g' "$1" |
+    grep -qE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b'
 }
 guard_local_home_path() {
   grep -qF -- '/home/maren' "$1"
@@ -120,8 +121,12 @@ printf '\nplanner\n' >>"$control_tmp/dirty-process-vocab.md"
 check_absence_control forbidden-process-vocabulary guard_forbidden_vocab "$control_tmp/dirty-process-vocab.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-plan-vocab.md"
-printf '\nW13\n' >>"$control_tmp/dirty-plan-vocab.md"
+printf '\nW13\n' >> "$control_tmp/dirty-plan-vocab.md"
 check_absence_control forbidden-plan-vocabulary guard_forbidden_vocab "$control_tmp/dirty-plan-vocab.md" "$control_clean"
+
+printf 'planner (#232 S2) remains deferred.\n' > "$control_tmp/dirty-exempt-line.md"
+printf '(#232 S2) remains deferred.\n' > "$control_tmp/clean-exempt-line.md"
+check_absence_control upstream-label-exemption guard_forbidden_vocab "$control_tmp/dirty-exempt-line.md" "$control_tmp/clean-exempt-line.md"
 
 awk '/^## Dependencies$/{print "planner"; print; next} {print}' "$control_clean" >"$control_tmp/dirty-block-vocab.md"
 check_absence_control appended-block-vocabulary guard_block_process_vocab "$control_tmp/dirty-block-vocab.md" "$control_clean"
