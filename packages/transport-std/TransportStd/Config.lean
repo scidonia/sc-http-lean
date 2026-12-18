@@ -10,6 +10,7 @@
   a parked read or at the next phase boundary. Setup waiting is bounded by the earlier of the setup
   timeout and the exchange deadline; the native lookup and connect themselves are not cancelled.
 -/
+import Http.Protocol
 import Http.Wire.Types
 import Std.Time
 import TransportStd.Cancel
@@ -76,5 +77,11 @@ structure Config where
   `TransportStd.H2Carrier.connect` does not read this field: that route offers only `h2` and
   refuses any other selection as `H2Carrier.ConnectError.alpnMismatch`. -/
   tlsAlpn : Array String := #[]
+  /-- The protocol preference consulted by `TransportStd.Negotiation`. `.negotiate` chooses the
+  best protocol the destination and adapter support, while `.http1`, `.http2`, and `.http3`
+  force one and return a typed refusal before any socket work when it is unsupported. Existing
+  routes (`exchange`, `openExchange`, `connect`, `H2Carrier.connect`) read only their existing
+  fields and `tlsAlpn`; `TransportStd.Negotiation.configure` sets `tlsAlpn` from the plan. -/
+  protocol : Http.Protocol.Preference := .negotiate
 
 end TransportStd

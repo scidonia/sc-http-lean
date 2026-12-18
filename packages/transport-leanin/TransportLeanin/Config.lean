@@ -6,6 +6,7 @@
   and the ALPN offer it adds to that verification. A missing or failing anchor is a typed TLS
   refusal, never a silent downgrade.
 -/
+import Http.Protocol
 import Http.Wire.Types
 import LeanIn.Net.Resolver
 import LeanIn.Runtime.Clock
@@ -70,6 +71,12 @@ structure Config where
   /-- The ALPN protocols offered on an `https` exchange, in preference order. The session sends
   them in this order and the adapter does not reorder them. -/
   tlsAlpn : Array String := #["http/1.1"]
+  /-- The protocol preference consulted by `TransportLeanin.Negotiation`. `.negotiate` chooses the
+  best protocol the destination and adapter support, while `.http1`, `.http2`, and `.http3`
+  force one and return a typed refusal before any socket work when it is unsupported. Existing
+  routes (`openStream`, `openExchange`, `connect`, and the H2 routes) read only their existing
+  fields and `tlsAlpn`; `TransportLeanin.Negotiation.configure` sets `tlsAlpn` from the plan. -/
+  protocol : Http.Protocol.Preference := .negotiate
 
 /-- The runtime seams, cancellation token, and bounds one exchange runs under.
 

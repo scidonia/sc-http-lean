@@ -139,7 +139,8 @@ zero.
   declared in `tests/suite/lakefile.lean`.
 - The library target's import closure contains no `LeanIn` and no `Std.Async`. An adapter that
   carries an exchange over a runtime imports that runtime from its own package, outside this
-  library.
+  library. `Http.Protocol.lean` imports only `Http.Value`, so the protocol decision stays inside
+  that closure.
 - The kernel-checked invariants that the wire and engine work adds depend only on the axioms
   `Classical.choice`, `Quot.sound`, and `propext`. No axiom outside that set is admitted without
   a stated reason, and the check for those invariants rejects every other axiom, including
@@ -748,6 +749,27 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd packages/transport-std && lake build transport-std-h2-carrier-check && lake exe transport-std-h2-carrier-check'
+  ```
+
+- `transport-std` protocol negotiation contract. The standalone contract
+  `packages/transport-std/check/ProtocolNegotiationContract.lean` has no `lake_exe` target and
+  imports both `TransportStd.Negotiation` and `TransportLeanin.Negotiation`, so it runs through
+  `lake env lean --run` from the `tests/suite` Lake environment with the three LeanIn dynamic
+  libraries loaded. It prints one `PASS <id>: ...` or `FAIL <id>: ...` line per row
+  and exits nonzero on failure; `cc` must be on `PATH` to compile the loopback peer. PN1–PN2 pin
+  the pure `Http.Protocol` decision table and the
+  `TransportStd` defaults/capabilities/`plan`/`configure` rows; PN3–PN6 drive cleartext loopback
+  rows against the tracked `packages/transport-std/peer/peer.c` in `length` mode (`.negotiate`
+  HTTP/1.1 fallback, explicit `.http1`, and typed `.http2`/`.http3` refusals paired with a
+  same-peer `.http1` control, no TLS bridge, no public network); PN7–PN8 pin
+  `TransportLeanin.Negotiation` pure rows and `openStream`/`openExchange` typed refusals with an
+  injected recording resolver and same-wrapper `.http1` control, no socket. It compiles its
+  `length` peer into a fresh directory under
+  `packages/transport-std/.lake/build/protocol-negotiation-contract/` and removes that peer
+  directory afterwards.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
   ```
 
 - `transport-leanin` check. Peer binaries and copies of tracked server certificate fixtures live
