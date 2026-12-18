@@ -115,3 +115,11 @@ lean_exe «bench-socket-write» where
   root := `SocketWriteBench
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1-compatibility serving executable: drives `HttpServerLeanin.H1.serveConn` on the
+caller-owned carrier loop with a fixed 200-byte keep-alive response, on loopback. -/
+@[default_target]
+lean_exe «bench-h1-compat» where
+  root := `H1CompatBench
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
