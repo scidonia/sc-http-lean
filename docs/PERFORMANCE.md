@@ -27,7 +27,9 @@ mailbox revert (LeanIn v0.22.1)**. A recorded workstation development-loop WebSo
 echo run is recorded under **Recorded workstation development-loop WebSocket concurrent echo**. A
 same-session paired `h2-serve-4` run comparing the W14 writer-bridge tree with the writer-bridge
 collapse at LeanIn `v0.23.0` is recorded under **Paired workstation run: h2-serve-4 writer-bridge
-collapse (LeanIn v0.23.0)**.
+collapse (LeanIn v0.23.0)**. A same-session paired outbound `CommandMailbox` wake-path run at
+LeanIn `v0.23.0`, with the dispatch mailbox pool unchanged, is recorded under **Paired workstation
+run: outbound CommandMailbox LaneHandoff wake path (LeanIn v0.23.0)**.
 
 ## Construction
 
@@ -147,6 +149,24 @@ What is measured, and what every row carries in common:
   10 rounds (the midpoint of the two central values) with min–max. The tree B delta includes the
   LeanIn `v0.21.0` -> `v0.23.0` pin move alongside the H2 writer-bridge collapse; these are
   workstation development-loop baselines whose values are never asserted.
+- **Paired outbound CommandMailbox wake-path rows (req/s and streams/s).** Two repository trees —
+  arm A base at commit `0a6aff1ac51929781a62809c5b51fc71c39e4638`, and arm B at commit
+  `8d792e64bd8b7317572a7424904734a4f15c26b7` (outbound `CommandMailbox` on
+  `LeanIn.Runtime.LaneHandoff.Mpsc` with a capacity-64 data ring, a capacity-1 control ring
+  carrying the outstanding read outcome, a `PinnedConn.attachWake` registration handed to
+  `Mpsc.attachOwner`, and a lane wait through `PinnedConn.awaitLeaf` running `Mpsc.awaitOwner`) —
+  both with LeanIn pin `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` (`v0.23.0`) and `sc_tls` pin
+  `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`, built with their own trees'
+  `nix develop "path:$TREE" -c bash -c 'cd bench && lake build bench-serving bench-dispatcher'`.
+  The dispatcher pair uses `bench/scripts/run-paired-dispatcher.sh` with a fixed base-built
+  `bench-serving --mode h2-serve` peer per run and 10 paired rounds (20 pass rows per arm per
+  tree). The `h2-serve-4` guard uses `bench/scripts/run-paired-h2-serve-4.sh` for 3 rounds with
+  `bench-serving --mode h2-serve --workers 4` and `h2load -n 4000 -p h2c -m 8 -c 4`; the
+  `h1-dispatched-mailbox` guard uses `bench/scripts/run-paired-serving.sh --mode h1-dispatched-mailbox --workers 1` for 5 rounds with `h2load --h1 -n 4000 -c 4`. No CPU
+  pinning is used and the host load average (`/proc/loadavg`, first field) is recorded before and
+  after every measured run. Rounds and pass rows are shown raw and never averaged; the
+  dispatcher headline is the 20-pass-row median per arm, the `h2-serve-4` headline the 3-round
+  median, and the `h1-dispatched-mailbox` headline the 5-round median, each with min–max.
 - **Dispatcher rows (streams/s and per-stream latency).** One pass submits 200 bodyless `GET /`
   requests over one freshly connected pinned HTTP/2 session to a `bench-serving --mode h2-serve`
   peer serving the same fixed body. Submission is made from four dedicated non-owner OS threads,
@@ -2245,6 +2265,221 @@ or their LeanIn runtime dependency; or the next run on the leased reference gclo
 whose figures replace these workstation baselines as the canonical rows (the workstation figures
 remain recorded here as the development-loop baseline with this caveat).
 
+## Paired workstation run: outbound CommandMailbox LaneHandoff wake path (LeanIn v0.23.0)
+
+This is a workstation development-loop run, carrying the caveat: these are workstation
+development-loop baselines; canonical figures come from the leased reference instance. The
+canonical reference-instance rows and the historical sections above are unchanged; no cross-run
+causal attribution beyond the paired numbers is claimed.
+
+Construction: same-session paired runs on the same host, with no CPU pinning (`pinning=none`),
+recorded at `2026-12-18T16:44:58Z` for the dispatcher pair and at `2026-12-18T16:43:50Z` and
+`2026-12-18T16:44:00Z` for the guard runs. Arm A is the base tree at commit
+`0a6aff1ac51929781a62809c5b51fc71c39e4638`; arm B is commit
+`8d792e64bd8b7317572a7424904734a4f15c26b7`, which reworks the outbound `CommandMailbox` wake
+path: a `LeanIn.Runtime.LaneHandoff.Mpsc` data ring of capacity 64 beside a capacity-1 control
+ring carrying the outstanding read arm's typed outcome, a `PinnedConn.attachWake` registration
+handed to `Mpsc.attachOwner` for owner-lane wake delivery, and a lane wait through
+`PinnedConn.awaitLeaf` running `Mpsc.awaitOwner`; the per-drain `Task.Join` wake cell, the
+per-read join cell, and the `Runtime.select` read/wake park are removed. Both arms pin LeanIn
+`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` (`v0.23.0`) and `sc_tls`
+`bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` (`v0.7.0`), and each tree was built with its own
+flake (`nix develop "path:$TREE" -c bash -c 'cd bench && lake build bench-serving bench-dispatcher'`). Host facts from the driver metadata: `uname` `Linux 6.18.67` x86_64, CPU AMD
+Ryzen 9 7950X3D 16-Core Processor, `nproc=32`, governor `performance`, Lean `4.35.0` (commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`). The driver constructions: `bench-dispatcher` runs
+`bench/scripts/run-paired-dispatcher.sh` with a fixed base-built `bench-serving --mode h2-serve`
+peer per run and base-built versus after-built `bench-dispatcher --streams 200`, one discard
+warmup plus two passes per arm in the order baseline pass 1, worker0-contention pass 1, baseline
+pass 2, worker0-contention pass 2, over 10 paired rounds with tree order alternating A then B, B
+then A; it exercises the outbound `CommandMailbox` and not `Dispatch.Mailbox`. `h2-serve-4` runs
+`bench/scripts/run-paired-h2-serve-4.sh` with a fresh `bench-serving --mode h2-serve --workers 4`
+server per run driven by `h2load -n 4000 -p h2c -m 8 -c 4` on loopback, 3 measured rounds
+alternating A then B, and one discard 1000-request warmup per arm; it exercises neither mailbox
+crossing. `h1-dispatched-mailbox` runs `bench/scripts/run-paired-serving.sh --mode h1-dispatched-mailbox --workers 1` with a fresh server per run under FIFO-held stdin driven by
+`h2load --h1 -n 4000 -c 4`, 5 measured rounds alternating A then B, and one discard 1000-request
+warmup per arm; it exercises `Dispatch.Mailbox` and not the outbound `CommandMailbox`. The host
+load average (`/proc/loadavg`, first field) was recorded before and after every measured run:
+12.93-15.14 for the dispatcher pair, 18.56-18.76 for the `h2-serve-4` guard, and 17.62-18.46 for
+the `h1-dispatched-mailbox` guard. Raw rounds and pass rows are shown below and never averaged;
+the dispatcher headline is the 20-pass-row median per arm (the midpoint of the two central
+values), the `h2-serve-4` headline is the 3-round median, and the `h1-dispatched-mailbox`
+headline is the 5-round median.
+
+Headline: median req/s or streams/s with min-max, and the direction counts comparing arm B to
+arm A. Rounds and pass rows are shown raw below and never averaged.
+
+| Row | Arm A base median (min-max) | Arm B after median (min-max) | Direction and delta | Construction delta |
+| --- | --- | --- | --- | --- |
+| `h2-serve-4` (req/s) | 5552.63 (3877.27-6223.49) | 7116.74 (6283.31-7404.76) | B higher 3/3; +28.17% | `serveH2` h2c route, 4 carriers; `-p h2c -m 8`; neither mailbox crossing; guard only |
+| `h1-dispatched-mailbox` (req/s) | 5546.67 (3648.73-5845.68) | 5673.20 (4200.26-6297.04) | B higher 3/5, lower 2/5; +2.28% | `serveDispatched` `.mailbox`, 1 carrier, 1 mailbox capacity 64; `--h1`; `Dispatch.Mailbox` unchanged |
+| `bench-dispatcher baseline` (streams/s) | 5492.42 (3891.74-5994.18) | 5613.73 (4306.97-6154.04) | B higher 11/20, lower 9/20; +2.21% | outbound `CommandMailbox`; fixed base-built `h2-serve` peer |
+| `bench-dispatcher worker0-contention` (streams/s) | 597.81 (543.52-635.81) | 703.68 (627.14-737.67) | B higher 20/20; +17.71% | outbound `CommandMailbox` with calibrated parse-work saturator on the owner worker-0 pinned lane |
+
+Headline medians with min-max and direction: `h2-serve-4` — arm A median 5552.63
+(3877.27-6223.49), arm B median 7116.74 (6283.31-7404.76), B higher in 3/3 rounds, median
++28.17%; the route exercises neither mailbox crossing, so no causal attribution beyond the
+paired numbers is claimed. `h1-dispatched-mailbox` — arm A median 5546.67 (3648.73-5845.68), arm
+B median 5673.20 (4200.26-6297.04), B higher in 3/5 rounds and lower in 2/5, median +2.28%, with
+overlapping ranges; the dispatch mailbox pool is unchanged and the guard shows no consistent
+regression. `bench-dispatcher baseline` — arm A median 5492.42 (3891.74-5994.18), arm B median
+5613.73 (4306.97-6154.04), B higher in 11/20 pass-paired rows and lower in 9/20, median +2.21%,
+with overlapping ranges; the baseline arm is flat-to-slightly-positive. `bench-dispatcher worker0-contention` — arm A median 597.81 (543.52-635.81), arm B median 703.68
+(627.14-737.67), B higher in 20/20 pass-paired rows, median +17.71%; only one arm A row (635.81)
+lies above one arm B row (627.14).
+
+**Outbound wake-path decision:** The Mpsc owner-wake design is adopted on the paired measurement. The
+`bench-dispatcher` arm exercises only the outbound `CommandMailbox` over a fixed base-built
+`h2-serve` peer (no `Dispatch.Mailbox` path), so the 20/20 worker0-contention improvement
+(+17.71%) and the flat-to-slightly-positive baseline (+2.21%, 11/20 rows higher) belong to the
+outbound wake-path change. The guard arms show the unchanged dispatch mailbox pool within noise
+(+2.28%, B higher 3/5) and the untouched `h2-serve-4` route higher (3/3, no causal attribution).
+The earlier `Mpsc` + wake-bridge attempt recorded in the section above regressed the dispatcher
+because its extra bridge hop and per-park join/cell churn cost more than the removed hand-rolled
+mailbox; this design delivers owner work through the queue's own arm bit and `awaitOwner` path
+and moves the single outstanding read outcome into the control ring, removing the per-drain and
+per-read join allocations and the `Runtime.select` park. No consistent regression appears on
+either outbound arm or either guard, so the design is accepted.
+
+**Limits:** these are workstation development-loop baselines on a shared host with background
+load (dispatcher load_before/load_after 12.93-15.14; `h2-serve-4` 18.56-18.76;
+`h1-dispatched-mailbox` 17.62-18.46) and ambient noise; no CPU pinning was used. Two earlier
+3-round dispatcher sessions on the same host under load 17.93-17.95 produced mixed baseline rows
+(medians -6.23% and -5.05%, B lower in 4/6 and 5/6 pass rows) while the worker0-contention arm
+improved in both (+17.25% with B higher 5/6, and +12.72% with B higher 6/6); two 5-round sessions
+produced baseline +9.60% (B higher 7/10) and +2.42% (B higher 6/10) and contention +15.46% (B
+higher 10/10) and +17.29% (B higher 8/10). The 10-round confirmation recorded here is the primary
+construction for the decision; the earlier sessions expose shared-host load variance on the
+baseline arm while worker0-contention improves consistently. The `h2-serve-4` guard's wide arm A
+range and +28.17% delta carry no causal attribution because the route executes neither mailbox
+path; the `h1-dispatched-mailbox` ranges overlap substantially and the dispatch pool is
+unchanged. The canonical reference-instance rows and historical sections above are unchanged,
+and these values are development-loop baselines never asserted in contracts.
+
+**Re-measure cadence:** per row, the event that produces its re-measurement is whichever comes
+first: any change to `packages/transport-leanin/TransportLeanin/H2/Outbound.lean` or its LeanIn
+runtime/wake dependencies; or the next run on the leased reference gcloud instance, whose
+figures replace these workstation baselines as the canonical rows (the workstation figures
+remain recorded here as the development-loop baseline with this caveat). The outbound wake-path
+shape decision is re-evaluated from the paired `bench-dispatcher` baseline and
+worker0-contention arms alongside the `h1-dispatched-mailbox` and `h2-serve-4` guards whenever
+the outbound crossing or its wake dependencies change.
+
+Per-round raw `bench-dispatcher` baseline figures bound to the same runs:
+
+| Round | Tree | Pass | streams/s | p50 | p99 | Load before | Load after |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | A | 1 | 5994.18 | 647.244us | 912.268us | 15.14 | 14.33 |
+| 1 | A | 2 | 5634.74 | 690.256us | 1.024ms | 15.14 | 14.33 |
+| 1 | B | 1 | 6154.04 | 627.846us | 848.717us | 14.33 | 14.33 |
+| 1 | B | 2 | 5757.40 | 691.498us | 878.714us | 14.33 | 14.33 |
+| 2 | B | 1 | 5860.18 | 685.556us | 904.623us | 14.33 | 14.33 |
+| 2 | B | 2 | 6063.36 | 644.699us | 836.333us | 14.33 | 14.33 |
+| 2 | A | 1 | 5309.60 | 721.756us | 1.188ms | 14.33 | 14.33 |
+| 2 | A | 2 | 4996.58 | 792.019us | 1.276ms | 14.33 | 14.33 |
+| 3 | A | 1 | 5378.72 | 733.337us | 1.052ms | 14.33 | 14.33 |
+| 3 | A | 2 | 3891.74 | 833.007us | 4.612ms | 14.33 | 14.33 |
+| 3 | B | 1 | 4521.20 | 834.880us | 1.549ms | 14.33 | 14.54 |
+| 3 | B | 2 | 4651.48 | 780.698us | 1.427ms | 14.33 | 14.54 |
+| 4 | B | 1 | 5361.64 | 705.744us | 1.157ms | 14.54 | 14.54 |
+| 4 | B | 2 | 4306.97 | 801.156us | 4.096ms | 14.54 | 14.54 |
+| 4 | A | 1 | 5543.92 | 682.530us | 1.469ms | 14.54 | 14.54 |
+| 4 | A | 2 | 5878.54 | 671.439us | 956.202us | 14.54 | 14.54 |
+| 5 | A | 1 | 5369.03 | 735.371us | 1.044ms | 14.54 | 14.54 |
+| 5 | A | 2 | 5466.07 | 696.537us | 1.092ms | 14.54 | 14.54 |
+| 5 | B | 1 | 5166.21 | 736.633us | 1.161ms | 14.54 | 14.54 |
+| 5 | B | 2 | 5424.60 | 698.571us | 1.103ms | 14.54 | 14.54 |
+| 6 | B | 1 | 5910.19 | 669.646us | 826.976us | 13.62 | 13.62 |
+| 6 | B | 2 | 6004.51 | 664.717us | 862.593us | 13.62 | 13.62 |
+| 6 | A | 1 | 5418.73 | 697.459us | 1.481ms | 13.62 | 13.62 |
+| 6 | A | 2 | 5707.23 | 666.039us | 1.670ms | 13.62 | 13.62 |
+| 7 | A | 1 | 5112.38 | 757.713us | 1.147ms | 13.62 | 13.62 |
+| 7 | A | 2 | 5286.29 | 720.934us | 1.138ms | 13.62 | 13.62 |
+| 7 | B | 1 | 5960.93 | 654.007us | 947.225us | 13.62 | 13.62 |
+| 7 | B | 2 | 5715.73 | 693.521us | 1.059ms | 13.62 | 13.62 |
+| 8 | B | 1 | 5259.43 | 734.089us | 1.083ms | 13.62 | 13.62 |
+| 8 | B | 2 | 5562.25 | 691.087us | 1.160ms | 13.62 | 13.62 |
+| 8 | A | 1 | 5527.78 | 694.182us | 1.268ms | 13.62 | 12.93 |
+| 8 | A | 2 | 5681.52 | 687.881us | 1.063ms | 13.62 | 12.93 |
+| 9 | A | 1 | 5471.87 | 714.792us | 1.074ms | 12.93 | 12.93 |
+| 9 | A | 2 | 5540.57 | 704.762us | 966.041us | 12.93 | 12.93 |
+| 9 | B | 1 | 5684.20 | 683.302us | 1.083ms | 12.93 | 12.93 |
+| 9 | B | 2 | 4925.90 | 754.267us | 1.374ms | 12.93 | 12.93 |
+| 10 | B | 1 | 5665.20 | 681.609us | 1.140ms | 12.93 | 12.93 |
+| 10 | B | 2 | 5332.40 | 730.081us | 1.129ms | 12.93 | 12.93 |
+| 10 | A | 1 | 5512.98 | 711.857us | 1.024ms | 12.93 | 12.93 |
+| 10 | A | 2 | 5621.64 | 656.561us | 2.595ms | 12.93 | 12.93 |
+
+Per-round raw `bench-dispatcher` worker0-contention figures bound to the same runs:
+
+| Round | Tree | Pass | streams/s | p50 | p99 | Load before | Load after |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | A | 1 | 635.81 | 6.278ms | 6.838ms | 15.14 | 14.33 |
+| 1 | A | 2 | 607.21 | 6.519ms | 7.134ms | 15.14 | 14.33 |
+| 1 | B | 1 | 701.44 | 5.665ms | 7.115ms | 14.33 | 14.33 |
+| 1 | B | 2 | 692.42 | 5.741ms | 6.252ms | 14.33 | 14.33 |
+| 2 | B | 1 | 706.07 | 5.566ms | 7.031ms | 14.33 | 14.33 |
+| 2 | B | 2 | 708.18 | 5.639ms | 7.619ms | 14.33 | 14.33 |
+| 2 | A | 1 | 595.61 | 6.616ms | 7.780ms | 14.33 | 14.33 |
+| 2 | A | 2 | 586.10 | 6.694ms | 8.971ms | 14.33 | 14.33 |
+| 3 | A | 1 | 552.50 | 6.940ms | 10.349ms | 14.33 | 14.33 |
+| 3 | A | 2 | 543.52 | 7.107ms | 9.758ms | 14.33 | 14.33 |
+| 3 | B | 1 | 635.41 | 6.074ms | 8.573ms | 14.33 | 14.54 |
+| 3 | B | 2 | 627.14 | 6.213ms | 9.394ms | 14.33 | 14.54 |
+| 4 | B | 1 | 697.68 | 5.694ms | 6.305ms | 14.54 | 14.54 |
+| 4 | B | 2 | 663.15 | 5.788ms | 7.830ms | 14.54 | 14.54 |
+| 4 | A | 1 | 604.12 | 6.481ms | 7.798ms | 14.54 | 14.54 |
+| 4 | A | 2 | 589.13 | 6.703ms | 9.082ms | 14.54 | 14.54 |
+| 5 | A | 1 | 586.30 | 6.636ms | 8.653ms | 14.54 | 14.54 |
+| 5 | A | 2 | 611.12 | 6.417ms | 8.551ms | 14.54 | 14.54 |
+| 5 | B | 1 | 710.99 | 5.500ms | 6.755ms | 14.54 | 14.54 |
+| 5 | B | 2 | 703.32 | 5.546ms | 6.652ms | 14.54 | 14.54 |
+| 6 | B | 1 | 721.52 | 5.512ms | 6.127ms | 13.62 | 13.62 |
+| 6 | B | 2 | 685.89 | 5.598ms | 9.214ms | 13.62 | 13.62 |
+| 6 | A | 1 | 616.81 | 6.365ms | 7.498ms | 13.62 | 13.62 |
+| 6 | A | 2 | 618.73 | 6.414ms | 6.920ms | 13.62 | 13.62 |
+| 7 | A | 1 | 620.51 | 6.367ms | 7.484ms | 13.62 | 13.62 |
+| 7 | A | 2 | 609.26 | 6.432ms | 7.534ms | 13.62 | 13.62 |
+| 7 | B | 1 | 686.22 | 5.528ms | 8.940ms | 13.62 | 13.62 |
+| 7 | B | 2 | 716.52 | 5.446ms | 7.867ms | 13.62 | 13.62 |
+| 8 | B | 1 | 714.86 | 5.404ms | 7.758ms | 13.62 | 13.62 |
+| 8 | B | 2 | 705.07 | 5.558ms | 6.559ms | 13.62 | 13.62 |
+| 8 | A | 1 | 586.04 | 6.802ms | 7.873ms | 13.62 | 12.93 |
+| 8 | A | 2 | 597.63 | 6.503ms | 8.192ms | 13.62 | 12.93 |
+| 9 | A | 1 | 582.74 | 6.800ms | 9.182ms | 12.93 | 12.93 |
+| 9 | A | 2 | 589.09 | 6.771ms | 7.508ms | 12.93 | 12.93 |
+| 9 | B | 1 | 704.05 | 5.637ms | 7.249ms | 12.93 | 12.93 |
+| 9 | B | 2 | 693.35 | 5.569ms | 7.702ms | 12.93 | 12.93 |
+| 10 | B | 1 | 737.67 | 5.358ms | 6.443ms | 12.93 | 12.93 |
+| 10 | B | 2 | 718.04 | 5.443ms | 7.080ms | 12.93 | 12.93 |
+| 10 | A | 1 | 607.31 | 6.471ms | 7.289ms | 12.93 | 12.93 |
+| 10 | A | 2 | 597.98 | 6.462ms | 7.933ms | 12.93 | 12.93 |
+
+Per-round raw `h2-serve-4` figures bound to the same runs:
+
+| Round | Arm | req/s | p50 | p99 | Load before | Load after |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | A | 5552.63 | 3.80ms | 19.31ms | 18.56 | 18.56 |
+| 1 | B | 6283.31 | 3.86ms | 9.88ms | 18.56 | 18.56 |
+| 2 | A | 6223.49 | 3.82ms | 10.31ms | 18.56 | 18.76 |
+| 2 | B | 7116.74 | 3.34ms | 10.22ms | 18.76 | 18.76 |
+| 3 | A | 3877.27 | 6.08ms | 24.44ms | 18.76 | 18.76 |
+| 3 | B | 7404.76 | 3.25ms | 8.62ms | 18.76 | 18.76 |
+
+Per-round raw `h1-dispatched-mailbox` figures bound to the same runs:
+
+| Round | Arm | req/s | p50 | p99 | Load before | Load after |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | A | 5845.68 | 662us | 1.13ms | 18.46 | 18.46 |
+| 1 | B | 5673.20 | 682us | 1.04ms | 18.46 | 18.46 |
+| 2 | A | 5546.67 | 706us | 958us | 18.46 | 17.62 |
+| 2 | B | 5884.29 | 681us | 947us | 17.62 | 17.62 |
+| 3 | A | 5614.45 | 675us | 1.21ms | 17.62 | 17.62 |
+| 3 | B | 6297.04 | 608us | 914us | 17.62 | 17.62 |
+| 4 | A | 5467.57 | 712us | 1.11ms | 17.62 | 17.62 |
+| 4 | B | 4200.26 | 751us | 2.97ms | 17.62 | 17.62 |
+| 5 | A | 3648.73 | 894us | 3.64ms | 17.81 | 17.81 |
+| 5 | B | 4340.94 | 864us | 2.04ms | 17.81 | 17.81 |
+
 ## Reproducing
 
 Run every command through the flake from the repository root. Raw benchmark output under
@@ -2412,6 +2647,63 @@ flake.
   directories `bench/results/paired-h2-serve-4-lanehandoff-initial`,
   `bench/results/paired-h1-dispatched-mailbox-initial`, and
   `bench/results/paired-dispatcher-initial`.
+
+- Paired outbound `CommandMailbox` wake-path run (arm A base at
+  `0a6aff1ac51929781a62809c5b51fc71c39e4638` and arm B at
+  `8d792e64bd8b7317572a7424904734a4f15c26b7`, both with LeanIn pin
+  `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` (`v0.23.0`) and `sc_tls` pin
+  `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; each tree is exported outside the repository with
+  `git archive <rev> | tar -x -C "$TREE"`, has the verified `bench/.lake/packages/leanin` and
+  `bench/.lake/packages/sc_tls` copies materialized, and is built with its own flake. The driver
+  prints keyed metadata, per-run load before and after, and raw per-(round, arm) or
+  per-(round, tree) files under the output directory. The dispatcher pair uses 10 rounds, the
+  `h2-serve-4` guard 3 rounds, and the `h1-dispatched-mailbox` guard 5 rounds):
+
+  ```bash
+  TREE_BASE="$(mktemp -d)"
+  TREE_WAKE="$(mktemp -d)"
+  export_tree() {
+    TREE="$1"
+    git archive "$2" | tar -x -C "$TREE"
+    mkdir -p "$TREE/bench/.lake/packages"
+    cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE/bench/.lake/packages/"
+    nix develop "path:$TREE" -c bash -c 'cd bench && lake build bench-serving bench-dispatcher'
+  }
+  export_tree "$TREE_BASE" 0a6aff1ac51929781a62809c5b51fc71c39e4638
+  export_tree "$TREE_WAKE" 8d792e64bd8b7317572a7424904734a4f15c26b7
+
+  nix develop "path:$PWD" -c bash bench/scripts/run-paired-dispatcher.sh \
+    --peer "$TREE_BASE/bench/.lake/build/bin/bench-serving" \
+    --client-a "$TREE_BASE/bench/.lake/build/bin/bench-dispatcher" \
+    --client-b "$TREE_WAKE/bench/.lake/build/bin/bench-dispatcher" \
+    --git-head-a 0a6aff1ac51929781a62809c5b51fc71c39e4638 \
+    --git-head-b 8d792e64bd8b7317572a7424904734a4f15c26b7 \
+    --leanin-a 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16 \
+    --leanin-b 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16 \
+    --rounds 10 --streams 200 \
+    --out bench/results/paired-dispatcher-outbound-wake
+
+  nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serve-4.sh \
+    --server-a "$TREE_BASE/bench/.lake/build/bin/bench-serving" \
+    --server-b "$TREE_WAKE/bench/.lake/build/bin/bench-serving" \
+    --git-head-a 0a6aff1ac51929781a62809c5b51fc71c39e4638 \
+    --git-head-b 8d792e64bd8b7317572a7424904734a4f15c26b7 \
+    --leanin-a 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16 \
+    --leanin-b 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16 \
+    --rounds 3 --nrequests 4000 --warmup 1000 \
+    --out bench/results/paired-h2-serve-4-outbound-wake
+
+  nix develop "path:$PWD" -c bash bench/scripts/run-paired-serving.sh \
+    --mode h1-dispatched-mailbox --workers 1 \
+    --server-a "$TREE_BASE/bench/.lake/build/bin/bench-serving" \
+    --server-b "$TREE_WAKE/bench/.lake/build/bin/bench-serving" \
+    --git-head-a 0a6aff1ac51929781a62809c5b51fc71c39e4638 \
+    --git-head-b 8d792e64bd8b7317572a7424904734a4f15c26b7 \
+    --leanin-a 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16 \
+    --leanin-b 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16 \
+    --rounds 5 --nrequests 4000 --warmup 1000 \
+    --out bench/results/paired-h1-dispatched-mailbox-outbound-wake
+  ```
 
 - WebSocket echo and throughput run (builds `bench-serving` and `bench-websocket`, compiles
   `bench/scripts/ws-ceiling-peer.c` into a temporary directory, starts
