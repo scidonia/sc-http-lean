@@ -78,11 +78,20 @@ zero.
   reuse, a peer that closes, a request that asks to close, idle expiry, sweep, and exception
   safety — with accepts counted at the peer. It also checks a raw 302 response and the pure
   retry, redirect, and reuse decisions as separate surfaces. Adapter-driven redirect and retry
-  through a session are still not covered, and the suite does not claim them.
+  through a session are still not covered, and the suite does not claim them. The LeanIn pooled
+  route is built through the public `TransportLeanin.sharedPooledPool` entry, and `POOL5-leanin`
+  drives two loopless independent callers while the loop owner drives worker 0 until both
+  complete, so that row is a `PASS` rather than a `GAP`.
 - The session-only entrypoint is `tests/suite/SessionCheck.lean` as the `http-session-check`
   executable:
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build http-session-check && lake exe http-session-check'
+  ```
+- The `POOL5-leanin` row contract is `tests/suite/Pool5Contract.lean` as the
+  `http-pool5-contract` executable; it runs the built `http-suite` and asserts that the published
+  `POOL5-leanin` row is `PASS` with exit 0:
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build http-suite http-pool5-contract && lake exe http-pool5-contract'
   ```
 - The HTTP/2-only entrypoint is `tests/suite/H2Check.lean` as the `http-h2-check`
   executable; it runs the HTTP/2 cases: the one-shot exchange and the multiplexer loopback
@@ -754,7 +763,9 @@ Run every command through the flake from the repository root.
   owner-TID check and `Runtime.runOn`) or a loopless non-carrier caller (dispatched to a worker),
   keeping worker 0 and its owner loop actively driven until calls finish; a caller owning a
   *different* loop is refused, and LeanIn carrier-task callers are avoided; the wrapper starts no
-  driver. Finish calls and close carriers on the owner lane before loop/executor shutdown.
+  driver. Finish calls and close carriers on the owner lane before loop/executor shutdown. The
+  conformance suite's `POOL5-leanin` case exercises the loopless non-carrier caller shape, with the
+  loop owner driving worker 0 and the loop until both callers complete.
 
   ```bash
   artifacts=$(mktemp -d /tmp/transport-leanin-check.XXXXXX)
