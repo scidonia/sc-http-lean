@@ -42,9 +42,16 @@ runs the final measurement pass on the merged collector.
   H2B (#159, the multi-worker h2-inline / h2-shared bench arm and serving-matrix contracts).
   H2S follows F2/F4/S2 because it owns the shared H2/Server imports and docs; H2B follows
   H2S/B1/F3 because it edits the bench driver and scripts.
+- S3 owns `packages/http-server-leanin/lakefile.lean` for its new check-target registration
+ (the same additive target surface S1/S2/H2S use), and the reader-facing check inventory in
+ `packages/http-server-leanin/README.md` and `AGENTS.md`; those docs are shared with the
+ later F3/F4/H2S/H2B/V1 entries, which land on top after S3. The user-approved option A
+ narrows S3's RawCell claim to no increase at 1.00/request while retaining the measured
+ 232.8k -> 160.2k Ir/req, `Std_Mutex_new` 28.55 -> 11.24 and `lean_st_mk_ref` 30.55 ->
+ 12.24 drops; the revision log records this as `#user`.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
-  (#150); the final verification item (#151) records the measured rows and updates the
-  performance record after all code items land.
+ (#150); the final verification item (#151) records the measured rows and updates the
+ performance record after all code items land.
 
 ## Not in this wave
 
@@ -87,6 +94,87 @@ runs the final measurement pass on the merged collector.
             "AGENTS.md"
           ],
           "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "S3 needed packages/http-server-leanin/lakefile.lean to register the H1CompatFastPathContract check target and packages/http-server-leanin/README.md + AGENTS.md to document it; S1/S2 need the same lakefile path for their new check contracts.",
+      "changes": [
+        {
+          "item": "S3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/http-server-leanin/HttpServerLeanin/H1.lean",
+            "packages/http-server-leanin/check/H1CompatFastPathContract.lean"
+          ],
+          "to": [
+            "packages/http-server-leanin/HttpServerLeanin/H1.lean",
+            "packages/http-server-leanin/check/H1CompatFastPathContract.lean",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "S1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/check/H1SharedFastPathContract.lean"
+          ],
+          "to": [
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/check/H1SharedFastPathContract.lean",
+            "packages/http-server-leanin/lakefile.lean"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "S2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/check/H1SharedLoopContract.lean"
+          ],
+          "to": [
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/check/H1SharedLoopContract.lean",
+            "packages/http-server-leanin/lakefile.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 4,
+      "source": "#user",
+      "reason": "User approved S3 option A: narrow the RawCell sub-claim to no increase at 1.00/request (base 1.00, final 1.00) while retaining the measured 232.8k->160.2k Ir/req, Std_Mutex_new 28.55->11.24 and lean_st_mk_ref 30.55->12.24 drops.",
+      "changes": [
+        {
+          "item": "S3",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "H1-compat 200-request callgrind total and small-object/mutex counts drop from 238.6k Ir/req",
+            "C10/C11/H1Machine/StdHandler/Compat checks, conformance suite and full gate green"
+          ],
+          "to": [
+            "H1-compat 200-request callgrind total and small-object/mutex counts drop from 238.6k Ir/req; RawCell stays 1.00/request (user-approved Option A narrowing)",
+            "C10/C11/H1Machine/StdHandler/Compat checks, conformance suite and full gate green"
+          ]
+        },
+        {
+          "item": "S3",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "HttpServerLeanin.H1.serveConnFrom runs as a compiled async def/machine loop and per-request VM writer/body-reader IO.Ref/Std.Mutex/RawCell allocations drop, preserving the pinned v0.9.2 compatibility policy; C10/C11/H1Machine/StdHandler/Compat checks, conformance suite and full gate green; callgrind H1-compat cost/alloc/mutex counts drop; #149 closes.",
+          "to": "HttpServerLeanin.H1.serveConnFrom runs as a compiled async def/machine loop and per-request VM writer/body-reader IO.Ref/Std.Mutex allocations drop, with the per-request VM.runAsync RawCell allocation held at no increase (1.00/request; user-approved Option A narrowing), preserving the pinned v0.9.2 compatibility policy; C10/C11/H1Machine/StdHandler/Compat checks, conformance suite and full gate green; callgrind H1-compat cost/alloc/mutex counts drop; #149 closes."
         }
       ]
     }
@@ -164,7 +252,8 @@ runs the final measurement pass on the merged collector.
       ],
       "ownedPaths": [
         "packages/http-server-leanin/HttpServerLeanin/Server.lean",
-        "packages/http-server-leanin/check/H1SharedFastPathContract.lean"
+        "packages/http-server-leanin/check/H1SharedFastPathContract.lean",
+        "packages/http-server-leanin/lakefile.lean"
       ],
       "profile": "Standard",
       "workflow": "build-first",
@@ -183,7 +272,8 @@ runs the final measurement pass on the merged collector.
       ],
       "ownedPaths": [
         "packages/http-server-leanin/HttpServerLeanin/Server.lean",
-        "packages/http-server-leanin/check/H1SharedLoopContract.lean"
+        "packages/http-server-leanin/check/H1SharedLoopContract.lean",
+        "packages/http-server-leanin/lakefile.lean"
       ],
       "profile": "Standard",
       "workflow": "build-first",
@@ -196,16 +286,19 @@ runs the final measurement pass on the merged collector.
     {
       "id": "S3",
       "title": "Compile compat H1 loop and cut VM overhead",
-      "outcome": "HttpServerLeanin.H1.serveConnFrom runs as a compiled async def/machine loop and per-request VM writer/body-reader IO.Ref/Std.Mutex/RawCell allocations drop, preserving the pinned v0.9.2 compatibility policy; C10/C11/H1Machine/StdHandler/Compat checks, conformance suite and full gate green; callgrind H1-compat cost/alloc/mutex counts drop; #149 closes.",
+      "outcome": "HttpServerLeanin.H1.serveConnFrom runs as a compiled async def/machine loop and per-request VM writer/body-reader IO.Ref/Std.Mutex allocations drop, with the per-request VM.runAsync RawCell allocation held at no increase (1.00/request; user-approved Option A narrowing), preserving the pinned v0.9.2 compatibility policy; C10/C11/H1Machine/StdHandler/Compat checks, conformance suite and full gate green; callgrind H1-compat cost/alloc/mutex counts drop; #149 closes.",
       "dependsOn": [],
       "ownedPaths": [
         "packages/http-server-leanin/HttpServerLeanin/H1.lean",
-        "packages/http-server-leanin/check/H1CompatFastPathContract.lean"
+        "packages/http-server-leanin/check/H1CompatFastPathContract.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/README.md",
+        "AGENTS.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "H1-compat 200-request callgrind total and small-object/mutex counts drop from 238.6k Ir/req",
+        "H1-compat 200-request callgrind total and small-object/mutex counts drop from 238.6k Ir/req; RawCell stays 1.00/request (user-approved Option A narrowing)",
         "C10/C11/H1Machine/StdHandler/Compat checks, conformance suite and full gate green"
       ],
       "commit": "http-server-leanin: compile the compat H1 loop and cut VM overhead"
