@@ -440,7 +440,8 @@ Run every command through the flake from the repository root.
 
 - `http-server-leanin` server routes. The build, the C3–C12 route checks, the C2 pinned-upgrade
   contract, the W2 upgrade contract, the SSE/WebSocket interleaving contract, the H1
-  machine-seam contract, the H1 compatibility fast-path contract, and the import-closure check
+  machine-seam contract, the H1 compatibility fast-path contract, the H1 shared fast-path
+  contract, and the import-closure check
   run from the package directory; each route check binds `127.0.0.1` and
   drives the route with a check-owned TCP client, while the import-closure check binds nothing and
   resolves every package library and check module with `Lean.importModules`. No external network,
@@ -463,6 +464,8 @@ Run every command through the flake from the repository root.
     done &&
     lake build http-server-leanin-h1-compat-fastpath-contract &&
     lake exe http-server-leanin-h1-compat-fastpath-contract &&
+    lake build http-server-leanin-h1-shared-fastpath-contract &&
+    lake exe http-server-leanin-h1-shared-fastpath-contract &&
     lake build http-server-leanin-h1-machine-contract &&
     lake exe http-server-leanin-h1-machine-contract &&
     lake build http-server-leanin-c12-check &&
@@ -486,11 +489,16 @@ Run every command through the flake from the repository root.
   header field-line bound, automatic and application `Expect: 100-continue`, streamed request and
   response bodies and status/body policy, refusals and handler failure mapping, public
   reader/writer operation errors and writer status, raw response-head interpolation, and repeated
-  bodyless keep-alive responses with a body-bearing control. The import-closure check verifies
-  that no package library or check module reaches a `LeanIn.Http` module; it resolves every check
-  module with `Lean.importModules`, so it runs after every other check target is built, and the
-  block above builds the H1 machine-seam contract, the H1 compatibility fast-path contract and
-  `c12`'s check module for it, without running the `c12` check. The `c12` event-stream check then
+  bodyless keep-alive responses with a body-bearing control. The H1 shared fast-path contract
+  drives the public `HttpServerLeanin.serveShared` route over check-owned loopback, pinning the
+  bodyless request reader with a body-bearing control, exact-length multi-piece and unknown-length
+  response bodies, bodyless and `HEAD` responses, `Content-Length` mismatch refusal before any
+  response byte, and the connection-reuse policy with `Connection: close`. The import-closure check
+  verifies that no package library or check module reaches a `LeanIn.Http` module; it resolves
+  every check module with `Lean.importModules`, so it runs after every other check target is
+  built, and the block above builds the H1 machine-seam contract, the H1 compatibility fast-path
+  contract, the H1 shared fast-path contract and `c12`'s check module for it, without running the
+  `c12` check. The `c12` event-stream check then
   runs on its own under an outer `timeout`,
   because its own ten-second watchdog releases the gated producer and the guard ends a route that
   stalls outside that watchdog:
