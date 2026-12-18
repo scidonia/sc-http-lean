@@ -14,3 +14,4 @@ import Http.Client.Config
 import Http.Client.Request
 import Http.Client.HeaderPolicy
 import Http.Client.Profile
+import Http.Client.Signer

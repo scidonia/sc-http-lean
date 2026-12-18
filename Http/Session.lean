@@ -89,6 +89,8 @@ constructed directly, so
   carrier; the bridge does not remove that, as `Session.runIO` documents.
 -/
 import Http.Session.Transport
+import Http.Client.Profile
+import Http.Client.Signer
 import Http.Policy.Redirect
 import Http.Policy.Retry
 import Http.Wire.Types
@@ -106,6 +108,8 @@ inductive Failure (Error : Type) where
   /-- The session's retry policy permits no first attempt (`maxAttempts = 0`), so the exchange
   was not sent. A session never sends under a budget that forbids its first attempt. -/
   | invalidRetryBudget
+  /-- Signing or profile preparation refused before any request byte was written. -/
+  | signer (error : Http.Client.SignerFailure)
 deriving Repr, BEq, DecidableEq
 
 /-- Why the source-bodied route produced no complete response. It distinguishes an exchange that
@@ -135,6 +139,8 @@ inductive SourceSendFailure (Error : Type) where
   route refused instead of falling back to the legacy whole-response `send`, and the source was
   not opened. -/
   | cannotSendSource
+  /-- Signing or profile preparation refused before any source open or request byte. -/
+  | signer (error : Http.Client.SignerFailure)
 deriving Repr, BEq, DecidableEq
 
 /-- What a caller's transport failure means for replaying the request. -/
@@ -232,6 +238,15 @@ structure Config (Error : Type) where
   every operation; `none` makes a `.bound` operation refuse with `.unboundContext`. The default
   observes nothing, so every existing `Config` literal keeps its behaviour. -/
   ownerLane? : Option OwnerLane := none
+  /-- Optional profile defaults/auth/overrides, and optional pure signer, applied per attempt and
+  hop; `none` preserves the legacy request headers and behavior. -/
+  profile : Option Http.Client.Profile := none
+  /-- Destination-, body-, context- and replay-aware request signer run per attempt and hop after
+  redirect resolution and cross-origin credential stripping; `none` preserves legacy behavior. -/
+  signer : Option Http.Client.RequestSigner := none
+  /-- Injected timestamp source for `SignerContext.timestampMs`; read once per signing call and
+  never called when no signer is configured. The session reads no clock itself. -/
+  now : IO Nat := pure 0
 
 /-- A session over one transport seam. -/
 structure Session (Error : Type) where
@@ -425,21 +440,122 @@ private def asFailure (outcome : Except Error Response) :
   | .error error => .error (.transport error)
   | .ok response => .ok response
 
-/-- The delay a replay should wait, or `none` when the policy stops. The zero-jitter decision runs
-first so the caller's `Config.jitter` sampler is invoked only when a replay is actually allowed;
-the sampled jitter then participates in the delay the policy returns. Shared by the whole-response,
-bounded, source and unified stream routes. -/
+/-- Whether the configured signer policy permits replay. With no signer configured the existing
+replay rules are unchanged (`true`); a `RequestSigner` permits replay only with `allowRetry`; a
+profile-only signer has no permission field and permits no replay. -/
+private def signerAllowsReplay (session : Session Error) : Bool :=
+  match session.config.signer with
+  | some signer => signer.allowRetry
+  | none =>
+      match session.config.profile with
+      | some profile => profile.signer.isNone
+      | none => true
+
+/-- Fold a body source through a pure `StreamingDigest`: open one fresh cursor, update the
+accumulator left-to-right for each `.piece`, finish at `.end`, and map a source error or a thrown
+open/read to `.sourceReadFailed`. Zero pieces yields `finish initial`. -/
+private partial def foldStreamingDigestLoop (reader : BodyReader)
+    (digest : Http.Client.StreamingDigest) (acc : ByteArray) :
+    IO (Except Http.Client.SignerFailure Http.Client.BodyDigest) := do
+  match ← reader.next with
+  | .piece bytes => foldStreamingDigestLoop reader digest (digest.update acc bytes)
+  | .end =>
+      pure (.ok ({ algorithm := digest.algorithm
+                   value := digest.finish acc
+                   origin := .streaming } : Http.Client.BodyDigest))
+  | .error detail => pure (.error (.sourceReadFailed detail))
+
+private def foldStreamingDigest (source : BodySource)
+    (digest : Http.Client.StreamingDigest) :
+    IO (Except Http.Client.SignerFailure Http.Client.BodyDigest) := do
+  try
+    let reader ← source.openReader
+    foldStreamingDigestLoop reader digest digest.initial
+  catch error => pure (.error (.sourceReadFailed (toString error)))
+
+/-- Prepare a signed request for one attempt and hop from the unsigned hop base request. No signer
+configured returns the base unchanged without sampling `Config.now` or calling any hook. When a
+signer will run, sample the timestamp once, apply the profile's pure signer first, then the
+`RequestSigner`: destination check, `.wholeBytes` refusal, precomputed digest, streaming-fold
+digest (fresh cursor, source error mapped to `.sourceReadFailed`), and `applyBody`. -/
+private def signAttempt (session : Session Error) (hop attempt : Nat) (base : Request) :
+    IO (Except Http.Client.SignerFailure Request) := do
+  let profile? := session.config.profile
+  let profileSigner? :=
+    match profile? with
+    | some profile => profile.signer
+    | none => none
+  let requestSigner? := session.config.signer
+  if profileSigner?.isNone && requestSigner?.isNone then
+    pure (.ok base)
+  else do
+    let timestampMs ← session.config.now
+    let context : Http.Client.SignerContext :=
+      { attempt := attempt, hop := hop, timestampMs := timestampMs }
+    let afterProfile : Except Http.Client.SignerFailure Request ←
+      match profileSigner? with
+      | none => pure (.ok base)
+      | some signer =>
+          match Http.Client.Signer.apply signer base with
+          | .error (.unresolvedDestination url) =>
+              pure (.error (Http.Client.SignerFailure.unresolvedDestination url))
+          | .error (.wrongOrigin expected actual) =>
+              pure (.error (Http.Client.SignerFailure.wrongDestination expected actual))
+          | .error (.refused detail) =>
+              pure (.error (Http.Client.SignerFailure.refused detail))
+          | .ok signed => pure (.ok signed)
+    match afterProfile with
+    | .error failure => pure (.error failure)
+    | .ok current =>
+        match requestSigner? with
+        | none => pure (.ok current)
+        | some signer => do
+            match signer.checkDestination current with
+            | .error failure => pure (.error failure)
+            | .ok () =>
+                match current.bodySource with
+                | some source =>
+                    if signer.bodyRequirement == .wholeBytes then
+                      pure (.error .unbufferableBody)
+                    else
+                      match signer.precomputedDigest? current with
+                      | some digest =>
+                          let body := Http.Client.SignerBody.streaming
+                            (some { digest with origin := .precomputed })
+                          pure (signer.applyBody context current body)
+                      | none =>
+                          match signer.streamingDigest? with
+                          | some streamingDigest =>
+                              match ← foldStreamingDigest source streamingDigest with
+                              | .error failure => pure (.error failure)
+                              | .ok digest =>
+                                  let body := Http.Client.SignerBody.streaming (some digest)
+                                  pure (signer.applyBody context current body)
+                          | none =>
+                              pure (signer.applyBody context current
+                                (Http.Client.SignerBody.streaming none))
+                | none =>
+                    let body := Http.Client.RequestSigner.bodyView current
+                    pure (signer.applyBody context current body)
+
+/-- The delay a replay should wait, or `none` when the policy stops or the signer forbids replay.
+The zero-jitter decision runs first so the caller's `Config.jitter` sampler is invoked only when
+a replay is actually allowed; the sampled jitter then participates in the delay the policy
+returns. Shared by the whole-response, bounded, source and unified stream routes. -/
 private def replayDelay? (session : Session Error) (idempotent : Bool)
     (failed : Http.Policy.Retry.Attempt Nat) : IO (Option Nat) := do
-  let policy := session.config.policy
-  match Http.Policy.Retry.Policy.decide policy idempotent failed 0 with
-  | .stop => pure none
-  | .retry _ => do
-      let jitter ←
-        if policy.jitterCapMs == 0 then pure 0 else session.config.jitter
-      match Http.Policy.Retry.Policy.decide policy idempotent failed jitter with
-      | .stop => pure none
-      | .retry delayMs => pure (some delayMs)
+  if !signerAllowsReplay session then
+    pure none
+  else do
+    let policy := session.config.policy
+    match Http.Policy.Retry.Policy.decide policy idempotent failed 0 with
+    | .stop => pure none
+    | .retry _ => do
+        let jitter ←
+          if policy.jitterCapMs == 0 then pure 0 else session.config.jitter
+        match Http.Policy.Retry.Policy.decide policy idempotent failed jitter with
+        | .stop => pure none
+        | .retry delayMs => pure (some delayMs)
 
 /-- The redirect resolution outcome of one followable response: not applicable (non-followable
 status or no `Location`), unrepresentable `Location`, or a resolved destination with the shared
@@ -453,7 +569,7 @@ private inductive RedirectStep where
 
 /-- Resolve and decide one response's redirect against `sent` and the session's redirect limits at
 `hops` already-followed redirects. A non-followable status is reported without reading `Location`. -/
-private def resolveRedirectStep (session : Session Error) (sent : Request)
+private def resolveRedirectStep (session : Session Error) (base : Request)
     (response : Response) (hops : Nat) : RedirectStep :=
   if !Http.Policy.Redirect.isFollowable response.status then
     .notFollowable
@@ -461,11 +577,11 @@ private def resolveRedirectStep (session : Session Error) (sent : Request)
     match response.header? "Location" with
     | none => .noLocation
     | some reference =>
-      match resolveLocation? sent.url reference with
+      match resolveLocation? base.url reference with
       | none => .unsupported reference
       | some destination =>
         let decision :=
-          Http.Policy.Redirect.decide session.redirectLimits hops sent response.status
+          Http.Policy.Redirect.decide session.redirectLimits hops base response.status
             destination
         .decided reference destination decision
 
@@ -490,35 +606,49 @@ Only the last outcome is returned, so a typed transport error reaches the caller
 
 A policy whose `maxAttempts` is zero forbids even the first attempt, so this boundary reports
 `Failure.invalidRetryBudget` before sending, tracing, classifying, or replaying anything. -/
-private def sendWithRetry (session : Session Error) (request : Request) :
-    IO (Except (Failure Error) Response) := do
+private def sendWithRetry (session : Session Error) (hop : Nat) (base : Request) :
+    IO (Except (Failure Error) (Response × Request)) := do
   if session.config.policy.maxAttempts == 0 then
     pure (.error (.invalidRetryBudget))
   else do
     let policy := session.config.policy
-    let idempotent := Http.Policy.Retry.isIdempotent request.method
-    let rec go (attempt fuel : Nat) (outcome : Except Error Response) :
-        IO (Except (Failure Error) Response) :=
-      match fuel with
-      | 0 => pure (asFailure outcome)
-      | fuel + 1 => do
-        let failed : Http.Policy.Retry.Attempt Nat :=
-          match outcome with
-          | .error error =>
-            { attempt := attempt, code := none
-              transportFailure := (session.config.classify error).isRetryable }
-          | .ok response =>
-            { attempt := attempt, code := some response.status.code, transportFailure := false }
-        match ← replayDelay? session idempotent failed with
-        | none => pure (asFailure outcome)
-        | some delayMs => do
-          session.config.sleep delayMs
-          let next ← session.transport.send request
-          session.config.trace (.attempt request (attempt + 1) next)
-          go (attempt + 1) fuel next
-    let first ← session.transport.send request
-    session.config.trace (.attempt request 1 first)
-    go 1 policy.maxAttempts first
+    let idempotent := Http.Policy.Retry.isIdempotent base.method
+    match ← signAttempt session hop 1 base with
+    | .error signerFailure => pure (.error (.signer signerFailure))
+    | .ok signedFirst => do
+        let rec go (attempt fuel : Nat) (signed : Request)
+            (outcome : Except Error Response) :
+            IO (Except (Failure Error) (Response × Request)) :=
+          match fuel with
+          | 0 =>
+              match outcome with
+              | .error error => pure (.error (.transport error))
+              | .ok response => pure (.ok (response, signed))
+          | fuel + 1 => do
+              let failed : Http.Policy.Retry.Attempt Nat :=
+                match outcome with
+                | .error error =>
+                  { attempt := attempt, code := none
+                    transportFailure := (session.config.classify error).isRetryable }
+                | .ok response =>
+                  { attempt := attempt, code := some response.status.code
+                    transportFailure := false }
+              match ← replayDelay? session idempotent failed with
+              | none =>
+                  match outcome with
+                  | .error error => pure (.error (.transport error))
+                  | .ok response => pure (.ok (response, signed))
+              | some delayMs => do
+                  session.config.sleep delayMs
+                  match ← signAttempt session hop (attempt + 1) base with
+                  | .error signerFailure => pure (.error (.signer signerFailure))
+                  | .ok nextSigned => do
+                      let next ← session.transport.send nextSigned
+                      session.config.trace (.attempt nextSigned (attempt + 1) next)
+                      go (attempt + 1) fuel nextSigned next
+        let first ← session.transport.send signedFirst
+        session.config.trace (.attempt signedFirst 1 first)
+        go 1 policy.maxAttempts signedFirst first
 
 /-- Drive the exchange after the first response. `remaining` starts at the configured redirect
 cap and loses one per followed hop, so the recursion is structural; when it reaches zero the cap
@@ -531,27 +661,28 @@ decision is reported before the next hop is sent or the terminal response is ret
 cap ends the exchange without a further request; an unrepresentable value is reported as
 `unsupported` before the typed failure. Retrying belongs to `sendWithRetry`, so every hop, the
 first included, is sent with a fresh attempt budget. -/
-private def follow (session : Session Error) (sent : Request) (hops remaining : Nat)
-    (response : Response) : IO (Except (Failure Error) Response) := do
-  match resolveRedirectStep session sent response hops with
+private def follow (session : Session Error) (signed base : Request)
+    (hops remaining : Nat) (response : Response) :
+    IO (Except (Failure Error) Response) := do
+  match resolveRedirectStep session base response hops with
   | .notFollowable => pure (.ok response)
   | .noLocation => pure (.ok response)
   | .unsupported reference => do
-      session.config.trace (.redirect sent response reference .unsupported)
+      session.config.trace (.redirect signed response reference .unsupported)
       pure (.error (.unsupportedLocation reference))
   | .decided reference destination decision => do
       session.config.trace
-        (.redirect sent response reference (.resolved destination decision))
+        (.redirect signed response reference (.resolved destination decision))
       match decision with
       | .notFollowed _ => pure (.ok response)
       | .follow next =>
         match remaining with
         | 0 => pure (.ok response)
         | remaining + 1 => do
-            match ← sendWithRetry session next.request with
+            match ← sendWithRetry session next.followed next.request with
             | .error failure => pure (.error failure)
-            | .ok nextResponse =>
-                follow session next.request next.followed remaining nextResponse
+            | .ok (nextResponse, nextSigned) =>
+                follow session nextSigned next.request next.followed remaining nextResponse
 
 /-- Send the source route's requests and replay them while the retry policy allows. `send`
 reports, per attempt, whether the transport wrote any body byte. Before a byte is written the
@@ -562,51 +693,58 @@ returned without consulting the retry policy, and a transport failure is wrapped
 before any send. -/
 private def sendSourceWithRetry (session : Session Error)
     (send : Request → IO (Except (SourceSendFailure Error) (SourceSendResult Error)))
-    (request : Request) :
-    IO (Except (SourceSendFailure Error) (Response × BodyProgress)) := do
+    (hop : Nat) (base : Request) :
+    IO (Except (SourceSendFailure Error) (Response × BodyProgress × Request)) := do
   if session.config.policy.maxAttempts == 0 then
     pure (.error .invalidRetryBudget)
   else do
     let policy := session.config.policy
-    let idempotent := Http.Policy.Retry.isIdempotent request.method
-    let notStarted (outcome : Except Error Response) :
-        Except (SourceSendFailure Error) (Response × BodyProgress) :=
+    let idempotent := Http.Policy.Retry.isIdempotent base.method
+    let notStarted (outcome : Except Error Response) (signed : Request) :
+        Except (SourceSendFailure Error) (Response × BodyProgress × Request) :=
       match outcome with
       | .error error => .error (.transport error)
-      | .ok response => .ok (response, .notStarted)
-    let rec go (attempt fuel : Nat) (result : SourceSendResult Error) :
-        IO (Except (SourceSendFailure Error) (Response × BodyProgress)) :=
-      match result.progress with
-      | .started =>
-          match result.outcome with
-          | .error error => pure (.error (.bodyStarted error))
-          | .ok response => pure (.ok (response, .started))
-      | .notStarted =>
-          match fuel with
-          | 0 => pure (notStarted result.outcome)
-          | fuel + 1 => do
-              let failed : Http.Policy.Retry.Attempt Nat :=
-                match result.outcome with
-                | .error error =>
-                    { attempt := attempt, code := none
-                      transportFailure := (session.config.classify error).isRetryable }
-                | .ok response =>
-                    { attempt := attempt, code := some response.status.code
-                      transportFailure := false }
-              match ← replayDelay? session idempotent failed with
-              | none => pure (notStarted result.outcome)
-              | some delayMs => do
-                  session.config.sleep delayMs
-                  match ← send request with
-                  | .error failure => pure (.error failure)
-                  | .ok next => do
-                      session.config.trace (.attempt request (attempt + 1) next.outcome)
-                      go (attempt + 1) fuel next
-    match ← send request with
-    | .error failure => pure (.error failure)
-    | .ok first => do
-        session.config.trace (.attempt request 1 first.outcome)
-        go 1 policy.maxAttempts first
+      | .ok response => .ok (response, .notStarted, signed)
+    match ← signAttempt session hop 1 base with
+    | .error signerFailure => pure (.error (.signer signerFailure))
+    | .ok signedFirst => do
+        let rec go (attempt fuel : Nat) (signed : Request) (result : SourceSendResult Error) :
+            IO (Except (SourceSendFailure Error) (Response × BodyProgress × Request)) :=
+          match result.progress with
+          | .started =>
+              match result.outcome with
+              | .error error => pure (.error (.bodyStarted error))
+              | .ok response => pure (.ok (response, .started, signed))
+          | .notStarted =>
+              match fuel with
+              | 0 => pure (notStarted result.outcome signed)
+              | fuel + 1 => do
+                  let failed : Http.Policy.Retry.Attempt Nat :=
+                    match result.outcome with
+                    | .error error =>
+                        { attempt := attempt, code := none
+                          transportFailure := (session.config.classify error).isRetryable }
+                    | .ok response =>
+                        { attempt := attempt, code := some response.status.code
+                          transportFailure := false }
+                  match ← replayDelay? session idempotent failed with
+                  | none => pure (notStarted result.outcome signed)
+                  | some delayMs => do
+                      session.config.sleep delayMs
+                      match ← signAttempt session hop (attempt + 1) base with
+                      | .error signerFailure => pure (.error (.signer signerFailure))
+                      | .ok nextSigned => do
+                          match ← send nextSigned with
+                          | .error failure => pure (.error failure)
+                          | .ok next => do
+                              session.config.trace
+                                (.attempt nextSigned (attempt + 1) next.outcome)
+                              go (attempt + 1) fuel nextSigned next
+        match ← send signedFirst with
+        | .error failure => pure (.error failure)
+        | .ok first => do
+            session.config.trace (.attempt signedFirst 1 first.outcome)
+            go 1 policy.maxAttempts signedFirst first
 
 /-- Drive the exchange after the first source-backed response. Redirect resolution, tracing,
 the hop cap, and the typed `unsupportedLocation` failure mirror `follow`. One rule is added: if
@@ -616,13 +754,13 @@ would carry the body source again, the redirect is not followed. Its event repor
 carries no source, so it is followed normally; the dropped source is never reopened. -/
 private def followSource (session : Session Error)
     (send : Request → IO (Except (SourceSendFailure Error) (SourceSendResult Error)))
-    (sent : Request) (hops remaining : Nat) (progress : BodyProgress)
+    (signed base : Request) (hops remaining : Nat) (progress : BodyProgress)
     (response : Response) : IO (Except (SourceSendFailure Error) Response) := do
-  match resolveRedirectStep session sent response hops with
+  match resolveRedirectStep session base response hops with
   | .notFollowable => pure (.ok response)
   | .noLocation => pure (.ok response)
   | .unsupported reference => do
-      session.config.trace (.redirect sent response reference .unsupported)
+      session.config.trace (.redirect signed response reference .unsupported)
       pure (.error (.unsupportedLocation reference))
   | .decided reference destination decision => do
       let retainsSource :=
@@ -634,30 +772,32 @@ private def followSource (session : Session Error)
         | .notFollowed _ => false
       if retainsSource then do
         session.config.trace
-          (.redirect sent response reference (.blocked destination))
+          (.redirect signed response reference (.blocked destination))
         pure (.ok response)
       else do
         session.config.trace
-          (.redirect sent response reference (.resolved destination decision))
+          (.redirect signed response reference (.resolved destination decision))
         match decision with
         | .notFollowed _ => pure (.ok response)
         | .follow next =>
           match remaining with
           | 0 => pure (.ok response)
           | remaining + 1 => do
-              match ← sendSourceWithRetry session send next.request with
+              match ← sendSourceWithRetry session send next.followed next.request with
               | .error failure => pure (.error failure)
-              | .ok (nextResponse, nextProgress) =>
-                  followSource session send next.request next.followed remaining
+              | .ok (nextResponse, nextProgress, nextSigned) =>
+                  followSource session send nextSigned next.request next.followed remaining
                     nextProgress nextResponse
 
-/-- Attach the typed session failure a bounded transport failure reports to a bounded outcome. -/
-private def boundedAsFailure (outcome : Except (BoundedFailure Error) Response) :
-    Except (BoundedFailure (Failure Error)) Response :=
+/-- Attach the typed session failure a bounded transport failure reports to a bounded outcome,
+carrying the signed request of the attempt that produced a response. -/
+private def boundedAsFailure (outcome : Except (BoundedFailure Error) Response)
+    (signed : Request) :
+    Except (BoundedFailure (Failure Error)) (Response × Request) :=
   match outcome with
   | .error (.error error) => .error (.error (.transport error))
   | .error .cannotEnforceBodyBound => .error .cannotEnforceBodyBound
-  | .ok response => .ok response
+  | .ok response => .ok (response, signed)
 
 /-- Send a bounded request and replay it while the retry policy allows, using `send` with the same
 `limit` for every attempt. This mirrors `sendWithRetry`, including the trace order and the
@@ -667,55 +807,65 @@ can succeed when the carrier cannot enforce the bound. Only the last outcome is 
 adapter's typed body-too-large failure reaches the caller as itself. -/
 private def sendBoundedWithRetry (session : Session Error)
     (send : Nat → Request → IO (Except (BoundedFailure Error) Response))
-    (limit : Nat) (request : Request) :
-    IO (Except (BoundedFailure (Failure Error)) Response) := do
+    (limit hop : Nat) (base : Request) :
+    IO (Except (BoundedFailure (Failure Error)) (Response × Request)) := do
   if session.config.policy.maxAttempts == 0 then
     pure (.error (.error (.invalidRetryBudget)))
   else do
     let policy := session.config.policy
-    let idempotent := Http.Policy.Retry.isIdempotent request.method
-    let traceAttempt (attempt : Nat) (outcome : Except (BoundedFailure Error) Response) :
-        IO Unit :=
-      match outcome with
-      | .error (.error error) =>
-          session.config.trace (.attempt request attempt (.error error))
-      | .error .cannotEnforceBodyBound => pure ()
-      | .ok response => session.config.trace (.attempt request attempt (.ok response))
-    let rec go (attempt fuel : Nat) (outcome : Except (BoundedFailure Error) Response) :
-        IO (Except (BoundedFailure (Failure Error)) Response) := do
-      match outcome with
-      | .error .cannotEnforceBodyBound => pure (.error .cannotEnforceBodyBound)
-      | .error (.error error) =>
-          match fuel with
-          | 0 => pure (.error (.error (.transport error)))
-          | fuel + 1 => do
-              let failed : Http.Policy.Retry.Attempt Nat :=
-                { attempt := attempt, code := none
-                  transportFailure := (session.config.classify error).isRetryable }
-              match ← replayDelay? session idempotent failed with
-              | none => pure (boundedAsFailure outcome)
-              | some delayMs => do
-                  session.config.sleep delayMs
-                  let next ← send limit request
-                  traceAttempt (attempt + 1) next
-                  go (attempt + 1) fuel next
-      | .ok response =>
-          match fuel with
-          | 0 => pure (.ok response)
-          | fuel + 1 => do
-              let failed : Http.Policy.Retry.Attempt Nat :=
-                { attempt := attempt, code := some response.status.code
-                  transportFailure := false }
-              match ← replayDelay? session idempotent failed with
-              | none => pure (boundedAsFailure outcome)
-              | some delayMs => do
-                  session.config.sleep delayMs
-                  let next ← send limit request
-                  traceAttempt (attempt + 1) next
-                  go (attempt + 1) fuel next
-    let first ← send limit request
-    traceAttempt 1 first
-    go 1 policy.maxAttempts first
+    let idempotent := Http.Policy.Retry.isIdempotent base.method
+    match ← signAttempt session hop 1 base with
+    | .error signerFailure => pure (.error (.error (.signer signerFailure)))
+    | .ok signedFirst => do
+        let traceAttempt (attempt : Nat) (signed : Request)
+            (outcome : Except (BoundedFailure Error) Response) : IO Unit :=
+          match outcome with
+          | .error (.error error) =>
+              session.config.trace (.attempt signed attempt (.error error))
+          | .error .cannotEnforceBodyBound => pure ()
+          | .ok response => session.config.trace (.attempt signed attempt (.ok response))
+        let rec go (attempt fuel : Nat) (signed : Request)
+            (outcome : Except (BoundedFailure Error) Response) :
+            IO (Except (BoundedFailure (Failure Error)) (Response × Request)) := do
+          match outcome with
+          | .error .cannotEnforceBodyBound => pure (.error .cannotEnforceBodyBound)
+          | .error (.error error) =>
+              match fuel with
+              | 0 => pure (.error (.error (.transport error)))
+              | fuel + 1 => do
+                  let failed : Http.Policy.Retry.Attempt Nat :=
+                    { attempt := attempt, code := none
+                      transportFailure := (session.config.classify error).isRetryable }
+                  match ← replayDelay? session idempotent failed with
+                  | none => pure (boundedAsFailure outcome signed)
+                  | some delayMs => do
+                      session.config.sleep delayMs
+                      match ← signAttempt session hop (attempt + 1) base with
+                      | .error signerFailure => pure (.error (.error (.signer signerFailure)))
+                      | .ok nextSigned => do
+                          let next ← send limit nextSigned
+                          traceAttempt (attempt + 1) nextSigned next
+                          go (attempt + 1) fuel nextSigned next
+          | .ok response =>
+              match fuel with
+              | 0 => pure (.ok (response, signed))
+              | fuel + 1 => do
+                  let failed : Http.Policy.Retry.Attempt Nat :=
+                    { attempt := attempt, code := some response.status.code
+                      transportFailure := false }
+                  match ← replayDelay? session idempotent failed with
+                  | none => pure (boundedAsFailure outcome signed)
+                  | some delayMs => do
+                      session.config.sleep delayMs
+                      match ← signAttempt session hop (attempt + 1) base with
+                      | .error signerFailure => pure (.error (.error (.signer signerFailure)))
+                      | .ok nextSigned => do
+                          let next ← send limit nextSigned
+                          traceAttempt (attempt + 1) nextSigned next
+                          go (attempt + 1) fuel nextSigned next
+        let first ← send limit signedFirst
+        traceAttempt 1 signedFirst first
+        go 1 policy.maxAttempts signedFirst first
 
 /-- Drive a bounded exchange after the first response, forwarding the same `limit` to every
 followed hop's bounded retry. Redirect resolution, tracing, the hop cap, and the typed
@@ -723,27 +873,27 @@ followed hop's bounded retry. Redirect resolution, tracing, the hop cap, and the
 carried limit differ. -/
 private def followBounded (session : Session Error)
     (send : Nat → Request → IO (Except (BoundedFailure Error) Response))
-    (limit : Nat) (sent : Request) (hops remaining : Nat) (response : Response) :
+    (limit : Nat) (signed base : Request) (hops remaining : Nat) (response : Response) :
     IO (Except (BoundedFailure (Failure Error)) Response) := do
-  match resolveRedirectStep session sent response hops with
+  match resolveRedirectStep session base response hops with
   | .notFollowable => pure (.ok response)
   | .noLocation => pure (.ok response)
   | .unsupported reference => do
-      session.config.trace (.redirect sent response reference .unsupported)
+      session.config.trace (.redirect signed response reference .unsupported)
       pure (.error (.error (.unsupportedLocation reference)))
   | .decided reference destination decision => do
       session.config.trace
-        (.redirect sent response reference (.resolved destination decision))
+        (.redirect signed response reference (.resolved destination decision))
       match decision with
       | .notFollowed _ => pure (.ok response)
       | .follow next =>
         match remaining with
         | 0 => pure (.ok response)
         | remaining + 1 => do
-            match ← sendBoundedWithRetry session send limit next.request with
+            match ← sendBoundedWithRetry session send limit next.followed next.request with
             | .error failure => pure (.error failure)
-            | .ok nextResponse =>
-                followBounded session send limit next.request next.followed remaining
+            | .ok (nextResponse, nextSigned) =>
+                followBounded session send limit nextSigned next.request next.followed remaining
                   nextResponse
 
 /-- A printable detail for a typed stream refusal, used only when an existing `StreamFailure`
@@ -834,6 +984,7 @@ these behind one mutex means a signal and a handle replacement cannot cross. -/
 private structure StreamPolicyState (Error : Type) where
   raw : RawStream Error
   request : Request
+  base : Request
   hops : Nat
   remaining : Nat
   bodyStarted : IO.Ref Bool
@@ -934,6 +1085,12 @@ private def bestEffortCancel {Error : Type} (raw : RawStream Error) : IO Unit :=
     pure ()
   catch _ => pure ()
 
+/-- Map a signer refusal onto the existing stream failure vocabulary, carrying the stable
+`SignerFailure.describe` detail through `StreamFailure.adapterFailure`. -/
+private def streamSignerFailure {Error : Type} (error : Http.Client.SignerFailure) :
+    StreamPolicyFailure Error :=
+  .stream (.adapterFailure (error.describe))
+
 /-- Report one attempt's `streamTrace` event when the attempt's raw handle allocated a stream
 identifier. The event carries `outcome` mapped back onto `StreamFailure`; no event is emitted
 when no identifier was allocated. Returns any failure from the identifier query. -/
@@ -975,11 +1132,12 @@ private partial def streamAwaitAttempt (ctx : PolicyContext Error) (attempt : Na
     IO (Except (StreamPolicyFailure Error) Response) := do
   let pre ← ctx.state.atomically do
     let st ← get
-    pure (st.terminalRefusal, st.raw, st.request, st.hops, st.remaining, st.bodyStarted)
+    pure (st.terminalRefusal, st.raw, st.request, st.base, st.hops, st.remaining,
+      st.bodyStarted)
   match pre.1 with
   | some refusal => pure (.error (.refusal refusal))
   | none => do
-      let (_, raw, request, hops, remaining, bodyStarted) := pre
+      let (_, raw, request, base, hops, remaining, bodyStarted) := pre
       let outcome ← runRawOn ctx raw (fun raw => raw.await)
       match ← emitStreamTrace ctx request raw outcome with
       | some failure => pure (.error failure)
@@ -990,41 +1148,45 @@ private partial def streamAwaitAttempt (ctx : PolicyContext Error) (attempt : Na
           let policy := ctx.session.config.policy
           let idempotent := Http.Policy.Retry.isIdempotent request.method
           let replay? : Option Nat ←
-            match outcome with
-            | .ok response =>
-                if started then pure none
-                else do
-                  let failed : Http.Policy.Retry.Attempt Nat :=
-                    { attempt := attempt, code := some response.status.code }
-                  pure (← replayDelay? ctx.session idempotent failed)
-            | .error (.stream (.transport error)) =>
-                if started then pure none
-                else do
-                  let classification : RetryClass :=
-                    if raw.unprocessed? error then .unprocessed
-                    else ctx.session.config.classify error
-                  match classification with
-                  | .permanent => pure none
-                  | .retryable => do
-                      let failed : Http.Policy.Retry.Attempt Nat :=
-                        { attempt := attempt, transportFailure := true }
-                      pure (← replayDelay? ctx.session idempotent failed)
-                  | .unprocessed =>
-                      if attempt >= policy.maxAttempts then
-                        pure none
-                      else do
-                        -- A non-idempotent method is safe here because the peer proved it did
-                        -- not process the request, so the policy's idempotency guard is
-                        -- deliberately bypassed; the attempt budget, delay and jitter bounds
-                        -- still apply.
-                        let jitter ←
-                          if policy.jitterCapMs == 0 then pure 0
-                          else ctx.session.config.jitter
-                        let jitter :=
-                          if policy.jitterCapMs == 0 then 0
-                          else jitter % (policy.jitterCapMs + 1)
-                        pure (some (min (policy.delayFor attempt + jitter) policy.maxDelayMs))
-            | .error _ => pure none
+            if !signerAllowsReplay ctx.session then
+              pure none
+            else
+              match outcome with
+              | .ok response =>
+                  if started then pure none
+                  else do
+                    let failed : Http.Policy.Retry.Attempt Nat :=
+                      { attempt := attempt, code := some response.status.code }
+                    pure (← replayDelay? ctx.session idempotent failed)
+              | .error (.stream (.transport error)) =>
+                  if started then pure none
+                  else do
+                    let classification : RetryClass :=
+                      if raw.unprocessed? error then .unprocessed
+                      else ctx.session.config.classify error
+                    match classification with
+                    | .permanent => pure none
+                    | .retryable => do
+                        let failed : Http.Policy.Retry.Attempt Nat :=
+                          { attempt := attempt, transportFailure := true }
+                        pure (← replayDelay? ctx.session idempotent failed)
+                    | .unprocessed =>
+                        if attempt >= policy.maxAttempts then
+                          pure none
+                        else do
+                          -- A non-idempotent method is safe here because the peer proved it did
+                          -- not process the request, so the policy's idempotency guard is
+                          -- deliberately bypassed; the attempt budget, delay and jitter bounds
+                          -- still apply.
+                          let jitter ←
+                            if policy.jitterCapMs == 0 then pure 0
+                            else ctx.session.config.jitter
+                          let jitter :=
+                            if policy.jitterCapMs == 0 then 0
+                            else jitter % (policy.jitterCapMs + 1)
+                          pure (some (min (policy.delayFor attempt + jitter)
+                            policy.maxDelayMs))
+              | .error _ => pure none
           match replay? with
           | some delayMs => do
               match ← ctx.state.atomically do pure (← get).signal with
@@ -1035,43 +1197,48 @@ private partial def streamAwaitAttempt (ctx : PolicyContext Error) (attempt : Na
                   | some failure => pure (.error (.stream failure))
                   | none => do
                       let current ← ctx.state.atomically do pure (← get)
-                      let submitRequest :=
-                        observeRequestBody current.request current.bodyStarted
-                      match ← invokeOpenRaw ctx.legacy ctx.openRaw submitRequest with
-                      | .error failure => do
-                          match ← ctx.state.atomically do pure (← get).signal with
-                          | some signal => pure (.error (.stream signal))
-                          | none => pure (.error failure)
-                      | .ok nextRaw => do
-                          let installed ← ctx.state.atomically do
-                            let st ← get
-                            match st.signal with
-                            | some failure => pure (some failure)
-                            | none =>
-                                set { st with raw := nextRaw }
-                                pure none
-                          match installed with
-                          | some failure => do
-                              if ctx.legacy then do
-                                let cancelResult ←
-                                  try
-                                    nextRaw.cancel
-                                  catch error =>
-                                    throw (IO.userError
-                                      s!"the session could not cancel the replayed stream for {reprStr request.url} on attempt {attempt + 1} after a caller signal: {error}")
-                                match cancelResult with
-                                | .ok () => pure (.error (.stream failure))
-                                | .error cancelFailure => pure (.error cancelFailure)
-                              else do
-                                let cancelResult ←
-                                  try
-                                    nextRaw.cancel
-                                  catch error =>
-                                    pure (.error (.stream (.adapterFailure (toString error))))
-                                match cancelResult with
-                                | .ok () => pure (.error (.stream failure))
-                                | .error cancelFailure => pure (.error cancelFailure)
-                          | none => streamAwaitAttempt ctx (attempt + 1)
+                      match ← signAttempt ctx.session current.hops (attempt + 1)
+                          current.base with
+                      | .error signerFailure =>
+                          pure (.error (streamSignerFailure signerFailure))
+                      | .ok nextSigned => do
+                          let submitRequest :=
+                            observeRequestBody nextSigned current.bodyStarted
+                          match ← invokeOpenRaw ctx.legacy ctx.openRaw submitRequest with
+                          | .error failure => do
+                              match ← ctx.state.atomically do pure (← get).signal with
+                              | some signal => pure (.error (.stream signal))
+                              | none => pure (.error failure)
+                          | .ok nextRaw => do
+                              let installed ← ctx.state.atomically do
+                                let st ← get
+                                match st.signal with
+                                | some failure => pure (some failure)
+                                | none =>
+                                    set { st with raw := nextRaw, request := nextSigned }
+                                    pure none
+                              match installed with
+                              | some failure => do
+                                  if ctx.legacy then do
+                                    let cancelResult ←
+                                      try
+                                        nextRaw.cancel
+                                      catch error =>
+                                        throw (IO.userError
+                                          s!"the session could not cancel the replayed stream for {reprStr request.url} on attempt {attempt + 1} after a caller signal: {error}")
+                                    match cancelResult with
+                                    | .ok () => pure (.error (.stream failure))
+                                    | .error cancelFailure => pure (.error cancelFailure)
+                                  else do
+                                    let cancelResult ←
+                                      try
+                                        nextRaw.cancel
+                                      catch error =>
+                                        pure (.error (.stream (.adapterFailure (toString error))))
+                                    match cancelResult with
+                                    | .ok () => pure (.error (.stream failure))
+                                    | .error cancelFailure => pure (.error cancelFailure)
+                              | none => streamAwaitAttempt ctx (attempt + 1)
           | none =>
               match outcome with
               | .error failure => pure (.error failure)
@@ -1079,7 +1246,7 @@ private partial def streamAwaitAttempt (ctx : PolicyContext Error) (attempt : Na
                   if !ctx.options.followRedirects then
                     finishBounded ctx response
                   else
-                    match resolveRedirectStep ctx.session request response hops with
+                    match resolveRedirectStep ctx.session base response hops with
                     | .notFollowable => finishBounded ctx response
                     | .noLocation => finishBounded ctx response
                     | .unsupported reference => do
@@ -1109,25 +1276,30 @@ private partial def streamAwaitAttempt (ctx : PolicyContext Error) (attempt : Na
                             match remaining with
                             | 0 => finishBounded ctx response
                             | remaining + 1 => do
-                                bestEffortCancel raw
-                                let newBodyStarted ← IO.mkRef false
-                                let nextRequest := next.request
-                                match ← invokeOpenRaw ctx.legacy ctx.openRaw
-                                    (observeRequestBody nextRequest newBodyStarted) with
-                                | .error failure => pure (.error failure)
-                                | .ok nextRaw => do
-                                    ctx.state.atomically do
-                                      let st ← get
-                                      set { st with
-                                        raw := nextRaw
-                                        request := nextRequest
-                                        hops := next.followed
-                                        remaining := remaining
-                                        bodyStarted := newBodyStarted
-                                        deliveryStarted := false
-                                        deliveredBytes := 0
-                                        terminalRefusal := none }
-                                    streamAwaitAttempt ctx 1
+                                match ← signAttempt ctx.session next.followed 1
+                                    next.request with
+                                | .error signerFailure =>
+                                    pure (.error (streamSignerFailure signerFailure))
+                                | .ok nextSigned => do
+                                    bestEffortCancel raw
+                                    let newBodyStarted ← IO.mkRef false
+                                    match ← invokeOpenRaw ctx.legacy ctx.openRaw
+                                        (observeRequestBody nextSigned newBodyStarted) with
+                                    | .error failure => pure (.error failure)
+                                    | .ok nextRaw => do
+                                        ctx.state.atomically do
+                                          let st ← get
+                                          set { st with
+                                            raw := nextRaw
+                                            request := nextSigned
+                                            base := next.request
+                                            hops := next.followed
+                                            remaining := remaining
+                                            bodyStarted := newBodyStarted
+                                            deliveryStarted := false
+                                            deliveredBytes := 0
+                                            terminalRefusal := none }
+                                        streamAwaitAttempt ctx 1
 
 /-- The public `streamId?` operation: owner check first, then the adapter's value unchanged. -/
 private def policyStreamId? (ctx : PolicyContext Error) :
@@ -1271,29 +1443,39 @@ private def openPolicyCore (session : Session Error) (request : Request)
         match resolveStreamOpener session kind with
         | none => pure (.error (capabilityFailure kind))
         | some openRaw => do
-            let bodyStarted ← IO.mkRef false
-            match ← invokeOpenRaw legacy openRaw
-                (observeRequestBody request bodyStarted) with
-            | .error failure => pure (.error failure)
-            | .ok firstRaw => do
-                let state ← Std.Mutex.new ({
-                  raw := firstRaw
-                  request := request
-                  hops := 0
-                  remaining := session.redirectLimits.maxRedirects
-                  bodyStarted := bodyStarted
-                  signal := (none : Option (StreamFailure Error))
-                  deliveryStarted := false
-                  deliveredBytes := 0
-                  terminalRefusal := (none : Option StreamRefusal) } : StreamPolicyState Error)
-                let ctx : PolicyContext Error := {
-                  session := session
-                  kind := kind
-                  options := options
-                  legacy := legacy
-                  openRaw := openRaw
-                  state := state }
-                pure (.ok (policyStreamOf ctx))
+            match Http.Client.prepareBaseRequest session.config.profile request with
+            | .error signerFailure =>
+                pure (.error (streamSignerFailure signerFailure))
+            | .ok base => do
+                match ← signAttempt session 0 1 base with
+                | .error signerFailure =>
+                    pure (.error (streamSignerFailure signerFailure))
+                | .ok signed => do
+                    let bodyStarted ← IO.mkRef false
+                    match ← invokeOpenRaw legacy openRaw
+                        (observeRequestBody signed bodyStarted) with
+                    | .error failure => pure (.error failure)
+                    | .ok firstRaw => do
+                        let state ← Std.Mutex.new ({
+                          raw := firstRaw
+                          request := signed
+                          base := base
+                          hops := 0
+                          remaining := session.redirectLimits.maxRedirects
+                          bodyStarted := bodyStarted
+                          signal := (none : Option (StreamFailure Error))
+                          deliveryStarted := false
+                          deliveredBytes := 0
+                          terminalRefusal := (none : Option StreamRefusal)
+                          } : StreamPolicyState Error)
+                        let ctx : PolicyContext Error := {
+                          session := session
+                          kind := kind
+                          options := options
+                          legacy := legacy
+                          openRaw := openRaw
+                          state := state }
+                        pure (.ok (policyStreamOf ctx))
 
 /-- The shared delivery state of one subscription: the first delivery failure recorded by the
 worker, whether the worker finished, and whether the caller stopped it. -/
@@ -1405,10 +1587,16 @@ it is. Each transport attempt is reported to `Config.trace` in the order it occu
 propagates from here unchanged. -/
 def run (session : Session Error) (request : Request) :
     IO (Except (Failure Error) Response) := do
-  match ← sendWithRetry session request with
-  | .error failure => pure (.error failure)
-  | .ok response =>
-      follow session request 0 session.redirectLimits.maxRedirects response
+  if session.config.policy.maxAttempts == 0 then
+    pure (.error .invalidRetryBudget)
+  else
+    match Http.Client.prepareBaseRequest session.config.profile request with
+    | .error signerFailure => pure (.error (.signer signerFailure))
+    | .ok base =>
+        match ← sendWithRetry session 0 base with
+        | .error failure => pure (.error failure)
+        | .ok (response, signed) =>
+            follow session signed base 0 session.redirectLimits.maxRedirects response
 
 /-- Send `request` through the session's bounded whole-response route under `limit`, replaying and
 following redirects exactly as `run` does, and return the final response or a bounded failure.
@@ -1432,11 +1620,17 @@ def runWithBodyLimit (session : Session Error) (request : Request)
   match session.transport.sendBounded? with
   | none => pure (.error .cannotEnforceBodyBound)
   | some send => do
-      match ← sendBoundedWithRetry session send limit request with
-      | .error failure => pure (.error failure)
-      | .ok response =>
-          followBounded session send limit request 0 session.redirectLimits.maxRedirects
-            response
+      if session.config.policy.maxAttempts == 0 then
+        pure (.error (.error .invalidRetryBudget))
+      else
+        match Http.Client.prepareBaseRequest session.config.profile request with
+        | .error signerFailure => pure (.error (.error (.signer signerFailure)))
+        | .ok base => do
+            match ← sendBoundedWithRetry session send limit 0 base with
+            | .error failure => pure (.error failure)
+            | .ok (response, signed) =>
+                followBounded session send limit signed base 0
+                  session.redirectLimits.maxRedirects response
 
 /-- Send `request` through the session's source-bodied route, returning the final response or a
 typed `SourceSendFailure`.
@@ -1479,21 +1673,33 @@ def runWithBodySource (session : Session Error) (request : Request) :
       | none => do
           let outcome ← session.transport.send hop
           pure (.ok { progress := .notStarted, outcome })
-  let drive : IO (Except (SourceSendFailure Error) Response) := do
-    match ← sendSourceWithRetry session send request with
+  let drive (base : Request) : IO (Except (SourceSendFailure Error) Response) := do
+    match ← sendSourceWithRetry session send 0 base with
     | .error failure => pure (.error failure)
-    | .ok (response, progress) =>
-        followSource session send request 0 session.redirectLimits.maxRedirects progress
+    | .ok (response, progress, signed) =>
+        followSource session send signed base 0 session.redirectLimits.maxRedirects progress
           response
   match request.bodySource with
   | some _ =>
       if !request.body.isEmpty then
         pure (.error .bodyConflict)
+      else if session.config.policy.maxAttempts == 0 then
+        pure (.error .invalidRetryBudget)
       else
-        drive
+        match session.transport.sendSource? with
+        | none => pure (.error .cannotSendSource)
+        | some _ =>
+            match Http.Client.prepareBaseRequest session.config.profile request with
+            | .error signerFailure => pure (.error (.signer signerFailure))
+            | .ok base => drive base
   | none =>
       if request.body.isEmpty then
-        drive
+        if session.config.policy.maxAttempts == 0 then
+          pure (.error .invalidRetryBudget)
+        else
+          match Http.Client.prepareBaseRequest session.config.profile request with
+          | .error signerFailure => pure (.error (.signer signerFailure))
+          | .ok base => drive base
       else
         pure (.error .bufferedBody)
 
