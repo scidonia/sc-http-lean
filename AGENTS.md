@@ -138,7 +138,8 @@ zero.
   and the multiplexer's reading, serialized writing, task topology and per-stream completion
   cells. `import Http.H2` stays effect-free.
 - The pure client core is `Http/Client.lean` with `Http/Client/Config.lean`,
-  `Http/Client/Request.lean`, `Http/Client/HeaderPolicy.lean` and `Http/Client/Profile.lean`.
+  `Http/Client/Request.lean`, `Http/Client/HeaderPolicy.lean`, `Http/Client/Profile.lean` and
+  `Http/Client/Signer.lean`.
   `Http.Client.Origin` is canonical by construction through its private constructor and
   `Origin.ofUrl?`, which lowercases scheme and host, uses the effective port, ignores path and
   query, and refuses non-`http`/`https` schemes and empty hosts. Destination configuration holds
@@ -151,10 +152,49 @@ zero.
   from the merged set on cross-origin hops through `Http.Policy.Redirect.sameOrigin` while
   retaining non-credential defaults. `Profile.prepareHop` layers defaults, auth and overrides,
   applies cross-origin stripping before a destination-bound pure `Signer`, and refuses an
-  unresolved or foreign-origin destination without calling `sign`. The client core imports no
-  `LeanIn`, `Std.Async`, or runtime module; its pure contract is
-  `tests/client/ClientCoreContract.lean` under Checks and opens no socket, reads no clock, and
-  starts no peer.
+  unresolved or foreign-origin destination without calling `sign`. `Http.Client.Signer` defines
+  `DigestOrigin`, `BodyDigest`, `StreamingDigest`, `SignerBody`, `BodyRequirement`,
+  `SignerContext`, `SignerRequest`, `SignerDestination`, `SignerFailure` with `describe`, and
+  `RequestSigner` (destination binding, body requirement, `allowRetry`, `precomputedDigest?` and
+  `streamingDigest?` hooks, and pure `checkDestination`/`bodyView`/`applyBody`/`apply`), plus
+  `prepareBaseRequest` and `signHop`; no signing or hash algorithm is implemented, and the pure
+  `apply` never opens a source (it uses `precomputedDigest?` or `.streaming none`; the session
+  performs the streaming fold). The client core imports no `LeanIn`, `Std.Async`, or runtime
+  module; its pure contracts are
+  `tests/client/ClientCoreContract.lean` and `tests/client/SignerContract.lean` under Checks and
+  open no socket, read no clock, and start no peer.
+- `Http.Session` request signing is configured by defaulted `Config.profile`,
+  `Config.signer : Option Http.Client.RequestSigner` and `Config.now : IO Nat := pure 0`; `now`
+  is sampled once per signing call only when a profile signer or `RequestSigner` runs.
+  `prepareBaseRequest` merges profile resolved defaults once into the route's initial base
+  request (`HeaderError` maps to `SignerFailure.header`), and the unsigned hop base is never
+  mutated by signing: each attempt and each redirect hop signs from it after
+  `Http.Policy.Redirect.decide` resolves the destination and derives the next hop's base with
+  credentials stripped on cross-origin hops, carrying the profile defaults forward, so signer
+  headers never accumulate or cross into the next hop. `SignerContext` carries the one-based
+  attempt number within the hop, the zero-based followed-redirect count and the sampled
+  timestamp. The profile's pure `Signer` runs first, then `RequestSigner`: destination binding
+  resolves `Origin.ofUrl?`,
+  refuses `.unresolvedDestination` for an unresolved URL and `.wrongDestination` for a foreign
+  origin unless the destination is `.any`, before any digest callback, source open or
+  `RequestSigner.sign` call; `.wholeBytes` refuses every streaming body before any source open,
+  a digest-supplied view yields `.precomputed`, and a source body with
+  no precomputed digest folds a fresh cursor through `streamingDigest?` (`.piece` updates left
+  to right, `.end` finishes, zero pieces finish from `initial`, cursor error or thrown open/read
+  maps to `.sourceReadFailed`, origin `.streaming`), otherwise `.streaming none` is refused
+  under `.wholeOrDigest`; returned headers merge with `HeaderPolicy.merge`. Signer failure
+  reaches `run`, `runWithBodyLimit` and `runWithBodySource` as `Failure.signer` or
+  `SourceSendFailure.signer` before the attempt writes any request byte (the bounded route wraps
+  `BoundedFailure.error (Failure.signer _)`), while stream routes (`openStream`, `openStreamWith`,
+  `openDuplex`, `openSubscription`) report `StreamPolicyFailure.stream (.adapterFailure
+  (SignerFailure.describe _))`, or `StreamFailure.adapterFailure` for legacy `openStream`, with
+  the stable `signer: ...` detail. Replay after a transport loss, retryable status or unprocessed
+  stream failure is gated on top of the existing retry policy by `signerAllowsReplay`: no signer
+  keeps the existing rules, a `RequestSigner` requires `allowRetry` (default `false`), and a
+  profile-only signer permits no replay; each replay re-signs from the unsigned hop base.
+  `TraceEvent.attempt` and `.redirect` carry the signed request. A profile with no signer still
+  merges its resolved defaults and auth into the request base once for the route; with no
+  profile and no signer configured, request bytes, headers and replay behavior are unchanged.
 - The `http-contract` executable declared in the root `lakefile.lean` (root module `Main`,
   `srcDir := "tests/suite"`) is not the suite entry point: the root package does not depend on
   the adapter packages, so that target cannot link them. The suite is the `http-suite` executable
@@ -397,6 +437,15 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/client/ClientCoreContract.lean
+  ```
+
+- Request signer and session request signing (pure `Http.Client.Signer` surface and `Http.Session`
+  per-attempt/per-hop signing over an injected in-memory transport and scripted fixtures). The
+  check opens no socket, reads no clock, starts no peer, prints one `PASS` line per assertion,
+  and exits nonzero on a mismatch:
+
+  ```bash
+  nix develop "path:$PWD" -c lake env lean --run tests/client/SignerContract.lean
   ```
 
 - UTC date and time formatting:

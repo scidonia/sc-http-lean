@@ -1379,6 +1379,10 @@ def sessionPreservesTypedFailureCase : IO Bool :=
       failures.add "session-preserves-typed-transport-failure: the transport failure is returned"
         "got an invalid-retry-budget failure"
       pure false
+    | .error (.signer signerError) => do
+      failures.add "session-preserves-typed-transport-failure: the transport failure is returned"
+        s!"got a signer failure {reprStr signerError}"
+      pure false
 
 def sessionFailsOnUnrepresentableLocationCase : IO Bool :=
   runCase "session-fails-on-unrepresentable-location" fun failures => do
@@ -1442,6 +1446,11 @@ def sessionFailsOnUnrepresentableLocationCase : IO Bool :=
             failures.add
               "session-fails-on-unrepresentable-location: the caller receives the typed unsupported-location failure"
               "got an invalid-retry-budget failure"
+            pure false
+          | .error (.signer signerError) => do
+            failures.add
+              "session-fails-on-unrepresentable-location: the caller receives the typed unsupported-location failure"
+              s!"got a signer failure {reprStr signerError}"
             pure false
           | .ok response => do
             failures.add
@@ -2149,6 +2158,10 @@ def sessionTracesUnsupportedLocationCase : IO Bool :=
           failures.add s!"{label}: the caller receives the unsupported-location failure"
             "got an invalid-retry-budget failure"
           pure false
+        | .error (.signer signerError) => do
+          failures.add s!"{label}: the caller receives the unsupported-location failure"
+            s!"got a signer failure {reprStr signerError}"
+          pure false
         | .ok actual => do
           failures.add s!"{label}: the caller receives the unsupported-location failure"
             s!"got a response with status {actual.status.code}"
@@ -2323,6 +2336,10 @@ def sessionRejectsZeroRetryBudgetBeforeTransportCase : IO Bool :=
       | .error (.unsupportedLocation value) => do
         failures.add s!"{label}: the caller receives the invalid-retry-budget failure"
           s!"got an unsupported-location failure for {reprStr value}"
+        pure false
+      | .error (.signer signerError) => do
+        failures.add s!"{label}: the caller receives the invalid-retry-budget failure"
+          s!"got a signer failure {reprStr signerError}"
         pure false
       | .ok actual => do
         failures.add s!"{label}: the caller receives the invalid-retry-budget failure"
