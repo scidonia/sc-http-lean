@@ -1883,6 +1883,9 @@ def poolOwnerSingleConnectionRow : IO (Array String) := do
   let _ ← IO.wait acquireEntered.result?
   let task2 ← IO.asTask (Http.Session.Pool.openStreamRaw gatePool gateReq2 .awaitOnly)
   let _ ← IO.wait secondObserved.result?
+  checkConnectionState failures "owner concurrent: coalesced acquire observes opening"
+    (some .opening)
+    (← Http.Session.Pool.connectionState? gatePool gateReq1)
   IO.Promise.resolve () releaseAcquire
   let result1 ← IO.wait task1
   let result2 ← IO.wait task2
@@ -4202,6 +4205,27 @@ def h2PoolOwnerLaneRow (executor : LoopbackExecutor) : IO (Array String) := do
               checkEq failures
                 "h2pool owner-lane: injected pool observation returns none off the loop"
                 (none : Option Http.Session.OwnerToken) observed
+      let transport := Http.Session.Pool.toTransport pool
+      checkTrue failures
+        "h2pool owner-lane: pool transport exposes openStream?"
+        "Http.Session.Pool.toTransport pool has openStream? = none"
+        transport.openStream?.isSome
+      checkTrue failures
+        "h2pool owner-lane: pool transport exposes openStreamPolicy?"
+        "Http.Session.Pool.toTransport pool has openStreamPolicy? = none"
+        transport.openStreamPolicy?.isSome
+      let probeRequest := loopbackRequest 80 "/"
+      checkLoopbackPolicyFailureResult failures
+        "h2pool owner-lane: duplex refuses unsupportedKind before acquire"
+        (← Http.Session.Pool.openStreamRaw pool probeRequest .duplex)
+        (loopbackPolicyRefusal (.unsupportedKind .duplex))
+      checkLoopbackPolicyFailureResult failures
+        "h2pool owner-lane: subscription refuses unsupportedKind before acquire"
+        (← Http.Session.Pool.openStreamRaw pool probeRequest .subscription)
+        (loopbackPolicyRefusal (.unsupportedKind .subscription))
+      checkConnectionState failures
+        "h2pool owner-lane: unsupported-kind refusals open no connection"
+        none (← Http.Session.Pool.connectionState? pool probeRequest)
       let customToken := Http.Session.OwnerToken.ofWorker (instanceId + 1) 5
       let customLane : Http.Session.OwnerLane := { current? := pure (some customToken) }
       let customPool ← TransportLeanin.H2.h2Pool
