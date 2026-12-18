@@ -89,10 +89,11 @@ implements those decisions.
 
 ## Not in this wave
 
-- **U25 / #152 / #160 are not deferred:** U25 is in this wave but is blocked on the
-  upstream LeanIn v0.25.0 tag/release (currently draft PR #245); F3B (#166) and F3V (#168)
-  depend on U25 and wait. U25 adopts `leanin#252`/P252, `leanin#246`/#152 and
-  `leanin#251`/#160 together.
+- **U25 / #152 / #160 are not deferred:** LeanIn **v0.25.0 is now tagged** on merge
+  commit `b79cb0d` (release commit `ddc9463`, including #243/#244/#249/#246/#251/#252).
+  U25 remains dependency-blocked on S2 (#148) landing and dispatches once S2 merges; F3B
+  (#166) and F3V (#168) depend on U25 and wait. U25 adopts `leanin#252`/P252,
+  `leanin#246`/#152 and `leanin#251`/#160 together.
 - **#58** (awaiting a use case) and **#70** (provisioning decision) remain `later`.
 - No HTTP/3 transport implementation; the protocol preference reserves the seam.
 
