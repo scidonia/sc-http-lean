@@ -67,7 +67,7 @@ What is measured, and what every row carries in common:
   the per-run row. Rounds are shown raw and never averaged; each arm's headline is the median
   across the three rounds with min–max, and the figures are workstation development-loop baselines
   whose values are never asserted.
-- **Three-arm paired h2-serve-4 rows (req/s).** Three exported repository trees — arm A at commit
+- **Three-arm paired h2-serve-4 rows (req/s).** Three repository trees — arm A at commit
   `a90b7cb` with LeanIn pin `65072940b3526cebdc3ae7163676362059f760ce` (`v0.21.0`, CPS retention
   at `recvEvent`/`sendEventPinned`, post-W2-tail), arm B at commit `028bf27` with LeanIn pin
   `65072940b3526cebdc3ae7163676362059f760ce` (`v0.21.0`, machine-line flip), and arm C at commit
@@ -76,8 +76,10 @@ What is measured, and what every row carries in common:
   connection event-loop machine launched once per connection through `route.run`, handshake and
   frame loop in one machine, persistent owner-lane `Pinned` writer bridge with a bounded FIFO
   channel, coalesced `sendAll` batches and awaited completion cells), all with `sc_tls` at
-  `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` — are exported outside the repository with
-  `git archive` and each built with its own flake (`nix develop path:$TREE -c bash -c 'cd bench && lake build bench-serving'`). One session rotates the three arms per round (round 1 A B C, round 2 B C A, round 3 C A B, repeating) for 10 measured rounds on the same host, with one discard 1000-request warmup on each arm before round 1. Every measured run starts a fresh server process `bench-serving --mode h2-serve --workers 4` (4 carriers) and drives it with `h2load -n 4000 -p h2c -m 8 -c 4` on loopback; no CPU pinning is used. The host load average (`/proc/loadavg`, first field) is read before and after every run and recorded with the per-run row. Rounds are shown raw and never averaged; each arm's headline is the median across the 10 rounds (the midpoint of the two central values) with min–max, and the figures are workstation development-loop baselines whose values are never asserted.
+  `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` — A and B are the existing exported factorial trees,
+  exported outside the repository with `git archive`, and C is the W14 worktree at commit
+  `4452bc993ea9e28e735420d2730e02fe8196d49d` built in place; each tree was built with its own
+  flake (`nix develop path:$TREE -c bash -c 'cd bench && lake build bench-serving'`). One session rotates the three arms per round (round 1 A B C, round 2 B C A, round 3 C A B, repeating) for 10 measured rounds on the same host, with one discard 1000-request warmup on each arm before round 1. Every measured run starts a fresh server process `bench-serving --mode h2-serve --workers 4` (4 carriers) and drives it with `h2load -n 4000 -p h2c -m 8 -c 4` on loopback; no CPU pinning is used. The host load average (`/proc/loadavg`, first field) is read before and after every run and recorded with the per-run row. Rounds are shown raw and never averaged; each arm's headline is the median across the 10 rounds (the midpoint of the two central values) with min–max, and the figures are workstation development-loop baselines whose values are never asserted.
 - **Dispatcher rows (streams/s and per-stream latency).** One pass submits 200 bodyless `GET /`
   requests over one freshly connected pinned HTTP/2 session to a `bench-serving --mode h2-serve`
   peer serving the same fixed body. Submission is made from four dedicated non-owner OS threads,
@@ -1336,9 +1338,9 @@ event-loop machine launched once per connection through the route's `route.run`,
 frame loop in one machine, persistent owner-lane `Pinned` writer bridge with a bounded FIFO
 channel, coalesced `sendAll` batches and awaited completion cells). All three pin LeanIn
 `65072940b3526cebdc3ae7163676362059f760ce` and `sc_tls`
-`bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`. Each tree was exported outside the repository with
-`git archive` and built with its own flake (`nix develop path:$TREE -c bash -c 'cd bench && lake build bench-serving'`); A and B are the existing exported factorial trees and C is the W14
-worktree at commit `4452bc9`. The driver's three-arm mode runs one discard 1000-request warmup
+`bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`. A and B are the existing exported factorial trees,
+exported outside the repository with `git archive`, and C is the W14 worktree at commit `4452bc9`
+built in place; each tree was built with its own flake (`nix develop path:$TREE -c bash -c 'cd bench && lake build bench-serving'`). The driver's three-arm mode runs one discard 1000-request warmup
 per arm before round 1, then 10 measured rounds with the arm order rotated per round (round 1 A B
 C, round 2 B C A, round 3 C A B, repeating). Every measured run starts a fresh server process
 `bench-serving --mode h2-serve --workers 4` (4 carriers) and drives it with
