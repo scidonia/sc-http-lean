@@ -14,8 +14,15 @@ writing any request bytes. On the HTTP/1.1 route it then writes the request head
 returns a live `TransportStd.Exchange`, and `TransportStd.nextEvent` delivers the response head,
 body chunks, trailers, and completion in the order the engine emits them.
 
-A negotiated `h2` is reachable only through `Config.tlsAlpn`; the default offer is unchanged and
-does not include it. The one-shot route hands such a carrier to the existing one-stream
+On the direct routes a negotiated `h2` is reachable only when `Config.tlsAlpn` offers it; the
+default offer `#[]` is unchanged and does not include it. `TransportStd.Negotiation` derives
+`tlsAlpn` from `Config.protocol` through `configure` (the default `.negotiate` offers
+`["h2", "http/1.1"]` on `https` so the one-shot `exchange` selects h2 or falls back to HTTP/1.1;
+explicit `.http2` on `https` uses `H2Carrier.connect` with the `h2`-only offer; explicit `.http1`
+offers only `http/1.1`; cleartext carries HTTP/1.1), and returns a typed refusal before any socket
+or carrier work for `.http2` on cleartext, `.http3`, and non-`http`/`https` schemes. The existing
+routes read only their existing fields and `tlsAlpn`. The one-shot route hands such a carrier to
+the existing one-stream
 `Http.H2.exchange` instead of the HTTP/1.1 engine. It carries one stream, with no multiplexing and
 no general flow control. `exchange` returns the handle before any h2 frame is written, so the
 caller's first `nextEvent` drives the connection preface, the request write, and the response read,
@@ -74,7 +81,12 @@ change the reset fallback above.
 | `Exchange.close : Exchange → IO (Except ConnectionError (Option Error))` | End the handle early: discard an unwritten deferred request body without pulling it, release the carrier through the adapter's best-effort teardown, and report its close note. Idempotent; a later `nextEvent` returns `none`. |
 | `nextEvent : Exchange → IO (Except Error (Option Event))` | Pull the next response increment; `none` after completion or terminal failure. |
 | `Event` | `.head ResponseHead`, `.body ByteArray`, `.trailers (Array Header)`, or `.complete`. |
-| `Config` | `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, `tlsCaFile`, `tlsClientCertFile`, `tlsClientKeyFile`, `tlsPostHandshakeAuth`, and `tlsAlpn`. |
+| `Config` | `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, `tlsCaFile`, `tlsClientCertFile`, `tlsClientKeyFile`, `tlsPostHandshakeAuth`, `tlsAlpn` (default `#[]`), and `protocol : Http.Protocol.Preference := .negotiate` (consulted by `TransportStd.Negotiation`; the existing routes ignore it). |
+| `TransportStd.Negotiation.capabilities` | What the adapter carries: HTTP/1.1 over `http` and `https`, and HTTP/2 over TLS (`http1 := true`, `h2OverTls := true`); no cleartext h2c route. |
+| `TransportStd.Negotiation.plan` / `configure` | `plan : Config → Request → Except Http.Protocol.Refusal Http.Protocol.Plan` decides from `Config.protocol`, the URL scheme, and `capabilities`; `configure : Config → Http.Protocol.Plan → Config` applies the plan's ALPN offer to `tlsAlpn` and leaves every other field unchanged. |
+| `TransportStd.Negotiation.open : Config → Request → IO (Except TransportStd.Negotiation.Error TransportStd.Negotiation.Opened)` | Plans and opens one exchange. A typed refusal is `.error (.refused refusal)` before any socket or carrier work; explicit `.http2` over `https` drives `H2Carrier.connect` and returns `.ok (.h2Carrier carrier)` with a setup/ALPN `ConnectError` mapped to `.error (.h2Carrier error)`; every other supported plan drives `exchange` and returns `.ok (.exchange exchange)` with a `TransportStd.Error` mapped to `.error (.exchange error)`. |
+| `TransportStd.Negotiation.Error` / `Opened` | `Error` is `.refused Http.Protocol.Refusal`, `.exchange TransportStd.Error`, or `.h2Carrier TransportStd.H2Carrier.ConnectError`; `Opened` is `.exchange TransportStd.Exchange` or `.h2Carrier TransportStd.H2Carrier`, both existing handles unchanged. |
+| `Http.Protocol` | The pure decision surface imported by this seam: `Preference`, `Selected`, `Security`, `H2Cleartext`, `Refusal`, `Capabilities`, `Plan`, `securityOfUrl`, and `decide`; no IO, clock, socket, or runtime. |
 | `Error` | Typed URL, resolve, connect, send, receive, TLS, ALPN, deadline, cancellation, engine protocol, and one-stream HTTP/2 exchange failures. |
 | `Cancel.new` / `Cancel.signal` | Create a one-shot cancellation handle and signal it from another task or thread. |
 
@@ -108,7 +120,10 @@ HTTP/1.1 behavior is unchanged. No selection is treated as HTTP/1.1. If the peer
 other than `http/1.1`, or selects `h2` on a route other than the one-shot `exchange`, the exchange
 returns the typed `Error.alpnMismatch` without writing the HTTP request. When the caller does offer
 `h2` through `tlsAlpn` and the peer selects it, the one-shot `exchange` hands the carrier to the
-one-stream HTTP/2 exchange.
+one-stream HTTP/2 exchange. `TransportStd.Negotiation.configure` replaces `tlsAlpn` with the plan's
+offer (`["h2", "http/1.1"]` for `.negotiate` over TLS, `["h2"]` for explicit `.http2` over TLS,
+`["http/1.1"]` for explicit `.http1` over TLS, and `[]` for cleartext); the default field and
+direct-route behavior remain unchanged.
 
 With both identity paths set, the session presents the certificate when the peer requests one. The
 one-shot HTTP/1.1 `exchange`, `H2Carrier.connect`, and a connection opened by `connect` and reused
@@ -289,6 +304,25 @@ nix develop "path:$PWD" -c bash -c '
   lake build transport-std-h2-carrier-check &&
   lake exe transport-std-h2-carrier-check
 '
+```
+
+The protocol negotiation contract `check/ProtocolNegotiationContract.lean` is a standalone Lean
+file with no `lake_exe` target; it imports both `TransportStd.Negotiation` and
+`TransportLeanin.Negotiation`, so it runs through `lake env lean --run` from the `tests/suite` Lake
+environment with the three LeanIn dynamic libraries loaded. It prints one `PASS <id>: ...` or
+`FAIL <id>: ...` line per row and exits nonzero on failure; `cc` must be on `PATH` to compile the
+loopback peer. PN1–PN2 pin the pure `Http.Protocol`
+decision table and this adapter's defaults, capabilities, `plan`, and `configure` rows; PN3–PN6
+drive cleartext loopback rows against the tracked `peer/peer.c` in `length` mode (`.negotiate`
+HTTP/1.1 fallback, explicit `.http1`, and typed `.http2`/`.http3` refusals paired with a same-peer
+`.http1` control, no TLS bridge, no public network); PN7–PN8 pin `TransportLeanin.Negotiation`'s
+pure rows and `openStream`/`openExchange` typed refusals with an injected recording resolver and a
+same-wrapper `.http1` control, without a socket. It compiles its `length` peer into a fresh
+directory under `packages/transport-std/.lake/build/protocol-negotiation-contract/` and removes
+that peer directory afterwards.
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
 ```
 
 With the local peer present, `transport-std-check` prints one `PASS` or `FAIL` line per case; it

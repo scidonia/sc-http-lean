@@ -59,6 +59,7 @@ operations the caller supplies or overrides.
 | `Http.Session.Pool` | An origin-keyed connection pool with a per-origin idle bound, a stream route, a bounded whole-response route, and an adapter veto that can only refuse reuse. |
 | `Http.Time` | Pure UTC formatting from epoch seconds as RFC 1123 IMF-fixdate, ISO 8601 basic date-time, or ISO 8601 basic date. It reads no clock. |
 | `Http.WebSocket` | The pure RFC 6455 pieces: the upgrade request and `101` response check, the SHA-1 accept value, client frames, and message reassembly with byte and fragment bounds and UTF-8 validation across fragments; the server direction - `encodeServer`, `decodeClient`, `closeInfoFromClient`, and the `validateServerRequest`/`ServerHandshake` request-head preflight. |
+| `Http.Protocol` | The pure protocol preference and decision: `Preference` (`.negotiate`, `.http1`, `.http2`, `.http3`), `Selected`, `Security`, `H2Cleartext`, `Refusal`, `Capabilities`, `Plan`, `securityOfUrl`, and `decide`. It selects HTTP/2 over TLS with an ALPN offer and HTTP/1.1 fallback, h2c upgrade or prior knowledge on cleartext where the adapter carries it, HTTP/1.1 fallback, and reserves `.http3` as a typed refusal; it opens no socket and reads no clock. |
 
 The package also supplies the primitives a signing caller needs, without implementing a signing
 scheme:
@@ -89,8 +90,9 @@ TLS session.
   before the request body completes.
 - `Config` carries the engine limits, read size, exchange deadline, connect timeout, cancellation
   handle, CA file, optional client certificate and key PEM paths, an opt-in TLS 1.3 post-handshake
-  authentication flag (default `false`), and ALPN offer. Certificate verification cannot be
-  disabled. The client identity is supplied as a pair: with neither path the TLS session keeps its
+  authentication flag (default `false`), the protocol preference
+  `protocol : Http.Protocol.Preference := .negotiate`, and ALPN offer. Certificate verification
+  cannot be disabled. The client identity is supplied as a pair: with neither path the TLS session keeps its
   server-only behaviour, and with only one it is refused as a typed TLS setup error. A peer that
   requests the identity decides whether to trust it. The post-handshake flag is forwarded to the
   shared session: it covers only a peer that requests the identity after it has received the
@@ -98,7 +100,10 @@ TLS session.
   result, not an HTTP response, parsed body, or verified client subject. The one-shot `exchange`
   route accepts `http/1.1` and, when `tlsAlpn` offers it, `h2`; its `h2` path carries one stream and
   does not multiplex. The `openExchange`, `connect`, and pooled HTTP/1.1 carrier APIs accept only
-  `http/1.1` or no ALPN selection.
+  `http/1.1` or no ALPN selection. `TransportStd.Negotiation` consults `protocol` to plan the
+  protocol and derive `tlsAlpn` for the existing routes without changing their defaults; it
+  returns a typed refusal before carrier work for unsupported preferences and schemes (`.http2` on
+  cleartext, `.http3`, and non-`http`/`https` schemes).
 - The module `TransportStd.Pool` exposes `pooledCarrier` and `pooledPool` for the shared pool.
 
 `Std.Async` has no eager close for a client socket, so the adapter's close is a best-effort TLS
@@ -116,6 +121,11 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
 - The caller supplies `Controls`: runtime hooks, a clock, a stop token, a relative per-read
   `readDeadline`, and an absolute `deadlineAt`. A stop and an expired bound reach the engine as its
   distinct cancellation and deadline inputs.
+- `Config` carries the engine limits, read size, connect timeout, `clientKind`, `resolver`, `caFile`,
+  optional client certificate/key paths, the protocol preference
+  `protocol : Http.Protocol.Preference := .negotiate`, and ALPN offer.
+  `TransportLeanin.Negotiation` consults `protocol` to plan the protocol and derive `tlsAlpn` for
+  the existing routes; the existing routes read only their existing fields and `tlsAlpn`.
 - TLS verification is always on. The ALPN offer preserves the caller's order, and only no selection
   or `http/1.1` is accepted.
 - `TransportLeanin.ReadSignal`, in `TransportLeanin/Refinement.lean`, is the refinement seam between
@@ -367,7 +377,14 @@ def renderedHead : Except Http.Wire.WireError ByteArray :=
 
 To carry a client exchange, use a client package: `import TransportStd` and call
 `TransportStd.exchange`, or `import TransportLeanin` and call `TransportLeanin.openStream` or
-`TransportLeanin.openExchange`. To serve, `import HttpServerLeanin`: call
+`TransportLeanin.openExchange`. To select a protocol preference, import
+`TransportStd.Negotiation` and call `TransportStd.Negotiation.open`, or import
+`TransportLeanin.Negotiation` and call `TransportLeanin.Negotiation.openStream`/`openExchange`
+(with `Config.protocol`, default `.negotiate`, or `.http1`/`.http2`/`.http3`);
+`TransportStd.Negotiation.plan`/`configure` and
+`TransportLeanin.Negotiation.plan`/`configure`/`prepare` expose the pure `Http.Protocol` decision
+(`Http.Protocol.securityOfUrl`/`decide`) and plan-derived `tlsAlpn`, and an unsupported preference
+or scheme returns a typed refusal before carrier work. To serve, `import HttpServerLeanin`: call
 `HttpServerLeanin.serve`, `serveUpgrade`, `serveDispatched` or `serveDispatchedWithReport` with
 the executor, your own handler context, the carrier count and the address (plus a
 `DispatchSelection` and optional `DispatchOptions` for the dispatched routes),
