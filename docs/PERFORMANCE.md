@@ -1620,7 +1620,8 @@ Raw per-round echo, socket, and ceiling rows:
 | 3 | `ceiling-65536` | ceiling | 65536 | 500 | 2752.88 | 362.120us | 389.112us | 2.23 | 2.23 | raw-echo |
 
 **Server-bound evidence:** comparing each WebSocket arm against the same-invocation ceiling
-control at the same size and load, every WebSocket arm is below the raw TCP octet echo ceiling. At
+control at the same size, with each arm at its own recorded host load (an arm and its ceiling
+counterpart are not load-matched): every WebSocket arm is below the raw TCP octet echo ceiling. At
 the 16-byte through 512-byte sizes the echo medians range from 12167.81 to 13611.22 msgs/s and the
 socket medians from 12095.46 to 12982.20 msgs/s against ceiling medians from 16023.99 to 17310.75
 msgs/s; at 65536 bytes the echo medians are 1460.14 (pinned) and 1439.93 (ordinary) and the socket

@@ -532,7 +532,8 @@ require_ws_fact ws-table-ceiling-header '| Size | `pinned` share | `ordinary` sh
 require_ws_fact ws-table-raw-upgrade-header '| Round | Arm | Upgrades | p50 | p99 | Load before | Load after |'
 require_ws_fact ws-table-raw-echo-header '| Round | Arm | Kind | Size | Messages | msgs/s | p50 | p99 | Load before | Load after | Peer |'
 require_ws_fact ws-server-bound-heading '**Server-bound evidence:** comparing each WebSocket arm against the same-invocation ceiling'
-require_ws_fact ws-server-bound-below 'control at the same size and load, every WebSocket arm is below the raw TCP octet echo ceiling.'
+require_ws_fact ws-server-bound-size 'control at the same size, with each arm at its own recorded host load (an arm and its ceiling'
+require_ws_fact ws-server-bound-below 'counterpart are not load-matched): every WebSocket arm is below the raw TCP octet echo ceiling.'
 require_ws_fact ws-server-bound-bounds 'echo with no HTTP upgrade and no server WebSocket codec, it bounds the generator'
 require_ws_fact ws-server-bound-lower-rates "encode/decode and loopback exchange; the WebSocket arms' lower rates show the generator ceiling"
 require_ws_fact ws-server-bound-reading 'sits above the measured server routes, supporting a server-bound reading for these arms.'
