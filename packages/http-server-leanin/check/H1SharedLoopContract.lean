@@ -1221,6 +1221,223 @@ def runFinalResponse : IO Bool := do
             pure (statusOk && bodyOk && lengthOk && closeOk)
       pure (routeOk && teardownOk && failureOk && infoOk && normalPresent && normalOk)
 
+/-! ## Late raw failure arbitration -/
+
+structure LateRawRun (α : Type) where
+  route : Except IO.Error Unit
+  client : Except IO.Error α
+  failures : Array IO.Error
+
+/-- Serve through the public `serveShared` route on a one-worker executor with no carrier threads
+started, so the caller's `withCarrierLoop` thread drives worker 0 and queued route items fire on
+that driver. The client runs on a separate executor and loop. -/
+def withLateRawRoute {α : Type} (connections : Nat)
+    (handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256))
+    (client : Nat → LeanIn.Task.EAsync IO.Error α) :
+    IO (LateRawRun α) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let clientExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let announce ← Announce.new
+  let failuresRef ← IO.mkRef (#[] : Array IO.Error)
+  LeanIn.Runtime.withCarrierLoop fun loop => do
+    let hooks ← LeanIn.Runtime.Hooks.new
+    let hc ← LeanIn.Runtime.HarnessClock.new
+    let clock := LeanIn.Runtime.HarnessClock.clockWithWake hc
+      (LeanIn.Runtime.sharedPush executor)
+    let controls ← TransportLeanin.Controls.withoutStop hooks clock
+    let poolConfig : Http.Session.Pool.Config TransportLeanin.Error :=
+      { maxIdlePerOrigin := 0, now := pure 0 }
+    let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
+    let clientTask ← IO.asTask (do
+        match ← Announce.wait announce with
+        | .error error => throw error
+        | .ok address => do
+            let port :=
+              match address with
+              | .v4 bound => bound.port.toNat
+              | .v6 bound => bound.port.toNat
+            LeanIn.Runtime.withCarrierLoop fun clientLoop => do
+              let result : Except IO.Error α ← try
+                  LeanIn.Runtime.runOn clientLoop clientExecutor (client port)
+                catch error => pure (.error error)
+              match result with
+              | .ok value => do
+                  clientExecutor.stop
+                  pure value
+              | .error error => do
+                  let retire : LeanIn.Task.EAsync IO.Error Unit := do
+                    for _ in List.range connections do
+                      let attempt : LeanIn.Task.EAsync IO.Error Unit := do
+                        let probe ← liftNet
+                          (LeanIn.Net.Tcp.connectAddr (LeanIn.Runtime.loopback port.toUInt16))
+                        LeanIn.Net.Tcp.close probe
+                      let _ : Except IO.Error Unit ← try
+                          attempt
+                          pure (.ok ())
+                        catch error => pure (.error error)
+                      pure ()
+                  try
+                    let _ ← LeanIn.Runtime.runOn clientLoop clientExecutor retire
+                    pure ()
+                  catch _ => pure ()
+                  clientExecutor.stop
+                  throw error)
+      _root_.Task.Priority.dedicated
+    let route : Except IO.Error Unit ← try
+        HttpServerLeanin.serveShared context (LeanIn.Runtime.loopback 0) (some connections)
+          (fun address _ => Announce.publish announce address) handler {}
+          (fun error => failuresRef.modify fun failures => failures.push error)
+      catch error => pure (.error error)
+    match route with
+    | .error error => Announce.fail announce error
+    | .ok () => pure ()
+    let clientOutcome : Except IO.Error α ← match ← IO.wait clientTask with
+      | .ok value => pure (.ok value)
+      | .error error => pure (.error error)
+    executor.stop
+    let failures ← failuresRef.get
+    pure { route := route, client := clientOutcome, failures := failures }
+
+def latePendingTarget : String := "/h1-loop/late/pending"
+def lateControlTarget : String := "/h1-loop/late/control"
+def lateDirectTarget : String := "/h1-loop/late/direct"
+def lateScheduledTarget : String := "/h1-loop/late/scheduled"
+
+def latePendingError : IO.Error :=
+  IO.userError "H1SharedLoop-pending-raw-failure"
+
+def lateDirectError : IO.Error :=
+  IO.userError "H1SharedLoop-late-direct-raw-failure"
+
+def lateScheduledError : IO.Error :=
+  IO.userError "H1SharedLoop-late-scheduled-raw-failure"
+
+def lateResponse : Http.Server.Response :=
+  { status := { code := 200 }, body := none }
+
+def lateControlBody : ByteArray := "H1SharedLoop-late-control-body".toUTF8
+def lateControlSource : BodySource := finiteSource lateControlBody
+
+def latePendingRequest : ByteArray := h1CloseRequest latePendingTarget
+def lateControlRequest : ByteArray := h1CloseRequest lateControlTarget
+def lateDirectRequest : ByteArray := h1CloseRequest lateDirectTarget
+def lateScheduledRequest : ByteArray := h1CloseRequest lateScheduledTarget
+
+def latePendingStep : LeanIn.Task.EAsync IO.Error Http.Server.Response :=
+  ⟨fun _ (ctx : LeanIn.Task.Ctx) => do
+    ctx.resume (LeanIn.Task.Item.ofAction (throw latePendingError))⟩
+
+def lateDirectStep : LeanIn.Task.EAsync IO.Error Http.Server.Response :=
+  ⟨fun k (ctx : LeanIn.Task.Ctx) => do
+    k (.ok lateResponse) ctx
+    throw lateDirectError⟩
+
+def lateScheduledStep : LeanIn.Task.EAsync IO.Error Http.Server.Response :=
+  ⟨fun k (ctx : LeanIn.Task.Ctx) => do
+    k (.ok lateResponse) ctx
+    ctx.resume (LeanIn.Task.Item.ofAction (throw lateScheduledError))⟩
+
+def latePendingClient (port : Nat) :
+    LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+  let failingWire ← withClient port fun client => do
+    let _ ← (LeanIn.Net.Tcp.send client latePendingRequest :
+      LeanIn.Task.EAsync IO.Error Unit)
+    readToEnd client
+  let controlWire ← withClient port fun client => do
+    let _ ← (LeanIn.Net.Tcp.send client lateControlRequest :
+      LeanIn.Task.EAsync IO.Error Unit)
+    readToEnd client
+  pure (failingWire, controlWire)
+
+def sendOnlyClient (request : ByteArray) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error Unit :=
+  withClient port fun client => do
+    let _ ← (LeanIn.Net.Tcp.send client request : LeanIn.Task.EAsync IO.Error Unit)
+    pure ()
+
+def runLateRawFailure : IO Bool := do
+  let expectedControlBody ← drainSource lateControlSource
+  let pendingHandler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+    fun _context request =>
+      if request.head.target == latePendingTarget then
+        latePendingStep
+      else if request.head.target == lateControlTarget then
+        pure { status := { code := 200 }, body := some lateControlSource }
+      else
+        pure { status := { code := 404 } }
+  let runPending ← withLateRawRoute 2 pendingHandler latePendingClient
+  let pendingRouteOk ← checkRouteOk
+    "late raw failure: a pending raw item throw is contained and the route returns .ok ()"
+    runPending.route
+  let pendingFailuresOk ← checkOneFailure
+    "late raw failure: onBodyFailure records the exact pending raw error once"
+    latePendingError runPending.failures
+  let (pendingClientOk, pendingFailingAbsent, pendingControlPresent, pendingControlOk) ←
+    match runPending.client with
+    | .error error => do
+        reportFailure
+          "late raw failure: the pending-failure connection and control request complete"
+          s!"the client failed: {error}"
+        pure (false, false, false, false)
+    | .ok (failingWire, controlWire) => do
+        let failingAbsent ← checkEqBytes
+          "late raw failure: the pending-failure connection reads zero response bytes"
+          ByteArray.empty failingWire
+        let controlPresent ← checkThat
+          "late raw failure: the same-run control carries response wire bytes"
+          "no response bytes arrived"
+          (controlWire.size > 0)
+        let controlOk ←
+          match parseWireResponse .get controlWire with
+          | .error detail => do
+              reportFailure "late raw failure: the same-run control parses to its 200" detail
+              pure false
+          | .ok parsed => do
+              let statusOk ← checkEq
+                "late raw failure: the control status is the handler result's 200"
+                200 parsed.statusCode
+              let bodyOk ← checkEqBytes
+                "late raw failure: the control body is the source's bytes"
+                expectedControlBody parsed.body
+              let lengthOk ← checkOneContentLengthValue "late raw failure: the control response"
+                expectedControlBody.size parsed.headers
+              let closeOk ← checkOneCloseField
+                "late raw failure: the control response carries exactly one Connection: close"
+                parsed.headers
+              pure (statusOk && bodyOk && lengthOk && closeOk)
+        pure (true, failingAbsent, controlPresent, controlOk)
+  let directHandler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+    fun _context _request => lateDirectStep
+  let runDirect ← withLateRawRoute 1 directHandler (fun port => sendOnlyClient lateDirectRequest port)
+  let directRouteOk ← checkThat
+    "late raw failure: a synchronous raw throw after settlement is the route's exact error"
+    (match runDirect.route with
+     | .ok () => "the route returned .ok ()"
+     | .error error => s!"the route returned {errorTag error}")
+    (match runDirect.route with
+     | .error error => sameError lateDirectError error
+     | .ok () => false)
+  let directFailuresOk ← checkNoFailures
+    "late raw failure: the synchronous late raw throw reaches no onBodyFailure" runDirect.failures
+  let scheduledHandler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+    fun _context _request => lateScheduledStep
+  let runScheduled ← withLateRawRoute 1 scheduledHandler
+    (fun port => sendOnlyClient lateScheduledRequest port)
+  let scheduledRouteOk ← checkThat
+    "late raw failure: a scheduled wrapped-item raw throw after settlement is the route's exact error"
+    (match runScheduled.route with
+     | .ok () => "the route returned .ok ()"
+     | .error error => s!"the route returned {errorTag error}")
+    (match runScheduled.route with
+     | .error error => sameError lateScheduledError error
+     | .ok () => false)
+  let scheduledFailuresOk ← checkNoFailures
+    "late raw failure: the scheduled late raw throw reaches no onBodyFailure"
+    runScheduled.failures
+  pure (pendingRouteOk && pendingFailuresOk && pendingClientOk && pendingFailingAbsent &&
+    pendingControlPresent && pendingControlOk && directRouteOk && directFailuresOk &&
+    scheduledRouteOk && scheduledFailuresOk)
+
 /-! ## Entry -/
 
 def runSafe (label : String) (action : IO Bool) : IO Bool := do
@@ -1237,6 +1454,7 @@ def main : IO UInt32 := do
   ok := (← runSafe "containment" runContainment) && ok
   ok := (← runSafe "lane" runLane) && ok
   ok := (← runSafe "final response" runFinalResponse) && ok
+  ok := (← runSafe "late raw failure" runLateRawFailure) && ok
   LeanIn.Runtime.Io.stop
   if ok then do
     IO.println "H1 shared loop contract: all assertions passed"

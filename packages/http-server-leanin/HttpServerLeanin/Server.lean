@@ -259,10 +259,11 @@ private inductive HeadRead where
 a manual `Io.recvRaw` callback. Bytes after the head are returned for the body reader.
 `.endOfConnection` is a clean end of the connection between requests; a head over the configured
 bounds is reported as `.limit`; every other malformed head is a loud failure. Receive errors are
-mapped to the connection-operation texts, and the callback wraps its work so a raw throw reaches
-`done` as an error. -/
+mapped to the connection-operation texts, and a raw throw in the callback goes to `rawFailure`
+rather than becoming a typed head error. -/
 private partial def readHeadIO (conn : LeanIn.Runtime.Conn) (requestLimits : RequestLimits)
-    (input : ByteArray) (done : Except IO.Error HeadRead → IO Unit) : IO Unit := do
+    (input : ByteArray) (done : Except IO.Error HeadRead → IO Unit)
+    (rawFailure : IO.Error → IO Unit) : IO Unit := do
   match Http.H1.parseRequestHead requestLimits.wire input with
   | .ok (head, rest) => done (.ok (.ok head rest))
   | .error error =>
@@ -281,9 +282,9 @@ private partial def readHeadIO (conn : LeanIn.Runtime.Conn) (requestLimits : Req
                     done (.error (.userError
                       "the peer closed before a complete request head arrived"))
               | .ok (some bytes) =>
-                  readHeadIO conn requestLimits (input ++ bytes) done
+                  readHeadIO conn requestLimits (input ++ bytes) done rawFailure
             catch error =>
-              done (.error error))
+              rawFailure error)
       | _ => done (.error (.userError s!"malformed request head: {reprStr error}"))
 
 /-! ## Route-level request framing
@@ -426,19 +427,20 @@ private inductive BufferedBody where
 framing is incomplete through a manual `Io.recvRaw` callback and accumulating the decoded pieces.
 Every decoded piece is checked against the configured body cap before it is retained; the bytes
 beyond the completed body are returned, and a trailer section over the field cap is reported as
-`.trailerLimit`. Receive errors are mapped to the connection-operation texts, and the callback
-wraps its work so a raw throw reaches `done` as an error. -/
+`.trailerLimit`. Receive errors are mapped to the connection-operation texts, and a raw throw in
+the callback goes to `rawFailure` rather than becoming a typed body error. -/
 private partial def readBodyPiecesIO (conn : LeanIn.Runtime.Conn)
     (requestLimits : RequestLimits) (state : Http.Wire.RequestBody.State)
     (input : ByteArray) (pieces : Array ByteArray) (received : Nat)
-    (done : Except IO.Error BufferedBody → IO Unit) : IO Unit := do
+    (done : Except IO.Error BufferedBody → IO Unit)
+    (rawFailure : IO.Error → IO Unit) : IO Unit := do
   match Http.Wire.RequestBody.step requestLimits.wire state input with
   | .data bytes next =>
       match checkBodyLimit? requestLimits received bytes with
       | some error => done (.error error)
       | none =>
           readBodyPiecesIO conn requestLimits next ByteArray.empty
-            (pieces.push bytes) (received + bytes.size) done
+            (pieces.push bytes) (received + bytes.size) done rawFailure
   | .completed bytes _trailers rest =>
       match checkBodyLimit? requestLimits received bytes with
       | some error => done (.error error)
@@ -463,9 +465,9 @@ private partial def readBodyPiecesIO (conn : LeanIn.Runtime.Conn)
                   done (.error (.userError
                     "the request body decoder did not complete at end of input"))
           | .ok (some bytes) =>
-              readBodyPiecesIO conn requestLimits next bytes pieces received done
+              readBodyPiecesIO conn requestLimits next bytes pieces received done rawFailure
         catch error =>
-          done (.error error))
+          rawFailure error)
   | .error (.tooManyHeaderFields _) => done (.ok .trailerLimit)
   | .error error =>
       done (.error (.userError s!"request body framing refused: {reprStr error}"))
@@ -840,64 +842,81 @@ private def chooseFraming (headOnly forbidsContentLength : Bool) (declared : Opt
 
 /-! ## Connection handling -/
 
-/-- The per-connection runtime state of the shared route: one cancellation token, the first
-raw-failure claim, the current request's completion cell, and the handler context routed through
-the shared push with the raw-throw wrapper. -/
+/-- The per-connection runtime state of the shared route: the connection's cancellation token and
+the shared push every per-request handler context routes through. -/
 private structure ConnectionState where
   /-- The connection's cancellation token. -/
   cancel : LeanIn.Task.Cancel
-  /-- Whether a raw item throw has already been claimed for this connection. -/
-  rawClaim : IO.Ref Bool
-  /-- The cell of the request currently exchanging, if any. -/
-  currentCell : IO.Ref (Option (LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome)))
-  /-- The handler context routed through the shared push with the raw-throw wrapper. -/
-  ctx : LeanIn.Task.Ctx
+  /-- The shared push the per-request handler context routes through. -/
+  push : LeanIn.Task.Item → BaseIO Unit
 
-/-- Build the per-connection runtime state once: one cancellation token, the first-raw-failure
-claim, the current request cell, and a task context whose routes wrap each pushed item so a raw
-`IO.Error` claims once, sets the cancellation token and resolves the current request cell with the
-error; a later raw throw rethrows to the carrier. -/
+/-- Build the per-connection runtime state once: one cancellation token and the shared push. -/
 private def newConnectionState (push : LeanIn.Task.Item → BaseIO Unit) : IO ConnectionState := do
   let cancel ← LeanIn.Task.Cancel.new
-  let rawClaim ← IO.mkRef false
-  let currentCell ← IO.mkRef
-    (none : Option (LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome)))
+  pure { cancel := cancel, push := push }
+
+/-- One request's settlement slot: its completion cell and whether the exchange is still pending.
+The pending flag is the single-terminal arbitration between a typed result and a raw failure. -/
+private structure ExchangeSlot where
+  /-- The request's completion cell. -/
+  cell : LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome)
+  /-- Whether the exchange has not yet been settled. -/
+  pending : IO.Ref Bool
+
+/-- Settle one request slot with a normal outcome: atomically claim pending; a result arriving
+after the exchange was already settled is dropped, as the awaited-operation guard drops it after
+a failure. -/
+private def settleExchange (slot : ExchangeSlot)
+    (outcome : Except IO.Error ExchangeOutcome) : IO Unit := do
+  let wasPending ← slot.pending.modifyGet fun pending => (pending, false)
+  if wasPending then
+    LeanIn.Runtime.RawCell.resolve slot.cell outcome
+  else
+    pure ()
+
+/-- Settle one request slot from a raw throw: atomically claim pending; while pending, set the
+connection's cancellation token and resolve the request cell with the error (contained to the
+connection); after settlement, do not resolve any cell, do not set cancel, and rethrow the error
+unchanged. -/
+private def failExchange (slot : ExchangeSlot) (state : ConnectionState)
+    (error : IO.Error) : IO Unit := do
+  let wasPending ← slot.pending.modifyGet fun pending => (pending, false)
+  if wasPending then
+    LeanIn.Task.Cancel.set state.cancel
+    LeanIn.Runtime.RawCell.resolve slot.cell (.error error)
+  else
+    throw error
+
+/-- Build the per-request handler context: the connection's cancellation token and shared push
+with every pushed item wrapped so a raw throw arbitrates on this request's slot. -/
+private def exchangeCtx (state : ConnectionState) (slot : ExchangeSlot) : LeanIn.Task.Ctx :=
   let wrapItem (it : LeanIn.Task.Item) : LeanIn.Task.Item :=
     { it with act := fun i => do
         try
           it.act i
         catch error =>
-          let first ← rawClaim.modifyGet fun claimed => (!claimed, true)
-          if first then
-            LeanIn.Task.Cancel.set cancel
-            match ← currentCell.get with
-            | some cell => LeanIn.Runtime.RawCell.resolve cell (.error error)
-            | none => throw error
-          else
-            throw error }
-  let route (it : LeanIn.Task.Item) : BaseIO Unit := push (wrapItem it)
-  let unbound := LeanIn.Task.Ctx.unbound cancel push
-  let ctx : LeanIn.Task.Ctx :=
-    { unbound with
-      resume := route
-      routeAt := fun _ it => route it
-      resumeShared := route }
-  pure { cancel := cancel, rawClaim := rawClaim, currentCell := currentCell, ctx := ctx }
+          failExchange slot state error }
+  let route (it : LeanIn.Task.Item) : BaseIO Unit := state.push (wrapItem it)
+  let unbound := LeanIn.Task.Ctx.unbound state.cancel state.push
+  { unbound with
+    resume := route
+    routeAt := fun _ it => route it
+    resumeShared := route }
 
-/-- Resolve one request cell from a prepared-response result. -/
-private def exchangeRespond (cell : LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome))
+/-- Settle one request slot from a prepared-response result. -/
+private def exchangeRespond (slot : ExchangeSlot)
     (result : Except IO.Error PreparedResponse) : IO Unit := do
   match result with
-  | .error error => LeanIn.Runtime.RawCell.resolve cell (.error error)
-  | .ok prepared => LeanIn.Runtime.RawCell.resolve cell (.ok (.respond prepared))
+  | .error error => settleExchange slot (.error error)
+  | .ok prepared => settleExchange slot (.ok (.respond prepared))
 
-/-- Invoke the caller's buffered handler on the current worker lane and resolve the request cell
-from its outcome: a handler failure resolves the cell error; a response prepares through
-`prepareResponseBuffered` and resolves the cell with the prepared response and the request's rest
-bytes. Raw throws around the step and its completion resolve the cell error. -/
+/-- Invoke the caller's buffered handler on the current worker lane and settle the request slot
+from its outcome: a handler failure or response preparation error settles the cell error; a
+response settles the cell with the prepared response and the request's rest bytes. Raw throws in
+the step and in its completion arbitrate on the request's slot through `failExchange`. -/
 private def invokeBufferedHandler {cap : Nat} (context : ServerContext cap)
     (handler : SharedHandler (ServerContext cap)) (state : ConnectionState)
-    (cell : LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome))
+    (slot : ExchangeSlot)
     (head : Http.H1.RequestHead) (reader : Http.BodyReader) (rest : ByteArray)
     (requestScan : RequestHeadScan) : IO Unit := do
   let request : Http.Server.Request := { head := head, body := reader }
@@ -906,99 +925,102 @@ private def invokeBufferedHandler {cap : Nat} (context : ServerContext cap)
     computation.step (fun outcome _ctx => do
       try
         match outcome with
-        | .error error => LeanIn.Runtime.RawCell.resolve cell (.error error)
+        | .error error => settleExchange slot (.error error)
         | .ok response =>
             match ← prepareResponseBuffered head.method (some requestScan) response with
-            | .error error => LeanIn.Runtime.RawCell.resolve cell (.error error)
+            | .error error => settleExchange slot (.error error)
             | .ok prepared =>
-                LeanIn.Runtime.RawCell.resolve cell
-                  (.ok (.respond { prepared with rest := rest }))
+                settleExchange slot (.ok (.respond { prepared with rest := rest }))
       catch error =>
-        LeanIn.Runtime.RawCell.resolve cell (.error error)) state.ctx
+        failExchange slot state error) (exchangeCtx state slot)
   catch error =>
-    LeanIn.Runtime.RawCell.resolve cell (.error error)
+    failExchange slot state error
 
-/-- Handle one head read result: end of connection resolves `.finished`; a limit, framing
+/-- Handle one head read result: end of connection settles `.finished`; a limit, framing
 refusal, over-cap fixed body or trailer limit prepares the route's refusal without invoking the
-handler; a request head reaches the bodyless or body-bearing handler path. -/
+handler; a request head reaches the bodyless or body-bearing handler path. Typed outcomes settle
+the slot through `settleExchange`; raw throws use `failExchange`. -/
 private def handleHeadResult {cap : Nat} (conn : LeanIn.Runtime.Conn)
     (context : ServerContext cap) (handler : SharedHandler (ServerContext cap))
     (requestLimits : RequestLimits) (state : ConnectionState)
-    (cell : LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome))
+    (slot : ExchangeSlot)
     (headResult : Except IO.Error HeadRead) : IO Unit := do
   match headResult with
-  | .error error => LeanIn.Runtime.RawCell.resolve cell (.error error)
-  | .ok .endOfConnection => LeanIn.Runtime.RawCell.resolve cell (.ok .finished)
+  | .error error => settleExchange slot (.error error)
+  | .ok .endOfConnection => settleExchange slot (.ok .finished)
   | .ok .limit =>
       let prepared ← prepareResponseBuffered .get none headLimitRefusal
-      exchangeRespond cell prepared
+      exchangeRespond slot prepared
   | .ok (HeadRead.ok head afterHead) =>
       let requestScan := requestHeadScan head
       match requestScan.refusal? with
       | some status =>
           let prepared ← prepareResponseBuffered head.method none
             (refusalResponse head status)
-          exchangeRespond cell prepared
+          exchangeRespond slot prepared
       | none =>
           if requestScan.fixedBodyOverLimit requestLimits then
             let prepared ← prepareResponseBuffered head.method none
               (refusalResponse head { code := 413 })
-            exchangeRespond cell prepared
+            exchangeRespond slot prepared
           else if requestScan.bodyless then
-            invokeBufferedHandler context handler state cell head emptyBodyReader afterHead
+            invokeBufferedHandler context handler state slot head emptyBodyReader afterHead
               requestScan
           else
             match requestScan.decoder? with
             | .error error =>
-                LeanIn.Runtime.RawCell.resolve cell
+                settleExchange slot
                   (.error (.userError s!"request body framing refused: {reprStr error}"))
             | .ok decoder =>
                 readBodyPiecesIO conn requestLimits decoder afterHead #[] 0
                   (fun bodyResult => do
                     try
                       match bodyResult with
-                      | .error error => LeanIn.Runtime.RawCell.resolve cell (.error error)
+                      | .error error => settleExchange slot (.error error)
                       | .ok .trailerLimit =>
                           let prepared ← prepareResponseBuffered head.method none
                             (refusalResponse head { code := 431 })
-                          exchangeRespond cell prepared
+                          exchangeRespond slot prepared
                       | .ok (.ok body rest) =>
                           let reader ← readerOverIO body
-                          invokeBufferedHandler context handler state cell head reader rest
+                          invokeBufferedHandler context handler state slot head reader rest
                             requestScan
                     catch error =>
-                      LeanIn.Runtime.RawCell.resolve cell (.error error))
+                      failExchange slot state error)
+                  (fun error => failExchange slot state error)
 
-/-- Start one request exchange into `cell`: record the cell as current and read the head from
-`pending` through the raw callback helper. All synchronous and callback work resolves the cell
-rather than throwing out of the exchange. -/
+/-- Start one request exchange into `cell`: create the per-request pending slot, read the head
+from `pending`, and route all typed outcomes through `settleExchange` and raw throws through
+`failExchange`. -/
 private def startExchange {cap : Nat} (conn : LeanIn.Runtime.Conn)
     (context : ServerContext cap) (handler : SharedHandler (ServerContext cap))
     (requestLimits : RequestLimits) (state : ConnectionState)
     (cell : LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome))
     (pending : ByteArray) : IO Unit := do
-  state.currentCell.set (some cell)
+  let pendingRef ← IO.mkRef true
+  let slot : ExchangeSlot := { cell := cell, pending := pendingRef }
   try
-    readHeadIO conn requestLimits pending (fun headResult => do
-      try
-        handleHeadResult conn context handler requestLimits state cell headResult
-      catch error =>
-        LeanIn.Runtime.RawCell.resolve cell (.error error))
+    readHeadIO conn requestLimits pending
+      (fun headResult => do
+        try
+          handleHeadResult conn context handler requestLimits state slot headResult
+        catch error =>
+          failExchange slot state error)
+      (fun error => failExchange slot state error)
   catch error =>
-    LeanIn.Runtime.RawCell.resolve cell (.error error)
+    failExchange slot state error
 
 /-- Serve one accepted connection on the caller-owned route: read one request, invoke the
 handler, write the response after draining its body, and reuse the connection for the next
 request when the route's policy leaves it reusable. The buffered body read returns the bytes
 beyond the completed body, which are the next request's head. The loop is a compiled machine: the
 connection is the constant step parameter, `pending` is the threaded loop state, each request runs
-through one raw completion cell and its exchange callbacks, and the response is written as one raw
-send leaf before a reusable exchange rebinds `pending` and recurses. -/
+through one raw completion cell and its own pending exchange slot, and the response is written as
+one raw send leaf before a reusable exchange rebinds `pending` and recurses. -/
 private async def handleConnectionBuffered (conn : LeanIn.Runtime.Conn) (cap : Nat)
-    (context : ServerContext cap) (hooks : LeanIn.Runtime.Hooks)
+    (context : ServerContext cap)
     (handler : SharedHandler (ServerContext cap)) (requestLimits : RequestLimits)
-    (push : LeanIn.Task.Item → BaseIO Unit) (state : ConnectionState)
-    (pending : ByteArray) : Unit := do
+    (state : ConnectionState) (pending : ByteArray) : Unit := do
   let cell : LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome) :=
     await (LeanIn.Runtime.RawCell.new)
   startExchange conn context handler requestLimits state cell pending
@@ -1836,15 +1858,15 @@ reporting it once to `onBodyFailure` through `liftIOCell`, and lets a failure ra
 callback itself propagate to the enclosing fail channel. -/
 private async def serveSharedConnectionMachine
     (client : LeanIn.Runtime.Conn) (cap : Nat) (context : ServerContext cap)
-    (hooks : LeanIn.Runtime.Hooks) (handler : SharedHandler (ServerContext cap))
+    (handler : SharedHandler (ServerContext cap))
     (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
     (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do
   let state : ConnectionState :=
     await (liftIOCell.run () ConnectionState (newConnectionState push))
   try
     let _completed : Unit :=
-      await (handleConnectionBuffered.run client cap context hooks handler requestLimits
-        push state ByteArray.empty)
+      await (handleConnectionBuffered.run client cap context handler requestLimits
+        state ByteArray.empty)
     return ()
   catch error =>
     -- The connection already holds its refusal (or got nothing) and `Conn.serveBody`
@@ -1890,15 +1912,18 @@ behavior, and it differs from upstream `Runtime.serveShared`, which stops accept
 admitted-body failure and reports it as the call's error. Upstream's fail-stop is available only
 by not using this adapter route.
 Mapping note: the per-connection body is the compiled `serveSharedConnectionMachine`, which sets
-up the per-connection runtime state once, runs the compiled `handleConnectionBuffered` loop
-machine as a machine call through a `try`/`catch`, and reports a contained connection failure to
-`onBodyFailure`; `Shared.ofEAsync` remains because it is the required public `Shared` constructor.
-Each request runs through one raw completion cell whose plain IO head/body callbacks use manual
-`Io.recvRaw` leaves, the handler is stepped directly on the per-connection task context, the
-response is prepared in plain IO and written with one `Io.sendAllRaw` leaf, and the loop's
-`recurse` rebinds the pending bytes for a reusable connection. A handler failure still reaches
-`onBodyFailure` and is contained to that connection, and a failure raised by the callback itself
-propagates as the route's error. -/
+up the per-connection cancellation and push state once, runs the compiled
+`handleConnectionBuffered` loop machine as a machine call through a `try`/`catch`, and reports a
+contained connection failure to `onBodyFailure`; `Shared.ofEAsync` remains because it is the
+required public `Shared` constructor. Each request runs through one raw completion cell and one
+per-request pending exchange slot whose plain IO head/body callbacks use manual `Io.recvRaw`
+leaves, the handler is stepped directly on a fresh per-request task context routed through the
+shared push with a slot-bound raw-throw wrapper, the response is prepared in plain IO and written
+with one `Io.sendAllRaw` leaf, and the loop's `recurse` rebinds the pending bytes for a reusable
+connection. A first raw throw while the exchange is pending settles that request's cell error and
+is contained to the connection; a raw throw after settlement rethrows unchanged as the route's
+error. A handler failure still reaches `onBodyFailure` and is contained to that connection, and a
+failure raised by the callback itself propagates as the route's error. -/
 def serveShared {cap : Nat} (context : ServerContext cap)
     (address : Std.Net.SocketAddress) (count? : Option Nat := none)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
@@ -1911,7 +1936,7 @@ def serveShared {cap : Nat} (context : ServerContext cap)
   let push := LeanIn.Runtime.sharedPush context.executor
   let body : LeanIn.Runtime.Conn → LeanIn.Runtime.Shared (Except IO.Error Unit) :=
     fun client => LeanIn.Runtime.Shared.ofEAsync
-      (serveSharedConnectionMachine client cap context hooks handler requestLimits
+      (serveSharedConnectionMachine client cap context handler requestLimits
         onBodyFailure push)
   LeanIn.Runtime.serveShared context.loop context.executor hooks address count? announce body
 
