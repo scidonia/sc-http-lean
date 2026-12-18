@@ -47,10 +47,12 @@ pins move `v0.18.0` (`1fabec3`) to `v0.20.0` (`b9ec88b`).
   select idiom in the websocket socket view (#113), W8 the machine-form cancelable receive over
   PinnedConn (#112), and W4 the drain adoption (#89).
 - The LaneHandoff adoption (W13, issue #121): leanin v0.21.0 ships `LeanIn.Runtime.LaneHandoff`
-  (SPSC #214, MPSC + control ring #215, wake adapters). It replaces the hand-rolled
+  (SPSC #214, MPSC + control ring #215, wake adapters). W13 evaluates the hand-rolled
   `Std.Mutex`/`Std.Condvar` `CommandMailbox` in the outbound seam and the `Channel`-based
-  `Dispatch.Mailbox` pool with MPSC and the wake adapters, keeping the observable offer/withheld/
+  `Dispatch.Mailbox` pool against MPSC and the wake adapters, keeping the observable offer/withheld/
   shutdown/counts semantics. It depends on W11 because it shares `Outbound.lean` and `check/`.
+  Accepted partial disposition: Dispatch adopted; outbound measured and reverted (see W13
+  disposition below).
   The handoff campaign's fixed-worker rows do not show MPSC beating the native-core Channel in
   leanin's driver, so the item decides the `Dispatch.Mailbox` swap on a paired measurement and
   treats the hand-rolled `CommandMailbox` as the primary candidate.
@@ -1151,6 +1153,14 @@ accurate notes and their blockers: H2 `readerLoop` + `serveConnection` (awaitabl
   full-cycle, allocation counts, recorded in docs/PERFORMANCE.md.
 - **W13 — LaneHandoff adoption (Standard).** #121: SPSC/MPSC crossings for the dispatch and
   outbound mailboxes, gated on the leanin v0.22.1 tag and #229.
+
+**W13 disposition (accepted partial, 2026-12-18):** the Dispatch mailbox pool adopted
+`LeanIn.Runtime.LaneHandoff.Mpsc` + `SharedWake` (opaque `Mailbox` wrapper;
+`MailboxLaneHandoffContract`); the outbound `CommandMailbox` `Mpsc` + owner-wake adoption was
+implemented, pinned, and measured, then rejected on the paired bench (dispatcher baseline -4.98%,
+worker0-contention -9.30%, lower in 6/6 rows; reverted to the base hand-rolled bytes at
+`599814a`) and re-measured after revert (baseline +2.14%, contention +2.28%, restored). Not both
+crossings adopted; `#121` stays open for an outbound crossing with a different wake design.
 - **W14 — Long-lived event-loop machine (Standard).** #124/#123: one compiled PinnedConn-carried
   machine per connection recursing over events (one route.run per connection), fixing the
   h2-serve-4 machine-line regression; records the 2x2 factorial attribution and paired measurement.
