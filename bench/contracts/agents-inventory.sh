@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016
 # Contract: AGENTS.md's check inventory lists the benchmark surface's advisory
 # checks without removing any existing entry.
 #
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the ten benchmark contract commands (including the h1
-# decomposition shape command) appears exactly once;
-# the advisory (non-gating) statement and the PERFORMANCE.md pointer are
-# present; the inventory's existing anchors (the Checks heading, the
-# Dependencies heading, and the last pre-existing check command) are intact;
-# and the appended block carries no process vocabulary.
+# Outcome: each of the eleven benchmark contract commands (including the h1
+# decomposition shape command and the WebSocket shape command) appears
+# exactly once; the advisory (non-gating) statement and the PERFORMANCE.md
+# pointer are present; the advisory block carries the WebSocket shape entry
+# and the serving-modes ws-serve coverage statement; the inventory's existing
+# anchors (the Checks heading, the Dependencies heading, and the last
+# pre-existing check command) are intact; and the appended block carries no
+# process vocabulary.
 # Run from the repository root; an optional first argument names an alternative
 # document.
 set -u
@@ -33,7 +36,8 @@ for cmd in \
   bench/contracts/dispatcher-shape.sh \
   bench/contracts/performance-doc-shape.sh \
   bench/contracts/paired-h2-serve-4-shape.sh \
-  bench/contracts/h1-decomp-shape.sh; do
+  bench/contracts/h1-decomp-shape.sh \
+  bench/contracts/websocket-shape.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times, expected exactly 1\n' "$cmd" "$n" >&2
@@ -53,8 +57,33 @@ if [ "${h1_block_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: h1-decomp-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${h1_block_command_count:-0}" >&2
   fail=1
 fi
+# shellcheck disable=SC2016
+ws_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh' || true)"
+if [ "${ws_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: websocket-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${ws_block_command_count:-0}" >&2
+  fail=1
+fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all ten bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all eleven bench contract commands listed exactly once\n'
+fi
+
+require_block_fact() {
+  if ! printf '%s\n' "$block" | grep -qF -- "$2"; then
+    printf 'FAIL ws-advisory: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_block_fact ws-bullet '- WebSocket shape: asserts the WebSocket bench driver builds and runs'
+require_block_fact ws-ws-serve '`bench-serving --mode ws-serve`'
+require_block_fact ws-ceiling-peer '`bench/scripts/ws-ceiling-peer.c`'
+require_block_fact ws-meta '`wsbench-meta`'
+require_block_fact ws-validation '`wsbench validation <arm>=ok`'
+require_block_fact ws-shape-only 'while asserting output shape only and never'
+require_block_fact ws-executable '`bench-websocket`'
+require_block_fact ws-driver '`bench/scripts/run-websocket-bench.sh`'
+require_block_fact ws-serve-coverage 'the `ws-serve` upgrade mode is covered by the WebSocket shape contract'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS ws-advisory: WebSocket advisory bullet and serving-modes coverage present\n'
 fi
 
 require_fact() {

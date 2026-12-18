@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016
 # Contract: the performance document carries the recorded baseline with its
 # construction, fairness rule, cadence, and reproduction commands.
 #
@@ -96,7 +97,7 @@ require_fact carrier-values-never 'their values are never'
 require_fact carrier-cadence-serving 'cadence=after-route-return-before-executor-stop'
 require_fact carrier-cadence-dispatcher 'cadence=after-pass-before-executor-stop'
 require_fact carrier-dispatcher-warmup 'including the discard warmup baseline pass 0'
-require_fact carrier-dispatcher-adjacency "immediately before its \`dispatcher <arm> <pass>\` summary line"
+require_fact carrier-dispatcher-adjacency 'immediately before its `dispatcher <arm> <pass>` summary line'
 require_fact carrier-matrix-adjacency "immediately after that arm's \`matrix\` row"
 require_fact carrier-anchors-warmup-none 'anchors and warmup rounds emit none'
 if [ "$fail" -eq 0 ]; then
@@ -438,6 +439,154 @@ require_three_arm_repro_fact three-arm-tree-flip '$TREE_FLIP'
 require_three_arm_repro_fact three-arm-tree-fix '$TREE_FIX'
 if [ "$fail" -eq 0 ]; then
   printf 'PASS reproducing-w14: three-arm invocation facts present\n'
+fi
+
+# --- WebSocket workstation document facts ---
+require_heading ws-section '## Recorded workstation development-loop WebSocket echo and throughput'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS headings-ws: WebSocket section heading present\n'
+fi
+
+require_ws_doc_fact() {
+  if ! grep -qF -- "$2" "$doc"; then
+    printf 'FAIL ws-doc-facts: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_ws_doc_fact ws-intro 'a recorded workstation development-loop WebSocket echo and throughput run is'
+require_ws_doc_fact ws-intro-heading 'recorded under **Recorded workstation development-loop WebSocket echo and throughput**, and a'
+require_ws_doc_fact ws-construction-bullet '**WebSocket echo and throughput rows (msgs/s and p50/p99 latency).**'
+require_ws_doc_fact ws-bullet-peer '`bench-serving --mode ws-serve` over `HttpServerLeanin.serveUpgrade`'
+require_ws_doc_fact ws-bullet-validate 'handshake validated by `validateServerRequest` and echo continuation over `UpgradeChannel`).'
+require_ws_doc_fact ws-bullet-client '(`sendBinary`/`receive?`) on `TransportLeanin.Config.clientKind` pinned and ordinary, the socket'
+require_ws_doc_fact ws-bullet-socket 'arms through `WebSocketLeanin.Socket.connect` + `Socket.write` + `Socket.stream` +'
+require_ws_doc_fact ws-bullet-bufreader '`LeanIn.Net.BufReader` pinned, the upgrade arms as fresh-connection'
+require_ws_doc_fact ws-bullet-ceiling '`bench/scripts/ws-ceiling-peer.c`, a raw TCP `127.0.0.1` octet echo peer using the same'
+require_ws_doc_fact ws-bullet-no-upgrade 'masked-frame encode/write/read/decode loop per size, with no HTTP upgrade and no `serveUpgrade`'
+require_ws_doc_fact ws-bullet-sizes 'route. Sizes are `16`, `64`, `256`, `512`, and `65536` bytes across 22 declared arms; each round'
+require_ws_doc_fact ws-bullet-order 'runs all 22 arms in declared order. Echo, socket, and ceiling arms open one fresh connection per'
+require_ws_doc_fact ws-bullet-warmup '(arm, round), discard 20 warmup echoes, then run 500 sequential one-in-flight echoes validating'
+require_ws_doc_fact ws-bullet-load 'each echoed payload byte-for-byte. Host load is the first field of `/proc/loadavg`, read before'
+require_ws_doc_fact ws-bullet-percentiles "and after every pass. p50 and p99 are nearest-rank percentiles over the pass's samples, and"
+require_ws_doc_fact ws-bullet-rate '`msgs_s` is messages divided by elapsed time; no CPU pinning is used. These are workstation'
+require_ws_doc_fact ws-bullet-caveat 'development-loop baselines whose values are never asserted in contracts.'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS ws-doc-facts: WebSocket construction bullet and intro mention present\n'
+fi
+
+reference_section="$(awk '/^## Reference instance$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+require_ws_reference_fact() {
+  if ! printf '%s\n' "$reference_section" | grep -qF -- "$2"; then
+    printf 'FAIL ws-reference-cadence: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_ws_reference_fact ws-reference-cadence-route 'the serveUpgrade WebSocket upgrade route/handover or `UpgradeChannel`, the WebSocket frame'
+require_ws_reference_fact ws-reference-cadence-codec 'codec/handshake, the `WebSocketLeanin` client or `Socket` view, or the `TransportLeanin` client'
+require_ws_reference_fact ws-reference-cadence-transport 'path/`openStream`/`takeover?` for WebSocket rows; or'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS ws-reference-cadence: WebSocket row cadence trigger present\n'
+fi
+
+ws_section="$(awk '/^## Recorded workstation development-loop WebSocket echo and throughput$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+require_ws_fact() {
+  if ! printf '%s\n' "$ws_section" | grep -qF -- "$2"; then
+    printf 'FAIL ws-facts: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_ws_fact ws-caveat 'This is a workstation development-loop run, carrying the caveat: these are workstation'
+require_ws_fact ws-caveat-baselines 'development-loop baselines; canonical figures come from the leased reference instance. The'
+require_ws_fact ws-unchanged 'canonical reference-instance rows and the historical sections above are unchanged; no cross-run'
+require_ws_fact ws-construction 'Construction: recorded by `bench-websocket` run'
+require_ws_fact ws-construction-peer 'against a `bench-serving --mode ws-serve` peer and the `ws-ceiling-peer` raw TCP octet echo peer on'
+require_ws_fact ws-construction-exit 'driven by `bench/scripts/run-websocket-bench.sh`, which exited 0.'
+require_ws_fact ws-construction-load '`/proc/loadavg`, first field) observed between'
+require_ws_fact ws-command 'nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --out bench/results/websocket'
+require_ws_fact ws-serve-peer 'The `ws-serve` peer serves over `HttpServerLeanin.serveUpgrade` on 1 pinned carrier with an'
+require_ws_fact ws-handshake 'RFC 6455 handshake validated by `validateServerRequest` and an echo continuation over'
+require_ws_fact ws-upgrade-channel '`UpgradeChannel`. `bench-websocket` drives the message arms through `WebSocketLeanin.connect`'
+require_ws_fact ws-message-client '(`sendBinary`/`receive?`) on `TransportLeanin.Config.clientKind` pinned and ordinary, the socket'
+require_ws_fact ws-socket-view 'arms through `WebSocketLeanin.Socket.connect` + `Socket.write` + `Socket.stream` +'
+require_ws_fact ws-bufreader '`LeanIn.Net.BufReader` pinned, the upgrade arms as fresh-connection'
+require_ws_fact ws-upgrade-latency 'connect-to-validated-handshake latency (1 discard warmup connection then 100 measured fresh'
+require_ws_fact ws-ceiling-control '`bench/scripts/ws-ceiling-peer.c`, a raw TCP `127.0.0.1` octet echo peer using the same'
+require_ws_fact ws-no-upgrade 'masked-frame encode/write/read/decode loop per size with no HTTP upgrade and no `serveUpgrade`'
+require_ws_fact ws-sizes 'route. Sizes are `16`, `64`, `256`, `512`, and `65536` bytes across 22 declared arms; each of the'
+require_ws_fact ws-rounds 'three rounds runs all 22 arms in declared order. Bounds and payload validation match the'
+require_ws_fact ws-fresh-connection 'Construction bullet: echo, socket, and ceiling arms open one fresh connection per (arm, round),'
+require_ws_fact ws-warmup 'discard 20 warmup echoes, then run 500 sequential one-in-flight echoes validating each echoed'
+require_ws_fact ws-load 'payload byte-for-byte. Host load is the first field of `/proc/loadavg`, read before and after'
+require_ws_fact ws-percentiles 'every pass; p50 and p99 are nearest-rank percentiles, and `msgs_s` is messages divided by elapsed'
+require_ws_fact ws-no-pinning 'time. No CPU pinning is used, and these workstation development-loop baseline values are never'
+require_ws_fact ws-values-never 'asserted in contracts.'
+require_ws_fact ws-median-raw-note 'Median across the three rounds (the middle value sorted) with min–max; rounds are shown raw below'
+require_ws_fact ws-never-averaged 'and never averaged.'
+require_ws_fact ws-label-upgrade 'Upgrade latency:'
+require_ws_fact ws-label-echo 'Echo message arms:'
+require_ws_fact ws-label-socket 'Socket view arms:'
+require_ws_fact ws-label-ceiling 'Ceiling control arms:'
+require_ws_fact ws-table-upgrade-header '| Arm | Median p50 (min–max) | Median p99 (min–max) |'
+require_ws_fact ws-table-median-header '| Arm | Median msgs/s (min–max) | Median p50 (min–max) | Median p99 (min–max) |'
+require_ws_fact ws-table-ceiling-header '| Size | `pinned` share | `ordinary` share | `socket` share | Ceiling median msgs/s |'
+require_ws_fact ws-table-raw-upgrade-header '| Round | Arm | Upgrades | p50 | p99 | Load before | Load after |'
+require_ws_fact ws-table-raw-echo-header '| Round | Arm | Kind | Size | Messages | msgs/s | p50 | p99 | Load before | Load after | Peer |'
+require_ws_fact ws-server-bound-heading '**Server-bound evidence:** comparing each WebSocket arm against the same-invocation ceiling'
+require_ws_fact ws-server-bound-below 'control at the same size and load, every WebSocket arm is below the raw TCP octet echo ceiling.'
+require_ws_fact ws-server-bound-bounds 'echo with no HTTP upgrade and no server WebSocket codec, it bounds the generator'
+require_ws_fact ws-server-bound-lower-rates "encode/decode and loopback exchange; the WebSocket arms' lower rates show the generator ceiling"
+require_ws_fact ws-server-bound-reading 'sits above the measured server routes, supporting a server-bound reading for these arms.'
+require_ws_fact ws-server-bound-no-attribution 'per-event attribution is claimed, and the ceiling is a bench control, not a route.'
+require_ws_fact ws-limits-heading '**Limits:** these are workstation development-loop baselines on a shared host with background'
+require_ws_fact ws-limits-no-pinning 'load; no CPU pinning was used; each arm runs a single connection with one message in flight at a'
+require_ws_fact ws-limits-single-frame 'time and a sequential single binary-frame workload (65536 bytes uses the 64-bit extended length'
+require_ws_fact ws-limits-reassembly 'and reassembly across reads, with no fragmented-message sequence); the raw TCP octet echo ceiling'
+require_ws_fact ws-limits-ceiling-scope 'is a bench measurement control, not a route claim and not a WebSocket server; the measured values'
+require_ws_fact ws-limits-values-never 'are never asserted in contracts; host metadata varies between runs and is recorded from the run'
+require_ws_fact ws-relation-heading '**#123/#124 relation:** the `ws-serve` echo continuation runs one `UpgradeChannel.recv`/send pair'
+require_ws_fact ws-relation-per-frame 'per echoed frame on the pinned owner lane. This run measured whole round-trip latency and'
+require_ws_fact ws-relation-no-isolation 'throughput only; it did not isolate a per-event machine or await cost pattern like #123, so no'
+require_ws_fact ws-relation-no-causal 'such pattern was observed in this measurement and no #123/#124 causal claim is made. No route or'
+require_ws_fact ws-relation-no-workaround 'source workaround was applied.'
+require_ws_fact ws-cadence-heading '**Re-measure cadence:** per row, the event that produces its re-measurement is whichever comes'
+require_ws_fact ws-cadence-route 'first: any change to the `serveUpgrade` WebSocket upgrade route/handover or `UpgradeChannel`, the'
+require_ws_fact ws-cadence-codec 'WebSocket frame codec/handshake, the `WebSocketLeanin` client or `Socket` view, or the'
+require_ws_fact ws-cadence-transport '`TransportLeanin` client path/`openStream`/`takeover?`; or the next run on the leased reference'
+require_ws_fact ws-cadence-canonical 'gcloud instance, whose figures replace these workstation baselines as the canonical rows (the'
+require_ws_fact ws-cadence-caveat 'workstation figures remain recorded here as the development-loop baseline with this caveat).'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS ws-facts: WebSocket section facts present\n'
+fi
+
+ws_repro="$(awk '
+  /^## Reproducing$/ {inrep=1; next}
+  inrep && /^## / {exit}
+  inrep && /^- WebSocket echo and throughput run/ {on=1}
+  on && /^- Serving matrix/ {exit}
+  on {print}
+' "$doc")"
+require_ws_repro_fact() {
+  if ! printf '%s\n' "$ws_repro" | grep -qF -- "$2"; then
+    printf 'FAIL ws-repro: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_ws_repro_fact ws-repro-build '(builds `bench-serving` and `bench-websocket`, compiles'
+require_ws_repro_fact ws-repro-ceiling '`bench/scripts/ws-ceiling-peer.c` into a temporary directory, starts'
+require_ws_repro_fact ws-repro-peer '`bench-serving --mode ws-serve` with FIFO-held stdin and the raw TCP octet echo peer on loopback,'
+require_ws_repro_fact ws-repro-output 'and runs `bench-websocket` against both, printing keyed `wsbench-meta`, `wsbench validation`,'
+require_ws_repro_fact ws-repro-command 'nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --out bench/results/websocket'
+require_ws_command() {
+  if ! sed -n '/^## Reproducing$/,$p' "$doc" | grep -qF -- "$2"; then
+    printf 'FAIL ws-repro: missing %s\n' "$1" >&2
+    fail=1
+  fi
+}
+require_ws_command ws-driver-command 'nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh'
+require_ws_command ws-contract 'bench/contracts/websocket-shape.sh'
+require_ws_command ws-contract-command 'nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS ws-repro: WebSocket driver and shape contract commands present\n'
 fi
 
 exit "$fail"
