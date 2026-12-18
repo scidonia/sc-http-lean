@@ -25,7 +25,14 @@ route's behavior is pinned by the five contracts the package registers in the re
 failure scoping (a mid-connection stream reset is a typed failure on its own stream while the
 sibling completes; a peer GOAWAY fails both active handles typed), and credit rows (request-body
 DATA frames the peer validates against every granted credit row). The route speaks the shared
-`Http.Session` stream capability, not the HTTP/1.1 exchange.
+`Http.Session` stream capability, not the HTTP/1.1 exchange. With the default
+`Config.ownerLane? := none`, `h2Pool` injects `some (ownerLane executor lp)`, so the default
+`perOwner` mode partitions connections per observed worker with one connection per key;
+`currentOwnerLane?` and `ownerLane` are public, and `Pool.toTransport` exposes the pool's
+`openStreamRaw` through `openStreamPolicy?`. Unified `.duplex` and `.subscription` streams over
+this pool are refused typed as `.refusal (.unsupportedKind kind)`, and the pinned `h2Carrier`
+leaves the optional `closeGracefully?` and `connectionEnd?` hooks unset, keeping its existing
+failure mapping and plain `close` path.
 
 Beside that pool route, the module carries the outbound HTTP/2 dispatcher route: one session opens
 streams over a single long-lived pinned connection through `TransportLeanin.H2.Outbound` —
@@ -78,6 +85,22 @@ and response trailers are not represented in `read?`. A request body may be buff
 from a `Request.bodySource` under credit: the off-lane body worker pulls at most one piece beyond
 the octets already written to the wire, and withheld body work resumes on a `WINDOW_UPDATE` or
 SETTINGS credit wake.
+
+`Outbound.sessionTransport` exposes one connected dispatcher session through the pure
+`Http.Session.Transport` seam. Its `openStreamPolicy?` serves `.awaitOnly` through
+`Session.openStream`, `.duplex` through `Session.openStreamDuplex`, and `.subscription` through
+the dispatcher's per-subscription delivery queue; its whole-response `send` refuses with typed
+`Error.invalidUrl` detail because the transport serves multiplexed streams only. Over that
+transport, `Http.Session.Session.openStreamWith`, `openDuplex` and `openSubscription` apply the
+session's retry, redirect, trace, body-bound and owner-guard policy, returning `StreamPolicyFailure`
+values whose policy refusals are `StreamRefusal` and whose adapter failures map the outbound
+`StreamFailure` outcomes onto the unified `Http.Session.StreamFailure` constructors. A
+subscription opened through the unified session takes an `Http.Session.SubscriptionHandle`: its
+dedicated delivery worker records a thrown callback or thrown `next?` as
+`StreamPolicyFailure.deliveryFailed`, reported by `await` and `complete`; a typed `next?` failure
+(owner refusal or transport) passes through `await` unchanged, a missing `next?` is recorded as
+`.refusal (.unsupportedKind .subscription)`, and a normal response and completion propagate
+unchanged.
 
 The module also exposes the exchange-shaped redirect-following route
 `Outbound.connectRedirecting`, cleartext h2c prior-knowledge like `Outbound.connect`. It remains
@@ -192,7 +215,8 @@ cross-origin credentials stripped with `:authority` rebound per hop, the buffere
 replay matrix including a started source's blocked 307 returned as-is and a body-dropping 302
 followed without reopening the source, and the early-response rows), plus the standalone
 connect-placement, wake-key, owner-affinity, pinned-receive and outbound-mailbox contracts under
-`check/contracts/` and the top-level `check/H2OutboundLaneHandoffContract.lean`, described under
+`check/contracts/`, and the top-level `check/H2OutboundLaneHandoffContract.lean` and unified
+stream policy contract `check/ClientStreamPolicyContract.lean`, described under
 Build and check.
 
 ## Requirements
@@ -493,13 +517,33 @@ nix develop "path:$PWD" -c bash -c '
   lake exe transport-leanin-pool-wait-contract'
 ```
 
-Seven standalone contracts carry their run commands in their file headers and have no `lake_exe`
+Eight standalone contracts carry their run commands in their file headers and have no `lake_exe`
 target, so each runs through `lake env lean ... --run` after `lake build TransportLeanin`; the
-five under `check/contracts/` and the top-level `check/H2OutboundLaneHandoffContract.lean` also
-take a peer compiled into a temporary directory outside the repository, and each wraps its Lean
-program in a process timeout. All seven load the three LeanIn library `--load-dynlib` flags; the
-commands that import `TransportLeanin.H2.Outbound` also load the LaneHandoff common and Mpsc
-libraries.
+five under `check/contracts/`, the top-level `check/H2OutboundLaneHandoffContract.lean`, and
+`check/ClientStreamPolicyContract.lean` also take a peer compiled into a temporary directory
+outside the repository, and each wraps its Lean program in a process timeout. All eight load the
+three LeanIn library `--load-dynlib` flags; the commands that import
+`TransportLeanin.H2.Outbound` also load the LaneHandoff common and Mpsc libraries;
+`check/ClientStreamPolicyContract.lean` loads the three LeanIn library flags and takes three peer
+paths.
+
+`check/ClientStreamPolicyContract.lean` pins the unified session stream policy and its pool and H2
+adapter alignment in 17 rows. Its pure rows run in process over in-memory `Transport`/`RawStream`
+and `Pool.Carrier`/`Pool.Multiplex` fixtures plus the live LeanIn owner-lane row
+(`csp-h2pool-owner-lane`): `csp-unified-await-policy`, `csp-unified-duplex-policy`,
+`csp-unified-subscription-policy`, `csp-subscription-delivery-failure`,
+`csp-owner-guard-refusals`, `csp-unsupported-kind-and-raw-errors`,
+`csp-pool-owner-single-connection`, `csp-pool-owner-handle-refusal`,
+`csp-pool-idle-eviction-no-reconnect`, `csp-pool-goaway-vs-loss`, `csp-pool-closure-drain`,
+`csp-pool-duplex-and-unsupported-kind`, `csp-pool-policy-stream-limit`, and `csp-h2pool-owner-lane`.
+The three loopback rows (`csp-loopback-duplex-unified-policy`,
+`csp-loopback-subscription-unified-policy`, `csp-loopback-owner-guard`) drive
+`Outbound.sessionTransport` and the pure session entries over three compiled peer arguments
+`[duplexPeer, profilePeer, h2Peer]`: `check/H2OutboundDuplexPeer.c`,
+`check/H2OutboundProfilePeer.c`, and the tracked `fixtures/h2/h2-peer.c` with `-lssl -lcrypto`.
+Each row prints `PASS <row-id>` or `FAIL <row-id>: <details>`; each missing loopback peer argument
+fails its row with a named `setup:` failure and makes the executable exit nonzero. The file header
+carries the focused command with the temporary peer builds and LeanIn `--load-dynlib` flags.
 `check/contracts/ConnectPlacementContract.lean` pins a driven-lane `Outbound.connect`: a lane-1
 task on a three-carrier executor, with lane 0's carrier thread held from the B-open wait through
 `Session.close` and lane 2 held across both stream outcomes, gets `.ok session` homed on lane 1,
@@ -665,6 +709,7 @@ nix develop "path:$PWD" -c bash -c '
 The HTTP/1.1 exchange runs one request per connection. The pinned HTTP/2 session route and the
 outbound dispatcher and redirect-following routes above are the HTTP/2 story; the outbound
 dispatcher routes are cleartext h2c only, redirect following does not integrate retry (retry stays
-the `Http.Session` exchange's feature), and HPACK details, gRPC, proxy CONNECT, cookie jars, TLS for
-the outbound h2 routes, and compression negotiation are out of scope. `Accept-Encoding` is not sent
-and no decoding is performed.
+the `Http.Session` policy's feature, applied to whole-response exchanges and unified stream
+routes), and HPACK details, gRPC, proxy CONNECT, cookie jars, TLS for the outbound h2 routes, and
+compression negotiation are out of scope. `Accept-Encoding` is not sent and no decoding is
+performed.
