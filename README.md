@@ -55,8 +55,8 @@ operations the caller supplies or overrides.
 | `Http.Wire` | The request-head renderer, the response-head parser, fixed-length, chunked, close-delimited and no-body framing, trailers, and typed refusals for malformed, smuggling and injection cases. `Http.Wire.Coding` is an opt-in one-shot gzip decode over a body that has already ended. |
 | `Http.Engine` | The pure exchange state machine: request write actions, response head, body chunks, trailers, completion, protocol switching, and typed wire, deadline and cancellation failures. |
 | `Http.Policy` | Retry (attempt budget, idempotence, jitter), redirect (method and body rewriting, cross-origin credential stripping, hop limit) and connection reuse (version, `Connection` tokens, body state). |
-| `Http.Session` | The session driver over an injected transport, including RFC 3986 `Location` resolution, an ordered trace, retry and redirect application, and a bounded whole-response route. |
-| `Http.Session.Pool` | An origin-keyed connection pool with a per-origin idle bound, a stream route, a bounded whole-response route, and an adapter veto that can only refuse reuse. |
+| `Http.Session` | The session driver over an injected transport, including RFC 3986 `Location` resolution (with public `resolveLocation?`), an ordered trace, retry and redirect application, a bounded whole-response route, and the unified stream policy: `Session.openStreamWith`, `openDuplex` and `openSubscription` over `Transport.openStreamPolicy?`/`RawStream` for `StreamKind.awaitOnly`, `.duplex` and `.subscription`; `StreamOptions` (redirect following, body bound, `OwnerGuard`); `PolicyStream` and `SubscriptionHandle`; typed `StreamRefusal` and `StreamPolicyFailure` (including `.deliveryFailed`); `Config.ownerLane?`; and pure `OwnerToken`/`OwnerGuard`/`OwnerLane` observation re-read at open and at every handle operation. |
+| `Http.Session.Pool` | A connection pool keyed by `(OwnerToken, Origin)` in its default `OwnershipMode.perOwner` mode or by origin alone with explicit `.shared`; per-key idle bounds, coalesced lazy multiplexed opens with one connection per key, owner-bound handles refusing `wrongWorker`/`unboundContext`, shared FIFO stream admission bounded by `maxConcurrentStreamsPerOrigin` and the peer's `MAX_CONCURRENT_STREAMS` across await, duplex and subscription streams, `ConnectionState` and adapter-hooked `ConnectionEnd` (`graceful`/`goAway`/`transportLost`) retirement with graceful close and `muxIdleTtlMs` idle retention, a stream route via `openStream`/`openStreamRaw`, `connectionState?`, a bounded whole-response route, and an adapter veto that can only refuse reuse. |
 | `Http.Time` | Pure UTC formatting from epoch seconds as RFC 1123 IMF-fixdate, ISO 8601 basic date-time, or ISO 8601 basic date. It reads no clock. |
 | `Http.WebSocket` | The pure RFC 6455 pieces: the upgrade request and `101` response check, the SHA-1 accept value, client frames, and message reassembly with byte and fragment bounds and UTF-8 validation across fragments; the server direction - `encodeServer`, `decodeClient`, `closeInfoFromClient`, and the `validateServerRequest`/`ServerHandshake` request-head preflight. |
 | `Http.Protocol` | The pure protocol preference and decision: `Preference` (`.negotiate`, `.http1`, `.http2`, `.http3`), `Selected`, `Security`, `H2Cleartext`, `Refusal`, `Capabilities`, `Plan`, `securityOfUrl`, and `decide`. It selects HTTP/2 over TLS with an ALPN offer and HTTP/1.1 fallback, h2c upgrade or prior knowledge on cleartext where the adapter carries it, HTTP/1.1 fallback, and reserves `.http3` as a typed refusal; it opens no socket and reads no clock. |
@@ -142,7 +142,11 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   stream capability and is pinned by the five contracts registered in `AGENTS.md`: the connection
   carrier, the end-to-end session stream, two concurrent streams, failure scoping (a mid-connection
   stream reset fails its own stream typed while the sibling completes; a peer GOAWAY fails both active
-  handles), and credit rows.
+  handles), and credit rows. With the default `Config.ownerLane? := none`, `h2Pool` injects
+  `ownerLane executor lp`, so the pool's default `perOwner` mode keys connections by observed worker
+  identity and canonical origin; `currentOwnerLane?` and `ownerLane` are public, and unified
+  `.duplex`/`.subscription` streams over this pool are refused typed as
+  `StreamRefusal.unsupportedKind`.
 - The `TransportLeanin.H2.Outbound` module also carries an outbound HTTP/2 dispatcher route and its
   subscription seam; a caller connects on the carrier loop's owning thread inside
   `Runtime.withCarrierLoop` and opens
@@ -166,7 +170,15 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   `StreamFailure.connectionLost`. The seam is keyed on the dispatcher's stream binding and carries
   no GraphQL protocol semantics — no messages, no subscribe/next/complete protocol verbs, no
   operation types, and no wire-level operation id — so the GraphQL profile layer belongs upstream
-  of this package as a future consumer of the seam. Beside the stream handles, the exchange-shaped
+  of this package as a future consumer of the seam. `Outbound.sessionTransport` exposes a connected
+  dispatcher session through the pure `Http.Session.Transport` seam: its `openStreamPolicy?` serves
+  await-only, duplex and subscription kinds over the dispatcher session, its whole-response `send`
+  refuses with typed `Error.invalidUrl` detail, and `Http.Session.Session.openStreamWith`,
+  `openDuplex` and `openSubscription` apply the session's retry, redirect, trace, body-bound and
+  owner-guard policy to those streams with typed `StreamPolicyFailure`/`StreamRefusal` results.
+  Under that unified stream policy a thrown subscription callback or thrown `next?` is reported as
+  `StreamPolicyFailure.deliveryFailed` by `Http.Session.SubscriptionHandle.await` and `complete`.
+  Beside the stream handles, the exchange-shaped
   `Outbound.connectRedirecting` route follows redirects over cleartext h2c with the h/1.1
   semantics: same-origin hops open new streams on the same session, cross-origin hops open new
   sessions per the origin rules with credentials stripped and a fresh resolution through
@@ -175,7 +187,8 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   unrepresentable `Location` values report typed `RedirectFailure.unsupportedLocation`, and the
   additive `onTrace` callback reports `RedirectTrace` events in h/1.1 order; early responses
   surface through `StreamHandle.await` with the body gate finished. The route's behavior is pinned
-  by the eleven outbound contracts registered in `AGENTS.md`, and the
+  by the eleven outbound contracts and the seventeen-row `ClientStreamPolicyContract` registered
+  in `AGENTS.md`, and the
   [package README](packages/transport-leanin/README.md) documents the detailed route inventory.
 
 ### WebSocket clients
@@ -383,9 +396,15 @@ re-export the negotiation seam, so import `TransportStd.Negotiation` and call
 `TransportLeanin.Negotiation` and call `TransportLeanin.Negotiation.openStream`/`openExchange`
 (with `Config.protocol`, default `.negotiate`, or `.http1`/`.http2`/`.http3`);
 `TransportStd.Negotiation.plan`/`configure` and
-`TransportLeanin.Negotiation.plan`/`configure`/`prepare` expose the pure `Http.Protocol` decision
-(`Http.Protocol.securityOfUrl`/`decide`) and plan-derived `tlsAlpn`, and an unsupported preference
-or scheme returns a typed refusal before carrier work. To serve, `import HttpServerLeanin`: call
+  `TransportLeanin.Negotiation.plan`/`configure`/`prepare` expose the pure `Http.Protocol` decision
+  (`Http.Protocol.securityOfUrl`/`decide`) and plan-derived `tlsAlpn`, and an unsupported preference
+  or scheme returns a typed refusal before carrier work. To drive the unified session stream policy,
+  construct an `Http.Session.Session` over a transport exposing `openStreamPolicy?` (for example
+  `TransportLeanin.H2.Outbound.sessionTransport` or `Http.Session.Pool.toTransport`), optionally set
+  `Config.ownerLane?`, and call `Http.Session.Session.openStreamWith`, `openDuplex` or
+  `openSubscription`; `StreamOptions` selects redirect following, a finite `maxBodyBytes` bound and
+  an `OwnerGuard`, and the returned handles report typed `StreamPolicyFailure` values. To serve,
+  `import HttpServerLeanin`: call
 `HttpServerLeanin.serve`, `serveUpgrade`, `serveDispatched` or `serveDispatchedWithReport` with
 the executor, your own handler context, the carrier count and the address (plus a
 `DispatchSelection` and optional `DispatchOptions` for the dispatched routes),
@@ -400,8 +419,11 @@ and event surfaces.
 - The client adapters speak HTTP/1.1 over their exchange routes; the `transport-leanin` session and
   outbound dispatcher also open HTTP/2 streams over one pinned connection, and the outbound
   dispatcher's redirect route follows redirect chains over cleartext h2c sessions (opening a new
-  session across origins; TLS and retry integration are not part of that route). The server's
-  routes speak HTTP/1.1 and its `serveH2` route serves h2c HTTP/2. gRPC is not implemented.
+  session across origins; TLS and retry integration are not part of that route). The unified
+  `Http.Session` stream policy applies retry, redirect, trace and body-bound controls to await-only,
+  duplex and subscription streams through a transport's stream capability, including
+  `Outbound.sessionTransport`. The server's routes speak HTTP/1.1 and its `serveH2` route serves
+  h2c HTTP/2. gRPC is not implemented.
 - Proxy `CONNECT`, cookie jars and S3 request signing are out of scope.
 - The library does not negotiate content coding: it does not send `Accept-Encoding` or select a
   coding automatically. A caller that advertises gzip can decode a complete response body through

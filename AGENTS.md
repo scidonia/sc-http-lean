@@ -74,14 +74,18 @@ zero.
   injected `LeanIn.Runtime.HarnessClock` and reads no wall clock.
 - The suite covers the session's retry and redirect through an in-memory transport seam: a
   redirect chain, cross-origin credential stripping, the hop cap, idempotence, the trace order,
-  and the refusals. The pooled transport is driven end to end in `PoolCases` — origin-keyed
-  reuse, a peer that closes, a request that asks to close, idle expiry, sweep, and exception
-  safety — with accepts counted at the peer. It also checks a raw 302 response and the pure
-  retry, redirect, and reuse decisions as separate surfaces. Adapter-driven redirect and retry
-  through a session are still not covered, and the suite does not claim them. The LeanIn pooled
-  route is built through the public `TransportLeanin.sharedPooledPool` entry, and `POOL5-leanin`
-  drives two loopless independent callers while the loop owner drives worker 0 until both
-  complete, so that row is a `PASS` rather than a `GAP`.
+  and the refusals. The pooled transport is driven end to end in `PoolCases` — reuse keyed by
+  canonical origin with the implicit session owner in the existing configuration literals, a
+  peer that closes, a request that asks to close, idle expiry, sweep, and exception safety — with
+  accepts counted at the peer. It also checks a raw 302 response and the pure retry, redirect,
+  and reuse decisions as separate surfaces. Adapter-driven redirect and retry through a session
+  are still not covered, and the suite does not claim them. The unified `Http.Session` stream
+  policy, owner-bound pool handle/connection lifecycle, and H2 adapter alignment are pinned
+  outside the suite by `packages/transport-leanin/check/ClientStreamPolicyContract.lean`,
+  described under Checks. The LeanIn pooled route is built through the public
+  `TransportLeanin.sharedPooledPool` entry, and `POOL5-leanin` drives two loopless independent
+  callers while the loop owner drives worker 0 until both complete, so that row is a `PASS`
+  rather than a `GAP`.
 - The session-only entrypoint is `tests/suite/SessionCheck.lean` as the `http-session-check`
   executable:
   ```bash
@@ -1019,6 +1023,42 @@ Run every command through the flake from the repository root.
       fi
       rm -rf "$artifacts"
     done'
+  ```
+
+- `transport-leanin` unified stream policy contract. Runs from the package directory through
+  `lake env lean ... --run` because no `lake_exe` target exists for it, after
+  `lake build TransportLeanin`; it compiles three loopback peer executables into a temporary
+  directory outside the repository and passes them as positional arguments
+  `[duplexPeer, profilePeer, h2Peer]`: `check/H2OutboundDuplexPeer.c`,
+  `check/H2OutboundProfilePeer.c`, and the tracked `fixtures/h2/h2-peer.c` with `-lssl -lcrypto`,
+  all compiled with `-pthread`. It loads the three LeanIn library `--load-dynlib` flags. Its 17
+  rows are `csp-unified-await-policy`, `csp-unified-duplex-policy`,
+  `csp-unified-subscription-policy`, `csp-subscription-delivery-failure`,
+  `csp-owner-guard-refusals`, `csp-unsupported-kind-and-raw-errors`,
+  `csp-pool-owner-single-connection`, `csp-pool-owner-handle-refusal`,
+  `csp-pool-idle-eviction-no-reconnect`, `csp-pool-goaway-vs-loss`,
+  `csp-pool-closure-drain`, `csp-pool-duplex-and-unsupported-kind`,
+  `csp-pool-policy-stream-limit`, `csp-h2pool-owner-lane`,
+  `csp-loopback-duplex-unified-policy`, `csp-loopback-subscription-unified-policy`, and
+  `csp-loopback-owner-guard`. The thirteen in-memory session/pool rows and
+  `csp-h2pool-owner-lane` run in process regardless of peer arguments; each missing peer argument
+  fails its loopback row with a named `setup:` failure and makes the executable exit nonzero. Each
+  row prints `PASS <row-id>` or `FAIL <row-id>: <details>`.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c '
+    cd packages/transport-leanin &&
+    lake build TransportLeanin &&
+    artifacts=$(mktemp -d /tmp/transport-leanin-client-stream-policy.XXXXXX) &&
+    trap "rm -rf \"$artifacts\"" EXIT &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/duplex-peer" check/H2OutboundDuplexPeer.c &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/profile-peer" check/H2OutboundProfilePeer.c &&
+    cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
+    timeout --kill-after=1s 60s lake env lean \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+      --run check/ClientStreamPolicyContract.lean "$artifacts/duplex-peer" "$artifacts/profile-peer" "$artifacts/h2-peer"'
   ```
 
 - `transport-leanin` opacity contract. Pins each public handle's generated eliminator as
