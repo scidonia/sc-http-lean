@@ -195,6 +195,36 @@ zero.
   `TraceEvent.attempt` and `.redirect` carry the signed request. A profile with no signer still
   merges its resolved defaults and auth into the request base once for the route; with no
   profile and no signer configured, request bytes, headers and replay behavior are unchanged.
+- The standalone adapter client is `TransportStd.Client`, imported directly rather than through
+  the package root facade. One opaque `Client` (exposed through `private structure Impl`,
+  `private structure ClientSpec` and `private opaque clientSpec`, so no public constructor,
+  field, eliminator or recursor reaches its configuration, carrier or state) owns at most one
+  lazy, serialized, reusable HTTP/1.1 connection to its canonical destination origin, with no
+  per-worker map, owner-lane capability, `OriginPool`, streaming route or source-body route;
+  `Client.newPerWorker` always returns `Error.perWorkerUnsupported` without opening a socket.
+  `Client.new` decides the pure `plan` first under `{ http1 := true }` capabilities
+  (`.negotiate` over `https` plans HTTP/1.1 with ALPN `["http/1.1"]`, cleartext without ALPN,
+  and explicit `.http2`/`.http3` return `.protocolRefused` before any socket), derives the
+  adapter config from `destination.tls` and the plan ALPN, and allocates empty state with no
+  connection opened and no clock read. `Client.run` preflights the request origin
+  (`unresolvedDestination`, `foreignOrigin`) before any connection or write, then drives
+  `Http.Session.Session.runWithBodyLimit` with `destination.maxBodyBytes` (no fallback to the
+  unbounded route; a missing carrier bounded capability maps to `.cannotEnforceBodyBound`), the
+  destination retry policy and redirect limits, and the configured profile, signer and `now`.
+  Same-origin redirects follow within `redirectLimits` with per-attempt/hop signing from the
+  unsigned hop base; a cross-origin hop is refused typed before any foreign connection or write,
+  as `Error.foreignOrigin` from the origin guard or `Failure.signer (.wrongDestination _)` from a
+  bound profile signer. The retry classifier marks `.transport` resolve, connect, send and
+  receive failures and `.transport (.protocolFailed (.wire .headIncomplete))` retryable and every
+  other error permanent; replay still requires an idempotent request and, for a `RequestSigner`,
+  its `allowRetry` (a profile-only signer permits no replay). A non-reusable response or a failed
+  exchange closes and drops the connection through the carrier, preserving the exchange outcome
+  on a clean close and reporting the typed teardown error on a non-clean close; `Client.close` is
+  idempotent, returns a non-clean close as `some`, and later runs return `.closed` before any
+  connection or write. In `TransportStd.Pool`, a failed pooled exchange closes its active
+  `Exchange` through `Exchange.close` before the error returns, preserving the original typed
+  failure (including `bodyTooLarge`) on a clean close and surfacing the typed cleanup error on a
+  non-clean close.
 - The `http-contract` executable declared in the root `lakefile.lean` (root module `Main`,
   `srcDir := "tests/suite"`) is not the suite entry point: the root package does not depend on
   the adapter packages, so that target cannot link them. The suite is the `http-suite` executable
@@ -882,6 +912,29 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
+  ```
+
+- `transport-std` standalone client contract. The standalone contract
+  `packages/transport-std/check/ClientStandaloneContract.lean` has no `lake_exe` target and
+  imports `TransportStd.Client` and the pure `Http.Client` values, so it runs from the package
+  Lake environment with no LeanIn dynamic libraries loaded. It prints one `PASS <id>: ...` or
+  `FAIL <id>: ...` line per row and exits nonzero on failure; `cc` must be on `PATH` to compile
+  the tracked loopback peer. CL1 pins the pure negotiation plan/refusal rows with a same-peer
+  `.http1` control, and CL2 drives the profile defaults/auth/overrides merge against the loopback
+  peer; CL3–CL4 drive same-origin redirect and cross-origin-refused loopback rows; CL5–CL6 cover connection
+  reuse/serialization, close idempotence, later-run
+  `.closed` refusal, and the bounded body route; CL7–CL9 cover signer refusal before any write,
+  per-worker acquisition typed unsupported, and unresolved/foreign initial destinations refused
+  before any socket; CL10–CL11 cover retry/replay gated by signer `allowRetry` and lazy first-run
+  connection acquisition. It compiles its `peer/peer.c` into a fresh directory under
+  `packages/transport-std/.lake/build/client-standalone-contract/` and removes that peer
+  directory afterwards. It uses loopback only, no public network or TLS, and reads no wall clock.
+  The root `lake build` builds the root
+  `Http` library (including `Http.Client.Request`), the package build builds `TransportStd.Client`,
+  and the package environment runs the contract:
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneContract.lean'
   ```
 
 - `transport-leanin` check. Peer binaries and copies of tracked server certificate fixtures live

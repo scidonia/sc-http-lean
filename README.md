@@ -106,6 +106,15 @@ TLS session.
   returns a typed refusal before carrier work for unsupported preferences and schemes (`.http2` on
   cleartext, `.http3`, and non-`http`/`https` schemes).
 - The module `TransportStd.Pool` exposes `pooledCarrier` and `pooledPool` for the shared pool.
+- The standalone client module `TransportStd.Client` (imported directly; the root facade does not
+  re-export it) exposes `Client.new`, `Client.run`, and `Client.close` over one lazy, serialized,
+  reusable HTTP/1.1 connection per client to a canonical destination origin. It has no
+  per-worker `Client`, no owner lane, and no `OriginPool`; `Client.newPerWorker` returns the typed
+  `.perWorkerUnsupported` refusal. Its capabilities are HTTP/1.1 only, with explicit `.http2`/
+  `.http3` refused typed before any socket; it enforces `DestinationConfig.maxBodyBytes`, follows
+  same-origin redirects with per-attempt/hop signing, and refuses cross-origin redirect hops
+  typed before any foreign connection or write. The package README documents its API, typed
+  errors, and loopback contract.
 
 `Std.Async` has no eager close for a client socket, so the adapter's close is a best-effort TLS
 `close_notify` and socket write-half shutdown; the handle itself remains for runtime finalization.
