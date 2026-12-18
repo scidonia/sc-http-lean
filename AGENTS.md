@@ -752,10 +752,10 @@ Run every command through the flake from the repository root.
   ```
 
 - `transport-std` protocol negotiation contract. The standalone contract
-  `packages/transport-std/check/ProtocolNegotiationContract.lean` has no `lake_exe` target (no
-  lakefile edit) and imports both `TransportStd.Negotiation` and `TransportLeanin.Negotiation`, so
-  it runs through `lake env lean --run` from the `tests/suite` Lake environment with the three
-  LeanIn dynamic libraries loaded. It prints one `PASS <id>: ...` or `FAIL <id>: ...` line per row
+  `packages/transport-std/check/ProtocolNegotiationContract.lean` has no `lake_exe` target and
+  imports both `TransportStd.Negotiation` and `TransportLeanin.Negotiation`, so it runs through
+  `lake env lean --run` from the `tests/suite` Lake environment with the three LeanIn dynamic
+  libraries loaded. It prints one `PASS <id>: ...` or `FAIL <id>: ...` line per row
   and exits nonzero on failure; `cc` must be on `PATH` to compile the loopback peer. PN1–PN2 pin
   the pure `Http.Protocol` decision table and the
   `TransportStd` defaults/capabilities/`plan`/`configure` rows; PN3–PN6 drive cleartext loopback

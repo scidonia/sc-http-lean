@@ -377,8 +377,9 @@ def renderedHead : Except Http.Wire.WireError ByteArray :=
 
 To carry a client exchange, use a client package: `import TransportStd` and call
 `TransportStd.exchange`, or `import TransportLeanin` and call `TransportLeanin.openStream` or
-`TransportLeanin.openExchange`. To select a protocol preference, import
-`TransportStd.Negotiation` and call `TransportStd.Negotiation.open`, or import
+`TransportLeanin.openExchange`. To select a protocol preference, the package facades do not
+re-export the negotiation seam, so import `TransportStd.Negotiation` and call
+`TransportStd.Negotiation.open`, or import
 `TransportLeanin.Negotiation` and call `TransportLeanin.Negotiation.openStream`/`openExchange`
 (with `Config.protocol`, default `.negotiate`, or `.http1`/`.http2`/`.http3`);
 `TransportStd.Negotiation.plan`/`configure` and
