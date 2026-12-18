@@ -279,3 +279,13 @@ lean_exe «http-server-leanin-h1-shared-loop-contract» where
   root := `H1SharedLoopContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 shared-serve route check: a check-owned loopback raw HTTP/2 peer drives the public
+`serveH2Inline` route with `p = 2` carriers and observes owner-lane inline handling, exact
+SETTINGS and response wire binding, failure and read-control wiring, and the caller-owned
+`Runtime.serveShared`/`Conn.servePinned` runtime prerequisite. It is not a default target and
+links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-shared-serve-contract» where
+  root := `H2SharedServeContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
