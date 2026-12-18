@@ -78,6 +78,11 @@ implements those decisions.
  `H1SharedLoopContract` target alongside the shared lakefile target registration; both doc
  paths were granted before dispatch from the S1 wiki-stage lesson, and later S2/H2S/client/V1
  doc entries land additively.
+- F1 owns the reader-facing README/AGENTS and transport-leanin README updates for the
+ unified stream policy, owner-lane pool lifecycle and ClientStreamPolicyContract inventory
+ alongside its code paths; those docs are shared additively with L1 and later client/V1
+ entries. F1 also owns the H2/Pool docstring correction; its boundary amendment adds the
+ three doc paths.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
  (#150); the final verification item (#151) records the measured rows and updates the
  performance record after all code items land.
@@ -289,6 +294,38 @@ implements those decisions.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 8,
+      "source": "#proposal",
+      "reason": "F1's wiki stage required README.md, packages/transport-leanin/README.md and AGENTS.md for the unified stream policy/owner-lane pool/ClientStreamPolicyContract inventory; conductor granted these doc paths.",
+      "changes": [
+        {
+          "item": "F1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Http/Session.lean",
+            "Http/Session/Transport.lean",
+            "Http/Session/Pool.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Pool.lean",
+            "packages/transport-leanin/check/ClientStreamPolicyContract.lean"
+          ],
+          "to": [
+            "Http/Session.lean",
+            "Http/Session/Transport.lean",
+            "Http/Session/Pool.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/transport-leanin/TransportLeanin/H2/Pool.lean",
+            "packages/transport-leanin/check/ClientStreamPolicyContract.lean",
+            "README.md",
+            "packages/transport-leanin/README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/v025-now",
@@ -493,7 +530,10 @@ implements those decisions.
         "Http/Session/Pool.lean",
         "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
         "packages/transport-leanin/TransportLeanin/H2/Pool.lean",
-        "packages/transport-leanin/check/ClientStreamPolicyContract.lean"
+        "packages/transport-leanin/check/ClientStreamPolicyContract.lean",
+        "README.md",
+        "packages/transport-leanin/README.md",
+        "AGENTS.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
