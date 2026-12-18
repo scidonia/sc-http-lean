@@ -35,6 +35,12 @@ accumulates it itself. On the negotiated `h2` route, the pull after the head ret
 `Event.body` the one-stream exchange accumulated when the body is nonempty; later pulls return the
 trailers and then completion.
 
+`TransportStd.Client` is the additive standalone client route, imported directly rather than
+through the root facade. Its capabilities are HTTP/1.1 only: `.negotiate` over `https` plans
+HTTP/1.1 with the `["http/1.1"]` ALPN offer, cleartext `.negotiate` plans HTTP/1.1 without ALPN,
+and explicit `.http2` or `.http3` is refused typed before any socket. The existing one-shot
+`TransportStd.Negotiation.open` h2 route is unchanged.
+
 ## Requirements
 
 The package depends on the root `http` package and pins the shared TLS session to its release tag:
@@ -86,9 +92,23 @@ change the reset fallback above.
 | `TransportStd.Negotiation.plan` / `configure` | `plan : Config → Request → Except Http.Protocol.Refusal Http.Protocol.Plan` decides from `Config.protocol`, the URL scheme, and `capabilities`; `configure : Config → Http.Protocol.Plan → Config` applies the plan's ALPN offer to `tlsAlpn` and leaves every other field unchanged. |
 | `TransportStd.Negotiation.open : Config → Request → IO (Except TransportStd.Negotiation.Error TransportStd.Negotiation.Opened)` | Plans and opens one exchange. A typed refusal is `.error (.refused refusal)` before any socket or carrier work; explicit `.http2` over `https` drives `H2Carrier.connect` and returns `.ok (.h2Carrier carrier)` with a setup/ALPN `ConnectError` mapped to `.error (.h2Carrier error)`; every other supported plan drives `exchange` and returns `.ok (.exchange exchange)` with a `TransportStd.Error` mapped to `.error (.exchange error)`. |
 | `TransportStd.Negotiation.Error` / `Opened` | `Error` is `.refused Http.Protocol.Refusal`, `.exchange TransportStd.Error`, or `.h2Carrier TransportStd.H2Carrier.ConnectError`; `Opened` is `.exchange TransportStd.Exchange` or `.h2Carrier TransportStd.H2Carrier`, both existing handles unchanged. |
+| `TransportStd.Client` | Import the module directly as `TransportStd.Client`; the package root `TransportStd` facade does not re-export it. It defines `Error`, `Config`, `capabilities`, `plan`, the opaque `Client` type, and `Client.new`, `Client.newPerWorker`, `Client.run`, and `Client.close`. |
+| `TransportStd.Client.Error` | `protocolRefused Http.Protocol.Refusal`, `unresolvedDestination Http.Url`, `foreignOrigin (expected actual : Http.Client.Origin)`, `closed`, `perWorkerUnsupported`, `cannotEnforceBodyBound`, or `transport TransportStd.Error`; `deriving Repr, BEq`, with `Error.toString` and a `ToString` instance that delegates `.transport` to `TransportStd.Error.toString`. `cannotEnforceBodyBound` is the typed projection of the carrier seam's bounded-capability refusal. |
+| `TransportStd.Client.Config` | `destination : Http.Client.DestinationConfig` (canonical origin, protocol preference, connection TLS/mTLS/verification in `destination.tls`, retry policy, redirect limits, and whole-response `maxBodyBytes`), the adapter engine settings `limits`, `recvChunkSize`, `deadline`, `connectTimeout`, `cancel`, and the session hooks `profile : Option Http.Client.Profile`, `signer : Option Http.Client.RequestSigner`, `now : IO Nat := pure 0`. TLS settings come only from `destination.tls`. |
+| `TransportStd.Client.capabilities` / `plan` | `capabilities` is `{ http1 := true }` (HTTP/1.1 only, no h2 or h2c). `plan : Config → Except Http.Protocol.Refusal Http.Protocol.Plan` is pure (`DestinationConfig.protocolPlan capabilities`): `.negotiate` over `https` plans HTTP/1.1 with ALPN `["http/1.1"]`, cleartext `.negotiate` plans HTTP/1.1 with no ALPN, and explicit `.http2`/`.http3` return the typed refusal without I/O. The one-shot `TransportStd.Negotiation.open` h2 route is unchanged. |
+| `TransportStd.Client.Client` | Opaque public type: no public constructor, field, eliminator, or recursor; every value comes from `Client.new` or `Client.newPerWorker`. |
+| `TransportStd.Client.Client.new` / `Client.newPerWorker` | `new : Config → IO (Except Error Client)` decides `plan` first and returns `.error (.protocolRefused refusal)` before any socket; on success it derives the adapter `Config` from the engine settings, `destination.tls`, and the plan ALPN, builds the carrier, and allocates empty state with no connection opened and no clock read. `newPerWorker : Config → IO (Except Error Client)` always returns `.error .perWorkerUnsupported` without opening a socket. |
+| `TransportStd.Client.Client.run : Client → Request → IO (Except (Http.Session.Failure Error) Response)` | Runs one request through `Http.Session.Session.runWithBodyLimit` with `destination.maxBodyBytes`, `destination.retry`, `destination.redirectLimits`, and the configured profile/signer/now over the client's single serialized connection; see Standalone client below. |
+| `TransportStd.Client.Client.close : Client → IO (Option Error)` | Idempotently marks the client closed, closes any retained connection through the carrier, and returns a non-clean close as `some (.transport error)`; a clean close and every repeated close return `none`. Later runs return `.closed` before any connection or write. |
 | `Http.Protocol` | The pure decision surface imported by this seam: `Preference`, `Selected`, `Security`, `H2Cleartext`, `Refusal`, `Capabilities`, `Plan`, `securityOfUrl`, and `decide`; no IO, clock, socket, or runtime. |
 | `Error` | Typed URL, resolve, connect, send, receive, TLS, ALPN, deadline, cancellation, engine protocol, and one-stream HTTP/2 exchange failures. |
 | `Cancel.new` / `Cancel.signal` | Create a one-shot cancellation handle and signal it from another task or thread. |
+
+`TransportStd.Pool.pooledCarrier` and `pooledPool` keep their existing pooled behavior. On an
+exchange failure the active `Exchange` is now closed through `Exchange.close` before the typed
+failure is returned, releasing the carrier claim: a clean close preserves the original typed
+failure, including `WireError.bodyTooLarge limit`, and a non-clean close returns the typed cleanup
+error rather than leaving the carrier claimed.
 
 `TransportStd.Connection` and `TransportStd.Takeover` are capabilities over private carrier state:
 `TransportStd.connect` issues the connection and `Exchange.takeover?` issues the takeover, and
@@ -164,6 +184,58 @@ is returned by `exchange` before an `Exchange` exists; on the negotiated `h2` ro
 already returned before any frame is written, so a preface or request-send failure is returned by
 the first `nextEvent`.
 
+## Standalone client
+
+`TransportStd.Client` is the additive standalone-shaped client over `TransportStd`: one `Client`
+owns at most one lazy, serialized, reusable HTTP/1.1 connection to its canonical destination
+origin. It has no per-worker `Client`, no owner-lane capability, no `OriginPool`, and no
+`maxConnections` knob. It composes the pure `Http.Client` destination, profile, header-policy, and
+signer values with the shared `Http.Session` redirect, retry, signing, and bounded-body rules; the
+module imports no LeanIn or owner-lane type, the package root `TransportStd` facade is unchanged,
+and callers import `TransportStd.Client` directly.
+
+`Client.new` decides the destination plan first: `.negotiate` over `https` plans HTTP/1.1 with the
+`["http/1.1"]` ALPN offer and cleartext `.negotiate` plans HTTP/1.1 with no ALPN offer. Explicit
+`.http2` (TLS or cleartext) and `.http3` are refused as `Error.protocolRefused` before any socket is
+allocated; the separate one-shot `TransportStd.Negotiation.open` route keeps its h2 behavior. On
+success, TLS verification, client identity, and post-handshake authentication come from
+`DestinationConfig.tls`, the ALPN offer from the plan, and the engine settings from `Client.Config`;
+no name resolution, connect, or clock read happens until a run.
+
+`Client.run` binds each request to the configured `destination.origin` before any connection or
+write: a URL with no canonical `http`/`https` origin returns `Failure.transport
+(.unresolvedDestination url)`, and a different origin returns `Failure.transport (.foreignOrigin
+expected actual)`. Same-origin redirect hops are followed within `destination.redirectLimits`.
+Profile defaults are merged once into the base request, redirect resolution derives each hop from
+it, and each attempt and hop is signed afresh with a fresh signer context through the profile's
+`Signer` then the `RequestSigner`, with the injected `now`. A cross-origin redirect hop is refused
+before any foreign connection or write, as `Failure.transport (.foreignOrigin ...)` from the origin
+guard or `Failure.signer (.wrongDestination ...)` when a bound profile signer refuses it; no
+cross-origin hop is followed and no cross-origin request bytes are written. The session applies the
+destination retry policy: resolve, connect, send, and receive failures and `.protocolFailed (.wire
+.headIncomplete)` are retryable, every other typed failure is permanent, and replay additionally
+requires an idempotent request and the signer policy's replay permission: a `RequestSigner` must
+have `allowRetry` true, and a profile-only signer permits no replay. Every replay re-signs from
+the unsigned hop base.
+
+Every run uses the bounded route with `destination.maxBodyBytes` through `runWithBodyLimit`; there
+is no fallback to the unbounded route. An over-limit body returns `Failure.transport (.transport
+(.protocolFailed (.wire (.bodyTooLarge limit))))`, naming the exact limit. The pooled carrier
+supplies `exchangeBounded?` and the client sets `sendBounded?`, so runs take the bounded carrier
+route; a missing carrier bounded capability would surface as `.transport
+.cannotEnforceBodyBound` before any send.
+
+Exchanges are serialized behind the client state mutex: the connection is acquired lazily on the
+first run, reused while the carrier reports it reusable, and closed and dropped on a non-reusable
+response or failure. Failed exchanges close their active `Exchange` through `Exchange.close`,
+releasing the carrier claim: a clean teardown preserves the original exchange outcome, including a
+typed `bodyTooLarge` failure, while a non-clean teardown surfaces the typed close error instead of
+silently discarding it (`Failure.transport (.transport closeError)` from `Client.run`). There is no
+streaming or source-body route, no idle timer, and no background task. `Client.close` is
+idempotent, closes any retained connection, returns a non-clean close as `some (.transport error)`,
+and marks the client closed so later runs return `Failure.transport .closed` before any connection
+or write. `Client.newPerWorker` returns `.error .perWorkerUnsupported` before opening a socket.
+
 ## Streaming and event order
 
 The engine emits the final response head first, then body chunks, the trailer section, and
@@ -228,7 +300,10 @@ effort: for HTTPS, the adapter calls `Tls.Session.shutdown`, sends the resulting
 and frees the TLS session; for both schemes it shuts down the socket's write side, so the peer can
 observe EOF. The adapter does not claim that the remaining client-socket resources have been
 reclaimed; `Std.Async` may finalize them later. A close failure is available through
-`Exchange.closeError?` and does not replace the response outcome.
+`Exchange.closeError?` and does not replace an already-decided one-shot response outcome; a pooled
+carrier's failed exchange cleanup and the standalone client's non-clean teardown instead return the
+typed cleanup error rather than silently discarding it, while a clean teardown preserves the
+original outcome.
 
 Pull through completion or a terminal failure to release the carrier. `Exchange.close` does the
 same for an early exchange without pulling an unwritten source. If a caller abandons a live
@@ -323,6 +398,28 @@ that peer directory afterwards.
 
 ```bash
 nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake build && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
+```
+
+The standalone client contract `check/ClientStandaloneContract.lean` is a standalone Lean file with
+no `lake_exe` target; it imports `TransportStd.Client` and the pure `Http.Client` values, so it
+runs from the package Lake environment with no LeanIn dynamic libraries loaded. It prints one
+`PASS <id>: ...` or `FAIL <id>: ...` line per row CL1–CL11 and exits nonzero on failure. CL1–CL2
+pin the pure negotiation plan and construction-refusal rows and the profile
+defaults/auth/overrides merge; CL3–CL4 drive a same-origin redirect with per-hop signing and a
+cross-origin redirect refused before any foreign connection or write; CL5–CL6 cover connection
+reuse/serialization, close idempotence, later-run `.closed` refusal, and the body bound with no
+unbounded fallback; CL7–CL9 cover signer refusal before any write, per-worker acquisition typed
+unsupported with no socket, and unresolved/foreign initial destinations refused before any socket;
+CL10–CL11 cover retry/replay gated by signer `allowRetry` and lazy first-run connection opening. It
+compiles the tracked `peer/peer.c` into a fresh temporary directory under
+`packages/transport-std/.lake/build/client-standalone-contract/` with `cc` on `PATH`, uses
+check-owned loopback listeners beside it, uses no public network or TLS, and removes its temporary
+peer directory afterwards. The root command builds the root `Http` library (including
+`Http.Client.Request`) and the package `TransportStd` library (including `TransportStd.Client`),
+then runs the contract from the package environment:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneContract.lean'
 ```
 
 With the local peer present, `transport-std-check` prints one `PASS` or `FAIL` line per case; it
