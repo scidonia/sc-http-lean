@@ -191,8 +191,9 @@ keep one connection; a differing port opens the next session), same-origin crede
 cross-origin credentials stripped with `:authority` rebound per hop, the buffered and streamed
 replay matrix including a started source's blocked 307 returned as-is and a body-dropping 302
 followed without reopening the source, and the early-response rows), plus the standalone
-connect-placement, wake-key, owner-affinity and pinned-receive contracts under `check/contracts/`
-described under Build and check.
+connect-placement, wake-key, owner-affinity, pinned-receive and outbound-mailbox contracts under
+`check/contracts/` and the top-level `check/H2OutboundLaneHandoffContract.lean`, described under
+Build and check.
 
 ## Requirements
 
@@ -496,8 +497,8 @@ Seven standalone contracts carry their run commands in their file headers and ha
 target, so each runs through `lake env lean ... --run` after `lake build TransportLeanin`; the
 five under `check/contracts/` and the top-level `check/H2OutboundLaneHandoffContract.lean` also
 take a peer compiled into a temporary directory outside the repository, and each wraps its Lean
-program in a process timeout. The first four load the three LeanIn library `--load-dynlib` flags;
-the commands that import `TransportLeanin.H2.Outbound` also load the LaneHandoff common and Mpsc
+program in a process timeout. All seven load the three LeanIn library `--load-dynlib` flags; the
+commands that import `TransportLeanin.H2.Outbound` also load the LaneHandoff common and Mpsc
 libraries.
 `check/contracts/ConnectPlacementContract.lean` pins a driven-lane `Outbound.connect`: a lane-1
 task on a three-carrier executor, with lane 0's carrier thread held from the B-open wait through
