@@ -36,6 +36,12 @@ runs the final measurement pass on the merged collector.
   amendment adding them to F2's owned paths records the wiki-stage decision that an item
   introducing a public module/field/check must be able to repair every page asserting the
   old contract.
+- #103 is pulled into this wave as H2S (an h2-shared/non-dispatched serving variant:
+  p-carrier accept, each accepted connection handled by one owner worker inline, plus the
+  caller-owned/shared entry the runtime supports), and its benchmarking half is split to
+  H2B (#159, the multi-worker h2-inline / h2-shared bench arm and serving-matrix contracts).
+  H2S follows F2/F4/S2 because it owns the shared H2/Server imports and docs; H2B follows
+  H2S/B1/F3 because it edits the bench driver and scripts.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
   (#150); the final verification item (#151) records the measured rows and updates the
   performance record after all code items land.
@@ -44,7 +50,7 @@ runs the final measurement pass on the merged collector.
 
 - **#152 — adopt leanin#246 single-owner machine-direct raw fast path.** Blocked on
   upstream `scidonia/leanin#246` (queued after LeanIn 0.25 #243/#244); stays `blocked,next`.
-- **#103, #58** (awaiting a use case) and **#70** (provisioning decision) remain `later`.
+- **#58** (awaiting a use case) and **#70** (provisioning decision) remain `later`.
 - No HTTP/3 transport implementation; the protocol preference reserves the seam.
 
 ```json
@@ -343,6 +349,56 @@ runs the final measurement pass on the merged collector.
       "commit": "http: add request signer injection for client attempts and hops"
     },
     {
+      "id": "H2S",
+      "title": "H2 serving variants and h2-shared route",
+      "outcome": "Adds the missing non-dispatched HTTP/2 serving variants from #103 on the shared pure core: a first-class h2-shared route with p-carrier accept and per-connection owner-lane inline handling (no per-stream mailbox dispatch), plus the caller-owned/shared entry the runtime supports, with public contract checks; existing serveH2/serveDispatched behavior unchanged; full gate green; #103 closes.",
+      "dependsOn": [
+        "F2",
+        "F4",
+        "S2"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check/H2SharedServeContract.lean",
+        "packages/http-server-leanin/README.md",
+        "README.md",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "contracts pin multi-worker accept with one connection handled by one owner worker inline, and the caller-owned/shared route or its recorded runtime prerequisite",
+        "existing H2/mixed contracts, conformance suite and full gate green on final bytes"
+      ],
+      "commit": "http-server-leanin: add the H2 shared serving variant"
+    },
+    {
+      "id": "H2B",
+      "title": "Add H2 serving-shape benchmark arms",
+      "outcome": "bench-serving and the serving-matrix contracts expose multi-worker h2-inline / h2-shared arms (including the route from #103) with --workers N, preserving h2-serve/h2-serve-4; loopback bench shape contract/check green from repo root; help/docs updated; #159 closes.",
+      "dependsOn": [
+        "B1",
+        "F3",
+        "H2S"
+      ],
+      "ownedPaths": [
+        "bench/ServeBench.lean",
+        "bench/scripts/",
+        "bench/contracts/h2-serving-shape.sh",
+        "bench/contracts/serving-modes.sh",
+        "bench/contracts/serving-matrix-shape.sh",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "bench-serving accepts the multi-worker inline / h2-shared arm with --workers N and produces the loopback row; existing h2-serve/h2-serve-4 behavior unchanged",
+        "bench shape contract/check green from the repository root; help and docs reflect the arm"
+      ],
+      "commit": "bench: add the H2 serving-shape arms"
+    },
+    {
       "id": "V1",
       "title": "Final H1 verification and performance record update",
       "outcome": "After all items land, the fixture and gated callgrind workload run on the merged collector; before/after rows and host/construction details are recorded in docs/PERFORMANCE.md with doc contracts updated; full gate and conformance suite green on final bytes; #151 closes.",
@@ -358,7 +414,9 @@ runs the final measurement pass on the merged collector.
         "F1",
         "F2",
         "F3",
-        "F4"
+        "F4",
+        "H2S",
+        "H2B"
       ],
       "ownedPaths": [
         "docs/PERFORMANCE.md",
