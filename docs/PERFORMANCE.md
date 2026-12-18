@@ -2220,6 +2220,7 @@ flake.
   nix develop "path:$PWD" -c bash bench/contracts/microbench-structure.sh
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
+  nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-build-failure.sh
   nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serve-4-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/paired-serving-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/paired-dispatcher-shape.sh

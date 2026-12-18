@@ -1324,6 +1324,14 @@ and outbound mailbox revert (LeanIn v0.22.1)**.
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
   ```
+- Serving matrix build failure: asserts the matrix driver reports a failed `bench-serving` build or
+  a missing binary as an exact `FAIL` line on stderr and exits nonzero while keeping the stub build
+  marker and any `matrix-meta` or `matrix` line off stdout, with a same-run control that the shared
+  matrix-line detector matches `matrix-meta` and `matrix` samples and rejects carrier, indented,
+  and `PASS` samples:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-build-failure.sh
+  ```
 - Paired `h2-serve-4` driver shape: asserts the paired driver prints keyed metadata and
   alternating A/B paired lines with load before and after, clean counts, and raw files, with
   values never asserted:
