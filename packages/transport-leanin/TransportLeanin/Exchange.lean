@@ -20,7 +20,7 @@
   handle — and callers issue their exchanges through `Runtime.runOn` on the loop and executor they
   own. One definition, `closePinned`, is the package's only pinned teardown, reached through the
   pinned TCP record's `close`; on
-  LeanIn 0.10 it is the handle's owner-lane close, which is the only teardown the pinned surface
+  pinned LeanIn v0.23.0 it is the handle's owner-lane close, which is the only teardown the pinned surface
   offers, so a runtime that later gains a foreign close or cancel changes that definition alone.
 
   The carrier seam is one `Link`: a read reports data, a clean end, a stop, or an expiry; a write
@@ -352,7 +352,7 @@ private def writeTransport (transport : Transport) (bytes : ByteArray) :
 
 /-- The package's one PinnedClient teardown seam.
 
-LeanIn 0.10's pinned surface has no foreign close and no cancel: its close is owner-only and no
+The pinned LeanIn v0.23.0 surface has no foreign close and no cancel: its close is owner-only and no
 write is abortable, so the supported teardown is this owner-lane close, and it must be issued on
 the carrier that connected the handle. Every release in this package — a connect that failed or
 missed the absolute deadline, an exchange or stream failure, a takeover, and a pooled carrier's
@@ -611,7 +611,7 @@ private structure OwnerIdentity where
 /-- The executing step's owner identity, read at that step.
 
 Kept in CPS form: no public machine-awaitable operation exposes the firing `Task.Ctx` identity
-(`executorToken`/`worker?`) at this LeanIn version, and a machine's `awaitOp` synthesizes an ownerless
+(`executorToken`/`worker?`) at pinned LeanIn v0.23.0, and a machine's `awaitOp` synthesizes an ownerless
 context, so a machine body cannot read the owner identity this step recorded. Flip when LeanIn ships a
 machine-awaitable current-step identity read or a context-preserving await. -/
 private def stepOwner? : LeanIn.Task.Async (Option OwnerIdentity) :=
@@ -2207,7 +2207,7 @@ announced reaches completion, failure or abort, so the exactly-once announce bra
 the four admission branches stay inline in the job with the same typed results and error text, and
 the pool submission is awaited through `LeanIn.Async.awaitOp` on the exchange's shared push. A raw
 IO step throw from the pool submission (`BlockingPool.submit`, which throws only once the pool is
-shutting down) lies outside the compiled finalizer guarantee because LeanIn's finalizer lowering does
+shutting down) lies outside the compiled finalizer guarantee because pinned LeanIn v0.23.0's finalizer lowering does
 not wrap a raw step throw, so that path escapes without the finalizer's false announcement. No public
 exchange entry reaches it: every `pool.shutdown` call site sets `sourceAbandoned` or `ended` before
 shutting down, and `startSourceStep` runs only from `sendingStep` when both flags are false. -/
