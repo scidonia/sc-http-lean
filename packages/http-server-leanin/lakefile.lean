@@ -248,3 +248,12 @@ lean_exe «http-server-leanin-h1-machine-contract» where
   root := `H1MachineContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 compatibility fast-path contract: loopback exchanges through the public
+`HttpServerLeanin.H1.serveConn` route pin keep-alive, framing, continue, streaming, refusal and
+bodyless fast-path behavior. It is not a default target and links with the same native arguments
+as the route checks. -/
+lean_exe «http-server-leanin-h1-compat-fastpath-contract» where
+  root := `H1CompatFastPathContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
