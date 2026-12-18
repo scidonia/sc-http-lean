@@ -571,6 +571,35 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
           "to": "All six LeanIn pin surfaces move to v0.22.1 (tag commit cc6a4c3987580e1473dd51e3fe70974e92933d1b, rev read back from each manifest and materialized checkout; carries the #233 fix fe81681): the four adapter/contracts lakefiles, the six manifests (three adapters, nested contracts, tests/suite, bench), the pin statements in the READMEs/AGENTS/THIRD_PARTY, and the full check gate plus bench contracts are green at the new pin, including a >=20-run C5 same-loop pool repeat with zero failures and the 40/40 multi-carrier h2 repro. W13 (LaneHandoff adoption) follows on the bumped tree, its gate (the tag and leanin#229) now satisfied."
         }
       ]
+    },
+    {
+      "revision": 9,
+      "source": "#steering",
+      "reason": "W13's outcome requires a paired bench before/after recorded in docs/PERFORMANCE.md (and the bench harness may need a paired arm); add bench and docs/PERFORMANCE.md to its owned paths before dispatch",
+      "changes": [
+        {
+          "item": "W13",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+            "packages/transport-leanin/check",
+            "packages/http-server-leanin/check",
+            "AGENTS.md"
+          ],
+          "to": [
+            "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+            "packages/transport-leanin/check",
+            "packages/http-server-leanin/check",
+            "AGENTS.md",
+            "bench",
+            "docs/PERFORMANCE.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/v023-machine-line",
@@ -966,9 +995,11 @@ composition (moved by W2), and the drain combinator's adoption surface (W4).
       "ownedPaths": [
         "packages/transport-leanin/TransportLeanin/H2/Outbound.lean",
         "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
-        "packages/transport-leanin/check/",
-        "packages/http-server-leanin/check/",
-        "AGENTS.md"
+        "packages/transport-leanin/check",
+        "packages/http-server-leanin/check",
+        "AGENTS.md",
+        "bench",
+        "docs/PERFORMANCE.md"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
