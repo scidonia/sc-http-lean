@@ -91,6 +91,10 @@ implements those decisions.
   also granted `Http/Client.lean` (one-line re-export), `tests/session/Check.lean` and
   `tests/suite/EngineCases.lean` (minimal `.signer` exhaustive-match arms); `Transport.lean`
   stays unchanged with stream signer failures mapped to `StreamPolicyFailure`.
+- F3T owns the TransportStd package README and root README/AGENTS updates for the new
+ public `TransportStd.Client` standalone shape and `ClientStandaloneContract` inventory;
+ those root docs are shared additively with later client/V1 entries and were granted at
+ the F3T wiki stage.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
  (#150); the final verification item (#151) records the measured rows and updates the
  performance record after all code items land.
@@ -436,6 +440,33 @@ implements those decisions.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 13,
+      "source": "#proposal",
+      "reason": "F3T's wiki stage required root README.md (TransportStd.Client overview bullet) and AGENTS.md (ClientStandaloneContract inventory and run command); conductor granted both.",
+      "changes": [
+        {
+          "item": "F3T",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-std/TransportStd/Client.lean",
+            "packages/transport-std/TransportStd/Pool.lean",
+            "packages/transport-std/check/ClientStandaloneContract.lean",
+            "packages/transport-std/README.md"
+          ],
+          "to": [
+            "packages/transport-std/TransportStd/Client.lean",
+            "packages/transport-std/TransportStd/Pool.lean",
+            "packages/transport-std/check/ClientStandaloneContract.lean",
+            "packages/transport-std/README.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/v025-now",
@@ -756,7 +787,9 @@ implements those decisions.
         "packages/transport-std/TransportStd/Client.lean",
         "packages/transport-std/TransportStd/Pool.lean",
         "packages/transport-std/check/ClientStandaloneContract.lean",
-        "packages/transport-std/README.md"
+        "packages/transport-std/README.md",
+        "README.md",
+        "AGENTS.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
