@@ -14,6 +14,9 @@ rounds=3
 messages=500
 upgrades=100
 warmup=20
+connections=4
+in_flight=4
+workers=4
 out_dir=""
 
 wait_tick_seconds=0.1
@@ -32,7 +35,7 @@ tmp_dir=""
 server_fd_open=0
 
 usage() {
-  printf 'usage: bash bench/scripts/run-websocket-bench.sh [--rounds N] [--messages N] [--upgrades N] [--warmup N] [--out DIR]\n' >&2
+  printf 'usage: bash bench/scripts/run-websocket-bench.sh [--rounds N] [--messages N] [--upgrades N] [--warmup N] [--connections N] [--in-flight N] [--workers N] [--out DIR]\n' >&2
 }
 
 fail() {
@@ -110,6 +113,33 @@ while [ "$#" -gt 0 ]; do
     warmup="${1#--warmup=}"
     shift
     ;;
+  --connections)
+    [ "$#" -ge 2 ] || fail "--connections expects a value"
+    connections="$2"
+    shift 2
+    ;;
+  --connections=*)
+    connections="${1#--connections=}"
+    shift
+    ;;
+  --in-flight)
+    [ "$#" -ge 2 ] || fail "--in-flight expects a value"
+    in_flight="$2"
+    shift 2
+    ;;
+  --in-flight=*)
+    in_flight="${1#--in-flight=}"
+    shift
+    ;;
+  --workers)
+    [ "$#" -ge 2 ] || fail "--workers expects a value"
+    workers="$2"
+    shift 2
+    ;;
+  --workers=*)
+    workers="${1#--workers=}"
+    shift
+    ;;
   --out)
     [ "$#" -ge 2 ] || fail "--out expects a directory"
     out_dir="$2"
@@ -151,6 +181,24 @@ fi
 case "$warmup" in
 '' | *[!0-9]*) fail "--warmup expects a non-negative integer, got '$warmup'" ;;
 esac
+case "$connections" in
+'' | *[!0-9]*) fail "--connections expects a positive integer, got '$connections'" ;;
+esac
+if [ "$connections" -lt 1 ]; then
+  fail "--connections must be at least 1, got $connections"
+fi
+case "$in_flight" in
+'' | *[!0-9]*) fail "--in-flight expects a positive integer, got '$in_flight'" ;;
+esac
+if [ "$in_flight" -lt 1 ]; then
+  fail "--in-flight must be at least 1, got $in_flight"
+fi
+case "$workers" in
+'' | *[!0-9]*) fail "--workers expects a positive integer, got '$workers'" ;;
+esac
+if [ "$workers" -lt 1 ]; then
+  fail "--workers must be at least 1, got $workers"
+fi
 
 if ! [ -f bench/lakefile.lean ] || ! [ -f bench/WebSocketBench.lean ]; then
   fail "run from the repository root (bench/lakefile.lean not found under $PWD)"
@@ -229,7 +277,8 @@ if [ -z "$ceiling_port" ]; then
 fi
 
 driver_args=(--port "$ws_port" --ceiling-port "$ceiling_port"
-  --rounds "$rounds" --messages "$messages" --upgrades "$upgrades" --warmup "$warmup")
+  --rounds "$rounds" --messages "$messages" --upgrades "$upgrades" --warmup "$warmup"
+  --connections "$connections" --in-flight "$in_flight" --workers "$workers")
 
 log_file=""
 if [ -n "$out_dir" ]; then
