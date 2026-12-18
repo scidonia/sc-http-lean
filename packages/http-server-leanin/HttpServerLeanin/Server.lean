@@ -293,9 +293,9 @@ private def requestHeadScan (head : Http.H1.RequestHead) : RequestHeadScan :=
     let mut hasTransferEncoding := false
     let mut clientRequestsClose := false
     for header in head.headers do
-      if header.nameEq "transfer-encoding" then
+      if header.name.length == 17 && header.nameEq "transfer-encoding" then
         hasTransferEncoding := true
-      if header.nameEq "connection" then
+      else if header.name.length == 10 && header.nameEq "connection" then
         if (header.value.splitOn ",").any (fun option =>
             option.trimAscii.toString.toLower == "close") then
           clientRequestsClose := true
@@ -528,11 +528,13 @@ private def scanResponseHeaders (headers : Array Http.Header) : ResponseHeadScan
     let mut connectionClose := false
     let mut kept : Array Http.Header := #[]
     for header in headers do
-      if header.nameEq "transfer-encoding" then
+      if header.name.length == 17 && header.nameEq "transfer-encoding" then
         hasTransferEncoding := true
-      if header.nameEq "content-length" then
+        kept := kept.push header
+      else if header.name.length == 14 && header.nameEq "content-length" then
         contentLengths := contentLengths.push header.value
-      if header.nameEq "connection" then
+        kept := kept.push header
+      else if header.name.length == 10 && header.nameEq "connection" then
         if (header.value.splitOn ",").any (fun option =>
             option.trimAscii.toString.toLower == "close") then
           connectionClose := true
