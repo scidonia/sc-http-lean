@@ -127,6 +127,14 @@ structure H2Options where
   and no stop arm. -/
   readControls : PinnedReadControls := {}
 
+/-- The non-dispatched HTTP/2 route's options: the server's advertised SETTINGS and the
+connection reader's per-call read controls. Handler dispatch is fixed `.inline`. -/
+structure H2InlineOptions where
+  /-- The server's advertised HTTP/2 settings. -/
+  serverSettings : Http.H2.ServerSettings := {}
+  /-- Per-call controls for the connection reader's reads. Default `{}`. -/
+  readControls : PinnedReadControls := {}
+
 /-- One failure observation `serveH2` reports through its required `onFailure` callback. A
 stream-scoped failure is local to one stream and leaves the connection serving its siblings; a
 connection-scoped failure ends the connection after its GOAWAY. -/
@@ -2650,5 +2658,30 @@ def serveH2 {cap : Nat} {Context : Type}
       throw error
   H2Internal.StageInstrument.dump instrument
   pure result
+
+/-- Serve HTTP/2 on LeanIn's pinned group-carrier route with a fixed inline handler dispatch: the
+h2-shared serving shape. The group accepts on `p` carriers of `executor`, so every accepted
+connection is a `PinnedConn` body owned by the loop that accepted it, and the route's handler
+dispatch is fixed `.inline`: no per-stream mailbox channel, worker computation, or channel work
+item is created, the connection's owner lane buffers the request body and runs each stream's
+handler computation itself, and within one connection the next inline stream's handler starts only
+after the previous one returns. The route is `serveH2` with `dispatch := .inline`;
+`H2InlineOptions` carries only the advertised `serverSettings` and the connection reader's
+`readControls`, so a mailbox dispatch is unrepresentable. Connection machine, reader, writer, body
+cursors, failure policy, blocking-pool response sources, stage instrument, and the `count?`,
+`forceHandoff` and `announce` group startup controls are those of `serveH2` unchanged. -/
+def serveH2Inline {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress) (handler : H2Handler Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2InlineOptions := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ()) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  serveH2 executor handlerContext p address handler onFailure
+    { serverSettings := options.serverSettings, dispatch := .inline,
+      readControls := options.readControls }
+    count? forceHandoff announce
 
 end HttpServerLeanin
