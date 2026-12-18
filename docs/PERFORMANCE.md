@@ -2343,11 +2343,11 @@ either outbound arm or either guard, so the design is accepted.
 **Limits:** these are workstation development-loop baselines on a shared host with background
 load (dispatcher load_before/load_after 12.93-15.14; `h2-serve-4` 18.56-18.76;
 `h1-dispatched-mailbox` 17.62-18.46) and ambient noise; no CPU pinning was used. Two earlier
-3-round dispatcher sessions on the same host under load 17.93-17.95 produced mixed baseline rows
+3-round dispatcher sessions on the same host under load 16.98-18.27 produced mixed baseline rows
 (medians -6.23% and -5.05%, B lower in 4/6 and 5/6 pass rows) while the worker0-contention arm
 improved in both (+17.25% with B higher 5/6, and +12.72% with B higher 6/6); two 5-round sessions
-produced baseline +9.60% (B higher 7/10) and +2.42% (B higher 6/10) and contention +15.46% (B
-higher 10/10) and +17.29% (B higher 8/10). The 10-round confirmation recorded here is the primary
+produced baseline +9.60% (B higher 7/10) and +2.42% (B higher 7/10) and contention +15.46% (B
+higher 10/10) and +17.29% (B higher 9/10). The 10-round confirmation recorded here is the primary
 construction for the decision; the earlier sessions expose shared-host load variance on the
 baseline arm while worker0-contention improves consistently. The `h2-serve-4` guard's wide arm A
 range and +28.17% delta carry no causal attribution because the route executes neither mailbox
