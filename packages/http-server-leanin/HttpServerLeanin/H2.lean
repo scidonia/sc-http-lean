@@ -5,13 +5,13 @@
   connection runs the handshake and frame loop: a compiled reader child spawned on that lane parks
   on the connection's receive and forwards octets into the connection's event channel; the
   connection machine reads frames from those octets in wire order, feeds each frame to the pure
-  server core in `Http.H2.Server`, and performs the core's delivery actions on the owner lane. One
-  persistent writer child on the same lane owns the socket write side: coalesced write batches enter
-  its bounded FIFO channel and the protocol machine awaits each batch's completion and typed error
-  before advancing, so only the owner writes and every frame keeps its wire order. The event channel
-  is also the wake path for work completed off the owner lane, so a response whose handler completes
-  while the client sends nothing further is framed and written without waiting for another client
-  frame.
+  server core in `Http.H2.Server`, and performs the core's delivery actions on the owner lane. The
+  connection machine owns the socket write side: it awaits each coalesced write batch through
+  `PinnedConn.sendAsync` (one chunk) or `PinnedConn.sendAllAsync` (several chunks) on the owner
+  lane's machine-await before advancing, so only the owner writes and every frame keeps its wire
+  order. The event channel is also the wake path for work completed off the owner lane, so a
+  response whose handler completes while the client sends nothing further is framed and written
+  without waiting for another client frame.
 
   Under the default `.mailbox` dispatch (`H2Options.dispatch`), each request stream gets one
   bounded mailbox channel with one receiving computation: the stream's worker task, spawned on the
@@ -285,25 +285,15 @@ private def streamMailboxCapacity : Nat := 8
 
 private def eventChannelCapacity : Nat := 256
 
-private def writeChannelCapacity : Nat := 16
-
-/-- One write batch queued for the connection's persistent owner-lane writer: the encoded chunks
-to send in FIFO order and the completion cell the protocol machine awaits before advancing.
-Several chunks go out in one `PinnedConn.sendAll`; a single chunk uses `PinnedConn.send`. -/
-private structure WriteRequest where
-  chunks : Array ByteArray
-  completion : LeanIn.Task.Join (Except IO.Error Unit)
-
 /-- The connection's serving state threaded through its compiled machines: the handler closure
-over the caller's context, the dispatch selection, the event and write channels, the owner
-bookkeeping refs, the failure callback, the stage record, and the owner and shared routes. -/
+over the caller's context, the dispatch selection, the event channel, the owner bookkeeping refs,
+the failure callback, the stage record, and the owner and shared routes. -/
 private structure ConnectionRuntime where
   handler : H2Request → LeanIn.Task.EAsync IO.Error Http.Server.Response
   pool : LeanIn.Runtime.BlockingPool
   hooks : LeanIn.Runtime.Hooks
   dispatch : H2Dispatch
   events : LeanIn.Task.Sync.Channel ServerEvent
-  writes : LeanIn.Task.Sync.Channel WriteRequest
   streamsRef : IO.Ref (Array StreamRuntime)
   inlineRef : IO.Ref InlineState
   stage? : Option StageConnection
@@ -622,78 +612,6 @@ private async def recvEventMachine (pc : LeanIn.Runtime.PinnedConn)
   | .value event => return (some event)
   | .closed => return none
   | .empty => return none
-
-/-- The closed-channel error one write batch reports if the connection's write channel was
-closed before the request entered it. -/
-private def writeChannelClosedError : IO.Error :=
-  .userError "the HTTP/2 write channel is closed"
-
-/-- Await one join cell as a task computation. -/
-private def awaitJoin {α : Type} (cell : LeanIn.Task.Join α) :
-    LeanIn.Task.Async α :=
-  ⟨fun k ctx => LeanIn.Task.Join.onReady cell ctx k⟩
-
-/-- Submit one write batch to the connection's persistent writer and await its completion: make
-the one-shot completion cell, queue the request on the bounded write channel (which parks while
-full), and await the settlement the writer publishes after its socket write. The result is the
-writer's typed outcome: `.ok ()` when the write completed, or the `IO.Error` it failed with. -/
-private def writeRequestOp (writes : LeanIn.Task.Sync.Channel WriteRequest)
-    (chunks : Array ByteArray) : LeanIn.Task.Async (Except IO.Error Unit) := do
-  let completion ← LeanIn.Task.Async.ofIO
-    (LeanIn.Task.Join.new : IO (LeanIn.Task.Join (Except IO.Error Unit)))
-  let request : WriteRequest := { chunks := chunks, completion := completion }
-  let sent ← LeanIn.Task.Sync.Channel.send writes request
-  match sent with
-  | .sent => awaitJoin completion
-  | .closed => pure (.error writeChannelClosedError)
-  | .full => pure (.error writeChannelClosedError)
-
-/-- Wait for the next write request, first settling the previous request's completion cell on the
-owner lane. Settling the previous completion before parking the receive keeps one shared await
-per write while every request's completion is observed in FIFO order. -/
-private def writerWaitOp (pusher : LeanIn.Task.Item → BaseIO Unit)
-    (writes : LeanIn.Task.Sync.Channel WriteRequest)
-    (pending : Option (LeanIn.Task.Join (Except IO.Error Unit) × Except IO.Error Unit)) :
-    LeanIn.Task.Async (LeanIn.Task.Sync.RecvResult WriteRequest) := do
-  match pending with
-  | some (completion, outcome) =>
-      let _ ← LeanIn.Task.Async.ofIO
-        (LeanIn.Task.Join.resolve completion pusher outcome)
-      pure ()
-  | none => pure ()
-  LeanIn.Task.Sync.Channel.recv writes
-
-/-- The connection's persistent owner-lane writer: one Pinned child per connection that consumes
-write requests in FIFO order, writes each with `PinnedConn.send` (one chunk) or
-`PinnedConn.sendAll` (several chunks), resolves the request's completion cell with success or the
-typed `IO.Error`, and exits when the write channel closes. Resolving the previous completion
-inside the next receive await keeps one shared crossing per write. -/
-private partial def writerLoop (pc : LeanIn.Runtime.PinnedConn)
-    (pusher : LeanIn.Task.Item → BaseIO Unit)
-    (writes : LeanIn.Task.Sync.Channel WriteRequest)
-    (pending : Option (LeanIn.Task.Join (Except IO.Error Unit) × Except IO.Error Unit)) :
-    LeanIn.Runtime.Pinned Unit := do
-  let received : LeanIn.Task.Sync.RecvResult WriteRequest ←
-    LeanIn.Runtime.Pinned.awaitShared
-      (LeanIn.Runtime.Shared.ofEAsync
-        (LeanIn.Task.EAsync.ofAsync (writerWaitOp pusher writes pending)))
-  match received with
-  | .value request =>
-      let outcome : Except IO.Error Unit ←
-        try
-          match request.chunks.size with
-          | 0 => pure (.ok ())
-          | 1 =>
-              let _ ← LeanIn.Runtime.PinnedConn.send pc request.chunks[0]!
-              pure (.ok ())
-          | _ =>
-              let _ ← LeanIn.Runtime.PinnedConn.sendAll pc request.chunks
-              pure (.ok ())
-        catch error =>
-          pure (.error error)
-      writerLoop pc pusher writes (some (request.completion, outcome))
-  | .closed => pure ()
-  | .empty => pure ()
 
 /-- The text of one carrier network error, without re-classifying it. -/
 private def netMessage : LeanIn.Net.Error → String
@@ -1679,14 +1597,30 @@ private partial def encodeWriteBatch (state : Http.H2.Server.State)
           | .ok bytes => encodeWriteBatch state rest (chunks.push bytes)
       | _ => .ok chunks actions
 
-/-- Submit one coalesced write batch to the connection's writer and return its typed outcome. -/
+/-- Submit one coalesced write batch from the compiled connection machine: an empty batch is an
+explicit `.ok ()`, one chunk awaits `PinnedConn.sendAsync`, and several chunks go out as one
+`PinnedConn.sendAllAsync` submission in program order. The machine awaits the operation through
+the connection route's owner-lane machine-await and maps a `LeanIn.Net.Error` to its readable
+carrier detail, so the write completes before the protocol machine advances. -/
 private async def writeChunksMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (chunks : Array ByteArray) :
     Except IO.Error Unit := do
-  let _unused := pc
-  let outcome : Except IO.Error Unit :=
-    await (LeanIn.Async.awaitOp connection.push (writeRequestOp connection.writes chunks))
-  return outcome
+  match chunks.size with
+  | 0 => return (.ok ())
+  | 1 =>
+      let outcome : Except LeanIn.Net.Error Unit :=
+        await (LeanIn.Async.awaitOp connection.push
+          (LeanIn.Runtime.PinnedConn.sendAsync pc chunks[0]!))
+      match outcome with
+      | .ok () => return (.ok ())
+      | .error error => return (.error (.userError (netMessage error)))
+  | _ =>
+      let outcome : Except LeanIn.Net.Error Unit :=
+        await (LeanIn.Async.awaitOp connection.push
+          (LeanIn.Runtime.PinnedConn.sendAllAsync pc chunks))
+      match outcome with
+      | .ok () => return (.ok ())
+      | .error error => return (.error (.userError (netMessage error)))
 
 /-- Deliver one stream head through the selected dispatch policy. -/
 private def dispatchHeadIO (connection : ConnectionRuntime) (streamId : UInt32)
@@ -1724,8 +1658,9 @@ private def publishStreamIO (connection : ConnectionRuntime) (streamId : UInt32)
   | .inline => closeInlineStreamIO connection.inlineRef streamId isReset
 
 /-- Apply one core action list's effects and writes: contiguous `.writeFrame` actions coalesce into
-one writer request sent with `sendAll`, and the delivery actions run on the owner lane. Returns
-the failure that ends the connection, or `none` when the whole list completed. -/
+one write batch submitted with `PinnedConn.sendAsync` (one chunk) or `PinnedConn.sendAllAsync`
+(several chunks), and the delivery actions run on the owner lane. Returns the failure that ends
+the connection, or `none` when the whole list completed. -/
 private async def performActionsMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (state : Http.H2.Server.State)
     (actions : List Http.H2.Server.Action) :
@@ -2222,9 +2157,9 @@ private def handshakeEofError (detail : Option String) :
 
 /-- Read the client's 24-octet connection preface and initial SETTINGS frame from the event
 channel, validate them through `acceptClientHandshake`, and write the server's SETTINGS and the
-SETTINGS acknowledgement through the connection writer. Returns the initial client settings and
-the octets already read past the handshake, or the typed connection-level failure that ends the
-connection. -/
+SETTINGS acknowledgement from the compiled connection machine. Returns the initial client
+settings and the octets already read past the handshake, or the typed connection-level failure
+that ends the connection. -/
 private async def readHandshakeMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime)
     (serverSettings : Http.H2.ServerSettings) (buffer : ByteArray) :
@@ -2320,8 +2255,8 @@ private async def processFramesMachine (pc : LeanIn.Runtime.PinnedConn)
 
 /-- Write a GOAWAY frame for a connection-level failure as a best-effort last frame: the carrier
 may already be closed, and a carrier write failure is swallowed because the connection is ending.
-The write goes through the connection's writer so FIFO ordering with earlier frames holds, and its
-completion is awaited before the connection closes. -/
+The write goes through the compiled connection machine's awaited send so FIFO ordering with
+earlier frames holds, and it completes before the connection closes. -/
 private async def writeGoAwayBestEffortMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (state : Http.H2.Server.State)
     (error : Http.H2.Server.ServerError) : Unit := do
@@ -2616,10 +2551,8 @@ private async def connectionMachine (pc : LeanIn.Runtime.PinnedConn)
       await (connectionLoopMachine.run pc connection state rest #[])
       return ()
 
-/-- Serve one accepted HTTP/2 connection on its owner lane: create the event and write channels,
-spawn the persistent owner-lane writer child, and launch the connection's one long-lived compiled
-machine through the connection route. The writer channel closes and the writer child settles
-before this returns. -/
+/-- Serve one accepted HTTP/2 connection on its owner lane: create the event channel and launch the
+connection's one long-lived compiled machine through the connection route. -/
 private def serveConnection {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
     (context : Context) (handler : H2Handler Context)
@@ -2634,7 +2567,6 @@ private def serveConnection {cap : Nat} {Context : Type}
         let stage ← instrument.beginConnection
         pure (hooks, some stage)
   let events ← ownerIO pc (LeanIn.Task.Sync.Channel.new ServerEvent eventChannelCapacity)
-  let writes ← ownerIO pc (LeanIn.Task.Sync.Channel.new WriteRequest writeChannelCapacity)
   let streamsRef ← ownerIO pc (IO.mkRef (#[] : Array StreamRuntime))
   let inlineRef ← ownerIO pc (IO.mkRef ({} : InlineState))
   let clock := options.readControls.clock?.getD (LeanIn.Runtime.Clock.live hooks)
@@ -2652,52 +2584,37 @@ private def serveConnection {cap : Nat} {Context : Type}
       pure ()
   let connection : ConnectionRuntime :=
     { handler := routeHandler, pool := pool, hooks := hooks, dispatch := options.dispatch
-      events := events, writes := writes, streamsRef := streamsRef, inlineRef := inlineRef
+      events := events, streamsRef := streamsRef, inlineRef := inlineRef
       stage? := stage?, onFailure := onFailure, clock := clock, readControls := readControls
       push := push, sharedPush := sharedPush, spawnWorker := spawnWorker }
-  let writerTask ← LeanIn.Runtime.Pinned.spawn
-    (writerLoop pc push writes
-      (none : Option (LeanIn.Task.Join (Except IO.Error Unit) × Except IO.Error Unit)))
-  let closeWriter : LeanIn.Runtime.Pinned Unit := do
-    let _ ← LeanIn.Runtime.Pinned.awaitShared
-      (LeanIn.Runtime.Shared.ofEAsync
-        (LeanIn.Task.EAsync.ofAsync
-          (LeanIn.Task.Async.ofIO (LeanIn.Task.Sync.Channel.close writes))))
-    let _ ← LeanIn.Runtime.Pinned.await writerTask
-    pure ()
   let run : LeanIn.Runtime.Pinned (Except IO.Error Unit) :=
     runPinnedMachine pc (fun pc' done abort =>
       connectionMachine.runWithAbort pc' connection options.serverSettings done abort)
-  try
-    let outcome ← run
-    closeWriter
-    match outcome with
-    | .ok () => pure ()
-    | .error error => throw error
-  catch error => do
-    try closeWriter catch _writerError => pure ()
-    throw error
+  let outcome ← run
+  match outcome with
+  | .ok () => pure ()
+  | .error error => throw error
 
 end H2Internal
 
 /-- Serve HTTP/2 on LeanIn's pinned group-carrier route. The group binds `address` on `p`
 carriers of `executor`, and every accepted connection is a `PinnedConn` body owned by the loop
 that accepted it. One connection owns the HTTP/2 protocol on its owner lane through one
-long-lived compiled connection machine and one persistent writer child: it answers the client's
-connection preface and initial SETTINGS with the server's SETTINGS and SETTINGS
-acknowledgement, reads frames in wire order through the pure `Http.H2.Server` core, and writes
-every frame the core emits (only the owner writes). `options.dispatch` selects how each request
-stream's handler work runs. Under the default `.mailbox`, each request stream's handler work is
-offered to that stream's bounded mailbox as an `H2WorkItem` implementing `Dispatch.MailboxJob`,
-with a single receiving computation per stream; the owner offers with `trySend` only, and a
-stalled worker's stream withholds its receive credit instead of parking the owner. Under
-`.inline`, no per-stream mailbox channel, worker computation, or channel work item is created: the
-owner buffers the request body on its lane (reporting each buffered piece as consumed) and, once
-the request side is complete — immediately for a bodyless request — runs the handler computation
-on the connection's owner lane, so the next inline stream's handler starts only after the
-previous one returns. Request body pieces carry the core's cumulative stream offsets and the body
-cursor asserts contiguity. A response body source's IO work runs on the route's blocking pool
-under both selections.
+long-lived compiled connection machine: it answers the client's connection preface and initial
+SETTINGS with the server's SETTINGS and SETTINGS acknowledgement, reads frames in wire order
+through the pure `Http.H2.Server` core, and writes every frame the core emits through awaited
+`PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` batches (only the owner writes).
+`options.dispatch` selects how each request stream's handler work runs. Under the default
+`.mailbox`, each request stream's handler work is offered to that stream's bounded mailbox as an
+`H2WorkItem` implementing `Dispatch.MailboxJob`, with a single receiving computation per stream;
+the owner offers with `trySend` only, and a stalled worker's stream withholds its receive credit
+instead of parking the owner. Under `.inline`, no per-stream mailbox channel, worker computation,
+or channel work item is created: the owner buffers the request body on its lane (reporting each
+buffered piece as consumed) and, once the request side is complete — immediately for a bodyless
+request — runs the handler computation on the connection's owner lane, so the next inline
+stream's handler starts only after the previous one returns. Request body pieces carry the core's
+cumulative stream offsets and the body cursor asserts contiguity. A response body source's IO
+work runs on the route's blocking pool under both selections.
 
 Failure policy: a handler or response-policy failure before any response byte is stream-local: it
 resets only that stream with `RST_STREAM(INTERNAL_ERROR)` and writes no response bytes for it

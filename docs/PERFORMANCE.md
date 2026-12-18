@@ -24,7 +24,10 @@ paired LaneHandoff `CommandMailbox` and `Dispatch.Mailbox` run at LeanIn `v0.22.
 the dispatch mailbox crossing and rejected the outbound mailbox crossing on measurement, is
 recorded under **Paired workstation run: Dispatch mailbox LaneHandoff adoption and outbound
 mailbox revert (LeanIn v0.22.1)**. A recorded workstation development-loop WebSocket concurrent
-echo run is recorded under **Recorded workstation development-loop WebSocket concurrent echo**.
+echo run is recorded under **Recorded workstation development-loop WebSocket concurrent echo**. A
+same-session paired `h2-serve-4` run comparing the W14 writer-bridge tree with the writer-bridge
+collapse at LeanIn `v0.23.0` is recorded under **Paired workstation run: h2-serve-4 writer-bridge
+collapse (LeanIn v0.23.0)**.
 
 ## Construction
 
@@ -122,6 +125,26 @@ What is measured, and what every row carries in common:
   base-to-`ba21375` production diff is limited to `Outbound.lean` and `Dispatch.lean`, while the
   reverted base-to-`599814a` production diff is limited to `Dispatch.lean` (outbound restored to
   base bytes).
+- **Paired writer-bridge collapse h2-serve-4 rows (req/s).** Two exported repository trees — arm
+  A at the W14 commit `587c848c684f129cf5158fe36364cf8062710f08` with LeanIn pin
+  `65072940b3526cebdc3ae7163676362059f760ce` (`v0.21.0`, persistent owner-lane `Pinned` writer
+  child) and arm B at the collapsed commit `ade73e68ec12d529dbee3fcff2f5af59dd8d08df` with LeanIn
+  pin `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` (`v0.23.0`, writer child and handoff path
+  retired, writes awaited from the compiled connection machine via
+  `PinnedConn.sendAsync`/`sendAllAsync`), both with `sc_tls` pin
+  `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` (`v0.7.0`) — are exported outside the repository with
+  `git archive` and each built with its own flake after materializing its own manifest pin
+  (`nix develop "path:$TREE" -c bash -c 'cd bench && lake build bench-serving'`). One session
+  alternates A then B for 10 measured rounds on the same host, with one discard 1000-request
+  warmup per arm before round 1. Every measured run starts a fresh server process
+  `bench-serving --mode h2-serve --workers 4` (4 carriers) and drives it with
+  `h2load -n 4000 -p h2c -m 8 -c 4` on loopback; no CPU pinning is used. The host load average
+  (`/proc/loadavg`, first field) is read before and after every run and recorded with the per-run
+  row. All 20 measured runs were clean (4000 succeeded, 0 failed, 0 errored, 0 timeout, server
+  exit 0). Rounds are shown raw and never averaged; each arm's headline is the median across the
+  10 rounds (the midpoint of the two central values) with min–max. The tree B delta includes the
+  LeanIn `v0.21.0` -> `v0.23.0` pin move alongside the H2 writer-bridge collapse; these are
+  workstation development-loop baselines whose values are never asserted.
 - **Dispatcher rows (streams/s and per-stream latency).** One pass submits 200 bodyless `GET /`
   requests over one freshly connected pinned HTTP/2 session to a `bench-serving --mode h2-serve`
   peer serving the same fixed body. Submission is made from four dedicated non-owner OS threads,
@@ -2079,6 +2102,97 @@ development-loop baseline with this caveat). The Dispatch mailbox shape decision
 from the paired h1-dispatched-mailbox arm and the attributed guard arms whenever either crossing
 changes.
 
+## Paired workstation run: h2-serve-4 writer-bridge collapse (LeanIn v0.23.0)
+
+This is a workstation development-loop run, carrying the caveat: these are workstation
+development-loop baselines; canonical figures come from the leased reference instance. The
+canonical reference-instance rows and the historical sections above are unchanged; no cross-run
+causal attribution beyond the paired numbers is claimed.
+
+Construction: one same-session paired run on the same host, with no CPU pinning (`pinning=none`),
+recorded at `2026-12-18T11:05:12Z`. Arm A is the exported W14 tree at commit
+`587c848c684f129cf5158fe36364cf8062710f08` with LeanIn pin
+`65072940b3526cebdc3ae7163676362059f760ce` (`v0.21.0`, persistent owner-lane `Pinned` writer
+child over a bounded FIFO channel); arm B is the collapsed tree at commit
+`ade73e68ec12d529dbee3fcff2f5af59dd8d08df` with LeanIn pin
+`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` (`v0.23.0`, writer child and handoff path retired;
+`PinnedConn.sendAsync`/`sendAllAsync` awaited from the compiled connection machine). Both arms pin
+`sc_tls` `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` (`v0.7.0`); each tree was exported outside the
+repository with `git archive` and built with its own flake after materializing its own manifest
+pin (`nix develop "path:$TREE" -c bash -c 'cd bench && lake build bench-serving'`). Host facts
+from the driver metadata: `uname` `Linux 6.18.67` x86_64, CPU AMD Ryzen 9 7950X3D 16-Core
+Processor, `nproc=32`, governor `performance`, Lean `4.35.0` (commit
+`eb6cafb7290e8bd5f2937522d8d804f58f02bafc`), `h2load nghttp2/1.70.0`. The driver
+(`bench/scripts/run-paired-h2-serve-4.sh`) runs a fresh
+`bench-serving --mode h2-serve --workers 4` server per run driven by
+`h2load -n 4000 -p h2c -m 8 -c 4` on loopback, one discard 1000-request warmup per arm, then 10
+measured rounds alternating A then B; the host load average (`/proc/loadavg`, first field) was
+recorded before and after every measured run and was high throughout the session
+(load_before/load_after 10.60-14.63 on a shared host). Rounds are shown raw below and never
+averaged; the headline is the median across the 10 rounds (the midpoint of the two central
+values) with min–max. The tree B delta includes the LeanIn `v0.21.0` -> `v0.23.0` pin move
+alongside the H2 writer-bridge collapse; these are workstation development-loop baselines whose
+values are never asserted.
+
+Headline: median req/s with min–max, and the direction counts comparing arm B to arm A. Rounds are
+shown raw below and never averaged.
+
+| Row | Arm A W14 median (min–max) | Arm B collapsed median (min–max) | Direction and delta | Construction delta |
+| --- | --- | --- | --- | --- |
+| `h2-serve-4` (req/s) | 4634.765 (3661.76–7195.40) | 7036.10 (5471.62–8206.90) | B higher 9/10, lower 1/10; +51.81% | `serveH2` h2c route, 4 carriers; `-p h2c -m 8`; persistent writer child retired to awaited `sendAsync`/`sendAllAsync` plus LeanIn `v0.21.0` -> `v0.23.0` |
+
+Headline medians with min-max and direction: Arm A median 4634.765 (3661.76-7195.40), Arm B
+median 7036.10 (5471.62-8206.90), B higher in 9/10 rounds and lower in 1/10 (round 10 B lower),
+median +51.81%.
+
+Per-round raw `h2-serve-4` figures bound to the same runs:
+
+| Round | Arm | req/s | p50 | p99 | Load before | Load after |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | A | 5467.03 | 4.48ms | 10.68ms | 10.60 | 10.60 |
+| 1 | B | 7094.39 | 3.37ms | 8.05ms | 10.60 | 10.60 |
+| 2 | A | 4099.76 | 6.56ms | 14.07ms | 10.60 | 11.27 |
+| 2 | B | 8206.90 | 3.72ms | 6.43ms | 11.27 | 11.27 |
+| 3 | A | 4246.42 | 6.75ms | 13.07ms | 11.27 | 11.27 |
+| 3 | B | 6752.24 | 4.45ms | 7.89ms | 11.27 | 11.27 |
+| 4 | A | 4885.32 | 5.10ms | 11.93ms | 11.27 | 11.27 |
+| 4 | B | 6977.81 | 4.38ms | 7.46ms | 11.57 | 11.57 |
+| 5 | A | 4384.21 | 5.46ms | 15.24ms | 11.57 | 11.57 |
+| 5 | B | 7439.37 | 3.23ms | 7.77ms | 11.57 | 11.57 |
+| 6 | A | 6294.02 | 3.75ms | 9.59ms | 11.57 | 11.57 |
+| 6 | B | 7859.92 | 3.20ms | 6.58ms | 11.57 | 11.57 |
+| 7 | A | 3661.76 | 7.11ms | 27.80ms | 11.57 | 14.17 |
+| 7 | B | 5851.84 | 4.48ms | 9.40ms | 14.17 | 14.17 |
+| 8 | A | 5291.05 | 5.91ms | 10.57ms | 14.17 | 14.17 |
+| 8 | B | 5471.62 | 5.82ms | 8.96ms | 14.17 | 14.17 |
+| 9 | A | 4003.40 | 6.48ms | 13.46ms | 14.17 | 14.17 |
+| 9 | B | 6769.48 | 3.81ms | 9.59ms | 14.17 | 14.63 |
+| 10 | A | 7195.40 | 3.12ms | 6.31ms | 14.63 | 14.63 |
+| 10 | B | 7126.95 | 3.31ms | 7.73ms | 14.63 | 14.63 |
+
+**Clean runs:** all 20 measured runs completed 4000 succeeded with 0 failed, 0 errored and 0
+timeout, and server exit 0. Arm B's 10 measured `workers=4` runs are 10 consecutive clean runs. On
+the final collapsed bytes, the 40/40 multi-carrier reproduction (`workers=1`, `workers=2`,
+`workers=4`, and `workers=8` ran 10 consecutive fresh server processes with FIFO-held stdin under
+`timeout --kill-after=1s 10s h2load -n 200 -p h2c -m 8 -c 4`) was 40/40 clean (200 succeeded, 0
+failed, 0 errored, 0 timeout, server exit 0); its `workers=4` ten runs cover the `>=10`
+consecutive clean runs bar.
+
+**Limits:** these are workstation development-loop numbers on a shared host with background load
+(load_before/load_after 10.60-14.63 throughout the session) and ambient noise; no CPU pinning was
+used. The paired session has 10 measured rounds per arm and each median is the midpoint of the two
+central values; rounds are shown raw and are never averaged. Tree B's median delta includes the
+LeanIn `v0.21.0` -> `v0.23.0` pin move alongside the H2 writer-bridge collapse, so no causal
+attribution beyond these paired numbers is claimed for the collapse alone or for the pin move
+separately. The canonical reference-instance rows and historical sections above are unchanged,
+and these values are development-loop baselines never asserted in contracts.
+
+**Re-measure cadence:** per row, the event that produces its re-measurement is whichever comes
+first: any change to `packages/http-server-leanin/HttpServerLeanin/H2.lean` or the `serveH2` route,
+or their LeanIn runtime dependency; or the next run on the leased reference gcloud instance,
+whose figures replace these workstation baselines as the canonical rows (the workstation figures
+remain recorded here as the development-loop baseline with this caveat).
+
 ## Reproducing
 
 Run every command through the flake from the repository root. Raw benchmark output under
@@ -2146,6 +2260,39 @@ flake.
     --leanin-c 65072940b3526cebdc3ae7163676362059f760ce \
     --rounds 10 --nrequests 4000 --warmup 1000 \
     --out bench/results/paired-h2-serve-4-w14
+  ```
+
+- Paired writer-bridge collapse `h2-serve-4` run (arm A is the W14 tree at
+  `587c848c684f129cf5158fe36364cf8062710f08` with LeanIn pin
+  `65072940b3526cebdc3ae7163676362059f760ce` (`v0.21.0`) and arm B is the collapsed tree at
+  `ade73e68ec12d529dbee3fcff2f5af59dd8d08df` with LeanIn pin
+  `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16` (`v0.23.0`), both with `sc_tls` pin
+  `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`; the setup command below exports each tree outside
+  the repository with `git archive <rev> | tar -x -C "$TREE"`, materializes each tree's own
+  `bench/.lake/packages/leanin` and `bench/.lake/packages/sc_tls` manifest pins with `lake update`
+  in that tree's `bench` workspace, and builds `bench-serving` with that tree's own flake
+  (`nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving'` run from the
+  tree). The driver alternates the two server binaries A then B for 10 measured rounds with a
+  fresh `bench-serving --mode h2-serve --workers 4` server per run, one discard 1000-request
+  warmup per arm, and `h2load -n 4000 -p h2c -m 8 -c 4` on loopback, writing raw files under
+  `bench/results/paired-h2-serve-4-sendasync`):
+
+  ```bash
+  TREE_W14="$(mktemp -d)"
+  TREE_COLLAPSED="$(mktemp -d)"
+  git archive 587c848c684f129cf5158fe36364cf8062710f08 | tar -x -C "$TREE_W14"
+  git archive ade73e68ec12d529dbee3fcff2f5af59dd8d08df | tar -x -C "$TREE_COLLAPSED"
+  (cd "$TREE_W14" && nix develop "path:$PWD" -c bash -c 'cd bench && lake update && lake build bench-serving')
+  (cd "$TREE_COLLAPSED" && nix develop "path:$PWD" -c bash -c 'cd bench && lake update && lake build bench-serving')
+  nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serve-4.sh \
+    --server-a "$TREE_W14/bench/.lake/build/bin/bench-serving" \
+    --server-b "$TREE_COLLAPSED/bench/.lake/build/bin/bench-serving" \
+    --git-head-a 587c848c684f129cf5158fe36364cf8062710f08 \
+    --git-head-b ade73e68ec12d529dbee3fcff2f5af59dd8d08df \
+    --leanin-a 65072940b3526cebdc3ae7163676362059f760ce \
+    --leanin-b 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16 \
+    --rounds 10 --nrequests 4000 --warmup 1000 \
+    --out bench/results/paired-h2-serve-4-sendasync
   ```
 
 - Paired LaneHandoff mailbox run (three exported trees: arm A base at
