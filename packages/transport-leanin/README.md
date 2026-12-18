@@ -488,11 +488,12 @@ nix develop "path:$PWD" -c bash -c '
   lake exe transport-leanin-pool-wait-contract'
 ```
 
-Five standalone contracts carry their run commands in their file headers and have no `lake_exe`
-target, so each runs through `lake env lean ... --run` after `lake build TransportLeanin` and a
-peer compiled into a temporary directory outside the repository; each wraps its Lean program in a
-process timeout. The first four load the three LeanIn library `--load-dynlib` flags; the outbound
-mailbox contract also loads the LaneHandoff common and Mpsc libraries.
+Six standalone contracts carry their run commands in their file headers and have no `lake_exe`
+target, so each runs through `lake env lean ... --run` after `lake build TransportLeanin`; the
+five under `check/contracts/` also take a peer compiled into a temporary directory outside the
+repository, and each wraps its Lean program in a process timeout. The first four load the three
+LeanIn library `--load-dynlib` flags; the outbound mailbox contract also loads the LaneHandoff
+common and Mpsc libraries.
 `check/contracts/ConnectPlacementContract.lean` pins a driven-lane `Outbound.connect`: a lane-1
 task on a three-carrier executor, with lane 0's carrier thread held from the B-open wait through
 `Session.close` and lane 2 held across both stream outcomes, gets `.ok session` homed on lane 1,
@@ -599,6 +600,25 @@ nix develop "path:$PWD" -c bash -c '
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
     --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
     --run check/contracts/OutboundMailboxContract.lean "$artifacts/peer"'
+```
+
+`check/SettleAsDataGuardContract.lean` pins the compiled item guard on the connect race's spawned
+children through `TransportLeanin.InternalTesting.raceResolution`, with no socket, DNS, real clock,
+sleep, peer, or external file: a raw `IO.Error` thrown from the resolution child's first step or
+from an item queued through its shared route settles that child's handle and the race outcome with
+the injected error, the cancelled deadline child settles with its token set, the winner's token is
+not set, and no exception escapes the run. It loads the three LeanIn library `--load-dynlib` flags
+and runs in-process without a peer:
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build TransportLeanin &&
+  lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+    --run check/SettleAsDataGuardContract.lean'
 ```
 
 ## Scope
