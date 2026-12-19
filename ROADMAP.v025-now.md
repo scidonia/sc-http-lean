@@ -157,6 +157,11 @@ implements those decisions.
   and single/queued upgrade remain outside this wave; keep them as next-issue candidates
   only when a use case appears. Route vocabulary (`single|carrier-group`, `pinned|queued`,
   `streaming|buffered`) is recorded above for future items.
+- **Global serving-route rename (#195, `next`):** align public route/handler/benchmark
+  names with the orthogonal topology/placement/contract/protocol/count matrix, preserve
+  historical benchmark rows with annotations, document the LeanIn-name mapping, and add a
+  reader-facing route-matrix glossary. No behavior change; scheduled after the v0.25 fast
+  benchmark work.
 
 - **U25 / #152 / #160 are not deferred:** LeanIn **v0.25.0 is now tagged** on merge
   commit `b79cb0d` (release commit `ddc9463`, including #243/#244/#249/#246/#251/#252).
