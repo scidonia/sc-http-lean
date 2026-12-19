@@ -50,6 +50,7 @@ stop_server() {
   fi
 }
 
+# shellcheck disable=SC2329 # invoked through the EXIT/INT/TERM traps below
 cleanup() {
   stop_server
   if [ -n "$tmp_dir" ] && [ -d "$tmp_dir" ]; then
@@ -139,13 +140,13 @@ parse_dump() {
     for ((i = 0; i < ${#expected_keys[@]}; i++)); do
       key="${expected_keys[$i]}"
       token="${tokens[$((i + 1))]}"
-      if [[ "$token" != "$key="* ]]; then
+      if [[ $token != "$key="* ]]; then
         printf 'FAIL %s %s: field %d expected %s=<n>, got %s\n' \
           "$scenario" "$mode" "$((i + 1))" "$key" "$token" >&2
         return 1
       fi
       value="${token#*=}"
-      if ! [[ "$value" =~ ^[0-9]+$ ]]; then
+      if ! [[ $value =~ ^[0-9]+$ ]]; then
         printf 'FAIL %s %s: field %s value is not a natural number: %s\n' \
           "$scenario" "$mode" "$key" "$value" >&2
         return 1
@@ -174,7 +175,7 @@ run_row() {
   local parsed="$row_dir/parsed.txt"
   local fifo="$row_dir/stdin.fifo"
   local port detail rc port_count succeeded failed codes c2xx c3xx c4xx c5xx
-  local request connection stream spawns channel awaits
+  local request connection stream spawns channel
   local record_count=0 spawns_bad=0 channel_bad=0 spawning=0 max_spawns=0
   local first_spawn_violation="" first_channel_violation=""
 
@@ -257,7 +258,7 @@ run_row() {
     return
   fi
 
-  while read -r request connection stream spawns channel awaits; do
+  while read -r request connection stream spawns channel _; do
     record_count=$((record_count + 1))
     if [ "$expectation" = "inline" ]; then
       if [ "$spawns" -ne 0 ]; then

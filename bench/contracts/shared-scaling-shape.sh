@@ -61,12 +61,17 @@ fi
   printf 'set -u\n'
   printf 'real_h2load=%q\n' "$real_h2load"
   printf 'argv_log=%q\n' "$argv_log"
+  # shellcheck disable=SC2016 # generated shim line: single quotes are literal output
   printf 'if [ "${1:-}" = "--version" ]; then\n'
+  # shellcheck disable=SC2016 # generated shim line: single quotes are literal output
   printf '  exec "$real_h2load" "$@"\n'
   printf 'fi\n'
   printf 'line="argc=$#"\n'
+  # shellcheck disable=SC2016 # generated shim line: single quotes are literal output
   printf 'for arg in "$@"; do line="$line $arg"; done\n'
+  # shellcheck disable=SC2016 # generated shim line: single quotes are literal output
   printf 'printf "%%s\\n" "$line" >>"$argv_log"\n'
+  # shellcheck disable=SC2016 # generated shim line: single quotes are literal output
   printf 'exec "$real_h2load" "$@"\n'
 } >"$shim_dir/h2load"
 chmod +x "$shim_dir/h2load"
@@ -96,7 +101,7 @@ has_token() {
 
 count_tokens() {
   local -a toks=()
-  read -r -a toks <<< "$1"
+  read -r -a toks <<<"$1"
   printf '%s\n' "${#toks[@]}"
 }
 
@@ -104,7 +109,7 @@ has_csv_entry() {
   # $1 = comma-separated list, $2 = expected exact entry.
   local candidate
   local -a parts=()
-  IFS=',' read -r -a parts <<< "$1"
+  IFS=',' read -r -a parts <<<"$1"
   for candidate in "${parts[@]}"; do
     if [ "$candidate" = "$2" ]; then
       return 0
@@ -115,7 +120,7 @@ has_csv_entry() {
 
 count_csv_entries() {
   local -a parts=()
-  IFS=',' read -r -a parts <<< "$1"
+  IFS=',' read -r -a parts <<<"$1"
   printf '%s\n' "${#parts[@]}"
 }
 
@@ -168,6 +173,7 @@ done
 phase_before=$fail
 fail=0
 help_rc=0
+# shellcheck disable=SC2016 # inner script is intentionally single-quoted
 nix develop "path:$PWD" -c bash -c \
   'PATH="$1:$PATH"; shift; exec bash bench/scripts/run-shared-scaling.sh "$@"' \
   _ "$shim_dir" --help >"$help_log" 2>"$help_err" || help_rc=$?
@@ -272,6 +278,7 @@ if [ "$prebuild_rc" -ne 0 ]; then
   exit 1
 fi
 run_rc=0
+# shellcheck disable=SC2016 # inner script is intentionally single-quoted
 timeout --kill-after=10s 180s \
   nix develop "path:$PWD" -c bash -c \
   'PATH="$1:$PATH"; shift; exec bash bench/scripts/run-shared-scaling.sh "$@"' \
@@ -334,11 +341,11 @@ while IFS= read -r line; do
     ;;
   esac
 done <"$driver_log"
-expected_meta_keys=(timestamp h2load_version lean_version git_head uname out_dir arms rounds \
-  warmup_seconds measure_seconds clients h2_streams alternation mode_mapping route_mapping \
-  count_convention workers acceptors nproc nproc_all lscpu_architecture lscpu_cpus \
-  lscpu_online_cpus lscpu_threads_per_core lscpu_cores_per_socket lscpu_sockets \
-  lscpu_numa_nodes lscpu_model_name lscpu_cpu_max_mhz cpu_online cpus_allowed_list \
+expected_meta_keys=(timestamp h2load_version lean_version git_head uname out_dir arms rounds
+  warmup_seconds measure_seconds clients h2_streams alternation mode_mapping route_mapping
+  count_convention workers acceptors nproc nproc_all lscpu_architecture lscpu_cpus
+  lscpu_online_cpus lscpu_threads_per_core lscpu_cores_per_socket lscpu_sockets
+  lscpu_numa_nodes lscpu_model_name lscpu_cpu_max_mhz cpu_online cpus_allowed_list
   OMP_NUM_THREADS LEAN_NUM_THREADS)
 if [ "$meta_count" -ne 33 ]; then
   printf 'FAIL meta: %d scaling-meta lines, expected exactly 33\n' "$meta_count" >&2
@@ -433,6 +440,7 @@ for arm in "${declared_arms[@]}"; do
     fail=1
   fi
 done
+# shellcheck disable=SC2016 # inner script is intentionally single-quoted
 env_obs="$(nix develop "path:$PWD" -c bash -c 'printf "nproc=%s\n" "$(nproc)"; printf "nproc_all=%s\n" "$(nproc --all)"; printf "omp=%s\n" "${OMP_NUM_THREADS:-unset}"; printf "lean=%s\n" "${LEAN_NUM_THREADS:-unset}"' 2>/dev/null)"
 obs_nproc=""
 obs_nproc_all=""
@@ -462,7 +470,7 @@ if [ -z "${meta[LEAN_NUM_THREADS]:-}" ] || [ "${meta[LEAN_NUM_THREADS]:-}" != "$
   printf 'FAIL meta: LEAN_NUM_THREADS=%s does not match same-environment observed %s\n' "${meta[LEAN_NUM_THREADS]:-}" "$obs_lean" >&2
   fail=1
 fi
-if ! [[ "${meta[timestamp]:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
+if ! [[ ${meta[timestamp]:-} =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]; then
   printf 'FAIL meta: timestamp=%s is not RFC3339-like\n' "${meta[timestamp]:-}" >&2
   fail=1
 fi
@@ -513,7 +521,7 @@ fi
 # Phase: scaling rows — exact grammar, order, arm mapping, and relations.
 phase_before=$fail
 fail=0
-declare -a scal_round=() scal_arm=() scal_port=() scal_server_conn=() scal_parsed=()
+declare -a scal_round=() scal_arm=() scal_port=() scal_server_conn=()
 scaling_count=0
 # The pattern is a fixed program constant, not an expression of this shell.
 # shellcheck disable=SC2016
@@ -535,7 +543,7 @@ while IFS= read -r line; do
   'scaling '*)
     idx="$scaling_count"
     scaling_count=$((scaling_count + 1))
-    if [[ "$line" =~ $scaling_re ]]; then
+    if [[ $line =~ $scaling_re ]]; then
       s_round="${BASH_REMATCH[1]}"
       s_arm="${BASH_REMATCH[2]}"
       s_route="${BASH_REMATCH[3]}"
@@ -564,11 +572,10 @@ while IFS= read -r line; do
       s_load_after="${BASH_REMATCH[26]}"
       s_server_connections="${BASH_REMATCH[27]}"
       s_client_connections="${BASH_REMATCH[28]}"
-      scal_parsed[$idx]=1
-      scal_round[$idx]="$s_round"
-      scal_arm[$idx]="$s_arm"
-      scal_port[$idx]="$s_port"
-      scal_server_conn[$idx]="$s_server_connections"
+      scal_round[idx]="$s_round"
+      scal_arm[idx]="$s_arm"
+      scal_port[idx]="$s_port"
+      scal_server_conn[idx]="$s_server_connections"
       if [ "$idx" -lt "${#expected_seq[@]}" ]; then
         if [ "$s_round:$s_arm" != "${expected_seq[$idx]}" ]; then
           printf 'FAIL scaling rows: row %d is round=%s arm=%s, expected %s\n' \
@@ -635,11 +642,10 @@ while IFS= read -r line; do
     else
       printf 'FAIL scaling rows: malformed scaling row %s\n' "$line" >&2
       fail=1
-      scal_parsed[$idx]=0
-      scal_round[$idx]=""
-      scal_arm[$idx]=""
-      scal_port[$idx]=""
-      scal_server_conn[$idx]=""
+      scal_round[idx]=""
+      scal_arm[idx]=""
+      scal_port[idx]=""
+      scal_server_conn[idx]=""
     fi
     ;;
   esac
@@ -706,7 +712,7 @@ while IFS= read -r line; do
       continue
     fi
     cur_rows=$((cur_rows + 1))
-    if [[ "$line" =~ $conn_re ]]; then
+    if [[ $line =~ $conn_re ]]; then
       c_round="${BASH_REMATCH[1]}"
       c_arm="${BASH_REMATCH[2]}"
       c_loop="${BASH_REMATCH[3]}"
@@ -786,7 +792,7 @@ for idx in "${!argv_lines[@]}"; do
     continue
   fi
   argc_token="${toks[0]}"
-  if ! [[ "$argc_token" =~ ^argc=([0-9]+)$ ]]; then
+  if ! [[ $argc_token =~ ^argc=([0-9]+)$ ]]; then
     printf 'FAIL argv: invocation %d record has malformed argc prefix %s\n' "$idx" "$argc_token" >&2
     fail=1
     continue
@@ -875,7 +881,7 @@ for idx in "${!argv_lines[@]}"; do
   url_count=0
   url_port=""
   for token in "${args[@]}"; do
-    if [[ "$token" =~ ^http://127\.0\.0\.1:([0-9]+)/$ ]]; then
+    if [[ $token =~ ^http://127\.0\.0\.1:([0-9]+)/$ ]]; then
       url_count=$((url_count + 1))
       url_port="${BASH_REMATCH[1]}"
     fi
@@ -991,7 +997,9 @@ lake_log="$extra_root/lake-invocations.log"
   printf 'set -u\n'
   printf 'lake_log=%q\n' "$lake_log"
   printf 'line="argc=$#"\n'
+  # shellcheck disable=SC2016 # generated shim line: single quotes are literal output
   printf 'for arg in "$@"; do line="$line $arg"; done\n'
+  # shellcheck disable=SC2016 # generated shim line: single quotes are literal output
   printf 'printf "%%s\\n" "$line" >>"$lake_log"\n'
   printf 'exit 1\n'
 } >"$lake_shim_dir/lake"
@@ -1007,9 +1015,13 @@ write_server_wrapper() {
     printf 'wrapper_log=%q\n' "$log_path"
     printf 'side=%q\n' "$side"
     printf 'pid=$$\n'
+    # shellcheck disable=SC2016 # generated shim line: single quotes are literal output
     printf 'line="side=${side} pid=$pid argc=$#"\n'
+    # shellcheck disable=SC2016 # generated shim line: single quotes are literal output
     printf 'for arg in "$@"; do line="$line $arg"; done\n'
+    # shellcheck disable=SC2016 # generated shim line: single quotes are literal output
     printf 'printf "%%s\\n" "$line" >>"$wrapper_log"\n'
+    # shellcheck disable=SC2016 # generated shim line: single quotes are literal output
     printf 'exec "$real_server" "$@"\n'
   } >"$path"
   chmod +x "$path"
@@ -1061,6 +1073,7 @@ pair_help_argv_mark="$(awk 'END { print NR }' "$argv_log")"
 pair_help_log="$extra_root/pair-help.out"
 pair_help_err="$extra_root/pair-help.err"
 pair_help_rc=0
+# shellcheck disable=SC2016 # inner script is intentionally single-quoted
 timeout --kill-after=10s 120s nix develop "path:$PWD" -c bash -c \
   'PATH="$1:$2:$PATH"; shift 2; exec bash bench/scripts/run-shared-scaling.sh "$@"' \
   _ "$shim_dir" "$lake_shim_dir" --help >"$pair_help_log" 2>"$pair_help_err" || pair_help_rc=$?
@@ -1112,6 +1125,7 @@ run_pair_validation() {
   local out_file="$extra_root/pair-val-$label.out"
   local err_file="$extra_root/pair-val-$label.err"
   local rc=0
+  # shellcheck disable=SC2016 # inner script is intentionally single-quoted
   timeout --kill-after=5s 60s nix develop "path:$PWD" -c bash -c \
     'PATH="$1:$2:$PATH"; shift 2; exec bash bench/scripts/run-shared-scaling.sh "$@"' \
     _ "$shim_dir" "$lake_shim_dir" "$@" >"$out_file" 2>"$err_file" || rc=$?
@@ -1129,8 +1143,8 @@ run_pair_validation() {
   fi
   printf '%s\n' "$out_file"
 }
-pair_val_a_out="$(run_pair_validation a 1 'FAIL paired mode requires both --server-a and --server-b' \
-  --server-a "$temp_bin_a")"
+run_pair_validation a 1 'FAIL paired mode requires both --server-a and --server-b' \
+  --server-a "$temp_bin_a" >/dev/null
 if ! grep -Fq 'usage: bash bench/scripts/run-shared-scaling.sh' "$extra_root/pair-val-a.err"; then
   printf 'FAIL paired-validation: a stderr lacks usage text\n' >&2
   fail=1
@@ -1175,6 +1189,7 @@ pair_rev_b="pair-head-b-3f2d8b"
 pair_leanin_a="pair-leanin-a-11aa22"
 pair_leanin_b="pair-leanin-b-33cc44"
 pair_run_rc=0
+# shellcheck disable=SC2016 # inner script is intentionally single-quoted
 timeout --kill-after=10s 180s nix develop "path:$PWD" -c bash -c \
   'PATH="$1:$2:$PATH"; shift 2; exec bash bench/scripts/run-shared-scaling.sh "$@"' \
   _ "$shim_dir" "$lake_shim_dir" \
@@ -1210,7 +1225,7 @@ for idx in "${!pair_wrapper_lines[@]}"; do
   side_token="${toks[0]:-}"
   pid_token="${toks[1]:-}"
   argc_token="${toks[2]:-}"
-  if [[ "$pid_token" =~ ^pid=([0-9]+)$ ]]; then
+  if [[ $pid_token =~ ^pid=([0-9]+)$ ]]; then
     pair_wrapper_pids+=("${BASH_REMATCH[1]}")
   else
     printf 'FAIL paired-run: invocation %d has malformed pid token %s\n' "$idx" "$pid_token" >&2
@@ -1227,7 +1242,7 @@ for idx in "${!pair_wrapper_lines[@]}"; do
     printf 'FAIL paired-run: invocation %d side %s, expected side=%s\n' "$idx" "$side_token" "$expected_side" >&2
     fail=1
   fi
-  if ! [[ "$argc_token" =~ ^argc=([0-9]+)$ ]]; then
+  if ! [[ $argc_token =~ ^argc=([0-9]+)$ ]]; then
     printf 'FAIL paired-run: invocation %d malformed argc token %s\n' "$idx" "$argc_token" >&2
     fail=1
   else
@@ -1385,14 +1400,13 @@ declare -a pair_rows_arm=()
 declare -a pair_rows_side=()
 declare -a pair_rows_port=()
 declare -a pair_rows_server_conn=()
-declare -a pair_rows_parsed=()
 pair_row_count=0
 while IFS= read -r line; do
   case "$line" in
   'scaling-pair '*)
     idx="$pair_row_count"
     pair_row_count=$((pair_row_count + 1))
-    if [[ "$line" =~ $pair_re ]]; then
+    if [[ $line =~ $pair_re ]]; then
       p_round="${BASH_REMATCH[1]}"
       p_arm="${BASH_REMATCH[2]}"
       p_side="${BASH_REMATCH[3]}"
@@ -1422,12 +1436,11 @@ while IFS= read -r line; do
       p_load_after="${BASH_REMATCH[27]}"
       p_server_connections="${BASH_REMATCH[28]}"
       p_client_connections="${BASH_REMATCH[29]}"
-      pair_rows_parsed[$idx]=1
-      pair_rows_round[$idx]="$p_round"
-      pair_rows_arm[$idx]="$p_arm"
-      pair_rows_side[$idx]="$p_side"
-      pair_rows_port[$idx]="$p_port"
-      pair_rows_server_conn[$idx]="$p_server_connections"
+      pair_rows_round[idx]="$p_round"
+      pair_rows_arm[idx]="$p_arm"
+      pair_rows_side[idx]="$p_side"
+      pair_rows_port[idx]="$p_port"
+      pair_rows_server_conn[idx]="$p_server_connections"
       if [ "$idx" -lt 8 ]; then
         if [ "$p_round" != "${pair_expected_round[$idx]}" ] || [ "$p_arm" != "${pair_expected_arms[$idx]}" ] ||
           [ "$p_side" != "${pair_expected_sides[$idx]}" ]; then
@@ -1495,12 +1508,11 @@ while IFS= read -r line; do
     else
       printf 'FAIL paired-run: malformed scaling-pair row %s\n' "$line" >&2
       fail=1
-      pair_rows_parsed[$idx]=0
-      pair_rows_round[$idx]=""
-      pair_rows_arm[$idx]=""
-      pair_rows_side[$idx]=""
-      pair_rows_port[$idx]=""
-      pair_rows_server_conn[$idx]=""
+      pair_rows_round[idx]=""
+      pair_rows_arm[idx]=""
+      pair_rows_side[idx]=""
+      pair_rows_port[idx]=""
+      pair_rows_server_conn[idx]=""
     fi
     ;;
   esac
@@ -1556,7 +1568,7 @@ while IFS= read -r line; do
       continue
     fi
     pair_cur_rows=$((pair_cur_rows + 1))
-    if [[ "$line" =~ $pair_conn_re ]]; then
+    if [[ $line =~ $pair_conn_re ]]; then
       c_round="${BASH_REMATCH[1]}"
       c_arm="${BASH_REMATCH[2]}"
       c_side="${BASH_REMATCH[3]}"
@@ -1618,7 +1630,7 @@ fi
 for idx in "${!pair_argv_lines[@]}"; do
   line="${pair_argv_lines[$idx]}"
   read -r -a toks <<<"$line"
-  if [ "${#toks[@]}" -lt 1 ] || ! [[ "${toks[0]}" =~ ^argc=([0-9]+)$ ]]; then
+  if [ "${#toks[@]}" -lt 1 ] || ! [[ ${toks[0]} =~ ^argc=([0-9]+)$ ]]; then
     printf 'FAIL paired-run: h2load invocation %d has malformed record %s\n' "$idx" "$line" >&2
     fail=1
     continue
@@ -1632,7 +1644,7 @@ for idx in "${!pair_argv_lines[@]}"; do
   url_count=0
   url_port=""
   for token in "${args[@]}"; do
-    if [[ "$token" =~ ^http://127\.0\.0\.1:([0-9]+)/$ ]]; then
+    if [[ $token =~ ^http://127\.0\.0\.1:([0-9]+)/$ ]]; then
       url_count=$((url_count + 1))
       url_port="${BASH_REMATCH[1]}"
     fi
@@ -1742,6 +1754,7 @@ run_stage_help_variant() {
   local out_file="$extra_root/stage-help-$label.out"
   local err_file="$extra_root/stage-help-$label.err"
   local rc=0
+  # shellcheck disable=SC2016 # inner script is intentionally single-quoted
   timeout --kill-after=10s 120s nix develop "path:$PWD" -c bash -c \
     'PATH="$1:$2:$PATH"; shift 2; exec bash bench/scripts/run-stage-decomposition.sh "$@"' \
     _ "$shim_dir" "$lake_shim_dir" "$flag" >"$out_file" 2>"$err_file" || rc=$?
@@ -1792,6 +1805,7 @@ run_stage_validation() {
   local out_file="$extra_root/stage-val-$label.out"
   local err_file="$extra_root/stage-val-$label.err"
   local rc=0
+  # shellcheck disable=SC2016 # inner script is intentionally single-quoted
   timeout --kill-after=5s 60s nix develop "path:$PWD" -c bash -c \
     'PATH="$1:$2:$PATH"; shift 2; exec bash bench/scripts/run-stage-decomposition.sh "$@"' \
     _ "$shim_dir" "$lake_shim_dir" "$@" >"$out_file" 2>"$err_file" || rc=$?
@@ -1842,12 +1856,12 @@ phase_before=$fail
 fail=0
 : >"$lake_log"
 : >"$stage_wrapper_log"
-stage_run_argv_mark="$(awk 'END { print NR }' "$argv_log")"
 stage_run_out="$extra_root/stage-run-out"
 stage_run_log="$extra_root/stage-run.out"
 stage_run_err="$extra_root/stage-run.err"
 stage_recorded_rev="stage-recorded-rev-4d5e6f"
 stage_run_rc=0
+# shellcheck disable=SC2016 # inner script is intentionally single-quoted
 timeout --kill-after=10s 180s nix develop "path:$PWD" -c bash -c \
   'PATH="$1:$2:$PATH"; shift 2; exec bash bench/scripts/run-stage-decomposition.sh "$@"' \
   _ "$shim_dir" "$lake_shim_dir" \
@@ -1883,13 +1897,13 @@ if [ "${#stage_wrapper_lines[@]}" -ge 1 ]; then
     printf 'FAIL stage-run: server wrapper log has unexpected side token %s\n' "$side_token" >&2
     fail=1
   fi
-  if [[ "$pid_token" =~ ^pid=([0-9]+)$ ]]; then
+  if [[ $pid_token =~ ^pid=([0-9]+)$ ]]; then
     stage_server_pid="${BASH_REMATCH[1]}"
   else
     printf 'FAIL stage-run: server wrapper log has malformed pid token %s\n' "$pid_token" >&2
     fail=1
   fi
-  if ! [[ "$argc_token" =~ ^argc=([0-9]+)$ ]]; then
+  if ! [[ $argc_token =~ ^argc=([0-9]+)$ ]]; then
     printf 'FAIL stage-run: server wrapper log has malformed argc token %s\n' "$argc_token" >&2
     fail=1
   else

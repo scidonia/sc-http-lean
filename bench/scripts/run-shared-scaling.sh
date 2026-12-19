@@ -862,7 +862,7 @@ run_measurement() {
   local carrier_row carrier_re carrier_seq=0
   local conn_line conn_re conn_total_re
   local loop sortkey conn server_connections=0 conn_total_count=0 conn_total_value=""
-  local sorted_entries line
+  local sorted_entries
   local -a load_args=()
   local -a carrier_rows=()
   local -a dist_entries=()
@@ -1064,10 +1064,11 @@ run_measurement() {
     row_format='scaling-pair round=%s arm=%s side=%s route=%s mode=%s topology=%s placement=%s handler_contract=%s protocol=%s workers=%s acceptors=%s url_port=%s req_s=%s p50=%s p99=%s completed=%s failed=%s errored=%s timeout=%s wall_s=%s h2load_finished_s=%s warmup_s=%s measure_s=%s server_cpu_s=%s client_cpu_s=%s load_before=%s load_after=%s server_connections=%s client_connections=%s'
     row_args+=("$side")
   fi
-  row_args+=("$route" "$mode" "$topology" "$placement" "$handler_contract" "$protocol" \
-    "$workers" "$acceptors" "$port" "$req_s" "$p50" "$p99" "$succeeded" "$failed" "$errored" \
-    "$timed_out" "$wall_s" "$finished_s" "$warmup_seconds" "$measure_seconds" "$server_cpu_s" \
+  row_args+=("$route" "$mode" "$topology" "$placement" "$handler_contract" "$protocol"
+    "$workers" "$acceptors" "$port" "$req_s" "$p50" "$p99" "$succeeded" "$failed" "$errored"
+    "$timed_out" "$wall_s" "$finished_s" "$warmup_seconds" "$measure_seconds" "$server_cpu_s"
     "$client_cpu_s" "$load_before" "$load_after" "$server_connections" "$clients")
+  # shellcheck disable=SC2059 # row_format is an internal fixed %s template, never input
   printf "$row_format\n" "${row_args[@]}"
 
   sorted_entries="$(printf '%s\n' "${dist_entries[@]}" | sort -k1,1n)" ||
@@ -1081,6 +1082,7 @@ run_measurement() {
       conn_args+=("$side")
     fi
     conn_args+=("$loop" "$conn")
+    # shellcheck disable=SC2059 # conn_format is an internal fixed %s template, never input
     printf "$conn_format\n" "${conn_args[@]}"
   done <<<"$sorted_entries"
 }

@@ -36,20 +36,59 @@ usage() {
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-  --passes) passes="$2"; shift 2 ;;
-  --passes=*) passes="${1#--passes=}"; shift ;;
-  --requests) requests="$2"; shift 2 ;;
-  --requests=*) requests="${1#--requests=}"; shift ;;
-  --mode) mode="$2"; shift 2 ;;
-  --mode=*) mode="${1#--mode=}"; shift ;;
-  --workers) workers="$2"; shift 2 ;;
-  --workers=*) workers="${1#--workers=}"; shift ;;
-  --sample-rate) sample_rate="$2"; shift 2 ;;
-  --sample-rate=*) sample_rate="${1#--sample-rate=}"; shift ;;
-  --out) out_dir="$2"; shift 2 ;;
-  --out=*) out_dir="${1#--out=}"; shift ;;
+  --passes)
+    passes="$2"
+    shift 2
+    ;;
+  --passes=*)
+    passes="${1#--passes=}"
+    shift
+    ;;
+  --requests)
+    requests="$2"
+    shift 2
+    ;;
+  --requests=*)
+    requests="${1#--requests=}"
+    shift
+    ;;
+  --mode)
+    mode="$2"
+    shift 2
+    ;;
+  --mode=*)
+    mode="${1#--mode=}"
+    shift
+    ;;
+  --workers)
+    workers="$2"
+    shift 2
+    ;;
+  --workers=*)
+    workers="${1#--workers=}"
+    shift
+    ;;
+  --sample-rate)
+    sample_rate="$2"
+    shift 2
+    ;;
+  --sample-rate=*)
+    sample_rate="${1#--sample-rate=}"
+    shift
+    ;;
+  --out)
+    out_dir="$2"
+    shift 2
+    ;;
+  --out=*)
+    out_dir="${1#--out=}"
+    shift
+    ;;
   --server-bin)
-    [ "$#" -ge 2 ] || { usage; exit 2; }
+    [ "$#" -ge 2 ] || {
+      usage
+      exit 2
+    }
     server_bin="$2"
     server_bin_set=1
     shift 2
@@ -59,9 +98,15 @@ while [ "$#" -gt 0 ]; do
     server_bin_set=1
     shift
     ;;
-  --no-build) no_build=1; shift ;;
+  --no-build)
+    no_build=1
+    shift
+    ;;
   --git-head)
-    [ "$#" -ge 2 ] || { usage; exit 2; }
+    [ "$#" -ge 2 ] || {
+      usage
+      exit 2
+    }
     git_head_rev="$2"
     git_head_set=1
     shift 2
@@ -71,8 +116,14 @@ while [ "$#" -gt 0 ]; do
     git_head_set=1
     shift
     ;;
-  -h | --help) usage; exit 0 ;;
-  *) usage; exit 2 ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
   esac
 done
 

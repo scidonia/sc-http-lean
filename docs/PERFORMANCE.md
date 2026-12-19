@@ -4646,10 +4646,11 @@ or 2+1+1) every run.
   coalesced write completion.
 - Paired scaling medians: n=1 +40.36%, n=2 +81.52%, n=4 +139.72%, n=8 +89.92% (after vs before
   median req/s). The before arm declines n=1 16587.20 -> n=8 7036.40 (-57.59%); the after arm
-  rises n=1 23281.40 -> n=2 29439.60 (+26.45%), is roughly flat n=4 28674.60 (-2.60%), and
-  declines at n=8 13364.00 (-53.39%) under the 4-core CPUQuota cap with 4 connections on 4
-  carriers and server CPU near 3.9 cores. Raw rows are recorded as observed; no causal throughput
-  claim beyond the deterministic callgrind/topology/row observations is made.
+  rises n=1 23281.40 -> n=2 29439.60 (+26.45%), is roughly flat n=2 29439.60 -> n=4 28674.60
+  (-2.60%), and declines n=4 28674.60 -> n=8 13364.00 (-53.39%) under the 4-core CPUQuota cap
+  with 4 connections on 4 carriers and server CPU near 3.9 cores; across the full range the after
+  arm declines n=1 23281.40 -> n=8 13364.00 (-42.60%). Raw rows are recorded as observed; no
+  causal throughput claim beyond the deterministic callgrind/topology/row observations is made.
 - Retained limitations: awaited handler, blocking-pool response prefetch, and LeanIn internal
   `sendAsync`/`recvWith?` stop settlements still go through LeanIn v0.26.1 pinned route awaits
   (foreign `commitStop`); no attested synchronous response-source API exists so the prepopulated
