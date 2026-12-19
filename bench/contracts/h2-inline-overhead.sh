@@ -19,7 +19,8 @@
 # outcome-awaits). For the inline-direct-read-crossings rows (`--mode h2-shared`
 # and `--mode h2-inline`, default workers) every parsed request record reports
 # spawns=0 and channel=0. For the mailbox-fallback-control row (`--mode h2-serve`,
-# default workers) at least one parsed request record reports spawns>=1. The
+# default workers) every parsed request record reports spawns>=1 and channel>=1
+# (the positive channel-crossing control). The
 # server binary is BENCH_INLINE_OVERHEAD_SERVER_BIN when set, otherwise
 # bench/.lake/build/bin/bench-serving under the repository root; this script
 # never calls lake or nix. Run from the repository root through the dev shell:
@@ -176,7 +177,8 @@ run_row() {
   local fifo="$row_dir/stdin.fifo"
   local port detail rc port_count succeeded failed codes c2xx c3xx c4xx c5xx
   local request connection stream spawns channel
-  local record_count=0 spawns_bad=0 channel_bad=0 spawning=0 max_spawns=0
+  local record_count=0 spawns_bad=0 channel_bad=0 spawning=0 channeling=0
+  local max_spawns=0 max_channel=0
   local first_spawn_violation="" first_channel_violation=""
 
   mkdir -p "$row_dir" || setup_fail "could not create row directory $row_dir"
@@ -276,9 +278,25 @@ run_row() {
     else
       if [ "$spawns" -ge 1 ]; then
         spawning=$((spawning + 1))
+      else
+        spawns_bad=$((spawns_bad + 1))
+        if [ -z "$first_spawn_violation" ]; then
+          first_spawn_violation="request=$request connection=$connection stream=$stream spawns=$spawns channel=$channel"
+        fi
+      fi
+      if [ "$channel" -ge 1 ]; then
+        channeling=$((channeling + 1))
+      else
+        channel_bad=$((channel_bad + 1))
+        if [ -z "$first_channel_violation" ]; then
+          first_channel_violation="request=$request connection=$connection stream=$stream spawns=$spawns channel=$channel"
+        fi
       fi
       if [ "$spawns" -gt "$max_spawns" ]; then
         max_spawns="$spawns"
+      fi
+      if [ "$channel" -gt "$max_channel" ]; then
+        max_channel="$channel"
       fi
     fi
   done <"$parsed"
@@ -291,12 +309,12 @@ run_row() {
     printf 'PASS %s %s: %d complete h2-stage records parsed; every record spawns=0 channel=0\n' \
       "$scenario" "$mode" "$record_count"
   else
-    if [ "$spawning" -lt 1 ]; then
-      row_fail "$scenario" "$mode" "parsed $record_count complete h2-stage records; none reports spawns>=1 (max_spawns=$max_spawns, expected at least one record with spawns>=1)"
+    if [ "$spawns_bad" -ne 0 ] || [ "$channel_bad" -ne 0 ]; then
+      row_fail "$scenario" "$mode" "parsed $record_count complete h2-stage records; $spawns_bad report spawns<1 (expected every record spawns>=1); $channel_bad report channel<1 (expected every record channel>=1); first spawns violation: ${first_spawn_violation:-none}; first channel violation: ${first_channel_violation:-none}"
       return
     fi
-    printf 'PASS %s %s: %d complete h2-stage records parsed; %d report spawns>=1 (max_spawns=%d)\n' \
-      "$scenario" "$mode" "$record_count" "$spawning" "$max_spawns"
+    printf 'PASS %s %s: %d complete h2-stage records parsed; %d report spawns>=1 (max_spawns=%d) and %d report channel>=1 (max_channel=%d)\n' \
+      "$scenario" "$mode" "$record_count" "$spawning" "$max_spawns" "$channeling" "$max_channel"
   fi
 }
 

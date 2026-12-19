@@ -4295,12 +4295,17 @@ sections above are preserved as history and unchanged.
   the buffer is empty or wholly consumed. Handler execution remains serialized per inline
   connection, and the full H2 flow-control, backpressure, ordering, multiplexing, trailers,
   `RST_STREAM`/`GOAWAY`, reset, stop, cancellation and typed-failure behavior is preserved.
-- The `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts. Every
-  inline request sample reports `spawns=0` and `channel=0` (no per-stream worker, no reader child,
-  no event-channel crossing for connection reads or inline delivery); a `.mailbox` request sample
-  reports `spawns>=1` (the per-stream mailbox worker spawn and response-source blocking-pool spawn
-  bumps) and its channel crossings. The instrument records only and changes no response bytes or
-  behavior.
+- The `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts. Each
+  request sample starts its spawn counter at 0 and counts route-level per-request worker and
+  blocking-pool spawn bumps; the per-connection reader-child spawn is not included for either
+  dispatch, so the mailbox control's `spawns` moves 5 -> 4 relative to the base revision (which
+  pre-seeded one reader-child count into every request sample) while the mailbox reader child is
+  still spawned per connection. Every inline request sample reports `spawns=0` and `channel=0` (no
+  per-stream worker, no reader child on the inline path, and no event-channel crossing for
+  connection reads or inline delivery); a `.mailbox` request sample reports `spawns>=1` (the
+  per-stream mailbox worker spawn and response-source blocking-pool spawn bumps) and `channel>=1`
+  (its event-channel crossings; 6 in the recorded rows). The instrument records only and changes
+  no response bytes or behavior.
 - The retained response path still sends every response body source through the route's
   blocking-pool hop (one blocking-pool action for an eligible opted-in `inlineResponsePrefetch := true` response; per-pull streaming otherwise, with the default `false` unchanged). The awaited
   handler computation, blocking-pool response action, `PinnedConn.sendAsync`/`sendAllAsync`
@@ -4639,8 +4644,12 @@ or 2+1+1) every run.
   -22.00%/-22.15%; route `pinnedAwaitOp` calls 1800 -> 800, stop-hook registrations/commits
   2400 -> 1200, and `removeStopHook` calls 8600 -> 2800. HttpClient/HPACK Http Ir is nearly
   unchanged (-1.07%/-1.14%), so its share rises to 21.5%.
-- Stage counters show inline spawns 1 -> 0 and channel 0 (reader child/event channel removed for
-  inline); mailbox control spawns 5 -> 4 and channel 6 unchanged. Stream-open->handler-start p50
+- Stage counters show inline spawns 1 -> 0 and channel stays 0 (the inline direct-read path has no
+  reader child or event-channel crossing); mailbox control spawns 5 -> 4 and channel 6 unchanged
+  (`spawns>=1` and `channel>=1`). Request samples start the spawn counter at 0 and count
+  route-level per-request worker/pool spawns; the per-connection reader child is not counted for
+  either dispatch (mailbox still spawns it), so the mailbox 5 -> 4 shift reflects the accounting
+  change rather than a removed reader child. Stream-open->handler-start p50
   halved for both inline arms; the response stage (response-encode->write-complete, ~48-51us p50)
   remains ~73-78% of route span, dominated by the retained blocking-pool response prefetch hop and
   coalesced write completion.
