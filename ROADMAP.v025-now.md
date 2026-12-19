@@ -131,6 +131,13 @@ implements those decisions.
   it. `h2-shared-n` route naming/coverage (`serveH2Inline` group shape vs `serveH2Shared`
   caller loop) is resolved honestly. B2 does not optimize serving hot paths; those wait
   for the next release after the baseline.
+- B3 (#192) follows B2: adds the second carrier-group H1 shape, **owner-pinned buffered**
+  (group bind/fanout across p carriers; each accepted connection's body, request parsing,
+  handler and response stay on the accepting carrier's owner lane; no shared inject/migration;
+  buffered fast path; existing caller-loop `serveShared` and pinned streaming `serve`/
+  `serveUpgrade` preserved), a loopback route/contract proving shared port/owner affinity/
+  no-migration/p=1/p>1/failure containment, and the shape-1 focused bench arm for n in
+  {1,2,4,8}. Reader-facing docs get the route vocabulary and two-shape comparison table.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
   (#150); the final verification item (#151) records the measured rows and updates the
   performance record after all code items land.
@@ -1280,6 +1287,36 @@ implements those decisions.
         "focused matrix/mode/duration contracts and doc inventories pass; standard full gate green; existing 20-arm historical matrix unchanged"
       ],
       "commit": "bench: add focused shared-serving scaling harness"
+    },
+    {
+      "id": "B3",
+      "overlap": "advisory",
+      "overlapNote": "Follows B2 and shares Server.lean, lakefile, check, bench harness/contracts, and README/AGENTS/PERFORMANCE docs additively; depends on B2 so edits serialize.",
+      "title": "Carrier-group owner-pinned buffered H1 serving route (shape 1)",
+      "outcome": "Adds the carrier-group owner-pinned buffered H1 route in HttpServerLeanin over LeanIn's pinned group route: p carriers share the group bind/fanout listener/port and each accepted connection's body, request parsing, handler and response stay entirely on the accepting carrier's owner lane (no shared inject, no migration to another carrier), with buffered SharedHandler-equivalent semantics and the fast compiled buffered/direct connection path where the pinned group route permits; preserves existing caller-loop serveShared and pinned streaming serve/serveUpgrade routes/contracts, supports count?/announce/request limits/per-connection failure containment/p=1/p>1/shutdown; adds a loopback route contract for shared port/accepting-carrier affinity/no-migration/buffered behavior/failure containment, extends the focused driver with a shape-1 arm (e.g. h1-shared-pinned-n) for n in {1,2,4,8}, and updates reader-facing route vocabulary/two-shape docs; local dry run and standard full gate green; no generic H2 or unrelated hot-path optimization; #192 closes.",
+      "dependsOn": [
+        "B2"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check/",
+        "bench/ServeBench.lean",
+        "bench/lakefile.lean",
+        "bench/scripts/",
+        "bench/contracts/",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "AGENTS.md",
+        "packages/http-server-leanin/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "loopback route contract proves p-carrier shared bind/port, owner-lane no-migration, buffered handler semantics, p=1/p>1 and failure containment with same-run controls",
+        "focused shape-1 bench arm dry run clean; focused contracts and standard full gate green; existing serveShared/serve routes preserved"
+      ],
+      "commit": "http-server-leanin: add carrier-group owner-pinned buffered H1 route"
     }
   ]
 }
