@@ -99,6 +99,9 @@ guard_escape_artifacts() {
 guard_callgrind_separator_row() {
   printf '%s\n' "$1" | grep -qE '^\|[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*){8}\|$'
 }
+guard_harness_owner_pinned() {
+  grep -qF -e 'owner-pinned carrier-group buffered h1 shape is not an arm' -e 'owner-pinned carrier-group buffered h1 shape are not arms' "$1"
+}
 
 check_absence_control() {
   local name="$1" detector="$2" dirty="$3" clean="$4" ok=1
@@ -135,6 +138,12 @@ check_absence_control cross-run-two-column-row guard_historical_cross_run_row "$
 
 awk '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/ {print; print "| `h2-serve-4` | 1 | 2 |"; next} {print}' "$control_clean" >"$control_tmp/dirty-v021-row.md"
 check_absence_control v021-section-h2-row guard_v021_h2_row "$control_tmp/dirty-v021-row.md" "$control_clean"
+
+printf '%s\n' 'synthetic clean carrier-group control text' >"$control_tmp/clean-owner-pinned.md"
+printf '%s\n' 'owner-pinned carrier-group buffered h1 shape is not an arm' >"$control_tmp/dirty-owner-pinned-singular.md"
+check_absence_control stale-owner-pinned-singular guard_harness_owner_pinned "$control_tmp/dirty-owner-pinned-singular.md" "$control_tmp/clean-owner-pinned.md"
+printf '%s\n' 'owner-pinned carrier-group buffered h1 shape are not arms' >"$control_tmp/dirty-owner-pinned-plural.md"
+check_absence_control stale-owner-pinned-plural guard_harness_owner_pinned "$control_tmp/dirty-owner-pinned-plural.md" "$control_tmp/clean-owner-pinned.md"
 
 
 cp -- "$control_clean" "$control_tmp/dirty-local-path.md"
@@ -3101,15 +3110,36 @@ require_harness_fact harness-existing-h1-shared 'The existing `bench-serving --m
 require_harness_fact harness-h2-route '`HttpServerLeanin.serveH2Inline` is the carrier-group/pinned/streaming/h2 route'
 require_harness_fact harness-h2-shared '`HttpServerLeanin.serveH2Shared` is the single/pinned/streaming/h2 caller-owned route'
 require_harness_fact harness-h2-shared-not-arm 'it is not a scaling arm'
-require_harness_fact harness-no-owner-pinned 'owner-pinned carrier-group buffered h1 shape is not an arm of this driver and is not provided by these routes'
+require_harness_fact harness-out-of-scope 'the single shapes `serveShared` (single/pinned/buffered/h1) and `serveH2Shared` (single/pinned/streaming/h2) remain out of scope of this driver and are not scaling arms.'
+if guard_harness_owner_pinned <(printf '%s' "$harness_flat"); then
+  printf 'FAIL harness-facts: stale owner-pinned carrier-group buffered h1 absence statement present\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_harness_fact harness-twelve-arms 'The driver runs only these twelve fixed arms in this declared order'
+require_harness_fact harness-pinned-buffered-route '`HttpServerLeanin.servePinnedBufferedGroup` is the carrier-group/pinned/buffered/h1 route'
+require_harness_fact harness-pinned-buffered-runtime '`Runtime.serveGroupCarriers` (`PinnedConn → Pinned Unit`)'
+require_harness_fact harness-pinned-buffered-pinned-placement 'with no queued placement, no shared inject, no cross-carrier migration and no route-owned blocking pool'
+require_harness_fact harness-pinned-buffered-compiled 'compiled pinned-body connection machine runs through `PinnedConn.route.run`'
+require_harness_fact harness-pinned-buffered-recv 'reads through `PinnedConn.recvWith?` under the resolved `PinnedReadControls`'
+require_harness_fact harness-pinned-buffered-send '`PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` as one send batch'
+require_harness_fact harness-pinned-buffered-no-direct 'no raw `Conn`/direct-view slot table'
+require_harness_fact harness-pinned-buffered-observe '`onAccepted? := some observe` calls `PinnedConn.acceptedLoopId?` once per accepted connection on its owner lane'
+require_harness_fact harness-pinned-buffered-all-n '`h1-pinned-buffered-n` for every `n` including `1` drives this route'
+require_harness_fact harness-pinned-buffered-p1 '`n = 1` is its one-worker = one-carrier = one-acceptor instance'
+require_harness_fact harness-pinned-buffered-containment '`onBodyFailure` contains per-connection failures while the route keeps serving'
+require_harness_fact harness-pinned-buffered-postsettlement 'A synchronous or scheduled raw throw after handler outcome settlement becomes the route'"'"'s exact `.error` without calling `onBodyFailure`.'
+require_harness_fact harness-pinned-buffered-blocking-drain 'blocking response-body producer occupies its accepting carrier'
+require_harness_fact harness-pinned-buffered-readcontrols '`readControls` governs the head and buffered body reads'
+require_harness_fact harness-pinned-buffered-contract '`http-server-leanin-h1-pinned-buffered-group-contract` (178 PASS assertions across rows R1–R7, no measured values asserted)'
 require_harness_fact harness-default-rounds '--rounds 5'
 require_harness_fact harness-default-warmup '--warmup-seconds 2'
 require_harness_fact harness-default-measure '--measure-seconds 10'
 require_harness_fact harness-default-clients '--clients 4'
 require_harness_fact harness-default-streams '--h2-streams 8'
 require_harness_fact harness-default-out '--out bench/results/shared-scaling'
-require_harness_fact harness-odd-even-order 'odd rounds (`1`, `3`, `5`) run the declared order and even rounds (`2`, `4`) run the exact reverse order, giving 40 measured runs'
-require_harness_fact harness-measured-runs '40 measured runs'
+require_harness_fact harness-odd-even-order 'odd rounds (`1`, `3`, `5`) run the declared order and even rounds (`2`, `4`) run the exact reverse order, giving 60 measured runs'
+require_harness_fact harness-measured-runs '60 measured runs'
 require_harness_fact harness-fresh-process 'one fresh `bench-serving` process with FIFO-held stdin'
 require_harness_fact harness-port '`PORT` line'
 require_harness_fact harness-warmup-window 'discard warmup of 2 seconds followed by a fixed 10-second measured window (`-D 10 --warm-up-time=2`, with no `-n` request-count flag)'
@@ -3151,14 +3181,16 @@ require_harness_fact harness-command-override '--rounds 2 --warmup-seconds 2 --m
 require_harness_fact harness-command-shape 'nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh'
 require_harness_fact harness-command-serving-modes 'nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh'
 require_harness_fact harness-command-h2-shape 'nix develop "path:$PWD" -c bash bench/contracts/h2-serving-shape.sh'
-require_harness_line 'h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'
+require_harness_line 'h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'
 require_harness_line '| `h1-shared-n` (`n` in `{1,2,4,8}`) | `--mode h1-shared-group --workers n` | `HttpServerLeanin.serveSharedGroup` | `carrier-group` | `queued` | `buffered` | `h1` | `n` | `n` |'
+require_harness_line '| `h1-pinned-buffered-n` (`n` in `{1,2,4,8}`) | `--mode h1-pinned-buffered --workers n` | `HttpServerLeanin.servePinnedBufferedGroup` | `carrier-group` | `pinned` | `buffered` | `h1` | `n` | `n` |'
 require_harness_line '| `h2-shared-n` (`n` in `{1,2,4,8}`) | `--mode h2-shared --workers n` | `HttpServerLeanin.serveH2Inline` | `carrier-group` | `pinned` | `streaming` | `h2` | `n` | `n` |'
 require_harness_line '### Reference-instance baseline rows'
 require_harness_fact harness-baseline-run '2026-12-19T13:53:03Z'
 require_harness_fact harness-baseline-head 'git head `e52bdc8`'
 require_harness_fact harness-baseline-topology '8 online CPUs (`nproc=8`, `nproc --all=8`, `Cpus_allowed_list` 0-7), 4 cores x 2 SMT threads per core'
 require_harness_fact harness-baseline-scope '`CPUQuota=750%` and `MemoryMax=14G`'
+require_harness_fact harness-baseline-historical-preservation 'These baseline rows cover the historical eight-arm run; no baseline is claimed here for the added `h1-pinned-buffered-n` arms.'
 require_harness_fact harness-baseline-h1-shared-1 '| `h1-shared-1` | 80177.50 (77567.40-81696.10) | 49 us | 61 us | 9.15 s | 5.65 s | 1.00x |'
 require_harness_fact harness-baseline-h1-shared-2 '| `h1-shared-2` | 114973.10 (78692.80-127969.80) | 36 us | 50 us | 18.54 s | 6.96 s | 1.43x |'
 require_harness_fact harness-baseline-h1-shared-4 '| `h1-shared-4` | 132041.30 (128913.20-134948.00) | 29 us | 44 us | 27.15 s | 7.92 s | 1.65x |'

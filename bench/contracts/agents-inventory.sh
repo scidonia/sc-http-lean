@@ -22,10 +22,11 @@
 # dispatch and outbound mailbox behavior
 # paragraphs, the outbound mailbox contract entry/command, the dispatch
 # mailbox-lanehandoff contract command and description, the focused scaling
-# driver advisory bullet (fixed carrier-group arms, route/axis/count mapping,
-# defaults, metadata, dry-run overrides, bounded shape-only assertions, and
-# preserved historical matrix), the serving-modes and H2 serving shape updates,
-# the `serveSharedGroup` route and package check entries, and the inventory's
+# driver advisory bullet (fixed twelve carrier-group arms, pinned-buffered
+# route/axis/count mapping, defaults, metadata, dry-run overrides, bounded
+# shape-only assertions, and preserved historical matrix), the serving-modes
+# and H2 serving shape updates, the `serveSharedGroup` and
+# `servePinnedBufferedGroup` routes and package check entries, and the inventory's
 # existing anchors (the Checks heading, the Dependencies heading, and the last
 # pre-existing check command) are intact; and the document carries no process
 # or plan vocabulary, local paths, escape artifacts, or follow-on item names.
@@ -683,9 +684,11 @@ require_scaling_block_fact() {
   fi
 }
 require_scaling_block_fact scaling-bullet '- Focused scaling driver shape: asserts `bench/scripts/run-shared-scaling.sh`'
-require_scaling_block_fact scaling-arms '`h1-shared-1`, `h1-shared-2`, `h1-shared-4`, `h1-shared-8`, `h2-shared-1`, `h2-shared-2`, `h2-shared-4`, `h2-shared-8`'
+require_scaling_block_fact scaling-arms '`h1-shared-1`, `h1-shared-2`, `h1-shared-4`, `h1-shared-8`, `h1-pinned-buffered-1`, `h1-pinned-buffered-2`, `h1-pinned-buffered-4`, `h1-pinned-buffered-8`, `h2-shared-1`, `h2-shared-2`, `h2-shared-4`, `h2-shared-8`'
+require_scaling_block_fact scaling-twelve-arms 'runs only the fixed twelve carrier-group arms'
 require_scaling_block_fact scaling-odd-even 'odd rounds declared order, even rounds exact reverse'
 require_scaling_block_fact scaling-h1-map '`bench-serving --mode h1-shared-group --workers n` to `serveSharedGroup` (carrier-group/queued/buffered/h1)'
+require_scaling_block_fact scaling-h1-pinned-buffered-map '`h1-pinned-buffered-n` through `bench-serving --mode h1-pinned-buffered --workers n` to `servePinnedBufferedGroup` (carrier-group/pinned/buffered/h1)'
 require_scaling_block_fact scaling-h2-map '`bench-serving --mode h2-shared --workers n` to `serveH2Inline` (carrier-group/pinned/streaming/h2)'
 require_scaling_block_fact scaling-count 'count convention `n` workers = `n` carriers = `n` acceptors with `workers` and `acceptors` fields'
 require_scaling_block_fact scaling-defaults 'defaults to 5 rounds, 2 s discard warmup and 10 s measured window in h2load duration mode'
@@ -693,10 +696,11 @@ require_scaling_block_fact scaling-metadata 'runtime `nproc`/`nproc --all`/`lscp
 require_scaling_block_fact scaling-dryrun 'bounded short-window dry-run with the documented overrides'
 require_scaling_block_fact scaling-shape-only 'while asserting output shape and bindings only and never measured values'
 require_scaling_block_fact scaling-historical '`h1-shared`/`serveShared` is preserved for the historical 20-arm matrix'
-require_scaling_block_fact scaling-h2shared-not-arm '`serveH2Shared` is not a scaling arm'
+require_scaling_block_fact scaling-h2shared-not-arm '`serveShared` and `serveH2Shared` are single shapes and are not scaling arms'
 require_scaling_block_fact scaling-historical-matrix 'historical matrix driver, contract, and recorded rows remain unchanged'
-require_scaling_block_fact serving-modes-h1-shared-group 'also drives the `h1-shared-group` and `h1-shared-group --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for mode `h1-shared-group`'
-require_scaling_block_fact h2-shape-token 'with the usage/help line listing `h2-shared` and the `h1-shared-group` token'
+require_scaling_block_fact serving-modes-h1-shared-group 'also drives the `h1-shared-group` and `h1-shared-group --workers 4` rows and the `h1-pinned-buffered` and `h1-pinned-buffered --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'
+require_scaling_block_fact serving-modes-h1-pinned-buffered 'the `h1-pinned-buffered` and `h1-pinned-buffered --workers 4` rows'
+require_scaling_block_fact h2-shape-token 'with the usage/help line listing the eleven supported mode tokens including `h2-shared`, `h1-shared-group` and `h1-pinned-buffered`'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS scaling-advisory: focused scaling driver bullet and updated serving/h2 shape facts present\n'
 fi
@@ -722,6 +726,20 @@ require_package_route_fact serve-shared-preserved 'Existing `serveShared` remain
 require_package_route_fact serve-shared-group-contract '`HttpServerLeanin.serveSharedGroup` route over check-owned loopback'
 require_package_route_fact serve-shared-group-p1-instance '`p = 1` one-worker = one-carrier = one-acceptor instance'
 require_package_route_fact serve-shared-group-pass-rows '164 PASS across rows R1–R6'
+require_package_route_fact serve-pinned-buffered-bullet '`servePinnedBufferedGroup` serves buffered HTTP/1 on LeanIn'"'"'s pinned carrier-group route'
+require_package_route_fact serve-pinned-buffered-axes 'On the five axes it is carrier-group/pinned/buffered/h1'
+require_package_route_fact serve-pinned-buffered-runtime '`Runtime.serveGroupCarriers` (`PinnedConn → Pinned Unit`)'
+require_package_route_fact serve-pinned-buffered-pinned-placement 'no queued placement, no shared inject, no cross-carrier migration and no route-owned blocking pool'
+require_package_route_fact serve-pinned-buffered-compiled '`PinnedConn.route.run`'
+require_package_route_fact serve-pinned-buffered-send '`PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` as one send batch'
+require_package_route_fact serve-pinned-buffered-no-direct 'has no raw `Conn`/direct-view slot table'
+require_package_route_fact serve-pinned-buffered-containment 'the exact `IO.Error` is reported once to the required `onBodyFailure`'
+require_package_route_fact serve-pinned-buffered-postsettlement 'becomes the route'"'"'s exact `.error` without calling `onBodyFailure`'
+require_package_route_fact serve-pinned-buffered-blocking-drain 'blocking response-body producer occupies its accepting carrier'
+require_package_route_fact serve-pinned-buffered-contract-row '`HttpServerLeanin.servePinnedBufferedGroup` route over check-owned loopback'
+require_package_route_fact serve-pinned-buffered-pass-rows '178 PASS across rows R1–R7'
+require_package_route_fact serve-pinned-buffered-contract-bullet 'The contract `http-server-leanin-h1-pinned-buffered-group-contract` pins its behavior in 178 PASS assertions across rows R1–R7 with no measured values asserted.'
+require_package_route_fact route-count-seven-core 'the package'"'"'s seven core HTTP/1.1 routes'
 package_check_block="$(awk '
   /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
   inblock && /^[[:space:]]*```[[:space:]]*$/ {
@@ -737,7 +755,9 @@ if [ -z "$package_check_block" ]; then
 else
   for line in \
     'lake build http-server-leanin-h1-shared-group-contract &&' \
-    'lake exe http-server-leanin-h1-shared-group-contract &&'; do
+    'lake exe http-server-leanin-h1-shared-group-contract &&' \
+    'lake build http-server-leanin-h1-pinned-buffered-group-contract &&' \
+    'lake exe http-server-leanin-h1-pinned-buffered-group-contract &&'; do
     if ! printf '%s\n' "$package_check_block" | grep -qF -- "$line"; then
       printf 'FAIL package-check: missing line %s\n' "$line" >&2
       fail=1
