@@ -309,14 +309,15 @@ zero.
   starts one dedicated worker per carrier, and delivers every accepted connection as a
   `PinnedConn`. The pinned routes read each connection through `PinnedConn.recvWith?` under the
   route's clock and per-call controls: `serve`, `serveUpgrade`, `servePinnedBufferedGroup`,
-  `serveDispatchedWithReport` and `serveDispatched` take an optional trailing
+  `serveSinglePinnedStreaming`, `serveDispatchedWithReport` and `serveDispatched` take an optional trailing
   `(readControls : PinnedReadControls := {})`, `serveH2` takes
   `H2Options.readControls : PinnedReadControls := {}`, and `serveH2Inline` and `serveH2Shared`
   take `H2InlineOptions.readControls : PinnedReadControls := {}`, each carrying an
   optional clock (`clock?`), stop arm (`stop?`) and relative read bound (`readDeadline?`). The default empty
   controls preserve the existing read behavior: the route's own live clock, no per-call deadline
   and no stop arm. On the server routes they govern the request-head read (`readHeadPinned`), the
-  live request-body pull (`PinnedBodyCursor.next`) and `UpgradeChannel.recv`; on
+  live request-body pull (`PinnedBodyCursor.next`) and `UpgradeChannel.recv`, including
+  `serveSinglePinnedStreaming`'s head and live request-body reads; on
   `servePinnedBufferedGroup` they govern the request-head read and buffered body reads;
   `UpgradeChannel.recvWith?` takes caller-supplied per-call `LeanIn.Runtime.PinnedRecvControls` on
   the channel's route clock and returns the typed receive outcome unchanged. On `serveH2`,
@@ -372,7 +373,9 @@ zero.
   pass the caller-bound listener to
   `Runtime.serveUntilStopped`; the package starts no loop or executor, and the pinned routes'
   group (including `serveSharedGroup` and `servePinnedBufferedGroup`) and `serveShared` bind the
-  callers' addresses. `serveSingleQueuedBuffered` binds its own listener on the caller-owned loop.
+  callers' addresses. `serveSingleQueuedBuffered` binds its own listener on the caller-owned loop,
+  and `serveSinglePinnedStreaming` binds its own listener on the caller-owned loop through
+  `Runtime.servePinned`.
 - `serveSharedGroup` serves buffered HTTP/1 on LeanIn's carrier-group route with queued
   connection placement: the caller supplies the executor, its own generic handler context, `p`
   carriers, the address, a `SharedHandler Context` (the buffered handler alias whose name refers
@@ -473,6 +476,44 @@ zero.
   throws are not separately claimed beyond the existing machine behavior. The contract
   `http-server-leanin-h1-single-queued-contract` pins its behavior in 215 PASS assertions across
   rows R1–R7 with no measured values asserted.
+- `serveSinglePinnedStreaming` serves streaming HTTP/1 on the single-topology pinned route. The
+  caller supplies its `CarrierLoop`, an `Executor cap`, its own generic handler context, the
+  address, a `PinnedHandler Context` handler, optional `RequestLimits`, `count?`, `announce` and
+  `onAccepted?`, the required `onBodyFailure : IO.Error → IO Unit` callback and optional trailing
+  `(readControls : PinnedReadControls := {})`, and calls the route on the loop's owning thread
+  inside `Runtime.withCarrierLoop`; it returns
+  `IO (Except LeanIn.Runtime.PinnedServeFailure Unit)`. On the five axes it is
+  single/pinned/streaming/h1: topology is `single` with one acceptor on the caller-owned loop and
+  worker `0` on that same loop and thread (`n = 1`), placement is `pinned`, handler contract is
+  `streaming` over `PinnedHandler Context` with a live `PinnedRequest` and incremental
+  `PinnedBodyReader` cursor plus an optional streamed response body source, and protocol is `h1`.
+  The route adopts LeanIn's public `Runtime.servePinned`: the caller loop and executor are checked
+  before any bind, the listener is bound and announced on that loop, each accepted connection
+  launches non-blockingly as a `PinnedConn` body on worker `0`'s owner lane, and the runtime owns
+  typed pre-start refusals (`.nonOwner`, `.unregisteredThread`, `.stoppedLane`), stop-safe drain
+  and listener close-once. No carrier group, carriers, queued placement (`Runtime.spawnShared`,
+  `Runtime.startCarriersFrom` and `serveGroupCarriers` are not used), `ServerContext` or caller
+  client pool is created or exposed; the route starts no loop and stops no executor. Connection,
+  request, body, handler, framing and send work stay on the owner lane while the response body
+  source's `openReader` and `next` pulls run on the route-owned width-4 blocking pool. Request
+  limits and refusals (`431` head/field count, `400` malformed/duplicate framing, `413` fixed body
+  over cap before dispatch, `501` unsupported final coding, and streaming chunked body/trailer
+  caps), keep-alive reuse and response policy are `serve`'s. A connection-scoped failure is
+  contained to its connection: it writes no response byte before commitment, closes the connection
+  through `PinnedConn.serve`'s close-on-exit lifetime, reports the exact `IO.Error` once to the
+  required `onBodyFailure` on the owner lane, and the route keeps serving with result `.ok ()`; a
+  throw from `onBodyFailure` stops accepting and returns `.error (.failed callbackError)`, and a
+  throw from `onAccepted?` returns `.error (.failed observeError)`. When an executor stop closes
+  an awaited operation in flight, that closed-settlement error is contained and reported once to
+  `onBodyFailure`, and the route still returns `.ok ()` after draining when no other error was
+  recorded. Blocking-pool shutdown runs once after `Runtime.servePinned` returns or throws and its
+  failure is never swallowed; with a successful shutdown the runtime's result returns unchanged.
+  `count?` bounds accepts, `announce` reports the bound address and listener route once,
+  `onAccepted? := some observe` calls `PinnedConn.acceptedLoopId?` once per accepted connection on
+  its owner lane (`none` makes no observation call), and `readControls` governs the head and live
+  body reads with an empty default using the route's own live clock, no per-read deadline and no
+  stop arm. The contract `http-server-leanin-h1-single-pinned-streaming-contract` pins its
+  behavior in 282 PASS assertions across rows R1–R7 with no measured values asserted.
 - `serveDispatched` serves through a `DispatchSelection`: `.inline` gives the handler the
   connection's owner lane and `serve`'s pipeline, refusal, limits, framing, reuse and handler-error
   behavior; `.mailbox` buffers the request body on the owner lane and offers the handler
@@ -726,7 +767,8 @@ zero.
   for the continuation a pool operation resumes on. A `serveShared` handler opens no nested
   `Runtime.withCarrierLoop`, and no pool is shared across loops. The pinned `serve`,
   `serveUpgrade`, `servePinnedBufferedGroup`, `serveDispatched`, `serveH2`, `serveH2Inline` and
-  `serveH2Shared` routes and the caller-owned `serveSingleQueuedBuffered` route take the
+  `serveH2Shared` routes and the caller-owned `serveSingleQueuedBuffered` and
+  `serveSinglePinnedStreaming` routes take the
   caller's own handler context rather than `ServerContext`, so no owner-pinned client pool is
   exposed to a pinned handler.
 
@@ -855,7 +897,8 @@ Run every command through the flake from the repository root.
   contract, the W2 upgrade contract, the SSE/WebSocket interleaving contract, the H1
   machine-seam contract, the H1 compatibility fast-path contract, the H1 shared fast-path
   contract, the H1 shared-loop check, the H1 shared-group contract, the H1 pinned-buffered group
-  contract, the H1 single-queued contract, the H1 fast-path adoption contract, the HTTP/2
+  contract, the H1 single-queued contract, the H1 single-pinned streaming contract, the H1
+  fast-path adoption contract, the HTTP/2
   inline fast-path, shared-serve and caller-owned serve contracts, and the import-closure check
   run from the package directory;
   each route check binds
@@ -891,6 +934,8 @@ Run every command through the flake from the repository root.
     lake exe http-server-leanin-h1-pinned-buffered-group-contract &&
     lake build http-server-leanin-h1-single-queued-contract &&
     lake exe http-server-leanin-h1-single-queued-contract &&
+    lake build http-server-leanin-h1-single-pinned-streaming-contract &&
+    lake exe http-server-leanin-h1-single-pinned-streaming-contract &&
     lake build http-server-leanin-h1-fastpath-adoption-contract &&
     lake exe http-server-leanin-h1-fastpath-adoption-contract &&
     lake build http-server-leanin-h1-machine-contract &&
@@ -969,6 +1014,23 @@ Run every command through the flake from the repository root.
   plus one-pool-worker control; `count?` admission, `onAccepted?` some-vs-none observation, exact
   validation user errors for `n = 0` and excessive `n`, and idempotent stop/join; it prints one
   `PASS`/`FAIL` line per assertion (215 PASS across rows R1–R7) and asserts no measured values.
+  The H1 single-pinned streaming contract drives the public
+  `HttpServerLeanin.serveSinglePinnedStreaming` route over check-owned loopback for
+  single/pinned/streaming/h1: a `count? := some 2` route announces IPv4 loopback once, the route
+  call thread equals the caller loop owner thread, every accepted connection observes the owner
+  thread id through `onAccepted?` and every handler entry runs on that owner lane; an incremental
+  request body is observed before the tail is sent; a gated unknown-length response source delivers
+  its head and first piece while a second connection completes; keep-alive exchanges, refusal
+  paths, `RequestLimits` and an informational `101` refusal bound to a same-run control; per-connection
+  containment through `onBodyFailure` with the exact error once and zero bytes, a thrown
+  `onBodyFailure` returning `.error (.failed callbackError)`, a thrown `onAccepted?` returning
+  `.error (.failed observeError)`; `count?` admission, `onAccepted?` some-vs-none observation, and
+  pre-fired `readControls.stop?` and expired `readControls.readDeadline?` failures each beside a
+  default-control route; typed `.refused .stoppedLane`, `.nonOwner` and `.unregisteredThread`
+  outcomes beside a valid serve control; and stop-drain leaving the route in flight until a gated
+  response source releases, containing the closed-settlement error once and returning `.ok ()`;
+  it prints one `PASS`/`FAIL` line per assertion (282 PASS across rows R1–R7) and asserts no
+  measured values.
   The H1 fast-path adoption contract drives the public `Runtime.Pinned.start`/
   `startOn`/`startShared`/`startOnShared` and `PinnedEntry.await`/`awaitShared`/`cancelShared`
   entry with loopback client streaming over a check-owned loopback peer, the public
@@ -982,7 +1044,8 @@ Run every command through the flake from the repository root.
   built, and the block above builds the H1 machine-seam contract, the H1 compatibility fast-path
   contract, the H1 shared fast-path contract, the H1 shared-loop check, the H1 shared-group
   contract, the H1 pinned-buffered group contract, the H1 single-queued contract, the H1
-  fast-path adoption contract, the HTTP/2 inline fast-path contract's module, the HTTP/2
+  single-pinned streaming contract, the H1 fast-path adoption contract, the HTTP/2 inline
+  fast-path contract's module, the HTTP/2
   shared-serve contract's module, the HTTP/2 caller-owned serve contract's module, the HTTP/2
   pinned raw-op contract's module and `c12`'s check module for it, without running the `c12`
   check. The `c12` event-stream
@@ -2228,13 +2291,15 @@ unchanged.
   rows and the `h1-pinned-buffered` and `h1-pinned-buffered --workers 4` rows with sorted
   `serve-connection` rows and one `serve-connection-total` row for the row's mode, and also the
   `h1-single-queued` and `h1-single-queued --workers 4` rows with sorted `serve-connection` rows
-  and one `serve-connection-total` row for the row's mode;
+  and one `serve-connection-total` row for the row's mode, and the `h1-single-pinned` row with
+  sorted `serve-connection` rows and one `serve-connection-total` row for the row's mode;
   the `ws-serve` upgrade mode is covered by the WebSocket shape contract instead; the
   `h2-inline` and `h2-shared` arms set `inlineResponsePrefetch := true` in `bench/ServeBench.lean`
   to measure the opt-in bounded fast path, while `h2-serve` keeps `.mailbox` dispatch unchanged
   and default routes (`inlineResponsePrefetch := false`) remain streaming; asserts the
   `serve-carrier` row count, carrier-to-worker binding, cadence, and metered flag, with snapshot
   values never asserted:
+
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
   ```
@@ -2254,8 +2319,9 @@ unchanged.
 
 - H2 serving shape: asserts the loopback shape of the multi-worker `h2-inline` and `h2-shared`
   modes (`--workers 4` carrier rows) and the preserved `h2-serve` and `h2-serve --workers 4`
-  shapes, with the usage/help line listing the twelve supported mode tokens including `h2-shared`,
-  `h1-shared-group`, `h1-pinned-buffered` and `h1-single-queued`, the `h2-inline` and `h2-shared`
+  shapes, with the usage/help line listing the thirteen supported mode tokens including `h2-shared`,
+  `h1-shared-group`, `h1-pinned-buffered`, `h1-single-queued` and `h1-single-pinned`, the `h2-inline`
+  and `h2-shared`
   arms set `inlineResponsePrefetch := true` in `bench/ServeBench.lean` to measure the opt-in
   bounded fast path, `h2-serve` keeps `.mailbox` dispatch unchanged, and default routes
   (`inlineResponsePrefetch := false`) remain streaming; snapshot and throughput values never
@@ -2299,10 +2365,11 @@ unchanged.
   ```
 
 - Focused scaling driver shape: asserts `bench/scripts/run-shared-scaling.sh` runs the fixed
-  sixteen arms `h1-shared-1`, `h1-shared-2`, `h1-shared-4`, `h1-shared-8`,
+  seventeen arms `h1-shared-1`, `h1-shared-2`, `h1-shared-4`, `h1-shared-8`,
   `h1-pinned-buffered-1`, `h1-pinned-buffered-2`, `h1-pinned-buffered-4`,
   `h1-pinned-buffered-8`, `h1-single-queued-1`, `h1-single-queued-2`, `h1-single-queued-4`,
-  `h1-single-queued-8`, `h2-shared-1`, `h2-shared-2`, `h2-shared-4`, `h2-shared-8` (odd rounds
+  `h1-single-queued-8`, `h1-single-pinned-1`, `h2-shared-1`, `h2-shared-2`, `h2-shared-4`,
+  `h2-shared-8` (odd rounds
   declared order, even rounds exact reverse), maps `h1-shared-n` through
   `bench-serving --mode h1-shared-group --workers n` to `serveSharedGroup`
   (carrier-group/queued/buffered/h1), `h1-pinned-buffered-n` through
@@ -2310,13 +2377,18 @@ unchanged.
   (carrier-group/pinned/buffered/h1), `h1-single-queued-n` through
   `bench-serving --mode h1-single-queued --workers n` to `serveSingleQueuedBuffered`
   (single/queued/buffered/h1, one dedicated acceptor on the caller-owned loop plus `n` queued
-  pool workers, `acceptors = 1`), and `h2-shared-n` through
+  pool workers, `acceptors = 1`), `h1-single-pinned-1` through
+  `bench-serving --mode h1-single-pinned --workers 1` to `serveSinglePinnedStreaming`
+  (single/pinned/streaming/h1, 1 acceptor on the caller-owned loop and worker 0 on that loop,
+  `acceptors = 1`), and `h2-shared-n` through
   `bench-serving --mode h2-shared --workers n` to `serveH2Inline`
   (carrier-group/pinned/streaming/h2), records the carrier-group count convention `n` workers =
-  `n` carriers = `n` acceptors with `workers` and `acceptors` fields, and the
+  `n` carriers = `n` acceptors with `workers` and `acceptors` fields, the
   `h1-single-queued-n` convention of 1 dedicated acceptor on the caller-owned loop + `n` queued
-  pool workers with `acceptors = 1`, defaults to 5 rounds, 2 s discard warmup and 10 s measured
-  window in h2load duration mode (5 rounds across the sixteen arms = 80 measured runs), checks
+  pool workers with `acceptors = 1`, and the `h1-single-pinned-1` convention of 1 acceptor on the
+  caller-owned loop and worker 0 on that loop with `acceptors = 1`, defaults to 5 rounds, 2 s
+  discard warmup and 10 s measured
+  window in h2load duration mode (5 rounds across the seventeen arms = 85 measured runs), checks
   metadata including runtime
   `nproc`/`nproc --all`/`lscpu`/online CPU mask/affinity/thread env, server/client CPU, load
   before and after, connection count and accepted-loop distribution rows, raw per-arm/round files
@@ -2543,9 +2615,10 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   surface changes; `Io.stop` now aborts registered carrier loops as well as the default context.
   The server package's `Std.Http` compatibility routes carry a package-local compatibility driver
   on those runtime and transport APIs with the pinned v0.9.2 request parsing, framing, and raw
-  response encoding, and import no `LeanIn.Http` module; the package's eight core HTTP/1.1 routes
+  response encoding, and import no `LeanIn.Http` module; the package's nine core HTTP/1.1 routes
   (`serve`, `serveUpgrade`, `serveShared`, `serveSharedGroup`, `servePinnedBufferedGroup`,
-  `serveSingleQueuedBuffered`, `serveDispatched` and `serveDispatchedWithReport`) keep using the
+  `serveSingleQueuedBuffered`, `serveSinglePinnedStreaming`, `serveDispatched` and
+  `serveDispatchedWithReport`) keep using the
   shared `Http` parser, framing, and encoder, and
   `serveH2` serves h2c HTTP/2 over the pure `Http.H2.Server` connection core.
 
