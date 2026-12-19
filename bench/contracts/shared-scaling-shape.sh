@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Contract: the focused carrier-group scaling driver runs the eight fixed arms
-# in alternating rounds over loopback and reports keyed structure only.
+# Contract: the focused carrier-group scaling driver runs the twelve fixed arms
+# in declared order in alternating rounds over loopback and reports keyed
+# structure only.
 #
 # Actor: a caller running bench/scripts/run-shared-scaling.sh from the
 # repository root through the dev shell with --help, an invalid argument, and a
@@ -15,19 +16,21 @@
 # reached.
 # Outcome: `--help` exits 0 and prints the fixed declared arm sequence, the
 # h1-shared-n -> h1-shared-group -> serveSharedGroup (carrier-group / queued /
-# buffered / h1) and h2-shared-n -> h2-shared -> serveH2Inline (carrier-group /
-# pinned / streaming / h2) mappings, the count convention (n workers = n
-# carriers = n acceptors, one per carrier/worker), the out-of-scope statement
-# (the single shapes and the owner-pinned carrier-group buffered h1 shape are
-# not arms, with no follow-on item names), and the option defaults, without
-# invoking h2load or a server; an invalid `--rounds 0` exits nonzero with the
+# buffered / h1), h1-pinned-buffered-n -> h1-pinned-buffered ->
+# servePinnedBufferedGroup (carrier-group / pinned / buffered / h1), and
+# h2-shared-n -> h2-shared -> serveH2Inline (carrier-group / pinned /
+# streaming / h2) mappings, the count convention (n workers = n carriers =
+# n acceptors, one per carrier/worker), the out-of-scope statement (the single
+# shapes are not arms, with no owner-pinned carrier-group buffered h1 shape
+# and no follow-on item names), and the option defaults, without invoking
+# h2load or a server; an invalid `--rounds 0` exits nonzero with the
 # validation message and no scaling output; a bounded two-round short-window
-# run exits 0 and emits exactly 33 keyed `scaling-meta` lines, 16 `scaling`
+# run exits 0 and emits exactly 33 keyed `scaling-meta` lines, 24 `scaling`
 # rows in alternating declared/reverse round order, one or more sorted
 # `scaling-connection` rows after each `scaling` row whose connections sum to
-# the row's `server_connections`, 16 duration-mode h2load invocations through
+# the row's `server_connections`, 24 duration-mode h2load invocations through
 # the wrapper with per-arm flags and target ports bound to the `scaling` rows,
-# and the 17 expected non-empty output files (16 raw files plus
+# and the 25 expected non-empty output files (24 raw files plus
 # `metadata.txt`). Throughput, latency, CPU, load, wall-time, and snapshot
 # values are deliberately never asserted.
 # Run from the repository root.
@@ -146,12 +149,13 @@ arm_expect() {
   local arm="$1" n="${1##*-}"
   case "$arm" in
   h1-shared-*) printf 'serveSharedGroup h1-shared-group queued buffered h1 %s %s\n' "$n" "$n" ;;
+  h1-pinned-buffered-*) printf 'servePinnedBufferedGroup h1-pinned-buffered pinned buffered h1 %s %s\n' "$n" "$n" ;;
   h2-shared-*) printf 'serveH2Inline h2-shared pinned streaming h2 %s %s\n' "$n" "$n" ;;
   *) return 1 ;;
   esac
 }
 
-declared_arms=(h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8)
+declared_arms=(h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8)
 expected_seq=()
 for arm in "${declared_arms[@]}"; do
   expected_seq+=("1:$arm")
@@ -162,6 +166,7 @@ done
 
 # Phase: --help usage text and absence of any invocation.
 phase_before=$fail
+fail=0
 help_rc=0
 nix develop "path:$PWD" -c bash -c \
   'PATH="$1:$PATH"; shift; exec bash bench/scripts/run-shared-scaling.sh "$@"' \
@@ -175,12 +180,16 @@ if [ -s "$argv_log" ]; then
   fail=1
 fi
 help_flat="$(tr '\n' ' ' <"$help_log" | tr -s ' ')"
-if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'; then
+if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'; then
   printf 'FAIL help: fixed declared arm sequence missing\n' >&2
   fail=1
 fi
 if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-shared-n -> bench-serving --mode h1-shared-group --workers n -> route=serveSharedGroup topology=carrier-group placement=queued handler_contract=buffered protocol=h1'; then
   printf 'FAIL help: h1 arm mapping to h1-shared-group/serveSharedGroup with carrier-group/queued/buffered/h1 axes missing\n' >&2
+  fail=1
+fi
+if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-pinned-buffered-n -> bench-serving --mode h1-pinned-buffered --workers n -> route=servePinnedBufferedGroup topology=carrier-group placement=pinned handler_contract=buffered protocol=h1'; then
+  printf 'FAIL help: h1-pinned-buffered arm mapping to h1-pinned-buffered/servePinnedBufferedGroup with carrier-group/pinned/buffered/h1 axes missing\n' >&2
   fail=1
 fi
 if ! printf '%s\n' "$help_flat" | grep -Fq 'h2-shared-n -> bench-serving --mode h2-shared --workers n -> route=serveH2Inline topology=carrier-group placement=pinned handler_contract=streaming protocol=h2'; then
@@ -191,8 +200,17 @@ if ! printf '%s\n' "$help_flat" | grep -Fq 'n workers = n carriers = n acceptors
   printf 'FAIL help: carrier-group count convention missing\n' >&2
   fail=1
 fi
-if ! printf '%s\n' "$help_flat" | grep -Fq 'the single shapes (serveShared, serveH2Shared) and an owner-pinned carrier-group buffered h1 shape are not arms of this driver.'; then
-  printf 'FAIL help: out-of-scope statement for single and owner-pinned shapes missing\n' >&2
+if ! printf '%s\n' "$help_flat" | grep -Fq 'the single shapes (serveShared, serveH2Shared) are not arms of this driver.'; then
+  printf 'FAIL help: out-of-scope statement for single shapes missing\n' >&2
+  fail=1
+fi
+if printf '%s\n' "$help_flat" | grep -Fq 'owner-pinned carrier-group buffered h1 shape are not arms'; then
+  printf 'FAIL help: owner-pinned carrier-group buffered h1 shape phrase appears in usage text\n' >&2
+  fail=1
+fi
+stale_scope_sample='the single shapes (serveShared, serveH2Shared) and an owner-pinned carrier-group buffered h1 shape are not arms of this driver.'
+if ! printf '%s\n' "$stale_scope_sample" | grep -Fq 'owner-pinned carrier-group buffered h1 shape are not arms'; then
+  printf 'FAIL help: stale-phrase absence detector control did not match a sample containing the phrase\n' >&2
   fail=1
 fi
 if printf '%s\n' "$help_flat" | grep -Eq '\bB[345]\b'; then
@@ -210,12 +228,16 @@ for default_pair in \
     fail=1
   fi
 done
-if [ "$fail" -eq "$phase_before" ]; then
+if [ "$fail" -eq 0 ]; then
   printf 'PASS help: exit 0, declared arms, mappings, count convention, out-of-scope statement, defaults, no invocation\n'
+fi
+if [ "$phase_before" -ne 0 ]; then
+  fail=1
 fi
 
 # Phase: invalid argument validation.
 phase_before=$fail
+fail=0
 bad_rc=0
 nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh --rounds 0 \
   >"$bad_out" 2>"$bad_err" || bad_rc=$?
@@ -231,12 +253,16 @@ if grep -Eq '^(scaling-meta|scaling) ' "$bad_out"; then
   printf 'FAIL invalid: stdout emitted scaling metadata or scaling rows\n' >&2
   fail=1
 fi
-if [ "$fail" -eq "$phase_before" ]; then
+if [ "$fail" -eq 0 ]; then
   printf 'PASS invalid: nonzero exit, validation message, no scaling output\n'
+fi
+if [ "$phase_before" -ne 0 ]; then
+  fail=1
 fi
 
 # Phase: bounded short-window invocation.
 phase_before=$fail
+fail=0
 prebuild_rc=0
 nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving' \
   >"$prebuild_log" 2>&1 || prebuild_rc=$?
@@ -261,12 +287,16 @@ if [ "$run_rc" -ne 0 ]; then
   tail -n 20 "$driver_log" >&2
   exit 1
 fi
-if [ "$fail" -eq "$phase_before" ]; then
+if [ "$fail" -eq 0 ]; then
   printf 'PASS driver: exit 0 within the 180s bound\n'
+fi
+if [ "$phase_before" -ne 0 ]; then
+  fail=1
 fi
 
 # Phase: metadata lines, keyed and bound.
 phase_before=$fail
+fail=0
 declare -A meta=()
 declare -a meta_keys_seen=()
 meta_count=0
@@ -340,9 +370,9 @@ if [ "${meta[out_dir]:-}" != "$out_dir" ]; then
   printf 'FAIL meta: out_dir=%s does not equal supplied --out %s\n' "${meta[out_dir]:-}" "$out_dir" >&2
   fail=1
 fi
-expected_arms='h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'
+expected_arms='h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'
 if [ "${meta[arms]:-}" != "$expected_arms" ]; then
-  printf 'FAIL meta: arms=%s, expected the declared eight arms in order\n' "${meta[arms]:-}" >&2
+  printf 'FAIL meta: arms=%s, expected the declared twelve arms in order\n' "${meta[arms]:-}" >&2
   fail=1
 fi
 if [ "${meta[rounds]:-}" != 2 ] || [ "${meta[warmup_seconds]:-}" != 2 ] ||
@@ -356,25 +386,25 @@ if ! printf '%s\n' "${meta[alternation]:-}" | grep -Fq 'odd rounds run the decla
   printf 'FAIL meta: alternation wording missing declared/reverse order\n' >&2
   fail=1
 fi
-if ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'carrier-group: n workers = n carriers = n acceptors, one per carrier' ||
-  ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'single: 1 acceptor with worker 0 named'; then
+if ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'all declared arms are carrier-group: n workers = n carriers = n acceptors, one per carrier (one acceptor per carrier/worker)' ||
+  ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'single shapes (serveShared, serveH2Shared) use 1 acceptor with worker 0 named and are not arms of this driver'; then
   printf 'FAIL meta: count_convention missing carrier-group or single convention wording\n' >&2
   fail=1
 fi
-if [ "$(count_tokens "${meta[mode_mapping]:-}")" -ne 8 ]; then
-  printf 'FAIL meta: mode_mapping does not carry exactly eight entries\n' >&2
+if [ "$(count_tokens "${meta[mode_mapping]:-}")" -ne 12 ]; then
+  printf 'FAIL meta: mode_mapping does not carry exactly twelve entries\n' >&2
   fail=1
 fi
-if [ "$(count_tokens "${meta[route_mapping]:-}")" -ne 8 ]; then
-  printf 'FAIL meta: route_mapping does not carry exactly eight entries\n' >&2
+if [ "$(count_tokens "${meta[route_mapping]:-}")" -ne 12 ]; then
+  printf 'FAIL meta: route_mapping does not carry exactly twelve entries\n' >&2
   fail=1
 fi
-if [ "$(count_csv_entries "${meta[workers]:-}")" -ne 8 ]; then
-  printf 'FAIL meta: workers does not carry exactly eight entries\n' >&2
+if [ "$(count_csv_entries "${meta[workers]:-}")" -ne 12 ]; then
+  printf 'FAIL meta: workers does not carry exactly twelve entries\n' >&2
   fail=1
 fi
-if [ "$(count_csv_entries "${meta[acceptors]:-}")" -ne 8 ]; then
-  printf 'FAIL meta: acceptors does not carry exactly eight entries\n' >&2
+if [ "$(count_csv_entries "${meta[acceptors]:-}")" -ne 12 ]; then
+  printf 'FAIL meta: acceptors does not carry exactly twelve entries\n' >&2
   fail=1
 fi
 for arm in "${declared_arms[@]}"; do
@@ -473,12 +503,16 @@ else
     fail=1
   fi
 fi
-if [ "$fail" -eq "$phase_before" ]; then
+if [ "$fail" -eq 0 ]; then
   printf 'PASS meta: 33 keyed lines bound to overrides, mappings, environment, and metadata.txt\n'
+fi
+if [ "$phase_before" -ne 0 ]; then
+  fail=1
 fi
 
 # Phase: scaling rows — exact grammar, order, arm mapping, and relations.
 phase_before=$fail
+fail=0
 declare -a scal_round=() scal_arm=() scal_port=() scal_server_conn=() scal_parsed=()
 scaling_count=0
 # The pattern is a fixed program constant, not an expression of this shell.
@@ -610,16 +644,20 @@ while IFS= read -r line; do
     ;;
   esac
 done <"$driver_log"
-if [ "$scaling_count" -ne 16 ]; then
-  printf 'FAIL scaling rows: %d scaling rows, expected exactly 16\n' "$scaling_count" >&2
+if [ "$scaling_count" -ne 24 ]; then
+  printf 'FAIL scaling rows: %d scaling rows, expected exactly 24\n' "$scaling_count" >&2
   fail=1
 fi
-if [ "$fail" -eq "$phase_before" ]; then
-  printf 'PASS scaling: 16 rows in alternating order, grammar, mapping, numeric relations bound\n'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS scaling: 24 rows in alternating order, grammar, mapping, numeric relations bound\n'
+fi
+if [ "$phase_before" -ne 0 ]; then
+  fail=1
 fi
 
 # Phase: scaling-connection rows grouped after each scaling row.
 phase_before=$fail
+fail=0
 # The pattern is a fixed program constant, not an expression of this shell.
 # shellcheck disable=SC2016
 conn_re='^scaling-connection round=([0-9]+) arm=([^ ]+) accepted_loop=([0-9]+|none) connections=([0-9]+)$'
@@ -715,24 +753,28 @@ while IFS= read -r line; do
   esac
 done <"$driver_log"
 finish_conn_block
-if [ "$conn_total_rows" -lt 16 ]; then
-  printf 'FAIL scaling-connection: %d rows total, expected at least 16\n' "$conn_total_rows" >&2
+if [ "$conn_total_rows" -lt 24 ]; then
+  printf 'FAIL scaling-connection: %d rows total, expected at least 24\n' "$conn_total_rows" >&2
   fail=1
 fi
-if [ "$fail" -eq "$phase_before" ]; then
+if [ "$fail" -eq 0 ]; then
   printf 'PASS scaling-connection: %d rows grouped after each scaling row, sorted, block sums bound\n' "$conn_total_rows"
 fi
+if [ "$phase_before" -ne 0 ]; then
+  fail=1
+fi
 
-# Phase: h2load argv — 16 invocations in driver order, flags and target ports
+# Phase: h2load argv — 24 invocations in driver order, flags and target ports
 # bound to the corresponding scaling rows.
 phase_before=$fail
+fail=0
 declare -a argv_lines=()
 while IFS= read -r line; do
   [ -n "$line" ] || continue
   argv_lines+=("$line")
 done <"$argv_log"
-if [ "${#argv_lines[@]}" -ne 16 ]; then
-  printf 'FAIL argv: %d h2load invocations recorded, expected exactly 16\n' "${#argv_lines[@]}" >&2
+if [ "${#argv_lines[@]}" -ne 24 ]; then
+  printf 'FAIL argv: %d h2load invocations recorded, expected exactly 24\n' "${#argv_lines[@]}" >&2
   fail=1
 fi
 for idx in "${!argv_lines[@]}"; do
@@ -771,7 +813,7 @@ for idx in "${!argv_lines[@]}"; do
     fail=1
   fi
   case "$arm" in
-  h1-shared-*)
+  h1-shared-* | h1-pinned-buffered-*)
     if ! argv_has "--h1" "${args[@]}"; then
       printf 'FAIL argv: invocation %d (%s) lacks --h1\n' "$idx" "$arm" >&2
       fail=1
@@ -790,6 +832,10 @@ for idx in "${!argv_lines[@]}"; do
     fi
     if argv_has "-p" "${args[@]}"; then
       printf 'FAIL argv: invocation %d (%s) carries -p\n' "$idx" "$arm" >&2
+      fail=1
+    fi
+    if argv_has "-m" "${args[@]}"; then
+      printf 'FAIL argv: invocation %d (%s) carries -m\n' "$idx" "$arm" >&2
       fail=1
     fi
     ;;
@@ -857,12 +903,16 @@ for idx in "${!argv_lines[@]}"; do
     fail=1
   fi
 done
-if [ "$fail" -eq "$phase_before" ]; then
-  printf 'PASS argv: 16 invocations in alternating order, duration flags bound, target ports bound to scaling rows\n'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS argv: 24 invocations in alternating order, duration flags bound, target ports bound to scaling rows\n'
+fi
+if [ "$phase_before" -ne 0 ]; then
+  fail=1
 fi
 
 # Phase: raw/output files and fixed-arm exclusivity.
 phase_before=$fail
+fail=0
 declare -a expected_files=()
 for rnd in 1 2; do
   for arm in "${declared_arms[@]}"; do
@@ -872,8 +922,8 @@ done
 expected_files+=(metadata.txt)
 declare -a actual_entries=()
 mapfile -t actual_entries < <(find "$out_dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
-if [ "${#actual_entries[@]}" -ne 17 ]; then
-  printf 'FAIL files: %d entries under --out, expected exactly 17\n' "${#actual_entries[@]}" >&2
+if [ "${#actual_entries[@]}" -ne 25 ]; then
+  printf 'FAIL files: %d entries under --out, expected exactly 25\n' "${#actual_entries[@]}" >&2
   fail=1
 fi
 for name in "${expected_files[@]}"; do
@@ -898,8 +948,11 @@ for entry in "${actual_entries[@]}"; do
     fail=1
   fi
 done
-if [ "$fail" -eq "$phase_before" ]; then
-  printf 'PASS files: exactly 17 non-empty files (16 raw h2load files plus metadata.txt)\n'
+if [ "$fail" -eq 0 ]; then
+  printf 'PASS files: exactly 25 non-empty files (24 raw h2load files plus metadata.txt)\n'
+fi
+if [ "$phase_before" -ne 0 ]; then
+  fail=1
 fi
 
 exit "$fail"

@@ -17,6 +17,9 @@
   acceptor is worker 0), `h1-shared-group` drives `serveSharedGroup` on N carriers (`N = 1` by
   default, `--workers` overrides it; carrier-group / queued / buffered / h1, with each accepted
   connection body queued on the shared work pool and `N` workers = `N` carriers = `N` acceptors),
+  `h1-pinned-buffered` drives `servePinnedBufferedGroup` on N carriers (`N = 1` by default,
+  `--workers` overrides it; carrier-group / pinned / buffered / h1, with each accepted connection
+  body pinned to its accepting carrier's loop and `N` workers = `N` carriers = `N` acceptors),
   `h1-dispatched-1` and `h1-dispatched-n` drive `serveDispatched`'s inline selection on one and N
   carriers (carrier-group / pinned / streaming / h1; `N = 4` by default, `--workers` overrides it),
   `h1-dispatched-mailbox` drives `serveDispatched`'s mailbox selection on one carrier through a
@@ -34,10 +37,12 @@
   200-byte body, an explicit `Content-Length` naming that body, and the route's keep-alive reuse
   policy. `ws-serve` answers a validated upgrade with `101 Switching Protocols` and echoes client
   data frames over the upgraded connection. `serveSharedGroup` is the carrier-group /
-  queued-placement / buffered / h1 route; an owner-pinned variant is not part of this mode.
-  `h1-shared-group` and `h2-shared` install the optional accepted-connection observer and, after
-  the route returns and carrier snapshots are printed and before executor stop, emit sorted
-  `serve-connection` rows plus a `serve-connection-total` row; other modes emit none.
+  queued-placement / buffered / h1 route and `servePinnedBufferedGroup` is the carrier-group /
+  pinned-placement / buffered / h1 route.
+  `h1-shared-group`, `h1-pinned-buffered`, and `h2-shared` install the optional
+  accepted-connection observer and, after the route returns and carrier snapshots are printed and
+  before executor stop, emit sorted `serve-connection` rows plus a `serve-connection-total` row;
+  other modes emit none.
 
   Termination: the process serves until its standard input reaches EOF. A monitor thread reading
   stdin calls `LeanIn.Runtime.Io.stop` on EOF, which aborts the route's parked accept; the route
@@ -248,6 +253,7 @@ inductive Mode where
   | h1Serve
   | h1Shared
   | h1SharedGroup
+  | h1PinnedBuffered
   | h1Dispatched1
   | h1DispatchedN
   | h1DispatchedMailbox
@@ -261,6 +267,7 @@ def Mode.name : Mode → String
   | .h1Serve => "h1-serve"
   | .h1Shared => "h1-shared"
   | .h1SharedGroup => "h1-shared-group"
+  | .h1PinnedBuffered => "h1-pinned-buffered"
   | .h1Dispatched1 => "h1-dispatched-1"
   | .h1DispatchedN => "h1-dispatched-n"
   | .h1DispatchedMailbox => "h1-dispatched-mailbox"
@@ -273,6 +280,7 @@ def parseMode? : String → Option Mode
   | "h1-serve" => some .h1Serve
   | "h1-shared" => some .h1Shared
   | "h1-shared-group" => some .h1SharedGroup
+  | "h1-pinned-buffered" => some .h1PinnedBuffered
   | "h1-dispatched-1" => some .h1Dispatched1
   | "h1-dispatched-n" => some .h1DispatchedN
   | "h1-dispatched-mailbox" => some .h1DispatchedMailbox
@@ -302,7 +310,7 @@ def Options.workersOrDefault (options : Options) (default : Nat) : Nat :=
   options.workers.getD default
 
 def usage : String :=
-  "usage: bench-serving --mode <h1-serve|h1-shared|h1-shared-group|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline|h2-shared|ws-serve> [--workers N] [--count N] [--metered]"
+  "usage: bench-serving --mode <h1-serve|h1-shared|h1-shared-group|h1-pinned-buffered|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline|h2-shared|ws-serve> [--workers N] [--count N] [--metered]"
 
 private def parseNatural (flag value : String) : IO Nat := do
   match value.toNat? with
@@ -556,6 +564,27 @@ def runH1SharedGroup (p : Nat) (options : Options) (context : HandlerContext)
   shutdown.stopExecutorOnce
   pure outcome
 
+/-- The carrier-group pinned-placement buffered `servePinnedBufferedGroup` route on `p` carriers:
+one group-bound listener/port shared across `p` carrier loops, one acceptor on each
+carrier/worker, and each accepted connection body pinned to its accepting carrier's loop. -/
+def runH1PinnedBuffered (p : Nat) (options : Options) (context : HandlerContext)
+    (shutdown : Shutdown) (watchStdin : Bool) : IO (Except IO.Error Unit) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
+  shutdown.registerExecutor executor.stop true
+  let counts ← ConnectionCounts.new
+  let (_carriers, outcome) ←
+    HttpServerLeanin.servePinnedBufferedGroup executor context p (LeanIn.Runtime.loopback 0)
+      sharedGroupHandler
+      (count? := options.count?)
+      (announce := announcePort shutdown watchStdin)
+      (onBodyFailure := fun error =>
+        IO.eprintln s!"bench-serving servePinnedBufferedGroup body failure: {error}")
+      (onAccepted? := some counts.observe)
+  printCarrierSnapshots options.mode options.metered executor
+  printConnectionCounts options.mode counts
+  shutdown.stopExecutorOnce
+  pure outcome
+
 /-- The pinned `serveDispatched` route with the inline selection on `p` carriers. -/
 def runH1Dispatched (p : Nat) (options : Options) (context : HandlerContext) (shutdown : Shutdown)
     (watchStdin : Bool) : IO (Except IO.Error Unit) := do
@@ -697,6 +726,8 @@ def runMode (options : Options) : IO UInt32 := do
     | .h1Shared => runH1Shared options response shutdown watchStdin
     | .h1SharedGroup =>
         runH1SharedGroup (options.workersOrDefault 1) options context shutdown watchStdin
+    | .h1PinnedBuffered =>
+        runH1PinnedBuffered (options.workersOrDefault 1) options context shutdown watchStdin
     | .h1Dispatched1 => runH1Dispatched 1 options context shutdown watchStdin
     | .h1DispatchedN =>
         runH1Dispatched (options.workersOrDefault defaultDispatchedWorkers) options context

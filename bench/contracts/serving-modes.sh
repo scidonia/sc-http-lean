@@ -7,18 +7,20 @@
 # Boundary: the process boundary — the executable's stdout, its exit status,
 # and h2load's report bound to the announced port. Nothing inside the routes,
 # the runtime, or the harness is reached.
-# Outcome: for each mode invocation (including the `h1-shared-group` and
-# `h1-shared-group --workers 4` rows, plus the `h2-serve --workers 4`,
+# Outcome: for each mode invocation (including the `h1-shared-group`,
+# `h1-shared-group --workers 4`, `h1-pinned-buffered`, and
+# `h1-pinned-buffered --workers 4` rows, plus the `h2-serve --workers 4`,
 # `h2-inline --workers 4`, `h2-shared`, and `h2-shared --workers 4` rows)
 # the executable prints one `PORT <n>` line, serves a small h2load run against
 # exactly the announced port (10 succeeded, 0 failed, 10 2xx, zero 3xx/4xx/5xx),
 # and exits 0 within a bounded wait after its stdin closes. After the route
 # returns it prints one `serve-carrier` row per carrier, in worker order, with
-# the exact keys and cadence literal; the `h1-shared-group` and
-# `h1-shared-group --workers 4` rows also print sorted `serve-connection` rows
-# and one `serve-connection-total` row for mode `h1-shared-group` after the
-# PORT and carrier rows, with per-loop connections summing to the total, and
-# the metered `h2-serve --metered`
+# the exact keys and cadence literal; the `h1-shared-group`,
+# `h1-shared-group --workers 4`, `h1-pinned-buffered`, and
+# `h1-pinned-buffered --workers 4` rows also print sorted `serve-connection`
+# rows and one `serve-connection-total` row for the row's mode after the PORT
+# and carrier rows, with per-loop connections summing to the total, and the
+# metered `h2-serve --metered`
 # invocation emits its `serve-carrier` row beside the existing `serve-metrics`
 # lines. Throughput, latency, and snapshot values are deliberately never
 # asserted.
@@ -102,15 +104,14 @@ check_serve_carriers() {
 }
 
 check_serve_connections() {
-  # $1 = invocation label, $2 = stdout capture; mode is h1-shared-group.
-  local label="$1" out_file="$2"
+  # $1 = invocation label, $2 = stdout capture, $3 = mode name.
+  local label="$1" out_file="$2" mode="$3"
   local line lineno=0 port_line=0 last_carrier_line=0
   local total_rows=0 total_value="" loop_rows=0 sum=0 ok=1 conn_re total_re
-  # The patterns are fixed program constants, not expressions of this shell.
-  # shellcheck disable=SC2016
-  conn_re='^serve-connection mode=h1-shared-group accepted_loop=([0-9]+|none) connections=([0-9]+) cadence=after-route-return-before-executor-stop$'
-  # shellcheck disable=SC2016
-  total_re='^serve-connection-total mode=h1-shared-group connections=([0-9]+) cadence=after-route-return-before-executor-stop$'
+  local c_loop c_conn sortkey prev_sortkey=-2
+  # The patterns bind the mode literal of the row being checked.
+  conn_re="^serve-connection mode=${mode} accepted_loop=([0-9]+|none) connections=([0-9]+) cadence=after-route-return-before-executor-stop\$"
+  total_re="^serve-connection-total mode=${mode} connections=([0-9]+) cadence=after-route-return-before-executor-stop\$"
   port_line="$(grep -n '^PORT [0-9]\{1,5\}$' "$out_file" | head -n 1 | cut -d: -f1)"
   last_carrier_line="$(grep -n '^serve-carrier ' "$out_file" | tail -n 1 | cut -d: -f1)"
   if [ -z "$last_carrier_line" ]; then
@@ -141,6 +142,7 @@ check_serve_connections() {
     serve-connection*)
       if [[ $line =~ $conn_re ]]; then
         loop_rows=$((loop_rows + 1))
+        c_loop="${BASH_REMATCH[1]}"
         c_conn="${BASH_REMATCH[2]}"
         if [ "$c_conn" -lt 1 ]; then
           printf 'FAIL %s: serve-connection row has connections=%s, expected a positive integer\n' \
@@ -148,6 +150,18 @@ check_serve_connections() {
           ok=0
           fail=1
         fi
+        if [ "$c_loop" = none ]; then
+          sortkey=-1
+        else
+          sortkey=$((10#$c_loop))
+        fi
+        if [ "$sortkey" -le "$prev_sortkey" ]; then
+          printf 'FAIL %s: serve-connection accepted_loop=%s is not sorted strictly after the previous loop key\n' \
+            "$label" "$c_loop" >&2
+          ok=0
+          fail=1
+        fi
+        prev_sortkey="$sortkey"
         sum=$((sum + c_conn))
         if [ -z "$port_line" ] || [ "$lineno" -le "$port_line" ] ||
           { [ -n "$last_carrier_line" ] && [ "$lineno" -le "$last_carrier_line" ]; }; then
@@ -165,13 +179,13 @@ check_serve_connections() {
     esac
   done <"$out_file"
   if [ "$total_rows" -ne 1 ]; then
-    printf 'FAIL %s: %d serve-connection-total rows, expected exactly 1 for mode h1-shared-group\n' \
-      "$label" "$total_rows" >&2
+    printf 'FAIL %s: %d serve-connection-total rows, expected exactly 1 for mode %s\n' \
+      "$label" "$total_rows" "$mode" >&2
     ok=0
     fail=1
   fi
   if [ "$loop_rows" -lt 1 ]; then
-    printf 'FAIL %s: no serve-connection rows for mode h1-shared-group\n' "$label" >&2
+    printf 'FAIL %s: no serve-connection rows for mode %s\n' "$label" "$mode" >&2
     ok=0
     fail=1
   fi
@@ -200,6 +214,8 @@ for row in \
   h1-shared \
   h1-shared-group \
   "h1-shared-group --workers 4" \
+  h1-pinned-buffered \
+  "h1-pinned-buffered --workers 4" \
   h1-dispatched-1 \
   h1-dispatched-n \
   h1-dispatched-mailbox \
@@ -215,7 +231,7 @@ for row in \
   expected_n=1
   metered_flag=false
   case "$row" in
-  h1-dispatched-n | "h1-shared-group --workers 4" | "h2-serve --workers 4" | "h2-inline --workers 4" | "h2-shared --workers 4") expected_n=4 ;;
+  h1-dispatched-n | "h1-shared-group --workers 4" | "h1-pinned-buffered --workers 4" | "h2-serve --workers 4" | "h2-inline --workers 4" | "h2-shared --workers 4") expected_n=4 ;;
   esac
   case "$row" in
   *--metered*) metered_flag=true ;;
@@ -292,7 +308,7 @@ for row in \
       printf 'PASS %s: port %s, h2load 10/0 2xx, clean exit\n' "$row" "$port"
       check_serve_carriers "$row" "$out_file" "$mode" "$expected_n" "$metered_flag"
       case "$row" in
-      h1-shared-group*) check_serve_connections "$row" "$out_file" ;;
+      h1-shared-group* | h1-pinned-buffered*) check_serve_connections "$row" "$out_file" "$mode" ;;
       esac
       if [ "$metered_flag" = true ]; then
         if ! grep -Eq '^serve-metrics mode=h2-serve ready=[0-9]+ parked=[0-9]+ carrier_count=[0-9]+ metered=true cadence=after-route-return-before-executor-stop$' "$out_file"; then

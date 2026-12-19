@@ -10,18 +10,23 @@
 #
 # Fixed arms (declared order):
 #   h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8
+#   h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8
 #   h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8
-# Arm mapping (carrier-group: n workers = n carriers = n acceptors, one per carrier/worker):
+# Arm mapping (all declared arms are carrier-group: n workers = n carriers = n acceptors, one per
+# carrier/worker):
 #   h1-shared-n -> bench-serving --mode h1-shared-group --workers n -> route serveSharedGroup
 #                  topology=carrier-group placement=queued handler_contract=buffered protocol=h1
+#   h1-pinned-buffered-n -> bench-serving --mode h1-pinned-buffered --workers n
+#                           -> route servePinnedBufferedGroup
+#                  topology=carrier-group placement=pinned handler_contract=buffered protocol=h1
 #   h2-shared-n -> bench-serving --mode h2-shared --workers n -> route serveH2Inline
 #                  topology=carrier-group placement=pinned handler_contract=streaming protocol=h2
 #
 # The driver measures only these carrier-group shapes; the single shapes (`serveShared`:
-# single / pinned / buffered / h1, `serveH2Shared`: single / pinned / streaming / h2) and an
-# owner-pinned carrier-group buffered h1 shape are not arms of this driver.
+# single / pinned / buffered / h1, `serveH2Shared`: single / pinned / streaming / h2) are not
+# arms of this driver.
 #
-# Each round runs all eight arms; odd rounds run the declared order, even rounds the exact
+# Each round runs all twelve arms; odd rounds run the declared order, even rounds the exact
 # reverse order. Every run uses one h2load duration-mode invocation with a same-process
 # discard warmup (--warm-up-time) and fixed measured window (-D): h1 arms use
 # `--h1 -c <clients> -D <measure> --warm-up-time=<warmup>`, h2 arms use
@@ -44,7 +49,7 @@
 #     --rounds 2 --warmup-seconds 2 --measure-seconds 1 --out /tmp/shared-scaling-dry
 set -u
 
-declared_arms=(h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8)
+declared_arms=(h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8)
 rounds=5
 warmup_seconds=2
 measure_seconds=10
@@ -73,16 +78,21 @@ directly.
 
 Fixed arms (declared order):
   h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8
+  h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8
   h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8
 
-Arm mapping (carrier-group: n workers = n carriers = n acceptors, one per carrier/worker):
+Arm mapping (all declared arms are carrier-group: n workers = n carriers = n acceptors, one per
+carrier/worker):
   h1-shared-n  -> bench-serving --mode h1-shared-group --workers n -> route=serveSharedGroup
                   topology=carrier-group placement=queued handler_contract=buffered protocol=h1
+  h1-pinned-buffered-n -> bench-serving --mode h1-pinned-buffered --workers n
+                  -> route=servePinnedBufferedGroup
+                  topology=carrier-group placement=pinned handler_contract=buffered protocol=h1
   h2-shared-n  -> bench-serving --mode h2-shared --workers n -> route=serveH2Inline
                   topology=carrier-group placement=pinned handler_contract=streaming protocol=h2
 
-Only these carrier-group shapes are measured; the single shapes (serveShared, serveH2Shared) and
-an owner-pinned carrier-group buffered h1 shape are not arms of this driver.
+Only these carrier-group shapes are measured; the single shapes (serveShared, serveH2Shared) are
+not arms of this driver.
 
 Alternation: odd rounds run the declared arm order; even rounds run the exact reverse order.
 
@@ -378,6 +388,7 @@ mkdir -p "$out_dir" || fail "could not create output directory $out_dir"
 arm_mode() {
   case "$1" in
   h1-shared-*) printf 'h1-shared-group\n' ;;
+  h1-pinned-buffered-*) printf 'h1-pinned-buffered\n' ;;
   h2-shared-*) printf 'h2-shared\n' ;;
   *) return 1 ;;
   esac
@@ -386,6 +397,7 @@ arm_mode() {
 arm_route() {
   case "$1" in
   h1-shared-*) printf 'serveSharedGroup\n' ;;
+  h1-pinned-buffered-*) printf 'servePinnedBufferedGroup\n' ;;
   h2-shared-*) printf 'serveH2Inline\n' ;;
   *) return 1 ;;
   esac
@@ -398,6 +410,7 @@ arm_workers() {
 arm_protocol() {
   case "$1" in
   h1-shared-*) printf 'h1\n' ;;
+  h1-pinned-buffered-*) printf 'h1\n' ;;
   h2-shared-*) printf 'h2\n' ;;
   *) return 1 ;;
   esac
@@ -406,6 +419,7 @@ arm_protocol() {
 arm_placement() {
   case "$1" in
   h1-shared-*) printf 'queued\n' ;;
+  h1-pinned-buffered-*) printf 'pinned\n' ;;
   h2-shared-*) printf 'pinned\n' ;;
   *) return 1 ;;
   esac
@@ -414,6 +428,7 @@ arm_placement() {
 arm_handler_contract() {
   case "$1" in
   h1-shared-*) printf 'buffered\n' ;;
+  h1-pinned-buffered-*) printf 'buffered\n' ;;
   h2-shared-*) printf 'streaming\n' ;;
   *) return 1 ;;
   esac
@@ -453,7 +468,7 @@ printf 'scaling-meta h2_streams=%s\n' "$h2_streams"
 printf 'scaling-meta alternation=%s\n' "odd rounds run the declared arm order; even rounds run the exact reverse order"
 printf 'scaling-meta mode_mapping=%s\n' "$mode_mapping_entries"
 printf 'scaling-meta route_mapping=%s\n' "$route_mapping_entries"
-printf 'scaling-meta count_convention=%s\n' "carrier-group: n workers = n carriers = n acceptors, one per carrier (one acceptor per carrier/worker); single: 1 acceptor with worker 0 named"
+printf 'scaling-meta count_convention=%s\n' "all declared arms are carrier-group: n workers = n carriers = n acceptors, one per carrier (one acceptor per carrier/worker); single shapes (serveShared, serveH2Shared) use 1 acceptor with worker 0 named and are not arms of this driver"
 printf 'scaling-meta workers=%s\n' "$workers_entries"
 printf 'scaling-meta acceptors=%s\n' "$acceptors_entries"
 printf 'scaling-meta nproc=%s\n' "$nproc_value"
