@@ -110,6 +110,7 @@ const fixed = (() => {
 })();
 
 const duplexResponseBody = chunkedPattern(4096, 512, 0x71);
+const duplexRequestPrefix = chunkedPattern(4096, 512, 0x31);
 
 function specFor(name) {
   switch (name) {
@@ -137,6 +138,13 @@ function specFor(name) {
         expected: duplexResponseBody,
         status: 200,
       };
+    case "duplex-concurrent":
+      return {
+        method: "POST",
+        duplexConcurrent: true,
+        expected: duplexResponseBody,
+        status: 200,
+      };
     case "duplex-bad-zero":
       return {
         method: "POST",
@@ -144,13 +152,33 @@ function specFor(name) {
         status: 400,
         malformed: true,
       };
-    case "duplex-bad-short":
+    case "duplex-bad-first":
       return {
         method: "POST",
-        body: chunkedPattern(4096, 512, 0x31).subarray(0, 1024),
+        body: Buffer.alloc(512),
         status: 400,
         malformed: true,
       };
+    case "duplex-empty":
+      return {
+        method: "POST",
+        body: Buffer.alloc(0),
+        status: 400,
+        malformed: true,
+      };
+    case "duplex-bad-declared-short":
+      return {
+        method: "POST",
+        body: duplexRequestPrefix.subarray(0, 1024),
+        status: 400,
+        malformed: true,
+      };
+    case "duplex-bad-short":
+      return { method: "POST", truncatedPrefix: 2, noContentLength: true };
+    case "duplex-truncated-512":
+      return { method: "POST", truncatedPrefix: 1, noContentLength: true };
+    case "duplex-bad-later":
+      return { method: "POST", laterMismatch: true };
     case "subscription":
       return { method: "GET", expected: chunkedPattern(4096, 512, 0x61), status: 200 };
     case "backpressure":
@@ -198,6 +226,17 @@ function checkMalformedDuplex(status, headers, body) {
   if (body.equals(duplexResponseBody)) {
     throw new Error("error body equals the 4096-byte duplex response");
   }
+  if (!body.equals(Buffer.from("bad duplex"))) {
+    throw new Error(`error body ${JSON.stringify(body.toString("utf8"))} != "bad duplex"`);
+  }
+}
+
+function checkNotCleanDuplexSuccess(observation) {
+  if (observation.kind !== "end" || observation.status !== 200) return;
+  if (!observation.body.equals(duplexResponseBody)) return;
+  throw new Error(
+    `observed a clean HTTP 200 completion of the exact ${duplexResponseBody.length}-byte duplex response`,
+  );
 }
 
 function runH1(spec) {
@@ -344,6 +383,231 @@ async function runH2(spec, validate = null) {
   });
 }
 
+function runH2Concurrent(spec) {
+  return new Promise(async (resolve, reject) => {
+    let session;
+    try {
+      session = await connectH2();
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let settled = false;
+    let timer = null;
+    const finish = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      try {
+        session.destroy();
+      } catch {
+        // ignore teardown error
+      }
+      fn(arg);
+    };
+    const fail = (error) =>
+      finish(reject, error instanceof Error ? error : new Error(String(error)));
+    const armTimeout = (message, ms) => {
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => fail(new Error(message)), ms);
+    };
+    const stream = session.request({
+      ":method": "POST",
+      ":path": "/",
+      "content-length": String(8 * 512),
+    });
+    const chunks = [];
+    let responseHeaders = null;
+    let status = 0;
+    let responseEnded = false;
+    let requestEnded = false;
+    let remainderSent = false;
+    let midRequestChunkObserved = false;
+    const maybeDone = () => {
+      if (settled || !responseEnded || !requestEnded) return;
+      try {
+        if (!midRequestChunkObserved) {
+          throw new Error("no response chunk arrived before remaining request chunks");
+        }
+        const body = Buffer.concat(chunks);
+        checkHeaders(status, responseHeaders || {}, spec);
+        checkBody(body, spec);
+        finish(resolve);
+      } catch (error) {
+        fail(error);
+      }
+    };
+    const sendRemainder = async () => {
+      try {
+        for (let i = 1; i < 8; i++) {
+          const piece = duplexRequestPrefix.subarray(i * 512, (i + 1) * 512);
+          if (!stream.write(piece)) {
+            await new Promise((resume, abort) => {
+              stream.once("drain", resume);
+              stream.once("error", abort);
+            });
+          }
+        }
+        if (!settled) stream.end();
+      } catch (error) {
+        fail(error);
+      }
+    };
+    stream.on("error", fail);
+    stream.on("response", (headerBlock) => {
+      responseHeaders = headerBlock;
+      status = Number(headerBlock[":status"]);
+    });
+    stream.on("data", (chunk) => {
+      chunks.push(chunk);
+      if (!remainderSent && chunk.length > 0) {
+        if (status !== 200) {
+          fail(new Error(`status ${status} != 200 before remaining request chunks`));
+          return;
+        }
+        if (!chunk.equals(spec.expected.subarray(0, chunk.length))) {
+          fail(new Error("first response chunk does not match the duplex response prefix"));
+          return;
+        }
+        remainderSent = true;
+        midRequestChunkObserved = true;
+        console.log(
+          `INTERLEAVED ${proto} ${probe}: first response chunk ${chunk.length} bytes before remaining request chunks`,
+        );
+        armTimeout(
+          "duplex did not complete after remaining request chunks within bounded timeout",
+          4000,
+        );
+        sendRemainder();
+      }
+    });
+    stream.on("finish", () => {
+      requestEnded = true;
+      maybeDone();
+    });
+    stream.on("end", () => {
+      responseEnded = true;
+      maybeDone();
+    });
+    stream.on("close", () => {
+      if (!settled && !(responseEnded && requestEnded)) {
+        fail(new Error("stream closed before duplex completion"));
+      }
+    });
+    armTimeout("no response data chunk before remaining request chunks within bounded timeout", 4000);
+    stream.write(duplexRequestPrefix.subarray(0, 512));
+  });
+}
+
+function runH2FailureProbe(spec) {
+  return new Promise(async (resolve, reject) => {
+    let session;
+    try {
+      session = await connectH2();
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let settled = false;
+    let timer = null;
+    const finish = (fn, arg) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) clearTimeout(timer);
+      try {
+        session.destroy();
+      } catch {
+        // ignore teardown error
+      }
+      fn(arg);
+    };
+    const fail = (error) =>
+      finish(reject, error instanceof Error ? error : new Error(String(error)));
+    const headers = { ":method": "POST", ":path": "/" };
+    if (!spec.noContentLength) headers["content-length"] = String(8 * 512);
+    const stream = session.request(headers);
+    const chunks = [];
+    let responseHeaders = null;
+    let status = 0;
+    let sentTail = false;
+    const observe = (kind, detail) => {
+      const observation = {
+        kind,
+        status,
+        headers: responseHeaders || {},
+        body: Buffer.concat(chunks),
+        detail,
+      };
+      try {
+        checkNotCleanDuplexSuccess(observation);
+      } catch (error) {
+        fail(error);
+        return;
+      }
+      console.log(
+        `NON-SUCCESS ${proto} ${probe}: ${kind} status=${observation.status} body_bytes=${observation.body.length} ${detail}`,
+      );
+      finish(resolve);
+    };
+    const sendTail = () => {
+      if (spec.laterMismatch) {
+        stream.write(Buffer.alloc(7 * 512, 0x00));
+        stream.end();
+        return;
+      }
+      if (spec.truncatedPrefix > 1) {
+        stream.write(duplexRequestPrefix.subarray(512, 1024));
+      }
+      stream.end();
+    };
+    timer = setTimeout(() => {
+      fail(
+        new Error(
+          `no terminal failure observation within bounded timeout (status=${status} tail_sent=${sentTail} body_bytes=${Buffer.concat(chunks).length})`,
+        ),
+      );
+    }, 5000);
+    stream.on("error", (error) => {
+      if (!sentTail) {
+        fail(new Error(`stream errored before truncated remainder was sent: ${error.message}`));
+        return;
+      }
+      observe("error", error.message);
+    });
+    stream.on("response", (headerBlock) => {
+      responseHeaders = headerBlock;
+      status = Number(headerBlock[":status"]);
+    });
+    stream.on("data", (chunk) => {
+      chunks.push(chunk);
+      if (!sentTail && chunk.length > 0) {
+        if (status !== 200) {
+          fail(new Error(`valid first request chunk received status ${status}, expected 200`));
+          return;
+        }
+        sentTail = true;
+        sendTail();
+      }
+    });
+    stream.on("end", () => {
+      if (!sentTail) {
+        fail(new Error("response ended before truncated remainder was sent"));
+        return;
+      }
+      observe("end", "response completed cleanly");
+    });
+    stream.on("close", () => {
+      if (settled) return;
+      if (!sentTail) {
+        fail(new Error("stream closed before truncated remainder was sent"));
+        return;
+      }
+      observe("close", "stream closed before clean completion");
+    });
+    stream.write(duplexRequestPrefix.subarray(0, 512));
+  });
+}
+
 function runSettings(expectation) {
   return new Promise((resolve, reject) => {
     const session = http2.connect(`http://${host}:${port}`);
@@ -404,11 +668,34 @@ function runSettings(expectation) {
     });
     return;
   }
+  if (probe === "duplex-nonsuccess-control") {
+    let observation = null;
+    await runH2(specFor("duplex"), (status, headers, body) => {
+      observation = { kind: "end", status, headers, body: Buffer.from(body) };
+    });
+    let reason = null;
+    try {
+      checkNotCleanDuplexSuccess(observation);
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error);
+    }
+    if (reason === null) {
+      throw new Error("non-success duplex check accepted a clean 200 exact response");
+    }
+    console.log(`CONTROL-PASS ${proto} ${probe}: rejected ${reason}`);
+    return;
+  }
   const spec = specFor(probe);
   if (proto === "h1") {
     await runH1(spec);
   } else if (proto === "h2") {
-    await runH2(spec);
+    if (spec.duplexConcurrent) {
+      await runH2Concurrent(spec);
+    } else if (spec.truncatedPrefix || spec.laterMismatch) {
+      await runH2FailureProbe(spec);
+    } else {
+      await runH2(spec);
+    }
   } else {
     throw new Error(`unknown protocol ${proto}`);
   }
@@ -1009,10 +1296,17 @@ fi
 
 if start_server h2-duplex "$BIN" --proto h2 --workload duplex; then
   probe_server h2-duplex h2 duplex
+  probe_server h2-duplex h2 duplex-concurrent
   probe_server h2-duplex h2 duplex-bad-zero
+  probe_server h2-duplex h2 duplex-bad-first
+  probe_server h2-duplex h2 duplex-empty
+  probe_server h2-duplex h2 duplex-bad-declared-short
   probe_server h2-duplex h2 duplex-bad-short
+  probe_server h2-duplex h2 duplex-truncated-512
+  probe_server h2-duplex h2 duplex-bad-later
   probe_server h2-duplex h2 duplex-after-malformed
   probe_server h2-duplex h2 duplex-malformed-control
+  probe_server h2-duplex h2 duplex-nonsuccess-control
   run_client_case node-h2-duplex node h2 duplex single 1 1 default 8 2 none "$SERVER_PORT"
   run_client_case hyper-h2-single-duplex hyper h2 duplex single 1 1 default 8 2 none "$SERVER_PORT"
   run_client_case hyper-h2-multi-duplex hyper h2 duplex multi 2 1 default 8 2 none "$SERVER_PORT"

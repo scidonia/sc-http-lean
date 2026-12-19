@@ -255,15 +255,23 @@ impl ServerState {
 enum BenchBody {
     Single(Option<Bytes>),
     Stream { chunks: Arc<[Bytes]>, next: usize },
+    Duplex {
+        request_body: Pin<Box<Incoming>>,
+        response_chunks: Arc<[Bytes]>,
+        expected: Bytes,
+        received: usize,
+        next_chunk: usize,
+        request_ended: bool,
+    },
 }
 
 impl Body for BenchBody {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = std::io::Error;
 
     fn poll_frame(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
         match this {
@@ -279,6 +287,63 @@ impl Body for BenchBody {
                     Poll::Ready(Some(Ok(Frame::data(chunk))))
                 }
             }
+            BenchBody::Duplex {
+                request_body,
+                response_chunks,
+                expected,
+                received,
+                next_chunk,
+                request_ended,
+            } => loop {
+                if *next_chunk < CHUNK_COUNT {
+                    let boundary = (*next_chunk + 1) * CHUNK_SIZE;
+                    if *received >= boundary {
+                        let chunk = response_chunks[*next_chunk].clone();
+                        *next_chunk += 1;
+                        return Poll::Ready(Some(Ok(Frame::data(chunk))));
+                    }
+                } else if *request_ended {
+                    return Poll::Ready(None);
+                }
+                match request_body.as_mut().poll_frame(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => {
+                        *request_ended = true;
+                        if *received != expected.len() {
+                            return Poll::Ready(Some(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "duplex request body ended before all bytes arrived",
+                            ))));
+                        }
+                    }
+                    Poll::Ready(Some(Err(error))) => {
+                        return Poll::Ready(Some(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("duplex request body read failed: {error}"),
+                        ))));
+                    }
+                    Poll::Ready(Some(Ok(frame))) => {
+                        if let Some(data) = frame.data_ref() {
+                            if !data.is_empty() {
+                                let end = *received + data.len();
+                                if end > expected.len() {
+                                    return Poll::Ready(Some(Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "duplex request body exceeds expected length",
+                                    ))));
+                                }
+                                if data.as_ref() != &expected[*received..end] {
+                                    return Poll::Ready(Some(Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        "duplex request body bytes mismatch",
+                                    ))));
+                                }
+                                *received = end;
+                            }
+                        }
+                    }
+                }
+            },
         }
     }
 
@@ -288,7 +353,7 @@ impl Body for BenchBody {
                 SizeHint::with_exact(bytes.as_ref().map_or(0, |b| b.len() as u64))
             }
             // Unknown length lets HTTP/1 use chunked framing; H2 sends DATA frames.
-            BenchBody::Stream { .. } => SizeHint::default(),
+            BenchBody::Stream { .. } | BenchBody::Duplex { .. } => SizeHint::default(),
         }
     }
 }
@@ -369,20 +434,57 @@ async fn handle_server(
             if proto != Proto::H2 {
                 error_response("duplex requires h2")
             } else {
-                match request.into_body().collect().await {
-                    Ok(collected) => {
-                        if collected.to_bytes() == state.duplex_request_expected {
-                            stream_response(state.duplex_response_chunks.clone())
-                        } else {
+                let expected = state.duplex_request_expected.clone();
+                let content_length_bad = match request.headers().get(CONTENT_LENGTH) {
+                    Some(value) => match value.to_str().ok().and_then(|text| text.parse::<usize>().ok()) {
+                        Some(length) => length != expected.len(),
+                        None => true,
+                    },
+                    None => false,
+                };
+                let mut body = Box::pin(request.into_body());
+                let received = loop {
+                    match std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+                        None => {
                             eprintln!("anchor-hyper duplex request validation failed");
-                            error_response("bad duplex")
+                            return Ok(error_response("bad duplex"));
+                        }
+                        Some(Err(error)) => {
+                            eprintln!("anchor-hyper duplex request read failed: {error}");
+                            return Ok(error_response("bad duplex"));
+                        }
+                        Some(Ok(frame)) => {
+                            if let Some(data) = frame.data_ref() {
+                                if data.is_empty() {
+                                    continue;
+                                }
+                                if data.len() > expected.len()
+                                    || data.as_ref() != &expected[..data.len()]
+                                {
+                                    eprintln!("anchor-hyper duplex request validation failed");
+                                    return Ok(error_response("bad duplex"));
+                                }
+                                break data.len();
+                            }
                         }
                     }
-                    Err(error) => {
-                        eprintln!("anchor-hyper duplex request read failed: {error}");
-                        error_response("bad duplex")
-                    }
+                };
+                if content_length_bad {
+                    eprintln!("anchor-hyper duplex request validation failed");
+                    return Ok(error_response("bad duplex"));
                 }
+                build_response(
+                    StatusCode::OK,
+                    BenchBody::Duplex {
+                        request_body: body,
+                        response_chunks: state.duplex_response_chunks.clone(),
+                        expected,
+                        received,
+                        next_chunk: 0,
+                        request_ended: false,
+                    },
+                    None,
+                )
             }
         }
     };
