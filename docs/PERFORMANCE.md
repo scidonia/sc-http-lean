@@ -3159,7 +3159,8 @@ Recorded deltas (after minus before): for `h1-shared`, `-7,072,443 Ir (-34.2%)`,
 `-35,362.2 Ir/req (-34.2%)`, `-40,679 allocation calls (-26.4%)`, and
 `-648,233 allocation Ir (-25.8%, -3,241.2 Ir/req)`; for `h1-compat`, `-11,062,636 Ir (-34.9%)`,
 `-55,313.2 Ir/req (-34.9%)`, `-86,326 allocation calls (-29.2%)`, and
-`-1,366,998 allocation Ir (-29.7%, -6,835.0 Ir/req)`.
+`-1,366,998 allocation Ir (-29.7%, -6,835.0 Ir/req)`. Each percentage is the change relative to
+the before value, `(after - before) / before * 100%`, rounded to one decimal place.
 
 Limits and cadence: each callgrind row covers 200 sequential keep-alive requests over a single
 loopback connection with one 200-byte response body, one before/after pair on a shared host, and
@@ -3675,14 +3676,17 @@ flake.
   ```
 
 - H1 verification fixture (final old-shape table and gated before/after callgrind comparison; the
-  before tree is exported with `git archive b6baef65a4f5a303dd19420b19807642d16de4d3`, its
+  final-tree build first materializes the current tree's `bench/.lake/packages/leanin` and
+  `bench/.lake/packages/sc_tls` clones and builds the final binaries; the before tree is then
+  exported with `git archive b6baef65a4f5a303dd19420b19807642d16de4d3`, its
   `bench/.lake/packages/leanin` is detached at `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`
   (`v0.23.0`) and its `bench/.lake/packages/sc_tls` at
-  `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` (`v0.7.0`) using the repository copies, and each
-  tree builds `bench-serving` and `bench-h1-compat` with its own flake; the driver asserts output
-  shape only and never asserts measured values):
+  `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` (`v0.7.0`) using the repository copies, and the
+  before tree builds `bench-serving` and `bench-h1-compat` with its own flake; the driver asserts
+  output shape only and never asserts measured values):
 
   ```bash
+  nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'
   TREE_BEFORE="$(mktemp -d)"
   git archive b6baef65a4f5a303dd19420b19807642d16de4d3 | tar -x -C "$TREE_BEFORE"
   mkdir -p "$TREE_BEFORE/bench/.lake/packages"
@@ -3692,7 +3696,6 @@ flake.
   nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'
   nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
   nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
-  nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'
   nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh
   nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
   nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat

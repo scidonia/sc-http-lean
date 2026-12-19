@@ -3,8 +3,9 @@
 Reusable loopback-only fixture for the Gavin-shape H1 regression and gated callgrind A/B: the
 old-shape request-throughput table for the serving arms (`h1-shared`, `h1-compat`, `node-h1`)
 and a callgrind profile summary over 200 sequential keep-alive requests. Every figure below is a
-workstation development-loop baseline recorded from an executed run; values are printed and
-documented, never asserted. The current LeanIn pin is `v0.26.0` at commit
+workstation development-loop baseline recorded from an executed run; the fixture behavior checks
+and drivers assert output shapes only and never assert measured values, while the document-shape
+phase asserts recorded documentation facts only. The current LeanIn pin is `v0.26.0` at commit
 `8e75510b78165c89c7d1f1207c4e1de42dc093f8`. The recorded baseline rows below are historical
 workstation development-loop baselines from an earlier pin, recorded and never asserted; the
 final re-run at the current pin is recorded under
@@ -584,7 +585,8 @@ Recorded deltas (after minus before): for `h1-shared`, `-7,072,443 Ir (-34.2%)`,
 `-35,362.2 Ir/req (-34.2%)`, `-40,679 allocation calls (-26.4%)`, and
 `-648,233 allocation Ir (-25.8%, -3,241.2 Ir/req)`; for `h1-compat`, `-11,062,636 Ir (-34.9%)`,
 `-55,313.2 Ir/req (-34.9%)`, `-86,326 allocation calls (-29.2%)`, and
-`-1,366,998 allocation Ir (-29.7%, -6,835.0 Ir/req)`.
+`-1,366,998 allocation Ir (-29.7%, -6,835.0 Ir/req)`. Each percentage is the change relative to
+the before value, `(after - before) / before * 100%`, rounded to one decimal place.
 
 Limits and cadence: each callgrind row covers 200 sequential keep-alive requests over a single
 loopback connection with one 200-byte response body, one before/after pair on a shared host, and

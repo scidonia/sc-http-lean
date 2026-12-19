@@ -2052,12 +2052,13 @@ under **Recorded workstation development-loop final verification (LeanIn v0.26.0
   `bench/scripts/run-h1-callgrind.sh` for the gated 200-request callgrind profiles of both Lean
   arms, with the construction, commands, output grammar, and recorded rows documented in
   `bench/scripts/H1-VERIFICATION.md`. The contract `bench/contracts/h1-verification-shape.sh`
-  runs bounded fixture shape and refusal checks, both gated callgrind arms when the host tools are
-  present, and a `bench/scripts/H1-VERIFICATION.md` doc-shape phase asserting its headings,
-  historical preservation, final verification facts, and whole-document guards, while asserting
-  shapes and recorded documentation facts only, with values never asserted. The final measured
-  rows are recorded in `docs/PERFORMANCE.md` under **Final workstation development-loop H1
-  verification (LeanIn v0.26.0)** and in `bench/scripts/H1-VERIFICATION.md` under **Recorded
+  runs bounded fixture shape and refusal checks and both gated callgrind arms when the host tools
+  are present, asserting output shapes only and never asserting measured values, and a
+  `bench/scripts/H1-VERIFICATION.md` doc-shape phase asserting its headings, historical
+  preservation, final verification facts, and whole-document guards as recorded documentation
+  facts only. The final measured rows are recorded in `docs/PERFORMANCE.md` under **Final
+  workstation development-loop H1 verification (LeanIn v0.26.0)** and in
+  `bench/scripts/H1-VERIFICATION.md` under **Recorded
   workstation development-loop final verification (LeanIn v0.26.0)**:
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh
