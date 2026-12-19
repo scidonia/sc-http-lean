@@ -2,7 +2,8 @@
 # Contract: the bench serving executable exposes the H2 serving shapes over
 # loopback and exits cleanly when its stdin closes, and its usage text names
 # every supported mode, including `h1-shared-group`, `h1-pinned-buffered`,
-# `h1-single-queued`, and `h2-shared`, as the exact 12-token set.
+# `h1-single-pinned`, `h1-single-queued`, and `h2-shared`, as the exact
+# 13-token set.
 #
 # Actor: a caller invoking bench-serving from the repository root through the
 # dev shell with piped stdin (and, for the usage row, with no mode or an
@@ -21,8 +22,9 @@
 # `serve-carrier` rows after the PORT line with the mode literal, worker
 # order, `metered=false`, and the cadence literal. The usage row invokes with
 # no mode and with an unknown mode, expects a nonzero exit and a `usage:` line
-# whose mode alternation contains the exact supported 12-token set (including
-# `h1-shared-group`, `h1-pinned-buffered`, and `h1-single-queued`), with
+# whose mode alternation contains the exact supported 13-token set (including
+# `h1-shared-group`, `h1-pinned-buffered`, `h1-single-pinned`, and
+# `h1-single-queued`), with
 # existing `h2-serve` and `h2-inline` tokens as affirmative controls on the
 # same detector. Throughput, latency, and snapshot values are deliberately
 # never asserted.
@@ -61,8 +63,9 @@ check_usage_tokens() {
   # $1 = invocation label, $2 = usage line.
   local label="$1" usage_line="$2"
   local alt got_count expected_count=0 missing=0 unexpected=0
-  local expected_tokens=(h1-serve h1-shared h1-shared-group h1-pinned-buffered h1-single-queued \
-    h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-inline h2-shared ws-serve)
+  local expected_tokens=(h1-serve h1-shared h1-shared-group h1-pinned-buffered h1-single-pinned \
+    h1-single-queued h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-inline \
+    h2-shared ws-serve)
   local got_tokens=() token
   local controls_ok=1
 
@@ -118,7 +121,7 @@ check_usage_tokens() {
     fi
   done
   got_count="${#got_tokens[@]}"
-  if [ "$missing" -eq 0 ] && [ "$unexpected" -eq 0 ] && [ "$got_count" -ne "$expected_count" ]; then
+  if [ "$got_count" -ne "$expected_count" ]; then
     printf 'FAIL usage: usage alternation has %d tokens, expected exactly %d\n' \
       "$got_count" "$expected_count" >&2
     fail=1

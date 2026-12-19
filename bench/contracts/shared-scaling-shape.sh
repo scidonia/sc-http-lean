@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Contract: the focused H1/H2 scaling driver runs the sixteen fixed arms
+# Contract: the focused H1/H2 scaling driver runs the seventeen fixed arms
 # in declared order in alternating rounds over loopback and reports keyed
 # structure only.
 #
@@ -19,22 +19,25 @@
 # buffered / h1), h1-pinned-buffered-n -> h1-pinned-buffered ->
 # servePinnedBufferedGroup (carrier-group / pinned / buffered / h1),
 # h1-single-queued-n -> h1-single-queued -> serveSingleQueuedBuffered
-# (single / queued / buffered / h1), and h2-shared-n -> h2-shared ->
-# serveH2Inline (carrier-group / pinned / streaming / h2) mappings, the count
-# convention (carrier-group n workers = n carriers = n acceptors, one per
-# carrier/worker; h1-single-queued-n is 1 dedicated acceptor on the
-# caller-owned loop plus n queued pool workers), the out-of-scope statement
-# (the historical single shapes serveShared/serveH2Shared are not arms, with
-# no owner-pinned carrier-group buffered h1 shape and no follow-on item
-# names), and the option defaults, without invoking h2load or a server; an
-# invalid `--rounds 0` exits nonzero with the validation message and no
-# scaling output; a bounded two-round short-window run exits 0 and emits
-# exactly 33 keyed `scaling-meta` lines, 32 `scaling` rows in alternating
-# declared/reverse round order, one or more sorted `scaling-connection` rows
-# after each `scaling` row whose connections sum to the row's
-# `server_connections`, 32 duration-mode h2load invocations through the
-# wrapper with per-arm flags and target ports bound to the `scaling` rows, and
-# the 33 expected non-empty output files (32 raw files plus `metadata.txt`).
+# (single / queued / buffered / h1), h1-single-pinned-1 -> h1-single-pinned ->
+# serveSinglePinnedStreaming (single / pinned / streaming / h1), and
+# h2-shared-n -> h2-shared -> serveH2Inline (carrier-group / pinned / streaming
+# / h2) mappings, the count convention (carrier-group n workers = n carriers =
+# n acceptors, one per carrier/worker; h1-single-queued-n is 1 dedicated
+# acceptor on the caller-owned loop plus n queued pool workers;
+# h1-single-pinned-1 is 1 acceptor on the caller-owned loop and worker 0 on
+# that loop), the out-of-scope statement (the historical single shapes
+# serveShared/serveH2Shared are not arms, with no owner-pinned carrier-group
+# buffered h1 shape and no follow-on item names), and the option defaults,
+# without invoking h2load or a server; an invalid `--rounds 0` exits nonzero
+# with the validation message and no scaling output; a bounded two-round
+# short-window run exits 0 and emits exactly 33 keyed `scaling-meta` lines, 34
+# `scaling` rows in alternating declared/reverse round order, one or more
+# sorted `scaling-connection` rows after each `scaling` row whose connections
+# sum to the row's `server_connections`, 34 duration-mode h2load invocations
+# through the wrapper with per-arm flags and target ports bound to the
+# `scaling` rows, and the 35 expected non-empty output files (34 raw files plus
+# `metadata.txt`).
 # Throughput, latency, CPU, load, wall-time, and snapshot values are
 # deliberately never asserted.
 # Run from the repository root.
@@ -155,12 +158,13 @@ arm_expect() {
   h1-shared-*) printf 'serveSharedGroup h1-shared-group carrier-group queued buffered h1 %s %s\n' "$n" "$n" ;;
   h1-pinned-buffered-*) printf 'servePinnedBufferedGroup h1-pinned-buffered carrier-group pinned buffered h1 %s %s\n' "$n" "$n" ;;
   h1-single-queued-*) printf 'serveSingleQueuedBuffered h1-single-queued single queued buffered h1 %s 1\n' "$n" ;;
+  h1-single-pinned-*) printf 'serveSinglePinnedStreaming h1-single-pinned single pinned streaming h1 1 1\n' ;;
   h2-shared-*) printf 'serveH2Inline h2-shared carrier-group pinned streaming h2 %s %s\n' "$n" "$n" ;;
   *) return 1 ;;
   esac
 }
 
-declared_arms=(h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8)
+declared_arms=(h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h1-single-pinned-1 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8)
 expected_seq=()
 for arm in "${declared_arms[@]}"; do
   expected_seq+=("1:$arm")
@@ -185,7 +189,7 @@ if [ -s "$argv_log" ]; then
   fail=1
 fi
 help_flat="$(tr '\n' ' ' <"$help_log" | tr -s ' ')"
-if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'; then
+if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h1-single-pinned-1 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'; then
   printf 'FAIL help: fixed declared arm sequence missing\n' >&2
   fail=1
 fi
@@ -201,6 +205,10 @@ if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-single-queued-n -> bench-serving 
   printf 'FAIL help: h1-single-queued arm mapping to h1-single-queued/serveSingleQueuedBuffered with single/queued/buffered/h1 axes missing\n' >&2
   fail=1
 fi
+if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-single-pinned-1 -> bench-serving --mode h1-single-pinned --workers 1 -> route=serveSinglePinnedStreaming topology=single placement=pinned handler_contract=streaming protocol=h1'; then
+  printf 'FAIL help: h1-single-pinned arm mapping to h1-single-pinned/serveSinglePinnedStreaming with single/pinned/streaming/h1 axes missing\n' >&2
+  fail=1
+fi
 if ! printf '%s\n' "$help_flat" | grep -Fq 'h2-shared-n -> bench-serving --mode h2-shared --workers n -> route=serveH2Inline topology=carrier-group placement=pinned handler_contract=streaming protocol=h2'; then
   printf 'FAIL help: h2 arm mapping to h2-shared/serveH2Inline with carrier-group/pinned/streaming/h2 axes missing\n' >&2
   fail=1
@@ -211,6 +219,10 @@ if ! printf '%s\n' "$help_flat" | grep -Fq 'n workers = n carriers = n acceptors
 fi
 if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-single-queued-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers'; then
   printf 'FAIL help: h1-single-queued dedicated-acceptor count convention missing\n' >&2
+  fail=1
+fi
+if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-single-pinned-1: 1 acceptor on the caller-owned loop and worker 0 on that loop'; then
+  printf 'FAIL help: h1-single-pinned count convention missing\n' >&2
   fail=1
 fi
 if ! printf '%s\n' "$help_flat" | grep -Fq 'historical single shapes (serveShared, serveH2Shared) are not arms of this driver.'; then
@@ -383,9 +395,9 @@ if [ "${meta[out_dir]:-}" != "$out_dir" ]; then
   printf 'FAIL meta: out_dir=%s does not equal supplied --out %s\n' "${meta[out_dir]:-}" "$out_dir" >&2
   fail=1
 fi
-expected_arms='h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'
+expected_arms='h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h1-single-pinned-1 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'
 if [ "${meta[arms]:-}" != "$expected_arms" ]; then
-  printf 'FAIL meta: arms=%s, expected the declared sixteen arms in order\n' "${meta[arms]:-}" >&2
+  printf 'FAIL meta: arms=%s, expected the declared seventeen arms in order\n' "${meta[arms]:-}" >&2
   fail=1
 fi
 if [ "${meta[rounds]:-}" != 2 ] || [ "${meta[warmup_seconds]:-}" != 2 ] ||
@@ -401,24 +413,25 @@ if ! printf '%s\n' "${meta[alternation]:-}" | grep -Fq 'odd rounds run the decla
 fi
 if ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'n workers = n carriers = n acceptors, one per carrier (one acceptor per carrier/worker)' ||
   ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'h1-single-queued-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers' ||
+  ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'h1-single-pinned-1: 1 acceptor on the caller-owned loop and worker 0 on that loop' ||
   ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'historical single shapes (serveShared, serveH2Shared) are not arms of this driver'; then
-  printf 'FAIL meta: count_convention missing carrier-group, h1-single-queued, or historical single wording\n' >&2
+  printf 'FAIL meta: count_convention missing carrier-group, h1-single-queued, h1-single-pinned, or historical single wording\n' >&2
   fail=1
 fi
-if [ "$(count_tokens "${meta[mode_mapping]:-}")" -ne 16 ]; then
-  printf 'FAIL meta: mode_mapping does not carry exactly sixteen entries\n' >&2
+if [ "$(count_tokens "${meta[mode_mapping]:-}")" -ne 17 ]; then
+  printf 'FAIL meta: mode_mapping does not carry exactly seventeen entries\n' >&2
   fail=1
 fi
-if [ "$(count_tokens "${meta[route_mapping]:-}")" -ne 16 ]; then
-  printf 'FAIL meta: route_mapping does not carry exactly sixteen entries\n' >&2
+if [ "$(count_tokens "${meta[route_mapping]:-}")" -ne 17 ]; then
+  printf 'FAIL meta: route_mapping does not carry exactly seventeen entries\n' >&2
   fail=1
 fi
-if [ "$(count_csv_entries "${meta[workers]:-}")" -ne 16 ]; then
-  printf 'FAIL meta: workers does not carry exactly sixteen entries\n' >&2
+if [ "$(count_csv_entries "${meta[workers]:-}")" -ne 17 ]; then
+  printf 'FAIL meta: workers does not carry exactly seventeen entries\n' >&2
   fail=1
 fi
-if [ "$(count_csv_entries "${meta[acceptors]:-}")" -ne 16 ]; then
-  printf 'FAIL meta: acceptors does not carry exactly sixteen entries\n' >&2
+if [ "$(count_csv_entries "${meta[acceptors]:-}")" -ne 17 ]; then
+  printf 'FAIL meta: acceptors does not carry exactly seventeen entries\n' >&2
   fail=1
 fi
 for arm in "${declared_arms[@]}"; do
@@ -658,12 +671,12 @@ while IFS= read -r line; do
     ;;
   esac
 done <"$driver_log"
-if [ "$scaling_count" -ne 32 ]; then
-  printf 'FAIL scaling rows: %d scaling rows, expected exactly 32\n' "$scaling_count" >&2
+if [ "$scaling_count" -ne 34 ]; then
+  printf 'FAIL scaling rows: %d scaling rows, expected exactly 34\n' "$scaling_count" >&2
   fail=1
 fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS scaling: 32 rows in alternating order, grammar, mapping, numeric relations bound\n'
+  printf 'PASS scaling: 34 rows in alternating order, grammar, mapping, numeric relations bound\n'
 fi
 if [ "$phase_before" -ne 0 ]; then
   fail=1
@@ -767,8 +780,8 @@ while IFS= read -r line; do
   esac
 done <"$driver_log"
 finish_conn_block
-if [ "$conn_total_rows" -lt 32 ]; then
-  printf 'FAIL scaling-connection: %d rows total, expected at least 32\n' "$conn_total_rows" >&2
+if [ "$conn_total_rows" -lt 34 ]; then
+  printf 'FAIL scaling-connection: %d rows total, expected at least 34\n' "$conn_total_rows" >&2
   fail=1
 fi
 if [ "$fail" -eq 0 ]; then
@@ -778,7 +791,7 @@ if [ "$phase_before" -ne 0 ]; then
   fail=1
 fi
 
-# Phase: h2load argv — 32 invocations in driver order, flags and target ports
+# Phase: h2load argv — 34 invocations in driver order, flags and target ports
 # bound to the corresponding scaling rows.
 phase_before=$fail
 fail=0
@@ -787,8 +800,8 @@ while IFS= read -r line; do
   [ -n "$line" ] || continue
   argv_lines+=("$line")
 done <"$argv_log"
-if [ "${#argv_lines[@]}" -ne 32 ]; then
-  printf 'FAIL argv: %d h2load invocations recorded, expected exactly 32\n' "${#argv_lines[@]}" >&2
+if [ "${#argv_lines[@]}" -ne 34 ]; then
+  printf 'FAIL argv: %d h2load invocations recorded, expected exactly 34\n' "${#argv_lines[@]}" >&2
   fail=1
 fi
 for idx in "${!argv_lines[@]}"; do
@@ -827,7 +840,7 @@ for idx in "${!argv_lines[@]}"; do
     fail=1
   fi
   case "$arm" in
-  h1-shared-* | h1-pinned-buffered-* | h1-single-queued-*)
+  h1-shared-* | h1-pinned-buffered-* | h1-single-queued-* | h1-single-pinned-*)
     if ! argv_has "--h1" "${args[@]}"; then
       printf 'FAIL argv: invocation %d (%s) lacks --h1\n' "$idx" "$arm" >&2
       fail=1
@@ -918,7 +931,7 @@ for idx in "${!argv_lines[@]}"; do
   fi
 done
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS argv: 32 invocations in alternating order, duration flags bound, target ports bound to scaling rows\n'
+  printf 'PASS argv: 34 invocations in alternating order, duration flags bound, target ports bound to scaling rows\n'
 fi
 if [ "$phase_before" -ne 0 ]; then
   fail=1
@@ -936,8 +949,8 @@ done
 expected_files+=(metadata.txt)
 declare -a actual_entries=()
 mapfile -t actual_entries < <(find "$out_dir" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
-if [ "${#actual_entries[@]}" -ne 33 ]; then
-  printf 'FAIL files: %d entries under --out, expected exactly 33\n' "${#actual_entries[@]}" >&2
+if [ "${#actual_entries[@]}" -ne 35 ]; then
+  printf 'FAIL files: %d entries under --out, expected exactly 35\n' "${#actual_entries[@]}" >&2
   fail=1
 fi
 for name in "${expected_files[@]}"; do
@@ -963,7 +976,7 @@ for entry in "${actual_entries[@]}"; do
   fi
 done
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS files: exactly 33 non-empty files (32 raw h2load files plus metadata.txt)\n'
+  printf 'PASS files: exactly 35 non-empty files (34 raw h2load files plus metadata.txt)\n'
 fi
 if [ "$phase_before" -ne 0 ]; then
   fail=1

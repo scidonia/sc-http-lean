@@ -22,6 +22,10 @@
   `h1-pinned-buffered` drives `servePinnedBufferedGroup` on N carriers (`N = 1` by default,
   `--workers` overrides it; carrier-group / pinned / buffered / h1, with each accepted connection
   body pinned to its accepting carrier's loop and `N` workers = `N` carriers = `N` acceptors),
+  `h1-single-pinned` drives `serveSinglePinnedStreaming` on the caller-owned loop with one
+  acceptor on that loop and worker 0 on that loop, and each accepted connection body pinned to
+  worker 0's owner lane (single / pinned / streaming / h1; one acceptor and one worker, the
+  acceptor is worker 0),
   `h1-single-queued` drives `serveSingleQueuedBuffered` on the caller-owned loop with one
   dedicated acceptor and `N` queued pool workers on the caller's executor (`N = 1` by default,
   `--workers` overrides it; single / queued / buffered / h1, with each accepted connection body
@@ -49,8 +53,10 @@
   queued-placement / buffered / h1 route, `servePinnedBufferedGroup` is the carrier-group /
   pinned-placement / buffered / h1 route, and `serveSingleQueuedBuffered` is the single /
   queued-placement / buffered / h1 route with one dedicated acceptor on the caller-owned loop
-  plus `n` queued pool workers.
-  `h1-shared-group`, `h1-pinned-buffered`, `h1-single-queued`, and `h2-shared` install the
+  plus `n` queued pool workers. `serveSinglePinnedStreaming` is the single / pinned-placement /
+  streaming / h1 route with one acceptor on the caller-owned loop and worker 0 on that loop.
+  `h1-shared-group`, `h1-pinned-buffered`, `h1-single-pinned`, `h1-single-queued`, and
+  `h2-shared` install the
   optional accepted-connection observer and, after the route returns and carrier snapshots are
   printed and before executor stop, emit sorted `serve-connection` rows plus a
   `serve-connection-total` row; other modes emit none.
@@ -266,6 +272,7 @@ inductive Mode where
   | h1Shared
   | h1SharedGroup
   | h1PinnedBuffered
+  | h1SinglePinned
   | h1SingleQueued
   | h1Dispatched1
   | h1DispatchedN
@@ -281,6 +288,7 @@ def Mode.name : Mode → String
   | .h1Shared => "h1-shared"
   | .h1SharedGroup => "h1-shared-group"
   | .h1PinnedBuffered => "h1-pinned-buffered"
+  | .h1SinglePinned => "h1-single-pinned"
   | .h1SingleQueued => "h1-single-queued"
   | .h1Dispatched1 => "h1-dispatched-1"
   | .h1DispatchedN => "h1-dispatched-n"
@@ -295,6 +303,7 @@ def parseMode? : String → Option Mode
   | "h1-shared" => some .h1Shared
   | "h1-shared-group" => some .h1SharedGroup
   | "h1-pinned-buffered" => some .h1PinnedBuffered
+  | "h1-single-pinned" => some .h1SinglePinned
   | "h1-single-queued" => some .h1SingleQueued
   | "h1-dispatched-1" => some .h1Dispatched1
   | "h1-dispatched-n" => some .h1DispatchedN
@@ -325,7 +334,7 @@ def Options.workersOrDefault (options : Options) (default : Nat) : Nat :=
   options.workers.getD default
 
 def usage : String :=
-  "usage: bench-serving --mode <h1-serve|h1-shared|h1-shared-group|h1-pinned-buffered|h1-single-queued|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline|h2-shared|ws-serve> [--workers N] [--count N] [--metered]"
+  "usage: bench-serving --mode <h1-serve|h1-shared|h1-shared-group|h1-pinned-buffered|h1-single-pinned|h1-single-queued|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline|h2-shared|ws-serve> [--workers N] [--count N] [--metered]"
 
 private def parseNatural (flag value : String) : IO Nat := do
   match value.toNat? with
@@ -600,6 +609,33 @@ def runH1PinnedBuffered (p : Nat) (options : Options) (context : HandlerContext)
   shutdown.stopExecutorOnce
   pure outcome
 
+/-- The single-acceptor pinned streaming `serveSinglePinnedStreaming` route on the caller-owned
+loop with one acceptor on that loop and worker 0 on that loop: the route adopts LeanIn's
+caller-owned pinned serving route, accepts on worker 0's owner lane and pins each accepted
+connection body to that same owner lane, with the route's blocking pool serving response body
+sources. -/
+def runH1SinglePinned (options : Options) (context : HandlerContext)
+    (shutdown : Shutdown) (watchStdin : Bool) : IO (Except IO.Error Unit) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  shutdown.registerExecutor executor.stop false
+  let counts ← ConnectionCounts.new
+  let outcome ← LeanIn.Runtime.withCarrierLoop fun loop => do
+    let outcome ←
+      HttpServerLeanin.serveSinglePinnedStreaming loop executor context
+        (LeanIn.Runtime.loopback 0) pinnedHandler
+        (count? := options.count?)
+        (announce := announcePort shutdown watchStdin)
+        (onBodyFailure := fun error =>
+          IO.eprintln s!"bench-serving serveSinglePinnedStreaming body failure: {error}")
+        (onAccepted? := some counts.observe)
+    pure outcome
+  printCarrierSnapshots options.mode options.metered executor
+  printConnectionCounts options.mode counts
+  shutdown.stopExecutorOnce
+  match outcome with
+  | .ok () => pure (.ok ())
+  | .error failure => pure (.error (.userError (reprStr failure)))
+
 /-- The single-acceptor queued buffered `serveSingleQueuedBuffered` route on the caller-owned
 loop with `n` queued pool workers: one dedicated acceptor on the caller's loop accepts
 connections and queues each accepted connection body on the pool executor's shared work pool;
@@ -773,6 +809,7 @@ def runMode (options : Options) : IO UInt32 := do
         runH1SharedGroup (options.workersOrDefault 1) options context shutdown watchStdin
     | .h1PinnedBuffered =>
         runH1PinnedBuffered (options.workersOrDefault 1) options context shutdown watchStdin
+    | .h1SinglePinned => runH1SinglePinned options context shutdown watchStdin
     | .h1SingleQueued =>
         runH1SingleQueued (options.workersOrDefault 1) options context shutdown watchStdin
     | .h1Dispatched1 => runH1Dispatched 1 options context shutdown watchStdin
