@@ -1915,7 +1915,10 @@ not checks. The paired serving and dispatcher drivers (`bench/scripts/run-paired
 paired `h2-serve-4` driver, and the recorded LaneHandoff paired results, revert decision, and
 outbound wake-path measurement live in `docs/PERFORMANCE.md` under **Paired workstation run:
 Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)** and
-**Paired workstation run: outbound CommandMailbox LaneHandoff wake path (LeanIn v0.23.0)**.
+**Paired workstation run: outbound CommandMailbox LaneHandoff wake path (LeanIn v0.23.0)**. The
+final measured H1 verification rows live in `docs/PERFORMANCE.md` under **Final workstation
+development-loop H1 verification (LeanIn v0.26.0)** and in `bench/scripts/H1-VERIFICATION.md`
+under **Recorded workstation development-loop final verification (LeanIn v0.26.0)**.
 
 - Dev-shell anchor toolchains: asserts the dev shell resolves `node`, `cargo`, and `rustc`
   hermetically under `/nix/store` with `h2load` present; invoked with plain bash from the
@@ -2035,15 +2038,40 @@ Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.
   rows in declared arm order for groups (a) per-worker h2 connection/handshake overhead, (b) h2
   stream concurrency and h1.1 backpressure throughput/latency, and (c) h1.1 `maxConnections`
   sizing, asserting construction and shape relations only with same-run affirmative and negative
-  parser controls and never asserting measured values; the recorded run, host metadata and raw
+  parser controls and never asserting measured values; the recorded runs, host metadata and raw
   rows are in `docs/PERFORMANCE.md` under **Recorded workstation development-loop client facade
-  benchmark (LeanIn v0.26.0)**. This is an advisory, non-gating benchmark entry consistent with
-  the benchmark surface statement above:
+  benchmark (LeanIn v0.26.0)** for the historical run and **Final workstation development-loop
+  client facade benchmark and verification (LeanIn v0.26.0)** for the final re-run and final
+  verification contracts (CF, CV, csp, CL, SV, and H1 rows). This is an advisory, non-gating
+  benchmark entry consistent with the benchmark surface statement above:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
   ```
+- H1 verification fixture: exercises `bench/scripts/run-h1-old-shape.sh` for the old-shape
+  request-throughput table over `h1-shared`, `h1-compat`, and `node-h1`, and
+  `bench/scripts/run-h1-callgrind.sh` for the gated 200-request callgrind profiles of both Lean
+  arms, with the construction, commands, output grammar, and recorded rows documented in
+  `bench/scripts/H1-VERIFICATION.md`. The contract `bench/contracts/h1-verification-shape.sh`
+  runs bounded fixture shape and refusal checks and both gated callgrind arms when the host tools
+  are present, asserting output shapes only and never asserting measured values, and a
+  `bench/scripts/H1-VERIFICATION.md` doc-shape phase asserting its headings, historical
+  preservation, final verification facts, and whole-document guards as recorded documentation
+  facts only. The final measured rows are recorded in `docs/PERFORMANCE.md` under **Final
+  workstation development-loop H1 verification (LeanIn v0.26.0)** and in
+  `bench/scripts/H1-VERIFICATION.md` under **Recorded
+  workstation development-loop final verification (LeanIn v0.26.0)**:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh
+  nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
+  nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
+  nix develop "path:$PWD" -c bash bench/contracts/h1-verification-shape.sh
+  ```
 - Performance doc shape: asserts `docs/PERFORMANCE.md` carries its construction, fairness,
-  cadence, and reproduction sections with the recorded facts and no process vocabulary:
+  cadence, and reproduction sections with the recorded facts, including the final H1 verification
+  section with its construction, host, commands, recorded metadata and rows, callgrind summary,
+  limits, and cadence facts, and the final client facade benchmark and verification section with
+  its construction, host, commands, script hash, recorded metadata, raw rows, summary tables,
+  verification contract rows, limits, and cadence facts, and no process vocabulary:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
   ```

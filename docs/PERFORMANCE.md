@@ -36,9 +36,17 @@ development-loop H1 fast-path adoption (LeanIn v0.25.0)**. A recorded workstatio
 client facade benchmark at LeanIn `v0.26.0`, covering per-worker HTTP/2 connection and handshake
 overhead, HTTP/2 stream concurrency, HTTP/1.1 backpressure, and HTTP/1.1 `maxConnections` sizing,
 is recorded under **Recorded workstation development-loop client facade benchmark (LeanIn
-v0.26.0)**. The current LeanIn pin is `v0.26.0` at
-commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8`; the recorded rows below are historical and are
-not re-measured by this pin move.
+v0.26.0)**. A final workstation development-loop H1 verification run at LeanIn `v0.26.0` is
+recorded under **Final workstation development-loop H1 verification (LeanIn v0.26.0)**, covering
+the final old-shape table and a same-session before/after callgrind comparison; all earlier
+recorded sections are preserved as history. A final workstation development-loop client facade
+benchmark and verification run at LeanIn `v0.26.0`, covering the final client facade benchmark
+re-run and the final verification contracts, is recorded under **Final workstation development-loop
+client facade benchmark and verification (LeanIn v0.26.0)**; the historical client facade
+benchmark section is preserved as history. The current LeanIn pin is `v0.26.0` at
+commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8`; earlier recorded rows below are history and
+are not re-measured by this pin move, while the final H1 verification and final client facade
+sections below record the runs at this pin.
 
 ## Construction
 
@@ -237,7 +245,8 @@ What is measured, and what every row carries in common:
   `maxConnections` sizing; every row is printed raw with its keyed `cfbench` label and
   construction fields, and measured values are never asserted. Full construction, host metadata,
   raw rows, limits and re-measure cadence are in **Recorded workstation development-loop client
-  facade benchmark (LeanIn v0.26.0)**.
+  facade benchmark (LeanIn v0.26.0)** for the historical run and **Final workstation
+  development-loop client facade benchmark and verification (LeanIn v0.26.0)** for the final run.
 - **WebSocket echo and throughput rows (msgs/s and p50/p99 latency).** The server peer is
   `bench-serving --mode ws-serve` over `HttpServerLeanin.serveUpgrade` (1 pinned carrier, RFC 6455
   handshake validated by `validateServerRequest` and echo continuation over `UpgradeChannel`).
@@ -2938,6 +2947,428 @@ Re-measure with the same script whenever the client facade, the LeanIn runtime o
 `bench-serving` modes change; a later run on the leased reference gcloud instance replaces these
 workstation development-loop baselines as the canonical client facade figures.
 
+## Final workstation development-loop H1 verification (LeanIn v0.26.0)
+
+This section records the final workstation development-loop H1 verification run: the final
+old-shape request-throughput table for `h1-shared`, `h1-compat`, and `node-h1`, and the
+same-session gated callgrind before/after comparison for `h1-shared` and `h1-compat`. The
+measured code state is `5d6443d6fc0a3c42b9068834e38724ac36b1b2d4`; documentation edits were made
+only after that commit and do not change the bench binaries or production sources. The before
+tree is `b6baef65a4f5a303dd19420b19807642d16de4d3` with LeanIn `v0.23.0` at commit
+`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`; the after tree carries LeanIn `v0.26.0` at commit
+`8e75510b78165c89c7d1f1207c4e1de42dc093f8`, and both trees pin `sc_tls` `v0.7.0` at commit
+`bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`. The historical sections above are unchanged.
+
+Construction and host facts: the workstation is `guanyin` on `Linux 6.18.68` (x86_64) with
+`nproc=32`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, and `governor=performance`. The toolchain
+records `Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)`, `node_version=v24.21.0`, and
+`valgrind_version=valgrind-3.27.1`. Every callgrind run uses `requests=200` sequential keep-alive
+requests for the fixed `200-byte` body on a single loopback connection at `path=/bench`, with
+`server_cpu=2`, `client_cpu=3`, and `pinning=taskset -c 2 server; taskset -c 3 client (disjoint)`.
+The callgrind profiles are `bench/results/h1-callgrind/callgrind.h1-shared.out` and
+`bench/results/h1-callgrind/callgrind.h1-compat.out`. The instrumentation window is:
+callgrind_control -i on before GO and -i off after DONE is validated while the connection is
+still open; server started with --instr-atstart=no; connection setup and shutdown excluded
+(setup before -i on; client close and server shutdown after -i off). The raw metadata caveat is
+`these are workstation development-loop baselines; values are recorded, never asserted`.
+
+The host load averages (`/proc/loadavg`, first three fields) were captured outside the driver:
+`4.45 3.59 2.84` before the old-shape run, `3.71 3.54 2.93` after it, `3.50 3.50 2.92` before the
+callgrind quartet, `3.08 3.40 2.90` between the before and after callgrind runs, and
+`2.62 3.29 2.87` after the quartet. The four callgrind timestamps are `2026-12-19T07:23:24Z`
+(before `h1-shared`), `2026-12-19T07:23:32Z` (before `h1-compat`), `2026-12-19T07:23:39Z` (after
+`h1-shared`), and `2026-12-19T07:23:46Z` (after `h1-compat`).
+
+Exact commands (run from the repository root through the flake):
+
+```bash
+# Build both bench executables on the final tree.
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'
+# Final old-shape table.
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh
+# Export and build the before tree.
+TREE_BEFORE="$(mktemp -d)"
+git archive b6baef65a4f5a303dd19420b19807642d16de4d3 | tar -x -C "$TREE_BEFORE"
+mkdir -p "$TREE_BEFORE/bench/.lake/packages"
+cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"
+git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16
+git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'
+# Same-session before/after callgrind quartet.
+nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
+nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
+```
+
+The raw `oldshape-meta` block as printed (15 lines):
+
+```text
+oldshape-meta timestamp=2026-12-19T07:20:55Z
+oldshape-meta uname=Linux 6.18.68
+oldshape-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+oldshape-meta node_version=v24.21.0
+oldshape-meta nproc=32
+oldshape-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+oldshape-meta governor=performance
+oldshape-meta server_cpu=2
+oldshape-meta client_cpu=3
+oldshape-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+oldshape-meta duration_ms=5000
+oldshape-meta arms=h1-shared,h1-compat,node-h1
+oldshape-meta workloads=d1,p16,churn
+oldshape-meta connections=1,8,32
+oldshape-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+```
+
+The 27 old-shape rows as printed:
+
+| arm | workload | connections | requests | elapsed_ms | req_s | req_s unit and construction |
+| --- | --- | --- | --- | --- | --- | --- |
+| h1-shared | d1 | 1 | 216820 | 5000.0 | 43364.20 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | d1 | 8 | 491484 | 5002.9 | 98240.43 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | d1 | 32 | 538195 | 5001.9 | 107598.05 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | p16 | 1 | 417282 | 5000.4 | 83450.34 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | p16 | 8 | 613927 | 5002.3 | 122727.73 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | p16 | 32 | 653227 | 5014.3 | 130273.00 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | churn | 1 | 53807 | 5000.1 | 10761.14 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | churn | 8 | 87103 | 5000.4 | 17419.23 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | churn | 32 | 94067 | 5000.9 | 18810.18 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 1 | 146912 | 5000.2 | 29380.94 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 8 | 287726 | 5001.1 | 57532.65 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 32 | 329664 | 5003.5 | 65886.72 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 1 | 221278 | 5002.1 | 44236.76 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 8 | 338738 | 5005.9 | 67667.14 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 32 | 366734 | 5016.2 | 73109.55 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 1 | 483 | 5009.5 | 96.42 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 8 | 3784 | 5008.0 | 755.60 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 32 | 12422 | 5009.6 | 2479.62 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 1 | 244917 | 5000.0 | 48983.85 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 8 | 459326 | 5002.9 | 91812.28 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 32 | 465998 | 5005.2 | 93103.58 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 1 | 576925 | 5000.8 | 115367.31 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 8 | 571257 | 5004.7 | 114144.55 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 32 | 573343 | 5012.0 | 114393.99 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 1 | 60830 | 5000.2 | 12165.62 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 8 | 86334 | 5000.4 | 17265.39 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 32 | 91986 | 5000.8 | 18394.23 | req/s = requests * 1000 / elapsed_ms |
+
+`req_s` is requests per second, computed as completed requests multiplied by 1000 divided by
+elapsed milliseconds: `requests * 1000 / elapsed_ms`, as `bench/scripts/h1-old-shape-client.mjs`
+computes from its measured `completed` count and `elapsedMs`. The table prints `elapsed_ms` to one
+decimal place while `req_s` is computed from the unrounded elapsed time and printed to two decimal
+places, so recomputing from the displayed `elapsed_ms` agrees within that 0.1 ms display rounding.
+
+The four raw `cg-meta` blocks as printed, in run order (before `h1-shared`, before `h1-compat`,
+after `h1-shared`, after `h1-compat`).
+
+Before `h1-shared`:
+
+```text
+cg-meta timestamp=2026-12-19T07:23:24Z
+cg-meta arm=h1-shared
+cg-meta server_bin=bench/.lake/build/bin/bench-serving
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=32
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/h1-callgrind/callgrind.h1-shared.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+```
+
+Before `h1-compat`:
+
+```text
+cg-meta timestamp=2026-12-19T07:23:32Z
+cg-meta arm=h1-compat
+cg-meta server_bin=bench/.lake/build/bin/bench-h1-compat
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=32
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/h1-callgrind/callgrind.h1-compat.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+```
+
+After `h1-shared`:
+
+```text
+cg-meta timestamp=2026-12-19T07:23:39Z
+cg-meta arm=h1-shared
+cg-meta server_bin=bench/.lake/build/bin/bench-serving
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=32
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/h1-callgrind/callgrind.h1-shared.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+```
+
+After `h1-compat`:
+
+```text
+cg-meta timestamp=2026-12-19T07:23:46Z
+cg-meta arm=h1-compat
+cg-meta server_bin=bench/.lake/build/bin/bench-h1-compat
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=32
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta profile=bench/results/h1-callgrind/callgrind.h1-compat.out
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+```
+
+Callgrind summary (copied from the four runs above; the raw rows remain authoritative):
+
+| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `h1-shared` | before (`v0.23.0`) | 20697607 | 103488.0 | 153824 | 2510036 | 12550.2 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h1-shared` | after (`v0.26.0`) | 13625164 | 68125.8 | 113145 | 1861803 | 9309.0 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h1-compat` | before (`v0.23.0`) | 31682898 | 158414.5 | 296088 | 4603695 | 23018.5 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h1-compat` | after (`v0.26.0`) | 20620262 | 103101.3 | 209762 | 3236697 | 16183.5 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+
+`Ir/req` is instructions per request: total `Ir` divided by `requests`, and `alloc Ir/req` is
+allocation instructions per request: allocation `Ir` divided by `requests`. Each recorded callgrind
+run used `requests=200`, and `bench/scripts/h1-callgrind-summarize.py` reports both ratios to one
+decimal place, so every row's `Ir/req` is its `Ir total / 200` and its `alloc Ir/req` is its
+`alloc Ir / 200`.
+
+Recorded deltas (after minus before): for `h1-shared`, `-7,072,443 Ir (-34.2%)`,
+`-35,362.2 Ir/req (-34.2%)`, `-40,679 allocation calls (-26.4%)`, and
+`-648,233 allocation Ir (-25.8%, -3,241.2 Ir/req)`; for `h1-compat`, `-11,062,636 Ir (-34.9%)`,
+`-55,313.2 Ir/req (-34.9%)`, `-86,326 allocation calls (-29.2%)`, and
+`-1,366,998 allocation Ir (-29.7%, -6,835.0 Ir/req)`. Each percentage is the change relative to
+the before value, `(after - before) / before * 100%`, rounded to one decimal place.
+
+Limits and cadence: each callgrind row covers 200 sequential keep-alive requests over a single
+loopback connection with one 200-byte response body, one before/after pair on a shared host, and
+one run of each command. These are workstation development-loop baselines; their values are
+recorded and never asserted. Re-measure this section whenever the H1 serving path, the LeanIn
+pin, or `bench-serving` changes; a later run on the leased reference-instance replaces these
+baselines as the canonical figures. The rows record observed instruction and allocation counts
+with no timing or causal attribution beyond the recorded counts.
+
+## Final workstation development-loop client facade benchmark and verification (LeanIn v0.26.0)
+
+This section records the final workstation development-loop client facade benchmark re-run and the
+final verification contracts. The measured code state is
+`5d6443d6fc0a3c42b9068834e38724ac36b1b2d4` over production code at LeanIn `v0.26.0` commit
+`8e75510b78165c89c7d1f1207c4e1de42dc093f8`; documentation edits were made only after that commit
+and do not change the benchmark script, bench binaries, or production sources. The historical
+client facade benchmark section above is preserved as history and unchanged.
+
+Construction: the benchmark ran from the repository root through the flake with exit status 0
+over the run window `2026-12-19T07:23:55Z` to `2026-12-19T07:25:28Z`:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
+```
+
+The captured run executed `bench/contracts/client-facade-bench.sh` at sha256
+`4a6a16f520559dccb11ff34f568d318bebc48f955759c5fe8a6b94746cc7e83b`. Inside the one dev-shell
+invocation, the script builds `bench-serving` once and builds `TransportLeanin` once. Each arm
+starts one fresh `bench-serving` process (`--mode h2-serve` for the HTTP/2 arms, `--mode h1-shared` for the HTTP/1.1 arms) with `--workers 1` and FIFO-held stdin, waits for the announced
+`PORT <n>`, and runs the generated driver against `127.0.0.1:<port>` over the fixed `200-byte`
+response body. The temporary Lean driver is written under
+`packages/transport-leanin/.lake/build/client-facade-bench/` and is removed on exit with its
+directory by the EXIT/INT/TERM trap; no server is left running. Output shape is asserted; measured
+values are never asserted.
+
+The fixed driver constants per row group: (a) per-worker h2 connection/handshake overhead uses
+`N = 1, 2, 4` client workers, with `requests` equal to `N * 10`, one discarded warmup cold
+iteration, 5 measured cold iterations, one warmup warm request, and 10 measured warm requests per
+worker, using `iterations=5` and `warmup=1`; (b) stream concurrency and backpressure uses the
+`h2-concurrency` arms with offered concurrency `C = 1, 8, 32` bodyless GETs per batch and
+`requests` equal to `5 * C` over 5 measured batches, and the `backpressure` arm uses one worker
+h1.1 connection with `maxConnections = 1` and `pendingLimit = 16` above offered concurrency 8 over
+5 measured batches of 8 concurrent bodyless GETs; (c) h1.1 `maxConnections` sizing uses one worker
+h1.1 client with `maxConnections` omitted (default), `1`, `2`, and `4`, offered concurrency 8
+bodyless GETs per measured batch, over 5 measured batches; the default arm prints
+`max_connections=default default=true`. All batch rows use `workers=1`, `iterations=5`,
+`warmup=1`; the handshake rows also use `iterations=5`, `warmup=1`, and `requests` is `N * 10`;
+batch arms record per-request latency from submission through response and throughput from the
+first measured batch start to the last completion.
+
+Host metadata printed by the run: timestamp `2026-12-19T07:25:11Z`, host `guanyin`,
+`kernel=6.18.68`, `arch=x86_64`, `nproc=32`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`,
+`governor=performance`, Lean
+`Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)`,
+`lean_commit=eb6cafb7290e8bd5f2937522d8d804f58f02bafc`,
+`git_head=5d6443d6fc0a3c42b9068834e38724ac36b1b2d4`, `leanin_pin=v0.26.0`, `pinning=none`, and
+`/proc/loadavg` before `load_before=5.64,4.33,3.28` and after
+`load_after=5.25,4.32,3.30`. No CPU pinning is used; all traffic is loopback `127.0.0.1`.
+
+Raw `cfbench-meta` and `cfbench` rows as printed by the run:
+
+```text
+cfbench-meta timestamp=2026-12-19T07:25:11Z
+cfbench-meta host=guanyin
+cfbench-meta kernel=6.18.68
+cfbench-meta arch=x86_64
+cfbench-meta nproc=32
+cfbench-meta cpu=AMD Ryzen 9 7950X3D 16-Core Processor
+cfbench-meta governor=performance
+cfbench-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cfbench-meta lean_commit=eb6cafb7290e8bd5f2937522d8d804f58f02bafc
+cfbench-meta git_head=5d6443d6fc0a3c42b9068834e38724ac36b1b2d4
+cfbench-meta leanin_pin=v0.26.0
+cfbench-meta pinning=none
+cfbench-meta load_before=5.64,4.33,3.28
+cfbench-meta load_after=5.25,4.32,3.30
+cfbench-meta caveat=these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance
+cfbench handshake workers=1 connections=1 iterations=5 warmup=1 requests=10 cold_p50_ns=1870684 cold_p99_ns=2775348 warm_p50_ns=1275580 warm_p99_ns=1350423
+cfbench handshake workers=2 connections=2 iterations=5 warmup=1 requests=20 cold_p50_ns=1925750 cold_p99_ns=3987598 warm_p50_ns=1378426 warm_p99_ns=1438300
+cfbench handshake workers=4 connections=4 iterations=5 warmup=1 requests=40 cold_p50_ns=5158078 cold_p99_ns=18784340 warm_p50_ns=1873760 warm_p99_ns=3776515
+cfbench stream mode=h2-concurrency concurrency=1 workers=1 iterations=5 warmup=1 requests=5 req_s=562.36 p50_ns=1520868 p99_ns=2319519
+cfbench stream mode=h2-concurrency concurrency=8 workers=1 iterations=5 warmup=1 requests=40 req_s=847.61 p50_ns=6011774 p99_ns=7474782
+cfbench stream mode=h2-concurrency concurrency=32 workers=1 iterations=5 warmup=1 requests=160 req_s=825.07 p50_ns=24894153 p99_ns=29128600
+cfbench backpressure mode=h1-concurrency max_connections=1 offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=962.90 p50_ns=4400724 p99_ns=8432457
+cfbench h1max mode=h1-shared max_connections=default default=true offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=948.66 p50_ns=5004285 p99_ns=8655843
+cfbench h1max mode=h1-shared max_connections=1 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=983.74 p50_ns=4669036 p99_ns=8089142
+cfbench h1max mode=h1-shared max_connections=2 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=1051.58 p50_ns=4393351 p99_ns=7216951
+cfbench h1max mode=h1-shared max_connections=4 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=1142.56 p50_ns=4797200 p99_ns=7281313
+```
+
+For the batch rows (`stream`, `backpressure`, `h1max`), `req_s` is requests per second over the
+measured batch window: the row's measured `requests` divided by the batch duration in seconds,
+where the window starts before the first measured batch and ends after the last measured batch
+completes, excluding warmup batches, client construction, and close;
+`bench/contracts/client-facade-bench.sh` computes it as `requests * 1_000_000_000 / duration_ns`
+from the monotonic clock and reports it to two decimal places.
+
+Summary (values copied from the raw rows above; the raw rows remain authoritative and are never
+averaged):
+
+| Workers | Connections | Requests | Cold p50_ns | Cold p99_ns | Warm p50_ns | Warm p99_ns |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 1 | 10 | 1870684 | 2775348 | 1275580 | 1350423 |
+| 2 | 2 | 20 | 1925750 | 3987598 | 1378426 | 1438300 |
+| 4 | 4 | 40 | 5158078 | 18784340 | 1873760 | 3776515 |
+
+| Row | Mode | Setting | Requests | req_s | p50_ns | p99_ns | req_s unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `stream` | `h2-concurrency` | `concurrency=1` | 5 | 562.36 | 1520868 | 2319519 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `stream` | `h2-concurrency` | `concurrency=8` | 40 | 847.61 | 6011774 | 7474782 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `stream` | `h2-concurrency` | `concurrency=32` | 160 | 825.07 | 24894153 | 29128600 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `backpressure` | `h1-concurrency` | `max_connections=1 offered=8` | 40 | 962.90 | 4400724 | 8432457 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `h1max` | `h1-shared` | `max_connections=default offered=8` | 40 | 948.66 | 5004285 | 8655843 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `h1max` | `h1-shared` | `max_connections=1 offered=8` | 40 | 983.74 | 4669036 | 8089142 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `h1max` | `h1-shared` | `max_connections=2 offered=8` | 40 | 1051.58 | 4393351 | 7216951 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `h1max` | `h1-shared` | `max_connections=4 offered=8` | 40 | 1142.56 | 4797200 | 7281313 | requests/second = requests * 1_000_000_000 / duration_ns |
+
+Final verification commands, all exited with exit status 0:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build && lake build http-server-leanin-h1-compat-fastpath-contract && lake exe http-server-leanin-h1-compat-fastpath-contract && lake build http-server-leanin-h1-shared-fastpath-contract && lake exe http-server-leanin-h1-shared-fastpath-contract && lake build http-server-leanin-h1-shared-loop-contract && lake exe http-server-leanin-h1-shared-loop-contract && lake build http-server-leanin-h1-fastpath-adoption-contract && lake exe http-server-leanin-h1-fastpath-adoption-contract && lake build http-server-leanin-h1-machine-contract && lake exe http-server-leanin-h1-machine-contract'
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-facade-contract && lake exe transport-leanin-client-facade-contract'
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/ClientVerificationContract.lean'
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build TransportLeanin &&
+  artifacts=$(mktemp -d /tmp/transport-leanin-client-stream-policy.XXXXXX) &&
+  trap "rm -rf \"$artifacts\"" EXIT &&
+  cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/duplex-peer" check/H2OutboundDuplexPeer.c &&
+  cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/profile-peer" check/H2OutboundProfilePeer.c &&
+  cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
+  timeout --kill-after=1s 60s lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \
+    --run check/ClientStreamPolicyContract.lean "$artifacts/duplex-peer" "$artifacts/profile-peer" "$artifacts/h2-peer"'
+nix develop "path:$PWD" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneContract.lean'
+nix develop "path:$PWD" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneVerification.lean'
+```
+
+Observed outcomes:
+
+- H1 package contracts: `http-server-leanin-h1-compat-fastpath-contract`,
+  `http-server-leanin-h1-shared-fastpath-contract`, `http-server-leanin-h1-shared-loop-contract`,
+  `http-server-leanin-h1-fastpath-adoption-contract`, and
+  `http-server-leanin-h1-machine-contract` observed `589 PASS`, `0 FAIL`, `0 GAP`, and
+  `all assertions passed`, including row `f246-shared-route-direct-op-fast-path`.
+- CF contract: `transport-leanin-client-facade-contract` observed `24 PASS` and `0 FAIL`: rows
+  `CF1`, `CF2`, `CF3`, `CF4`, `CF5`, `CF6`, `CF7`, `CF8`, `CF9`, `CF10`, `CF11`, `CF11-client`,
+  `CF12`, `CF13`, `CF13-h2`, `CF14`, `CF14-client`, `CF14-h2`, `CF15-profile`, `CF15-signer`,
+  `CF15-retry`, `CF15-retry-buffered`, `CF16`, `CF17-preserve`.
+- CV contract: `ClientVerificationContract.lean` observed `0 FAIL` with rows `CV1`, `CV2`, `CV3`,
+  `CV4`, `CV5`, `CV6`, `CV7`, `CV8`, `CV9`, `CV10`, `CV11`, `CV12`, and the single `GAP CV11`
+  known-limitations row (11 PASS, 1 GAP): HTTP/1.1 cancel and deadline terminal await return a
+  synthetic head response `ok status 200 body ""` rather than a typed terminal failure; HTTP/2
+  `maxBodyBytes` is enforced after await rather than incrementally per DATA piece; HTTP/2
+  configuration `limits` and `recvChunkSize` application is an inspection limitation; and idle
+  retention with no background reconnect is recorded as a PASS observation in CV1 rather than a
+  GAP.
+- CSP contract: `ClientStreamPolicyContract.lean` observed `17 PASS` and `0 FAIL`:
+  `csp-unified-await-policy`, `csp-unified-duplex-policy`, `csp-unified-subscription-policy`,
+  `csp-subscription-delivery-failure`, `csp-owner-guard-refusals`,
+  `csp-unsupported-kind-and-raw-errors`, `csp-pool-owner-single-connection`,
+  `csp-pool-owner-handle-refusal`, `csp-pool-idle-eviction-no-reconnect`,
+  `csp-pool-goaway-vs-loss`, `csp-pool-closure-drain`,
+  `csp-pool-duplex-and-unsupported-kind`, `csp-pool-policy-stream-limit`,
+  `csp-h2pool-owner-lane`, `csp-loopback-duplex-unified-policy`,
+  `csp-loopback-subscription-unified-policy`, and `csp-loopback-owner-guard`.
+- STD CL contract: `ClientStandaloneContract.lean` observed `11 PASS` and `0 FAIL`: rows `CL1`,
+  `CL2`, `CL3`, `CL4`, `CL5`, `CL6`, `CL7`, `CL8`, `CL9`, `CL10`, `CL11`.
+- STD SV contract: `ClientStandaloneVerification.lean` observed `5 PASS` and `0 FAIL`: rows
+  `SV1`, `SV2`, `SV3`, `SV4`, `SV5`.
+
+**Limits:** these figures are workstation development-loop baselines on a shared host with no CPU
+pinning, loopback `127.0.0.1` traffic only, and the fixed `200-byte` `bench-serving` response body;
+the raw load averages were `5.64,4.33,3.28` before and `5.25,4.32,3.30` after. Client-side latency
+and throughput include the loopback transport and server cost, so the rows are not a server-only
+cost decomposition. The public client surface exposes no protocol or queue diagnostic counters, so
+queue depth, overflow, flow-control backpressure, connection-count bounds and per-worker
+negotiation shape are verified behaviorally by the loopback verification suites
+`packages/transport-leanin/check/ClientVerificationContract.lean`,
+`packages/transport-leanin/check/ClientStreamPolicyContract.lean`, and
+`packages/transport-std/check/ClientStandaloneVerification.lean` (listed in `AGENTS.md`) rather
+than measured as throughput counters here; in particular HTTP/2 flow-control backpressure is
+verified behaviorally and not throughput-measured. Each arm runs one fresh `bench-serving`
+process, and the HTTP/1.1 `maxConnections` connection bound under load is established by the
+verification suites, not by a separate server-accepted counter in these rows.
+
+Re-measure with the same script whenever the client facade, the LeanIn runtime or pin, or the
+`bench-serving` modes change; a later run on the leased reference gcloud instance replaces these
+workstation development-loop baselines as the canonical client facade figures.
+
 ## Reproducing
 
 Run every command through the flake from the repository root. Raw benchmark output under
@@ -3263,6 +3694,33 @@ flake.
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
+  ```
+
+- H1 verification fixture (final old-shape table and gated before/after callgrind comparison; the
+  final-tree build first materializes the current tree's `bench/.lake/packages/leanin` and
+  `bench/.lake/packages/sc_tls` clones and builds the final binaries; the before tree is then
+  exported with `git archive b6baef65a4f5a303dd19420b19807642d16de4d3`, its
+  `bench/.lake/packages/leanin` is detached at `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`
+  (`v0.23.0`) and its `bench/.lake/packages/sc_tls` at
+  `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` (`v0.7.0`) using the repository copies, and the
+  before tree builds `bench-serving` and `bench-h1-compat` with its own flake; the driver asserts
+  output shape only and never asserts measured values):
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'
+  TREE_BEFORE="$(mktemp -d)"
+  git archive b6baef65a4f5a303dd19420b19807642d16de4d3 | tar -x -C "$TREE_BEFORE"
+  mkdir -p "$TREE_BEFORE/bench/.lake/packages"
+  cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"
+  git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16
+  git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+  nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'
+  nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
+  nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
+  nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh
+  nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
+  nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
+  nix develop "path:$PWD" -c bash bench/contracts/h1-verification-shape.sh
   ```
 
 - Stage decomposition-v2 (the route's `H2_STAGE_INSTRUMENT` dump plus the raw `h2load` output,
