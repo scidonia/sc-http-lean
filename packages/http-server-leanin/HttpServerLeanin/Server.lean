@@ -2067,11 +2067,25 @@ private def singleQueuedLoopOwnerMessage (owner here : Nat) : String :=
 private def singleQueuedLoopUnownedMessage : String :=
   "serveSingleQueuedBuffered: the supplied carrier loop has no owning carrier thread; call this route on the loop's owner thread inside Runtime.withCarrierLoop"
 
-/-- Return the first present error from a list of optional failures. -/
-private def firstSingleQueuedError : List (Option IO.Error) → Option IO.Error
+/-- Join ordered cleanup contexts with `"; "`. -/
+private def joinSingleQueuedCleanupContexts : List String → String
+  | [] => ""
+  | [entry] => entry
+  | entry :: rest => entry ++ "; " ++ joinSingleQueuedCleanupContexts rest
+
+/-- Aggregate ordered `(label, Option IO.Error)` cleanup entries: none when all are none, one
+present error returned unchanged, and multiple present errors combined in the given order as
+`label: error; label: error; ...`. -/
+private def combineSingleQueuedErrors (entries : List (String × Option IO.Error)) :
+    Option IO.Error :=
+  let labelled : List String := entries.filterMap fun (label, failure?) =>
+    match failure? with
+    | some failure => some s!"{label}: {failure}"
+    | none => none
+  match entries.filterMap fun (_, failure?) => failure? with
   | [] => none
-  | some error :: _ => some error
-  | none :: rest => firstSingleQueuedError rest
+  | [failure] => some failure
+  | _ => some (.userError (joinSingleQueuedCleanupContexts labelled))
 
 /-- The route's shared serving state: the bound listener, the acceptor executor's shared push used
 to wake its parked accept when a pool body fails, the first recorded terminal failure, and the
@@ -2206,7 +2220,7 @@ private def closeSingleQueuedListenerOnce (attempted : IO.Ref Bool)
   unless already do
     LeanIn.Runtime.Listener.close listener
 
-/-- Apply the calling loop's queued submissions twice, reporting the first pump failure. -/
+/-- Apply the calling loop's queued submissions twice, preserving both pump failures in order. -/
 private def pumpSingleQueuedLoopTwice : IO (Option IO.Error) := do
   let once : IO (Option IO.Error) := do
     try
@@ -2215,7 +2229,7 @@ private def pumpSingleQueuedLoopTwice : IO (Option IO.Error) := do
     catch error => pure (some error)
   let first ← once
   let second ← once
-  pure (firstSingleQueuedError [first, second])
+  pure (combineSingleQueuedErrors [("loop pump 1", first), ("loop pump 2", second)])
 
 /-- Accept queued connections until the count is reached, the accept loop is deliberately stopped,
 or an accept or launch failure ends admission. Every admitted handle is kept for the drain. -/
@@ -2385,10 +2399,12 @@ and is reported as the route's inner error; a body terminal error also stops acc
 unbounded route. A refused launch closes the accepted connection best-effort and records the
 failure. The result precedence is: the first recorded accept, launch or body terminal failure
 primary; otherwise a drained body error; a listener-close failure is appended to a serving
-failure or is the error when serving otherwise succeeded; teardown failures (pool carrier
-stop/join then acceptor stop, combined in that order when both fail) are appended as context to
-a serving failure or are the inner error when serving otherwise succeeded. A bind-failure
-acceptor stop failure is appended as context to the bind error. The route closes its listener
+failure or is the error when serving otherwise succeeded. All attempted rollback/teardown
+cleanup failures are preserved in order as context to a serving failure or as the inner error
+when serving otherwise succeeded: the startup rollback preserves listener close, loop pump, and
+acceptor stop; the driver failure preserves listener close, loop pump, carrier stop/join, and
+acceptor stop; and the final teardown preserves carrier stop/join then acceptor stop. A
+bind-failure acceptor stop failure is appended as context to the bind error. The route closes its listener
 once, drains every admitted body
 before returning, stops and joins its pool carriers, stops its acceptor executor, and returns
 the stopped `Carriers cap` capability with the serving outcome. No `ServerContext` or caller
@@ -2454,7 +2470,9 @@ def serveSingleQueuedBuffered {cap : Nat} {Context : Type}
           LeanIn.Sched.Executor.stop acceptorExecutor
           pure none
         catch stopError => pure (some stopError)
-      match firstSingleQueuedError [closeFailure?, pumpFailure?, stopFailure?] with
+      match combineSingleQueuedErrors
+          [("listener close", closeFailure?), ("loop pump", pumpFailure?),
+            ("acceptor stop", stopFailure?)] with
       | none => throw startupError
       | some cleanupError =>
           throw (.userError
@@ -2480,7 +2498,9 @@ def serveSingleQueuedBuffered {cap : Nat} {Context : Type}
           let pumpFailure? ← pumpSingleQueuedLoopTwice
           let carrierFailure? ← stopAndJoinSingleQueuedCarriers carriers
           let acceptorFailure? ← stopSingleQueuedAcceptor acceptorExecutor
-          match firstSingleQueuedError [closeFailure?, pumpFailure?, carrierFailure?, acceptorFailure?] with
+          match combineSingleQueuedErrors
+              [("listener close", closeFailure?), ("loop pump", pumpFailure?),
+                ("carrier stop/join", carrierFailure?), ("acceptor stop", acceptorFailure?)] with
           | none => throw driverError
           | some cleanupError =>
               throw (.userError s!"{driverError}; the route teardown also failed: {cleanupError}")
@@ -2488,13 +2508,8 @@ def serveSingleQueuedBuffered {cap : Nat} {Context : Type}
           let carrierFailure? ← stopAndJoinSingleQueuedCarriers carriers
           let acceptorFailure? ← stopSingleQueuedAcceptor acceptorExecutor
           let teardownFailure? : Option IO.Error :=
-            match carrierFailure?, acceptorFailure? with
-            | some carrierError, some acceptorError =>
-                some (.userError
-                  s!"{carrierError}; stopping the acceptor executor also failed: {acceptorError}")
-            | some carrierError, none => some carrierError
-            | none, some acceptorError => some acceptorError
-            | none, none => none
+            combineSingleQueuedErrors
+              [("carrier stop/join", carrierFailure?), ("acceptor stop", acceptorFailure?)]
           let finalOutcome : Except IO.Error Unit :=
             match outcome, teardownFailure? with
             | .error servingError, some teardownError =>
