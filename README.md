@@ -828,6 +828,26 @@ carrier-group scaling harness**. Its shape contract is:
 nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh
 ```
 
+The focused client performance harness `bench/scripts/run-client-perf.sh` is the pre-optimization
+client measurement driver: 13 declared client arms (`TransportLeanin.Client` per-worker
+`n=1,2,4,8`, `Standalone`, and `OriginPool`; `TransportStd.Client` standalone; single-process Node
+`node:http`/`node:http2`; hyper with explicit Tokio `single` and `multi` runtimes) over 8 workloads
+(`bodyless`, `small`, `upload`, `streaming`, `duplex`, `subscription`, `handshake`, `backpressure`),
+one fresh `anchor-hyper` loopback peer per job, per-side client and server CPU,
+topology/pinning/load metadata, and derived `cperf-headroom` rows, with measured values never
+asserted. The historical client facade smoke benchmark `bench/contracts/client-facade-bench.sh`
+and its `cfbench` rows are preserved. The focused shape contract is
+`bench/contracts/client-perf-shape.sh` and the anchor workload contract is
+`bench/contracts/anchor-workloads.sh`. The full default matrix run is available as
+`nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --out bench/results/client-perf-reference`
+and is not required and has not been run or recorded here; no reference-instance rows are
+recorded yet. The bounded canonical pre-optimization baseline selection (all 13 arms for
+`bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`,
+`streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure) is owned
+outside this documentation change and will be finalized and recorded with its canonical rows in a
+later documentation commit. Construction, workloads, limits, and commands are in
+`docs/PERFORMANCE.md` under **Focused client performance harness**.
+
 The linked package READMEs describe their APIs and configuration; see [Further reading](#further-reading).
 `AGENTS.md` documents the repository and each package's build and check commands, including the
 suite trace contracts, the package seam contracts, and the `websocket-leanin` check.

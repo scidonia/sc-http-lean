@@ -1504,7 +1504,7 @@ Run every command through the flake from the repository root.
 - `transport-leanin` client facade verification contract. The independent verification contract
   `packages/transport-leanin/check/ClientVerificationContract.lean` is ordinary non-`module` Lean
   with no `lake_exe` target and runs from the `packages/transport-leanin` package Lake environment
-  after `lake build TransportLeanin` with the five LeanIn `--load-dynlib` flags. It drives the
+  after `lake build TransportLeanin` with the seven LeanIn `--load-dynlib` flags. It drives the
   public `TransportLeanin.Client` facade (`Client`, `Standalone`, `OriginPool`, `StreamHandle`,
   config values, `Negotiation.plan` and `Http.Protocol.decide`) through check-owned in-process
   loopback HTTP/1.1 and h2c peers bound to `127.0.0.1` ephemeral ports, observing accepts/closes,
@@ -1579,7 +1579,7 @@ Run every command through the flake from the repository root.
   negotiation refusals.
 
   ```bash
-  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/ClientVerificationContract.lean'
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_spsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libsync_core.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run check/ClientVerificationContract.lean'
   ```
 
 - `transport-leanin` pinned-receive contract. Runs from the package directory through
@@ -2235,6 +2235,7 @@ unchanged.
   and default routes (`inlineResponsePrefetch := false`) remain streaming; asserts the
   `serve-carrier` row count, carrier-to-worker binding, cadence, and metered flag, with snapshot
   values never asserted:
+
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
   ```
@@ -2431,11 +2432,64 @@ unchanged.
   rows are in `docs/PERFORMANCE.md` under **Recorded workstation development-loop client facade
   benchmark (LeanIn v0.26.0)** for the historical run and **Final workstation development-loop
   client facade benchmark and verification (LeanIn v0.26.0)** for the final re-run and final
-  verification contracts (CF, CV, csp, CL, SV, and H1 rows). This is an advisory, non-gating
-  benchmark entry consistent with the benchmark surface statement above:
+  verification contracts (CF, CV, csp, CL, SV, and H1 rows). The historical client facade
+  benchmark and its `cfbench` rows remain preserved as workstation development-loop smoke and
+  history, not replaced by the focused client harness. This is an advisory, non-gating benchmark
+  entry consistent with the benchmark surface statement above:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
+  ```
+
+- Anchor workload contract: asserts the `anchor-workloads.sh` contract exercises the
+  `anchor-hyper` server workload modes (`bodyless`, `small`, `upload`, `streaming`, `duplex`,
+  `subscription`, `backpressure`) and the Node `bench/anchor-node/client.mjs` and
+  `anchor-hyper --role client` single-process/single/multi-runtime anchors on loopback
+  `127.0.0.1` with FIFO-held stdin, announced `PORT`, status/body/digest/chunk validation, H2
+  advertised max concurrent streams, one keyed `cperf-client` row per client run, stdin-EOF hold
+  and exit 0, parser controls for malformed rows, refused arguments, and `--help`; measured values
+  are never asserted, and the existing fixed-body anchor server contract and Node server remain
+  unchanged. This is an advisory, non-gating benchmark entry consistent with the benchmark surface
+  statement above:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/anchor-workloads.sh
+  ```
+
+- Focused client performance harness: asserts `bench/scripts/run-client-perf.sh` runs from the
+  repository root inside one dev-shell invocation, builds `TransportLeanin`, `TransportStd`, and
+  the `anchor-hyper` release binary once, copies the owned templates
+  `bench/scripts/client-perf-leanin-driver.lean` and
+  `bench/scripts/client-perf-std-driver.lean` into the package `.lake/build/client-perf/`
+  directories and removes them on exit, and runs the declared 13 arms (`lean-client-n1`,
+  `lean-client-n2`, `lean-client-n4`, `lean-client-n8`, `lean-standalone`, `lean-originpool`,
+  `std-standalone`, `node-h1`, `node-h2`, `hyper-h1-single`, `hyper-h1-multi`,
+  `hyper-h2-single`, `hyper-h2-multi`) over the 8 workloads (`bodyless`, `small`, `upload`,
+  `streaming`, `duplex`, `subscription`, `handshake`, `backpressure`) with one fresh
+  `anchor-hyper` loopback `127.0.0.1` peer per job (FIFO-held stdin, `PORT`, workload modes, H2
+  `--max-streams 8`). It validates the leading 40-key `cperf-meta` block, per-job 28-key `cperf`
+  rows (30-key for LeanIn H2 backpressure with `backpressure_prefix_bytes=98304` and
+  `backpressure_cancel=true`), 29-key `cperf-headroom` rows after each `hyper-h1-multi`/
+  `hyper-h2-multi` row with `source_arm=hyper-<proto>-multi`, raw 21-key/23-key `cperf-client`
+  rows in per-job `.row` files under `--out`, `metadata.txt`, alternating round order, topology,
+  process-tree client/server CPU, load before and after, pinning via `--server-cpus`/`--client-cpus`,
+  `--arms`/`--workloads` subsets, `--help`, a bounded short-window dry-run, and prompt cleanup,
+  with same-run parser controls and measured values never asserted. The LeanIn H2 backpressure
+  limit is the production 1024-frame per-stream response cap
+  (`Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024`). It documents the LeanIn H2
+  backpressure validated 96 KiB prefix plus cancel finding and the pending canonical
+  pre-optimization reference baseline in `docs/PERFORMANCE.md` under **Focused client performance
+  harness**. Its bounded duplex selections exercise the stable Lean arms `lean-client-n1`,
+  `lean-client-n2`, `lean-standalone`, and `lean-originpool` and exempt exactly `lean-client-n4`
+  and `lean-client-n8` H2 duplex under the issue #211 production receive-cancellation finding,
+  while the full 13-arm/8-workload harness keeps those rows selectable. The historical
+  `bench/contracts/client-facade-bench.sh` remains preserved as
+  workstation development-loop smoke and history:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh \
+    --rounds 1 --warmup-seconds 0 --measure-seconds 0.1 --out bench/results/client-perf-dry
+  nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh
   ```
 
 - H1 verification fixture: exercises `bench/scripts/run-h1-old-shape.sh` for the old-shape

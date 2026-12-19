@@ -231,6 +231,21 @@ idempotent, closes any retained connection, returns a non-clean close as `some (
 and marks the client closed so later runs return `Failure.transport .closed` before any connection
 or write. `Client.newPerWorker` returns `.error .perWorkerUnsupported` before opening a socket.
 
+The focused client performance harness `bench/scripts/run-client-perf.sh` includes one
+`TransportStd.Client` arm, `std-standalone`: standalone HTTP/1.1 only (`workers=1`,
+`max_connections=1`, `m=1`, one serialized reusable connection with offered concurrency serialized
+behind it) over the `bodyless`, `small`, `upload`, `handshake` (cold/reuse), and `backpressure`
+workloads. `streaming`, `duplex`, and `subscription` are not applicable to this surface (no
+streaming, duplex, subscription, or source-body route) and the harness emits no row for them. Its
+focused shape contract is:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh
+```
+
+Construction, workloads, commands, limits, and the pending canonical pre-optimization reference
+baseline are in `docs/PERFORMANCE.md` under **Focused client performance harness**.
+
 ## Streaming and event order
 
 The engine emits the final response head first, then body chunks, the trailer section, and
