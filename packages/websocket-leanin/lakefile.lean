@@ -27,13 +27,13 @@ require http from "../.."
 /-- The HTTP carrier this client upgrades and then takes over. -/
 require «transport-leanin» from "../transport-leanin"
 
-/-- The LeanIn TCP carrier/runtime, pinned to the `v0.25.0` release tag alongside the transport
+/-- The LeanIn TCP carrier/runtime, pinned to the `v0.26.0` release tag alongside the transport
 package's pin. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.25.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.26.0"
 
 /-- The shared TLS session, pinned to `v0.7.0` exactly as the transport package pins it. This client
 opens no session of its own, but the workspace holds a single `sc_tls` instance, and this
-requirement states that pin rather than relying on the path dependency's. LeanIn `v0.25.0`
+requirement states that pin rather than relying on the path dependency's. LeanIn `v0.26.0`
 declares no `sc_tls` requirement of its own. -/
 require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.7.0"
 
