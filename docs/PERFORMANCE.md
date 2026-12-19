@@ -315,19 +315,22 @@ What is measured, and what every row carries in common:
 
 The canonical figures come from a leased reference gcloud instance with a fixed machine shape, no
 background noise, no user-profile inheritance, and a reproducible environment others can
-re-measure against: the serving-matrix run of `2026-12-18T13:06:31Z` at git head `87c1a32`, the
-dispatcher run of `2026-12-18T13:07:41Z` at git head `87c1a32`, the decomposition run of
-`2026-12-18T13:07:47Z` at git head `87c1a32`, and the WebSocket runs of `2026-12-18T13:07:55Z`
-and `2026-12-18T13:08:16Z` at git head `87c1a32`, all on a spot `c4-highcpu-8` (8 vCPU, 16 GB,
-guest `nproc` 7) in `europe-west9-a`, booted from the `nixos-x86-64` image with kernel `Linux 6.18.64` (x86_64) and CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`. The machine has no
-desktop session or background load; the Lean toolchain was provided from a copied Nix store
-closure (Nix 2.34.9), the bench package's git dependencies (`leanin` `60324d8b` = v0.23.0,
-`sc_tls` `bc21224` = v0.7.0) were materialized from a local checkout, and executables were linked
-with `LEAN_CC` pointing at the dev shell's gcc wrapper so they carry the Nix store glibc
-interpreter. The host load average (`/proc/loadavg`, first field) was 0.77 at start and 1.44–1.88
-during and after the serving matrix and later stages. This run replaces the earlier canonical
-reference-instance run of `2026-12-16`; the superseded 9-arm table is retained below as recorded,
-and the workstation development-loop baselines remain recorded under their own sections.
+re-measure against: the serving-matrix run of `2026-12-19T09:57:49Z` at git head `978479b`
+(immediate repeat matrix ended `10:00:09Z`), replacing the earlier serving-matrix run of
+`2026-12-18T13:06:31Z` at git head `87c1a32`; the dispatcher run of `2026-12-18T13:07:41Z`,
+decomposition run of `2026-12-18T13:07:47Z`, and WebSocket runs of `2026-12-18T13:07:55Z` and
+`2026-12-18T13:08:16Z` remain recorded at git head `87c1a32`. All on a spot `c4-highcpu-8`
+(8 vCPU, 16 GB, guest `nproc` 7) in `europe-west9-a`, booted from the `nixos-x86-64` image with
+kernel `Linux 6.18.64` (x86_64) and CPU `INTEL(R) XEON(R) PLATINUM 8581C CPU @ 2.30GHz`. The
+serving-matrix instance had no desktop session or background load; the Lean toolchain was
+provided from a copied Nix store closure (Nix 2.34.9), the bench package's git dependencies
+(`leanin` `8e75510b` = v0.26.0, `sc_tls` `bc21224` = v0.7.0) were materialized from a local
+checkout, and executables were linked with `LEAN_CC` pointing at the dev shell's gcc wrapper so
+they carry the Nix store glibc interpreter. The serving matrix's host load average
+(`/proc/loadavg`, first field) was 1.75 at start and 1.57–2.04 during and after the matrix; the
+immediate repeat ran at 1.26–1.81. This run replaces the 2026-12-18 16-arm serving-matrix run;
+the superseded 16-arm and 9-arm tables are retained below as recorded, and the workstation
+development-loop baselines remain recorded under their own sections.
 
 The workstation development-loop baselines are retained under **Recorded workstation
 development-loop baseline**. They are workstation development-loop baselines, with the caveat
@@ -351,8 +354,9 @@ Per headline row, the event that produces its re-measurement is whichever comes 
 
 The earlier reference-instance serving run of `2026-12-16T19:23:51Z` at git head `a2f047e`
 recorded the nine-arm table below under a mixed-concurrency construction: h2 arms at `-p h2c -m 8`
-without matched `-m 1` rows. It is kept as recorded and is superseded by the 16-arm run of
-`2026-12-18T13:06:31Z` whose canonical rows are under **Headline rows**.
+without matched `-m 1` rows. It is kept as recorded and is superseded first by the 16-arm run of
+`2026-12-18T13:06:31Z` and now by the 20-arm run of `2026-12-19T09:57:49Z` at git head `978479b`
+whose canonical rows are under **Headline rows**.
 
 Headline: median req/s across three rounds with min–max. All rows: `h2load -n 10000 -c 4`,
 keep-alive, loopback, fixed 200-byte body, one discard 1000-request warmup on `h1-serve`.
@@ -441,6 +445,125 @@ Informative comparisons are our Lean arms against each other; the Node and hyper
 scale, not targets.
 
 ### Serving routes
+
+Headline: median req/s across three rounds with min–max. All rows: `h2load -n 10000 -c 4`,
+keep-alive, loopback, fixed 200-byte body, one discard 1000-request warmup on `h1-serve`.
+Run at git head `978479b` (LeanIn v0.26.0, Lean 4.35.0, Node v24.21.0, hyper 1.13.1 on Tokio
+1.54.2, h2load nghttp2/1.70.0) on the leased reference instance.
+
+| Row | Median req/s (min–max) | Round 1 | Round 2 | Round 3 | Construction delta |
+| --- | --- | --- | --- | --- | --- |
+| `h1-serve` | 11227.18 (11216.65–11316.84) | 11316.84 | 11227.18 | 11216.65 | `HttpServerLeanin.serve`, pinned group carriers, 1 carrier; `--h1` |
+| `node-h1` | 60884.65 (58006.66–62561.78) | 60884.65 | 58006.66 | 62561.78 | anchor: `node:http`, Node v24.21.0; `--h1` |
+| `h1-shared` | 83537.30 (81312.05–87101.19) | 83537.30 | 87101.19 | 81312.05 | `serveShared` on the caller-owned carrier loop with `ServerContext`, 1 carrier; `--h1` |
+| `hyper-h1` | 157731.19 (152070.44–159362.55) | 159362.55 | 157731.19 | 152070.44 | anchor: hyper 1.13.1 on Tokio 1.54.2; `--h1` |
+| `h1-dispatched-1` | 7947.24 (7377.78–8100.48) | 7947.24 | 8100.48 | 7377.78 | `serveDispatched` inline selection, 1 carrier; `--h1` |
+| `h1-dispatched-n` | 6775.20 (6635.32–6829.61) | 6829.61 | 6635.32 | 6775.20 | `serveDispatched` inline selection, 4 carriers (default N); `--h1` |
+| `h1-dispatched-mailbox` | 6583.91 (6509.38–6737.57) | 6509.38 | 6583.91 | 6737.57 | `serveDispatched` mailbox selection on 1 carrier and 1 mailbox (capacity 64); `--h1` |
+| `h2-serve` | 7950.55 (7658.72–8188.27) | 7950.55 | 8188.27 | 7658.72 | `serveH2` h2c route, per-stream mailbox dispatch, 1 carrier; `-p h2c -m 8` |
+| `h2-serve-m1` | 6809.37 (6618.13–7240.56) | 6809.37 | 6618.13 | 7240.56 | `serveH2` h2c route, per-stream mailbox dispatch, 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+| `h2-serve-4` | 8818.73 (7115.04–9981.53) | 9981.53 | 7115.04 | 8818.73 | `serveH2` per-stream mailbox dispatch, 4 carriers (`bench-serving --mode h2-serve --workers 4`); `-p h2c -m 8` |
+| `h2-inline` | 9262.87 (9067.28–9281.89) | 9281.89 | 9067.28 | 9262.87 | `serveH2` inline selection (no per-stream mailbox), 1 carrier; `-p h2c -m 8` |
+| `h2-inline-m1` | 8277.57 (7844.72–8402.75) | 7844.72 | 8277.57 | 8402.75 | `serveH2` inline selection (no per-stream mailbox), 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+| `h2-inline-4` | 7237.59 (7215.12–7241.18) | 7241.18 | 7215.12 | 7237.59 | `serveH2Inline` per-connection owner-lane inline selection, 4 carriers (`bench-serving --mode h2-inline --workers 4`); `-p h2c -m 8` |
+| `h2-shared` | 9132.14 (9006.42–9425.96) | 9132.14 | 9425.96 | 9006.42 | `serveH2Shared` caller-owned carrier-loop route, 1 carrier; `-p h2c -m 8` |
+| `h2-shared-m1` | 7915.39 (7723.49–8184.45) | 7915.39 | 7723.49 | 8184.45 | `serveH2Shared` caller-owned carrier-loop route, 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+| `h2-shared-4` | 7067.11 (6287.52–7530.10) | 7067.11 | 6287.52 | 7530.10 | `serveH2Shared` caller-owned carrier-loop route, 4 carriers (`bench-serving --mode h2-shared --workers 4`); `-p h2c -m 8` |
+| `node-h2` | 66155.94 (60706.50–69323.13) | 66155.94 | 60706.50 | 69323.13 | anchor: `node:http2`, Node v24.21.0; `-p h2c -m 8` |
+| `node-h2-m1` | 44675.77 (38793.82–45729.34) | 44675.77 | 38793.82 | 45729.34 | anchor: `node:http2`, Node v24.21.0; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+| `hyper-h2` | 330011.22 (329077.27–338317.88) | 330011.22 | 329077.27 | 338317.88 | anchor: hyper 1.13.1 on Tokio 1.54.2; `-p h2c -m 8` |
+| `hyper-h2-m1` | 138991.20 (129612.59–142257.63) | 138991.20 | 129612.59 | 142257.63 | anchor: hyper 1.13.1 on Tokio 1.54.2; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+
+Per-round raw h2load figures bound to the same runs:
+
+| Round | Arm | req/s | p50 | p99 |
+| --- | --- | --- | --- | --- |
+| 1 | `h1-serve` | 11316.84 | 346us | 428us |
+| 1 | `node-h1` | 60884.65 | 45us | 253us |
+| 1 | `h1-shared` | 83537.30 | 46us | 67us |
+| 1 | `hyper-h1` | 159362.55 | 22us | 44us |
+| 1 | `h1-dispatched-1` | 7947.24 | 489us | 616us |
+| 1 | `h1-dispatched-n` | 6829.61 | 423us | 822us |
+| 1 | `h1-dispatched-mailbox` | 6509.38 | 600us | 807us |
+| 1 | `h2-serve` | 7950.55 | 3.72ms | 6.62ms |
+| 1 | `h2-serve-m1` | 6809.37 | 565us | 1.01ms |
+| 1 | `h2-serve-4` | 9981.53 | 3.14ms | 4.32ms |
+| 1 | `h2-inline` | 9281.89 | 3.34ms | 4.11ms |
+| 1 | `h2-inline-m1` | 7844.72 | 495us | 642us |
+| 1 | `h2-inline-4` | 7241.18 | 4.36ms | 5.24ms |
+| 1 | `h2-shared` | 9132.14 | 3.40ms | 4.19ms |
+| 1 | `h2-shared-m1` | 7915.39 | 486us | 672us |
+| 1 | `h2-shared-4` | 7067.11 | 4.52ms | 5.41ms |
+| 1 | `node-h2` | 66155.94 | 377us | 1.70ms |
+| 1 | `node-h2-m1` | 44675.77 | 61us | 312us |
+| 1 | `hyper-h2` | 330011.22 | 76us | 135us |
+| 1 | `hyper-h2-m1` | 138991.20 | 22us | 42us |
+| 2 | `h1-serve` | 11227.18 | 350us | 426us |
+| 2 | `node-h1` | 58006.66 | 43us | 241us |
+| 2 | `h1-shared` | 87101.19 | 45us | 61us |
+| 2 | `hyper-h1` | 157731.19 | 23us | 44us |
+| 2 | `h1-dispatched-1` | 8100.48 | 481us | 590us |
+| 2 | `h1-dispatched-n` | 6635.32 | 456us | 834us |
+| 2 | `h1-dispatched-mailbox` | 6583.91 | 592us | 753us |
+| 2 | `h2-serve` | 8188.27 | 3.59ms | 6.50ms |
+| 2 | `h2-serve-m1` | 6618.13 | 575us | 1.04ms |
+| 2 | `h2-serve-4` | 7115.04 | 3.87ms | 6.64ms |
+| 2 | `h2-inline` | 9067.28 | 3.41ms | 4.40ms |
+| 2 | `h2-inline-m1` | 8277.57 | 467us | 602us |
+| 2 | `h2-inline-4` | 7215.12 | 3.15ms | 6.39ms |
+| 2 | `h2-shared` | 9425.96 | 3.31ms | 3.92ms |
+| 2 | `h2-shared-m1` | 7723.49 | 501us | 672us |
+| 2 | `h2-shared-4` | 6287.52 | 4.35ms | 7.16ms |
+| 2 | `node-h2` | 60706.50 | 397us | 1.68ms |
+| 2 | `node-h2-m1` | 38793.82 | 67us | 310us |
+| 2 | `hyper-h2` | 329077.27 | 76us | 141us |
+| 2 | `hyper-h2-m1` | 129612.59 | 23us | 44us |
+| 3 | `h1-serve` | 11216.65 | 349us | 419us |
+| 3 | `node-h1` | 62561.78 | 38us | 200us |
+| 3 | `h1-shared` | 81312.05 | 49us | 61us |
+| 3 | `hyper-h1` | 152070.44 | 24us | 47us |
+| 3 | `h1-dispatched-1` | 7377.78 | 554us | 623us |
+| 3 | `h1-dispatched-n` | 6775.20 | 435us | 850us |
+| 3 | `h1-dispatched-mailbox` | 6737.57 | 573us | 753us |
+| 3 | `h2-serve` | 7658.72 | 3.93ms | 6.89ms |
+| 3 | `h2-serve-m1` | 7240.56 | 533us | 979us |
+| 3 | `h2-serve-4` | 8818.73 | 2.57ms | 5.45ms |
+| 3 | `h2-inline` | 9262.87 | 3.38ms | 4.38ms |
+| 3 | `h2-inline-m1` | 8402.75 | 467us | 599us |
+| 3 | `h2-inline-4` | 7237.59 | 3.12ms | 6.02ms |
+| 3 | `h2-shared` | 9006.42 | 3.56ms | 4.20ms |
+| 3 | `h2-shared-m1` | 8184.45 | 476us | 642us |
+| 3 | `h2-shared-4` | 7530.10 | 4.12ms | 5.15ms |
+| 3 | `node-h2` | 69323.13 | 344us | 1.55ms |
+| 3 | `node-h2-m1` | 45729.34 | 58us | 298us |
+| 3 | `hyper-h2` | 338317.88 | 74us | 134us |
+| 3 | `hyper-h2-m1` | 142257.63 | 21us | 40us |
+
+On the product question recorded on issue #107 — whether a trivial h2 handler pays a mailbox hop —
+the inline selection's row sits beside `h2-serve`'s on this machine. `h2-inline` runs `serveH2`
+with `H2Options.dispatch := .inline`, where no per-stream mailbox channel is created, no per-stream
+worker computation is spawned, and no `H2WorkItem` is offered; the connection's owner lane runs
+the handler computation. `h2-serve` runs the same route with the default `.mailbox` dispatch,
+offering each stream's `H2WorkItem` to a per-stream bounded mailbox received by a per-stream
+worker. Handshake, pure-core feeding, event channel, blocking pool, and response framing are
+shared; the dispatch selection is the difference. On this machine the inline selection is faster
+than the per-stream mailbox in both the `-m 8` and matched `-m 1` pairs: at `-p h2c -m 8`,
+`h2-inline` median 9262.87 req/s (9067.28–9281.89) against `h2-serve` median 7950.55 req/s
+(7658.72–8188.27); at `-p h2c -m 1 -c 4`, `h2-inline-m1` median 8277.57 req/s (7844.72–8402.75)
+against `h2-serve-m1` median 6809.37 req/s (6618.13–7240.56). The caller-owned `serveH2Shared`
+route lands close to the inline selection at one carrier: `h2-shared` median 9132.14 req/s
+(9006.42–9425.96) and `h2-shared-m1` median 7915.39 req/s (7723.49–8184.45); the four-carrier
+variants (`h2-inline-4`, `h2-shared-4`) are slower than their one-carrier counterparts on this
+guest, while `h2-serve-4` was the noisiest arm.
+
+An immediate repeat of the full serving matrix on the same reference instance reproduced every
+arm's median within ±7% except `h2-serve-4` (-15.0%, the noisiest 4-carrier arm); `h1-shared`
+moved +6.6%, `node-h1` +5.7%, `h2-inline` +1.6%, `h2-shared` -0.7%, `node-h2` +2.1%, and
+`node-h2-m1` -0.5%.
+
+### Superseded 16-arm serving matrix (2026-12-18T13:06:31Z)
+
+Historical run at git head `87c1a32`, kept as recorded and superseded by the 20-arm run above.
 
 Headline: median req/s across three rounds with min–max. All rows: `h2load -n 10000 -c 4`,
 keep-alive, loopback, fixed 200-byte body, one discard 1000-request warmup on `h1-serve`.
