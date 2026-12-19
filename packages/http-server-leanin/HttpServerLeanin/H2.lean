@@ -2565,8 +2565,14 @@ private def serveConnection {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
     (context : Context) (handler : H2Handler Context)
     (onFailure : H2Failure → IO Unit) (options : H2Options)
+    (onAccepted? : Option (Option Nat → IO Unit))
     (instrument? : Option StageInstrument)
     (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
+  match onAccepted? with
+  | none => pure ()
+  | some observe =>
+      let loop? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
+      ownerIO pc (observe loop?)
   let (hooks, stage?) ← ownerIO pc do
     let hooks ← LeanIn.Runtime.Hooks.new
     match instrument? with
@@ -2637,7 +2643,10 @@ stream-scoped `H2Failure.stream streamId detail` for
 a stream-local failure and for each active stream's `failAll` outcome, and one
 `H2Failure.connection detail` for the connection-level failure. The route is h2c only, with no
 admission bound; `handlerContext` is the caller's own value, `count?`, `forceHandoff` and
-`announce` are the group startup controls `serve` exposes. -/
+`announce` are the group startup controls `serve` exposes. When `onAccepted?` is `some observe`,
+each accepted connection calls public `PinnedConn.acceptedLoopId?` once on its owner lane and
+passes the result to `observe` before that connection is served; `none` performs no observation
+call. -/
 def serveH2 {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress) (handler : H2Handler Context)
@@ -2645,14 +2654,15 @@ def serveH2 {cap : Nat} {Context : Type}
     (options : H2Options := {})
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
-      fun _ _ => pure ()) :
+      fun _ _ => pure ())
+    (onAccepted? : Option (Option Nat → IO Unit) := none) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
   let instrument ← H2Internal.StageInstrument.start
   let result ←
     try
       servePinned executor p address count? forceHandoff announce (fun pool pc =>
         H2Internal.serveConnection executor pool handlerContext handler onFailure options
-          instrument pc)
+          onAccepted? instrument pc)
     catch error =>
       H2Internal.StageInstrument.dump instrument
       throw error
@@ -2669,7 +2679,8 @@ after the previous one returns. The route is `serveH2` with `dispatch := .inline
 `H2InlineOptions` carries only the advertised `serverSettings` and the connection reader's
 `readControls`, so a mailbox dispatch is unrepresentable. Connection machine, reader, writer, body
 cursors, failure policy, blocking-pool response sources, stage instrument, and the `count?`,
-`forceHandoff` and `announce` group startup controls are those of `serveH2` unchanged. -/
+`forceHandoff` and `announce` group startup controls are those of `serveH2` unchanged, and
+`onAccepted?` carries the same optional accepted-connection observation. -/
 def serveH2Inline {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress) (handler : H2Handler Context)
@@ -2677,12 +2688,13 @@ def serveH2Inline {cap : Nat} {Context : Type}
     (options : H2InlineOptions := {})
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
-      fun _ _ => pure ()) :
+      fun _ _ => pure ())
+    (onAccepted? : Option (Option Nat → IO Unit) := none) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   serveH2 executor handlerContext p address handler onFailure
     { serverSettings := options.serverSettings, dispatch := .inline,
       readControls := options.readControls }
-    count? forceHandoff announce
+    count? forceHandoff announce onAccepted?
 
 /-- The caller-owned HTTP/2 route's response-source blocking-pool width, matching the H1 pinned
 routes' `streamingPoolWidth`. -/
@@ -2718,7 +2730,7 @@ def serveH2Shared {cap : Nat} {Context : Type}
     try
       let result ← LeanIn.Runtime.servePinned loop executor hooks address count? announce
         (fun pc => H2Internal.serveConnection executor pool handlerContext handler onFailure
-          internalOptions instrument pc)
+          internalOptions none instrument pc)
       pool.shutdownAndWait
       pure result
     catch error => do

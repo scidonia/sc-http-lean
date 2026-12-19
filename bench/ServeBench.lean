@@ -7,21 +7,37 @@
   Boundary: the executable's stdout (`PORT <n>`), its exit status, and the loopback listener it
   binds through one public `http-server-leanin` route.
 
-  Modes: `h1-serve` drives `HttpServerLeanin.serve`, `h1-shared` drives `serveShared` on the
-  caller-owned loop with a `ServerContext`, `h1-dispatched-1` and `h1-dispatched-n` drive
-  `serveDispatched`'s inline selection on one and N carriers (`N = 4` by default, `--workers`
-  overrides it), `h1-dispatched-mailbox` drives `serveDispatched`'s mailbox selection on one
-  carrier through a `RequestMailbox` whose defaults are one mailbox of capacity 64, `h2-serve`
-  drives the h2c `serveH2` route with its default mailbox dispatch on N carriers (`N = 1` by
-  default, `--workers` overrides it), `h2-inline` drives `serveH2`'s inline dispatch selection on
-  N carriers (`N = 1` by default, `--workers` overrides it), `h2-shared` drives the h2c
-  `serveH2Inline` route (the shared-serve serving shape) on N carriers (`N = 1` by default,
-  `--workers` overrides it), and `ws-serve` drives `serveUpgrade` on one pinned carrier with an RFC 6455
-  handshake and an echo continuation over the upgrade channel. Every HTTP mode binds `127.0.0.1` on
-  an ephemeral port, announces `PORT <n>` on stdout before serving, and answers every request with
-  status 200, a fixed 200-byte body, an explicit `Content-Length` naming that body, and the route's
-  keep-alive reuse policy. `ws-serve` answers a validated upgrade with `101 Switching Protocols`
-  and echoes client data frames over the upgraded connection.
+  Modes use a five-axis vocabulary: topology (`single` or `carrier-group`), connection placement
+  (`pinned` or `queued`), handler contract (`streaming` or `buffered`), protocol (`h1` or `h2`),
+  and worker/accept count `n` (`carrier-group`: `n` workers = `n` carriers = `n` acceptors, one
+  acceptor per carrier/worker sharing the group-bound listener/port; `single`: one acceptor and
+  one worker, with worker 0 named). `h1-serve` drives `HttpServerLeanin.serve` on one carrier
+  (carrier-group / pinned / streaming / h1), `h1-shared` drives `serveShared` on the caller-owned
+  loop with a `ServerContext` (single / pinned / buffered / h1; one acceptor and one worker, the
+  acceptor is worker 0), `h1-shared-group` drives `serveSharedGroup` on N carriers (`N = 1` by
+  default, `--workers` overrides it; carrier-group / queued / buffered / h1, with each accepted
+  connection body queued on the shared work pool and `N` workers = `N` carriers = `N` acceptors),
+  `h1-dispatched-1` and `h1-dispatched-n` drive `serveDispatched`'s inline selection on one and N
+  carriers (carrier-group / pinned / streaming / h1; `N = 4` by default, `--workers` overrides it),
+  `h1-dispatched-mailbox` drives `serveDispatched`'s mailbox selection on one carrier through a
+  `RequestMailbox` whose defaults are one mailbox of capacity 64 (carrier-group / pinned /
+  buffered / h1), `h2-serve` drives the h2c `serveH2` route with its default mailbox dispatch on
+  N carriers (carrier-group / pinned / streaming / h2, stream work queued on the shared work pool;
+  `N = 1` by default, `--workers` overrides it), `h2-inline` drives `serveH2`'s inline dispatch
+  selection on N carriers (carrier-group / pinned / streaming / h2; `N = 1` by default, `--workers`
+  overrides it), `h2-shared` drives the h2c `serveH2Inline` route (carrier-group / pinned /
+  streaming / h2 with fixed inline dispatch, `N = 1` by default, `--workers` overrides it; the
+  focused `h2-shared-n` scaling shape on `N` workers = `N` carriers = `N` acceptors), and
+  `ws-serve` drives `serveUpgrade` on one pinned carrier with an RFC 6455 handshake and an echo
+  continuation over the upgrade channel. Every HTTP mode binds `127.0.0.1` on an ephemeral port,
+  announces `PORT <n>` on stdout before serving, and answers every request with status 200, a fixed
+  200-byte body, an explicit `Content-Length` naming that body, and the route's keep-alive reuse
+  policy. `ws-serve` answers a validated upgrade with `101 Switching Protocols` and echoes client
+  data frames over the upgraded connection. `serveSharedGroup` is the carrier-group /
+  queued-placement / buffered / h1 route; an owner-pinned variant is not part of this mode.
+  `h1-shared-group` and `h2-shared` install the optional accepted-connection observer and, after
+  the route returns and carrier snapshots are printed and before executor stop, emit sorted
+  `serve-connection` rows plus a `serve-connection-total` row; other modes emit none.
 
   Termination: the process serves until its standard input reaches EOF. A monitor thread reading
   stdin calls `LeanIn.Runtime.Io.stop` on EOF, which aborts the route's parked accept; the route
@@ -125,6 +141,11 @@ def sharedHandler (response : Http.Server.Response) :
     SharedHandler (ServerContext 256) :=
   fun _context _request => pure response
 
+/-- The group-route `serveSharedGroup` handler: ignores its caller-provided context and request
+and answers the fixed response. -/
+def sharedGroupHandler : SharedHandler HandlerContext :=
+  fun context _request => pure context.response
+
 /-- Report one HTTP/2 failure as a single stderr line and return; connection disconnects are
 normal noise on this benchmark route. -/
 def h2FailureLine : H2Failure → IO Unit
@@ -226,6 +247,7 @@ def wsUpgradeHandler : PinnedUpgradeHandler HandlerContext (UpgradeChannel 256) 
 inductive Mode where
   | h1Serve
   | h1Shared
+  | h1SharedGroup
   | h1Dispatched1
   | h1DispatchedN
   | h1DispatchedMailbox
@@ -238,6 +260,7 @@ deriving BEq, Repr
 def Mode.name : Mode → String
   | .h1Serve => "h1-serve"
   | .h1Shared => "h1-shared"
+  | .h1SharedGroup => "h1-shared-group"
   | .h1Dispatched1 => "h1-dispatched-1"
   | .h1DispatchedN => "h1-dispatched-n"
   | .h1DispatchedMailbox => "h1-dispatched-mailbox"
@@ -249,6 +272,7 @@ def Mode.name : Mode → String
 def parseMode? : String → Option Mode
   | "h1-serve" => some .h1Serve
   | "h1-shared" => some .h1Shared
+  | "h1-shared-group" => some .h1SharedGroup
   | "h1-dispatched-1" => some .h1Dispatched1
   | "h1-dispatched-n" => some .h1DispatchedN
   | "h1-dispatched-mailbox" => some .h1DispatchedMailbox
@@ -278,7 +302,7 @@ def Options.workersOrDefault (options : Options) (default : Nat) : Nat :=
   options.workers.getD default
 
 def usage : String :=
-  "usage: bench-serving --mode <h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline|h2-shared|ws-serve> [--workers N] [--count N] [--metered]"
+  "usage: bench-serving --mode <h1-serve|h1-shared|h1-shared-group|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline|h2-shared|ws-serve> [--workers N] [--count N] [--metered]"
 
 private def parseNatural (flag value : String) : IO Nat := do
   match value.toNat? with
@@ -428,6 +452,52 @@ def printCarrierSnapshots {cap : Nat} (mode : Mode) (metered : Bool)
     IO.println s!"serve-carrier mode={mode.name} carrier={index} worker_index={snapshot.workerIndex} park_count={snapshot.parkCount} unpark_count={snapshot.unparkCount} queue_depth={snapshot.queueDepth} pinned_depth={snapshot.pinnedDepth} metered={metered} cadence=after-route-return-before-executor-stop"
     index := index + 1
 
+/-- Accepted-connection observation for modes that install the optional `onAccepted?` callback:
+a mutex-guarded list with one entry per accepted connection, keyed by the runtime's accepting
+loop identity (`none` when the route reports none). -/
+structure ConnectionCounts where
+  accepted : Std.Mutex (List (Option Nat))
+
+def ConnectionCounts.new : IO ConnectionCounts := do
+  pure { accepted := ← Std.Mutex.new ([] : List (Option Nat)) }
+
+/-- Record one accepted connection's observing-loop value. -/
+def ConnectionCounts.observe (counts : ConnectionCounts) (loopId? : Option Nat) : IO Unit := do
+  counts.accepted.atomically do
+    let current ← get
+    set (loopId? :: current)
+
+private def optionNatLt (a b : Option Nat) : Bool :=
+  match a, b with
+  | none, none => false
+  | none, some _ => true
+  | some _, none => false
+  | some x, some y => x < y
+
+private def insertLoopId (key : Option Nat) : List (Option Nat) → List (Option Nat)
+  | [] => [key]
+  | head :: tail =>
+      if key == head then head :: tail
+      else if optionNatLt key head then key :: head :: tail
+      else head :: insertLoopId key tail
+
+private def loopIdText : Option Nat → String
+  | some id => toString id
+  | none => "none"
+
+/-- Print one sorted `serve-connection` row per observed accepted loop id, then the
+`serve-connection-total` row, after the route returns and carrier snapshots are printed and before
+executor stop. The values are observations, never asserted targets. -/
+def printConnectionCounts (mode : Mode) (counts : ConnectionCounts) : IO Unit := do
+  let entries ← counts.accepted.atomically do pure (← get)
+  let mut keys : List (Option Nat) := []
+  for entry in entries do
+    keys := insertLoopId entry keys
+  for key in keys do
+    let connections := (entries.filter fun entry => entry == key).length
+    IO.println s!"serve-connection mode={mode.name} accepted_loop={loopIdText key} connections={connections} cadence=after-route-return-before-executor-stop"
+  IO.println s!"serve-connection-total mode={mode.name} connections={entries.length} cadence=after-route-return-before-executor-stop"
+
 /-! ## The route runners -/
 
 /-- The pinned group-carrier `serve` route on one carrier. -/
@@ -461,6 +531,28 @@ def runH1Shared (options : Options) (response : Http.Server.Response) (shutdown 
       (announcePort shutdown watchStdin) (sharedHandler response) {}
       (fun error => IO.eprintln s!"bench-serving serveShared body failure: {error}")
   printCarrierSnapshots options.mode options.metered executor
+  shutdown.stopExecutorOnce
+  pure outcome
+
+/-- The carrier-group queued-placement buffered `serveSharedGroup` route on `p` carriers: one
+group-bound listener/port shared across `p` carrier loops, one acceptor on each carrier/worker,
+and accepted connection bodies queued on the shared work pool with no per-connection pinned
+delivery route installed. -/
+def runH1SharedGroup (p : Nat) (options : Options) (context : HandlerContext)
+    (shutdown : Shutdown) (watchStdin : Bool) : IO (Except IO.Error Unit) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
+  shutdown.registerExecutor executor.stop true
+  let counts ← ConnectionCounts.new
+  let (_carriers, outcome) ←
+    HttpServerLeanin.serveSharedGroup executor context p (LeanIn.Runtime.loopback 0)
+      sharedGroupHandler
+      (count? := options.count?)
+      (announce := announcePort shutdown watchStdin)
+      (onBodyFailure := fun error =>
+        IO.eprintln s!"bench-serving serveSharedGroup body failure: {error}")
+      (onAccepted? := some counts.observe)
+  printCarrierSnapshots options.mode options.metered executor
+  printConnectionCounts options.mode counts
   shutdown.stopExecutorOnce
   pure outcome
 
@@ -551,8 +643,8 @@ def runH2Serve (p : Nat) (dispatch : H2Dispatch) (options : Options) (context : 
   shutdown.stopExecutorOnce
   pure outcome
 
-/-- The h2c `serveH2Inline` route on `p` carriers: the shared-serve serving shape with fixed
-inline dispatch on every accepted connection. -/
+/-- The h2c `serveH2Inline` route on `p` carriers: the carrier-group pinned inline streaming H2
+route with fixed inline dispatch on every accepted connection. -/
 def runH2Shared (p : Nat) (options : Options) (context : HandlerContext)
     (shutdown : Shutdown) (watchStdin : Bool) : IO (Except IO.Error Unit) := do
   let executor ←
@@ -561,10 +653,12 @@ def runH2Shared (p : Nat) (options : Options) (context : HandlerContext)
     else
       LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
   shutdown.registerExecutor executor.stop true
+  let counts ← ConnectionCounts.new
   let (carriers, outcome) ←
     HttpServerLeanin.serveH2Inline executor context p (LeanIn.Runtime.loopback 0) h2Handler
       h2FailureLine (options := {}) (count? := options.count?)
       (announce := announcePort shutdown watchStdin)
+      (onAccepted? := some counts.observe)
   if options.metered then
     let metrics ← LeanIn.Runtime.Carriers.metrics carriers
     let carrierCount := match metrics.carriers with
@@ -585,6 +679,7 @@ def runH2Shared (p : Nat) (options : Options) (context : HandlerContext)
         | none => "none"
       IO.println s!"serve-metrics mode={options.mode.name} loop_worker_index={observation.workerIndex} owner_tid={ownerTid} native_handle={observation.nativeHandle} poll_count={observation.pollCount} signal_waiter={reprStr observation.signalWaiter}"
   printCarrierSnapshots options.mode options.metered executor
+  printConnectionCounts options.mode counts
   shutdown.stopExecutorOnce
   pure outcome
 
@@ -600,6 +695,8 @@ def runMode (options : Options) : IO UInt32 := do
     match options.mode with
     | .h1Serve => runH1Serve options context shutdown watchStdin
     | .h1Shared => runH1Shared options response shutdown watchStdin
+    | .h1SharedGroup =>
+        runH1SharedGroup (options.workersOrDefault 1) options context shutdown watchStdin
     | .h1Dispatched1 => runH1Dispatched 1 options context shutdown watchStdin
     | .h1DispatchedN =>
         runH1Dispatched (options.workersOrDefault defaultDispatchedWorkers) options context

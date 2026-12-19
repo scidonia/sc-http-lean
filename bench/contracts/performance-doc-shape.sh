@@ -42,7 +42,10 @@
 # verification commands and row outcomes, limits, and cadence facts,
 # preserving the earlier H1 adoption and historical client facade sections,
 # the H1 verification fixture reproduction commands, and the added
-# whole-document guards.
+# whole-document guards. It also carries the focused carrier-group scaling
+# harness section with its construction, route mapping, metadata, dry-run, and
+# command facts, asserts that section records no reference-instance baseline
+# rows, and carries the section's no-baseline-row and whole-document guards.
 # Run from the repository root.
 set -u
 
@@ -77,6 +80,9 @@ guard_v021_h2_row() {
   local section
   section="$(sed -n '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/,/^## Paired workstation run:/{/^## Paired workstation run:/d;p}' "$1")"
   printf '%s\n' "$section" | grep -qE '^\| `h2-serve-4` \|'
+}
+guard_harness_baseline_row() {
+  grep -qE '^\| `h[12]-shared-[1248]` \| [0-9]+\.[0-9]+' "$1"
 }
 guard_end_forbidden_vocab() {
   grep -qE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b' "$1"
@@ -132,6 +138,13 @@ check_absence_control cross-run-two-column-row guard_historical_cross_run_row "$
 
 awk '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/ {print; print "| `h2-serve-4` | 1 | 2 |"; next} {print}' "$control_clean" >"$control_tmp/dirty-v021-row.md"
 check_absence_control v021-section-h2-row guard_v021_h2_row "$control_tmp/dirty-v021-row.md" "$control_clean"
+
+printf '# Performance\n\n## Focused carrier-group scaling harness\n\nNo reference-instance baseline rows are recorded for this harness yet.\n' >"$control_tmp/clean-harness.md"
+{
+  cat "$control_tmp/clean-harness.md"
+  printf '\n| `h1-shared-4` | 1234.56 (1200.00–1300.00) |\n'
+} >"$control_tmp/dirty-harness-row.md"
+check_absence_control harness-baseline-row guard_harness_baseline_row "$control_tmp/dirty-harness-row.md" "$control_tmp/clean-harness.md"
 
 cp -- "$control_clean" "$control_tmp/dirty-local-path.md"
 printf '\n/home/maren/example\n' >>"$control_tmp/dirty-local-path.md"
@@ -3014,6 +3027,187 @@ if [ "${h1_shape_count:-0}" -ne 1 ]; then
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS reproducing-final-h1: H1 verification fixture commands and contract named\n'
+fi
+
+# --- Focused carrier-group scaling harness ---
+harness_heading='## Focused carrier-group scaling harness'
+group_fail=0
+harness_heading_count="$(grep -cxF -- "$harness_heading" "$doc" || true)"
+if [ "${harness_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-harness: focused carrier-group scaling harness heading appears %s times, expected exactly 1\n' "${harness_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+harness_repro_count="$(grep -cxF -- '## Reproducing' "$doc" || true)"
+if [ "${harness_repro_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-harness: Reproducing heading appears %s times, expected exactly 1\n' "${harness_repro_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+harness_prior_heading='## Final workstation development-loop client facade benchmark and verification (LeanIn v0.26.0)'
+harness_prior_line="$(awk -v h="$harness_prior_heading" '$0 == h {print NR; exit}' "$doc")"
+harness_line="$(awk -v h="$harness_heading" '$0 == h {print NR; exit}' "$doc")"
+harness_repro_line="$(awk -v h='## Reproducing' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$harness_prior_line" ] || [ -z "$harness_line" ] || [ -z "$harness_repro_line" ]; then
+  printf 'FAIL headings-harness: required headings for line order missing (final client facade, focused harness, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$harness_prior_line" -lt "$harness_line" ] && [ "$harness_line" -lt "$harness_repro_line" ]; }; then
+  printf 'FAIL headings-harness: heading line order invalid (final client facade %s, focused harness %s, Reproducing %s)\n' "$harness_prior_line" "$harness_line" "$harness_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-harness: focused carrier-group scaling harness heading present once in required line order\n'
+fi
+
+harness_section="$(awk -v h="$harness_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+harness_flat="$(printf '%s\n' "$harness_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+group_fail=0
+if [ -z "$harness_section" ]; then
+  printf 'FAIL harness-facts: focused carrier-group scaling harness section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_harness_fact() {
+  if ! printf '%s' "$harness_flat" | grep -qF -- "$2"; then
+    printf 'FAIL harness-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_harness_match() {
+  if ! printf '%s' "$harness_flat" | grep -qE -- "$2"; then
+    printf 'FAIL harness-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_harness_line() {
+  if ! printf '%s\n' "$harness_section" | grep -Fqx -- "$1"; then
+    printf 'FAIL harness-facts: missing exact line %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_harness_fact harness-no-reference 'No reference-instance baseline rows are recorded for this harness yet'
+require_harness_fact harness-section-records "this section records only the driver's fixed construction, metadata, route naming, and commands"
+require_harness_fact harness-never-asserted 'Measured figures from this harness are never asserted.'
+require_harness_fact harness-axis-topology 'topology (`single` or `carrier-group`)'
+require_harness_fact harness-axis-placement 'placement (`pinned` or `queued`)'
+require_harness_fact harness-axis-handler 'handler contract (`streaming` or `buffered`)'
+require_harness_fact harness-axis-protocol 'protocol (`h1` or `h2`)'
+require_harness_match harness-no-fixed-nproc '[Nn]o fixed `nproc`'
+require_harness_fact harness-count-convention '`n` workers = `n` carriers = `n` acceptors'
+require_harness_fact harness-single-count 'one acceptor and one worker, with the acceptor on worker 0'
+require_harness_fact harness-h1-route '`HttpServerLeanin.serveSharedGroup` is the carrier-group/queued/buffered/h1 route'
+require_harness_fact harness-h1-shared-handler '`SharedHandler Context`'
+require_harness_fact harness-h1-on-body-failure '`onBodyFailure` contains per-connection failures'
+require_harness_fact harness-h1-all-n '`h1-shared-n` for every `n` including `1` drives this route'
+require_harness_fact harness-h1-p1 'one-worker = one-carrier = one-acceptor instance of `serveSharedGroup`'
+require_harness_fact harness-h1-never-serve-shared 'never uses `serveShared`'
+require_harness_fact harness-serve-shared '`HttpServerLeanin.serveShared` is the single/pinned/buffered/h1 route'
+require_harness_fact harness-existing-h1-shared 'The existing `bench-serving --mode h1-shared` mode drives `serveShared` and is preserved for the historical 20-arm serving matrix; it is not a scaling arm of this driver.'
+require_harness_fact harness-h2-route '`HttpServerLeanin.serveH2Inline` is the carrier-group/pinned/streaming/h2 route'
+require_harness_fact harness-h2-shared '`HttpServerLeanin.serveH2Shared` is the single/pinned/streaming/h2 caller-owned route'
+require_harness_fact harness-h2-shared-not-arm 'it is not a scaling arm'
+require_harness_fact harness-no-owner-pinned 'owner-pinned carrier-group buffered h1 shape is not an arm of this driver and is not provided by these routes'
+require_harness_fact harness-default-rounds '--rounds 5'
+require_harness_fact harness-default-warmup '--warmup-seconds 2'
+require_harness_fact harness-default-measure '--measure-seconds 10'
+require_harness_fact harness-default-clients '--clients 4'
+require_harness_fact harness-default-streams '--h2-streams 8'
+require_harness_fact harness-default-out '--out bench/results/shared-scaling'
+require_harness_fact harness-odd-even-order 'odd rounds (`1`, `3`, `5`) run the declared order and even rounds (`2`, `4`) run the exact reverse order, giving 40 measured runs'
+require_harness_fact harness-measured-runs '40 measured runs'
+require_harness_fact harness-fresh-process 'one fresh `bench-serving` process with FIFO-held stdin'
+require_harness_fact harness-port '`PORT` line'
+require_harness_fact harness-warmup-window 'discard warmup of 2 seconds followed by a fixed 10-second measured window (`-D 10 --warm-up-time=2`, with no `-n` request-count flag)'
+require_harness_fact harness-h2load-argv 'HTTP/1.1 arms run `--h1 -c 4`, and HTTP/2 arms run `-p h2c -m 8 -c 4`'
+require_harness_fact harness-warmup-discard 'Warmup requests are discarded from h2load'"'"'s measured `requests:` line, while the `finished in` duration includes the warmup window and is recorded separately as `h2load_finished_s` beside the driver-observed invocation wall time `wall_s`.'
+require_harness_fact harness-keyed-lines '`scaling-meta`, `scaling`, and `scaling-connection`'
+require_harness_fact harness-raw-files '`<arm>-r<round>.txt`'
+require_harness_fact harness-metadata-file '`metadata.txt`'
+require_harness_fact harness-field-topology '`topology`'
+require_harness_fact harness-field-placement '`placement`'
+require_harness_fact harness-field-handler-contract '`handler_contract`'
+require_harness_fact harness-field-protocol '`protocol`'
+require_harness_fact harness-field-workers '`workers`'
+require_harness_fact harness-field-acceptors '`acceptors`'
+require_harness_fact harness-field-url-port '`url_port`'
+require_harness_fact harness-field-completed '`completed`'
+require_harness_fact harness-field-req-s '`req_s`'
+require_harness_fact harness-field-p50 '`p50`'
+require_harness_fact harness-field-p99 '`p99`'
+require_harness_fact harness-zero-failures 'zero `failed`/`errored`/`timeout`'
+require_harness_fact harness-field-wall-s '`wall_s`'
+require_harness_fact harness-field-h2load-finished-s '`h2load_finished_s`'
+require_harness_fact harness-field-warmup-s '`warmup_s`'
+require_harness_fact harness-field-measure-s '`measure_s`'
+require_harness_fact harness-field-server-cpu-s '`server_cpu_s`'
+require_harness_fact harness-field-client-cpu-s '`client_cpu_s`'
+require_harness_fact harness-field-load-before '`load_before`'
+require_harness_fact harness-field-load-after '`load_after`'
+require_harness_fact harness-field-server-connections '`server_connections`'
+require_harness_fact harness-field-client-connections '`client_connections`'
+require_harness_fact harness-accepted-loop '`accepted_loop=<nat|none>`'
+require_harness_fact harness-accepted-loop-sorted 'sorted by accepted-loop key'
+require_harness_fact harness-accepted-loop-sum 'sum to the row'"'"'s `server_connections`'
+require_harness_fact harness-metadata-topology '`nproc`, `nproc_all` (`nproc --all`), `lscpu` summary fields, CPU online mask, process affinity `Cpus_allowed_list`, and `OMP_NUM_THREADS` and `LEAN_NUM_THREADS` (recorded as `unset` when absent)'
+require_harness_fact harness-metadata-raw '`metadata.txt` holds the raw sampled topology and thread-environment output'
+require_harness_match harness-never-asserted-figures '[Ff]igures and snapshot values are never asserted'
+require_harness_fact harness-command-driver 'nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh'
+require_harness_fact harness-command-override '--rounds 2 --warmup-seconds 2 --measure-seconds 1 --out bench/results/shared-scaling-dry'
+require_harness_fact harness-command-shape 'nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh'
+require_harness_fact harness-command-serving-modes 'nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh'
+require_harness_fact harness-command-h2-shape 'nix develop "path:$PWD" -c bash bench/contracts/h2-serving-shape.sh'
+require_harness_line 'h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'
+require_harness_line '| `h1-shared-n` (`n` in `{1,2,4,8}`) | `--mode h1-shared-group --workers n` | `HttpServerLeanin.serveSharedGroup` | `carrier-group` | `queued` | `buffered` | `h1` | `n` | `n` |'
+require_harness_line '| `h2-shared-n` (`n` in `{1,2,4,8}`) | `--mode h2-shared --workers n` | `HttpServerLeanin.serveH2Inline` | `carrier-group` | `pinned` | `streaming` | `h2` | `n` | `n` |'
+harness_section_tmp="$(mktemp)"
+printf '%s\n' "$harness_section" >"$harness_section_tmp"
+if guard_harness_baseline_row "$harness_section_tmp"; then
+  printf 'FAIL harness-no-baseline: baseline measured row present in focused carrier-group scaling harness section\n' >&2
+  fail=1
+  group_fail=1
+fi
+rm -f -- "$harness_section_tmp"
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS harness-facts: focused carrier-group scaling harness construction, route, metadata, dry-run, and command facts present with no baseline rows\n'
+fi
+
+group_fail=0
+harness_repro_driver_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh' || true)"
+if [ "${harness_repro_driver_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-harness: run-shared-scaling driver command in Reproducing appears %s times, expected at least 1\n' "${harness_repro_driver_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+harness_repro_override_count="$(printf '%s\n' "$repro_section" | grep -cF -- '--rounds 2 --warmup-seconds 2 --measure-seconds 1 --out bench/results/shared-scaling-dry' || true)"
+if [ "${harness_repro_override_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-harness: dry-run override command in Reproducing appears %s times, expected at least 1\n' "${harness_repro_override_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+harness_repro_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh' || true)"
+if [ "${harness_repro_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-harness: shared-scaling-shape command in Reproducing appears %s times, expected exactly 1\n' "${harness_repro_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s\n' "$repro_section" | grep -qF -- '- Focused scaling harness (fixed carrier-group arms'; then
+  printf 'FAIL reproducing-harness: focused scaling harness bullet missing from Reproducing\n' >&2
+  fail=1
+  group_fail=1
+fi
+harness_repro_matrix_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh' || true)"
+if [ "${harness_repro_matrix_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-harness: historical 20-arm matrix command in Reproducing appears %s times, expected at least 1\n' "${harness_repro_matrix_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-harness: focused scaling harness driver, override, and shape commands present in Reproducing beside the historical matrix command\n'
 fi
 
 group_fail=0

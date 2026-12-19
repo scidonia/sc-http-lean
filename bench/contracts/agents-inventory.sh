@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016
+# shellcheck disable=SC2329
 # Contract: AGENTS.md's check inventory lists the benchmark surface's advisory
 # checks without removing any existing entry.
 #
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the eleven benchmark contract commands (including the h1
-# decomposition shape command and the WebSocket shape command) appears
-# exactly once; both paired shape contract commands (paired-serving-shape.sh
+# Outcome: each of the twelve benchmark contract commands (including the h1
+# decomposition shape command, the WebSocket shape command, and the focused
+# scaling shape command) appears
+# exactly once; the focused scaling shape command appears exactly once in the
+# document and in the advisory block; both paired shape contract commands (paired-serving-shape.sh
 # and paired-dispatcher-shape.sh) appear exactly once in the document and in
 # the advisory block; the advisory (non-gating) statement and the
 # PERFORMANCE.md pointer are present; the advisory block carries the WebSocket
@@ -18,10 +21,14 @@
 # ws-serve coverage statement, and the two paired driver shape bullets; the
 # dispatch and outbound mailbox behavior
 # paragraphs, the outbound mailbox contract entry/command, the dispatch
-# mailbox-lanehandoff contract command and description, and the inventory's
+# mailbox-lanehandoff contract command and description, the focused scaling
+# driver advisory bullet (fixed carrier-group arms, route/axis/count mapping,
+# defaults, metadata, dry-run overrides, bounded shape-only assertions, and
+# preserved historical matrix), the serving-modes and H2 serving shape updates,
+# the `serveSharedGroup` route and package check entries, and the inventory's
 # existing anchors (the Checks heading, the Dependencies heading, and the last
 # pre-existing check command) are intact; and the document carries no process
-# or plan vocabulary, local paths, or escape artifacts.
+# or plan vocabulary, local paths, escape artifacts, or follow-on item names.
 # Run from the repository root; an optional first argument names an alternative
 # document.
 set -u
@@ -97,6 +104,9 @@ guard_scratch_path() {
 guard_escape_artifacts() {
   grep -qF -e '\u2014' -e '\u2192' "$1"
 }
+guard_follow_on_item_names() {
+  grep -qE '\bB[345]\b|#19[234]' "$1"
+}
 
 check_absence_control() {
   local name="$1" detector="$2" dirty="$3" clean="$4" ok=1
@@ -171,6 +181,14 @@ cp -- "$control_clean" "$control_tmp/dirty-escape-u2192.md"
 printf '%s\n' '\u2192' >>"$control_tmp/dirty-escape-u2192.md"
 check_absence_control escape-artifact-u2192 guard_escape_artifacts "$control_tmp/dirty-escape-u2192.md" "$control_clean"
 
+cp -- "$control_clean" "$control_tmp/dirty-follow-on-item.md"
+printf '\nB3\n' >>"$control_tmp/dirty-follow-on-item.md"
+check_absence_control follow-on-item-name guard_follow_on_item_names "$control_tmp/dirty-follow-on-item.md" "$control_clean"
+
+cp -- "$control_clean" "$control_tmp/dirty-follow-on-issue.md"
+printf '\n#193\n' >>"$control_tmp/dirty-follow-on-issue.md"
+check_absence_control follow-on-issue-ref guard_follow_on_item_names "$control_tmp/dirty-follow-on-issue.md" "$control_clean"
+
 if [ "$control_fail" -ne 0 ]; then
   printf 'FAIL self-control: absence detector control failed\n' >&2
   exit 1
@@ -189,7 +207,8 @@ for cmd in \
   bench/contracts/performance-doc-shape.sh \
   bench/contracts/paired-h2-serve-4-shape.sh \
   bench/contracts/h1-decomp-shape.sh \
-  bench/contracts/websocket-shape.sh; do
+  bench/contracts/websocket-shape.sh \
+  bench/contracts/shared-scaling-shape.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times, expected exactly 1\n' "$cmd" "$n" >&2
@@ -215,8 +234,20 @@ if [ "${ws_block_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: websocket-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${ws_block_command_count:-0}" >&2
   fail=1
 fi
+# shellcheck disable=SC2016
+shared_scaling_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh' || true)"
+if [ "${shared_scaling_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: shared-scaling-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${shared_scaling_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+shared_scaling_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh' "$doc" || true)"
+if [ "${shared_scaling_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: shared-scaling-shape contract command appears %d times in the document, expected exactly 1\n' "${shared_scaling_doc_command_count:-0}" >&2
+  fail=1
+fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all eleven bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all twelve bench contract commands listed exactly once\n'
 fi
 
 require_block_fact() {
@@ -642,6 +673,82 @@ if [ "$group_fail" -eq 0 ]; then
   printf 'PASS dispatch-contract: dispatch mailbox-lanehandoff contract entry and command present\n'
 fi
 
+# --- Focused scaling driver advisory bullet and package route/check facts ---
+group_fail=0
+require_scaling_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL scaling-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_scaling_block_fact scaling-bullet '- Focused scaling driver shape: asserts `bench/scripts/run-shared-scaling.sh`'
+require_scaling_block_fact scaling-arms '`h1-shared-1`, `h1-shared-2`, `h1-shared-4`, `h1-shared-8`, `h2-shared-1`, `h2-shared-2`, `h2-shared-4`, `h2-shared-8`'
+require_scaling_block_fact scaling-odd-even 'odd rounds declared order, even rounds exact reverse'
+require_scaling_block_fact scaling-h1-map '`bench-serving --mode h1-shared-group --workers n` to `serveSharedGroup` (carrier-group/queued/buffered/h1)'
+require_scaling_block_fact scaling-h2-map '`bench-serving --mode h2-shared --workers n` to `serveH2Inline` (carrier-group/pinned/streaming/h2)'
+require_scaling_block_fact scaling-count 'count convention `n` workers = `n` carriers = `n` acceptors with `workers` and `acceptors` fields'
+require_scaling_block_fact scaling-defaults 'defaults to 5 rounds, 2 s discard warmup and 10 s measured window in h2load duration mode'
+require_scaling_block_fact scaling-metadata 'runtime `nproc`/`nproc --all`/`lscpu`/online CPU mask/affinity/thread env, server/client CPU, load before and after, connection count and accepted-loop distribution rows, raw per-arm/round files and `metadata.txt`'
+require_scaling_block_fact scaling-dryrun 'bounded short-window dry-run with the documented overrides'
+require_scaling_block_fact scaling-shape-only 'while asserting output shape and bindings only and never measured values'
+require_scaling_block_fact scaling-historical '`h1-shared`/`serveShared` is preserved for the historical 20-arm matrix'
+require_scaling_block_fact scaling-h2shared-not-arm '`serveH2Shared` is not a scaling arm'
+require_scaling_block_fact scaling-historical-matrix 'historical matrix driver, contract, and recorded rows remain unchanged'
+require_scaling_block_fact serving-modes-h1-shared-group 'also drives the `h1-shared-group` and `h1-shared-group --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for mode `h1-shared-group`'
+require_scaling_block_fact h2-shape-token 'with the usage/help line listing `h2-shared` and the `h1-shared-group` token'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS scaling-advisory: focused scaling driver bullet and updated serving/h2 shape facts present\n'
+fi
+
+group_fail=0
+require_package_route_fact() {
+  if ! printf '%s' "$doc_flat" | grep -qF -- "$2"; then
+    printf 'FAIL package-route: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_package_route_fact serve-shared-group-bullet '`serveSharedGroup` serves buffered HTTP/1 on LeanIn'"'"'s carrier-group route with queued connection placement'
+require_package_route_fact serve-shared-group-topology 'Topology is `carrier-group` with `p` workers = `p` carriers = `p` acceptors'
+require_package_route_fact serve-shared-group-placement 'placement is `queued`'
+require_package_route_fact serve-shared-group-handler 'handler contract is `buffered`'
+require_package_route_fact serve-shared-group-protocol 'protocol is `h1`'
+require_package_route_fact serve-shared-group-alias '`SharedHandler Context`'
+require_package_route_fact serve-shared-group-onbodyfailure 'required `onBodyFailure` callback'
+require_package_route_fact serve-shared-group-onaccepted 'optional `onAccepted?` observer'
+require_package_route_fact serve-shared-group-p1 '`p = 1` is one worker = one carrier = one acceptor'
+require_package_route_fact serve-shared-preserved 'Existing `serveShared` remains single/pinned/buffered/h1'
+require_package_route_fact serve-shared-group-contract '`HttpServerLeanin.serveSharedGroup` route over check-owned loopback'
+require_package_route_fact serve-shared-group-p1-instance '`p = 1` one-worker = one-carrier = one-acceptor instance'
+require_package_route_fact serve-shared-group-pass-rows '164 PASS across rows R1–R6'
+package_check_block="$(awk '
+  /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
+  inblock && /^[[:space:]]*```[[:space:]]*$/ {
+    if (index(buf, "http-server-leanin-h1-shared-group-contract") > 0) print buf
+    inblock=0; buf=""; next
+  }
+  inblock {buf=buf $0 "\n"}
+' "$doc")"
+if [ -z "$package_check_block" ]; then
+  printf 'FAIL package-check: block containing h1-shared-group contract missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  for line in \
+    'lake build http-server-leanin-h1-shared-group-contract &&' \
+    'lake exe http-server-leanin-h1-shared-group-contract &&'; do
+    if ! printf '%s\n' "$package_check_block" | grep -qF -- "$line"; then
+      printf 'FAIL package-check: missing line %s\n' "$line" >&2
+      fail=1
+      group_fail=1
+    fi
+  done
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS package-route: serveSharedGroup route description and package check entries present\n'
+fi
+
 # --- Whole-document guards ---
 group_fail=0
 if guard_forbidden_vocab "$doc"; then
@@ -666,6 +773,11 @@ if guard_scratch_path "$doc"; then
 fi
 if guard_escape_artifacts "$doc"; then
   printf 'FAIL guards-lh: escape artifact in document\n' >&2
+  fail=1
+  group_fail=1
+fi
+if guard_follow_on_item_names "$doc"; then
+  printf 'FAIL guards-lh: follow-on item name present\n' >&2
   fail=1
   group_fail=1
 fi
