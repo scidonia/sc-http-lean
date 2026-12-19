@@ -36,7 +36,12 @@
 # READY/GO/DONE, ordered cinv-event rows, callgrind_control on/off wrapper
 # ordering, raw profile/driver artifacts, cinv-meta before cinv-cg and
 # summarizer invariants; compare passthrough preserves the focused harness
-# help/error behavior; all runs clean up generated driver directories,
+# help/error behavior; interpreted drivers run from a unique per-run
+# `.lake/build/client-investigation/run.<tmp>/Driver.lean` directory that
+# cleanup removes while preserving pre-existing sentinel parent directories on
+# --help, refusals and bounded timing runs; a native std timing row refreshes a
+# stale cached sc_tls dependency to the manifest-pinned revision and restores
+# the original cache; all runs clean up generated driver directories,
 # temporary directories and processes. Measured performance values are never
 # asserted. Run from the repository root inside the dev shell:
 #   nix develop "path:$PWD" -c bash bench/contracts/client-investigation-shape.sh
@@ -47,7 +52,36 @@ tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/client-investigation-shape.XXXXXX")" || {
   printf 'FAIL setup: could not create a temporary directory\n' >&2
   exit 1
 }
+sentinel_parents=(packages/transport-leanin/.lake/build/client-investigation
+  packages/transport-std/.lake/build/client-investigation)
+sentinels_active=0
+native_cache_dst=""
+native_cache_backup=""
+native_cache_test_active=0
+cleanup_sentinels() {
+  local d
+  if [ "$sentinels_active" -ne 1 ]; then
+    return 0
+  fi
+  for d in "${sentinel_parents[@]}"; do
+    rm -f -- "$d/keep.marker" 2>/dev/null || true
+    rmdir -- "$d" 2>/dev/null || true
+  done
+  sentinels_active=0
+}
+restore_native_cache() {
+  if [ "$native_cache_test_active" -eq 1 ] && [ -n "$native_cache_backup" ] &&
+    [ -e "$native_cache_backup" ]; then
+    rm -rf -- "$native_cache_dst" 2>/dev/null || true
+    mv -- "$native_cache_backup" "$native_cache_dst" 2>/dev/null || true
+  fi
+  native_cache_test_active=0
+  native_cache_backup=""
+  native_cache_dst=""
+}
 cleanup_tmp() {
+  restore_native_cache
+  cleanup_sentinels
   rm -rf "$tmp_dir" 2>/dev/null || true
 }
 trap cleanup_tmp EXIT
@@ -262,6 +296,58 @@ check_cleanup() {
   fi
   check_leftover_procs "$label" || ok=0
   return $((1 - ok))
+}
+
+rev_parse_head() {
+  local dir="$1"
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY \
+    -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR \
+    git -C "$dir" rev-parse HEAD 2>/dev/null || true
+}
+
+check_sentinels_present() {
+  local label="$1" d ok=1
+  for d in "${sentinel_parents[@]}"; do
+    if [ ! -f "$d/keep.marker" ]; then
+      log_fail "$label cleanup-ownership: sentinel missing: $d/keep.marker"
+      ok=0
+    fi
+  done
+  return $((1 - ok))
+}
+
+check_no_run_dirs() {
+  local label="$1" d entry
+  for d in "${sentinel_parents[@]}"; do
+    for entry in "$d"/run.*; do
+      [ -e "$entry" ] || continue
+      log_fail "$label cleanup-ownership: per-run driver directory remains: $entry"
+      return 1
+    done
+  done
+  return 0
+}
+
+create_sentinels() {
+  local d
+  for d in "${sentinel_parents[@]}"; do
+    if [ -e "$d" ]; then
+      log_fail "sentinel setup: generated driver directory pre-exists: $d"
+      return 1
+    fi
+  done
+  sentinels_active=1
+  for d in "${sentinel_parents[@]}"; do
+    mkdir -p "$d" || {
+      log_fail "sentinel setup: could not create driver directory: $d"
+      return 1
+    }
+    : >"$d/keep.marker" || {
+      log_fail "sentinel setup: could not write sentinel marker: $d/keep.marker"
+      return 1
+    }
+  done
+  return 0
 }
 
 arm_workers() {
@@ -2153,13 +2239,19 @@ validate_profile_flow() {
     fi
     if [ "$execution" = native ]; then
       if ! printf '%s\n' "$vg_line" | grep -Fq -- 'cinv_driver' ||
-        printf '%s\n' "$vg_line" | grep -Fq -- '.lake/build/client-investigation/Driver.lean'; then
+        printf '%s\n' "$vg_line" | grep -Fq -- '.lake/build/client-investigation/' ||
+        printf '%s\n' "$vg_line" | grep -Fq -- 'Driver.lean'; then
         log_fail "$label: native profile did not run the native driver directly under valgrind"
         ok=0
       fi
     else
-      if ! printf '%s\n' "$vg_line" | grep -Fq -- '.lake/build/client-investigation/Driver.lean'; then
-        log_fail "$label: interpreted profile did not run the Lean driver via lake env"
+      local run_path_count
+      run_path_count="$(printf '%s\n' "$vg_line" |
+        grep -oE '\.lake/build/client-investigation/run\.[A-Za-z0-9]+/Driver\.lean' |
+        wc -l | tr -d ' ')"
+      if [ "$run_path_count" -ne 1 ] ||
+        printf '%s\n' "$vg_line" | grep -Fq -- '.lake/build/client-investigation/Driver.lean'; then
+        log_fail "$label: interpreted profile did not run the Lean driver from a unique per-run directory via lake env"
         ok=0
       fi
     fi
@@ -2270,6 +2362,149 @@ else
   phase_clean "$np_before" "profile-native: gated READY/GO/DONE native flow and summarizer shape"
 fi
 phase_clean "$phase5_before" "phase-5: bounded gated profile flows"
+
+# ---------------------------------------------------------------------------
+# Phase 6: cleanup ownership with pre-existing client-investigation sentinels.
+# ---------------------------------------------------------------------------
+phase6_before=$fail
+if create_sentinels; then
+  printf 'PASS sentinel-setup: pre-existing keep.marker sentinels created in both driver parents\n'
+fi
+if [ "$sentinels_active" -eq 1 ]; then
+  sentinel_ok=1
+  run_cinv sentinel-help 20 "$gate_path" "" --help
+  if [ "$LAST_RC" -ne 0 ] ||
+    ! grep -Fq -- 'usage: bash bench/scripts/run-client-investigation.sh' "$LAST_STDOUT"; then
+    log_fail "sentinel-help: exited $LAST_RC without usage"
+    sentinel_ok=0
+  fi
+  check_sentinels_present sentinel-help || sentinel_ok=0
+  check_no_run_dirs sentinel-help || sentinel_ok=0
+  if [ "$sentinel_ok" -eq 1 ]; then
+    printf 'PASS sentinel-help: --help leaves pre-existing sentinel driver directories untouched\n'
+  fi
+
+  sentinel_ok=1
+  sentinel_refuse_out="$tmp_dir/refuse-out-sentinel-duplex-n4"
+  rm -rf "$sentinel_refuse_out"
+  run_cinv sentinel-refuse-duplex-n4 20 "$gate_path" "" profile \
+    --arm lean-client-n4 --protocol h2 --workload duplex --out "$sentinel_refuse_out"
+  if [ "$LAST_RC" -ne 1 ] || ! grep -Fq -- '#211' "$LAST_STDERR" ||
+    [ -e "$sentinel_refuse_out" ]; then
+    log_fail "sentinel-refuse-duplex-n4: expected validation refusal exit 1 with #211 and no out dir (rc=$LAST_RC)"
+    sentinel_ok=0
+  fi
+  check_sentinels_present sentinel-refuse-duplex-n4 || sentinel_ok=0
+  check_no_run_dirs sentinel-refuse-duplex-n4 || sentinel_ok=0
+  if [ "$sentinel_ok" -eq 1 ]; then
+    printf 'PASS sentinel-refusal: validation refusal leaves pre-existing sentinel driver directories untouched\n'
+  fi
+
+  sentinel_ok=1
+  sentinel_timing_out="$tmp_dir/out-timing-sentinel"
+  sentinel_run_tmp="$(make_run_tmp timing-sentinel)"
+  out_dir="$sentinel_timing_out"
+  rm -rf "$out_dir"
+  run_cinv timing-sentinel 300 "" "$sentinel_run_tmp" timing "${interpreted_build_flags[@]}" \
+    --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+    --arm lean-standalone --protocol h1 --workload bodyless "${PIN_OPTS[@]}"
+  verify_timing_run "timing-sentinel" "$LAST_RC" "$LAST_STDOUT" "$LAST_STDERR" "$out_dir" \
+    interpreted lean-standalone h1 bodyless 0.1 0.2 1 no bodyless_h1 || true
+  if [ "$LAST_RC" -ne 0 ]; then sentinel_ok=0; fi
+  check_sentinels_present timing-sentinel || sentinel_ok=0
+  check_no_run_dirs timing-sentinel || sentinel_ok=0
+  check_run_tmp_empty timing-sentinel "$sentinel_run_tmp" || sentinel_ok=0
+  if [ "$sentinel_ok" -eq 1 ]; then
+    printf 'PASS sentinel-timing: bounded timing run removes its own per-run driver directory and leaves pre-existing sentinels intact\n'
+  fi
+
+  cleanup_sentinels
+  sentinel_ok=1
+  for d in "${sentinel_parents[@]}"; do
+    if [ -e "$d" ]; then
+      log_fail "sentinel-cleanup: driver directory remains after sentinel removal: $d"
+      sentinel_ok=0
+    fi
+  done
+  if [ "$sentinel_ok" -eq 1 ]; then
+    printf 'PASS sentinel-cleanup: contract removed sentinel markers and empty parent directories\n'
+  fi
+fi
+phase_clean "$phase6_before" "phase-6: cleanup ownership with pre-existing sentinel driver directories"
+
+# ---------------------------------------------------------------------------
+# Phase 7: native dependency cache pin validation and refresh.
+# ---------------------------------------------------------------------------
+phase7_before=$fail
+std_native_root="bench/results/client-investigation/native-build/std"
+std_native_bin="$std_native_root/.lake/build/bin/cinv_driver"
+std_sc_tls_cache="$std_native_root/.lake/packages/sc_tls"
+std_sc_tls_src="packages/transport-std/.lake/packages/sc_tls"
+expected_sc_tls_rev="766d720d0cc55416b634772b192f807265c2e6c2"
+if [ -x "$std_native_bin" ] && [ -d "$std_sc_tls_cache" ] && [ -d "$std_sc_tls_src" ]; then
+  cache_ok=1
+  src_head="$(rev_parse_head "$std_sc_tls_src")"
+  cache_head="$(rev_parse_head "$std_sc_tls_cache")"
+  if [ "$src_head" != "$expected_sc_tls_rev" ]; then
+    log_fail "cache-pin: materialized $std_sc_tls_src HEAD '$src_head' expected $expected_sc_tls_rev"
+    cache_ok=0
+  fi
+  if [ "$cache_head" != "$expected_sc_tls_rev" ]; then
+    log_fail "cache-pin: cached $std_sc_tls_cache HEAD '$cache_head' expected $expected_sc_tls_rev"
+    cache_ok=0
+  fi
+  cache_backup="$std_sc_tls_cache.contract-backup.$$"
+  if [ -e "$cache_backup" ]; then
+    log_fail "cache-pin: backup path already exists: $cache_backup"
+    cache_ok=0
+  fi
+  if [ "$cache_ok" -eq 1 ]; then
+    native_cache_dst="$std_sc_tls_cache"
+    native_cache_backup="$cache_backup"
+    native_cache_test_active=1
+    if ! mv -- "$std_sc_tls_cache" "$cache_backup"; then
+      log_fail "cache-pin: could not move cached sc_tls dependency aside"
+      cache_ok=0
+    elif ! { mkdir -p "$std_sc_tls_cache" &&
+      printf 'stale-cache-marker\n' >"$std_sc_tls_cache/stale.marker"; }; then
+      log_fail "cache-pin: could not create stale cached dependency directory"
+      cache_ok=0
+    else
+      cache_out="$tmp_dir/out-timing-native-cache-pin"
+      cache_tmp="$(make_run_tmp timing-native-cache-pin)"
+      out_dir="$cache_out"
+      rm -rf "$out_dir"
+      run_cinv timing-native-cache-pin 300 "" "$cache_tmp" timing --native --no-build \
+        --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+        --arm std-standalone --protocol h1 --workload bodyless "${PIN_OPTS[@]}"
+      verify_timing_run "timing-native-cache-pin" "$LAST_RC" "$LAST_STDOUT" "$LAST_STDERR" \
+        "$out_dir" native std-standalone h1 bodyless 0.1 0.2 1 no std_h1 || true
+      if [ "$LAST_RC" -ne 0 ]; then cache_ok=0; fi
+      check_run_tmp_empty "timing-native-cache-pin" "$cache_tmp" || cache_ok=0
+      refreshed_head="$(rev_parse_head "$std_sc_tls_cache")"
+      if [ "$refreshed_head" != "$expected_sc_tls_rev" ]; then
+        log_fail "cache-pin: refreshed cached sc_tls HEAD '$refreshed_head' expected $expected_sc_tls_rev"
+        cache_ok=0
+      fi
+      if [ -e "$std_sc_tls_cache/stale.marker" ]; then
+        log_fail "cache-pin: stale cached dependency marker survived refresh"
+        cache_ok=0
+      fi
+    fi
+    restore_native_cache
+    if [ ! -d "$std_sc_tls_cache" ] ||
+      [ "$(rev_parse_head "$std_sc_tls_cache")" != "$expected_sc_tls_rev" ]; then
+      log_fail "cache-pin: original cached sc_tls dependency was not restored"
+      cache_ok=0
+    fi
+    if [ "$cache_ok" -eq 1 ]; then
+      printf 'PASS cache-pin: stale sc_tls cache refreshed from manifest-pinned source by a native --no-build timing row and restored\n'
+    fi
+  fi
+else
+  printf 'PASS cache-pin: native std cache absent on this host; stale-cache refresh check gated\n'
+fi
+phase_clean "$phase7_before" "phase-7: native dependency cache pin validation and refresh"
 
 # Final cleanup check.
 check_cleanup "final" "" || true

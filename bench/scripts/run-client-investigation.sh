@@ -4,7 +4,8 @@
 #
 # Actor: a caller running this script from the repository root through the dev shell. It builds
 # `anchor-hyper`, `TransportLeanin` and `TransportStd` once (unless --no-build), copies the
-# investigation driver templates into the package build directories, starts one fresh
+# investigation driver template into a unique per-run directory under the needed package build
+# directory, starts one fresh
 # `anchor-hyper` server peer per run on loopback with FIFO-held stdin, and drives one client
 # invocation per run with FIFO-held stdin.
 #
@@ -113,6 +114,10 @@ rounds=1
 help_requested=0
 
 work_dir=""
+driver_run_dir=""
+driver_parent=""
+driver_parent_created=0
+driver_rel_path=""
 server_pid=""
 client_pid=""
 instrument_pid=""
@@ -320,12 +325,19 @@ cleanup() {
     wait "$server_pid" 2>/dev/null
     server_pid=""
   fi
+  if [ -n "$driver_run_dir" ]; then
+    rm -rf "$driver_run_dir"
+    driver_run_dir=""
+  fi
+  if [ "$driver_parent_created" -eq 1 ] && [ -n "$driver_parent" ]; then
+    rmdir "$driver_parent" 2>/dev/null || true
+    driver_parent=""
+    driver_parent_created=0
+  fi
   if [ -n "$work_dir" ]; then
     rm -rf "$work_dir"
     work_dir=""
   fi
-  rm -rf packages/transport-leanin/.lake/build/client-investigation \
-    packages/transport-std/.lake/build/client-investigation
 }
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
@@ -670,15 +682,26 @@ if [ "$no_build" -eq 0 ]; then
 fi
 [ -x "$anchor_bin" ] || fail "anchor-hyper binary missing at $anchor_bin"
 
-mkdir -p packages/transport-leanin/.lake/build/client-investigation \
-  packages/transport-std/.lake/build/client-investigation ||
-  fail "failed to create driver build directories"
-cp bench/scripts/client-investigation-leanin-driver.lean \
-  packages/transport-leanin/.lake/build/client-investigation/Driver.lean ||
-  fail "failed to copy Leanin investigation driver template"
-cp bench/scripts/client-investigation-std-driver.lean \
-  packages/transport-std/.lake/build/client-investigation/Driver.lean ||
-  fail "failed to copy TransportStd investigation driver template"
+# Copy the driver template into a unique per-run directory under the needed package's build
+# tree so concurrent invocations never share or remove each other's driver files. Only this
+# invocation's run directory (and the parent if this invocation created it and it is empty) is
+# removed by cleanup.
+driver_pkg_dir="packages/transport-leanin"
+driver_template="bench/scripts/client-investigation-leanin-driver.lean"
+if [ "$arm" = "std-standalone" ]; then
+  driver_pkg_dir="packages/transport-std"
+  driver_template="bench/scripts/client-investigation-std-driver.lean"
+fi
+driver_parent="$driver_pkg_dir/.lake/build/client-investigation"
+if [ ! -d "$driver_parent" ]; then
+  mkdir -p "$driver_parent" || fail "failed to create driver build directory $driver_parent"
+  driver_parent_created=1
+fi
+driver_run_dir="$(mktemp -d "$driver_parent/run.XXXXXX")" ||
+  fail "failed to create a per-run driver directory under $driver_parent"
+cp "$driver_template" "$driver_run_dir/Driver.lean" ||
+  fail "failed to copy $driver_template into $driver_run_dir"
+driver_rel_path=".lake/build/client-investigation/$(basename "$driver_run_dir")/Driver.lean"
 
 mkdir -p "$out_dir" || fail "failed to create --out directory: $out_dir"
 out_dir_abs="$(cd "$out_dir" && pwd)"
@@ -1161,6 +1184,44 @@ write_if_changed() {
   rm -f "$tmp"
 }
 
+git_head_rev() {
+  local dir="$1"
+  env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY \
+    -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR \
+    git -C "$dir" rev-parse HEAD 2>/dev/null || true
+}
+
+ensure_cached_dep() {
+  local label="$1" src="$2" dst="$3" want_rev="$4"
+  [ -d "$src" ] ||
+    fail "missing materialized dependency $label at $src for native build (expected manifest rev $want_rev)"
+  local src_head
+  src_head="$(git_head_rev "$src")"
+  [[ $src_head =~ ^[0-9a-f]{40}$ ]] ||
+    fail "materialized dependency $label at $src has no readable git HEAD (expected manifest rev $want_rev)"
+  if [ "$src_head" != "$want_rev" ]; then
+    fail "materialized dependency $label at $src HEAD $src_head does not match manifest rev $want_rev"
+  fi
+  if [ -d "$dst" ]; then
+    local cached_head
+    cached_head="$(git_head_rev "$dst")"
+    if [ "$cached_head" != "$want_rev" ]; then
+      rm -rf "$dst" ||
+        fail "could not remove stale cached dependency $label at $dst (cached HEAD ${cached_head:-unreadable}, expected $want_rev)"
+    fi
+  fi
+  if [ ! -d "$dst" ]; then
+    mkdir -p "$(dirname "$dst")" || fail "could not create native scratch packages directory"
+    cp -a "$src" "$dst" ||
+      fail "could not copy materialized dependency $label from $src into native scratch package"
+  fi
+  local final_head
+  final_head="$(git_head_rev "$dst")"
+  if [ "$final_head" != "$want_rev" ]; then
+    fail "cached dependency $label at $dst HEAD ${final_head:-unreadable} does not match manifest rev $want_rev after refresh"
+  fi
+}
+
 prepare_native_driver() {
   local pkg="$1"
   native_dir="$native_build_root/$pkg"
@@ -1191,37 +1252,27 @@ prepare_native_driver() {
     adapter_name="transport-leanin"
     adapter_pkg="«transport-leanin»"
     pkg_manifest="packages/transport-leanin/lake-manifest.json"
-    for dep in leanin sc_tls; do
-      [ -d "packages/transport-leanin/.lake/packages/$dep" ] ||
-        fail "missing materialized dependency packages/transport-leanin/.lake/packages/$dep for native build"
-      if [ ! -d "$native_dir/.lake/packages/$dep" ]; then
-        mkdir -p "$native_dir/.lake/packages" || fail "could not create native scratch packages directory"
-        cp -a "packages/transport-leanin/.lake/packages/$dep" "$native_dir/.lake/packages/" ||
-          fail "could not copy materialized dependency $dep into native scratch package"
-      fi
-    done
     sc_tls_rev="$(manifest_field "$pkg_manifest" sc_tls rev)"
     sc_tls_irev="$(manifest_field "$pkg_manifest" sc_tls inputRev)"
     leanin_rev="$(manifest_field "$pkg_manifest" leanin rev)"
     leanin_irev="$(manifest_field "$pkg_manifest" leanin inputRev)"
     [ -n "$sc_tls_rev" ] && [ -n "$sc_tls_irev" ] && [ -n "$leanin_rev" ] && [ -n "$leanin_irev" ] ||
       fail "could not read leanin/sc_tls pin revisions from $pkg_manifest"
+    ensure_cached_dep leanin "packages/transport-leanin/.lake/packages/leanin" \
+      "$native_dir/.lake/packages/leanin" "$leanin_rev"
+    ensure_cached_dep sc_tls "packages/transport-leanin/.lake/packages/sc_tls" \
+      "$native_dir/.lake/packages/sc_tls" "$sc_tls_rev"
   else
     adapter_path="../../../../../packages/transport-std"
     adapter_name="transport-std"
     adapter_pkg="«transport-std»"
     pkg_manifest="packages/transport-std/lake-manifest.json"
-    [ -d "packages/transport-std/.lake/packages/sc_tls" ] ||
-      fail "missing materialized dependency packages/transport-std/.lake/packages/sc_tls for native build"
-    if [ ! -d "$native_dir/.lake/packages/sc_tls" ]; then
-      mkdir -p "$native_dir/.lake/packages" || fail "could not create native scratch packages directory"
-      cp -a "packages/transport-std/.lake/packages/sc_tls" "$native_dir/.lake/packages/" ||
-        fail "could not copy materialized dependency sc_tls into native scratch package"
-    fi
     sc_tls_rev="$(manifest_field "$pkg_manifest" sc_tls rev)"
     sc_tls_irev="$(manifest_field "$pkg_manifest" sc_tls inputRev)"
     [ -n "$sc_tls_rev" ] && [ -n "$sc_tls_irev" ] ||
       fail "could not read sc_tls pin revision from $pkg_manifest"
+    ensure_cached_dep sc_tls "packages/transport-std/.lake/packages/sc_tls" \
+      "$native_dir/.lake/packages/sc_tls" "$sc_tls_rev"
   fi
 
   if [ "$pkg" = "leanin" ]; then
@@ -1390,11 +1441,11 @@ run_profile() {
       cd "$pkg" || exit 1
       if [ -n "$client_cpus" ]; then
         exec lake env taskset -c "$client_cpus" "${valgrind_cmd[@]}" \
-          lean "${dynlib_args[@]}" --run .lake/build/client-investigation/Driver.lean \
+          lean "${dynlib_args[@]}" --run "$driver_rel_path" \
           "${driver_args[@]}"
       else
         exec lake env "${valgrind_cmd[@]}" \
-          lean "${dynlib_args[@]}" --run .lake/build/client-investigation/Driver.lean \
+          lean "${dynlib_args[@]}" --run "$driver_rel_path" \
           "${driver_args[@]}"
       fi
     ) <"$client_fifo" >"$driver_out" 2>"$driver_err" &
@@ -1606,7 +1657,7 @@ run_timing() {
       (
         cd "$pkg" || exit 1
         exec timeout --kill-after=5s "${client_timeout}s" "${driver_cmd[@]}" \
-          lake env lean "${dynlib_args[@]}" --run .lake/build/client-investigation/Driver.lean \
+          lake env lean "${dynlib_args[@]}" --run "$driver_rel_path" \
           "${driver_args[@]}"
       ) <"$client_fifo" >"$driver_out" 2>"$driver_err" &
     fi
