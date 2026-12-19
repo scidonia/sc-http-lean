@@ -7,11 +7,12 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the fourteen benchmark contract commands (including the h1
+# Outcome: each of the seventeen benchmark contract commands (including the h1
 # decomposition shape command, the WebSocket shape command, the focused
 # scaling shape command, the paired HTTP/2 serving shape command, the gated
-# HTTP/2 callgrind shape command, the anchor workload contract, and the focused
-# client performance harness shape command) appears
+# HTTP/2 callgrind shape command, the anchor workload contract, the focused
+# client performance harness shape command, and the client facade performance
+# investigation shape command) appears
 # exactly once; the focused scaling shape command appears exactly once in the
 # document and in the advisory block; the paired HTTP/2 serving and gated
 # HTTP/2 callgrind shape commands appear exactly once in the document and in
@@ -34,7 +35,13 @@
 # CPU/load/pinning, subsets/help/dry-run/cleanup/controls, the pending
 # reference baseline and production 1024-frame/96 KiB prefix finding, the
 # historical client-facade smoke preservation, the dry-run and shape contract
-# commands, and the docs pointer); the
+# commands, and the docs pointer); the client facade performance investigation
+# advisory bullet (script path, profile/timing/compare modes, the two owned
+# driver templates, the callgrind summarizer, fixed-order cinv row families,
+# interpreted lake env lean --run versus native compiled --native execution
+# with execution=interpreted|native metadata, shape-only output with measured
+# values never asserted, the report section pointer, the advisory non-gating
+# statement, and the shape contract command); the
 # dispatch and outbound mailbox behavior
 # paragraphs, the outbound mailbox contract entry/command, the dispatch
 # mailbox-lanehandoff contract command and description, the focused scaling
@@ -234,7 +241,8 @@ for cmd in \
   bench/contracts/paired-h2-serving-shape.sh \
   bench/contracts/h2-callgrind-shape.sh \
   bench/contracts/anchor-workloads.sh \
-  bench/contracts/client-perf-shape.sh; do
+  bench/contracts/client-perf-shape.sh \
+  bench/contracts/client-investigation-shape.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times, expected exactly 1\n' "$cmd" "$n" >&2
@@ -298,15 +306,28 @@ if [ "${h2_callgrind_doc_command_count:-0}" -ne 1 ]; then
 fi
 for cmd in \
   bench/contracts/anchor-workloads.sh \
-  bench/contracts/client-perf-shape.sh; do
+  bench/contracts/client-perf-shape.sh \
+  bench/contracts/client-investigation-shape.sh; do
   bn="$(printf '%s\n' "$block" | grep -cF -- "$cmd" || true)"
   if [ "${bn:-0}" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times in the appended advisory block, expected exactly 1\n' "$cmd" "${bn:-0}" >&2
     fail=1
   fi
 done
+# shellcheck disable=SC2016
+client_investigation_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/client-investigation-shape.sh' "$doc" || true)"
+if [ "${client_investigation_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: client-investigation-shape contract command appears %d times in the document, expected exactly 1\n' "${client_investigation_doc_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+client_investigation_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/client-investigation-shape.sh' || true)"
+if [ "${client_investigation_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: client-investigation-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${client_investigation_block_command_count:-0}" >&2
+  fail=1
+fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all fourteen bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all seventeen bench contract commands listed exactly once\n'
 fi
 
 require_block_fact() {
@@ -810,6 +831,31 @@ require_focused_client_block_fact client-perf-dry-run-command '--rounds 1 --warm
 require_focused_client_block_fact client-perf-shape-command 'nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS client-perf-advisory: Focused client performance harness bullet and facts present\n'
+fi
+
+# --- Client facade performance investigation advisory bullet facts ---
+group_fail=0
+require_client_investigation_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL client-investigation-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_client_investigation_block_fact ci-bullet '- Client facade performance investigation: asserts the client investigation harness'
+require_client_investigation_block_fact ci-script '`bench/scripts/run-client-investigation.sh` with `profile`, `timing`, and `compare` modes'
+require_client_investigation_block_fact ci-drivers 'its owned templates `bench/scripts/client-investigation-leanin-driver.lean` and `bench/scripts/client-investigation-std-driver.lean`'
+require_client_investigation_block_fact ci-summarizer '`bench/scripts/client-callgrind-summarize.py`'
+require_client_investigation_block_fact ci-rows 'fixed-order `cinv-meta`/`cinv-event`/`cinv-client`/'
+require_client_investigation_block_fact ci-rows-rest '`cinv-timing`/`cinv-meter`/`cinv-cg` rows'
+require_client_investigation_block_fact ci-execution 'default interpreted `lake env lean --run` execution measured separately from native compiled `--native` execution'
+require_client_investigation_block_fact ci-metadata 'all metadata and rows record `execution=interpreted|native`'
+require_client_investigation_block_fact ci-shape-only 'asserting output shape only and never asserting measured values'
+require_client_investigation_block_fact ci-pointer 'in `docs/PERFORMANCE.md` under **Client facade per-request performance investigation (LeanIn v0.26.1)**'
+require_client_investigation_block_fact ci-advisory 'This is an advisory, non-gating benchmark entry consistent with the benchmark surface statement above:'
+require_client_investigation_block_fact ci-command 'nix develop "path:$PWD" -c bash bench/contracts/client-investigation-shape.sh'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS client-investigation-advisory: Client facade performance investigation bullet and facts present\n'
 fi
 
 group_fail=0

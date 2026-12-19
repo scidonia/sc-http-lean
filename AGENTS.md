@@ -2492,6 +2492,25 @@ unchanged.
   nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh
   ```
 
+- Client facade performance investigation: asserts the client investigation harness
+  (`bench/scripts/run-client-investigation.sh` with `profile`, `timing`, and `compare` modes,
+  its owned templates `bench/scripts/client-investigation-leanin-driver.lean` and
+  `bench/scripts/client-investigation-std-driver.lean`, and the raw callgrind summarizer
+  `bench/scripts/client-callgrind-summarize.py`) exposes its declared arms and workloads,
+  host-gate and validation refusals, fixed-order `cinv-meta`/`cinv-event`/`cinv-client`/
+  `cinv-timing`/`cinv-meter`/`cinv-cg` rows, and bounded dry-runs, with the default
+  interpreted `lake env lean --run` execution measured separately from native compiled
+  `--native` execution (all metadata and rows record `execution=interpreted|native`), while
+  asserting output shape only and never asserting measured values. The investigation scripts,
+  report section, host and construction metadata, raw callgrind attribution, Node/hyper
+  comparisons, ranked fix candidates, and residual limits live in `docs/PERFORMANCE.md` under
+  **Client facade per-request performance investigation (LeanIn v0.26.1)**. This is an
+  advisory, non-gating benchmark entry consistent with the benchmark surface statement above:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/client-investigation-shape.sh
+  ```
+
 - H1 verification fixture: exercises `bench/scripts/run-h1-old-shape.sh` for the old-shape
   request-throughput table over `h1-shared`, `h1-compat`, and `node-h1`, and
   `bench/scripts/run-h1-callgrind.sh` for the gated 200-request callgrind profiles of both Lean
