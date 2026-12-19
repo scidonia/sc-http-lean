@@ -308,6 +308,14 @@ lean_exe «http-server-leanin-h2-caller-owned-serve-contract» where
   root := `H2CallerOwnedServeContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+/-- The HTTP/2 inline response fast-path route contract: a check-owned loopback raw HTTP/2
+peer drives the public inline HTTP/2 response routes and observes response frame parity,
+source open/pull boundaries, flow control, typed failures, reset/stop, and streaming fallback.
+It is not a default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-inline-fastpath-contract» where
+  root := `H2InlineFastPathContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The H1 fast-path adoption contract: the public P252 pinned entry, the owner-lane worker
 observations, and the single-owner direct raw fast path on the H1 routes. It is not a default
