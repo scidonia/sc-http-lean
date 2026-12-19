@@ -286,3 +286,14 @@ lean_exe «transport-leanin-connect-redirect-contract» where
   root := `contracts.ConnectRedirectContract
   srcDir := "check"
   moreLinkArgs := #["-luv"]
+
+/-- The pinned client facade behavior contract: the loopback rows exercise the public
+`TransportLeanin.Client` error/config vocabulary, the worker-bound standalone client and its
+owner-bound stream handles, the HTTP/1.1 pool's queueing, growth, reuse, refusal and close
+outcomes against a check-owned in-process loopback peer on `127.0.0.1`. Its root module arrives
+with the check source, and the executable links the same system libraries as
+`transport-leanin-check`. -/
+lean_exe «transport-leanin-client-facade-contract» where
+  root := `ClientFacadeContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
