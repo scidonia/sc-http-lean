@@ -32,7 +32,11 @@ LeanIn `v0.23.0`, with the dispatch mailbox pool unchanged, is recorded under **
 run: outbound CommandMailbox LaneHandoff wake path (LeanIn v0.23.0)**. A recorded workstation
 development-loop H1 fast-path adoption run at LeanIn `v0.25.0`, comparing the H1 shared and
 compatibility routes against the base pin, is recorded under **Recorded workstation
-development-loop H1 fast-path adoption (LeanIn v0.25.0)**. The current LeanIn pin is `v0.26.0` at
+development-loop H1 fast-path adoption (LeanIn v0.25.0)**. A recorded workstation development-loop
+client facade benchmark at LeanIn `v0.26.0`, covering per-worker HTTP/2 connection and handshake
+overhead, HTTP/2 stream concurrency, HTTP/1.1 backpressure, and HTTP/1.1 `maxConnections` sizing,
+is recorded under **Recorded workstation development-loop client facade benchmark (LeanIn
+v0.26.0)**. The current LeanIn pin is `v0.26.0` at
 commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8`; the recorded rows below are historical and are
 not re-measured by this pin move.
 
@@ -223,6 +227,17 @@ What is measured, and what every row carries in common:
   the `IO.getNumHeartbeats` per-thread small-object allocation event count read outside the
   timed intervals. Passes are shown raw and never averaged; the headline is the median across
   the two passes (the midpoint of the two values) with min–max.
+- **Client facade rows (ns, req/s, and p50/p99 latency).** Every arm is driven by the public
+  `TransportLeanin.Client` facade through a temporary Lean measurement driver generated inside
+  the run and removed on exit, against one fresh `bench-serving` process per arm
+  (`--mode h2-serve` or `--mode h1-shared`, `--workers 1`, FIFO-held stdin) on loopback
+  `127.0.0.1`; the script builds `bench-serving` once and never calls `nix develop` from inside
+  the dev shell. The rows cover (a) per-worker HTTP/2 connection and handshake overhead,
+  (b) HTTP/2 stream concurrency and HTTP/1.1 backpressure throughput and latency, and (c) HTTP/1.1
+  `maxConnections` sizing; every row is printed raw with its keyed `cfbench` label and
+  construction fields, and measured values are never asserted. Full construction, host metadata,
+  raw rows, limits and re-measure cadence are in **Recorded workstation development-loop client
+  facade benchmark (LeanIn v0.26.0)**.
 - **WebSocket echo and throughput rows (msgs/s and p50/p99 latency).** The server peer is
   `bench-serving --mode ws-serve` over `HttpServerLeanin.serveUpgrade` (1 pinned carrier, RFC 6455
   handshake validated by `validateServerRequest` and echo continuation over `UpgradeChannel`).
@@ -2773,6 +2788,156 @@ host's load average was non-zero during the runs. Re-measure with the same fixtu
 H1 serving path or its LeanIn dependency changes; a later reference-instance run replaces these
 baselines.
 
+## Recorded workstation development-loop client facade benchmark (LeanIn v0.26.0)
+
+A recorded workstation development-loop client facade benchmark run at LeanIn `v0.26.0`, recorded
+on 2026-12-19T05:22:40Z. These are workstation development-loop baselines on a shared host, not
+canonical reference-instance figures; the canonical figures come from the leased reference gcloud
+instance, and the existing sections and figures above are unchanged. The benchmark script and the
+client verification suites it accompanies are listed in `AGENTS.md`.
+
+Construction: the run was captured with exit status 0 from the repository root through the flake:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
+```
+
+The measured tree was git HEAD `679dbb63d887bb725976f27e639366fa992d5899` over production code
+base `86daaef9c15a0476fafadbd630285ec585670fce`. The captured run executed
+`bench/contracts/client-facade-bench.sh` at sha256
+`65855f47c6b4d8bc7113d7e9d900e45d297264c0ea877b9b6b90fcd5ee0d718d` (committed unchanged as
+`9a68eec`); the current script removes the unused `--server-bin` option without changing the
+default build-and-run path, and the captured run used that default path. Host metadata printed by
+the run: timestamp `2026-12-19T05:22:40Z`, host `guanyin`,
+kernel `6.18.68`, arch `x86_64`, `nproc` 32, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`,
+governor `performance`, Lean `4.35.0` commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc` (`Release`,
+`x86_64-unknown-linux-gnu`), LeanIn pin `v0.26.0`, `pinning=none`, and `/proc/loadavg` before
+`44.42,23.76,15.05` and after `35.27,23.03,15.00`. No CPU pinning is used; all traffic is
+loopback.
+
+Inside the one dev-shell invocation, the script builds `bench-serving` once with
+`(cd bench && lake build bench-serving)` and runs `bench/.lake/build/bin/bench-serving` directly
+(no nested `nix develop`); it builds `TransportLeanin` once with
+`(cd packages/transport-leanin && lake build TransportLeanin)`. Each arm starts one fresh server
+mode (`h2-serve` for the HTTP/2 arms, `h1-shared` for the HTTP/1.1 arms) with `--workers 1` and
+FIFO-held stdin, waits for the announced `PORT <n>`, and runs the generated driver against
+`127.0.0.1:<port>`. The temporary Lean driver is written under
+`packages/transport-leanin/.lake/build/client-facade-bench/`, runs through the package
+`lake env lean` with the five LeanIn `--load-dynlib` flags, uses public `TransportLeanin.Client` surfaces
+plus public `Http.Client.Config`, `Http.Protocol`, `Http.Value`, `Http.Wire.Types`, and public
+`LeanIn.Runtime`, `LeanIn.Sched.Executor`, and `LeanIn.Task` APIs, naming no private client, pool,
+or connection state, and is removed with its directory by the EXIT/INT/TERM trap; no server is
+left running. The script first validates its output-shape detector on synthetic good and malformed
+samples (`good-sample`, `reject-malformed-row`, `reject-missing-key`, `reject-wrong-meta-order`,
+`reject-wrong-row-order`, `reject-wrong-row-key-order`, `reject-p50-gt-p99`,
+`reject-mismatched-arm-echo`, `reject-default-flag-mismatch`), then validates the live output
+(`validate live-output`). Output shape is asserted; measured values are never asserted.
+
+The fixed driver constants per row group:
+
+- **(a) per-worker h2 connection/handshake overhead:** `N = 1, 2, 4` client workers. Each cold
+  iteration opens a fresh h2c connection per worker (fresh `Standalone` construction through
+  first bodyless GET, then closed), and the warm phase opens one connection per worker and
+  reuses it; per worker one discarded warmup cold iteration, 5 measured cold iterations, one
+  warmup warm request, then 10 measured warm requests per worker; `requests` is `N * 10` and the
+  row's `connections` field is `N`. One row per arm.
+- **(b) stream concurrency and backpressure:** the `h2-concurrency` arms use one worker h2c
+  connection, offered concurrency `C = 1, 8, 32` bodyless GETs per batch, one discarded warmup
+  batch, and 5 measured batches (`requests` is `5 * C`). The `backpressure` arm uses one worker
+  h1.1 connection with `maxConnections = 1` and `pendingLimit = 16` above offered concurrency 8,
+  one discarded warmup batch, and 5 measured batches of 8 concurrent bodyless GETs.
+- **(c) h1.1 `maxConnections` sizing:** one worker h1.1 client with `maxConnections` omitted
+  (default), `1`, `2`, and `4`, offered concurrency 8 bodyless GETs per measured batch, one
+  discarded warmup batch, and 5 measured batches; the default arm prints
+  `max_connections=default default=true`.
+- Batch arms record per-request latency from submission through response and throughput from the
+  first measured batch start to the last completion.
+
+Raw `cfbench-meta` and `cfbench` rows as printed by the run:
+
+```text
+cfbench-meta timestamp=2026-12-19T05:22:40Z
+cfbench-meta host=guanyin
+cfbench-meta kernel=6.18.68
+cfbench-meta arch=x86_64
+cfbench-meta nproc=32
+cfbench-meta cpu=AMD Ryzen 9 7950X3D 16-Core Processor
+cfbench-meta governor=performance
+cfbench-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cfbench-meta lean_commit=eb6cafb7290e8bd5f2937522d8d804f58f02bafc
+cfbench-meta git_head=679dbb63d887bb725976f27e639366fa992d5899
+cfbench-meta leanin_pin=v0.26.0
+cfbench-meta pinning=none
+cfbench-meta load_before=44.42,23.76,15.05
+cfbench-meta load_after=35.27,23.03,15.00
+cfbench-meta caveat=these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance
+cfbench handshake workers=1 connections=1 iterations=5 warmup=1 requests=10 cold_p50_ns=1990871 cold_p99_ns=2286164 warm_p50_ns=1389216 warm_p99_ns=2194109
+cfbench handshake workers=2 connections=2 iterations=5 warmup=1 requests=20 cold_p50_ns=2240888 cold_p99_ns=2683921 warm_p50_ns=1449741 warm_p99_ns=1599226
+cfbench handshake workers=4 connections=4 iterations=5 warmup=1 requests=40 cold_p50_ns=2560276 cold_p99_ns=30805940 warm_p50_ns=1925868 warm_p99_ns=4307143
+cfbench stream mode=h2-concurrency concurrency=1 workers=1 iterations=5 warmup=1 requests=5 req_s=601.19 p50_ns=1449190 p99_ns=2326941
+cfbench stream mode=h2-concurrency concurrency=8 workers=1 iterations=5 warmup=1 requests=40 req_s=784.03 p50_ns=6600210 p99_ns=8437339
+cfbench stream mode=h2-concurrency concurrency=32 workers=1 iterations=5 warmup=1 requests=160 req_s=769.52 p50_ns=26881476 p99_ns=31716504
+cfbench backpressure mode=h1-concurrency max_connections=1 offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=992.92 p50_ns=4121880 p99_ns=8612563
+cfbench h1max mode=h1-shared max_connections=default default=true offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=966.13 p50_ns=4387747 p99_ns=7551662
+cfbench h1max mode=h1-shared max_connections=1 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=902.84 p50_ns=4898851 p99_ns=8928224
+cfbench h1max mode=h1-shared max_connections=2 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=1075.93 p50_ns=4072867 p99_ns=6822624
+cfbench h1max mode=h1-shared max_connections=4 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=1192.56 p50_ns=3964992 p99_ns=6133040
+```
+
+Summary (values copied from the raw rows above; the raw rows remain authoritative and are never
+averaged):
+
+| Workers | Connections | Requests | Cold p50_ns | Cold p99_ns | Warm p50_ns | Warm p99_ns |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 1 | 10 | 1990871 | 2286164 | 1389216 | 2194109 |
+| 2 | 2 | 20 | 2240888 | 2683921 | 1449741 | 1599226 |
+| 4 | 4 | 40 | 2560276 | 30805940 | 1925868 | 4307143 |
+
+| Row | Mode | Setting | Requests | req_s | p50_ns | p99_ns |
+| --- | --- | --- | --- | --- | --- | --- |
+| `stream` | `h2-concurrency` | `concurrency=1` | 5 | 601.19 | 1449190 | 2326941 |
+| `stream` | `h2-concurrency` | `concurrency=8` | 40 | 784.03 | 6600210 | 8437339 |
+| `stream` | `h2-concurrency` | `concurrency=32` | 160 | 769.52 | 26881476 | 31716504 |
+| `backpressure` | `h1-concurrency` | `max_connections=1 offered=8` | 40 | 992.92 | 4121880 | 8612563 |
+| `h1max` | `h1-shared` | `max_connections=default offered=8` | 40 | 966.13 | 4387747 | 7551662 |
+| `h1max` | `h1-shared` | `max_connections=1 offered=8` | 40 | 902.84 | 4898851 | 8928224 |
+| `h1max` | `h1-shared` | `max_connections=2 offered=8` | 40 | 1075.93 | 4072867 | 6822624 |
+| `h1max` | `h1-shared` | `max_connections=4 offered=8` | 40 | 1192.56 | 3964992 | 6133040 |
+
+All batch rows use `workers=1`, `iterations=5`, `warmup=1`; the handshake rows also use
+`iterations=5`, `warmup=1`, and `requests` is `N * 10`.
+
+**Limits:** these figures are workstation development-loop baselines on a shared host under
+non-zero load (load average before `44.42,23.76,15.05` and after `35.27,23.03,15.00`), with no CPU
+pinning, loopback `127.0.0.1` traffic only, and the fixed 200-byte `bench-serving` response body.
+Client-side latency and throughput include the loopback transport and server cost, so the rows are
+not a server-only cost decomposition. The public client surface exposes no protocol or queue
+diagnostic counters, so queue depth, overflow, flow-control backpressure, connection-count bounds
+and per-worker negotiation shape are verified behaviorally by the loopback verification suites
+`packages/transport-leanin/check/ClientVerificationContract.lean` and
+`packages/transport-std/check/ClientStandaloneVerification.lean` (listed in `AGENTS.md`) rather
+than measured as throughput counters here; in particular HTTP/2 flow-control backpressure is
+verified behaviorally and not throughput-measured. Each arm runs one fresh `bench-serving` process,
+and the HTTP/1.1 `maxConnections` connection bound under load is established by the verification
+suites, not by a separate server-accepted counter in these rows.
+
+The single `GAP CV11` row records known limitations rather than verified behavior: HTTP/1.1
+cancel and deadline terminal await return a synthetic head response `ok status 200 body ""`
+rather than a typed terminal failure; HTTP/2 `maxBodyBytes` is enforced after await/completion
+rather than incrementally per DATA piece (typed `bodyTooLarge` outcome observed at await); and
+HTTP/2 `ConnectionConfig` `limits` and `recvChunkSize` are part of `PoolKey` but not applied by
+the HTTP/2 connection (inspection limitation). Separately, the suites record PASS observations
+rather than `GAP` rows for a repeated GOAWAY with a lower `lastStreamId` being ignored while
+draining (CV5; drain/no-overlap invariants hold and no replacement is accepted) and for idle
+retention with no background reconnect by design (CV1; no HTTP/2 idle TTL or eviction is
+claimed). Live TLS ALPN handshake is not re-run by the new no-`lake_exe` suite and remains
+covered by the existing `transport-leanin-check` tls-alpn rows. `TransportStd.Client` has no
+source-body route (`sendSource? := none`), so streaming source-body digest views are not claimed.
+
+Re-measure with the same script whenever the client facade, the LeanIn runtime or pin, or the
+`bench-serving` modes change; a later run on the leased reference gcloud instance replaces these
+workstation development-loop baselines as the canonical client facade figures.
+
 ## Reproducing
 
 Run every command through the flake from the repository root. Raw benchmark output under
@@ -3088,6 +3253,17 @@ flake.
 
   The instrument prints `h1-decomp-meta ...` lines, keyed `h1-decomp validation`,
   `h1-decomp component`, `h1-decomp cycle`, and `h1-decomp remainder` lines.
+
+- Client facade benchmark (builds `bench-serving` and `TransportLeanin` once inside the dev
+  shell, starts one fresh `bench-serving --mode h2-serve` or `--mode h1-shared --workers 1`
+  server per arm with FIFO-held stdin, generates a temporary Lean driver under
+  `packages/transport-leanin/.lake/build/client-facade-bench` that is removed on exit, and prints
+  keyed `cfbench-meta` and `cfbench` rows while asserting output shape only and never asserting
+  measured values):
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
+  ```
 
 - Stage decomposition-v2 (the route's `H2_STAGE_INSTRUMENT` dump plus the raw `h2load` output,
   analyzed by `bench-h2-stage`):
