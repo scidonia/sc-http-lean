@@ -4676,7 +4676,10 @@ Host and toolchain metadata read from the raw run metadata and `metadata.txt` fi
   `leanin`/`sc_tls` worktrees to have clean tracked files at the manifest revision
   (`--untracked-files=no`), where a dirty tracked source fails validation, a dirty cached copy
   is removed and re-copied from the clean source, and changed source or build configuration
-  causes `--no-build` provenance refusal. All metadata, rows, and
+  causes `--no-build` provenance refusal. It also hashes repository-root `lakefile.lean`,
+  `lake-manifest.json`, and `lean-toolchain`, which the scratch build's `http` path dependency
+  consumes, so changed root/config source causes `--no-build` provenance refusal. All metadata,
+  rows, and
   summaries record `execution=interpreted|native`; `cinv-meta` additionally records
   `native_provenance=` immediately after `execution=` (full 64-hex digest for native rows,
   `none` for interpreted rows).

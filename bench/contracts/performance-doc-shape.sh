@@ -4516,9 +4516,10 @@ require_s3_fact provenance-refusal 'the native `--no-build` path recomputes and 
 require_s3_fact provenance-recipe 'The fingerprint also includes the generated scratch `lakefile.lean` and `lake-manifest.json` build configuration and a build-recipe marker'
 require_s3_fact provenance-clean-deps 'dependency validation requires both materialized and cached `leanin`/`sc_tls` worktrees to have clean tracked files at the manifest revision (`--untracked-files=no`)'
 require_s3_fact provenance-dirty-behavior 'where a dirty tracked source fails validation, a dirty cached copy is removed and re-copied from the clean source, and changed source or build configuration causes `--no-build` provenance refusal.'
+require_s3_fact provenance-root-config 'It also hashes repository-root `lakefile.lean`, `lake-manifest.json`, and `lean-toolchain`, which the scratch build'"'"'s `http` path dependency consumes, so changed root/config source causes `--no-build` provenance refusal.'
 require_s3_fact provenance-meta '`cinv-meta` additionally records `native_provenance=` immediately after `execution=` (full 64-hex digest for native rows, `none` for interpreted rows).'
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS s3-facts-provenance: native provenance construction, scratch build-config/recipe hashes, clean-tracked dep/dirty behavior, refusal diagnostic, and native_provenance meta position facts present\n'
+  printf 'PASS s3-facts-provenance: native provenance construction, scratch build-config/recipe hashes, clean-tracked dep/dirty behavior, root-config hashes/refusal, refusal diagnostic, and native_provenance meta position facts present\n'
 fi
 
 group_fail=0
