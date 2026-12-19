@@ -8,9 +8,10 @@
 # record and the documented entry point for reproducing it.
 # Boundary: the document's bytes — headings, required facts, reproduction
 # commands, vocabulary. Recorded documentation facts are asserted — the
-# recorded LaneHandoff figures, the final H1 verification facts, and the
-# preserved historical H1-adoption and client facade lines — while bench driver
-# shape/behavior and all other bench baseline values are never asserted.
+# recorded LaneHandoff figures, the final H1 verification facts, the final
+# client facade benchmark and verification facts, and the preserved historical
+# H1-adoption and client facade lines — while bench driver shape/behavior and
+# all other bench baseline values are never asserted.
 # Outcome: the document exists, is mdformat-clean, carries the required
 # headings and facts (the byte-identical body digest, the verified TCP_NODELAY
 # symmetry citation, the reference-instance cadence, the hyper runtime-model
@@ -32,9 +33,13 @@
 # its raw tables, medians, decision/attribution, limits and cadence facts, its
 # reproducing commands, the final H1 verification section heading and its
 # section-scoped construction, host, command, recorded metadata and table,
-# callgrind summary, limits, and cadence facts, preserving the earlier H1
-# adoption and historical client facade sections, the H1 verification fixture
-# reproduction commands, and the added whole-document guards.
+# callgrind summary, limits, and cadence facts, the final client facade
+# benchmark and verification section heading and its construction, host,
+# commands, script hash, recorded metadata, raw and summary tables,
+# verification commands and row outcomes, limits, and cadence facts,
+# preserving the earlier H1 adoption and historical client facade sections,
+# the H1 verification fixture reproduction commands, and the added
+# whole-document guards.
 # Run from the repository root.
 set -u
 
@@ -1957,6 +1962,805 @@ validate_final_h1_oldshape_rows "$final_h1_section" "final-h1-facts" || true
 validate_final_h1_callgrind_summary "$final_h1_section" "final-h1-facts" || true
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS final-h1-facts: final H1 section facts, metadata, rows, callgrind summary, and limits present\n'
+fi
+
+# --- Final client facade benchmark and verification document facts ---
+final_cfbench_heading='## Final workstation development-loop client facade benchmark and verification (LeanIn v0.26.0)'
+final_cfbench_historical_heading='## Recorded workstation development-loop client facade benchmark (LeanIn v0.26.0)'
+final_cfbench_command='nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh'
+group_fail=0
+final_cfbench_heading_count="$(grep -cxF -- "$final_cfbench_heading" "$doc" || true)"
+if [ "${final_cfbench_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-final-cfbench: final client facade benchmark and verification heading appears %s times, expected exactly 1\n' "${final_cfbench_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+cfbench_hist_line="$(awk -v h="$final_cfbench_historical_heading" '$0 == h {print NR; exit}' "$doc")"
+cfbench_h1_line="$(awk -v h="$final_h1_heading" '$0 == h {print NR; exit}' "$doc")"
+cfbench_final_line="$(awk -v h="$final_cfbench_heading" '$0 == h {print NR; exit}' "$doc")"
+cfbench_repro_line="$(awk -v h='## Reproducing' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$cfbench_hist_line" ] || [ -z "$cfbench_h1_line" ] || [ -z "$cfbench_final_line" ] || [ -z "$cfbench_repro_line" ]; then
+  printf 'FAIL headings-final-cfbench: required headings for line order missing (historical client facade, final H1, final client facade, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$cfbench_hist_line" -lt "$cfbench_h1_line" ] && [ "$cfbench_h1_line" -lt "$cfbench_final_line" ] && [ "$cfbench_final_line" -lt "$cfbench_repro_line" ]; }; then
+  printf 'FAIL headings-final-cfbench: heading line order invalid (historical client facade %s, final H1 %s, final client facade %s, Reproducing %s)\n' "$cfbench_hist_line" "$cfbench_h1_line" "$cfbench_final_line" "$cfbench_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-final-cfbench: final client facade heading present once in required line order\n'
+fi
+
+final_cfbench_section="$(awk -v h="$final_cfbench_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+final_cfbench_flat="$(printf '%s\n' "$final_cfbench_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+group_fail=0
+require_final_cfbench_opening_fact() {
+  if ! printf '%s' "$opening_flat" | grep -qF -- "$2"; then
+    printf 'FAIL final-cfbench-opening: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_final_cfbench_opening_match() {
+  if ! printf '%s' "$opening_flat" | grep -qE -- "$2"; then
+    printf 'FAIL final-cfbench-opening: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_final_cfbench_opening_fact opening-pointer 'Final workstation development-loop client facade benchmark and verification (LeanIn v0.26.0)'
+require_final_cfbench_opening_match historical-preserved 'historical[^.]*preserved'
+require_final_cfbench_opening_fact historical-reference 'Recorded workstation development-loop client facade benchmark (LeanIn v0.26.0)'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS final-cfbench-opening: opening paragraph points to final client facade section and preserves historical section\n'
+fi
+
+group_fail=0
+require_final_cfbench_fact() {
+  if ! printf '%s' "$final_cfbench_flat" | grep -qF -- "$2"; then
+    printf 'FAIL final-cfbench-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_final_cfbench_match() {
+  if ! printf '%s' "$final_cfbench_flat" | grep -qE -- "$2"; then
+    printf 'FAIL final-cfbench-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_final_cfbench_id() {
+  local name="$1" id="$2"
+  if ! printf '%s' "$final_cfbench_flat" | grep -qE -- "(^|[^A-Za-z0-9_-])${id}([^A-Za-z0-9_-]|$)"; then
+    printf 'FAIL final-cfbench-facts: missing %s\n' "$name" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_final_cfbench_fact bench-script 'bench/contracts/client-facade-bench.sh'
+require_final_cfbench_fact script-sha256 '4a6a16f520559dccb11ff34f568d318bebc48f955759c5fe8a6b94746cc7e83b'
+require_final_cfbench_fact measured-code-state '5d6443d6fc0a3c42b9068834e38724ac36b1b2d4'
+require_final_cfbench_fact leanin-v026 'v0.26.0'
+require_final_cfbench_fact leanin-v026-commit '8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_final_cfbench_fact run-window-start '2026-12-19T07:23:55Z'
+require_final_cfbench_fact run-window-end '2026-12-19T07:25:28Z'
+require_final_cfbench_match exit-status 'exit (status )?0'
+require_final_cfbench_fact client-facade-command "$final_cfbench_command"
+require_final_cfbench_fact construction-bench-serving 'bench-serving'
+require_final_cfbench_fact construction-mode-h2-serve '--mode h2-serve'
+require_final_cfbench_fact construction-mode-h1-shared '--mode h1-shared'
+require_final_cfbench_fact construction-workers-1 '--workers 1'
+require_final_cfbench_fact construction-fifo-stdin 'FIFO-held stdin'
+require_final_cfbench_fact construction-loopback-address '127.0.0.1'
+require_final_cfbench_fact construction-body-200-byte '200-byte'
+require_final_cfbench_fact construction-driver-dir 'packages/transport-leanin/.lake/build/client-facade-bench/'
+require_final_cfbench_fact construction-removed-on-exit 'removed on exit'
+require_final_cfbench_match shape-never-asserted 'shape[^.]*never asserted'
+require_final_cfbench_fact handshake-requests-relation 'N * 10'
+require_final_cfbench_fact iterations 'iterations=5'
+require_final_cfbench_fact warmup 'warmup=1'
+require_final_cfbench_fact host-guanyin 'guanyin'
+require_final_cfbench_fact host-kernel 'kernel=6.18.68'
+require_final_cfbench_fact host-arch 'arch=x86_64'
+require_final_cfbench_fact host-nproc 'nproc=32'
+require_final_cfbench_fact host-cpu 'AMD Ryzen 9 7950X3D 16-Core Processor'
+require_final_cfbench_fact host-governor 'governor=performance'
+require_final_cfbench_fact lean-version 'Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)'
+require_final_cfbench_fact lean-commit 'lean_commit=eb6cafb7290e8bd5f2937522d8d804f58f02bafc'
+require_final_cfbench_fact git-head 'git_head=5d6443d6fc0a3c42b9068834e38724ac36b1b2d4'
+require_final_cfbench_fact leanin-pin 'leanin_pin=v0.26.0'
+require_final_cfbench_fact pinning 'pinning=none'
+require_final_cfbench_fact load-before 'load_before=5.64,4.33,3.28'
+require_final_cfbench_fact load-after 'load_after=5.25,4.32,3.30'
+require_final_cfbench_fact caveat 'these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance'
+require_final_cfbench_fact h1-package-command "nix develop \"path:\$PWD\" -c bash -c 'cd packages/http-server-leanin && lake build && lake build http-server-leanin-h1-compat-fastpath-contract && lake exe http-server-leanin-h1-compat-fastpath-contract && lake build http-server-leanin-h1-shared-fastpath-contract && lake exe http-server-leanin-h1-shared-fastpath-contract && lake build http-server-leanin-h1-shared-loop-contract && lake exe http-server-leanin-h1-shared-loop-contract && lake build http-server-leanin-h1-fastpath-adoption-contract && lake exe http-server-leanin-h1-fastpath-adoption-contract && lake build http-server-leanin-h1-machine-contract && lake exe http-server-leanin-h1-machine-contract'"
+require_final_cfbench_fact cf-contract-command "nix develop \"path:\$PWD\" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-facade-contract && lake exe transport-leanin-client-facade-contract'"
+require_final_cfbench_fact cv-command-build 'cd packages/transport-leanin && lake build TransportLeanin'
+require_final_cfbench_fact cv-command-timeout 'timeout --kill-after=1s 180s lake env lean'
+require_final_cfbench_fact dynlib-common '--load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so'
+require_final_cfbench_fact dynlib-mpsc '--load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so'
+require_final_cfbench_fact dynlib-leanin '--load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so'
+require_final_cfbench_fact dynlib-netuv '--load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so'
+require_final_cfbench_fact dynlib-pinned-cell '--load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so'
+require_final_cfbench_fact cv-command-run '--run check/ClientVerificationContract.lean'
+require_final_cfbench_fact csp-command-cd 'cd packages/transport-leanin'
+require_final_cfbench_fact csp-command-build 'lake build TransportLeanin'
+require_final_cfbench_fact csp-command-cc 'cc -O2 -std=c11 -Wall -Wextra -pthread'
+require_final_cfbench_fact csp-command-duplex-peer 'check/H2OutboundDuplexPeer.c'
+require_final_cfbench_fact csp-command-profile-peer 'check/H2OutboundProfilePeer.c'
+require_final_cfbench_fact csp-command-h2-peer '../../fixtures/h2/h2-peer.c -lssl -lcrypto'
+require_final_cfbench_fact csp-command-timeout 'timeout --kill-after=1s 60s lake env lean'
+require_final_cfbench_fact csp-command-run '--run check/ClientStreamPolicyContract.lean'
+require_final_cfbench_fact std-cl-command "nix develop \"path:\$PWD\" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneContract.lean'"
+require_final_cfbench_fact std-sv-command "nix develop \"path:\$PWD\" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneVerification.lean'"
+require_final_cfbench_fact h1-compat-contract 'http-server-leanin-h1-compat-fastpath-contract'
+require_final_cfbench_fact h1-shared-contract 'http-server-leanin-h1-shared-fastpath-contract'
+require_final_cfbench_fact h1-loop-contract 'http-server-leanin-h1-shared-loop-contract'
+require_final_cfbench_fact h1-adoption-contract 'http-server-leanin-h1-fastpath-adoption-contract'
+require_final_cfbench_fact h1-machine-contract 'http-server-leanin-h1-machine-contract'
+require_final_cfbench_fact h1-outcome-row 'f246-shared-route-direct-op-fast-path'
+require_final_cfbench_fact h1-pass-count '589 PASS'
+require_final_cfbench_fact h1-fail-count '0 FAIL'
+require_final_cfbench_fact h1-gap-count '0 GAP'
+require_final_cfbench_fact h1-all-assertions 'all assertions passed'
+require_final_cfbench_fact cf-contract 'transport-leanin-client-facade-contract'
+for id in CF1 CF2 CF3 CF4 CF5 CF6 CF7 CF8 CF9 CF10 CF11 CF11-client CF12 CF13 CF13-h2 CF14 CF14-client CF14-h2 CF15-profile CF15-signer CF15-retry CF15-retry-buffered CF16 CF17-preserve; do
+  require_final_cfbench_id "cf-row-$id" "$id"
+done
+require_final_cfbench_fact cf-pass-count '24 PASS'
+require_final_cfbench_fact cf-fail-count '0 FAIL'
+require_final_cfbench_fact cv-contract 'ClientVerificationContract.lean'
+for id in CV1 CV2 CV3 CV4 CV5 CV6 CV7 CV8 CV9 CV10 CV11 CV12; do
+  require_final_cfbench_id "cv-row-$id" "$id"
+done
+require_final_cfbench_fact cv-gap 'GAP CV11'
+require_final_cfbench_fact cv-limitation-synthetic-head 'synthetic head response'
+require_final_cfbench_fact cv-limitation-max-body 'maxBodyBytes'
+require_final_cfbench_fact cv-limitation-after-await 'enforced after await'
+require_final_cfbench_fact cv-limitation-inspection 'inspection limitation'
+require_final_cfbench_fact cv-limitation-idle 'idle retention'
+require_final_cfbench_fact cv-limitation-no-reconnect 'no background reconnect'
+require_final_cfbench_fact cv-fail-count '0 FAIL'
+require_final_cfbench_fact csp-contract 'ClientStreamPolicyContract.lean'
+for id in \
+  csp-unified-await-policy \
+  csp-unified-duplex-policy \
+  csp-unified-subscription-policy \
+  csp-subscription-delivery-failure \
+  csp-owner-guard-refusals \
+  csp-unsupported-kind-and-raw-errors \
+  csp-pool-owner-single-connection \
+  csp-pool-owner-handle-refusal \
+  csp-pool-idle-eviction-no-reconnect \
+  csp-pool-goaway-vs-loss \
+  csp-pool-closure-drain \
+  csp-pool-duplex-and-unsupported-kind \
+  csp-pool-policy-stream-limit \
+  csp-h2pool-owner-lane \
+  csp-loopback-duplex-unified-policy \
+  csp-loopback-subscription-unified-policy \
+  csp-loopback-owner-guard; do
+  require_final_cfbench_id "csp-row-$id" "$id"
+done
+require_final_cfbench_fact csp-pass-count '17 PASS'
+require_final_cfbench_fact csp-fail-count '0 FAIL'
+require_final_cfbench_fact cl-contract 'ClientStandaloneContract.lean'
+for id in CL1 CL2 CL3 CL4 CL5 CL6 CL7 CL8 CL9 CL10 CL11; do
+  require_final_cfbench_id "cl-row-$id" "$id"
+done
+require_final_cfbench_fact cl-pass-count '11 PASS'
+require_final_cfbench_fact cl-fail-count '0 FAIL'
+require_final_cfbench_fact sv-contract 'ClientStandaloneVerification.lean'
+for id in SV1 SV2 SV3 SV4 SV5; do
+  require_final_cfbench_id "sv-row-$id" "$id"
+done
+require_final_cfbench_fact sv-pass-count '5 PASS'
+require_final_cfbench_fact sv-fail-count '0 FAIL'
+require_final_cfbench_fact limits-shared-host 'shared host'
+require_final_cfbench_fact limits-no-pinning 'no CPU pinning'
+require_final_cfbench_fact limits-loopback 'loopback'
+require_final_cfbench_fact limits-200-byte '200-byte'
+require_final_cfbench_fact limits-not-server-only 'not a server-only cost decomposition'
+require_final_cfbench_fact limits-no-diagnostic-counters 'protocol or queue diagnostic counters'
+require_final_cfbench_fact limits-flow-control 'flow-control backpressure'
+require_final_cfbench_fact limits-verified-behaviorally 'verified behaviorally'
+require_final_cfbench_fact limits-not-throughput-measured 'not throughput-measured'
+require_final_cfbench_fact limits-max-connections 'maxConnections'
+require_final_cfbench_fact limits-verification-suites 'verification suites'
+require_final_cfbench_fact limits-never-asserted 'never asserted'
+require_final_cfbench_match limits-remeasure '[Rr]e-measure'
+require_final_cfbench_fact cadence-client-facade 'client facade'
+require_final_cfbench_fact cadence-leanin 'LeanIn'
+require_final_cfbench_fact cadence-bench-serving 'bench-serving'
+require_final_cfbench_match cadence-reference 'reference|replaces these (baselines|workstation)'
+
+cfbench_parse_raw_row() {
+  local line="$1"
+  cfbench_parsed_kind=""
+  cfbench_parsed_keys=()
+  declare -gA cfbench_parsed_map=()
+  local body kind rest token key value
+  if [[ $line != "cfbench "* ]]; then
+    return 1
+  fi
+  body="${line#cfbench }"
+  read -r kind rest <<<"$body"
+  if [ -z "$kind" ] || [[ ! $kind =~ ^[a-z0-9-]+$ ]]; then
+    return 1
+  fi
+  local -a tokens=()
+  if [ -n "$rest" ]; then
+    read -r -a tokens <<<"$rest"
+  fi
+  local -a keys=()
+  local -A map=()
+  for token in "${tokens[@]}"; do
+    if [[ $token != *=* ]]; then
+      return 1
+    fi
+    key="${token%%=*}"
+    value="${token#*=}"
+    if [ -z "$key" ] || [ -z "$value" ]; then
+      return 1
+    fi
+    if [ -n "${map[$key]+x}" ]; then
+      return 1
+    fi
+    keys+=("$key")
+    map["$key"]="$value"
+  done
+  cfbench_parsed_kind="$kind"
+  cfbench_parsed_keys=("${keys[@]}")
+  for key in "${!map[@]}"; do
+    cfbench_parsed_map["$key"]="${map[$key]}"
+  done
+  return 0
+}
+
+cfbench_require_latency_order() {
+  local group="$1" row_no="$2" label="$3" p50="$4" p99="$5"
+  if [[ ! $p50 =~ ^[0-9]+$ || ! $p99 =~ ^[0-9]+$ ]]; then
+    printf 'FAIL %s: raw cfbench row %d %s p50/p99 not numeric (%s, %s)\n' "$group" "$row_no" "$label" "$p50" "$p99" >&2
+    fail=1
+    group_fail=1
+    return 1
+  fi
+  if [ "$p50" -gt "$p99" ]; then
+    printf 'FAIL %s: raw cfbench row %d %s p50 %s exceeds p99 %s\n' "$group" "$row_no" "$label" "$p50" "$p99" >&2
+    fail=1
+    group_fail=1
+    return 1
+  fi
+  return 0
+}
+
+validate_final_cfbench_meta() {
+  local section="$1" group="$2"
+  local -a keys=(
+    timestamp host kernel arch nproc cpu governor lean_version lean_commit
+    git_head leanin_pin pinning load_before load_after caveat
+  )
+  local -A expected=(
+    [timestamp]='2026-12-19T07:25:11Z'
+    [host]='guanyin'
+    [kernel]='6.18.68'
+    [arch]='x86_64'
+    [nproc]='32'
+    [cpu]='AMD Ryzen 9 7950X3D 16-Core Processor'
+    [governor]='performance'
+    [lean_version]='Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)'
+    [lean_commit]='eb6cafb7290e8bd5f2937522d8d804f58f02bafc'
+    [git_head]='5d6443d6fc0a3c42b9068834e38724ac36b1b2d4'
+    [leanin_pin]='v0.26.0'
+    [pinning]='none'
+    [load_before]='5.64,4.33,3.28'
+    [load_after]='5.25,4.32,3.30'
+    [caveat]='these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance'
+  )
+  local -a blocks=()
+  local current="" line
+  while IFS= read -r line; do
+    case "$line" in
+    "cfbench-meta "*)
+      current+="$line"$'\n'
+      ;;
+    *)
+      if [ -n "$current" ]; then
+        blocks+=("$current")
+        current=""
+      fi
+      ;;
+    esac
+  done <<<"$(printf '%s\n' "$section")"
+  if [ -n "$current" ]; then
+    blocks+=("$current")
+  fi
+  if [ "${#blocks[@]}" -ne 1 ]; then
+    printf 'FAIL %s: found %d contiguous cfbench-meta blocks, expected 1\n' "$group" "${#blocks[@]}" >&2
+    fail=1
+    group_fail=1
+    return 1
+  fi
+  local -a blines=()
+  while IFS= read -r line; do
+    [ -n "$line" ] && blines+=("$line")
+  done <<<"${blocks[0]}"
+  local -A seen=()
+  local pos key value rest ok=0
+  if [ "${#blines[@]}" -ne "${#keys[@]}" ]; then
+    printf 'FAIL %s: cfbench-meta block has %d lines, expected %d\n' "$group" "${#blines[@]}" "${#keys[@]}" >&2
+    fail=1
+    group_fail=1
+    ok=1
+  fi
+  for ((pos = 0; pos < ${#blines[@]} && pos < ${#keys[@]}; pos++)); do
+    line="${blines[$pos]}"
+    if [[ $line != "cfbench-meta "* || $line != *=* ]]; then
+      printf 'FAIL %s: malformed cfbench-meta line: %s\n' "$group" "$line" >&2
+      fail=1
+      group_fail=1
+      ok=1
+      continue
+    fi
+    rest="${line#cfbench-meta }"
+    key="${rest%%=*}"
+    value="${rest#*=}"
+    if [ "$key" != "${keys[$pos]}" ]; then
+      printf 'FAIL %s: cfbench-meta key %s out of expected order at position %d\n' "$group" "$key" "$((pos + 1))" >&2
+      fail=1
+      group_fail=1
+      ok=1
+    fi
+    if [ -z "${expected[$key]+x}" ]; then
+      printf 'FAIL %s: unexpected cfbench-meta key %s\n' "$group" "$key" >&2
+      fail=1
+      group_fail=1
+      ok=1
+      continue
+    fi
+    if [ -n "${seen[$key]+x}" ]; then
+      printf 'FAIL %s: duplicate cfbench-meta key %s\n' "$group" "$key" >&2
+      fail=1
+      group_fail=1
+      ok=1
+      continue
+    fi
+    seen[$key]=1
+    if [ "$value" != "${expected[$key]}" ]; then
+      printf 'FAIL %s: cfbench-meta %s=%s, expected %s\n' "$group" "$key" "$value" "${expected[$key]}" >&2
+      fail=1
+      group_fail=1
+      ok=1
+    fi
+  done
+  for key in "${keys[@]}"; do
+    if [ -z "${seen[$key]+x}" ]; then
+      printf 'FAIL %s: missing cfbench-meta key %s\n' "$group" "$key" >&2
+      fail=1
+      group_fail=1
+      ok=1
+    fi
+  done
+  [ "$ok" -eq 0 ]
+}
+
+validate_final_cfbench_rows() {
+  local section="$1" group="$2"
+  local -a raws=()
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && raws+=("$line")
+  done <<<"$(printf '%s\n' "$section" | grep '^cfbench ' || true)"
+  local -a expected_rows=(
+    'cfbench handshake workers=1 connections=1 iterations=5 warmup=1 requests=10 cold_p50_ns=1870684 cold_p99_ns=2775348 warm_p50_ns=1275580 warm_p99_ns=1350423'
+    'cfbench handshake workers=2 connections=2 iterations=5 warmup=1 requests=20 cold_p50_ns=1925750 cold_p99_ns=3987598 warm_p50_ns=1378426 warm_p99_ns=1438300'
+    'cfbench handshake workers=4 connections=4 iterations=5 warmup=1 requests=40 cold_p50_ns=5158078 cold_p99_ns=18784340 warm_p50_ns=1873760 warm_p99_ns=3776515'
+    'cfbench stream mode=h2-concurrency concurrency=1 workers=1 iterations=5 warmup=1 requests=5 req_s=562.36 p50_ns=1520868 p99_ns=2319519'
+    'cfbench stream mode=h2-concurrency concurrency=8 workers=1 iterations=5 warmup=1 requests=40 req_s=847.61 p50_ns=6011774 p99_ns=7474782'
+    'cfbench stream mode=h2-concurrency concurrency=32 workers=1 iterations=5 warmup=1 requests=160 req_s=825.07 p50_ns=24894153 p99_ns=29128600'
+    'cfbench backpressure mode=h1-concurrency max_connections=1 offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=962.90 p50_ns=4400724 p99_ns=8432457'
+    'cfbench h1max mode=h1-shared max_connections=default default=true offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=948.66 p50_ns=5004285 p99_ns=8655843'
+    'cfbench h1max mode=h1-shared max_connections=1 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=983.74 p50_ns=4669036 p99_ns=8089142'
+    'cfbench h1max mode=h1-shared max_connections=2 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=1051.58 p50_ns=4393351 p99_ns=7216951'
+    'cfbench h1max mode=h1-shared max_connections=4 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=1142.56 p50_ns=4797200 p99_ns=7281313'
+  )
+  local ok=0 i pos
+  if [ "${#raws[@]}" -ne "${#expected_rows[@]}" ]; then
+    printf 'FAIL %s: raw cfbench rows appear %d times, expected exactly %d\n' "$group" "${#raws[@]}" "${#expected_rows[@]}" >&2
+    fail=1
+    group_fail=1
+    ok=1
+  fi
+  local actual_line expected_line actual_kind expected_kind actual_key expected_key key
+  local -a actual_keys=() expected_keys=()
+  local -A actual_map=() expected_map=()
+  for ((i = 0; i < ${#raws[@]}; i++)); do
+    actual_line="${raws[$i]}"
+    if [ "$i" -ge "${#expected_rows[@]}" ]; then
+      printf 'FAIL %s: extra raw cfbench row %d: %s\n' "$group" "$((i + 1))" "$actual_line" >&2
+      fail=1
+      group_fail=1
+      ok=1
+      continue
+    fi
+    expected_line="${expected_rows[$i]}"
+    if ! cfbench_parse_raw_row "$actual_line"; then
+      printf 'FAIL %s: malformed raw cfbench row %d: %s\n' "$group" "$((i + 1))" "$actual_line" >&2
+      fail=1
+      group_fail=1
+      ok=1
+      continue
+    fi
+    actual_kind="$cfbench_parsed_kind"
+    actual_keys=("${cfbench_parsed_keys[@]}")
+    actual_map=()
+    for key in "${!cfbench_parsed_map[@]}"; do
+      actual_map["$key"]="${cfbench_parsed_map[$key]}"
+    done
+    cfbench_parse_raw_row "$expected_line" || true
+    expected_kind="$cfbench_parsed_kind"
+    expected_keys=("${cfbench_parsed_keys[@]}")
+    expected_map=()
+    for key in "${!cfbench_parsed_map[@]}"; do
+      expected_map["$key"]="${cfbench_parsed_map[$key]}"
+    done
+    if [ "$actual_kind" != "$expected_kind" ]; then
+      printf 'FAIL %s: raw cfbench row %d kind %s, expected %s\n' "$group" "$((i + 1))" "$actual_kind" "$expected_kind" >&2
+      fail=1
+      group_fail=1
+      ok=1
+    fi
+    if [ "${#actual_keys[@]}" -ne "${#expected_keys[@]}" ]; then
+      printf 'FAIL %s: raw cfbench row %d has %d fields, expected %d\n' "$group" "$((i + 1))" "${#actual_keys[@]}" "${#expected_keys[@]}" >&2
+      fail=1
+      group_fail=1
+      ok=1
+    else
+      for ((pos = 0; pos < ${#expected_keys[@]}; pos++)); do
+        actual_key="${actual_keys[$pos]}"
+        expected_key="${expected_keys[$pos]}"
+        if [ "$actual_key" != "$expected_key" ]; then
+          printf 'FAIL %s: raw cfbench row %d field %d key %s, expected %s\n' "$group" "$((i + 1))" "$((pos + 1))" "$actual_key" "$expected_key" >&2
+          fail=1
+          group_fail=1
+          ok=1
+        elif [ "${actual_map[$actual_key]:-}" != "${expected_map[$expected_key]:-}" ]; then
+          printf 'FAIL %s: raw cfbench row %d %s=%s, expected %s\n' "$group" "$((i + 1))" "$actual_key" "${actual_map[$actual_key]:-}" "${expected_map[$expected_key]:-}" >&2
+          fail=1
+          group_fail=1
+          ok=1
+        fi
+      done
+    fi
+    case "$actual_kind" in
+    handshake)
+      cfbench_require_latency_order "$group" "$((i + 1))" cold "${actual_map[cold_p50_ns]:-}" "${actual_map[cold_p99_ns]:-}" || ok=1
+      cfbench_require_latency_order "$group" "$((i + 1))" warm "${actual_map[warm_p50_ns]:-}" "${actual_map[warm_p99_ns]:-}" || ok=1
+      local workers="${actual_map[workers]:-}"
+      local connections="${actual_map[connections]:-}"
+      local requests="${actual_map[requests]:-}"
+      if [[ $workers =~ ^[0-9]+$ && $connections =~ ^[0-9]+$ && $requests =~ ^[0-9]+$ ]]; then
+        if [ "$requests" -ne $((workers * 10)) ]; then
+          printf 'FAIL %s: raw cfbench row %d handshake requests %s, expected workers * 10 = %d\n' "$group" "$((i + 1))" "$requests" "$((workers * 10))" >&2
+          fail=1
+          group_fail=1
+          ok=1
+        fi
+        if [ "$connections" -ne "$workers" ]; then
+          printf 'FAIL %s: raw cfbench row %d handshake connections %s, expected workers %s\n' "$group" "$((i + 1))" "$connections" "$workers" >&2
+          fail=1
+          group_fail=1
+          ok=1
+        fi
+      else
+        printf 'FAIL %s: raw cfbench row %d handshake workers/connections/requests not numeric (%s, %s, %s)\n' "$group" "$((i + 1))" "$workers" "$connections" "$requests" >&2
+        fail=1
+        group_fail=1
+        ok=1
+      fi
+      ;;
+    *)
+      cfbench_require_latency_order "$group" "$((i + 1))" p50 "${actual_map[p50_ns]:-}" "${actual_map[p99_ns]:-}" || ok=1
+      if [ "${actual_map[workers]:-}" != "1" ] || [ "${actual_map[iterations]:-}" != "5" ] || [ "${actual_map[warmup]:-}" != "1" ]; then
+        printf 'FAIL %s: raw cfbench row %d batch constants workers=%s iterations=%s warmup=%s, expected workers=1 iterations=5 warmup=1\n' "$group" "$((i + 1))" "${actual_map[workers]:-}" "${actual_map[iterations]:-}" "${actual_map[warmup]:-}" >&2
+        fail=1
+        group_fail=1
+        ok=1
+      fi
+      if [ "$actual_kind" = "stream" ]; then
+        local concurrency="${actual_map[concurrency]:-}"
+        local stream_requests="${actual_map[requests]:-}"
+        if [[ $concurrency =~ ^[0-9]+$ && $stream_requests =~ ^[0-9]+$ ]]; then
+          if [ "$stream_requests" -ne $((5 * concurrency)) ]; then
+            printf 'FAIL %s: raw cfbench row %d stream requests %s, expected 5 * concurrency = %d\n' "$group" "$((i + 1))" "$stream_requests" "$((5 * concurrency))" >&2
+            fail=1
+            group_fail=1
+            ok=1
+          fi
+        else
+          printf 'FAIL %s: raw cfbench row %d stream concurrency/requests not numeric (%s, %s)\n' "$group" "$((i + 1))" "$concurrency" "$stream_requests" >&2
+          fail=1
+          group_fail=1
+          ok=1
+        fi
+      fi
+      ;;
+    esac
+  done
+  [ "$ok" -eq 0 ]
+}
+
+validate_final_cfbench_summary() {
+  local section="$1" group="$2"
+  local -a raw_lines=()
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && raw_lines+=("$line")
+  done <<<"$(printf '%s\n' "$section" | grep '^cfbench ' || true)"
+  local ok=0
+  local handshake_header='| Workers | Connections | Requests | Cold p50_ns | Cold p99_ns | Warm p50_ns | Warm p99_ns |'
+  local batch_header='| Row | Mode | Setting | Requests | req_s | p50_ns | p99_ns |'
+  local handshake_header_count batch_header_count
+  handshake_header_count="$(printf '%s\n' "$section" | grep -cxF -- "$handshake_header" || true)"
+  batch_header_count="$(printf '%s\n' "$section" | grep -cxF -- "$batch_header" || true)"
+  if [ "${handshake_header_count:-0}" -ne 1 ]; then
+    printf 'FAIL %s: handshake summary table header appears %s times, expected exactly 1\n' "$group" "${handshake_header_count:-0}" >&2
+    fail=1
+    group_fail=1
+    ok=1
+  fi
+  if [ "${batch_header_count:-0}" -ne 1 ]; then
+    printf 'FAIL %s: batch summary table header appears %s times, expected exactly 1\n' "$group" "${batch_header_count:-0}" >&2
+    fail=1
+    group_fail=1
+    ok=1
+  fi
+  local -a expected_handshake_rows=(
+    '1|1|10|1870684|2775348|1275580|1350423'
+    '2|2|20|1925750|3987598|1378426|1438300'
+    '4|4|40|5158078|18784340|1873760|3776515'
+  )
+  local -a expected_batch_rows=(
+    'stream|h2-concurrency|concurrency=1|5|562.36|1520868|2319519'
+    'stream|h2-concurrency|concurrency=8|40|847.61|6011774|7474782'
+    'stream|h2-concurrency|concurrency=32|160|825.07|24894153|29128600'
+    'backpressure|h1-concurrency|max_connections=1 offered=8|40|962.90|4400724|8432457'
+    'h1max|h1-shared|max_connections=default offered=8|40|948.66|5004285|8655843'
+    'h1max|h1-shared|max_connections=1 offered=8|40|983.74|4669036|8089142'
+    'h1max|h1-shared|max_connections=2 offered=8|40|1051.58|4393351|7216951'
+    'h1max|h1-shared|max_connections=4 offered=8|40|1142.56|4797200|7281313'
+  )
+  local sep_re='^\|[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*){6}\|$'
+  local -a hs_rows=()
+  if [ "${handshake_header_count:-0}" -ge 1 ]; then
+    local table
+    table="$(printf '%s\n' "$section" | awk -v hdr="$handshake_header" '$0 == hdr {on=1; next} on && /^\|/ {print; next} on {exit}')"
+    while IFS= read -r line; do
+      [ -n "$line" ] && hs_rows+=("$line")
+    done <<<"$table"
+  fi
+  if [ "${#hs_rows[@]}" -lt 2 ]; then
+    printf 'FAIL %s: handshake summary table body missing after header\n' "$group" >&2
+    fail=1
+    group_fail=1
+    ok=1
+  else
+    if ! printf '%s\n' "${hs_rows[0]}" | grep -qE -- "$sep_re"; then
+      printf 'FAIL %s: malformed handshake summary table separator row\n' "$group" >&2
+      fail=1
+      group_fail=1
+      ok=1
+    fi
+    local hs_data_count=$((${#hs_rows[@]} - 1))
+    if [ "$hs_data_count" -ne 3 ]; then
+      printf 'FAIL %s: handshake summary table has %d data rows, expected 3\n' "$group" "$hs_data_count" >&2
+      fail=1
+      group_fail=1
+      ok=1
+    fi
+    local i j row cleaned cell joined raw_kind raw_tuple
+    local -a cells=()
+    for ((i = 0; i < hs_data_count; i++)); do
+      row="${hs_rows[$((i + 1))]}"
+      cleaned="${row#|}"
+      cleaned="${cleaned%|}"
+      cells=()
+      IFS='|' read -r -a cells <<<"$cleaned"
+      if [ "${#cells[@]}" -ne 7 ]; then
+        printf 'FAIL %s: handshake summary row %d has %d cells, expected 7\n' "$group" "$((i + 1))" "${#cells[@]}" >&2
+        fail=1
+        group_fail=1
+        ok=1
+        continue
+      fi
+      joined=""
+      for ((j = 0; j < 7; j++)); do
+        cell="$(trim_cell "${cells[$j]}")"
+        if [ "$j" -eq 0 ]; then
+          joined="$cell"
+        else
+          joined="$joined|$cell"
+        fi
+      done
+      if [ "$i" -ge "${#expected_handshake_rows[@]}" ]; then
+        printf 'FAIL %s: extra handshake summary row %d: %s\n' "$group" "$((i + 1))" "$joined" >&2
+        fail=1
+        group_fail=1
+        ok=1
+      elif [ "$joined" != "${expected_handshake_rows[$i]}" ]; then
+        printf 'FAIL %s: handshake summary row %d is %s, expected %s\n' "$group" "$((i + 1))" "$joined" "${expected_handshake_rows[$i]}" >&2
+        fail=1
+        group_fail=1
+        ok=1
+      fi
+      if [ "$i" -lt "${#raw_lines[@]}" ] && cfbench_parse_raw_row "${raw_lines[$i]}"; then
+        raw_kind="$cfbench_parsed_kind"
+        if [ "$raw_kind" != "handshake" ]; then
+          printf 'FAIL %s: handshake summary row %d corresponds to raw kind %s, expected handshake\n' "$group" "$((i + 1))" "$raw_kind" >&2
+          fail=1
+          group_fail=1
+          ok=1
+        fi
+        raw_tuple="${cfbench_parsed_map[workers]:-}|${cfbench_parsed_map[connections]:-}|${cfbench_parsed_map[requests]:-}|${cfbench_parsed_map[cold_p50_ns]:-}|${cfbench_parsed_map[cold_p99_ns]:-}|${cfbench_parsed_map[warm_p50_ns]:-}|${cfbench_parsed_map[warm_p99_ns]:-}"
+        if [ "$joined" != "$raw_tuple" ]; then
+          printf 'FAIL %s: handshake summary row %d is %s, raw row gives %s\n' "$group" "$((i + 1))" "$joined" "$raw_tuple" >&2
+          fail=1
+          group_fail=1
+          ok=1
+        fi
+      else
+        printf 'FAIL %s: handshake summary row %d has no matching parseable raw row\n' "$group" "$((i + 1))" >&2
+        fail=1
+        group_fail=1
+        ok=1
+      fi
+    done
+  fi
+
+  local -a batch_rows=()
+  if [ "${batch_header_count:-0}" -ge 1 ]; then
+    local table
+    table="$(printf '%s\n' "$section" | awk -v hdr="$batch_header" '$0 == hdr {on=1; next} on && /^\|/ {print; next} on {exit}')"
+    while IFS= read -r line; do
+      [ -n "$line" ] && batch_rows+=("$line")
+    done <<<"$table"
+  fi
+  if [ "${#batch_rows[@]}" -lt 2 ]; then
+    printf 'FAIL %s: batch summary table body missing after header\n' "$group" >&2
+    fail=1
+    group_fail=1
+    ok=1
+  else
+    if ! printf '%s\n' "${batch_rows[0]}" | grep -qE -- "$sep_re"; then
+      printf 'FAIL %s: malformed batch summary table separator row\n' "$group" >&2
+      fail=1
+      group_fail=1
+      ok=1
+    fi
+    local batch_data_count=$((${#batch_rows[@]} - 1))
+    if [ "$batch_data_count" -ne 8 ]; then
+      printf 'FAIL %s: batch summary table has %d data rows, expected 8\n' "$group" "$batch_data_count" >&2
+      fail=1
+      group_fail=1
+      ok=1
+    fi
+    local i j row cleaned cell joined raw_index raw_kind raw_setting raw_tuple
+    local -a cells=()
+    for ((i = 0; i < batch_data_count; i++)); do
+      row="${batch_rows[$((i + 1))]}"
+      cleaned="${row#|}"
+      cleaned="${cleaned%|}"
+      cells=()
+      IFS='|' read -r -a cells <<<"$cleaned"
+      if [ "${#cells[@]}" -ne 7 ]; then
+        printf 'FAIL %s: batch summary row %d has %d cells, expected 7\n' "$group" "$((i + 1))" "${#cells[@]}" >&2
+        fail=1
+        group_fail=1
+        ok=1
+        continue
+      fi
+      joined=""
+      for ((j = 0; j < 7; j++)); do
+        cell="$(trim_cell "${cells[$j]}")"
+        if [ "$j" -lt 3 ]; then
+          cell="$(printf '%s' "$cell" | tr -d '`')"
+        fi
+        if [ "$j" -eq 0 ]; then
+          joined="$cell"
+        else
+          joined="$joined|$cell"
+        fi
+      done
+      if [ "$i" -ge "${#expected_batch_rows[@]}" ]; then
+        printf 'FAIL %s: extra batch summary row %d: %s\n' "$group" "$((i + 1))" "$joined" >&2
+        fail=1
+        group_fail=1
+        ok=1
+      elif [ "$joined" != "${expected_batch_rows[$i]}" ]; then
+        printf 'FAIL %s: batch summary row %d is %s, expected %s\n' "$group" "$((i + 1))" "$joined" "${expected_batch_rows[$i]}" >&2
+        fail=1
+        group_fail=1
+        ok=1
+      fi
+      raw_index=$((3 + i))
+      if [ "$raw_index" -lt "${#raw_lines[@]}" ] && cfbench_parse_raw_row "${raw_lines[$raw_index]}"; then
+        raw_kind="$cfbench_parsed_kind"
+        if [ "$raw_kind" = "stream" ]; then
+          raw_setting="concurrency=${cfbench_parsed_map[concurrency]:-}"
+        else
+          raw_setting="max_connections=${cfbench_parsed_map[max_connections]:-} offered=${cfbench_parsed_map[offered]:-}"
+        fi
+        raw_tuple="${raw_kind}|${cfbench_parsed_map[mode]:-}|${raw_setting}|${cfbench_parsed_map[requests]:-}|${cfbench_parsed_map[req_s]:-}|${cfbench_parsed_map[p50_ns]:-}|${cfbench_parsed_map[p99_ns]:-}"
+        if [ "$joined" != "$raw_tuple" ]; then
+          printf 'FAIL %s: batch summary row %d is %s, raw row gives %s\n' "$group" "$((i + 1))" "$joined" "$raw_tuple" >&2
+          fail=1
+          group_fail=1
+          ok=1
+        fi
+      else
+        printf 'FAIL %s: batch summary row %d has no matching parseable raw row\n' "$group" "$((i + 1))" >&2
+        fail=1
+        group_fail=1
+        ok=1
+      fi
+    done
+  fi
+  [ "$ok" -eq 0 ]
+}
+
+validate_final_cfbench_meta "$final_cfbench_section" "final-cfbench-facts" || true
+validate_final_cfbench_rows "$final_cfbench_section" "final-cfbench-facts" || true
+validate_final_cfbench_summary "$final_cfbench_section" "final-cfbench-facts" || true
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS final-cfbench-facts: final client facade section facts, metadata, raw rows, summary tables, verification rows, and limits present\n'
+fi
+
+# --- Historical client facade preservation around the final section ---
+group_fail=0
+final_cfbench_hist_count="$(grep -cxF -- "$final_cfbench_historical_heading" "$doc" || true)"
+if [ "${final_cfbench_hist_count:-0}" -ne 1 ]; then
+  printf 'FAIL final-cfbench-preservation: historical client facade heading appears %s times, expected exactly 1\n' "${final_cfbench_hist_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if [ -n "$cfbench_hist_line" ] && [ -n "$cfbench_final_line" ]; then
+  if [ "$cfbench_hist_line" -ge "$cfbench_final_line" ]; then
+    printf 'FAIL final-cfbench-preservation: historical client facade heading line %s is not before final section line %s\n' "$cfbench_hist_line" "$cfbench_final_line" >&2
+    fail=1
+    group_fail=1
+  fi
+else
+  printf 'FAIL final-cfbench-preservation: missing historical or final client facade heading for order check\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$final_cfbench_flat" | grep -qE -- 'historical[^.]*(unchanged|preserved)'; then
+  printf 'FAIL final-cfbench-preservation: missing historical unchanged or preserved statement in final section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS final-cfbench-preservation: historical client facade section preserved before final section\n'
+fi
+
+# --- Reproducing client facade benchmark command ---
+group_fail=0
+cfbench_repro_count="$(printf '%s\n' "$repro_section" | grep -oF -- "$final_cfbench_command" | wc -l | tr -d '[:space:]')"
+if [ "${cfbench_repro_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-cfbench: client facade benchmark command in Reproducing appears %s times, expected exactly 1\n' "${cfbench_repro_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+cfbench_final_command_count="$(printf '%s\n' "$final_cfbench_section" | grep -oF -- "$final_cfbench_command" | wc -l | tr -d '[:space:]')"
+if [ "${cfbench_final_command_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-cfbench: client facade benchmark command in final section appears %s times, expected at least 1\n' "${cfbench_final_command_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-cfbench: client facade benchmark command recorded in Reproducing once and final section\n'
 fi
 
 # --- Historical section preservation ---

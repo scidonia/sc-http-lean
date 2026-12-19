@@ -2038,10 +2038,12 @@ under **Recorded workstation development-loop final verification (LeanIn v0.26.0
   rows in declared arm order for groups (a) per-worker h2 connection/handshake overhead, (b) h2
   stream concurrency and h1.1 backpressure throughput/latency, and (c) h1.1 `maxConnections`
   sizing, asserting construction and shape relations only with same-run affirmative and negative
-  parser controls and never asserting measured values; the recorded run, host metadata and raw
+  parser controls and never asserting measured values; the recorded runs, host metadata and raw
   rows are in `docs/PERFORMANCE.md` under **Recorded workstation development-loop client facade
-  benchmark (LeanIn v0.26.0)**. This is an advisory, non-gating benchmark entry consistent with
-  the benchmark surface statement above:
+  benchmark (LeanIn v0.26.0)** for the historical run and **Final workstation development-loop
+  client facade benchmark and verification (LeanIn v0.26.0)** for the final re-run and final
+  verification contracts (CF, CV, csp, CL, SV, and H1 rows). This is an advisory, non-gating
+  benchmark entry consistent with the benchmark surface statement above:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
   ```
@@ -2066,7 +2068,9 @@ under **Recorded workstation development-loop final verification (LeanIn v0.26.0
 - Performance doc shape: asserts `docs/PERFORMANCE.md` carries its construction, fairness,
   cadence, and reproduction sections with the recorded facts, including the final H1 verification
   section with its construction, host, commands, recorded metadata and rows, callgrind summary,
-  limits, and cadence facts, and no process vocabulary:
+  limits, and cadence facts, and the final client facade benchmark and verification section with
+  its construction, host, commands, script hash, recorded metadata, raw rows, summary tables,
+  verification contract rows, limits, and cadence facts, and no process vocabulary:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
   ```
