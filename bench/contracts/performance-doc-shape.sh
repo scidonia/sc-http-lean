@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2016
+# shellcheck disable=SC2329
 # Contract: the performance document carries the recorded baseline with its
 # construction, fairness rule, cadence, and reproduction commands.
 #
 # Actor: a reader of docs/PERFORMANCE.md — the repository's first performance
 # record and the documented entry point for reproducing it.
 # Boundary: the document's bytes — headings, required facts, reproduction
-# commands, vocabulary. Figure values are workstation baselines that shift and
-# are deliberately never asserted (the new recorded LaneHandoff figures are
-# asserted as recorded documentation facts; existing historical values and all
-# bench driver shape values remain unasserted).
+# commands, vocabulary. Recorded documentation facts are asserted — the
+# recorded LaneHandoff figures, the final H1 verification facts, and the
+# preserved historical H1-adoption and client facade lines — while bench driver
+# shape/behavior and all other bench baseline values are never asserted.
 # Outcome: the document exists, is mdformat-clean, carries the required
 # headings and facts (the byte-identical body digest, the verified TCP_NODELAY
 # symmetry citation, the reference-instance cadence, the hyper runtime-model
@@ -29,7 +30,11 @@
 # construction, median, raw-table, limits, and cadence facts, the Paired
 # LaneHandoff mailbox run heading, its construction bullet and intro mention,
 # its raw tables, medians, decision/attribution, limits and cadence facts, its
-# reproducing commands, and the added whole-document guards.
+# reproducing commands, the final H1 verification section heading and its
+# section-scoped construction, host, command, recorded metadata and table,
+# callgrind summary, limits, and cadence facts, preserving the earlier H1
+# adoption and historical client facade sections, the H1 verification fixture
+# reproduction commands, and the added whole-document guards.
 # Run from the repository root.
 set -u
 
@@ -99,42 +104,42 @@ check_absence_control() {
 }
 
 cp -- "$control_clean" "$control_tmp/dirty-busy-spin.md"
-printf '\nbusy-spin\n' >> "$control_tmp/dirty-busy-spin.md"
+printf '\nbusy-spin\n' >>"$control_tmp/dirty-busy-spin.md"
 check_absence_control busy-spin guard_busy_spin "$control_tmp/dirty-busy-spin.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-early-vocab.md"
-printf '\nplanner\n' >> "$control_tmp/dirty-early-vocab.md"
+printf '\nplanner\n' >>"$control_tmp/dirty-early-vocab.md"
 check_absence_control early-process-vocabulary guard_early_process_vocab "$control_tmp/dirty-early-vocab.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-end-vocab.md"
-printf '\nW13\n' >> "$control_tmp/dirty-end-vocab.md"
+printf '\nW13\n' >>"$control_tmp/dirty-end-vocab.md"
 check_absence_control end-plan-vocabulary guard_end_forbidden_vocab "$control_tmp/dirty-end-vocab.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-cross-run-row.md"
-printf '\n| `h2-serve-4` | 7450.125 (7128.55–7771.70) | 4183.57\n' >> "$control_tmp/dirty-cross-run-row.md"
+printf '\n| `h2-serve-4` | 7450.125 (7128.55–7771.70) | 4183.57\n' >>"$control_tmp/dirty-cross-run-row.md"
 check_absence_control cross-run-two-column-row guard_historical_cross_run_row "$control_tmp/dirty-cross-run-row.md" "$control_clean"
 
-awk '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/ {print; print "| `h2-serve-4` | 1 | 2 |"; next} {print}' "$control_clean" > "$control_tmp/dirty-v021-row.md"
+awk '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/ {print; print "| `h2-serve-4` | 1 | 2 |"; next} {print}' "$control_clean" >"$control_tmp/dirty-v021-row.md"
 check_absence_control v021-section-h2-row guard_v021_h2_row "$control_tmp/dirty-v021-row.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-local-path.md"
-printf '\n/home/maren/example\n' >> "$control_tmp/dirty-local-path.md"
+printf '\n/home/maren/example\n' >>"$control_tmp/dirty-local-path.md"
 check_absence_control local-machine-path guard_local_home_path "$control_tmp/dirty-local-path.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-dag-path.md"
-printf '\ndag-v023\n' >> "$control_tmp/dirty-dag-path.md"
+printf '\ndag-v023\n' >>"$control_tmp/dirty-dag-path.md"
 check_absence_control dag-v023-path guard_dag_v023_path "$control_tmp/dirty-dag-path.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-scratch-path.md"
-printf '\nscratch/example\n' >> "$control_tmp/dirty-scratch-path.md"
+printf '\nscratch/example\n' >>"$control_tmp/dirty-scratch-path.md"
 check_absence_control scratch-path guard_scratch_path "$control_tmp/dirty-scratch-path.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-escape-u2014.md"
-printf '%s\n' '\u2014' >> "$control_tmp/dirty-escape-u2014.md"
+printf '%s\n' '\u2014' >>"$control_tmp/dirty-escape-u2014.md"
 check_absence_control escape-artifact-u2014 guard_escape_artifacts "$control_tmp/dirty-escape-u2014.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-escape-u2192.md"
-printf '%s\n' '\u2192' >> "$control_tmp/dirty-escape-u2192.md"
+printf '%s\n' '\u2192' >>"$control_tmp/dirty-escape-u2192.md"
 check_absence_control escape-artifact-u2192 guard_escape_artifacts "$control_tmp/dirty-escape-u2192.md" "$control_clean"
 
 if [ "$control_fail" -ne 0 ]; then
@@ -848,7 +853,7 @@ validate_ws_concurrent_raw() {
   if [ -n "$raw_table" ]; then
     while IFS= read -r line; do
       raw_lines+=("$line")
-    done <<< "$raw_table"
+    done <<<"$raw_table"
   fi
   if [ "${#raw_lines[@]}" -eq 0 ]; then
     printf 'FAIL ws-concurrent-raw: raw table body missing after header\n' >&2
@@ -859,7 +864,7 @@ validate_ws_concurrent_raw() {
     printf 'FAIL ws-concurrent-raw: malformed or missing separator row\n' >&2
     raw_ok=1
   fi
-  local data_count=$(( ${#raw_lines[@]} - 1 ))
+  local data_count=$((${#raw_lines[@]} - 1))
   if [ "$data_count" -lt 30 ]; then
     printf 'FAIL ws-concurrent-raw: missing raw rows: %d of 30 present\n' "$data_count" >&2
     raw_ok=1
@@ -899,15 +904,15 @@ validate_ws_concurrent_raw() {
     row="${raw_lines[$((i + 1))]}"
     row_no=$((i + 1))
     case "$row" in
-      \|*\|) ;;
-      *)
-        printf 'FAIL ws-concurrent-raw: malformed raw row %d: not a pipe-delimited table row\n' "$row_no" >&2
-        raw_ok=1
-        continue
-        ;;
+    \|*\|) ;;
+    *)
+      printf 'FAIL ws-concurrent-raw: malformed raw row %d: not a pipe-delimited table row\n' "$row_no" >&2
+      raw_ok=1
+      continue
+      ;;
     esac
     local -a cells=()
-    IFS='|' read -r -a cells <<< "$row"
+    IFS='|' read -r -a cells <<<"$row"
     cell_count=${#cells[@]}
     if [ "$cell_count" -ne 12 ] || [ -n "$(trim_cell "${cells[0]}")" ]; then
       printf 'FAIL ws-concurrent-raw: malformed raw row %d: expected 11 cells, got %d\n' "$row_no" "$((cell_count - 1))" >&2
@@ -926,7 +931,7 @@ validate_ws_concurrent_raw() {
     load_before="$(trim_cell "${cells[10]}")"
     load_after="$(trim_cell "${cells[11]}")"
     arm="$arm_raw"
-    if [[ "$arm" =~ $arm_code_re ]]; then
+    if [[ $arm =~ $arm_code_re ]]; then
       arm="${arm:1:${#arm}-2}"
     fi
     if [ -z "$round" ] || [ -z "$arm" ] || [ -z "$size" ] || [ -z "$connections" ] || [ -z "$in_flight" ] || [ -z "$messages" ] || [ -z "$msgs_s" ] || [ -z "$p50" ] || [ -z "$p99" ] || [ -z "$load_before" ] || [ -z "$load_after" ]; then
@@ -934,23 +939,23 @@ validate_ws_concurrent_raw() {
       raw_ok=1
       continue
     fi
-    if [[ ! "$msgs_s" =~ $msg_re ]]; then
+    if [[ ! $msgs_s =~ $msg_re ]]; then
       printf 'FAIL ws-concurrent-raw: malformed raw row %d: msgs/s %s is not a two-decimal rate\n' "$row_no" "$msgs_s" >&2
       raw_ok=1
     fi
-    if [[ ! "$p50" =~ $lat_re ]]; then
+    if [[ ! $p50 =~ $lat_re ]]; then
       printf 'FAIL ws-concurrent-raw: malformed raw row %d: p50 %s is not a latency\n' "$row_no" "$p50" >&2
       raw_ok=1
     fi
-    if [[ ! "$p99" =~ $lat_re ]]; then
+    if [[ ! $p99 =~ $lat_re ]]; then
       printf 'FAIL ws-concurrent-raw: malformed raw row %d: p99 %s is not a latency\n' "$row_no" "$p99" >&2
       raw_ok=1
     fi
-    if [[ ! "$load_before" =~ $load_re ]]; then
+    if [[ ! $load_before =~ $load_re ]]; then
       printf 'FAIL ws-concurrent-raw: malformed raw row %d: load before %s is not numeric\n' "$row_no" "$load_before" >&2
       raw_ok=1
     fi
-    if [[ ! "$load_after" =~ $load_re ]]; then
+    if [[ ! $load_after =~ $load_re ]]; then
       printf 'FAIL ws-concurrent-raw: malformed raw row %d: load after %s is not numeric\n' "$row_no" "$load_after" >&2
       raw_ok=1
     fi
@@ -969,7 +974,7 @@ validate_ws_concurrent_raw() {
       printf 'FAIL ws-concurrent-raw: extra raw row %d: round %s arm %s\n' "$row_no" "$round" "$arm" >&2
       raw_ok=1
     fi
-    if [[ "$arm" =~ $arm_re ]]; then
+    if [[ $arm =~ $arm_re ]]; then
       arm_size="${arm##*-}"
       if [ "$size" != "$arm_size" ]; then
         printf 'FAIL ws-concurrent-raw: binding mismatch at raw row %d: size %s, expected arm suffix %s for %s\n' "$row_no" "$size" "$arm_size" "$arm" >&2
@@ -1442,6 +1447,642 @@ if [ "${dispatcher_shape_count:-0}" -ne 1 ]; then
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS reproducing-lh: Paired LaneHandoff mailbox run commands and facts present\n'
+fi
+
+# --- Final H1 verification document facts ---
+final_h1_heading='## Final workstation development-loop H1 verification (LeanIn v0.26.0)'
+group_fail=0
+if ! grep -qxF -- "$final_h1_heading" "$doc"; then
+  printf 'FAIL headings-final-h1: missing final H1 verification section heading\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-final-h1: final H1 verification section heading present\n'
+fi
+
+final_h1_section="$(awk -v h="$final_h1_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+final_h1_flat="$(printf '%s\n' "$final_h1_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+group_fail=0
+require_final_h1_fact() {
+  if ! printf '%s' "$final_h1_flat" | grep -qF -- "$2"; then
+    printf 'FAIL final-h1-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_final_h1_match() {
+  if ! printf '%s' "$final_h1_flat" | grep -qE -- "$2"; then
+    printf 'FAIL final-h1-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_final_h1_opening() {
+  if ! printf '%s' "$opening_flat" | grep -qF -- "$2"; then
+    printf 'FAIL final-h1-facts: missing opening %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+
+require_final_h1_opening opening-pointer 'Final workstation development-loop H1 verification (LeanIn v0.26.0)'
+require_final_h1_opening opening-historical-preserved 'preserved'
+require_final_h1_fact measured-code-state '5d6443d6fc0a3c42b9068834e38724ac36b1b2d4'
+require_final_h1_fact before-tree 'b6baef65a4f5a303dd19420b19807642d16de4d3'
+require_final_h1_fact leanin-v023-commit '60324d8bd10a4fc0bfa0fd84263dd098b84b6a16'
+require_final_h1_fact leanin-v026-commit '8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_final_h1_fact sctls-v070-commit 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_final_h1_fact leanin-v023 'v0.23.0'
+require_final_h1_fact leanin-v026 'v0.26.0'
+require_final_h1_fact sctls-v070 'v0.7.0'
+require_final_h1_match historical-unchanged 'historical[^.]*unchanged'
+require_final_h1_fact host-guanyin 'guanyin'
+require_final_h1_fact host-kernel 'Linux 6.18.68'
+require_final_h1_fact host-nproc 'nproc=32'
+require_final_h1_fact host-cpu 'AMD Ryzen 9 7950X3D 16-Core Processor'
+require_final_h1_fact host-governor 'governor=performance'
+require_final_h1_fact lean-version 'Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)'
+require_final_h1_fact node-version 'node_version=v24.21.0'
+require_final_h1_fact valgrind-version 'valgrind_version=valgrind-3.27.1'
+require_final_h1_fact server-core 'server_cpu=2'
+require_final_h1_fact client-core 'client_cpu=3'
+require_final_h1_fact pinning 'pinning=taskset -c 2 server; taskset -c 3 client (disjoint)'
+require_final_h1_fact requests 'requests=200'
+require_final_h1_fact request-path 'path=/bench'
+require_final_h1_fact profile-shared 'bench/results/h1-callgrind/callgrind.h1-shared.out'
+require_final_h1_fact profile-compat 'bench/results/h1-callgrind/callgrind.h1-compat.out'
+require_final_h1_fact instrumentation 'callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)'
+require_final_h1_fact caveat 'these are workstation development-loop baselines; values are recorded, never asserted'
+require_final_h1_fact timestamp-before-shared '2026-12-19T07:23:24Z'
+require_final_h1_fact timestamp-before-compat '2026-12-19T07:23:32Z'
+require_final_h1_fact timestamp-after-shared '2026-12-19T07:23:39Z'
+require_final_h1_fact timestamp-after-compat '2026-12-19T07:23:46Z'
+require_final_h1_match load-before-oldshape '4\.45[[:space:]]+3\.59[[:space:]]+2\.84'
+require_final_h1_match load-after-oldshape '3\.71[[:space:]]+3\.54[[:space:]]+2\.93'
+require_final_h1_match load-before-quartet '3\.50[[:space:]]+3\.50[[:space:]]+2\.92'
+require_final_h1_match load-mid-quartet '3\.08[[:space:]]+3\.40[[:space:]]+2\.90'
+require_final_h1_match load-after-quartet '2\.62[[:space:]]+3\.29[[:space:]]+2\.87'
+require_final_h1_fact load-provenance 'outside the driver'
+require_final_h1_fact cmd-build-final "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'"
+require_final_h1_fact cmd-oldshape 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh'
+require_final_h1_fact cmd-callgrind-shared 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared'
+require_final_h1_fact cmd-callgrind-compat 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat'
+require_final_h1_fact cmd-before-tree 'TREE_BEFORE'
+require_final_h1_fact cmd-before-archive 'git archive b6baef65a4f5a303dd19420b19807642d16de4d3'
+require_final_h1_fact cmd-before-mkdir 'mkdir -p "$TREE_BEFORE/bench/.lake/packages"'
+require_final_h1_fact cmd-before-copy 'cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"'
+require_final_h1_fact cmd-before-leanin-checkout 'git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 60324d8bd10a4fc0bfa0fd84263dd098b84b6a16'
+require_final_h1_fact cmd-before-sctls-checkout 'git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_final_h1_fact cmd-before-build "nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'"
+require_final_h1_fact cmd-before-callgrind-shared 'nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared'
+require_final_h1_fact cmd-before-callgrind-compat 'nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat'
+require_final_h1_match delta-shared-ir '-7,?072,?443 Ir \(-34\.2%\)'
+require_final_h1_match delta-shared-irreq '-35,?362\.2 Ir/req \(-34\.2%\)'
+require_final_h1_match delta-shared-calls '-40,?679 (allocation calls|alloc calls) \(-26\.4%\)'
+require_final_h1_match delta-shared-alloc-ir '-648,?233 (allocation|alloc) Ir \(-25\.8%, -3,?241\.2 Ir/req\)'
+require_final_h1_match delta-compat-ir '-11,?062,?636 Ir \(-34\.9%\)'
+require_final_h1_match delta-compat-irreq '-55,?313\.2 Ir/req \(-34\.9%\)'
+require_final_h1_match delta-compat-calls '-86,?326 (allocation calls|alloc calls) \(-29\.2%\)'
+require_final_h1_match delta-compat-alloc-ir '-1,?366,?998 (allocation|alloc) Ir \(-29\.7%, -6,?835\.0 Ir/req\)'
+require_final_h1_fact limits-single-loopback 'single loopback'
+require_final_h1_fact limits-200-sequential '200 sequential'
+require_final_h1_fact limits-one-pair 'one before/after pair'
+require_final_h1_fact limits-shared-host 'shared host'
+require_final_h1_fact limits-never-asserted 'never asserted'
+require_final_h1_match limits-remeasure '[Rr]e-measure'
+require_final_h1_fact limits-h1-serving-path 'H1 serving path'
+require_final_h1_fact limits-reference-instance 'reference-instance'
+require_final_h1_match limits-replaces 'replaces these (baselines|workstation)'
+require_final_h1_fact limits-no-causal 'no timing or causal attribution'
+require_final_h1_fact body-200-byte '200-byte'
+require_final_h1_fact loopback 'loopback'
+
+validate_final_h1_oldshape_meta() {
+  local section="$1" group="$2"
+  local -a keys=(
+    timestamp uname lean_version node_version nproc cpu_model governor server_cpu
+    client_cpu pinning duration_ms arms workloads connections caveat
+  )
+  local -A expected=(
+    [timestamp]='2026-12-19T07:20:55Z'
+    [uname]='Linux 6.18.68'
+    [lean_version]='Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)'
+    [node_version]='v24.21.0'
+    [nproc]='32'
+    [cpu_model]='AMD Ryzen 9 7950X3D 16-Core Processor'
+    [governor]='performance'
+    [server_cpu]='2'
+    [client_cpu]='3'
+    [pinning]='taskset -c 2 server; taskset -c 3 client (disjoint)'
+    [duration_ms]='5000'
+    [arms]='h1-shared,h1-compat,node-h1'
+    [workloads]='d1,p16,churn'
+    [connections]='1,8,32'
+    [caveat]='these are workstation development-loop baselines; values are recorded, never asserted'
+  )
+  local -A seen=()
+  local line key value rest index=0 ok=0
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    if [[ $line != "oldshape-meta "* || $line != *=* ]]; then
+      printf 'FAIL %s: malformed oldshape-meta line: %s\n' "$group" "$line" >&2
+      fail=1
+      group_fail=1
+      ok=1
+      continue
+    fi
+    rest="${line#oldshape-meta }"
+    key="${rest%%=*}"
+    value="${rest#*=}"
+    if [ "$index" -ge "${#keys[@]}" ] || [ "$key" != "${keys[$index]}" ]; then
+      printf 'FAIL %s: oldshape-meta key %s out of expected order at position %d\n' "$group" "$key" "$((index + 1))" >&2
+      fail=1
+      group_fail=1
+      ok=1
+    fi
+    index=$((index + 1))
+    if [ -z "${expected[$key]+x}" ]; then
+      printf 'FAIL %s: unexpected oldshape-meta key %s\n' "$group" "$key" >&2
+      fail=1
+      group_fail=1
+      ok=1
+      continue
+    fi
+    if [ -n "${seen[$key]+x}" ]; then
+      printf 'FAIL %s: duplicate oldshape-meta key %s\n' "$group" "$key" >&2
+      fail=1
+      group_fail=1
+      ok=1
+      continue
+    fi
+    seen[$key]=1
+    if [ "$value" != "${expected[$key]}" ]; then
+      printf 'FAIL %s: oldshape-meta %s=%s, expected %s\n' "$group" "$key" "$value" "${expected[$key]}" >&2
+      fail=1
+      group_fail=1
+      ok=1
+    fi
+  done <<<"$(printf '%s\n' "$section" | grep '^oldshape-meta ' || true)"
+  if [ "$index" -ne "${#keys[@]}" ]; then
+    printf 'FAIL %s: oldshape-meta emitted %d lines, expected %d\n' "$group" "$index" "${#keys[@]}" >&2
+    fail=1
+    group_fail=1
+    ok=1
+  fi
+  for key in "${keys[@]}"; do
+    if [ -z "${seen[$key]+x}" ]; then
+      printf 'FAIL %s: missing oldshape-meta key %s\n' "$group" "$key" >&2
+      fail=1
+      group_fail=1
+      ok=1
+    fi
+  done
+  [ "$ok" -eq 0 ]
+}
+
+validate_final_h1_cg_meta() {
+  local section="$1" group="$2"
+  local -a blocks=()
+  local current="" line
+  while IFS= read -r line; do
+    case "$line" in
+    "cg-meta "*)
+      current+="$line"$'\n'
+      ;;
+    *)
+      if [ -n "$current" ]; then
+        blocks+=("$current")
+        current=""
+      fi
+      ;;
+    esac
+  done <<<"$(printf '%s\n' "$section")"
+  if [ -n "$current" ]; then
+    blocks+=("$current")
+  fi
+  if [ "${#blocks[@]}" -ne 4 ]; then
+    printf 'FAIL %s: found %d cg-meta blocks, expected 4\n' "$group" "${#blocks[@]}" >&2
+    fail=1
+    group_fail=1
+    return 1
+  fi
+  local -a keys=(
+    timestamp arm server_bin requests path server_cpu client_cpu pinning
+    valgrind_version lean_version node_version uname nproc cpu_model governor
+    profile instrumentation caveat
+  )
+  local -a timestamps=(
+    2026-12-19T07:23:24Z 2026-12-19T07:23:32Z
+    2026-12-19T07:23:39Z 2026-12-19T07:23:46Z
+  )
+  local -a arms=(h1-shared h1-compat h1-shared h1-compat)
+  local -a server_bins=(
+    bench/.lake/build/bin/bench-serving bench/.lake/build/bin/bench-h1-compat
+    bench/.lake/build/bin/bench-serving bench/.lake/build/bin/bench-h1-compat
+  )
+  local -a profiles=(
+    bench/results/h1-callgrind/callgrind.h1-shared.out
+    bench/results/h1-callgrind/callgrind.h1-compat.out
+    bench/results/h1-callgrind/callgrind.h1-shared.out
+    bench/results/h1-callgrind/callgrind.h1-compat.out
+  )
+  local -A constant=(
+    [requests]='200'
+    [path]='/bench'
+    [server_cpu]='2'
+    [client_cpu]='3'
+    [pinning]='taskset -c 2 server; taskset -c 3 client (disjoint)'
+    [valgrind_version]='valgrind-3.27.1'
+    [lean_version]='Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)'
+    [node_version]='v24.21.0'
+    [uname]='Linux 6.18.68'
+    [nproc]='32'
+    [cpu_model]='AMD Ryzen 9 7950X3D 16-Core Processor'
+    [governor]='performance'
+    [instrumentation]='callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)'
+    [caveat]='these are workstation development-loop baselines; values are recorded, never asserted'
+  )
+  local ok=0 idx pos key value rest expected
+  for ((idx = 0; idx < 4; idx++)); do
+    local -a blines=()
+    while IFS= read -r line; do
+      [ -n "$line" ] && blines+=("$line")
+    done <<<"${blocks[$idx]}"
+    if [ "${#blines[@]}" -ne "${#keys[@]}" ]; then
+      printf 'FAIL %s: cg-meta block %d has %d lines, expected %d\n' "$group" "$((idx + 1))" "${#blines[@]}" "${#keys[@]}" >&2
+      fail=1
+      group_fail=1
+      ok=1
+    fi
+    for ((pos = 0; pos < ${#blines[@]} && pos < ${#keys[@]}; pos++)); do
+      line="${blines[$pos]}"
+      if [[ $line != "cg-meta "* || $line != *=* ]]; then
+        printf 'FAIL %s: malformed cg-meta line in block %d: %s\n' "$group" "$((idx + 1))" "$line" >&2
+        fail=1
+        group_fail=1
+        ok=1
+        continue
+      fi
+      rest="${line#cg-meta }"
+      key="${rest%%=*}"
+      value="${rest#*=}"
+      if [ "$key" != "${keys[$pos]}" ]; then
+        printf 'FAIL %s: cg-meta block %d key %s out of expected order at position %d\n' "$group" "$((idx + 1))" "$key" "$((pos + 1))" >&2
+        fail=1
+        group_fail=1
+        ok=1
+      fi
+      case "$key" in
+      timestamp) expected="${timestamps[$idx]}" ;;
+      arm) expected="${arms[$idx]}" ;;
+      server_bin) expected="${server_bins[$idx]}" ;;
+      profile) expected="${profiles[$idx]}" ;;
+      *) expected="${constant[$key]:-}" ;;
+      esac
+      if [ -z "$expected" ]; then
+        printf 'FAIL %s: unexpected cg-meta key %s in block %d\n' "$group" "$key" "$((idx + 1))" >&2
+        fail=1
+        group_fail=1
+        ok=1
+      elif [ "$value" != "$expected" ]; then
+        printf 'FAIL %s: cg-meta block %d %s=%s, expected %s\n' "$group" "$((idx + 1))" "$key" "$value" "$expected" >&2
+        fail=1
+        group_fail=1
+        ok=1
+      fi
+    done
+  done
+  [ "$ok" -eq 0 ]
+}
+
+validate_final_h1_oldshape_rows() {
+  local section="$1" group="$2"
+  local header='| arm | workload | connections | requests | elapsed_ms | req_s |'
+  local header_count
+  header_count="$(printf '%s\n' "$section" | grep -cxF -- "$header" || true)"
+  if [ "${header_count:-0}" -ne 1 ]; then
+    printf 'FAIL %s: old-shape table header appears %s times, expected exactly 1\n' "$group" "${header_count:-0}" >&2
+    fail=1
+    group_fail=1
+    return 1
+  fi
+  local table
+  table="$(printf '%s\n' "$section" | awk -v hdr="$header" '$0 == hdr {on=1; next} on && /^\|/ {print; next} on {exit}')"
+  local -a rows=()
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && rows+=("$line")
+  done <<<"$table"
+  if [ "${#rows[@]}" -lt 2 ]; then
+    printf 'FAIL %s: old-shape table body missing after header\n' "$group" >&2
+    fail=1
+    group_fail=1
+    return 1
+  fi
+  if ! printf '%s\n' "${rows[0]}" | grep -qE '^\|[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*){5}\|$'; then
+    printf 'FAIL %s: malformed old-shape table separator row\n' "$group" >&2
+    fail=1
+    group_fail=1
+  fi
+  local data_count=$((${#rows[@]} - 1))
+  if [ "$data_count" -ne 27 ]; then
+    printf 'FAIL %s: old-shape table has %d data rows, expected 27\n' "$group" "$data_count" >&2
+    fail=1
+    group_fail=1
+  fi
+  local -a expected_rows=()
+  while IFS= read -r line; do
+    [ -n "$line" ] && expected_rows+=("$line")
+  done <<'OLD_ROWS'
+h1-shared|d1|1|216820|5000.0|43364.20
+h1-shared|d1|8|491484|5002.9|98240.43
+h1-shared|d1|32|538195|5001.9|107598.05
+h1-shared|p16|1|417282|5000.4|83450.34
+h1-shared|p16|8|613927|5002.3|122727.73
+h1-shared|p16|32|653227|5014.3|130273.00
+h1-shared|churn|1|53807|5000.1|10761.14
+h1-shared|churn|8|87103|5000.4|17419.23
+h1-shared|churn|32|94067|5000.9|18810.18
+h1-compat|d1|1|146912|5000.2|29380.94
+h1-compat|d1|8|287726|5001.1|57532.65
+h1-compat|d1|32|329664|5003.5|65886.72
+h1-compat|p16|1|221278|5002.1|44236.76
+h1-compat|p16|8|338738|5005.9|67667.14
+h1-compat|p16|32|366734|5016.2|73109.55
+h1-compat|churn|1|483|5009.5|96.42
+h1-compat|churn|8|3784|5008.0|755.60
+h1-compat|churn|32|12422|5009.6|2479.62
+node-h1|d1|1|244917|5000.0|48983.85
+node-h1|d1|8|459326|5002.9|91812.28
+node-h1|d1|32|465998|5005.2|93103.58
+node-h1|p16|1|576925|5000.8|115367.31
+node-h1|p16|8|571257|5004.7|114144.55
+node-h1|p16|32|573343|5012.0|114393.99
+node-h1|churn|1|60830|5000.2|12165.62
+node-h1|churn|8|86334|5000.4|17265.39
+node-h1|churn|32|91986|5000.8|18394.23
+OLD_ROWS
+  local i row cleaned joined cell
+  for ((i = 0; i < data_count; i++)); do
+    row="${rows[$((i + 1))]}"
+    cleaned="${row#|}"
+    cleaned="${cleaned%|}"
+    local -a cells=()
+    IFS='|' read -r -a cells <<<"$cleaned"
+    if [ "${#cells[@]}" -ne 6 ]; then
+      printf 'FAIL %s: old-shape row %d has %d cells, expected 6\n' "$group" "$((i + 1))" "${#cells[@]}" >&2
+      fail=1
+      group_fail=1
+      continue
+    fi
+    joined=""
+    for j in 0 1 2 3 4 5; do
+      cell="$(trim_cell "${cells[$j]}")"
+      if [ "$j" -eq 0 ]; then
+        joined="$cell"
+      else
+        joined="$joined|$cell"
+      fi
+    done
+    if [ "$i" -ge "${#expected_rows[@]}" ]; then
+      printf 'FAIL %s: extra old-shape row %d: %s\n' "$group" "$((i + 1))" "$joined" >&2
+      fail=1
+      group_fail=1
+    elif [ "$joined" != "${expected_rows[$i]}" ]; then
+      printf 'FAIL %s: old-shape row %d is %s, expected %s\n' "$group" "$((i + 1))" "$joined" "${expected_rows[$i]}" >&2
+      fail=1
+      group_fail=1
+    fi
+  done
+  return 0
+}
+
+validate_final_h1_callgrind_summary() {
+  local section="$1" group="$2"
+  local header='| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req |'
+  local header_count
+  header_count="$(printf '%s\n' "$section" | grep -cxF -- "$header" || true)"
+  if [ "${header_count:-0}" -ne 1 ]; then
+    printf 'FAIL %s: callgrind summary table header appears %s times, expected exactly 1\n' "$group" "${header_count:-0}" >&2
+    fail=1
+    group_fail=1
+    return 1
+  fi
+  local table
+  table="$(printf '%s\n' "$section" | awk -v hdr="$header" '$0 == hdr {on=1; next} on && /^\|/ {print; next} on {exit}')"
+  local -a rows=()
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && rows+=("$line")
+  done <<<"$table"
+  if [ "${#rows[@]}" -lt 2 ]; then
+    printf 'FAIL %s: callgrind summary table body missing after header\n' "$group" >&2
+    fail=1
+    group_fail=1
+    return 1
+  fi
+  local data_count=$((${#rows[@]} - 1))
+  if [ "$data_count" -ne 4 ]; then
+    printf 'FAIL %s: callgrind summary table has %d data rows, expected 4\n' "$group" "$data_count" >&2
+    fail=1
+    group_fail=1
+  fi
+  local -a expected_rows=(
+    'h1-shared|before|20697607|103488.0|153824|2510036|12550.2'
+    'h1-shared|after|13625164|68125.8|113145|1861803|9309.0'
+    'h1-compat|before|31682898|158414.5|296088|4603695|23018.5'
+    'h1-compat|after|20620262|103101.3|209762|3236697|16183.5'
+  )
+  local i row cleaned arm side side_kind version joined num
+  for ((i = 0; i < data_count; i++)); do
+    row="${rows[$((i + 1))]}"
+    cleaned="${row#|}"
+    cleaned="${cleaned%|}"
+    local -a cells=()
+    IFS='|' read -r -a cells <<<"$cleaned"
+    if [ "${#cells[@]}" -ne 7 ]; then
+      printf 'FAIL %s: callgrind summary row %d has %d cells, expected 7\n' "$group" "$((i + 1))" "${#cells[@]}" >&2
+      fail=1
+      group_fail=1
+      continue
+    fi
+    arm="$(trim_cell "${cells[0]}")"
+    arm="$(printf '%s' "$arm" | tr -d '`')"
+    side="$(trim_cell "${cells[1]}")"
+    side="$(printf '%s' "$side" | tr -d '`')"
+    if [ "$i" -ge "${#expected_rows[@]}" ]; then
+      printf 'FAIL %s: extra callgrind summary row %d: %s %s\n' "$group" "$((i + 1))" "$arm" "$side" >&2
+      fail=1
+      group_fail=1
+      continue
+    fi
+    IFS='|' read -r expected_arm side_kind _ <<<"${expected_rows[$i]}"
+    if [ "$arm" != "$expected_arm" ]; then
+      printf 'FAIL %s: callgrind summary row %d arm %s, expected %s\n' "$group" "$((i + 1))" "$arm" "$expected_arm" >&2
+      fail=1
+      group_fail=1
+    fi
+    if [ "$side_kind" = "before" ]; then
+      version='v0.23.0'
+    else
+      version='v0.26.0'
+    fi
+    case "$side" in
+    *"$side_kind"*"$version"*) ;;
+    *)
+      printf 'FAIL %s: callgrind summary row %d side %s, expected %s %s\n' "$group" "$((i + 1))" "$side" "$side_kind" "$version" >&2
+      fail=1
+      group_fail=1
+      ;;
+    esac
+    joined="$arm|$side_kind"
+    for j in 2 3 4 5 6; do
+      num="$(trim_cell "${cells[$j]}")"
+      num="${num//,/}"
+      joined="$joined|$num"
+    done
+    if [ "$joined" != "${expected_rows[$i]}" ]; then
+      printf 'FAIL %s: callgrind summary row %d is %s, expected %s\n' "$group" "$((i + 1))" "$joined" "${expected_rows[$i]}" >&2
+      fail=1
+      group_fail=1
+    fi
+  done
+  return 0
+}
+
+validate_final_h1_oldshape_meta "$final_h1_section" "final-h1-facts" || true
+validate_final_h1_cg_meta "$final_h1_section" "final-h1-facts" || true
+validate_final_h1_oldshape_rows "$final_h1_section" "final-h1-facts" || true
+validate_final_h1_callgrind_summary "$final_h1_section" "final-h1-facts" || true
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS final-h1-facts: final H1 section facts, metadata, rows, callgrind summary, and limits present\n'
+fi
+
+# --- Historical section preservation ---
+group_fail=0
+require_preservation_fact() {
+  local section="$1" name="$2" text="$3"
+  if ! printf '%s\n' "$section" | grep -qF -- "$text"; then
+    printf 'FAIL final-preservation: missing %s\n' "$name" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_preservation_line() {
+  local section="$1" line="$2"
+  if ! printf '%s\n' "$section" | grep -Fqx -- "$line"; then
+    printf 'FAIL final-preservation: missing exact historical line %s\n' "$line" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+h1_adoption_heading='## Recorded workstation development-loop H1 fast-path adoption (LeanIn v0.25.0)'
+if ! grep -qxF -- "$h1_adoption_heading" "$doc"; then
+  printf 'FAIL final-preservation: missing historical H1 fast-path adoption heading\n' >&2
+  fail=1
+  group_fail=1
+fi
+h1_adoption_section="$(awk -v h="$h1_adoption_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+h1_adoption_flat="$(printf '%s\n' "$h1_adoption_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+require_preservation_fact "$h1_adoption_flat" h1-adoption-before-tree 'b6baef65a4f5a303dd19420b19807642d16de4d3'
+require_preservation_fact "$h1_adoption_flat" h1-adoption-after-tree 'bdcf89e40049ad6b513270bb4a51acdf4654fc50'
+require_preservation_fact "$h1_adoption_flat" h1-adoption-leanin-pin 'b79cb0d482c651a50b30d4999c8f9fa90b429cb0'
+require_preservation_fact "$h1_adoption_flat" h1-adoption-sctls-pin 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_preservation_fact "$h1_adoption_flat" h1-adoption-first-timestamp '2026-12-18T23:14:26Z'
+require_preservation_fact "$h1_adoption_flat" h1-adoption-last-timestamp '2026-12-18T23:15:28Z'
+require_preservation_fact "$h1_adoption_flat" h1-adoption-shared-delta '-6,060,915 Ir (-29.2%)'
+require_preservation_fact "$h1_adoption_flat" h1-adoption-compat-delta '-9,605,093 Ir (-30.2%)'
+while IFS= read -r row; do
+  [ -n "$row" ] && require_preservation_line "$h1_adoption_section" "$row"
+done <<'H1_ADOPTION_ROWS'
+| `h1-shared` | before (`v0.23.0`) | 20,767,899 | 103,839.5 | 154,396 | 2,519,240 | 12,596.2 |
+| `h1-shared` | after (`v0.25.0`) | 14,706,984 | 73,534.9 | 117,606 | 1,940,720 | 9,703.6 |
+| `h1-compat` | before (`v0.23.0`) | 31,851,239 | 159,256.2 | 297,843 | 4,631,719 | 23,158.6 |
+| `h1-compat` | after (`v0.25.0`) | 22,246,146 | 111,230.7 | 214,856 | 3,330,283 | 16,651.4 |
+H1_ADOPTION_ROWS
+
+cfbench_historical_heading='## Recorded workstation development-loop client facade benchmark (LeanIn v0.26.0)'
+if ! grep -qxF -- "$cfbench_historical_heading" "$doc"; then
+  printf 'FAIL final-preservation: missing historical client facade benchmark heading\n' >&2
+  fail=1
+  group_fail=1
+fi
+cfbench_historical_section="$(awk -v h="$cfbench_historical_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+cfbench_historical_flat="$(printf '%s\n' "$cfbench_historical_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+require_preservation_fact "$cfbench_historical_flat" cfbench-historical-timestamp '2026-12-19T05:22:40Z'
+require_preservation_fact "$cfbench_historical_flat" cfbench-historical-head '679dbb63d887bb725976f27e639366fa992d5899'
+require_preservation_fact "$cfbench_historical_flat" cfbench-historical-sha '65855f47c6b4d8bc7113d7e9d900e45d297264c0ea877b9b6b90fcd5ee0d718d'
+while IFS= read -r row; do
+  [ -n "$row" ] && require_preservation_line "$cfbench_historical_section" "$row"
+done <<'CFBENCH_HISTORICAL_ROWS'
+cfbench handshake workers=1 connections=1 iterations=5 warmup=1 requests=10 cold_p50_ns=1990871 cold_p99_ns=2286164 warm_p50_ns=1389216 warm_p99_ns=2194109
+cfbench handshake workers=2 connections=2 iterations=5 warmup=1 requests=20 cold_p50_ns=2240888 cold_p99_ns=2683921 warm_p50_ns=1449741 warm_p99_ns=1599226
+cfbench handshake workers=4 connections=4 iterations=5 warmup=1 requests=40 cold_p50_ns=2560276 cold_p99_ns=30805940 warm_p50_ns=1925868 warm_p99_ns=4307143
+cfbench stream mode=h2-concurrency concurrency=1 workers=1 iterations=5 warmup=1 requests=5 req_s=601.19 p50_ns=1449190 p99_ns=2326941
+cfbench stream mode=h2-concurrency concurrency=8 workers=1 iterations=5 warmup=1 requests=40 req_s=784.03 p50_ns=6600210 p99_ns=8437339
+cfbench stream mode=h2-concurrency concurrency=32 workers=1 iterations=5 warmup=1 requests=160 req_s=769.52 p50_ns=26881476 p99_ns=31716504
+cfbench backpressure mode=h1-concurrency max_connections=1 offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=992.92 p50_ns=4121880 p99_ns=8612563
+cfbench h1max mode=h1-shared max_connections=default default=true offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=966.13 p50_ns=4387747 p99_ns=7551662
+cfbench h1max mode=h1-shared max_connections=1 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=902.84 p50_ns=4898851 p99_ns=8928224
+cfbench h1max mode=h1-shared max_connections=2 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=1075.93 p50_ns=4072867 p99_ns=6822624
+cfbench h1max mode=h1-shared max_connections=4 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=1192.56 p50_ns=3964992 p99_ns=6133040
+cfbench-meta timestamp=2026-12-19T05:22:40Z
+cfbench-meta host=guanyin
+cfbench-meta kernel=6.18.68
+cfbench-meta arch=x86_64
+cfbench-meta nproc=32
+cfbench-meta cpu=AMD Ryzen 9 7950X3D 16-Core Processor
+cfbench-meta governor=performance
+cfbench-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cfbench-meta lean_commit=eb6cafb7290e8bd5f2937522d8d804f58f02bafc
+cfbench-meta git_head=679dbb63d887bb725976f27e639366fa992d5899
+cfbench-meta leanin_pin=v0.26.0
+cfbench-meta pinning=none
+cfbench-meta load_before=44.42,23.76,15.05
+cfbench-meta load_after=35.27,23.03,15.00
+cfbench-meta caveat=these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance
+CFBENCH_HISTORICAL_ROWS
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS final-preservation: historical H1 adoption and client facade sections preserved\n'
+fi
+
+# --- Reproducing H1 fixture commands ---
+group_fail=0
+require_reproducing_final_h1_fact() {
+  if ! printf '%s\n' "$repro_section" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-final-h1: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_reproducing_final_h1_fact tree-before 'TREE_BEFORE'
+require_reproducing_final_h1_fact before-commit 'b6baef65a4f5a303dd19420b19807642d16de4d3'
+require_reproducing_final_h1_fact git-archive 'git archive b6baef65a4f5a303dd19420b19807642d16de4d3'
+require_reproducing_final_h1_fact leanin-copy 'bench/.lake/packages/leanin'
+require_reproducing_final_h1_fact sctls-copy 'bench/.lake/packages/sc_tls'
+require_reproducing_final_h1_fact leanin-pin '60324d8bd10a4fc0bfa0fd84263dd098b84b6a16'
+require_reproducing_final_h1_fact sctls-pin 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_reproducing_final_h1_fact oldshape-driver 'bench/scripts/run-h1-old-shape.sh'
+require_reproducing_final_h1_fact callgrind-driver 'bench/scripts/run-h1-callgrind.sh'
+require_reproducing_final_h1_fact callgrind-shared '--arm h1-shared'
+require_reproducing_final_h1_fact callgrind-compat '--arm h1-compat'
+require_reproducing_final_h1_fact build-final "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'"
+require_reproducing_final_h1_fact build-before "nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving bench-h1-compat'"
+require_reproducing_final_h1_fact oldshape-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh'
+require_reproducing_final_h1_fact callgrind-shared-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared'
+require_reproducing_final_h1_fact callgrind-compat-command 'nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat'
+require_reproducing_final_h1_fact before-callgrind-shared-command 'nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared'
+require_reproducing_final_h1_fact before-callgrind-compat-command 'nix develop "path:$TREE_BEFORE" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat'
+h1_shape_command='nix develop "path:$PWD" -c bash bench/contracts/h1-verification-shape.sh'
+h1_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- "$h1_shape_command" || true)"
+if [ "${h1_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-final-h1: h1-verification-shape command in Reproducing appears %s times, expected exactly 1\n' "${h1_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-final-h1: H1 verification fixture commands and contract named\n'
 fi
 
 group_fail=0
