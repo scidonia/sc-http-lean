@@ -150,6 +150,12 @@ implements those decisions.
   `serveH2Shared`, `SharedHandler`) keep their names where needed but are defined through
   this model; reader-facing prose and new route/arm names should prefer the queued/buffered
   terms and must not use bare "shared" for placement.
+- B4 (#193) follows B3: closes the remaining sensible H1 shape, single-acceptor **queued
+  buffered** (one caller-owned accept loop queues accepted connection bodies to a shared
+  work pool of n workers; acceptor participation/inclusion vs dedicated acceptor stated
+  explicitly and safely; existing `serveShared`/B2/B3 routes preserved), with loopback
+  contract, focused arm, and route-matrix docs. H2 queued connection-level and H2 buffered
+  remain intentionally out of the target matrix; dispatch/mailbox stays deprioritized.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
   (#150); the final verification item (#151) records the measured rows and updates the
   performance record after all code items land.
@@ -1329,6 +1335,36 @@ implements those decisions.
         "focused shape-1 bench arm dry run clean; focused contracts and standard full gate green; existing serveShared/serve routes preserved"
       ],
       "commit": "http-server-leanin: add carrier-group owner-pinned buffered H1 route"
+    },
+    {
+      "id": "B4",
+      "overlap": "advisory",
+      "overlapNote": "Follows B3 and shares Server.lean, lakefile, check, bench harness/contracts, and README/AGENTS/PERFORMANCE docs additively; depends on B3 so edits serialize.",
+      "title": "Single-acceptor queued buffered H1 serving route",
+      "outcome": "Adds the remaining sensible H1 shape: one caller-owned accept loop queues accepted connection bodies to a shared work pool of n workers (topology single, placement queued, handler contract buffered, protocol h1). Acceptor participation is explicit and safe: determine and document whether the acceptor can be one of the n pool workers or whether a dedicated acceptor plus n workers is required by the caller-owned-loop architecture; record any limitation rather than hiding it. Preserves existing single pinned serveShared and carrier-group queued B2 routes/contracts; supports buffered SharedHandler semantics, failure containment/required onBodyFailure, count?/announce/request limits, n=1 control vs n>=2, clean shutdown/stop; adds loopback contract proving one accept loop, queue distribution, chosen acceptor/worker participation, buffered semantics and failure containment with same-run controls; extends focused driver with single-acceptor queued buffered arm for sensible n; updates route vocabulary/matrix docs; local dry run and standard full gate green; no generic H2/dispatch/unrelated hot-path optimization; #193 closes.",
+      "dependsOn": [
+        "B3"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check/",
+        "bench/ServeBench.lean",
+        "bench/lakefile.lean",
+        "bench/scripts/",
+        "bench/contracts/",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "AGENTS.md",
+        "packages/http-server-leanin/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "loopback route contract proves single accept loop, queued body distribution across pool, stated acceptor/worker participation, buffered semantics, n=1/n>=2 and failure containment with same-run controls",
+        "focused single-acceptor queued arm dry run clean; focused contracts and standard full gate green; existing serveShared/B2/B3 routes preserved"
+      ],
+      "commit": "http-server-leanin: add single-acceptor queued buffered H1 route"
     }
   ]
 }
