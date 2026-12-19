@@ -533,8 +533,9 @@ zero.
   runs on that owner lane with the next inline stream's handler starting only after the previous
   one returns, serializing handler execution per connection. The connection machine, reader,
   writer, body cursors, failure policy, blocking-pool response sources, stage instrument and
-  startup controls are `serveH2`'s unchanged; `serveH2` and `H2Options` keep their existing
-  behavior. `serveH2Inline` is the route the `h2-shared-n` arms drive (`bench-serving --mode h2-shared --workers n` for `n` in `{1,2,4,8}`): carrier-group/pinned/streaming/h2 with `n`
+  startup controls are `serveH2`'s unchanged; `serveH2` keeps its existing behavior when
+  `onAccepted?` is `none` (its optional trailing observer), and `H2Options` is unchanged.
+  `serveH2Inline` is the route the `h2-shared-n` arms drive (`bench-serving --mode h2-shared --workers n` for `n` in `{1,2,4,8}`): carrier-group/pinned/streaming/h2 with `n`
   workers = `n` carriers = `n` acceptors, one per carrier/worker. Optional trailing
   `onAccepted? : Option (Option Nat → IO Unit) := none` observes accepted connections through
   `PinnedConn.acceptedLoopId?` on each connection's owner lane, with `none` performing no

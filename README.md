@@ -368,7 +368,8 @@ accepting carrier's owner lane; dispatch is fixed `.inline`, so each stream's ha
 connection's owner lane with no per-stream mailbox channel, worker computation or channel work
 item, and handler execution is serialized per connection. The connection machine, reader, writer,
 body cursors, failure policy, blocking-pool response sources, stage instrument and startup
-controls are `serveH2`'s unchanged; `serveH2` and `H2Options` keep their existing behavior. On
+controls are `serveH2`'s unchanged; `serveH2` keeps its existing behavior when `onAccepted?` is
+`none` (its optional trailing observer), and `H2Options` is unchanged. On
 the five axes `serveH2Inline` is carrier-group/pinned/streaming/h2 with `n` workers = `n`
 carriers = `n` acceptors, one per carrier/worker, and it is the route the focused `h2-shared-n`
 arms drive (`bench-serving --mode h2-shared --workers n`). Its optional trailing
@@ -678,7 +679,7 @@ see `LICENSE` and `NOTICE`.
 
 ## Further reading
 
-- [http-server-leanin](packages/http-server-leanin/README.md) — the nine server routes, request
+- [http-server-leanin](packages/http-server-leanin/README.md) — the ten server routes, request
   limits, the caller-owned loop for `serveShared` and `serveH2Shared` and the context for
   `serveShared`/`StdHandler`/`Compat`, and the build and checks
 - [transport-std](packages/transport-std/README.md)
