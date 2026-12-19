@@ -12,8 +12,9 @@
 # and the response bodies/status validated by the probe and client processes.
 # Nothing inside the anchors or their frameworks is reached.
 # Outcome: each workload server mode announces its port, serves the protocol-
-# valid response with strict status/body validation (including upload
-# rejection and H2 advertised max concurrent streams), and exits 0 on stdin
+# valid response with strict status/body validation (including upload and
+# malformed-duplex rejection and H2 advertised max concurrent streams), and
+# exits 0 on stdin
 # EOF; each client run holds until stdin EOF, prints exactly one row in the
 # pinned key order with matching construction fields, completed > 0, failed = 0,
 # busy = 0, p50_ns <= p99_ns, and exits 0; synthetic row-parser controls reject
@@ -108,6 +109,8 @@ const fixed = (() => {
   return body;
 })();
 
+const duplexResponseBody = chunkedPattern(4096, 512, 0x71);
+
 function specFor(name) {
   switch (name) {
     case "default":
@@ -127,11 +130,26 @@ function specFor(name) {
     case "streaming":
       return { method: "GET", expected: chunkedPattern(4096, 512, 0x41), status: 200 };
     case "duplex":
+    case "duplex-after-malformed":
       return {
         method: "POST",
         duplex: true,
-        expected: chunkedPattern(4096, 512, 0x71),
+        expected: duplexResponseBody,
         status: 200,
+      };
+    case "duplex-bad-zero":
+      return {
+        method: "POST",
+        body: Buffer.alloc(4096),
+        status: 400,
+        malformed: true,
+      };
+    case "duplex-bad-short":
+      return {
+        method: "POST",
+        body: chunkedPattern(4096, 512, 0x31).subarray(0, 1024),
+        status: 400,
+        malformed: true,
       };
     case "subscription":
       return { method: "GET", expected: chunkedPattern(4096, 512, 0x61), status: 200 };
@@ -159,6 +177,26 @@ function checkHeaders(status, headers, spec) {
 function checkBody(body, spec) {
   if (!body.equals(spec.expected)) {
     throw new Error(`body mismatch: got ${body.length} bytes, expected ${spec.expected.length}`);
+  }
+}
+
+function checkMalformedDuplex(status, headers, body) {
+  if (status !== 400) {
+    throw new Error(`status ${status} != 400`);
+  }
+  const raw = headers["content-length"];
+  if (raw !== undefined) {
+    const text = Array.isArray(raw) ? raw[0] : raw;
+    if (!/^[0-9]+$/.test(text)) throw new Error(`invalid content-length ${text}`);
+    if (Number(text) !== body.length) {
+      throw new Error(`content-length ${text} != ${body.length}`);
+    }
+  }
+  if (body.length === 0) {
+    throw new Error("error body is empty");
+  }
+  if (body.equals(duplexResponseBody)) {
+    throw new Error("error body equals the 4096-byte duplex response");
   }
 }
 
@@ -215,7 +253,7 @@ function connectH2() {
   });
 }
 
-async function runH2(spec) {
+async function runH2(spec, validate = null) {
   const session = await connectH2();
   await new Promise((resolve, reject) => {
     let settled = false;
@@ -243,8 +281,15 @@ async function runH2(spec) {
     const maybeDone = () => {
       if (settled || !responseEnded || !requestFinished) return;
       try {
-        checkHeaders(status, responseHeaders || {}, spec);
-        checkBody(Buffer.concat(chunks), spec);
+        const body = Buffer.concat(chunks);
+        if (validate) {
+          validate(status, responseHeaders || {}, body);
+        } else if (spec.malformed) {
+          checkMalformedDuplex(status, responseHeaders || {}, body);
+        } else {
+          checkHeaders(status, responseHeaders || {}, spec);
+          checkBody(body, spec);
+        }
         finish(resolve);
       } catch (error) {
         fail(error);
@@ -339,6 +384,24 @@ function runSettings(expectation) {
   }
   if (probe === "settings-not8") {
     await runSettings("not8");
+    return;
+  }
+  if (probe === "duplex-malformed-control") {
+    const validSpec = specFor("duplex");
+    await runH2(validSpec, (status, headers, body) => {
+      let reason = null;
+      try {
+        checkMalformedDuplex(status, headers, body);
+      } catch (error) {
+        reason = error instanceof Error ? error.message : String(error);
+      }
+      if (reason === null) {
+        throw new Error(
+          `malformed-duplex check accepted status ${status} with ${body.length}-byte body`,
+        );
+      }
+      console.log(`CONTROL-PASS ${proto} ${probe}: rejected ${reason}`);
+    });
     return;
   }
   const spec = specFor(probe);
@@ -946,6 +1009,10 @@ fi
 
 if start_server h2-duplex "$BIN" --proto h2 --workload duplex; then
   probe_server h2-duplex h2 duplex
+  probe_server h2-duplex h2 duplex-bad-zero
+  probe_server h2-duplex h2 duplex-bad-short
+  probe_server h2-duplex h2 duplex-after-malformed
+  probe_server h2-duplex h2 duplex-malformed-control
   run_client_case node-h2-duplex node h2 duplex single 1 1 default 8 2 none "$SERVER_PORT"
   run_client_case hyper-h2-single-duplex hyper h2 duplex single 1 1 default 8 2 none "$SERVER_PORT"
   run_client_case hyper-h2-multi-duplex hyper h2 duplex multi 2 1 default 8 2 none "$SERVER_PORT"

@@ -369,21 +369,20 @@ async fn handle_server(
             if proto != Proto::H2 {
                 error_response("duplex requires h2")
             } else {
-                let request_body = request.into_body();
-                let expected = state.duplex_request_expected.clone();
-                tokio::spawn(async move {
-                    match request_body.collect().await {
-                        Ok(collected) => {
-                            if collected.to_bytes() != expected {
-                                eprintln!("anchor-hyper duplex request validation failed");
-                            }
-                        }
-                        Err(error) => {
-                            eprintln!("anchor-hyper duplex request read failed: {error}");
+                match request.into_body().collect().await {
+                    Ok(collected) => {
+                        if collected.to_bytes() == state.duplex_request_expected {
+                            stream_response(state.duplex_response_chunks.clone())
+                        } else {
+                            eprintln!("anchor-hyper duplex request validation failed");
+                            error_response("bad duplex")
                         }
                     }
-                });
-                stream_response(state.duplex_response_chunks.clone())
+                    Err(error) => {
+                        eprintln!("anchor-hyper duplex request read failed: {error}");
+                        error_response("bad duplex")
+                    }
+                }
             }
         }
     };
