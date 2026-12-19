@@ -99,6 +99,11 @@ implements those decisions.
  after the 20-arm matrix (granted during review, historical measurements preserved) plus
  the bench mode/matrix/contract and AGENTS inventory changes; V1 remains owner of final
  post-merge measured rows and new-section assertions.
+- LeanIn v0.26.0 is tagged on `8e75510` (release `df967f3`): includes P259 public
+ `Runtime.servePinned` (caller-owned pinned serve entry) and D254 `serveSingleOwner` docs
+ clarification plus A255/L256/R248. U26 (#183) pins v0.26.0 and refreshes stale
+ current-pin docs (#181); H2C (#179) implements the caller-owned/shared HTTP/2 route on
+ `Runtime.servePinned` and depends H2S/U26. V1 joins both items.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
  (#150); the final verification item (#151) records the measured rows and updates the
  performance record after all code items land.
@@ -983,6 +988,74 @@ implements those decisions.
       "commit": "bench: add the H2 serving-shape arms"
     },
     {
+      "id": "U26",
+      "overlap": "advisory",
+      "overlapNote": "Pin surfaces and current-pin docs/AGENTS/PERFORMANCE are shared with U25/H2B/L1/F3V/V1 and package READMEs; additive/current-pin refresh, advisory; depends U25.",
+      "title": "Pin LeanIn v0.26.0 and refresh current-pin docs",
+      "outcome": "LeanIn v0.26.0 (tag 8e75510, release df967f3; includes P259 Runtime.servePinned, D254 serveSingleOwner docs, A255/L256/R248) pinned across all surfaces with materialized rev read-back; standard full gate and existing contracts green; current-pin docs and stale v0.23.0 mentions refreshed (THIRD_PARTY, websocket README, TransportLeanin Exchange/Pool comments, WebSocketLeanin Socket comments, README/package READMEs/AGENTS/PERFORMANCE current-pin statements) preserving historical rows; closes #181 and #183.",
+      "dependsOn": [
+        "F1",
+        "U25"
+      ],
+      "ownedPaths": [
+        "bench/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "tests/suite/lakefile.lean",
+        "tests/suite/lake-manifest.json",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "packages/http-server-leanin/README.md",
+        "packages/transport-leanin/README.md",
+        "packages/websocket-leanin/README.md",
+        "AGENTS.md",
+        "THIRD_PARTY.md",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+        "bench/scripts/H1-VERIFICATION.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "manifest/lakefile rev read-back equals 8e75510b78165c89c7d1f1207c4e1de42dc093f8 v0.26.0; standard gate and existing contracts green",
+        "current-pin docs refreshed accurately with historical rows preserved; #181/#183 close"
+      ],
+      "commit": "leanin: pin v0.26.0 and refresh current-pin docs"
+    },
+    {
+      "id": "H2C",
+      "overlap": "advisory",
+      "overlapNote": "H2.lean/lakefile/package README/AGENTS are shared with H2S/U26/H2B and client docs; additive caller-owned H2 route, advisory; consumes U26's v0.26.0 Runtime.servePinned and H2S's shared H2 core.",
+      "title": "Caller-owned/shared HTTP/2 serve route using Runtime.servePinned",
+      "outcome": "Adds the caller-owned/shared HTTP/2 serve route on LeanIn v0.26.0 public Runtime.servePinned: caller-owned CarrierLoop accept with count?/announce/close-once rollback and stop-safe drain; non-blocking per-accepted PinnedConn -> Pinned Unit body on the accepting worker owner lane with pinned delivery installed; typed PinnedServeRefusal/PinnedServeFailure mapping; existing serveH2/serveH2Inline/serveDispatched unchanged; loopback contracts for route/refusal-control/stop-drain/owner-lane and docs; full gate green; #179 closes.",
+      "dependsOn": [
+        "H2S",
+        "U26"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/check/H2CallerOwnedServeContract.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/README.md",
+        "README.md",
+        "AGENTS.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "loopback contracts pin caller-owned accept/owner-lane body/stop-drain/typed refusals with same-run control",
+        "existing H2/mixed contracts, conformance suite and full gate green; docs updated"
+      ],
+      "commit": "http-server-leanin: add caller-owned H2 serve route using servePinned"
+    },
+    {
       "id": "V1",
       "overlap": "advisory",
       "overlapNote": "docs/PERFORMANCE.md and AGENTS.md are shared with L1/F3V/U25 final performance and check entries; V1 is last and additive, advisory.",
@@ -1005,8 +1078,10 @@ implements those decisions.
         "F3V",
         "F4",
         "U25",
+        "U26",
         "H2S",
-        "H2B"
+        "H2B",
+        "H2C"
       ],
       "ownedPaths": [
         "docs/PERFORMANCE.md",
