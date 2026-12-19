@@ -114,7 +114,9 @@ TLS session.
   `.http3` refused typed before any socket; it enforces `DestinationConfig.maxBodyBytes`, follows
   same-origin redirects with per-attempt/hop signing, and refuses cross-origin redirect hops
   typed before any foreign connection or write. The package README documents its API, typed
-  errors, and loopback contract.
+  errors, and loopback contract, and the independent no-`lake_exe` verification suite
+  `packages/transport-std/check/ClientStandaloneVerification.lean` (SV1-SV5, with its run command
+  in `AGENTS.md`) covers the standalone surface through check-owned loopback listeners.
 
 `Std.Async` has no eager close for a client socket, so the adapter's close is a best-effort TLS
 `close_notify` and socket write-half shutdown; the handle itself remains for runtime finalization.
@@ -211,7 +213,12 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   pairs canonical origin with connection security, protocol and transport configuration while
   excluding the function-valued resolver. Existing `Pool`/`H2` surfaces and the root `Http`
   import closure are unchanged. The loopback contract `transport-leanin-client-facade-contract`
-  and the package README document the facade's API, preconditions and 24-row check.
+  and the package README document the facade's API, preconditions and 24-row check; the
+  independent no-`lake_exe` verification suite
+  `packages/transport-leanin/check/ClientVerificationContract.lean` (CV1-CV12, with `GAP CV11`
+  recording documented limitations, and its focused command in `AGENTS.md`) covers the facade
+  through check-owned in-process loopback peers; the client-facade benchmark
+  `bench/contracts/client-facade-bench.sh` has its recorded rows in `docs/PERFORMANCE.md`.
 
 ### WebSocket clients
 
@@ -557,6 +564,34 @@ one `PASS` or `FAIL` line per row:
 
 ```bash
 nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-facade-contract && lake exe transport-leanin-client-facade-contract'
+```
+
+The independent verification suite
+`packages/transport-leanin/check/ClientVerificationContract.lean` has no `lake_exe` target and
+runs through the package Lake environment after `lake build TransportLeanin` with the five LeanIn
+`--load-dynlib` flags. It prints one `PASS`, `FAIL` or `GAP` line per row for CV1-CV12; `GAP CV11`
+records known limitations and never counts as a pass. Its exact focused command is in `AGENTS.md`:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/ClientVerificationContract.lean'
+```
+
+The independent standalone suite
+`packages/transport-std/check/ClientStandaloneVerification.lean` also has no `lake_exe` target
+and runs from the `transport-std` package Lake environment with no LeanIn dynamic libraries,
+printing one `PASS` or `FAIL` line per row for SV1-SV5:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneVerification.lean'
+```
+
+The client facade benchmark `bench/contracts/client-facade-bench.sh` runs from the repository root
+inside one dev-shell invocation, asserts output shape and construction relations without asserting
+measured values, and prints raw workstation development-loop rows; the recorded run, host
+metadata and raw rows are in `docs/PERFORMANCE.md`:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
 ```
 
 The linked package READMEs describe their APIs and configuration; see [Further reading](#further-reading).

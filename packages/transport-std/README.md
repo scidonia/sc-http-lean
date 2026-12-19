@@ -203,27 +203,22 @@ success, TLS verification, client identity, and post-handshake authentication co
 no name resolution, connect, or clock read happens until a run.
 
 `Client.run` binds each request to the configured `destination.origin` before any connection or
-write: a URL with no canonical `http`/`https` origin returns `Failure.transport
-(.unresolvedDestination url)`, and a different origin returns `Failure.transport (.foreignOrigin
-expected actual)`. Same-origin redirect hops are followed within `destination.redirectLimits`.
+write: a URL with no canonical `http`/`https` origin returns `Failure.transport (.unresolvedDestination url)`, and a different origin returns `Failure.transport (.foreignOrigin expected actual)`. Same-origin redirect hops are followed within `destination.redirectLimits`.
 Profile defaults are merged once into the base request, redirect resolution derives each hop from
 it, and each attempt and hop is signed afresh with a fresh signer context through the profile's
 `Signer` then the `RequestSigner`, with the injected `now`. A cross-origin redirect hop is refused
 before any foreign connection or write, as `Failure.transport (.foreignOrigin ...)` from the origin
 guard or `Failure.signer (.wrongDestination ...)` when a bound profile signer refuses it; no
 cross-origin hop is followed and no cross-origin request bytes are written. The session applies the
-destination retry policy: resolve, connect, send, and receive failures and `.protocolFailed (.wire
-.headIncomplete)` are retryable, every other typed failure is permanent, and replay additionally
+destination retry policy: resolve, connect, send, and receive failures and `.protocolFailed (.wire .headIncomplete)` are retryable, every other typed failure is permanent, and replay additionally
 requires an idempotent request and the signer policy's replay permission: a `RequestSigner` must
 have `allowRetry` true, and a profile-only signer permits no replay. Every replay re-signs from
 the unsigned hop base.
 
 Every run uses the bounded route with `destination.maxBodyBytes` through `runWithBodyLimit`; there
-is no fallback to the unbounded route. An over-limit body returns `Failure.transport (.transport
-(.protocolFailed (.wire (.bodyTooLarge limit))))`, naming the exact limit. The pooled carrier
+is no fallback to the unbounded route. An over-limit body returns `Failure.transport (.transport (.protocolFailed (.wire (.bodyTooLarge limit))))`, naming the exact limit. The pooled carrier
 supplies `exchangeBounded?` and the client sets `sendBounded?`, so runs take the bounded carrier
-route; a missing carrier bounded capability would surface as `.transport
-.cannotEnforceBodyBound` before any send.
+route; a missing carrier bounded capability would surface as `.transport .cannotEnforceBodyBound` before any send.
 
 Exchanges are serialized behind the client state mutex: the connection is acquired lazily on the
 first run, reused while the carrier reports it reusable, and closed and dropped on a non-reusable
@@ -420,6 +415,39 @@ then runs the contract from the package environment:
 
 ```bash
 nix develop "path:$PWD" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneContract.lean'
+```
+
+The independent standalone verification suite `check/ClientStandaloneVerification.lean` is
+likewise a standalone Lean file with no `lake_exe` target; it imports `TransportStd.Client` and
+the pure `Http.Client` values and runs from the package Lake environment after the root and
+package builds with no LeanIn dynamic libraries loaded. It drives the public
+`TransportStd.Client` `capabilities`, `plan`, `Client.new`, `Client.newPerWorker`, `Client.run`
+and `Client.close` entries against check-owned `Std.Async.TCP.Socket.Server` loopback listeners
+bound to `127.0.0.1` ephemeral ports, recording accepts, request heads, headers, bodies and
+closes with post-run control connections; no wall-clock read, sleep, timer, TLS peer, C peer or
+public network is used. Each row prints one `PASS <id>: ...` or `FAIL <id>: ...` line and any
+failed assertion exits nonzero; `GAP` is never used as a pass. SV1 covers pure plans, typed
+`.http2`/`.http3` construction refusals before any socket with a same-listener `.http1` control,
+`newPerWorker` returning typed `.perWorkerUnsupported` with no socket, and the standalone public
+surface; SV2 covers lazy single-connection opening, concurrent runs bound to distinct per-path
+response bodies with no pending second request bytes, idempotent close, post-close `.closed`
+refusal, and clean connection disposition with peer-observed close and fresh later connection;
+SV3 covers request line, `Host`, profile defaults/overrides and single auth header, same-origin
+redirect with per-hop signer contexts, cross-origin redirect typed refusal before foreign
+connect/write, hop cap and body bound (`bodyTooLarge 4` beside a bound-5 control); SV4 covers
+signer destination binding, whole-body/empty-body signer acceptance and refusal before request
+bytes, preflight refusals and `allowRetry`-gated retry replay; SV5 covers the standalone public
+surface and two independent clients on one listener. Existing standalone contract rows CL1-CL11
+remain covered by `check/ClientStandaloneContract.lean`. `TransportStd.Client` exposes no
+source-body route, so streaming source-body digest views are neither probed nor claimed; live
+TLS ALPN handshake is not re-run here and remains covered by the package's existing TLS contract,
+and a non-clean carrier close note is not deterministically inducible over plaintext loopback and
+remains an inspection limitation. The root command builds the root `Http` library and the package
+`TransportStd` library (including `TransportStd.Client`), then runs the suite from the package
+environment:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneVerification.lean'
 ```
 
 With the local peer present, `transport-std-check` prints one `PASS` or `FAIL` line per case; it
