@@ -541,7 +541,7 @@ zero.
   `PinnedConn.acceptedLoopId?` on each connection's owner lane, with `none` performing no
   observation call.
 - Caller-owned HTTP/2 route. `serveH2Shared` serves h2c HTTP/2 on the caller's own `CarrierLoop`
-  through LeanIn `v0.26.0`'s public `Runtime.servePinned`. The caller supplies the loop, executor,
+  through LeanIn `v0.26.1`'s public `Runtime.servePinned`. The caller supplies the loop, executor,
   its own handler context, the address, an `H2Handler` and the required `onFailure`, with
   `H2InlineOptions` (`serverSettings`, `readControls`; fixed `.inline` dispatch), optional `count?`
   and `announce`, and the route returns `IO (Except LeanIn.Runtime.PinnedServeFailure Unit)`
@@ -749,6 +749,7 @@ Run every command through the flake from the repository root.
     lake exe http-server-leanin-h1-machine-contract &&
     lake build http-server-leanin-h2-shared-serve-contract &&
     lake build http-server-leanin-h2-caller-owned-serve-contract &&
+    lake build http-server-leanin-h2-pinned-raw-op-contract &&
     lake build http-server-leanin-c12-check &&
     lake build http-server-leanin-import-closure-check &&
     lake exe http-server-leanin-import-closure-check'
@@ -804,8 +805,8 @@ Run every command through the flake from the repository root.
   built, and the block above builds the H1 machine-seam contract, the H1 compatibility fast-path
   contract, the H1 shared fast-path contract, the H1 shared-loop check, the H1 shared-group
   contract, the H1 fast-path adoption contract, the HTTP/2 shared-serve contract's module, the
-  HTTP/2 caller-owned serve contract's
-  module and `c12`'s check module for it, without running the `c12` check. The `c12` event-stream
+  HTTP/2 caller-owned serve contract's module, the HTTP/2 pinned raw-op contract's module and
+  `c12`'s check module for it, without running the `c12` check. The `c12` event-stream
   check then runs on its own under an outer `timeout`,
   because its own ten-second watchdog releases the gated producer and the guard ends a route that
   stalls outside that watchdog:
@@ -941,7 +942,9 @@ Run every command through the flake from the repository root.
     lake build http-server-leanin-h2-shared-serve-contract &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-h2-shared-serve-contract &&
     lake build http-server-leanin-h2-caller-owned-serve-contract &&
-    timeout --kill-after=1s 40s lake exe http-server-leanin-h2-caller-owned-serve-contract'
+    timeout --kill-after=1s 40s lake exe http-server-leanin-h2-caller-owned-serve-contract &&
+    lake build http-server-leanin-h2-pinned-raw-op-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-h2-pinned-raw-op-contract'
   ```
 
   The `h2-server-core-contract` covers the pure `Http.H2.Server` entry points over values with no
@@ -1000,8 +1003,37 @@ Run every command through the flake from the repository root.
   worker-0 owner-lane TID in started-then-completed order. Its stream-local failure callback rows,
   blocking-pool shutdown and stage-instrument dump are covered by source inspection and the
   existing shared-serve/failure contracts rather than this check. The
-  credit, reset-drain, dispatch, failure, shared-serve and caller-owned serve commands run under
-  the outer `timeout`; a hang is that case's failure.
+  `h2-pinned-raw-op-contract` covers the public `PinnedConn` awaited raw operations and the
+  caller-owned `Runtime.servePinned` route with check-owned loopback TCP clients, one-shot
+  gates, a wrapped non-swept `HarnessClock` for its deadline row and a `PinnedConn.awaitLeaf`
+  park gate, and no external network, peer process, live clock or fixture file. Its three rows
+  are: `pinned-await-exchange`, where `send`, `sendAll`, `sendAsync` and `sendAllAsync` deliver
+  the exact concatenated bytes in program order, `recvAsync`, `recvWith?` with default controls,
+  `recv?` and `recv` return the scripted reply bytes in order and clean EOF, zero-size
+  `sendAsync` and empty `sendAllAsync` settle `.ok ()` without wire bytes beside a one-byte
+  `sendAsync` control, every awaited operation's before/after owner-lane TID equals the
+  accepting route-call lane, and the route returns `.ok ()`; `pinned-await-stop-cancel-close-race`,
+  where a fired caller stop on `recvWith?` yields `.error .cancelled` once for the parked
+  receive beside a valid data control, a deadline armed on a wrapped non-swept `HarnessClock`
+  and advanced after the arm signal yields `.ok none` beside a data-returning control, owner
+  executor stop while `recvAsync` is pending yields the typed `.error .closed` settlement once
+  and the client observes connection close with no extra bytes, an explicit live-owner
+  `PinnedConn.close` while `recvAsync` is pending yields `.error (.io detail)` once with a
+  non-empty detail, never `.error .closed`, the client observes connection close with no extra
+  bytes and a same-row data-returning read control succeeds, operation-context cancellation of
+  `recvAsync`, `sendAsync` and `sendAllAsync` each yields `.error .cancelled` once, and
+  explicit live-owner `PinnedConn.close` followed by non-empty `sendAsync` and `sendAllAsync`
+  yields `.error (.io detail)` with a non-empty detail and no extra bytes; and
+  `serve-pinned-owner-lane-stop-drain`, where an unbound loop and another thread's loop both
+  return `.error (.refused .nonOwner)` with no announce or body, a `count? := some 2` run accepts
+  two connections on the accepting worker-0 owner lane with body entry TID equal to the
+  route-call TID, serves the second connection while the first body is parked on a gate,
+  delivers the scripted echo bytes without loss and returns `.ok ()`, executor stop while one
+  accepted body is parked keeps the route in flight until the gate release and then returns
+  `.error (.failed)` with the typed closed-await detail and no wire bytes, and a control run
+  without stop returns `.ok ()`. It prints one `PASS`/`FAIL` line per assertion and exits
+  nonzero on failure. The credit, reset-drain, dispatch, failure, shared-serve, caller-owned
+  serve and pinned raw-op commands run under the outer `timeout`; a hang is that case's failure.
 
 - `http-server-leanin` HTTP/2 seam contract. The seam contract pairs the repository's own HTTP/2
   client stack with the public `serveH2` route over one real loopback `127.0.0.1` TCP connection:
@@ -2141,7 +2173,7 @@ under **Recorded workstation development-loop final verification (LeanIn v0.26.0
 The adapter and server packages pin their native dependencies. The suite and bench require them by
 path, so their manifests inherit the adapters' resolved pins; the nested
 `http-server-leanin/check/contracts` package carries its own LeanIn requirement at the same
-`v0.26.0` tag.
+`v0.26.1` tag.
 
 - `sc_tls` is pinned to the `v0.8.0` release tag (`766d720`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -2175,13 +2207,13 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   repository does not adopt; `Tls.Session` behavior is unchanged, and the bridge requires
   OpenSSL >=3.5.0 at compile time (the dev shell provides OpenSSL 3.5.8).
 
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.26.0`
-  release tag (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`). It carries `cancelled` in
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.26.1`
+  release tag (`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`). It carries `cancelled` in
   `LeanIn.Net.Error`, reported distinctly from `deadline` (`v0.15.0` re-typed the
   `ConnectedStream` error channel from `IO.Error` to `Net.Error`); the carrier failure mapping
   keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.26.0` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.26.1` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.8.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -2241,7 +2273,7 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   sections "Spawn, select, and timer forms", "Composition: machine-to-machine call as
   semantics", and "The await story: context-independence and delivery"). The `v0.18.0`
   `race2` adoption noted above was therefore superseded. That `Runtime.select` lane park is
-  itself superseded at the current `v0.26.0` pin by the `LaneHandoff.Mpsc` owner-wake path
+  itself superseded at the current `v0.26.1` pin by the `LaneHandoff.Mpsc` owner-wake path
   described above, which removes the read cell, wake cell and `Runtime.select` park. This
   note records the upstream retirement and the dispatcher's historical adoption.
 
@@ -2373,8 +2405,9 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   retry or coalescing, and no socket refinement proof is claimed. The owner-origin commit fast
   path (#232 S2) remains deferred.
 
-  LeanIn `v0.24.0`, `v0.25.0` and `v0.26.0` are the releases on the current line; the current pin
-  is `v0.26.0` at commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8` (release commit `df967f3`).
+  LeanIn `v0.24.0`, `v0.25.0`, `v0.26.0` and `v0.26.1` are the releases on the current line; the
+  current pin is `v0.26.1` at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87` (release commit
+  `9d091e6`).
   `v0.24.0` adds controlled no-loss UDP receive and caches the
   `NETUV_RAW_CHECK` flag at context init. `v0.25.0` adds echo-path allocation/refcount/GC and
   lock/waiter-registration reductions (#243, #244), the public `Task.Async.currentOwnerLane?` and
@@ -2400,6 +2433,17 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   reductions (#256, L256); and native-registration expectation reconciliation (#248, R248).
   Existing `serveShared`/`serveSingleOwner`/`Conn.servePinned`/`servePinnedJoin`/group serving
   behavior is unchanged, and no source adoption of `Runtime.servePinned` is made by this pin move.
+
+  LeanIn `v0.26.1` is a patch release carrying #261 slice A: the ticketed raw registry fast-outs
+  when the overflow pool is empty and withdrawable raw actions skip the exact-ticket native take
+  once their completion is marked settled, with `raw_extra_count` occupancy accounting under
+  `raw_lock` and overflow occupancy consistency checked by `raw_occupancy_check` under
+  `NETUV_RAW_CHECK=1`. It changes no public API, contract or semantics. The focused
+  `http-server-leanin-h2-pinned-raw-op-contract` checks the public `PinnedConn` awaited raw
+  operations, per-call controls, cancellation and close races, and the `Runtime.servePinned`
+  owner-lane and stop-drain behavior at the patch pin; the existing pinned route and client
+  contracts are re-run at the new pin. No production source changes, and neither a response fast
+  path nor #261 slice B is included.
 
 ### LeanIn 0.10 follow-ups
 
