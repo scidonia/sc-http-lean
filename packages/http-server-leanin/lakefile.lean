@@ -327,3 +327,13 @@ lean_exe «http-server-leanin-h1-fastpath-adoption-contract» where
   root := `H1FastPathAdoptionContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 single-acceptor queued buffered route check: loopback scenarios through the public
+`HttpServerLeanin.serveSingleQueuedBuffered` route observe the dedicated acceptor on the
+caller-owned loop, queued handler distribution across the pool workers, buffered exchange and
+refusal semantics, failure containment, and the route controls. It is not a default target and
+links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h1-single-queued-contract» where
+  root := `H1SingleQueuedContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
