@@ -1304,6 +1304,16 @@ Run every command through the flake from the repository root.
   fails its loopback row with a named `setup:` failure and makes the executable exit nonzero. Each
   row prints `PASS <row-id>` or `FAIL <row-id>: <details>`.
 
+  Known issue: the command below as written exits 127 at dynamic load
+  (`libleanin_LeanIn.so: undefined symbol: np_lane_slot_new`), because
+  `ClientStreamPolicyContract` imports `TransportLeanin.H2.Outbound` and exercises
+  `LaneHandoff.Mpsc` while the command loads only the three base LeanIn libraries. Add the
+  two LaneHandoff shared-library `--load-dynlib` entries shown in the other
+  `transport-leanin` blocks (common and mpsc) before the `libleanin_LeanIn` entry; with those
+  two entries the executable runs and all 17 rows pass. The command text below and the
+  duplicate header in `packages/transport-leanin/check/ClientStreamPolicyContract.lean` are
+  left as recorded here; a separate documentation change repairs the command and header.
+
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/transport-leanin &&
