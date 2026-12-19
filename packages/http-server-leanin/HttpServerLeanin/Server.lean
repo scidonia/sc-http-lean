@@ -1988,8 +1988,8 @@ private async def observeAcceptedConnection (client : LeanIn.Runtime.Conn)
 /-- Serve buffered HTTP/1 on LeanIn's carrier-group route with queued connection placement.
 Protocol is `h1`, topology is `carrier-group` with `p` workers = `p` carriers = `p` acceptors:
 one acceptor runs on each worker/carrier, and the acceptors share one group-bound listener and
-port. Placement is `queued`: each accepted connection's body is queued on LeanIn's shared-inject
-work pool, with no per-connection pinned delivery route installed. The handler contract is
+port. Placement is `queued`: each accepted connection's body is queued on the shared work pool,
+with no per-connection pinned delivery route installed. The handler contract is
 `buffered` over `SharedHandler Context`: the complete request body is read before dispatch, and
 the response body is drained before the head declares its size. `handlerContext` is the caller's
 own value for the handler. The route applies `serveShared`'s buffered request and response
