@@ -9,14 +9,89 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
 - **Client performance package:** #196 focused harness/Node-hyper anchors/pre-optimization baseline; #197 investigation; #198 fast paths; #199 multi-worker scaling/anchors. C2/C3/C4 depend on the earlier baseline/investigation; C3/C4 can proceed in parallel and reconcile shared bench/docs surfaces advisory at acceptance.
 - **Remaining H1 shapes:** #192 carrier-group pinned buffered (shape 1), #193 single-acceptor queued buffered, #194 single-acceptor pinned streaming, chained so shared `Server.lean`/bench/docs edits serialize.
 - **Rename (#195)** runs after the route-shape and H2 fast-path items so it incorporates the final route/benchmark names; legacy `shared` identifiers remain readable until then and are defined through the topology/placement/handler-contract/protocol/count axes.
-- **sc-tls v0.8.0 bump (#205, D1)** is an additive, independent dependency bump: v0.8.0's `Tls.Handshake` is a new record-free TLS 1.3 handshake surface for future QUIC/h3, `Tls.Session` behavior is unchanged, and our dev shell OpenSSL (3.5.8) satisfies its 3.5.0 minimum. D1 pins v0.8.0 across all surfaces, updates pin docs/AGENTS, and runs the TLS/transport/websocket/interop contracts; it does not adopt or use `Tls.Handshake` yet.
+- **sc-tls v0.8.0 bump (#205, D1)** is an additive, independent dependency bump: v0.8.0's `Tls.Handshake` is a new record-free TLS 1.3 handshake surface for future QUIC/h3, `Tls.Session` behavior is unchanged, and our dev shell OpenSSL (3.5.8) satisfies its 3.5.0 minimum. D1 pins v0.8.0 across all surfaces, updates pin docs/AGENTS, and runs the TLS/transport/websocket/interop contracts; it does not adopt or use `Tls.Handshake` yet. D1 also owns `packages/http-server-leanin/README.md` for the minimal current-pin sentence update (granted at review, shared advisory with H2R; reconcile at replay/acceptance).
 - **Final verification (#203)** records final gate/benchmark/doc rows after all items land; historical rows remain preserved.
 - **Not in this wave / later:** LeanIn #261 slice B; node-cluster/hyper anchor follow-ups beyond the client scaling item; H2 queue/priority API, extra connections per worker, idle eviction/background reconnect, cookies/compression, WebSocket facade, actual H3 transport, proxy CONNECT; old open parent trackers #128/#141/#142/#143 were superseded by the merged v0.25 child items.
 
 ```json
 {
   "version": 2,
-  "amendments": [],
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "D1 review granted packages/http-server-leanin/README.md for the minimal current sc_tls pin sentence update (v0.7.0 -> v0.8.0), shared advisory with H2R; reconcile at replay.",
+      "changes": [
+        {
+          "item": "D1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "bench/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/transport-std/lakefile.lean",
+            "packages/transport-std/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "packages/websocket-std/lakefile.lean",
+            "packages/websocket-std/lake-manifest.json",
+            "tests/interop/h2/lakefile.lean",
+            "tests/interop/h2/lake-manifest.json",
+            "tests/interop/mtls/lakefile.lean",
+            "tests/interop/mtls/lake-manifest.json",
+            "tests/interop/ws/lakefile.lean",
+            "tests/interop/ws/lake-manifest.json",
+            "tests/sse/lakefile.lean",
+            "tests/sse/lake-manifest.json",
+            "tests/suite/lakefile.lean",
+            "tests/suite/lake-manifest.json",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/transport-leanin/README.md",
+            "packages/transport-std/README.md"
+          ],
+          "to": [
+            "bench/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/http-server-leanin/README.md",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/transport-std/lakefile.lean",
+            "packages/transport-std/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "packages/websocket-std/lakefile.lean",
+            "packages/websocket-std/lake-manifest.json",
+            "tests/interop/h2/lakefile.lean",
+            "tests/interop/h2/lake-manifest.json",
+            "tests/interop/mtls/lakefile.lean",
+            "tests/interop/mtls/lake-manifest.json",
+            "tests/interop/ws/lakefile.lean",
+            "tests/interop/ws/lake-manifest.json",
+            "tests/sse/lakefile.lean",
+            "tests/sse/lake-manifest.json",
+            "tests/suite/lakefile.lean",
+            "tests/suite/lake-manifest.json",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/transport-leanin/README.md",
+            "packages/transport-std/README.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    }
+  ],
   "collector": "dag/v026-next",
   "base": "efa698e8a5fb8b757a9ee7c09100e88311d090e6",
   "merge": "merge",
@@ -370,6 +445,7 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
         "packages/http-server-leanin/check/contracts/lake-manifest.json",
         "packages/http-server-leanin/lakefile.lean",
         "packages/http-server-leanin/lake-manifest.json",
+        "packages/http-server-leanin/README.md",
         "packages/transport-leanin/lakefile.lean",
         "packages/transport-leanin/lake-manifest.json",
         "packages/transport-std/lakefile.lean",
