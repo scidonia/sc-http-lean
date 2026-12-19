@@ -113,12 +113,21 @@ Output (stdout, emitted only after full validation, in this fixed order)
    body-source-reader machine-cell-join stream-dispatch h1-pool-queue driver-schedule-wait
    http-protocol runtime-other system other``. Bucket Ir sums to the total; ``calls`` is the sum
    of incoming calls of functions in that bucket.
-6. ``cinv-cg syscall symbol=<token> calls=<int> ir=<int>`` for every function whose base symbol
+6. Blocking-pool sub-attribution: ``cinv-cg blocking-pool calls=<int> ir=<int>`` aggregates
+   every function whose lowered symbol contains ``blockingpool``, ``blocking_pool`` or
+   ``spawnblocking`` (incoming calls and self Ir); followed by up to ``--top``
+   ``cinv-cg blocking-pool-symbol symbol=<token> calls=<int> ir=<int>`` rows sorted by calls
+   descending, Ir descending, symbol ascending. `blocking-pool` is a cross-cutting
+   sub-attribution independent of the 14-bucket partition; matching symbols keep their own
+   bucket classification (the real `Std_Mutex.atomically` helpers match the earlier `std_mutex`
+   rule and classify in `io-ref-latch`, while other matching `BlockingPool`/`spawnBlocking`
+   symbols fall in `runtime-other`); the 14-bucket partition and sums are unchanged.
+7. ``cinv-cg syscall symbol=<token> calls=<int> ir=<int>`` for every function whose base symbol
    matches the syscall vocabulary: exact ``syscall``, ``read``, ``write``, ``close``, ``socket``,
    ``connect``, ``recv``, ``send``, ``recvfrom``, ``sendto``, ``accept``, ``accept4``, ``poll``,
    ``epoll_wait``, ``epoll_ctl``, ``epoll_create1``, ``memcpy``, ``memmove``, ``memset``; or a
    base prefix ``uv_``, ``syscall``, ``recv``, ``send``, ``read``, ``write``, ``__libc_``.
-7. up to ``--top`` ``cinv-cg symbol symbol=<token> calls=<int> ir=<int>`` self symbols sorted by
+8. up to ``--top`` ``cinv-cg symbol symbol=<token> calls=<int> ir=<int>`` self symbols sorted by
    self Ir descending, calls descending, symbol ascending.
 
 Whitespace inside a symbol token is percent-encoded as ``%20``.
@@ -156,6 +165,7 @@ ALLOC_EXACT = frozenset(
     ("malloc", "calloc", "realloc", "free", "_Znwm", "_Znam", "_ZdlPv", "_ZdlPvm", "_ZdaPv")
 )
 ALLOC_MANGLED_PREFIXES = ("_Znwm", "_Znam", "_ZdlPv", "_ZdlPvm", "_ZdaPv")
+BLOCKING_POOL_MARKERS = ("blockingpool", "blocking_pool", "spawnblocking")
 SYSTEM_EXACT = frozenset(
     (
         "syscall",
@@ -739,6 +749,24 @@ def summarize(text, requests, top, execution="unknown"):
     for name in BUCKET_ORDER:
         lines.append(
             f"cinv-cg bucket {name} ir={bucket_ir[name]} calls={bucket_calls[name]}"
+        )
+
+    blocking_records = [
+        rec
+        for rec in parsed.functions.values()
+        if _contains_any(rec.symbol.lower(), BLOCKING_POOL_MARKERS)
+        and (rec.calls > 0 or rec.self_ir > 0)
+    ]
+    blocking_calls = sum(rec.calls for rec in blocking_records)
+    blocking_ir = sum(rec.self_ir for rec in blocking_records)
+    lines.append(f"cinv-cg blocking-pool calls={blocking_calls} ir={blocking_ir}")
+    blocking_symbols = sorted(
+        blocking_records, key=lambda rec: (-rec.calls, -rec.self_ir, rec.symbol)
+    )
+    for rec in blocking_symbols[:top]:
+        lines.append(
+            f"cinv-cg blocking-pool-symbol symbol={encode_symbol(rec.symbol)} "
+            f"calls={rec.calls} ir={rec.self_ir}"
         )
 
     syscall_records = sorted(

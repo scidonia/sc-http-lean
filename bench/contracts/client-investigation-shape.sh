@@ -41,9 +41,16 @@
 # cleanup removes while preserving pre-existing sentinel parent directories on
 # --help, refusals and bounded timing runs; a native std timing row refreshes a
 # stale cached sc_tls dependency to the manifest-pinned revision and restores
-# the original cache; all runs clean up generated driver directories,
-# temporary directories and processes. Measured performance values are never
-# asserted. Run from the repository root inside the dev shell:
+# the original cache; cinv-meta carries native_provenance immediately after
+# execution (none for interpreted rows, the 64-hex digest matching the native
+# cache .lake/cinv-provenance file for native rows), and phase 8 refuses a
+# stale or missing provenance file before any peer/rows and accepts the
+# restored matching file; the summarizer emits a cross-cutting blocking-pool
+# sub-attribution line and top blocking-pool-symbol rows between the 14 fixed
+# bucket rows and syscall rows with the 14-bucket partition unchanged; all runs
+# clean up generated driver directories, temporary directories and processes.
+# Measured performance values are never asserted. Run from the repository root
+# inside the dev shell:
 #   nix develop "path:$PWD" -c bash bench/contracts/client-investigation-shape.sh
 set -u
 
@@ -58,6 +65,9 @@ sentinels_active=0
 native_cache_dst=""
 native_cache_backup=""
 native_cache_test_active=0
+provenance_dst=""
+provenance_backup=""
+provenance_test_active=0
 cleanup_sentinels() {
   local d
   if [ "$sentinels_active" -ne 1 ]; then
@@ -79,7 +89,18 @@ restore_native_cache() {
   native_cache_backup=""
   native_cache_dst=""
 }
+restore_native_provenance() {
+  if [ "$provenance_test_active" -eq 1 ] && [ -n "$provenance_backup" ] &&
+    [ -e "$provenance_backup" ]; then
+    rm -f -- "$provenance_dst" 2>/dev/null || true
+    mv -- "$provenance_backup" "$provenance_dst" 2>/dev/null || true
+  fi
+  provenance_test_active=0
+  provenance_backup=""
+  provenance_dst=""
+}
 cleanup_tmp() {
+  restore_native_provenance
   restore_native_cache
   cleanup_sentinels
   rm -rf "$tmp_dir" 2>/dev/null || true
@@ -129,8 +150,9 @@ META_KEYS=(timestamp host kernel arch nproc nproc_all cpu_model cpu_governor
   lscpu_architecture lscpu_cpu_online lscpu_threads_per_core lscpu_cores_per_socket
   lscpu_sockets lscpu_numa_nodes cpu_online cpus_allowed_list OMP_NUM_THREADS LEAN_NUM_THREADS
   node_version cargo_version rustc_version valgrind_version lean_version lean_commit git_head
-  leanin_pin pinning server_cpus client_cpus load_before load_after mode execution arm protocol
-  workload handshake concurrency max_connections m clients requests warmup_requests
+  leanin_pin pinning server_cpus client_cpus load_before load_after mode execution
+  native_provenance arm protocol workload handshake concurrency max_connections m clients
+  requests warmup_requests
   warmup_seconds measure_seconds out_dir caveat)
 RAW_KEYS=(client mode execution protocol workload arm runtime workers declared_workers connections
   max_connections m concurrency pending_limit handshake warmup_s measure_s requests wall_s
@@ -328,6 +350,35 @@ check_no_run_dirs() {
   return 0
 }
 
+check_provenance_refusal() {
+  local label="$1" rc="$2" stdout="$3" stderr="$4" out_dir="$5" ok=1 entry
+  local expected='native binary provenance does not match current template/toolchain/adapter/dependency inputs; rerun without --no-build'
+  if [ "$rc" -eq 0 ]; then
+    log_fail "$label native provenance: exited 0, expected nonzero refusal"
+    ok=0
+  fi
+  if ! grep -Fq -- "$expected" "$stderr"; then
+    log_fail "$label native provenance: stderr missing provenance mismatch diagnostic"
+    ok=0
+  fi
+  if grep -q '^cinv-' "$stdout" "$stderr"; then
+    log_fail "$label native provenance: emitted cinv-* rows on refusal"
+    ok=0
+  fi
+  if grep -q '^PORT ' "$stdout" "$stderr"; then
+    log_fail "$label native provenance: started a peer or emitted PORT on refusal"
+    ok=0
+  fi
+  if [ -d "$out_dir" ]; then
+    for entry in "$out_dir"/*; do
+      [ -e "$entry" ] || continue
+      log_fail "$label native provenance: refusal wrote output artifact: $entry"
+      ok=0
+    done
+  fi
+  return $((1 - ok))
+}
+
 create_sentinels() {
   local d
   for d in "${sentinel_parents[@]}"; do
@@ -401,6 +452,40 @@ require_meta_match() {
   return 0
 }
 
+native_provenance_path_for_arm() {
+  case "$1" in
+  std-standalone) printf '%s' bench/results/client-investigation/native-build/std/.lake/cinv-provenance ;;
+  *) printf '%s' bench/results/client-investigation/native-build/leanin/.lake/cinv-provenance ;;
+  esac
+}
+
+check_meta_native_provenance() {
+  local label="$1" mf="$2" exec_exp="$3" arm="$4" got file fileval
+  got="$(meta_val "$mf" native_provenance)"
+  if [ "$exec_exp" = interpreted ]; then
+    if [ "$got" != none ]; then
+      log_fail "$label meta: native_provenance=$got expected none for interpreted"
+      return 1
+    fi
+    return 0
+  fi
+  if ! [[ $got =~ ^[0-9a-f]{64}$ ]]; then
+    log_fail "$label meta: native_provenance=$got is not 64 lowercase hex digits"
+    return 1
+  fi
+  file="$(native_provenance_path_for_arm "$arm")"
+  if [ ! -f "$file" ]; then
+    log_fail "$label meta: native provenance file missing: $file"
+    return 1
+  fi
+  fileval="$(tr -d '[:space:]' <"$file" 2>/dev/null || true)"
+  if [ "$got" != "$fileval" ]; then
+    log_fail "$label meta: native_provenance=$got does not match $file ($fileval)"
+    return 1
+  fi
+  return 0
+}
+
 validate_meta_block() {
   local label="$1" mf="$2" count idx key line
   count="$(wc -l <"$mf" | tr -d ' ')"
@@ -432,10 +517,27 @@ validate_meta_general() {
   require_meta_match "$label" "$mf" timestamp '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' || ok=0
   for key in host kernel arch cpu_model lscpu_architecture cpu_online cpus_allowed_list \
     node_version cargo_version rustc_version valgrind_version lean_version leanin_pin \
-    mode execution arm protocol workload handshake max_connections out_dir caveat; do
+    mode execution native_provenance arm protocol workload handshake max_connections out_dir caveat; do
     got="$(meta_val "$mf" "$key")"
     if [ -z "$got" ]; then log_fail "$label meta: $key is empty"; ok=0; fi
   done
+  require_meta_match "$label" "$mf" execution '^(interpreted|native)$' || ok=0
+  got="$(meta_val "$mf" native_provenance)"
+  case "$(meta_val "$mf" execution)" in
+  interpreted)
+    if [ "$got" != none ]; then
+      log_fail "$label meta: native_provenance=$got expected none for interpreted"
+      ok=0
+    fi
+    ;;
+  native)
+    if ! [[ $got =~ ^[0-9a-f]{64}$ ]]; then
+      log_fail "$label meta: native_provenance=$got is not 64 lowercase hex digits"
+      ok=0
+    fi
+    ;;
+  *) ;;
+  esac
   for key in nproc nproc_all; do
     require_meta_match "$label" "$mf" "$key" '^[1-9][0-9]*$' || ok=0
   done
@@ -1069,6 +1171,7 @@ verify_timing_run() {
     if [ "$arm" = std-standalone ]; then exp_conn=1; fi
     require_meta_eq "$label" "$meta" mode timing || ok=0
     require_meta_eq "$label" "$meta" execution "$expected_exec" || ok=0
+    check_meta_native_provenance "$label" "$meta" "$expected_exec" "$arm" || ok=0
     require_meta_eq "$label" "$meta" arm "$arm" || ok=0
     require_meta_eq "$label" "$meta" protocol "$proto" || ok=0
     require_meta_eq "$label" "$meta" workload "$workload" || ok=0
@@ -1123,6 +1226,16 @@ BEGIN {
   alloc_symbol_count = 0
   alloc_symbol_calls_sum = 0
   alloc_symbol_ir_sum = 0
+  blocking_seen = 0
+  blocking_calls = 0
+  blocking_ir = 0
+  blocking_symbol_count = 0
+  blocking_symbol_calls_sum = 0
+  blocking_symbol_ir_sum = 0
+  bucket_calls_sum = 0
+  bprev_calls = ""
+  bprev_ir = ""
+  bprev_sym = ""
   syscall_count = 0
   symbol_count = 0
   started_symbols = 0
@@ -1223,15 +1336,50 @@ BEGIN {
       if (iv == "" || !digits_ok(iv)) ew("line " NR ": bucket ir malformed")
       if (cv == "" || !digits_ok(cv)) ew("line " NR ": bucket calls malformed")
       bucket_sum += iv + 0
+      bucket_calls_sum += cv + 0
       bucket_idx++
       next
     }
     if (state == "alloc_symbols") ew("line " NR ": expected alloc-symbol or bucket row, got " kind)
+    if (bucket_idx != nb) ew("line " NR ": tail row before all " nb " buckets were emitted")
+    if (kind == "blocking-pool") {
+      if (n != 4) ew("line " NR ": blocking-pool row expects 4 tokens, got " n)
+      cv = kv_value(t[3], "calls")
+      iv = kv_value(t[4], "ir")
+      if (cv == "" || !digits_ok(cv)) ew("line " NR ": blocking-pool calls malformed")
+      if (iv == "" || !digits_ok(iv)) ew("line " NR ": blocking-pool ir malformed")
+      blocking_calls = cv + 0
+      blocking_ir = iv + 0
+      blocking_seen = 1
+      state = "blocking_symbols"
+      next
+    }
+    ew("line " NR ": expected blocking-pool row after all " nb " buckets, got " kind)
+  }
+  if (state == "blocking_symbols") {
+    if (kind == "blocking-pool-symbol") {
+      if (n != 5) ew("line " NR ": blocking-pool-symbol row expects 5 tokens, got " n)
+      sym = kv_value(t[3], "symbol")
+      cv = kv_value(t[4], "calls")
+      iv = kv_value(t[5], "ir")
+      if (sym == "") ew("line " NR ": blocking-pool-symbol symbol malformed")
+      if (cv == "" || !digits_ok(cv)) ew("line " NR ": blocking-pool-symbol calls malformed")
+      if (iv == "" || !digits_ok(iv)) ew("line " NR ": blocking-pool-symbol ir malformed")
+      if (blocking_symbol_count > 0) {
+        if (bprev_calls + 0 < cv + 0) ew("line " NR ": blocking-pool-symbol not sorted by calls descending")
+        if (bprev_calls + 0 == cv + 0 && bprev_ir + 0 < iv + 0) ew("line " NR ": blocking-pool-symbol not sorted by ir descending within calls")
+        if (bprev_calls + 0 == cv + 0 && bprev_ir + 0 == iv + 0 && sym < bprev_sym) ew("line " NR ": blocking-pool-symbol not sorted by symbol ascending within ties")
+      }
+      bprev_calls = cv; bprev_ir = iv; bprev_sym = sym
+      blocking_symbol_count++
+      blocking_symbol_calls_sum += cv + 0
+      blocking_symbol_ir_sum += iv + 0
+      next
+    }
     if (kind == "syscall" || kind == "symbol") {
-      if (bucket_idx != nb) ew("line " NR ": tail row before all " nb " buckets were emitted")
       state = "tail"
     } else {
-      ew("line " NR ": expected bucket row, got " kind)
+      ew("line " NR ": expected blocking-pool-symbol or tail row, got " kind)
     }
   }
   if (state == "tail") {
@@ -1281,8 +1429,10 @@ END {
   if (cat_idx <= nc) ew("incomplete category rows")
   if (!alloc_seen) ew("missing alloc summary row")
   if (bucket_idx != nb) ew("expected " nb " bucket rows, got " bucket_idx)
+  if (!blocking_seen) ew("missing blocking-pool summary row")
   if (symbol_count <= 0) ew("no top symbol rows emitted")
   if (alloc_symbol_count > top_exp + 0) ew("alloc-symbol rows " alloc_symbol_count " exceed --top " top_exp)
+  if (blocking_symbol_count > top_exp + 0) ew("blocking-pool-symbol rows " blocking_symbol_count " exceed --top " top_exp)
   if (symbol_count > top_exp + 0) ew("symbol rows " symbol_count " exceed --top " top_exp)
   if (cat_sum != total) ew("category Ir sum " cat_sum " does not equal total " total)
   if (bucket_sum != total) ew("bucket Ir sum " bucket_sum " does not equal total " total)
@@ -1290,6 +1440,12 @@ END {
     if (alloc_symbol_calls_sum != alloc_calls) ew("alloc-symbol calls sum " alloc_symbol_calls_sum " != alloc calls " alloc_calls)
     if (alloc_symbol_ir_sum != alloc_ir) ew("alloc-symbol ir sum " alloc_symbol_ir_sum " != alloc ir " alloc_ir)
   }
+  if (blocking_symbol_count < top_exp + 0) {
+    if (blocking_symbol_calls_sum != blocking_calls) ew("blocking-pool-symbol calls sum " blocking_symbol_calls_sum " != blocking-pool calls " blocking_calls)
+    if (blocking_symbol_ir_sum != blocking_ir) ew("blocking-pool-symbol ir sum " blocking_symbol_ir_sum " != blocking-pool ir " blocking_ir)
+  }
+  if (blocking_calls > bucket_calls_sum) ew("blocking-pool calls " blocking_calls " exceeds total bucket calls " bucket_calls_sum)
+  if (blocking_ir > total) ew("blocking-pool ir " blocking_ir " exceeds total Ir " total)
   printf "OK total=%d requests=%d\n", total, req_exp
 }
 ' "$file")"; then
@@ -1314,6 +1470,17 @@ cg_alloc_value() {
   # $1 file, $2 key
   awk -v key="$2" '
     $1 == "cinv-cg" && $2 == "alloc" {
+      for (i = 3; i <= NF; i++) {
+        if (index($i, key "=") == 1) { print substr($i, length(key) + 2); exit }
+      }
+    }
+  ' "$1"
+}
+
+cg_blocking_value() {
+  # $1 file, $2 key
+  awk -v key="$2" '
+    $1 == "cinv-cg" && $2 == "blocking-pool" {
       for (i = 3; i <= NF; i++) {
         if (index($i, key "=") == 1) { print substr($i, length(key) + 2); exit }
       }
@@ -1703,6 +1870,47 @@ fn=(6) custom work fn
 0 500
 EOF
 
+blocking_fixture="$fixtures/blocking-pool.prof"
+cat >"$blocking_fixture" <<'EOF'
+# synthetic blocking-pool callgrind profile fixture
+positions: line
+events: Ir
+summary: 0
+fl=(1) /fake/runtime.lean
+ob=(1) /fake/app
+fn=(1) LeanIn.Runtime.BlockingPool.take
+0 300
+cfn=(2) l_lean_BlockingPool_take_helper
+calls=2 0
+0 0
+fn=(2) l_lean_BlockingPool_take_helper
+0 400
+cfn=(3) LeanIn.Runtime.spawnBlocking
+calls=1 0
+0 0
+fn=(3) LeanIn.Runtime.spawnBlocking
+0 100
+fn=(4) LeanIn.Runtime.step
+0 1200
+cfn=(1)
+calls=3 0
+0 0
+totals: 2000
+EOF
+
+blocking_nomatch_fixture="$fixtures/blocking-pool-nomatch.prof"
+cat >"$blocking_nomatch_fixture" <<'EOF'
+# synthetic no-blocking-pool callgrind profile fixture
+positions: line
+events: Ir
+summary: 0
+fl=(1) /fake/runtime.lean
+ob=(1) /fake/app
+fn=(1) LeanIn.Runtime.step
+0 1200
+totals: 1200
+EOF
+
 sum_self_ir() {
   awk '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
@@ -1730,6 +1938,14 @@ if [ "$native_total" != 22000 ] || [ "$interpreted_total" != 10000 ]; then
 else
   printf 'PASS summarizer-fixtures: derived self Ir totals native=%s interpreted=%s\n' \
     "$native_total" "$interpreted_total"
+fi
+blocking_total="$(sum_self_ir "$blocking_fixture")"
+blocking_nomatch_total="$(sum_self_ir "$blocking_nomatch_fixture")"
+if [ "$blocking_total" != 2000 ] || [ "$blocking_nomatch_total" != 1200 ]; then
+  log_fail "fixture setup: derived blocking totals blocking=$blocking_total no-match=$blocking_nomatch_total expected 2000/1200"
+else
+  printf 'PASS summarizer-fixtures-blocking: derived self Ir totals blocking=%s no-match=%s\n' \
+    "$blocking_total" "$blocking_nomatch_total"
 fi
 
 run_cinv_summarize_positive() {
@@ -1763,6 +1979,7 @@ if run_cinv_summarize_positive cg-native "$native_fixture" native 3 20 "$native_
   for line in \
     'cinv-cg alloc-symbol symbol=operator%20new(unsigned%20long) calls=1 ir=300' \
     'cinv-cg alloc-symbol symbol=malloc calls=4 ir=1200' \
+    'cinv-cg blocking-pool calls=0 ir=0' \
     'cinv-cg syscall symbol=read calls=3 ir=600' \
     'cinv-cg syscall symbol=uv__io_poll calls=0 ir=400' \
     'cinv-cg symbol symbol=LeanIn.Runtime.step calls=0 ir=2700' \
@@ -1813,6 +2030,66 @@ else
   printf 'PASS cg-exec-echo: --execution label echoed in header while body rows stay identical\n'
 fi
 phase_clean "$cg_echo_before" "summarizer-execution-echo"
+
+cg_blocking_before=$fail
+if run_cinv_summarize_positive cg-blocking "$blocking_fixture" native 2 20 "$blocking_total"; then
+  cg_out="$tmp_dir/cg-blocking.stdout"
+  validate_cg_expected_table "cg-blocking" "$cg_out" category \
+    "alloc=0 system=0 http=0 runtime=2000 other=0" || true
+  validate_cg_expected_table "cg-blocking" "$cg_out" bucket \
+    "awaited-send-recv=0 pinned-entry-stop-item=0 io-ref-latch=0 refcount-mark=0 alloc=0 body-source-reader=0 machine-cell-join=0 stream-dispatch=0 h1-pool-queue=0 driver-schedule-wait=0 http-protocol=0 runtime-other=2000 system=0 other=0" || true
+  for line in \
+    'cinv-cg bucket runtime-other ir=2000 calls=6' \
+    'cinv-cg blocking-pool calls=6 ir=800' \
+    'cinv-cg blocking-pool-symbol symbol=LeanIn.Runtime.BlockingPool.take calls=3 ir=300' \
+    'cinv-cg blocking-pool-symbol symbol=l_lean_BlockingPool_take_helper calls=2 ir=400' \
+    'cinv-cg blocking-pool-symbol symbol=LeanIn.Runtime.spawnBlocking calls=1 ir=100'; do
+    if ! grep -Fxq -- "$line" "$cg_out"; then
+      log_fail "cg-blocking: missing expected output row: $line"
+    fi
+  done
+  if [ "$(grep -c '^cinv-cg blocking-pool-symbol ' "$cg_out" || true)" -ne 3 ]; then
+    log_fail "cg-blocking: expected 3 blocking-pool-symbol rows"
+  fi
+  if [ "$(cg_blocking_value "$cg_out" calls)" != 6 ] || [ "$(cg_blocking_value "$cg_out" ir)" != 800 ]; then
+    log_fail "cg-blocking: aggregate calls/ir=$(cg_blocking_value "$cg_out" calls)/$(cg_blocking_value "$cg_out" ir) expected 6/800"
+  fi
+  printf 'PASS cg-blocking: BlockingPool/spawnBlocking fixture emits aggregate and ordered top rows with unchanged 14-bucket partition\n'
+fi
+phase_clean "$cg_blocking_before" "summarizer-blocking-pool"
+
+cg_blocking_top_before=$fail
+if run_cinv_summarize_positive cg-blocking-top2 "$blocking_fixture" native 2 2 "$blocking_total"; then
+  cg_out="$tmp_dir/cg-blocking-top2.stdout"
+  if ! grep -Fxq -- 'cinv-cg blocking-pool calls=6 ir=800' "$cg_out"; then
+    log_fail "cg-blocking-top2: missing aggregate blocking-pool row"
+  fi
+  if [ "$(grep -c '^cinv-cg blocking-pool-symbol ' "$cg_out" || true)" -ne 2 ]; then
+    log_fail "cg-blocking-top2: expected exactly 2 blocking-pool-symbol rows for --top 2"
+  fi
+  if ! grep -Fxq -- 'cinv-cg blocking-pool-symbol symbol=LeanIn.Runtime.BlockingPool.take calls=3 ir=300' "$cg_out" ||
+    ! grep -Fxq -- 'cinv-cg blocking-pool-symbol symbol=l_lean_BlockingPool_take_helper calls=2 ir=400' "$cg_out"; then
+    log_fail "cg-blocking-top2: top-2 blocking-pool-symbol rows missing or misordered"
+  fi
+  if grep -Fq -- 'symbol=LeanIn.Runtime.spawnBlocking' "$cg_out"; then
+    log_fail "cg-blocking-top2: third blocking-pool symbol emitted despite --top 2"
+  fi
+  printf 'PASS cg-blocking-top: --top bounds and orders blocking-pool-symbol rows\n'
+fi
+phase_clean "$cg_blocking_top_before" "summarizer-blocking-pool-top"
+
+cg_blocking_nomatch_before=$fail
+if run_cinv_summarize_positive cg-blocking-nomatch "$blocking_nomatch_fixture" interpreted 1 10 "$blocking_nomatch_total"; then
+  cg_out="$tmp_dir/cg-blocking-nomatch.stdout"
+  if ! grep -Fxq -- 'cinv-cg blocking-pool calls=0 ir=0' "$cg_out"; then
+    log_fail "cg-blocking-nomatch: expected aggregate blocking-pool calls=0 ir=0"
+  fi
+  if [ "$(grep -c '^cinv-cg blocking-pool-symbol ' "$cg_out" || true)" -ne 0 ]; then
+    log_fail "cg-blocking-nomatch: emitted blocking-pool-symbol rows with no matching symbols"
+  fi
+  printf 'PASS cg-blocking-nomatch: no-match profile emits blocking-pool calls=0 ir=0 and no symbol rows\n'
+fi
+phase_clean "$cg_blocking_nomatch_before" "summarizer-blocking-pool-nomatch"
 
 expect_summary_refusal() {
   # $1 label, $2 expected substring, $3 profile path, $4 requests
@@ -2173,6 +2450,7 @@ validate_profile_flow() {
     validate_raw_relations "$label" "$meta" || ok=0
     require_meta_eq "$label" "$meta" mode profile || ok=0
     require_meta_eq "$label" "$meta" execution "$execution" || ok=0
+    check_meta_native_provenance "$label" "$meta" "$execution" "$arm" || ok=0
     require_meta_eq "$label" "$meta" arm "$arm" || ok=0
     require_meta_eq "$label" "$meta" protocol h1 || ok=0
     require_meta_eq "$label" "$meta" workload bodyless || ok=0
@@ -2505,6 +2783,104 @@ else
   printf 'PASS cache-pin: native std cache absent on this host; stale-cache refresh check gated\n'
 fi
 phase_clean "$phase7_before" "phase-7: native dependency cache pin validation and refresh"
+
+# ---------------------------------------------------------------------------
+# Phase 8: native provenance tamper refusal and matching path.
+# ---------------------------------------------------------------------------
+phase8_before=$fail
+std_native_root="${std_native_root:-bench/results/client-investigation/native-build/std}"
+std_native_bin="${std_native_bin:-$std_native_root/.lake/build/bin/cinv_driver}"
+std_prov_file="$std_native_root/.lake/cinv-provenance"
+if [ -x "$std_native_bin" ]; then
+  prov_ok=1
+  if [ ! -f "$std_prov_file" ]; then
+    log_fail "native-provenance: expected provenance file missing: $std_prov_file"
+    prov_ok=0
+  else
+    stored_prov="$(tr -d '[:space:]' <"$std_prov_file" 2>/dev/null || true)"
+    if ! [[ $stored_prov =~ ^[0-9a-f]{64}$ ]]; then
+      log_fail "native-provenance: stored provenance digest malformed: '$stored_prov'"
+      prov_ok=0
+    fi
+  fi
+  if [ "$prov_ok" -eq 1 ]; then
+    prov_backup="$std_prov_file.contract-backup.$$"
+    if [ -e "$prov_backup" ]; then
+      log_fail "native-provenance: backup path already exists: $prov_backup"
+      prov_ok=0
+    else
+      provenance_dst="$std_prov_file"
+      provenance_backup="$prov_backup"
+      provenance_test_active=1
+      if ! cp -a -- "$std_prov_file" "$prov_backup"; then
+        log_fail "native-provenance: could not back up provenance file"
+        prov_ok=0
+      else
+        # Tamper 1: replace the digest with 64 zeros.
+        if ! printf '%064d\n' 0 >"$std_prov_file"; then
+          log_fail "native-provenance: could not write tampered digest"
+          prov_ok=0
+        fi
+        if [ "$prov_ok" -eq 1 ]; then
+          prov_tmp1="$(make_run_tmp timing-native-prov-bad-digest)"
+          out_dir="$tmp_dir/out-timing-native-prov-bad-digest"
+          rm -rf "$out_dir"
+          run_cinv timing-native-prov-bad-digest 120 "" "$prov_tmp1" timing --native --no-build \
+            --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+            --arm std-standalone --protocol h1 --workload bodyless "${PIN_OPTS[@]}"
+          check_provenance_refusal "timing-native-prov-bad-digest" "$LAST_RC" \
+            "$LAST_STDOUT" "$LAST_STDERR" "$out_dir" || prov_ok=0
+          check_run_tmp_empty "timing-native-prov-bad-digest" "$prov_tmp1" || prov_ok=0
+          check_cleanup "timing-native-prov-bad-digest" "" || prov_ok=0
+        fi
+        # Tamper 2: remove the provenance file entirely.
+        rm -f -- "$std_prov_file"
+        if [ "$prov_ok" -eq 1 ]; then
+          prov_tmp2="$(make_run_tmp timing-native-prov-missing)"
+          out_dir="$tmp_dir/out-timing-native-prov-missing"
+          rm -rf "$out_dir"
+          run_cinv timing-native-prov-missing 120 "" "$prov_tmp2" timing --native --no-build \
+            --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+            --arm std-standalone --protocol h1 --workload bodyless "${PIN_OPTS[@]}"
+          check_provenance_refusal "timing-native-prov-missing" "$LAST_RC" \
+            "$LAST_STDOUT" "$LAST_STDERR" "$out_dir" || prov_ok=0
+          check_run_tmp_empty "timing-native-prov-missing" "$prov_tmp2" || prov_ok=0
+          check_cleanup "timing-native-prov-missing" "" || prov_ok=0
+        fi
+        restore_native_provenance
+        if [ ! -f "$std_prov_file" ] ||
+          [ "$(tr -d '[:space:]' <"$std_prov_file" 2>/dev/null || true)" != "$stored_prov" ]; then
+          log_fail "native-provenance: original provenance file was not restored"
+          prov_ok=0
+        fi
+        if [ "$prov_ok" -eq 1 ]; then
+          printf 'PASS native-provenance-refusal: stale and missing provenance files refused with diagnostic before peer/rows and restored\n'
+          prov_tmp3="$(make_run_tmp timing-native-prov-ok)"
+          out_dir="$tmp_dir/out-timing-native-prov-ok"
+          rm -rf "$out_dir"
+          run_cinv timing-native-prov-ok 300 "" "$prov_tmp3" timing --native --no-build \
+            --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+            --arm std-standalone --protocol h1 --workload bodyless "${PIN_OPTS[@]}"
+          verify_timing_run "timing-native-prov-ok" "$LAST_RC" "$LAST_STDOUT" "$LAST_STDERR" \
+            "$out_dir" native std-standalone h1 bodyless 0.1 0.2 1 no std_h1 || true
+          prov_meta="$(meta_val "$tmp_dir/timing-native-prov-ok.meta" native_provenance)"
+          prov_file_after="$(tr -d '[:space:]' <"$std_prov_file" 2>/dev/null || true)"
+          if [ "$LAST_RC" -ne 0 ] || [ "$prov_meta" != "$stored_prov" ] ||
+            [ "$prov_file_after" != "$stored_prov" ]; then
+            log_fail "native-provenance-match: rc=$LAST_RC meta='$prov_meta' file='$prov_file_after' expected '$stored_prov'"
+          else
+            printf 'PASS native-provenance-match: native --no-build timing row exits 0 with meta native_provenance matching the stored provenance file\n'
+          fi
+          check_run_tmp_empty "timing-native-prov-ok" "$prov_tmp3" || true
+          check_cleanup "timing-native-prov-ok" "" || true
+        fi
+      fi
+    fi
+  fi
+else
+  printf 'PASS native-provenance: native std cache absent on this host; provenance checks gated\n'
+fi
+phase_clean "$phase8_before" "phase-8: native provenance tamper refusal and matching path"
 
 # Final cleanup check.
 check_cleanup "final" "" || true

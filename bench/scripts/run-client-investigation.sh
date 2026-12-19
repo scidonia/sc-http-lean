@@ -661,7 +661,7 @@ if [ "$mode" = "profile" ]; then
   fi
 fi
 
-for tool in lake lean git timeout mkfifo sed awk getconf nproc hostname date uname python3; do
+for tool in lake lean git timeout mkfifo sed awk getconf nproc hostname date uname sha256sum find sort python3; do
   if [ "$tool" = "python3" ] && [ "$mode" != "profile" ]; then continue; fi
   if [ "$tool" = "python3" ] && [ "$mode" = "profile" ]; then continue; fi
   command -v "$tool" >/dev/null 2>&1 || fail "required tool not found: $tool"
@@ -712,6 +712,7 @@ native_build_root="bench/results/client-investigation/native-build"
 native_dir=""
 native_bin=""
 native_pkg=""
+native_provenance=""
 if [ "$arm" = "std-standalone" ]; then native_pkg="std"; else native_pkg="leanin"; fi
 clk_tck="$(getconf CLK_TCK)" || fail "getconf CLK_TCK failed"
 [[ $clk_tck =~ ^[1-9][0-9]*$ ]] || fail "CLK_TCK is not a positive integer: $clk_tck"
@@ -1096,6 +1097,7 @@ build_meta() {
   meta_vals[load_after]="$load_after"
   meta_vals[mode]="$mode"
   meta_vals[execution]="$execution_mode"
+  meta_vals[native_provenance]="${native_provenance:-none}"
   meta_vals[arm]="$arm"
   meta_vals[protocol]="$protocol"
   meta_vals[workload]="$workload"
@@ -1114,7 +1116,8 @@ build_meta() {
     lscpu_architecture lscpu_cpu_online lscpu_threads_per_core lscpu_cores_per_socket
     lscpu_sockets lscpu_numa_nodes cpu_online cpus_allowed_list OMP_NUM_THREADS LEAN_NUM_THREADS
     node_version cargo_version rustc_version valgrind_version lean_version lean_commit git_head
-    leanin_pin pinning server_cpus client_cpus load_before load_after mode execution arm protocol
+    leanin_pin pinning server_cpus client_cpus load_before load_after mode execution
+    native_provenance arm protocol
     workload handshake concurrency max_connections m clients requests warmup_requests
     warmup_seconds measure_seconds out_dir caveat)
   meta_lines=()
@@ -1220,6 +1223,66 @@ ensure_cached_dep() {
   if [ "$final_head" != "$want_rev" ]; then
     fail "cached dependency $label at $dst HEAD ${final_head:-unreadable} does not match manifest rev $want_rev after refresh"
   fi
+}
+
+native_provenance_fingerprint() {
+  local pkg="$1"
+  local pkg_dir adapter_name transport_dir pkg_manifest template
+  local sc_tls_rev sc_tls_irev leanin_rev leanin_irev
+  if [ "$pkg" = "leanin" ]; then
+    pkg_dir="packages/transport-leanin"
+    transport_dir="$pkg_dir/TransportLeanin"
+    adapter_name="transport-leanin"
+    template="bench/scripts/client-investigation-leanin-driver.lean"
+    pkg_manifest="$pkg_dir/lake-manifest.json"
+    sc_tls_rev="$(manifest_field "$pkg_manifest" sc_tls rev)"
+    sc_tls_irev="$(manifest_field "$pkg_manifest" sc_tls inputRev)"
+    leanin_rev="$(manifest_field "$pkg_manifest" leanin rev)"
+    leanin_irev="$(manifest_field "$pkg_manifest" leanin inputRev)"
+    [ -n "$sc_tls_rev" ] && [ -n "$sc_tls_irev" ] &&
+      [ -n "$leanin_rev" ] && [ -n "$leanin_irev" ] ||
+      fail "could not read native provenance dependency pins from $pkg_manifest"
+  else
+    pkg_dir="packages/transport-std"
+    transport_dir="$pkg_dir/TransportStd"
+    adapter_name="transport-std"
+    template="bench/scripts/client-investigation-std-driver.lean"
+    pkg_manifest="$pkg_dir/lake-manifest.json"
+    sc_tls_rev="$(manifest_field "$pkg_manifest" sc_tls rev)"
+    sc_tls_irev="$(manifest_field "$pkg_manifest" sc_tls inputRev)"
+    [ -n "$sc_tls_rev" ] && [ -n "$sc_tls_irev" ] ||
+      fail "could not read native provenance dependency pins from $pkg_manifest"
+  fi
+  [ -d "$transport_dir" ] || fail "native provenance input missing: $transport_dir"
+  [ -f "$pkg_dir/lakefile.lean" ] || fail "native provenance input missing: $pkg_dir/lakefile.lean"
+  [ -f "$pkg_manifest" ] || fail "native provenance input missing: $pkg_manifest"
+  [ -d Http ] || fail "native provenance input missing: Http"
+  [ -f lean-toolchain ] || fail "native provenance input missing: lean-toolchain"
+  [ -f "$native_dir/Main.lean" ] || fail "native provenance input missing: $native_dir/Main.lean"
+  cmp -s "$template" "$native_dir/Main.lean" ||
+    fail "native scratch Main.lean does not match $template"
+  {
+    printf 'schema=cinv-native-provenance-v1\n'
+    printf 'kind=%s\n' "$pkg"
+    printf 'adapter=%s\n' "$adapter_name"
+    printf 'template_sha256=%s\n' "$(sha256sum "$template" | awk '{print $1}')"
+    printf 'main_sha256=%s\n' "$(sha256sum "$native_dir/Main.lean" | awk '{print $1}')"
+    printf 'lean_toolchain_sha256=%s\n' "$(sha256sum lean-toolchain | awk '{print $1}')"
+    printf 'pin:sc_tls:rev=%s\n' "$sc_tls_rev"
+    printf 'pin:sc_tls:inputRev=%s\n' "$sc_tls_irev"
+    if [ "$pkg" = "leanin" ]; then
+      printf 'pin:leanin:rev=%s\n' "$leanin_rev"
+      printf 'pin:leanin:inputRev=%s\n' "$leanin_irev"
+    fi
+    {
+      find "$transport_dir" -type f -name '*.lean' -print
+      printf '%s\n' "$pkg_dir/lakefile.lean" "$pkg_manifest"
+      if [ -f Http.lean ]; then printf '%s\n' Http.lean; fi
+      find Http -type f -name '*.lean' -print
+    } | LC_ALL=C sort -u | while IFS= read -r path; do
+      sha256sum "$path"
+    done
+  } | sha256sum | awk '{print $1}'
 }
 
 prepare_native_driver() {
@@ -1383,12 +1446,40 @@ EOF
 EOF
   fi
 
+  local current_provenance provenance_file stored_provenance provenance_tmp
+  current_provenance="$(native_provenance_fingerprint "$pkg")" ||
+    fail "could not compute native provenance fingerprint for $pkg"
+  [[ $current_provenance =~ ^[0-9a-f]{64}$ ]] ||
+    fail "native provenance fingerprint is not 64 lowercase hex digits: '$current_provenance'"
+  provenance_file="$native_dir/.lake/cinv-provenance"
   if [ "$no_build" -eq 0 ]; then
     (cd "$native_dir" && timeout 600s lake build cinv_driver) >&2 ||
       fail "failed to build native investigation driver for $pkg under $native_dir"
+    [ -x "$native_bin" ] ||
+      fail "native driver binary missing at $native_bin after build"
+    provenance_tmp="$(mktemp "$native_dir/.lake/cinv-provenance.XXXXXX")" ||
+      fail "could not create temporary native provenance file"
+    printf '%s\n' "$current_provenance" >"$provenance_tmp" || {
+      rm -f "$provenance_tmp"
+      fail "could not write native provenance file for $pkg"
+    }
+    mv "$provenance_tmp" "$provenance_file" || {
+      rm -f "$provenance_tmp"
+      fail "could not persist native provenance file for $pkg"
+    }
+    native_provenance="$current_provenance"
+  else
+    stored_provenance=""
+    if [ -f "$provenance_file" ]; then
+      stored_provenance="$(tr -d '[:space:]' <"$provenance_file" 2>/dev/null || true)"
+    fi
+    if [ "$stored_provenance" != "$current_provenance" ]; then
+      fail "native binary provenance does not match current template/toolchain/adapter/dependency inputs; rerun without --no-build"
+    fi
+    [ -x "$native_bin" ] ||
+      fail "native driver binary missing at $native_bin (build without --no-build or remove $native_dir for a clean rebuild)"
+    native_provenance="$current_provenance"
   fi
-  [ -x "$native_bin" ] ||
-    fail "native driver binary missing at $native_bin (build without --no-build or remove $native_dir for a clean rebuild)"
 }
 
 run_profile() {
