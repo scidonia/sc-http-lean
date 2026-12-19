@@ -471,6 +471,7 @@ structure PeerShared where
   failure : Std.Mutex (Option String)
   ready : Ready
   pushRef : Std.Mutex (Option (LeanIn.Task.Item → BaseIO Unit))
+  teardown : Std.Mutex Bool
 
 def PeerShared.recordFailure (shared : PeerShared) (detail : String) : IO Unit := do
   shared.failure.atomically do
@@ -504,6 +505,97 @@ def PeerShared.push (shared : PeerShared) : IO (LeanIn.Task.Item → BaseIO Unit
     match ← get with
     | some push => pure push
     | none => pure (fun _ => pure ())
+
+def PeerShared.requestTeardown (shared : PeerShared) : IO Unit :=
+  shared.teardown.atomically do set true
+
+def PeerShared.teardownRequested (shared : PeerShared) : IO Bool :=
+  shared.teardown.atomically do pure (← get)
+
+inductive PeerIoOp where
+  | recv
+  | send
+  | shutdown
+  | accept
+  | close
+
+def PeerIoOp.label : PeerIoOp → String
+  | .recv => "recv"
+  | .send => "send"
+  | .shutdown => "shutdown"
+  | .accept => "accept"
+  | .close => "close"
+
+def PeerIoOp.libuvWhat? : PeerIoOp → Option String
+  | .recv => some "a socket read failed"
+  | .send => some "a socket write failed"
+  | .shutdown => some "shutting a socket's write side down failed"
+  | .accept => some "an accept dispatch failed"
+  | .close => none
+
+/-! Exact runtime and libuv forms that mean the connection closed, reset, or broke its pipe. Only
+these enumerated names and status codes are expected-close conditions; any other thrown error is a peer
+I/O failure that must be recorded and surfaced through the row. -/
+def peerLibuvCloseSuffixes : List String :=
+  [ "ECONNRESET (-104)"
+  , "ECONNABORTED (-103)"
+  , "EPIPE (-32)"
+  , "ECANCELED (-125)"
+  , "ENOTCONN (-107)" ]
+
+/-! Runtime teardown forms accepted only after teardown/stop was requested, never as a blanket
+teardown exemption. -/
+def peerTeardownCloseMessages : List String :=
+  [ LeanIn.Runtime.Io.loopGoneMessage
+  , LeanIn.Runtime.Io.listenerLoopGoneMessage
+  , LeanIn.Runtime.Io.stoppedLoopMessage
+  , "Io: the loop was stopped while a raw operation was outstanding"
+  , "Io: the loop aborted an operation that was parked"
+  , "Io: the connection was closed while a read was parked"
+  , "Io: the listener's accept loop was stopped"
+  , "Io: the libuv loop was stopped before the accept registered"
+  , "Io: the loop was stopped before the accept registered"
+  , "Io: the carrier loop is shutting down and has no table"
+  , "Io: the carrier loop is stopping; a read cannot be admitted"
+  , "Io: the carrier loop refused a read submission"
+  , "Io.Conn.recv: the loop refused a read submission"
+  , "Io.Conn.send: the loop refused a write submission"
+  , "Io.Conn.shutdown: the loop refused a shutdown submission"
+  , "Io.close: the shim refused to close the connection" ]
+
+def isPeerLibuvCloseForm (op : PeerIoOp) (message : String) : Bool :=
+  match op.libuvWhat? with
+  | none => false
+  | some what => peerLibuvCloseSuffixes.any (fun suffix => message == s!"{what}: {suffix}")
+
+def isExpectedPeerIoClose (op : PeerIoOp) (teardownRequested : Bool)
+    (error : IO.Error) : Bool :=
+  match error, op with
+  | .userError message, .accept =>
+      teardownRequested &&
+        (isPeerLibuvCloseForm op message || peerTeardownCloseMessages.contains message)
+  | .userError message, _ =>
+      isPeerLibuvCloseForm op message ||
+        (teardownRequested && peerTeardownCloseMessages.contains message)
+  | _, _ => false
+
+def peerIoFailureMessage (peerKind : String) (connId? : Option Nat)
+    (op : PeerIoOp) (error : IO.Error) : String :=
+  let target := match connId? with
+    | some connId => s!"{peerKind} peer connection {connId}"
+    | none => s!"{peerKind} peer"
+  s!"{target}: unexpected {op.label} error: {error}"
+
+def PeerShared.noteUnexpectedIo (shared : PeerShared) (connId? : Option Nat)
+    (op : PeerIoOp) (error : IO.Error) : IO Unit :=
+  shared.recordFailure (peerIoFailureMessage "h1" connId? op error)
+
+def PeerShared.handleIoError (shared : PeerShared) (connId : Nat)
+    (op : PeerIoOp) (error : IO.Error) : IO Unit := do
+  let teardown ← shared.teardownRequested
+  if !(isExpectedPeerIoClose op teardown error) then
+    shared.noteUnexpectedIo (some connId) op error
+  shared.recordClose connId
 
 def findHeadEnd (buf : ByteArray) : Option Nat :=
   let rec go (i : Nat) (fuel : Nat) : Option Nat :=
@@ -542,111 +634,176 @@ def parseRequestHead (head : ByteArray) : Option RequestMeta :=
               some { method := method, path := path, contentLength := contentLength }
           | _ => none
 
-partial def readRequestHead (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
-    (buf : ByteArray) : LeanIn.Task.EAsync IO.Error (Option (ByteArray × ByteArray)) := do
+def ioAsync {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
+  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
+
+partial def readRequestHead (shared : PeerShared) (connId : Nat)
+    (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+    (buf : ByteArray) :
+    LeanIn.Task.EAsync IO.Error (Except IO.Error (Option (ByteArray × ByteArray))) := do
   match findHeadEnd buf with
-  | some endPos => pure (some (buf.extract 0 endPos, buf.extract endPos buf.size))
+  | some endPos => pure (.ok (some (buf.extract 0 endPos, buf.extract endPos buf.size)))
   | none =>
-      let outcome : Option (Option ByteArray) ← try
+      let outcome : Except IO.Error (Option ByteArray) ←
+        try
           let got? ← LeanIn.Runtime.Conn.recv conn hooks 65536
-          pure (some got?)
-        catch _ => pure (none : Option (Option ByteArray))
+          pure (.ok got?)
+        catch error => pure (.error error)
       match outcome with
-      | none => pure none
-      | some none => pure none
-      | some (some chunk) =>
+      | .ok none => pure (.ok none)
+      | .ok (some chunk) =>
           if chunk.isEmpty then
-            readRequestHead conn hooks buf
+            readRequestHead shared connId conn hooks buf
           else
-            readRequestHead conn hooks (buf ++ chunk)
+            readRequestHead shared connId conn hooks (buf ++ chunk)
+      | .error error => do
+          let teardown ← ioAsync (shared.teardownRequested)
+          if isExpectedPeerIoClose .recv teardown error then
+            pure (.ok none)
+          else do
+            ioAsync (shared.noteUnexpectedIo (some connId) .recv error)
+            pure (.error error)
 
-partial def readRequestBody (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+partial def readRequestBody (shared : PeerShared) (connId : Nat)
+    (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
     (buf : ByteArray) (needed : Nat) :
-    LeanIn.Task.EAsync IO.Error (ByteArray × ByteArray) := do
+    LeanIn.Task.EAsync IO.Error (Except IO.Error (ByteArray × ByteArray)) := do
   if buf.size >= needed then
-    pure (buf.extract 0 needed, buf.extract needed buf.size)
+    pure (.ok (buf.extract 0 needed, buf.extract needed buf.size))
   else
-    let outcome : Option (Option ByteArray) ← try
+    let outcome : Except IO.Error (Option ByteArray) ←
+      try
         let got? ← LeanIn.Runtime.Conn.recv conn hooks 65536
-        pure (some got?)
-      catch _ => pure (none : Option (Option ByteArray))
+        pure (.ok got?)
+      catch error => pure (.error error)
     match outcome with
-    | none => pure (buf, ByteArray.empty)
-    | some none => pure (buf, ByteArray.empty)
-    | some (some chunk) =>
+    | .ok none => pure (.ok (buf, ByteArray.empty))
+    | .ok (some chunk) =>
         if chunk.isEmpty then
-          readRequestBody conn hooks buf needed
+          readRequestBody shared connId conn hooks buf needed
         else
-          readRequestBody conn hooks (buf ++ chunk) needed
+          readRequestBody shared connId conn hooks (buf ++ chunk) needed
+    | .error error => do
+        let teardown ← ioAsync (shared.teardownRequested)
+        if isExpectedPeerIoClose .recv teardown error then
+          pure (.ok (buf, ByteArray.empty))
+        else do
+          ioAsync (shared.noteUnexpectedIo (some connId) .recv error)
+          pure (.error error)
 
-def sendBytesSafe (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
+def sendBytesSafe (shared : PeerShared) (connId : Nat)
+    (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks)
     (bytes : ByteArray) : LeanIn.Task.EAsync IO.Error Bool := do
   if bytes.isEmpty then
     pure true
-  else do
-    try
-      LeanIn.Runtime.Conn.send conn hooks bytes
-      pure true
-    catch _ => pure false
+  else
+    let outcome : Except IO.Error Unit ←
+      try
+        LeanIn.Runtime.Conn.send conn hooks bytes
+        pure (.ok ())
+      catch error => pure (.error error)
+    match outcome with
+    | .ok () => pure true
+    | .error error => do
+        ioAsync (shared.handleIoError connId .send error)
+        pure false
 
-def ioAsync {α : Type} (act : IO α) : LeanIn.Task.EAsync IO.Error α :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO act)
+def shutdownConnSafe (shared : PeerShared) (connId : Nat)
+    (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let outcome : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.Conn.shutdown conn hooks
+      pure (.ok ())
+    catch error => pure (.error error)
+  match outcome with
+  | .ok () => pure ()
+  | .error error => do
+      let teardown ← ioAsync (shared.teardownRequested)
+      if !(isExpectedPeerIoClose .shutdown teardown error) then
+        ioAsync (shared.noteUnexpectedIo (some connId) .shutdown error)
+      pure ()
+
+def closeConnSafe (shared : PeerShared) (connId : Nat)
+    (conn : LeanIn.Runtime.Conn) : LeanIn.Task.EAsync IO.Error Unit := do
+  let outcome : Except IO.Error Unit ← ioAsync do
+    try
+      LeanIn.Runtime.Io.close conn
+      pure (.ok ())
+    catch error => pure (.error error)
+  match outcome with
+  | .ok () => pure ()
+  | .error error => do
+      let teardown ← ioAsync (shared.teardownRequested)
+      if !(isExpectedPeerIoClose .close teardown error) then
+        ioAsync (shared.noteUnexpectedIo (some connId) .close error)
+      pure ()
 
 partial def serveConnection (shared : PeerShared) (connId : Nat)
     (conn : LeanIn.Runtime.Conn) (hooks : LeanIn.Runtime.Hooks) (buf : ByteArray) :
     LeanIn.Task.EAsync IO.Error Unit := do
-  match ← readRequestHead conn hooks buf with
-  | none =>
+  match ← readRequestHead shared connId conn hooks buf with
+  | .ok none =>
       ioAsync (shared.recordClose connId)
-  | some (head, rest) =>
+  | .error _ =>
+      ioAsync (shared.recordClose connId)
+  | .ok (some (head, rest)) =>
       match parseRequestHead head with
       | none =>
           ioAsync (shared.recordFailure s!"connection {connId}: the peer could not parse a request head")
-          ioAsync (try LeanIn.Runtime.Io.close conn catch _ => pure ())
+          closeConnSafe shared connId conn
           ioAsync (shared.recordClose connId)
       | some parsed =>
-          let (bodyBytes, extra) ← readRequestBody conn hooks rest parsed.contentLength
-          let request : PeerRequest :=
-            { connId := connId, method := parsed.method, path := parsed.path,
-              head := head, body := bodyBytes }
-          ioAsync (shared.recordRequest request)
-          let reply ← ioAsync (shared.handler request)
-          if reply.closeBeforeReply then
-            let _ ← try LeanIn.Runtime.Conn.shutdown conn hooks catch _ => pure ()
-            ioAsync (shared.recordClose connId)
-          else
-            match reply.gateBeforeHead with
-            | some gate =>
-                let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gate)
-                pure ()
-            | none => pure ()
-            let headSent ← sendBytesSafe conn hooks reply.head
-            if !headSent then
+          match ← readRequestBody shared connId conn hooks rest parsed.contentLength with
+          | .error _ =>
               ioAsync (shared.recordClose connId)
-            else
-              match reply.gateBeforeBody with
-              | some gate =>
-                  let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gate)
-                  pure ()
-              | none => pure ()
-              let bodySent ← sendBytesSafe conn hooks reply.body
-              if !bodySent then
-                ioAsync (shared.recordClose connId)
-              else if reply.closeAfter then
-                let _ ← try LeanIn.Runtime.Conn.shutdown conn hooks catch _ => pure ()
+          | .ok (bodyBytes, extra) =>
+              let request : PeerRequest :=
+                { connId := connId, method := parsed.method, path := parsed.path,
+                  head := head, body := bodyBytes }
+              ioAsync (shared.recordRequest request)
+              let reply ← ioAsync (shared.handler request)
+              if reply.closeBeforeReply then
+                shutdownConnSafe shared connId conn hooks
                 ioAsync (shared.recordClose connId)
               else
-                serveConnection shared connId conn hooks extra
+                match reply.gateBeforeHead with
+                | some gate =>
+                    let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gate)
+                    pure ()
+                | none => pure ()
+                let headSent ← sendBytesSafe shared connId conn hooks reply.head
+                if !headSent then
+                  pure ()
+                else
+                  match reply.gateBeforeBody with
+                  | some gate =>
+                      let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gate)
+                      pure ()
+                  | none => pure ()
+                  let bodySent ← sendBytesSafe shared connId conn hooks reply.body
+                  if !bodySent then
+                    pure ()
+                  else if reply.closeAfter then
+                    shutdownConnSafe shared connId conn hooks
+                    ioAsync (shared.recordClose connId)
+                  else
+                    serveConnection shared connId conn hooks extra
 
 partial def acceptLoop (shared : PeerShared) (listener : LeanIn.Runtime.Listener)
     (hooks : LeanIn.Runtime.Hooks) : LeanIn.Task.EAsync IO.Error Unit := do
-  let accepted : Option LeanIn.Runtime.Conn ← try
+  let accepted : Except IO.Error LeanIn.Runtime.Conn ←
+    try
       let conn ← LeanIn.Runtime.Listener.accept listener hooks
-      pure (some conn)
-    catch _ => pure none
+      pure (.ok conn)
+    catch error => pure (.error error)
   match accepted with
-  | none => pure ()
-  | some conn =>
+  | .error error => do
+      let teardown ← ioAsync (shared.teardownRequested)
+      if !(isExpectedPeerIoClose .accept teardown error) then
+        ioAsync (shared.noteUnexpectedIo none .accept error)
+      pure ()
+  | .ok conn => do
       let connId ← ioAsync (shared.nextConnId)
       let _ ← LeanIn.Task.MonadAsync.spawn
         (serveConnection shared connId conn hooks ByteArray.empty)
@@ -664,11 +821,30 @@ def peerProgram (shared : PeerShared) (stopCell : LeanIn.Task.Join Unit) :
   let hooks ← ioAsync LeanIn.Runtime.Hooks.new
   let acceptHandle ← LeanIn.Task.MonadAsync.spawn (acceptLoop shared listener hooks)
   let _ ← LeanIn.Task.EAsync.ofAsync (awaitJoinCell stopCell)
-  ioAsync (try LeanIn.Runtime.Listener.close listener catch _ => pure ())
-  let _ ← try
-      LeanIn.Task.MonadAwait.await acceptHandle
-    catch _ => pure ()
-  pure ()
+  let closeOutcome : Except IO.Error Unit ← ioAsync do
+    try
+      LeanIn.Runtime.Listener.close listener
+      pure (.ok ())
+    catch error => pure (.error error)
+  match closeOutcome with
+  | .ok () => pure ()
+  | .error error => do
+      let teardown ← ioAsync (shared.teardownRequested)
+      if !(isExpectedPeerIoClose .close teardown error) then
+        ioAsync (shared.noteUnexpectedIo none .close error)
+      pure ()
+  let awaitOutcome : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Task.MonadAwait.await acceptHandle
+      pure (.ok ())
+    catch error => pure (.error error)
+  match awaitOutcome with
+  | .ok () => pure ()
+  | .error error => do
+      let teardown ← ioAsync (shared.teardownRequested)
+      if !(isExpectedPeerIoClose .accept teardown error) then
+        ioAsync (shared.noteUnexpectedIo none .accept error)
+      pure ()
 
 def peerThreadMain (ready : Ready) (shared : PeerShared) (stopCell : LeanIn.Task.Join Unit) :
     IO Unit := do
@@ -700,6 +876,7 @@ def startPeer (clientPush : LeanIn.Task.Item → BaseIO Unit)
   let closeState ← Std.Mutex.new ({} : CloseState)
   let failure ← Std.Mutex.new (none : Option String)
   let pushRef ← Std.Mutex.new (none : Option (LeanIn.Task.Item → BaseIO Unit))
+  let teardown ← Std.Mutex.new (false : Bool)
   let shared : PeerShared :=
     { handler := handler
       clientPush := clientPush
@@ -708,7 +885,8 @@ def startPeer (clientPush : LeanIn.Task.Item → BaseIO Unit)
       closeState := closeState
       failure := failure
       ready := ready
-      pushRef := pushRef }
+      pushRef := pushRef
+      teardown := teardown }
   let stopCell ← LeanIn.Task.Join.new (α := Unit)
   let thread ← IO.asTask (peerThreadMain ready shared stopCell) _root_.Task.Priority.dedicated
   match ← Ready.wait ready with
@@ -756,12 +934,12 @@ def Peer.awaitCloses (peer : Peer) (n : Nat) : LeanIn.Task.Async Unit := do
 def Peer.stop (peer : Peer) : IO (Except IO.Error Unit) := do
   let first ← peer.stopped.atomically do
     let already ← get
-    if already then
-      pure false
+    if already then pure false
     else do
       set true
       pure true
   if first then
+    peer.shared.requestTeardown
     let push ← peer.shared.push
     LeanIn.Task.Join.resolveFirst peer.stopCell push ()
   IO.wait peer.thread
@@ -924,6 +1102,7 @@ structure H2PeerShared where
   failure : Std.Mutex (Option String)
   ready : Ready
   pushRef : Std.Mutex (Option (LeanIn.Task.Item → BaseIO Unit))
+  teardown : Std.Mutex Bool
 
 structure H2ConnCtx where
   connId : Nat
@@ -1086,6 +1265,23 @@ def H2PeerShared.push (shared : H2PeerShared) :
     | some push => pure push
     | none => pure (fun _ => pure ())
 
+def H2PeerShared.requestTeardown (shared : H2PeerShared) : IO Unit :=
+  shared.teardown.atomically do set true
+
+def H2PeerShared.teardownRequested (shared : H2PeerShared) : IO Bool :=
+  shared.teardown.atomically do pure (← get)
+
+def H2PeerShared.noteUnexpectedIo (shared : H2PeerShared) (connId? : Option Nat)
+    (op : PeerIoOp) (error : IO.Error) : IO Unit :=
+  shared.recordFailure (peerIoFailureMessage "h2" connId? op error)
+
+def H2PeerShared.handleIoError (shared : H2PeerShared) (connId : Nat)
+    (op : PeerIoOp) (error : IO.Error) : IO Unit := do
+  let teardown ← shared.teardownRequested
+  if !(isExpectedPeerIoClose op teardown error) then
+    shared.noteUnexpectedIo (some connId) op error
+  shared.recordClose connId
+
 def H2ConnCtx.recordH1Request (ctx : H2ConnCtx) (head : ByteArray) : IO Unit := do
   ctx.recordRaw {
     connId := ctx.connId
@@ -1098,21 +1294,42 @@ def H2ConnCtx.appendBytes (ctx : H2ConnCtx) (bytes : ByteArray) : IO Unit := do
   let buffer ← ctx.buf.get
   ctx.buf.set (buffer ++ bytes)
 
+def h2CloseConnSafe (shared : H2PeerShared) (connId : Nat)
+    (conn : LeanIn.Runtime.Conn) : LeanIn.Task.EAsync IO.Error Unit := do
+  let outcome : Except IO.Error Unit ← ioAsync do
+    try
+      LeanIn.Runtime.Io.close conn
+      pure (.ok ())
+    catch error => pure (.error error)
+  match outcome with
+  | .ok () => pure ()
+  | .error error => do
+      let teardown ← ioAsync (shared.teardownRequested)
+      if !(isExpectedPeerIoClose .close teardown error) then
+        ioAsync (shared.noteUnexpectedIo (some connId) .close error)
+      pure ()
+
 partial def h2RecvMore (ctx : H2ConnCtx) : LeanIn.Task.EAsync IO.Error Bool := do
-  let outcome : Option (Option ByteArray) ←
+  let outcome : Except IO.Error (Option ByteArray) ←
     try
       let got? ← LeanIn.Runtime.Conn.recv ctx.conn ctx.hooks 65536
-      pure (some got?)
-    catch _ => pure none
+      pure (.ok got?)
+    catch error => pure (.error error)
   match outcome with
-  | none => pure false
-  | some none => pure false
-  | some (some bytes) =>
+  | .ok none => pure false
+  | .ok (some bytes) =>
       if bytes.isEmpty then
         h2RecvMore ctx
       else do
         ioAsync (ctx.appendBytes bytes)
         pure true
+  | .error error => do
+      let teardown ← ioAsync (ctx.shared.teardownRequested)
+      if isExpectedPeerIoClose .recv teardown error then
+        pure false
+      else do
+        ioAsync (ctx.shared.noteUnexpectedIo (some ctx.connId) .recv error)
+        pure false
 
 partial def h2ReadFrame? (ctx : H2ConnCtx) :
     LeanIn.Task.EAsync IO.Error (Option Http.H2.Codec.Frame) := do
@@ -1175,18 +1392,40 @@ partial def h2ReadH1Head (ctx : H2ConnCtx) :
       let more ← h2RecvMore ctx
       if more then h2ReadH1Head ctx else pure none
 
+def H2ConnCtx.handleSendError (ctx : H2ConnCtx) (error : IO.Error) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let teardown ← ioAsync (ctx.shared.teardownRequested)
+  if isExpectedPeerIoClose .send teardown error then
+    ioAsync (ctx.shared.recordClose ctx.connId)
+  else do
+    ioAsync (ctx.shared.noteUnexpectedIo (some ctx.connId) .send error)
+    ioAsync (ctx.shared.recordClose ctx.connId)
+    throw error
+
 def H2ConnCtx.sendBytes (ctx : H2ConnCtx) (bytes : ByteArray) :
     LeanIn.Task.EAsync IO.Error Unit := do
-  let _ ← LeanIn.Runtime.Conn.send ctx.conn ctx.hooks bytes
-  pure ()
+  let outcome : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Runtime.Conn.send ctx.conn ctx.hooks bytes
+      pure (.ok ())
+    catch error => pure (.error error)
+  match outcome with
+  | .ok () => pure ()
+  | .error error => ctx.handleSendError error
 
 def H2ConnCtx.sendFrame (ctx : H2ConnCtx) (frame : Http.H2.Codec.Frame) :
     LeanIn.Task.EAsync IO.Error Unit := do
   match Http.H2.Codec.encode frame Http.H2.Codec.defaultMaxFrameSize with
   | .error error => throw (IO.userError s!"h2 peer encode failed: {reprStr error}")
   | .ok bytes => do
-      let _ ← LeanIn.Runtime.Conn.send ctx.conn ctx.hooks bytes
-      ioAsync (ctx.recordFrame "server" frame)
+      let outcome : Except IO.Error Unit ←
+        try
+          let _ ← LeanIn.Runtime.Conn.send ctx.conn ctx.hooks bytes
+          pure (.ok ())
+        catch error => pure (.error error)
+      match outcome with
+      | .ok () => ioAsync (ctx.recordFrame "server" frame)
+      | .error error => ctx.handleSendError error
 
 def H2ConnCtx.sendHeaders (ctx : H2ConnCtx) (streamId : UInt32)
     (extra : Array (String × String) := #[]) (endStream : Bool := false)
@@ -1301,8 +1540,7 @@ partial def h2FrameLoop (ctx : H2ConnCtx) (behavior : H2Behavior) :
       if keepGoing then
         h2FrameLoop ctx behavior
       else do
-        ioAsync (do
-          try LeanIn.Runtime.Io.close ctx.conn catch _ => pure ())
+        h2CloseConnSafe ctx.shared ctx.connId ctx.conn
         ioAsync (ctx.shared.recordClose ctx.connId)
 
 partial def h2ConnectionMain (shared : H2PeerShared) (behavior : H2Behavior)
@@ -1327,8 +1565,7 @@ partial def h2ConnectionMain (shared : H2PeerShared) (behavior : H2Behavior)
           let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await gate)
           pure ()
       | none => pure ()
-      ioAsync (do
-        try LeanIn.Runtime.Io.close conn catch _ => pure ())
+      h2CloseConnSafe shared connId conn
       ioAsync (shared.recordClose connId)
     else do
       let enough ← h2ReadAtLeast ctx 4
@@ -1339,7 +1576,7 @@ partial def h2ConnectionMain (shared : H2PeerShared) (behavior : H2Behavior)
         if buffer.extract 0 4 == "PRI ".toUTF8 then do
           let prefaceOk ← h2ReadPreface ctx
           if !prefaceOk then
-            ioAsync (do try LeanIn.Runtime.Io.close conn catch _ => pure ())
+            h2CloseConnSafe shared connId conn
             ioAsync (shared.recordClose connId)
           else do
             ioAsync (ctx.recordRaw {
@@ -1350,7 +1587,7 @@ partial def h2ConnectionMain (shared : H2PeerShared) (behavior : H2Behavior)
               payload := Http.H2.connectionPreface })
             match ← h2ReadFrame? ctx with
             | none =>
-                ioAsync (do try LeanIn.Runtime.Io.close conn catch _ => pure ())
+                h2CloseConnSafe shared connId conn
                 ioAsync (shared.recordClose connId)
             | some settingsFrame =>
                 ioAsync (ctx.recordFrame "client" settingsFrame)
@@ -1358,14 +1595,14 @@ partial def h2ConnectionMain (shared : H2PeerShared) (behavior : H2Behavior)
                     || Http.H2.Codec.Flags.has settingsFrame.flags Http.H2.Codec.Flags.ack then
                   ioAsync (shared.recordFailure
                     s!"h2 peer connection {connId}: first client frame was not SETTINGS")
-                  ioAsync (do try LeanIn.Runtime.Io.close conn catch _ => pure ())
+                  h2CloseConnSafe shared connId conn
                   ioAsync (shared.recordClose connId)
                 else do
                   match Http.H2.Codec.Settings.frame behavior.settings with
                   | .error error =>
                       ioAsync (shared.recordFailure
                         s!"h2 peer connection {connId}: invalid server settings: {reprStr error}")
-                      ioAsync (do try LeanIn.Runtime.Io.close conn catch _ => pure ())
+                      h2CloseConnSafe shared connId conn
                       ioAsync (shared.recordClose connId)
                   | .ok serverSettingsFrame => do
                       let _ ← ctx.sendFrame serverSettingsFrame
@@ -1380,25 +1617,29 @@ partial def h2ConnectionMain (shared : H2PeerShared) (behavior : H2Behavior)
           | none =>
               ioAsync (shared.recordFailure
                 s!"h2 peer connection {connId}: client did not send the h2c preface")
-              ioAsync (do try LeanIn.Runtime.Io.close conn catch _ => pure ())
+              h2CloseConnSafe shared connId conn
               ioAsync (shared.recordClose connId)
   catch error => do
     ioAsync (shared.recordFailure
       s!"h2 peer connection {connId} failed: {error}")
-    ioAsync (do try LeanIn.Runtime.Io.close conn catch _ => pure ())
+    h2CloseConnSafe shared connId conn
     ioAsync (shared.recordClose connId)
 
 partial def h2AcceptLoop (shared : H2PeerShared) (behavior : H2Behavior)
     (listener : LeanIn.Runtime.Listener) (hooks : LeanIn.Runtime.Hooks) :
     LeanIn.Task.EAsync IO.Error Unit := do
-  let accepted : Option LeanIn.Runtime.Conn ←
+  let accepted : Except IO.Error LeanIn.Runtime.Conn ←
     try
       let conn ← LeanIn.Runtime.Listener.accept listener hooks
-      pure (some conn)
-    catch _ => pure none
+      pure (.ok conn)
+    catch error => pure (.error error)
   match accepted with
-  | none => pure ()
-  | some conn => do
+  | .error error => do
+      let teardown ← ioAsync (shared.teardownRequested)
+      if !(isExpectedPeerIoClose .accept teardown error) then
+        ioAsync (shared.noteUnexpectedIo none .accept error)
+      pure ()
+  | .ok conn => do
       let connId ← ioAsync (shared.nextConnId)
       ioAsync (shared.appendEvent s!"accept {connId}")
       match behavior.onAccept with
@@ -1421,11 +1662,30 @@ def h2PeerProgram (shared : H2PeerShared) (behavior : H2Behavior)
   let acceptHandle ← LeanIn.Task.MonadAsync.spawn
     (h2AcceptLoop shared behavior listener hooks)
   let _ ← LeanIn.Task.EAsync.ofAsync (awaitJoinCell stopCell)
-  ioAsync (try LeanIn.Runtime.Listener.close listener catch _ => pure ())
-  let _ ← try
-    LeanIn.Task.MonadAwait.await acceptHandle
-  catch _ => pure ()
-  pure ()
+  let closeOutcome : Except IO.Error Unit ← ioAsync do
+    try
+      LeanIn.Runtime.Listener.close listener
+      pure (.ok ())
+    catch error => pure (.error error)
+  match closeOutcome with
+  | .ok () => pure ()
+  | .error error => do
+      let teardown ← ioAsync (shared.teardownRequested)
+      if !(isExpectedPeerIoClose .close teardown error) then
+        ioAsync (shared.noteUnexpectedIo none .close error)
+      pure ()
+  let awaitOutcome : Except IO.Error Unit ←
+    try
+      let _ ← LeanIn.Task.MonadAwait.await acceptHandle
+      pure (.ok ())
+    catch error => pure (.error error)
+  match awaitOutcome with
+  | .ok () => pure ()
+  | .error error => do
+      let teardown ← ioAsync (shared.teardownRequested)
+      if !(isExpectedPeerIoClose .accept teardown error) then
+        ioAsync (shared.noteUnexpectedIo none .accept error)
+      pure ()
 
 def h2PeerThreadMain (ready : Ready) (shared : H2PeerShared) (behavior : H2Behavior)
     (stopCell : LeanIn.Task.Join Unit) : IO Unit := do
@@ -1453,6 +1713,7 @@ def startH2Peer (clientPush : LeanIn.Task.Item → BaseIO Unit)
   let closeState ← Std.Mutex.new ({} : CloseState)
   let failure ← Std.Mutex.new (none : Option String)
   let pushRef ← Std.Mutex.new (none : Option (LeanIn.Task.Item → BaseIO Unit))
+  let teardown ← Std.Mutex.new (false : Bool)
   let shared : H2PeerShared := {
     clientPush := clientPush
     accepts := accepts
@@ -1461,7 +1722,8 @@ def startH2Peer (clientPush : LeanIn.Task.Item → BaseIO Unit)
     closeState := closeState
     failure := failure
     ready := ready
-    pushRef := pushRef }
+    pushRef := pushRef
+    teardown := teardown }
   let stopCell ← LeanIn.Task.Join.new (α := Unit)
   let thread ← IO.asTask (h2PeerThreadMain ready shared behavior stopCell)
     _root_.Task.Priority.dedicated
@@ -1516,6 +1778,7 @@ def H2Peer.stop (peer : H2Peer) : IO (Except IO.Error Unit) := do
       set true
       pure true
   if first then
+    peer.shared.requestTeardown
     let push ← peer.shared.push
     LeanIn.Task.Join.resolveFirst peer.stopCell push ()
   IO.wait peer.thread
@@ -6302,6 +6565,170 @@ def cv12H2OutboundConnect : {cap : Nat} → (config : TransportLeanin.Config) �
     IO (Except TransportLeanin.Error TransportLeanin.H2.Outbound.Session) :=
   @TransportLeanin.H2.Outbound.connect
 
+def cv12PeerShared : IO PeerShared := do
+  let accepts ← Std.Mutex.new (0 : Nat)
+  let requests ← Std.Mutex.new (#[] : Array PeerRequest)
+  let closeState ← Std.Mutex.new ({} : CloseState)
+  let failure ← Std.Mutex.new (none : Option String)
+  let ready ← Ready.new
+  let pushRef ← Std.Mutex.new (none : Option (LeanIn.Task.Item → BaseIO Unit))
+  let teardown ← Std.Mutex.new (false : Bool)
+  pure {
+    handler := fun _ => pure (mkReply "200 OK" [] ByteArray.empty),
+    clientPush := fun _ => pure (),
+    accepts := accepts,
+    requests := requests,
+    closeState := closeState,
+    failure := failure,
+    ready := ready,
+    pushRef := pushRef,
+    teardown := teardown }
+
+def cv12H2PeerShared : IO H2PeerShared := do
+  let accepts ← Std.Mutex.new (0 : Nat)
+  let frames ← Std.Mutex.new (#[] : Array H2FrameRecord)
+  let events ← Std.Mutex.new (#[] : Array String)
+  let closeState ← Std.Mutex.new ({} : CloseState)
+  let failure ← Std.Mutex.new (none : Option String)
+  let ready ← Ready.new
+  let pushRef ← Std.Mutex.new (none : Option (LeanIn.Task.Item → BaseIO Unit))
+  let teardown ← Std.Mutex.new (false : Bool)
+  pure {
+    clientPush := fun _ => pure (),
+    accepts := accepts,
+    frames := frames,
+    events := events,
+    closeState := closeState,
+    failure := failure,
+    ready := ready,
+    pushRef := pushRef,
+    teardown := teardown }
+
+def cv12MakePeer (shared : PeerShared) : IO Peer := do
+  let thread ← IO.asTask (pure () : IO Unit)
+  let stopCell ← LeanIn.Task.Join.new (α := Unit)
+  let stopped ← Std.Mutex.new (true : Bool)
+  pure { port := 0, shared := shared, stopCell := stopCell, thread := thread, stopped := stopped }
+
+def cv12MakeH2Peer (shared : H2PeerShared) : IO H2Peer := do
+  let thread ← IO.asTask (pure () : IO Unit)
+  let stopCell ← LeanIn.Task.Join.new (α := Unit)
+  let stopped ← Std.Mutex.new (true : Bool)
+  pure { port := 0, shared := shared, stopCell := stopCell, thread := thread, stopped := stopped }
+
+def cv12RegisterCloseWaiter (state : Std.Mutex CloseState) (target : Nat) :
+    IO (LeanIn.Task.Join Unit) := do
+  let waiter ← LeanIn.Task.Join.new (α := Unit)
+  state.atomically do
+    let current ← get
+    set { current with waiters := current.waiters.push (target, waiter) }
+  pure waiter
+
+def cv12PeerIoControl : IO (List String) := do
+  let failureRef ← IO.mkRef ([] : List String)
+  let check (label : String) (condition : Bool) : IO Unit := do
+    if !condition then do
+      let current ← failureRef.get
+      failureRef.set (current ++ [label])
+  let recvReset := IO.Error.userError "a socket read failed: ECONNRESET (-104)"
+  let sendPipe := IO.Error.userError "a socket write failed: EPIPE (-32)"
+  let shutdownNotConn :=
+    IO.Error.userError "shutting a socket's write side down failed: ENOTCONN (-107)"
+  let acceptStopped := IO.Error.userError "Io: the listener's accept loop was stopped"
+  let acceptCanceled :=
+    IO.Error.userError "an accept dispatch failed: ECANCELED (-125)"
+  let recvTimeout := IO.Error.userError "a socket read failed: ETIMEDOUT (-110)"
+  let slotFull :=
+    IO.Error.userError "Io: no free connection slot (the shim's slot table is full)"
+  let teardownStopped :=
+    IO.Error.userError "Io: the loop was stopped while a raw operation was outstanding"
+  let nearMissStatus :=
+    IO.Error.userError "a socket read failed: ECONNRESET (-999)"
+  let nearMissPrefix :=
+    IO.Error.userError "a socket read failed: an unrelated cause"
+  let nonUser := IO.Error.otherError (0 : UInt32) "synthetic"
+  check "CV12 control expected recv reset accepted"
+    (isExpectedPeerIoClose .recv false recvReset)
+  check "CV12 control expected send broken pipe accepted"
+    (isExpectedPeerIoClose .send false sendPipe)
+  check "CV12 control expected shutdown not-connected accepted"
+    (isExpectedPeerIoClose .shutdown false shutdownNotConn)
+  check "CV12 control teardown message rejected outside teardown"
+    (!(isExpectedPeerIoClose .recv false teardownStopped))
+  check "CV12 control teardown message accepted during teardown"
+    (isExpectedPeerIoClose .recv true teardownStopped)
+  check "CV12 control unexpected recv timeout rejected"
+    (!(isExpectedPeerIoClose .recv true recvTimeout))
+  check "CV12 control unexpected accept slot error rejected"
+    (!(isExpectedPeerIoClose .accept true slotFull))
+  check "CV12 control near-miss libuv status rejected"
+    (!(isExpectedPeerIoClose .recv false nearMissStatus))
+  check "CV12 control near-miss read prefix rejected"
+    (!(isExpectedPeerIoClose .recv false nearMissPrefix))
+  check "CV12 control non-user error rejected"
+    (!(isExpectedPeerIoClose .recv true nonUser))
+  check "CV12 control accept stopped requires teardown"
+    (!(isExpectedPeerIoClose .accept false acceptStopped)
+      && isExpectedPeerIoClose .accept true acceptStopped)
+  check "CV12 control accept dispatch cancel requires teardown"
+    (!(isExpectedPeerIoClose .accept false acceptCanceled)
+      && isExpectedPeerIoClose .accept true acceptCanceled)
+  check "CV12 control accept rejects recv-form error"
+    (!(isExpectedPeerIoClose .accept true recvReset))
+  let h1ExpectedShared ← cv12PeerShared
+  let h1ExpectedWaiter ← cv12RegisterCloseWaiter h1ExpectedShared.closeState 1
+  let h1ExpectedPeer ← cv12MakePeer h1ExpectedShared
+  h1ExpectedShared.handleIoError 7 .recv recvReset
+  let h1ExpectedFailure? ← Peer.failureText? h1ExpectedPeer
+  let h1ExpectedResolved? ← LeanIn.Task.Join.value? h1ExpectedWaiter
+  let h1ExpectedCloses ← Peer.closesSnapshot h1ExpectedPeer
+  check "CV12 control h1 expected close records no failure"
+    h1ExpectedFailure?.isNone
+  check "CV12 control h1 expected close resolves close waiter"
+    h1ExpectedResolved?.isSome
+  check "CV12 control h1 expected close records the close"
+    (h1ExpectedCloses.contains 7)
+  let h1UnexpectedShared ← cv12PeerShared
+  let h1UnexpectedWaiter ← cv12RegisterCloseWaiter h1UnexpectedShared.closeState 1
+  let h1UnexpectedPeer ← cv12MakePeer h1UnexpectedShared
+  h1UnexpectedShared.handleIoError 8 .recv recvTimeout
+  let h1UnexpectedFailure? ← Peer.failureText? h1UnexpectedPeer
+  let h1UnexpectedResolved? ← LeanIn.Task.Join.value? h1UnexpectedWaiter
+  let h1UnexpectedCloses ← Peer.closesSnapshot h1UnexpectedPeer
+  check "CV12 control h1 unexpected failure surfaces through failureText?"
+    (h1UnexpectedFailure? == some (peerIoFailureMessage "h1" (some 8) .recv recvTimeout))
+  check "CV12 control h1 unexpected failure resolves close waiter"
+    h1UnexpectedResolved?.isSome
+  check "CV12 control h1 unexpected failure records the close"
+    (h1UnexpectedCloses.contains 8)
+  let h2ExpectedShared ← cv12H2PeerShared
+  let h2ExpectedWaiter ← cv12RegisterCloseWaiter h2ExpectedShared.closeState 1
+  let h2ExpectedPeer ← cv12MakeH2Peer h2ExpectedShared
+  h2ExpectedShared.handleIoError 3 .send sendPipe
+  let h2ExpectedFailure? ← H2Peer.failureText? h2ExpectedPeer
+  let h2ExpectedResolved? ← LeanIn.Task.Join.value? h2ExpectedWaiter
+  let h2ExpectedCloses ← H2Peer.closesSnapshot h2ExpectedPeer
+  check "CV12 control h2 expected close records no failure"
+    h2ExpectedFailure?.isNone
+  check "CV12 control h2 expected close resolves close waiter"
+    h2ExpectedResolved?.isSome
+  check "CV12 control h2 expected close records the close"
+    (h2ExpectedCloses.contains 3)
+  let h2UnexpectedShared ← cv12H2PeerShared
+  let h2UnexpectedWaiter ← cv12RegisterCloseWaiter h2UnexpectedShared.closeState 1
+  let h2UnexpectedPeer ← cv12MakeH2Peer h2UnexpectedShared
+  h2UnexpectedShared.handleIoError 4 .recv recvTimeout
+  let h2UnexpectedFailure? ← H2Peer.failureText? h2UnexpectedPeer
+  let h2UnexpectedResolved? ← LeanIn.Task.Join.value? h2UnexpectedWaiter
+  let h2UnexpectedCloses ← H2Peer.closesSnapshot h2UnexpectedPeer
+  check "CV12 control h2 unexpected failure surfaces through failureText?"
+    (h2UnexpectedFailure? == some (peerIoFailureMessage "h2" (some 4) .recv recvTimeout))
+  check "CV12 control h2 unexpected failure resolves close waiter"
+    h2UnexpectedResolved?.isSome
+  check "CV12 control h2 unexpected failure records the close"
+    (h2UnexpectedCloses.contains 4)
+  failureRef.get
+
 def runCV12 : IO Bool := do
   let _ : Type := cv12ClientType
   let _ : Type := cv12StandaloneType
@@ -6341,7 +6768,8 @@ def runCV12 : IO Bool := do
   let _ := @cv12H2PoolH2Carrier
   let _ := @cv12H2PoolH2Pool
   let _ := @cv12H2OutboundConnect
-  finishRow "CV12" []
+  let controlFailures ← cv12PeerIoControl
+  finishRow "CV12" controlFailures
 
 end ClientVerificationContract
 
