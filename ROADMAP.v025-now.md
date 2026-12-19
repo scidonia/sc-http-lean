@@ -117,9 +117,16 @@ implements those decisions.
  and (granted before dispatch) `bench/scripts/H1-VERIFICATION.md` plus
  `bench/contracts/h1-verification-shape.sh` so it can record the final measured H1 rows
  deferred by S2/U25/B1 and the client/client-facade verification rows after all items land.
+- B2 (#190) is added before the v0.25.0 release: the previous 20-arm canonical rows used
+  `-n 10000 -c 4` in 3 rounds, giving 30-170 ms runs for the fastest arms and 5-15% repeat
+  drift. B2 builds only the focused `h1-shared-n` / `h2-shared-n` long-duration warmup
+  harness (n in {1,2,4,8}; record actual CPU topology instead of hardcoding the observed
+  `nproc=7`), and the corrected reference baseline will be recorded in
+  `docs/PERFORMANCE.md` before v0.25.0 is tagged. It does not optimize serving hot paths;
+  those wait for the next release after the baseline.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
- (#150); the final verification item (#151) records the measured rows and updates the
- performance record after all code items land.
+  (#150); the final verification item (#151) records the measured rows and updates the
+  performance record after all code items land.
 
 ## Not in this wave
 
@@ -1235,6 +1242,37 @@ implements those decisions.
         "full gate, conformance suite and performance doc contracts green on final bytes"
       ],
       "commit": "docs: record the H1 performance verification rows"
+    },
+    {
+      "id": "B2",
+      "overlap": "advisory",
+      "overlapNote": "Changes the benchmark harness, contracts, docs, and any benchmark-enabling shared H1/H2 route support; shares bench, README, AGENTS, PERFORMANCE, and package check surfaces with completed items; additive after V1, advisory.",
+      "title": "Focused h1-shared-n / h2-shared-n long-duration benchmark harness",
+      "outcome": "Before the v0.25.0 release, a focused serving-scaling driver measures only h1-shared-n and h2-shared-n for n in {1,2,4,8} (n=1 included; actual CPU topology/affinity and thread env recorded at run time, no hardcoded 7): each arm/round runs a same-process discard warmup (at least 2 s) followed by a fixed 10 s measured window (h2load duration mode or equivalent), 5 alternating rounds, recording actual completed requests, zero errors/timeouts, wall time, server/client CPU, loadavg, nproc/nproc --all/lscpu/online/affinity, connection count, and worker/connection distribution; the arms exercise real N in-process shared workers/carriers (n=1 existing single-owner route; h2-shared-n explicitly names its shared H2 route shape, resolving serveH2Shared vs serveH2Inline), including any benchmark-enabling route support needed; focused matrix shape/mode/duration contracts and reader-facing inventories updated; old short-run 20-arm matrix/rows preserved; local dry-run and standard full gate green; no hot-path optimization and no reference-run claims yet; #190 closes.",
+      "dependsOn": [
+        "V1"
+      ],
+      "ownedPaths": [
+        "bench/ServeBench.lean",
+        "bench/lakefile.lean",
+        "bench/scripts/",
+        "bench/contracts/",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "AGENTS.md",
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check/",
+        "packages/http-server-leanin/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "focused driver command runs only h1-shared-n/h2-shared-n for n in {1,2,4,8}, with same-process warmup, fixed-duration measured window, 5 alternating rounds, metadata/topology/CPU/distribution output; local dry-run clean",
+        "focused matrix/mode/duration contracts and doc inventories pass; standard full gate green; existing 20-arm historical matrix unchanged"
+      ],
+      "commit": "bench: add focused shared-serving scaling harness"
     }
   ]
 }
