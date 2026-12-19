@@ -290,6 +290,15 @@ lean_exe «http-server-leanin-h2-shared-serve-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The HTTP/2 caller-owned serve route check: a check-owned loopback raw HTTP/2 peer drives the
+public `serveH2Shared` route over a caller-owned `CarrierLoop` and observes the route exchange,
+typed refusals with a same-run valid control, stop-safe drain, and owner-lane inline handling. It
+is not a default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-caller-owned-serve-contract» where
+  root := `H2CallerOwnedServeContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The H1 fast-path adoption contract: the public P252 pinned entry, the owner-lane worker
 observations, and the single-owner direct raw fast path on the H1 routes. It is not a default
 target and links with the same native arguments as the route checks. -/

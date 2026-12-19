@@ -30,7 +30,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, pure client core, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors and request signer hook |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
 | `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session, outbound dispatcher and redirect-following route, and subscription streams over one long-lived connection |
-| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`, dispatched `serveDispatched`/`serveDispatchedWithReport` with route-owned teardown and report, caller-owned `serveShared` taking its address, `count?` bound, and `announce` callback; listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 routes `serveH2` and the h2-shared `serveH2Inline` (`H2InlineOptions`, fixed inline dispatch, p-carrier accept) |
+| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`, dispatched `serveDispatched`/`serveDispatchedWithReport` with route-owned teardown and report, caller-owned `serveShared` taking its address, `count?` bound, and `announce` callback; listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 routes `serveH2`, the h2-shared `serveH2Inline` (`H2InlineOptions`, fixed inline dispatch, p-carrier accept), and the caller-owned `serveH2Shared` on the caller's `CarrierLoop` via `Runtime.servePinned` (`H2InlineOptions`, fixed inline dispatch, typed `PinnedServeFailure`) |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
 
@@ -240,10 +240,11 @@ perform a close handshake.
 work stays in the core: `HttpServerLeanin.serve`, `serveUpgrade`, `serveShared`,
 `serveDispatched` and `serveDispatchedWithReport` parse request heads and frame request bodies
 through the shared `Http.H1` and `Http.Wire` code, dispatch a handler, and reuse the
-`Http.Value` and `Http.Server.Response` types and the wire syntax the client uses; `serveH2` and
-its h2-shared serving shape `serveH2Inline` serve h2c HTTP/2 through the pure
-`Http.H2.Server` connection core. `serve` and `serveUpgrade` run on LeanIn's pinned group-carrier
-entrypoint: the caller supplies the executor, its own handler context, the carrier count and the
+`Http.Value` and `Http.Server.Response` types and the wire syntax the client uses; `serveH2`, its
+h2-shared serving shape `serveH2Inline`, and the caller-owned `serveH2Shared` serve h2c HTTP/2
+through the pure `Http.H2.Server` connection core. `serve` and `serveUpgrade` run on LeanIn's
+pinned group-carrier entrypoint: the caller supplies the executor, its own handler context, the
+carrier count and the
 address, and each accepted connection is a `PinnedConn` whose request pulls, handler work and
 socket writes — and, on `serveUpgrade`, a handover continuation — stay on that connection's owner
 lane. A response body source's `openReader`
@@ -251,7 +252,7 @@ and `next` instead run on the route-owned blocking pool, while HTTP framing and 
 pinned. Pinned connections are read through `PinnedConn.recvWith?` under the route's clock and
 per-call controls: `serve`, `serveUpgrade`, `serveDispatchedWithReport` and `serveDispatched` take
 an optional trailing `(readControls : PinnedReadControls := {})`, `serveH2` takes
-`H2Options.readControls` of the same type, and `serveH2Inline` takes
+`H2Options.readControls` of the same type, and `serveH2Inline` and `serveH2Shared` take
 `H2InlineOptions.readControls`. `PinnedReadControls` carries optional `clock?`, `stop?`
 and `readDeadline?` fields, and its empty default uses the route's own live clock with no per-call
 deadline and no stop arm, preserving the existing read behavior. On the server routes they govern
@@ -259,8 +260,8 @@ the request-head read, the live request-body pull and `UpgradeChannel.recv`; `Up
 uses the route's resolved clock and controls and throws named user errors for an expired, stopped
 or closed receive, and the additive `UpgradeChannel.recvWith?` takes per-call
 `LeanIn.Runtime.PinnedRecvControls` (default `{}`) on the channel's route clock and returns the
-typed receive outcome unchanged. On `serveH2` and `serveH2Inline` they govern the connection
-reader, and
+typed receive outcome unchanged. On `serveH2`, `serveH2Inline` and `serveH2Shared` they govern the
+connection reader, and
 `DispatchOptions.stop?` remains route teardown only and is not a connection-read control.
 `serveShared` is the caller-owned route: it is called on the caller's `withCarrierLoop`
 thread, binds and announces its own listener, places each admitted connection's body and completion
@@ -336,15 +337,30 @@ accepting carrier's owner lane; dispatch is fixed `.inline`, so each stream's ha
 connection's owner lane with no per-stream mailbox channel, worker computation or channel work
 item, and handler execution is serialized per connection. The connection machine, reader, writer,
 body cursors, failure policy, blocking-pool response sources, stage instrument and startup
-controls are `serveH2`'s unchanged; `serveH2` and `H2Options` keep their existing behavior. A
-caller-owned HTTP/2 route is not exposed. With the pinned LeanIn `v0.26.0` release at commit
-`8e75510b78165c89c7d1f1207c4e1de42dc093f8`, public `Runtime.servePinned` exists for
-`PinnedConn → Pinned Unit` bodies on a caller-owned `CarrierLoop`, with `count?`/announce/close-once
-rollback, non-blocking per-connection launch on the accepting worker's owner lane with pinned
-delivery installed, typed `PinnedServeRefusal`/`PinnedServeFailure`, and stop-safe drain. The
-package still exposes no caller-owned HTTP/2 route; consuming `Runtime.servePinned` for one
-remains outside the package's exposed routes. `Runtime.serveShared` still publishes its delivery
-route before the body runs (the direct-view branch installs it before the handler; the fallback
+controls are `serveH2`'s unchanged; `serveH2` and `H2Options` keep their existing behavior.
+
+`serveH2Shared` is the caller-owned h2c route on LeanIn `v0.26.0`'s public `Runtime.servePinned`.
+The caller supplies its own `CarrierLoop`, executor, handler context, address, `H2Handler Context`
+and required `onFailure`, with `H2InlineOptions` (`serverSettings` and `readControls`, fixed
+`.inline` dispatch), `count?` and `announce`, and the route returns
+`IO (Except LeanIn.Runtime.PinnedServeFailure Unit)` unchanged. `Runtime.servePinned` accepts on
+the caller's loop with `count?`/announce/close-once rollback and stop-safe drain and launches each
+accepted `PinnedConn` body non-blockingly on the accepting worker's owner lane with pinned delivery
+installed; typed `PinnedServeRefusal` (`.nonOwner`, `.unregisteredThread`, `.stoppedLane`) and
+`PinnedServeFailure` (`.refused`, `.failed`) pass through unchanged. The connection core is
+`serveH2`'s with fixed `.inline`; the route owns and shuts down its response-source blocking pool
+(width 4, `shutdownAndWait` waits for every worker and is unbounded if a job never returns) and
+reads the diagnostic `H2_STAGE_INSTRUMENT` as `serveH2` does. On executor stop, registered pinned
+awaits close with `LeanIn.Runtime.pinnedClosedMessage`; the route stays in flight while an
+admitted body is parked and returns
+`.error (.failed (.userError LeanIn.Runtime.pinnedClosedMessage))` after its terminal, with no
+response written and an empty `onFailure` register. Stream-local failure callback rows are pinned
+for the unchanged connection core by `http-server-leanin-h2-shared-serve-contract` and
+`http-server-leanin-h2-failure-contract`, and the caller-owned serve contract pins the connection
+callback rows and the empty register under executor stop; blocking-pool shutdown and the
+stage-instrument dump are inherited implementation and diagnostic behavior rather than assertions
+of the new check. `Runtime.serveShared` still publishes its delivery route
+before the body runs (the direct-view branch installs it before the handler; the fallback
 `Conn.serveBody` publishes it in its first step), and `Conn.servePinned` still refuses an
 already-served connection through its one-shot `Conn.setDelivery` with the already-served message,
 and `Runtime.servePinnedJoin` remains fixed-count batch join only, so the package's
@@ -412,8 +428,8 @@ serves a stock `Std.Http.Server.Handler` after reading the whole request body, g
 and does not consult the stock `onContinue` or `onFailure` hooks. Both compatibility routes run
 that driver over LeanIn's runtime and transport APIs and import no `LeanIn.Http` module; only the
 four core HTTP/1.1 routes above use the shared `Http` parser, framing, and encoder, while
-`serveH2` and `serveH2Inline` use the pure `Http.H2.Server` core. The
-[package README](packages/http-server-leanin/README.md) documents all eight routes, their limits and
+`serveH2`, `serveH2Inline` and `serveH2Shared` use the pure `Http.H2.Server` core. The
+[package README](packages/http-server-leanin/README.md) documents all nine routes, their limits and
 their configuration.
 
 ## Using the library
@@ -458,7 +474,9 @@ an `OwnerGuard`, and the returned handles report typed `StreamPolicyFailure` val
 the executor, your own handler context, the carrier count and the address (plus a
 `DispatchSelection` and optional `DispatchOptions` for the dispatched routes),
 call `serveH2` or `serveH2Inline` with the executor, handler context, carrier count, address,
-handler and required `onFailure`, or call `serveShared` on the `withCarrierLoop` owning thread
+handler and required `onFailure`, call `serveH2Shared` on the `withCarrierLoop` owning thread with
+your executor, handler context, address, handler, required `onFailure`, optional `H2InlineOptions`,
+`count?` and `announce`, or call `serveShared` on the `withCarrierLoop` owning thread
 with a built
 `ServerContext`, the address, the `count?` bound, and an `announce` callback; the route binds its
 own listener. The package READMEs document their configuration
@@ -507,9 +525,8 @@ request bytes, headers and replay behavior keep their legacy behavior.
   session across origins; TLS and retry integration are not part of that route). The unified
   `Http.Session` stream policy applies retry, redirect, trace and body-bound controls to await-only,
   duplex and subscription streams through a transport's stream capability, including
-  `Outbound.sessionTransport`. The server's routes speak HTTP/1.1 and its `serveH2` and
-  `serveH2Inline` routes serve h2c HTTP/2; no caller-owned HTTP/2 route is exposed. gRPC is not
-  implemented.
+  `Outbound.sessionTransport`. The server's routes speak HTTP/1.1 and its `serveH2`, `serveH2Inline`
+  and `serveH2Shared` routes serve h2c HTTP/2. gRPC is not implemented.
 - Proxy `CONNECT`, cookie jars and S3 request signing are out of scope.
 - The library does not negotiate content coding: it does not send `Accept-Encoding` or select a
   coding automatically. A caller that advertises gzip can decode a complete response body through
@@ -577,9 +594,9 @@ see `LICENSE` and `NOTICE`.
 
 ## Further reading
 
-- [http-server-leanin](packages/http-server-leanin/README.md) — the eight server routes, request
-  limits, the caller-owned loop and context only for `serveShared`/`StdHandler`/`Compat`, and
-  the build and checks
+- [http-server-leanin](packages/http-server-leanin/README.md) — the nine server routes, request
+  limits, the caller-owned loop for `serveShared` and `serveH2Shared` and the context for
+  `serveShared`/`StdHandler`/`Compat`, and the build and checks
 - [transport-std](packages/transport-std/README.md)
 - [transport-leanin](packages/transport-leanin/README.md)
 - [websocket-std](packages/websocket-std/README.md)
