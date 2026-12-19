@@ -13,8 +13,10 @@
   overrides it), `h1-dispatched-mailbox` drives `serveDispatched`'s mailbox selection on one
   carrier through a `RequestMailbox` whose defaults are one mailbox of capacity 64, `h2-serve`
   drives the h2c `serveH2` route with its default mailbox dispatch on N carriers (`N = 1` by
-  default, `--workers` overrides it), `h2-inline` drives `serveH2`'s inline dispatch selection
-  on one carrier, and `ws-serve` drives `serveUpgrade` on one pinned carrier with an RFC 6455
+  default, `--workers` overrides it), `h2-inline` drives `serveH2`'s inline dispatch selection on
+  N carriers (`N = 1` by default, `--workers` overrides it), `h2-shared` drives the h2c
+  `serveH2Inline` route (the shared-serve serving shape) on N carriers (`N = 1` by default,
+  `--workers` overrides it), and `ws-serve` drives `serveUpgrade` on one pinned carrier with an RFC 6455
   handshake and an echo continuation over the upgrade channel. Every HTTP mode binds `127.0.0.1` on
   an ephemeral port, announces `PORT <n>` on stdout before serving, and answers every request with
   status 200, a fixed 200-byte body, an explicit `Content-Length` naming that body, and the route's
@@ -229,6 +231,7 @@ inductive Mode where
   | h1DispatchedMailbox
   | h2Serve
   | h2Inline
+  | h2Shared
   | wsServe
 deriving BEq, Repr
 
@@ -240,6 +243,7 @@ def Mode.name : Mode → String
   | .h1DispatchedMailbox => "h1-dispatched-mailbox"
   | .h2Serve => "h2-serve"
   | .h2Inline => "h2-inline"
+  | .h2Shared => "h2-shared"
   | .wsServe => "ws-serve"
 
 def parseMode? : String → Option Mode
@@ -250,6 +254,7 @@ def parseMode? : String → Option Mode
   | "h1-dispatched-mailbox" => some .h1DispatchedMailbox
   | "h2-serve" => some .h2Serve
   | "h2-inline" => some .h2Inline
+  | "h2-shared" => some .h2Shared
   | "ws-serve" => some .wsServe
   | _ => none
 
@@ -273,7 +278,7 @@ def Options.workersOrDefault (options : Options) (default : Nat) : Nat :=
   options.workers.getD default
 
 def usage : String :=
-  "usage: bench-serving --mode <h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline|ws-serve> [--workers N] [--count N] [--metered]"
+  "usage: bench-serving --mode <h1-serve|h1-shared|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline|h2-shared|ws-serve> [--workers N] [--count N] [--metered]"
 
 private def parseNatural (flag value : String) : IO Nat := do
   match value.toNat? with
@@ -546,6 +551,43 @@ def runH2Serve (p : Nat) (dispatch : H2Dispatch) (options : Options) (context : 
   shutdown.stopExecutorOnce
   pure outcome
 
+/-- The h2c `serveH2Inline` route on `p` carriers: the shared-serve serving shape with fixed
+inline dispatch on every accepted connection. -/
+def runH2Shared (p : Nat) (options : Options) (context : HandlerContext)
+    (shutdown : Shutdown) (watchStdin : Bool) : IO (Except IO.Error Unit) := do
+  let executor ←
+    if options.metered then
+      LeanIn.Sched.Executor.newMetered LeanIn.Task.Item 256 p
+    else
+      LeanIn.Sched.Executor.new LeanIn.Task.Item 256 p
+  shutdown.registerExecutor executor.stop true
+  let (carriers, outcome) ←
+    HttpServerLeanin.serveH2Inline executor context p (LeanIn.Runtime.loopback 0) h2Handler
+      h2FailureLine (options := {}) (count? := options.count?)
+      (announce := announcePort shutdown watchStdin)
+  if options.metered then
+    let metrics ← LeanIn.Runtime.Carriers.metrics carriers
+    let carrierCount := match metrics.carriers with
+      | some counters => toString counters.length
+      | none => "none"
+    IO.println s!"serve-metrics mode={options.mode.name} ready={metrics.ready} parked={metrics.parked} carrier_count={carrierCount} metered=true cadence=after-route-return-before-executor-stop"
+    match metrics.carriers with
+    | some counters =>
+        let mut index := 0
+        for counter in counters do
+          IO.println s!"serve-metrics mode={options.mode.name} carrier={index} tid={counter.tid} fired={counter.fired} busy_nanos={counter.busyNanos}"
+          index := index + 1
+    | none => pure ()
+    let observations ← LeanIn.Runtime.Carriers.loopObservations carriers
+    for observation in observations do
+      let ownerTid := match observation.ownerTid with
+        | some tid => toString tid
+        | none => "none"
+      IO.println s!"serve-metrics mode={options.mode.name} loop_worker_index={observation.workerIndex} owner_tid={ownerTid} native_handle={observation.nativeHandle} poll_count={observation.pollCount} signal_waiter={reprStr observation.signalWaiter}"
+  printCarrierSnapshots options.mode options.metered executor
+  shutdown.stopExecutorOnce
+  pure outcome
+
 /-! ## Entry point -/
 
 def runMode (options : Options) : IO UInt32 := do
@@ -566,7 +608,12 @@ def runMode (options : Options) : IO UInt32 := do
     | .h2Serve =>
         runH2Serve (options.workersOrDefault defaultH2Workers) .mailbox options context shutdown
           watchStdin
-    | .h2Inline => runH2Serve 1 .inline options context shutdown watchStdin
+    | .h2Inline =>
+        runH2Serve (options.workersOrDefault defaultH2Workers) .inline options context shutdown
+          watchStdin
+    | .h2Shared =>
+        runH2Shared (options.workersOrDefault defaultH2Workers) options context shutdown
+          watchStdin
     | .wsServe => runWsServe options context shutdown watchStdin
   shutdown.stopExecutorOnce
   shutdown.awaitMonitor

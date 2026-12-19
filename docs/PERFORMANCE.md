@@ -56,13 +56,15 @@ What is measured, and what every row carries in common:
   `h1-dispatched-mailbox`, `node-h1`, `hyper-h1`) use `--h1`. HTTP/2 arms use `-p h2c -m 8`:
   four client connections with up to eight concurrent streams each (at most 32 outstanding
   requests), the protocol's multiplexing behavior stated explicitly rather than pinned to one
-  request in flight. Four matched-concurrency variants — `h2-serve-m1`, `h2-inline-m1`,
-  `node-h2-m1`, and `hyper-h2-m1` — drive the same server mode or anchor as their `-m 8` twin at
-  `-p h2c -m 1 -c 4`: four client connections with one concurrent stream each (at most 4
-  outstanding requests), matching the h1 arms' `-c 4`; `h2-serve-4` is `-m 8`-only and runs
-  `bench-serving --mode h2-serve --workers 4` (4 carriers). `h1-dispatched-n` runs 4 carriers,
-  `h1-dispatched-mailbox` runs 1 carrier and 1 mailbox of capacity 64, and every other Lean arm
-  runs 1 carrier. The driver states the matched-concurrency construction in its meta line
+  request in flight. Five matched-concurrency variants — `h2-serve-m1`, `h2-inline-m1`,
+  `h2-shared-m1`, `node-h2-m1`, and `hyper-h2-m1` — drive the same server mode or anchor as their
+  `-m 8` twin at `-p h2c -m 1 -c 4`: four client connections with one concurrent stream each (at
+  most 4 outstanding requests), matching the h1 arms' `-c 4`. `h2-serve-4`, `h2-inline-4`, and
+  `h2-shared-4` are `-m 8`-only and run `bench-serving --mode h2-serve`, `--mode h2-inline`, and
+  `--mode h2-shared` with `--workers 4` (4 carriers); `h2-shared` is `-m 8`-only at 1 carrier.
+  `h1-dispatched-n` runs 4 carriers, `h1-dispatched-mailbox` runs 1 carrier and 1 mailbox of
+  capacity 64, and every other Lean arm runs 1 carrier. The driver states the matched-concurrency
+  construction in its meta line
   `matched_concurrency=matched -m 1 beside -m 8 for h2 arms at 4 clients; h1 arms --h1 at 4 clients`.
   One discard warmup round of 1000 requests runs against `h1-serve` before round 1. Connections
   are keep-alive, each request is a bodyless `GET /`, and `h2load` is the sole request generator.
@@ -376,10 +378,11 @@ Per-round raw h2load figures bound to the same runs:
 ## Fairness
 
 - **Paired same-session rule.** Arms are measured inside the same driver invocation on the same
-  machine and toolchain, alternating inside that invocation. Serving-matrix rounds run the sixteen
+  machine and toolchain, alternating inside that invocation. Serving-matrix rounds run the twenty
   declared arms in the order `h1-serve`, `node-h1`, `h1-shared`, `hyper-h1`, `h1-dispatched-1`,
   `h1-dispatched-n`, `h1-dispatched-mailbox`, `h2-serve`, `h2-serve-m1`, `h2-serve-4`,
-  `h2-inline`, `h2-inline-m1`, `node-h2`, `node-h2-m1`, `hyper-h2`, `hyper-h2-m1` in each of
+  `h2-inline`, `h2-inline-m1`, `h2-inline-4`, `h2-shared`, `h2-shared-m1`, `h2-shared-4`,
+  `node-h2`, `node-h2-m1`, `hyper-h2`, `hyper-h2-m1` in each of
   three rounds, and each matched arm's `-m 8` and `-m 1` runs alternate inside the same invocation
   within each round; dispatcher passes alternate baseline and worker0-contention; microbenchmark
   arms alternate A B A B; the decomposition runs both passes in one invocation with each pass's

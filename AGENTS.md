@@ -1663,20 +1663,32 @@ Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.
   nix develop "path:$PWD" -c bash bench/contracts/microbench-structure.sh
   ```
 - Serving modes: asserts each plain HTTP serving mode it drives announces its port, serves a small
-  h2load load cleanly bound to the announced port, and exits 0 on stdin EOF, and adds one
+  h2load load cleanly bound to the announced port, and exits 0 on stdin EOF; drives the extended
+  rows including `h2-inline --workers 4`, `h2-shared`, and `h2-shared --workers 4` alongside the
+  existing rows, preserving `h2-serve` and `h2-serve --workers 4`, and adds one
   `h2-serve --metered` run; the `ws-serve` upgrade mode is covered by the WebSocket shape contract
   instead; asserts the `serve-carrier` row count, carrier-to-worker binding, cadence, and metered
   flag, with snapshot values never asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
   ```
-- Serving matrix shape: asserts the matrix driver executes all sixteen arms (ours and the anchors,
+- Serving matrix shape: asserts the matrix driver executes all twenty arms (ours and the anchors,
   including the matched `-m 1` h2 arms) in alternating rounds with keyed summaries, version
-  metadata, and raw files, and asserts `matrix-carrier` row grouping beside each measured Lean
-  arm's `matrix` row and their absence for anchors and warmup, with snapshot values never
-  asserted:
+  metadata, and raw files, including the added `h2-inline-4`, `h2-shared`, `h2-shared-m1`, and
+  `h2-shared-4` arms and the `h2-shared` mode binding, asserts `matrix-carrier` row grouping
+  beside each measured Lean arm's `matrix` row and their absence for anchors and warmup, and
+  observes each `h2load` invocation's argv (request count, protocol/concurrency flags, and target
+  URL port bound to its matrix line) through a transparent wrapper that `exec`s the real
+  `h2load`, with snapshot values never asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
+  ```
+- H2 serving shape: asserts the loopback shape of the multi-worker `h2-inline` and `h2-shared`
+  modes (`--workers 4` carrier rows) and the preserved `h2-serve` and `h2-serve --workers 4`
+  shapes, with the usage/help line listing `h2-shared` and snapshot and throughput values never
+  asserted:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/h2-serving-shape.sh
   ```
 - Serving matrix build failure: asserts the matrix driver reports a failed `bench-serving` build or
   a missing binary as an exact `FAIL` line on stderr and exits nonzero while keeping the stub build
