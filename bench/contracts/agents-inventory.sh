@@ -7,9 +7,10 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the twelve benchmark contract commands (including the h1
-# decomposition shape command, the WebSocket shape command, and the focused
-# scaling shape command) appears
+# Outcome: each of the fourteen benchmark contract commands (including the h1
+# decomposition shape command, the WebSocket shape command, the focused
+# scaling shape command, the anchor workload contract, and the focused client
+# performance harness shape command) appears
 # exactly once; the focused scaling shape command appears exactly once in the
 # document and in the advisory block; both paired shape contract commands (paired-serving-shape.sh
 # and paired-dispatcher-shape.sh) appear exactly once in the document and in
@@ -19,6 +20,18 @@
 # `wsbench concurrent` lines and bindings, the new options and defaults, and
 # both pinned and ordinary connection tasks lane-bound), the serving-modes
 # ws-serve coverage statement, and the two paired driver shape bullets; the
+# anchor workload contract advisory bullet (workload modes, loopback/FIFO/PORT,
+# Node and hyper client anchors, keyed cperf-client row, stdin-EOF hold and
+# exit 0, parser controls and help/refusals, measured values never asserted,
+# and the unchanged fixed-body anchor server contract and Node server); the
+# focused client performance harness advisory bullet (script path, builds,
+# templates and cleanup, 13 arms, 8 workloads, fresh anchor-hyper peer and
+# max-streams 8, 40-key meta, 28/30-key cperf and suffix, 29-key headroom rows
+# with source_arm, raw 21/23-key rows, metadata.txt, alternating order,
+# CPU/load/pinning, subsets/help/dry-run/cleanup/controls, the pending
+# reference baseline and production 1024-frame/96 KiB prefix finding, the
+# historical client-facade smoke preservation, the dry-run and shape contract
+# commands, and the docs pointer); the
 # dispatch and outbound mailbox behavior
 # paragraphs, the outbound mailbox contract entry/command, the dispatch
 # mailbox-lanehandoff contract command and description, the focused scaling
@@ -208,7 +221,9 @@ for cmd in \
   bench/contracts/paired-h2-serve-4-shape.sh \
   bench/contracts/h1-decomp-shape.sh \
   bench/contracts/websocket-shape.sh \
-  bench/contracts/shared-scaling-shape.sh; do
+  bench/contracts/shared-scaling-shape.sh \
+  bench/contracts/anchor-workloads.sh \
+  bench/contracts/client-perf-shape.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times, expected exactly 1\n' "$cmd" "$n" >&2
@@ -246,8 +261,17 @@ if [ "${shared_scaling_doc_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: shared-scaling-shape contract command appears %d times in the document, expected exactly 1\n' "${shared_scaling_doc_command_count:-0}" >&2
   fail=1
 fi
+for cmd in \
+  bench/contracts/anchor-workloads.sh \
+  bench/contracts/client-perf-shape.sh; do
+  bn="$(printf '%s\n' "$block" | grep -cF -- "$cmd" || true)"
+  if [ "${bn:-0}" -ne 1 ]; then
+    printf 'FAIL inventory: %s appears %d times in the appended advisory block, expected exactly 1\n' "$cmd" "${bn:-0}" >&2
+    fail=1
+  fi
+done
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all twelve bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all fourteen bench contract commands listed exactly once\n'
 fi
 
 require_block_fact() {
@@ -699,6 +723,51 @@ require_scaling_block_fact serving-modes-h1-shared-group 'also drives the `h1-sh
 require_scaling_block_fact h2-shape-token 'with the usage/help line listing `h2-shared` and the `h1-shared-group` token'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS scaling-advisory: focused scaling driver bullet and updated serving/h2 shape facts present\n'
+fi
+
+# --- Anchor workload contract advisory bullet facts ---
+group_fail=0
+require_anchor_workload_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL anchor-workload-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_anchor_workload_block_fact anchor-workload-bullet '- Anchor workload contract: asserts the `anchor-workloads.sh` contract exercises the'
+require_anchor_workload_block_fact anchor-workload-modes '`anchor-hyper` server workload modes (`bodyless`, `small`, `upload`, `streaming`, `duplex`, `subscription`, `backpressure`)'
+require_anchor_workload_block_fact anchor-workload-anchors 'the Node `bench/anchor-node/client.mjs` and `anchor-hyper --role client` single-process/single/multi-runtime anchors on loopback `127.0.0.1` with FIFO-held stdin, announced `PORT`, status/body/digest/chunk validation, H2 advertised max concurrent streams, one keyed `cperf-client` row per client run, stdin-EOF hold and exit 0, parser controls for malformed rows, refused arguments, and `--help`'
+require_anchor_workload_block_fact anchor-workload-never 'measured values are never asserted'
+require_anchor_workload_block_fact anchor-workload-unchanged 'the existing fixed-body anchor server contract and Node server remain unchanged'
+require_anchor_workload_block_fact anchor-workload-command 'nix develop "path:$PWD" -c bash bench/contracts/anchor-workloads.sh'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS anchor-workload-advisory: Anchor workload contract bullet and facts present\n'
+fi
+
+# --- Focused client performance harness advisory bullet facts ---
+group_fail=0
+require_focused_client_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL client-perf-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_focused_client_block_fact client-perf-bullet '- Focused client performance harness: asserts `bench/scripts/run-client-perf.sh` runs from the'
+require_focused_client_block_fact client-perf-root-devshell 'runs from the repository root inside one dev-shell invocation'
+require_focused_client_block_fact client-perf-builds 'builds `TransportLeanin`, `TransportStd`, and the `anchor-hyper` release binary once, copies the owned templates `bench/scripts/client-perf-leanin-driver.lean` and `bench/scripts/client-perf-std-driver.lean` into the package `.lake/build/client-perf/` directories and removes them on exit'
+require_focused_client_block_fact client-perf-arms 'runs the declared 13 arms (`lean-client-n1`, `lean-client-n2`, `lean-client-n4`, `lean-client-n8`, `lean-standalone`, `lean-originpool`, `std-standalone`, `node-h1`, `node-h2`, `hyper-h1-single`, `hyper-h1-multi`, `hyper-h2-single`, `hyper-h2-multi`)'
+require_focused_client_block_fact client-perf-workloads 'over the 8 workloads (`bodyless`, `small`, `upload`, `streaming`, `duplex`, `subscription`, `handshake`, `backpressure`)'
+require_focused_client_block_fact client-perf-peer 'with one fresh `anchor-hyper` loopback `127.0.0.1` peer per job (FIFO-held stdin, `PORT`, workload modes, H2 `--max-streams 8`)'
+require_focused_client_block_fact client-perf-meta 'It validates the leading 40-key `cperf-meta` block, per-job 28-key `cperf` rows (30-key for LeanIn H2 backpressure with `backpressure_prefix_bytes=98304` and `backpressure_cancel=true`), 29-key `cperf-headroom` rows after each `hyper-h1-multi`/ `hyper-h2-multi` row with `source_arm=hyper-<proto>-multi`, raw 21-key/23-key `cperf-client` rows in per-job `.row` files under `--out`, `metadata.txt`'
+require_focused_client_block_fact client-perf-runtime 'alternating round order, topology, process-tree client/server CPU, load before and after, pinning via `--server-cpus`/`--client-cpus`, `--arms`/`--workloads` subsets, `--help`, a bounded short-window dry-run, and prompt cleanup, with same-run parser controls and measured values never asserted'
+require_focused_client_block_fact client-perf-backpressure 'It documents the LeanIn H2 backpressure validated 96 KiB prefix plus cancel finding and the pending canonical pre-optimization reference baseline in `docs/PERFORMANCE.md` under **Focused client performance harness**.'
+require_focused_client_block_fact client-perf-1024-frame '1024-frame'
+require_focused_client_block_fact client-perf-historical 'The historical `bench/contracts/client-facade-bench.sh` remains preserved as workstation development-loop smoke and history'
+require_focused_client_block_fact client-perf-dry-run-command '--rounds 1 --warmup-seconds 0 --measure-seconds 0.1 --out bench/results/client-perf-dry'
+require_focused_client_block_fact client-perf-shape-command 'nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS client-perf-advisory: Focused client performance harness bullet and facts present\n'
 fi
 
 group_fail=0

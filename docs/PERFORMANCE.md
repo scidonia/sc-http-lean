@@ -46,7 +46,11 @@ client facade benchmark and verification (LeanIn v0.26.0)**; the historical clie
 benchmark section is preserved as history. The current LeanIn pin is `v0.26.0` at
 commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8`; earlier recorded rows below are history and
 are not re-measured by this pin move, while the final H1 verification and final client facade
-sections below record the runs at this pin.
+sections below record the runs at this pin. A focused client performance harness for
+pre-optimization client measurement is documented under **Focused client performance harness**;
+it records no reference-instance rows yet, its focused shape contract is
+`bench/contracts/client-perf-shape.sh`, and the historical client facade benchmark rows remain
+preserved as workstation development-loop smoke and history.
 
 ## Construction
 
@@ -310,6 +314,16 @@ What is measured, and what every row carries in common:
   immediately before its `dispatcher <arm> <pass>` summary line; `run-serving-matrix.sh` prints
   each measured Lean arm's `matrix-carrier` rows immediately after that arm's `matrix` row, and
   anchors and warmup rounds emit none.
+- **Focused client harness rows.** The focused client performance harness
+  (`bench/scripts/run-client-perf.sh`) measures the 13 declared client arms over 8 workloads
+  against one fresh `anchor-hyper` peer per job on loopback `127.0.0.1`, with fixed-duration
+  same-process warmup and measured windows, alternating round order, process-tree client and
+  server CPU, load before and after, topology/pinning metadata, and `cperf-headroom` rows derived
+  from the hyper-multi rows. Its construction, arm and workload definitions, commands, limits,
+  and pending canonical pre-optimization reference baseline are in **Focused client performance
+  harness**; its focused shape contract is `bench/contracts/client-perf-shape.sh`. No measured
+  values are asserted and no reference-instance rows are recorded yet. The historical client
+  facade rows above remain preserved as workstation development-loop smoke and history.
 
 ## Reference instance
 
@@ -349,6 +363,18 @@ Per headline row, the event that produces its re-measurement is whichever comes 
 1. the next run on the leased reference gcloud instance, whose figures replace these workstation
    baselines as the canonical rows (the workstation figures remain recorded here as the
    development-loop baseline with this caveat).
+
+The focused client performance harness baseline is prepared but not yet recorded: no
+reference-instance rows exist yet. The canonical pre-optimization reference baseline remains to
+be run on a leased spot `c4-highcpu-8` (8 vCPU, 16 GB, `europe-west9-a`) or a documented
+equivalent with no desktop or background load, using the bounded selection of all 13 arms for
+`bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`,
+`streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure; its
+canonical rows will follow in a later documentation commit. The historical client facade
+`cfbench` rows remain preserved as workstation development-loop smoke and history, not canonical
+figures. For the focused client rows, re-measure when the client facade, the LeanIn runtime or
+pin, the anchors, the peer, or `run-client-perf.sh` changes; a later reference-instance run
+replaces the pending baseline as the canonical client rows.
 
 ### Superseded 9-arm serving matrix (2026-12-16T19:23:51Z)
 
@@ -438,6 +464,15 @@ Per-round raw h2load figures bound to the same runs:
   anchors are for scale, not targets, and no rivalry is claimed; because the socket options are
   verified identical (`netuv.c:2459`), reading the gap is unconfounded by Nagle or delayed-ACK
   asymmetry.
+- **Focused client harness fairness.** The focused client harness runs all 13 declared arms and
+  8 workloads in one dev-shell invocation against one fresh `anchor-hyper` peer per job on
+  loopback `127.0.0.1`, with odd rounds in declared order and even rounds in exact reverse order,
+  same-process warmup inside each client invocation before its fixed-duration measured window,
+  and no CPU pinning by default (`pinning=none`) unless explicit `--server-cpus`/`--client-cpus`
+  are given. Client and server CPU are both recorded as process-tree `/proc/<pid>/stat` deltas,
+  and the peer headroom rows are derived from the hyper-multi rows; same-host loopback rows
+  include peer and client CPU together. The historical client facade benchmark remains smoke
+  history and is not part of the focused comparison.
 
 ## Headline rows
 
@@ -3686,6 +3721,216 @@ The driver remains a development-loop instrument on a shared host with no CPU pi
 baseline above was recorded on the leased reference gcloud instance; re-measure it when the
 routes, the LeanIn runtime or pin, or `bench-serving` changes.
 
+## Focused client performance harness
+
+The focused client performance harness is the pre-optimization client measurement harness before
+client fast-path work. It measures the deployed client surfaces against a common fast peer per
+protocol with fixed-duration measured windows, same-process warmup, multiple alternating rounds,
+topology/CPU/pinning/load metadata, per-side client and server CPU, and peer headroom, and it
+adds Node and hyper client anchors plus `TransportStd.Client` standalone coverage. No client
+optimization is included in this change; the harness records the baseline that client fast-path
+work will be compared against. The historical `bench/contracts/client-facade-bench.sh` `cfbench`
+rows earlier in this document remain preserved as workstation development-loop smoke rows and
+history and are not replaced by this harness. Raw focused-harness output is never asserted as a
+live invariant; measured values are recorded, never asserted in contracts.
+
+### Construction and outputs
+
+`bench/scripts/run-client-perf.sh` runs from the repository root inside one dev-shell invocation
+and never calls `nix develop` from inside the shell. It builds `TransportLeanin`, `TransportStd`,
+and the `anchor-hyper` release binary once, copies the two owned templates
+`bench/scripts/client-perf-leanin-driver.lean` and
+`bench/scripts/client-perf-std-driver.lean` into the package build directories
+`packages/transport-leanin/.lake/build/client-perf/` and
+`packages/transport-std/.lake/build/client-perf/`, and removes the generated drivers and
+temporary files on exit. For each scheduled job it starts one fresh `anchor-hyper` server peer on
+loopback `127.0.0.1` with FIFO-held stdin, waits for its `PORT` line, selects the peer workload
+mode, and passes `--max-streams 8` for HTTP/2 rows. The client invocation performs a same-process
+discard warmup followed by a fixed-duration measured window, validates every response, writes its
+raw 21-key `cperf-client` row (23-key for LeanIn HTTP/2 backpressure, with the two suffix keys
+after `p99_ns`) to a per-job `.row` file under `--out`, and waits for stdin EOF so the orchestrator
+can sample process CPU before it exits.
+
+Stdout carries the leading 40-key `cperf-meta` block in fixed key order, then one 28-key `cperf`
+row per scheduled job in declared job order on odd rounds and exact reverse order on even rounds,
+and immediately after each `hyper-h1-multi` or `hyper-h2-multi` `cperf` row one 29-key
+`cperf-headroom` row derived from that source row with `source_arm=hyper-<proto>-multi`
+appended. A `cperf` row carries the 28 core keys in fixed order (`round arm client runtime protocol workload workers clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns client_cpu_s server_cpu_s load_before load_after peer_port`), and LeanIn HTTP/2 backpressure rows carry 30
+keys by appending `backpressure_prefix_bytes=98304 backpressure_cancel=true` after `peer_port`.
+Raw metadata,
+`lscpu`, CPU online and affinity output, load average, `uname`, and toolchain versions are written
+to `<out>/metadata.txt`; the first 40 lines match the `cperf-meta` block. Defaults are `--rounds 3 --warmup-seconds 2 --measure-seconds 5 --out bench/results/client-perf`, all 13 arms and all 8
+workloads, with `pinning=none` unless `--server-cpus` or `--client-cpus` is supplied. Options also
+include `--arms` and `--workloads` comma-separated subsets and `-h`/`--help`.
+
+### Declared arms and client surfaces
+
+The driver runs these 13 arms in this declared order:
+
+```text
+lean-client-n1 lean-client-n2 lean-client-n4 lean-client-n8 lean-standalone lean-originpool std-standalone node-h1 node-h2 hyper-h1-single hyper-h1-multi hyper-h2-single hyper-h2-multi
+```
+
+| Arm | Client surface and construction |
+| --- | --- |
+| `lean-client-n1`, `lean-client-n2`, `lean-client-n4`, `lean-client-n8` | `TransportLeanin.Client.Client` per-worker facade on a benchmark-owned executor with `workers` equal to the suffix (`n=1,2,4,8`) and one client; offered concurrency is distributed across the worker lanes. H2 uses one connection per worker; H1 uses one pool per worker bounded by `maxConnections`, so row `connections` is `workers` for H2 and `workers` times the effective `max_connections` for H1. |
+| `lean-standalone` | `TransportLeanin.Client.Standalone` bound to worker lane 0 with one connection (`workers=1`). |
+| `lean-originpool` | `TransportLeanin.Client.OriginPool` shared by two `TransportLeanin.Client.Client` handles on worker lane 0 (`clients=2`, `workers=1`), resolving to the one shared `(worker, PoolKey)` entry. |
+| `std-standalone` | `TransportStd.Client.Client` standalone HTTP/1.1 only: one serialized reusable connection (`workers=1`, `max_connections=1`, `m=1`, `connections=1`), offered concurrency serialized behind that connection, no streaming, duplex, subscription, or source-body route. |
+| `node-h1`, `node-h2` | `bench/anchor-node/client.mjs` in one Node process: `node:http` keep-alive for H1 and `node:http2` h2c prior knowledge for H2, `runtime=single`, `workers=1`, `declared_workers=1`. |
+| `hyper-h1-single`, `hyper-h2-single` | `bench/anchor-hyper --role client` with explicit Tokio current-thread runtime (`runtime=single`, `workers=1`). |
+| `hyper-h1-multi`, `hyper-h2-multi` | `bench/anchor-hyper --role client` with explicit Tokio multi-thread runtime and fixed `--tokio-workers 4` (`runtime=multi`, `workers=4`, `declared_workers=4`). |
+
+H1 configurable arms (`lean-client-n*`, `lean-standalone`, `lean-originpool`, `node-h1`,
+`hyper-h1-single`, `hyper-h1-multi`) run `bodyless` with the `maxConnections` sweep
+`default`/`1`/`2`/`4` at offered concurrency 8; `small`, `upload`, and `streaming` at concurrency
+8; `handshake` cold and reuse at concurrency equal to the arm's workers; and `backpressure` at
+`max_connections=1` and concurrency 8. `std-standalone` runs H1 `bodyless` at
+`max_connections=1`, `small`, `upload`, `handshake` cold/reuse at concurrency 1, and
+`backpressure` at concurrency 8; `streaming`, `duplex`, and `subscription` are not applicable to
+that surface and produce no row. H2 arms (`lean-client-n*`, `lean-standalone`, `lean-originpool`,
+`node-h2`, `hyper-h2-single`, `hyper-h2-multi`) run `m=8` rows with the `bodyless` concurrency
+sweep `1`/`8`/`32`/`64`; `small` and `upload` at concurrency 8; `streaming` at concurrency 1;
+`duplex` and `subscription` at concurrency 2; `handshake` cold and reuse at concurrency equal to
+the arm's workers; and `backpressure` at concurrency 1. Lean arms record `pending_limit=64`
+(above every offered concurrency, so smoke has `busy=0`); Node and hyper anchors record
+`pending_limit` equal to the offered concurrency. `handshake=cold` constructs a fresh
+connection/session per operation (LeanIn a fresh `Standalone` per operation, TransportStd a fresh
+`Client` per operation, Node a fresh agent/session per request, hyper a fresh connection per
+request); `handshake=reuse` retains the arm's configured connection or pool across requests.
+
+### Workloads
+
+The eight workloads in declared order are:
+
+```text
+bodyless small upload streaming duplex subscription handshake backpressure
+```
+
+The peer serves the same workload semantics through `anchor-hyper --role server --workload <mode>`:
+
+- `bodyless`: GET `/`, status 200 with an empty body.
+- `small`: GET `/`, status 200 with the fixed 200-byte `bench-serving` response body and its
+  reference digest.
+- `upload`: POST `/` with a fixed 4096-byte request body whose byte `k` is `k % 251`; the peer
+  validates the body and returns status 200 with the fixed 200-byte body.
+- `streaming`: GET `/`, status 200 streamed as eight 512-byte chunks (chunk `i` is 512 copies of
+  `0x41 + i`); LeanIn uses `openStream` with `.awaitOnly` and incremental `next?` pulls, Node
+  and hyper read chunks incrementally, and `std-standalone` has no streaming route.
+- `duplex` (H2 only): POST `/` with a request body source of eight 512-byte pieces (piece `i` is
+  512 copies of `0x31 + i`) and a response of eight 512-byte chunks (chunk `i` is 512 copies of
+  `0x71 + i`); both sides stream and validate interleaved delivery. H1 and `std-standalone` do not
+  run it.
+- `subscription` (H2 only): GET `/`, status 200 with eight 512-byte message chunks (chunk `i` is
+  512 copies of `0x61 + i`); LeanIn receives `.message` events through `.subscription` and calls
+  `complete`, while Node and hyper consume incremental response chunks. H1 and `std-standalone` do
+  not run it.
+- `handshake`: bodyless requests tagged `handshake=cold` or `handshake=reuse`, each as its own
+  fixed-duration row; cold opens a fresh connection or session per operation and reuse retains the
+  configured connection or pool.
+- `backpressure`: a 256 KiB response sent in 512-byte chunks with byte `k` equal to `k % 251`.
+  H1 arms, including LeanIn H1 and `std-standalone`, and Node/hyper H1/H2 arms consume and validate
+  the full body. H2 LeanIn rows document a pre-optimization production limit: the production
+  HTTP/2 core bounds one response at `Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024`
+  frames, and when hyper splits 512-byte chunks into smaller frames at the 64 KiB HTTP/2 window, a
+  full 256 KiB response ends in `Http.H2.ProtocolError.tooManyFrames 1024`; a cancelled stream
+  also leaves in-flight frames that fragment the next stream's frames on a reused connection.
+  LeanIn H2 backpressure therefore consumes and validates a fixed 98,304-byte (96 KiB) prefix,
+  which crosses the 64 KiB window and stays below the frame cap, then cancels the stream; each
+  operation uses a fresh worker-bound `Standalone` connection on its lane (`handshake=cold`), and
+  the row appends `backpressure_prefix_bytes=98304 backpressure_cancel=true`. This is a
+  pre-optimization finding and limit, not harness success for a full-body response.
+
+### Fast peer, headroom, CPU, and metadata
+
+The common fast peer is `anchor-hyper` in server role for both protocols and every workload. Node
+and hyper server anchors remain the existing serving-matrix anchors, and the Node server
+`bench/anchor-node/server.mjs` is unchanged. Headroom is checked for both protocols: each
+`hyper-h1-multi` and `hyper-h2-multi` `cperf` row is followed by one `cperf-headroom` row with
+the same 28 core fields plus `source_arm=hyper-<proto>-multi`, derived from that client row with
+no separate headroom process. Every row records client and server CPU seconds from process-tree
+`utime+stime` deltas in `/proc/<pid>/stat` divided by `getconf CLK_TCK`, and host load before and
+after from the first field of `/proc/loadavg`. Optional `--server-cpus` and `--client-cpus`
+prefix the peer and client commands with `taskset -c <list>` and record `server_cpus`,
+`client_cpus`, and `pinning` (`none` or `server=...; client=...`). The 40 `cperf-meta` keys
+include host, kernel, architecture, `nproc`, `nproc --all`, CPU model and governor, `lscpu`
+topology fields, CPU online mask, `cpus_allowed_list`, `OMP_NUM_THREADS`, `LEAN_NUM_THREADS`,
+Node/cargo/rustc/Lean versions, the hyper and tokio lockfile versions, git HEAD, LeanIn pin,
+pinning, load, window and round settings, selected arms and workloads, output directory,
+headroom construction, and the same-host loopback caveat; raw topology, affinity, load, `uname`,
+and toolchain output are in `<out>/metadata.txt`. Hardware topology is sampled at run time, not
+assumed.
+
+### Commands
+
+Run from the repository root through the dev shell:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh
+nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh \
+  --rounds 1 --warmup-seconds 0 --measure-seconds 0.1 --out bench/results/client-perf-dry
+```
+
+The bounded dry-run accepts `--arms` and `--workloads` subsets. The focused shape contract, the
+anchor workload contract, and the preserved historical smoke benchmark run through the same flake:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh
+nix develop "path:$PWD" -c bash bench/contracts/anchor-workloads.sh
+nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
+```
+
+`client-perf-shape.sh` checks the declared 13 arms and 8 workloads, the 40-key metadata block,
+the 28/30-key `cperf` and 29-key `cperf-headroom` rows, alternating round order, raw `.row` files,
+`metadata.txt`, CPU/load/pinning fields, cleanup, parser controls, and a bounded dry-run, without
+asserting measured values. `anchor-workloads.sh` checks the `anchor-hyper` server workload modes
+and Node/hyper client anchors on loopback. The historical `client-facade-bench.sh` smoke script
+and its `cfbench` rows are preserved unchanged and are not replaced by this harness.
+
+### Canonical pre-optimization reference baseline
+
+The focused harness is ready for the canonical pre-optimization reference baseline, and no
+reference-instance rows are recorded yet. The baseline run is owned outside this documentation
+change and remains to be executed on the leased spot `c4-highcpu-8` reference instance after the
+harness lands; its bounded selection runs all 13 arms for `bodyless`, `small`, `handshake`, and
+`backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`,
+with 3 rounds, 2 s warmup, and 5 s measure. The canonical rows will follow in a later
+documentation commit; no rows or placeholders are recorded here. The prepared full default
+matrix command is documented as an available run command, not a requirement for that baseline,
+and the full matrix has not been run or recorded here:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh \
+  --rounds 3 --warmup-seconds 2 --measure-seconds 5 \
+  --out bench/results/client-perf-reference
+```
+
+Reference-instance needs: a fixed machine shape equivalent to the existing reference instance
+(spot `c4-highcpu-8`, 8 vCPU and 16 GB, or a documented equivalent), no desktop session or
+background load, the Lean toolchain from the copied store closure (`lean-toolchain` 4.35.0) with
+materialized `leanin` `v0.26.0` (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`) and `sc_tls` `v0.7.0`
+(`bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`) git dependencies, Node 24 and cargo/rustc from the
+dev shell with the hyper anchor release build offline-capable, a writable untracked `--out`
+path, and enough time for the bounded selection. The run records its actual git HEAD, LeanIn pin,
+host and topology metadata, load before and after, commands, and raw output path with the
+canonical baseline when recorded.
+
+### Limits and cadence
+
+Rows are same-host loopback client-and-peer measurements, so they include peer and client CPU
+together and are not server-only attribution; the peer headroom rows exist to show whether the
+peer is limiting a client arm, not to decompose per-side cost beyond the recorded client and
+server CPU. The 13 arms cover the deployed client surfaces with the declared constructions
+(per-worker `n=1,2,4,8`, single-worker `Standalone`/`OriginPool`, one serialized TransportStd
+connection, single-process Node, and explicit single-thread or fixed `--tokio-workers 4`
+multi-thread hyper), not every possible client configuration and no multi-process cluster or
+worker-process client variants; H1 concurrency is bounded by the `maxConnections` sweep and H2
+concurrency by `m=8` and the declared 1/8/32/64 sweep. The LeanIn
+H2 backpressure rows are validated-prefix plus cancel rows, not full-body rows. The full default
+matrix takes substantial time, so local checks use bounded dry-runs or selected arms and
+workloads. Re-measure the focused rows when the client facade, the LeanIn runtime or pin, the
+anchors, the peer, or `run-client-perf.sh` changes.
+
 ## Reproducing
 
 Run every command through the flake from the repository root. Raw benchmark output under
@@ -3941,6 +4186,21 @@ flake.
   nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh \
     --rounds 2 --warmup-seconds 2 --measure-seconds 1 --out bench/results/shared-scaling-dry
   nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh
+  ```
+
+- Focused client performance harness (pre-optimization client harness over the declared 13 arms
+  and 8 workloads against a fresh `anchor-hyper` peer per job; no reference-instance rows are
+  recorded yet and the canonical pre-optimization baseline remains to be run on the leased
+  reference instance; the historical client facade smoke rows are preserved):
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh \
+    --rounds 3 --warmup-seconds 2 --measure-seconds 5 \
+    --out bench/results/client-perf-reference
+  nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh \
+    --rounds 1 --warmup-seconds 0 --measure-seconds 0.1 --out bench/results/client-perf-dry
+  nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh
+  nix develop "path:$PWD" -c bash bench/contracts/anchor-workloads.sh
   ```
 
 - Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-serve`;

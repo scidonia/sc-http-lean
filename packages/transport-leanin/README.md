@@ -701,6 +701,28 @@ h1.1 `maxConnections` sizing. The recorded run, host metadata and raw rows are i
 nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
 ```
 
+The focused client performance harness `bench/scripts/run-client-perf.sh` covers the
+`TransportLeanin.Client` surfaces as the per-worker `Client` arms `lean-client-n1`,
+`lean-client-n2`, `lean-client-n4`, `lean-client-n8`, the worker-bound `lean-standalone`, and
+the shared `lean-originpool` (`clients=2` on one worker entry). It measures those arms over the
+`bodyless`, `small`, `upload`, `streaming`, `duplex`, `subscription`, `handshake`, and
+`backpressure` workloads against the common `anchor-hyper` loopback peer alongside Node
+`node:http`/`node:http2` and hyper single/multi-runtime anchors, with per-side client and server
+CPU, topology/pinning/load metadata, and peer headroom rows. The LeanIn H2 backpressure arm
+consumes and validates the fixed 98,304-byte (96 KiB) prefix and cancels because the production
+`Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024` response frame bound ends a full 256 KiB
+response in `tooManyFrames 1024` at the 64 KiB window and a cancelled stream fragments reuse on
+the next stream; its rows carry `backpressure_prefix_bytes=98304 backpressure_cancel=true`, a
+pre-optimization limit rather than full-body completion. The focused shape contract is:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh
+```
+
+Construction, workloads, commands, limits, and the pending canonical pre-optimization reference
+baseline are in `docs/PERFORMANCE.md` under **Focused client performance harness**. The historical
+`bench/contracts/client-facade-bench.sh` rows remain preserved as workstation smoke history.
+
 The existing `Pool` and `H2` surfaces and the root `Http` import closure are unchanged. The
 repository full gate is unchanged:
 

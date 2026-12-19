@@ -46,6 +46,11 @@
 # harness section with its construction, route mapping, metadata, dry-run, and
 # command facts, asserts that section records no reference-instance baseline
 # rows, and carries the section's no-baseline-row and whole-document guards.
+# It further carries the focused client performance harness section with its
+# heading order, construction, arm and workload definitions, backpressure
+# limit, metadata, commands, pending reference baseline, limits, and cadence
+# facts, asserts that section records no reference-instance baseline rows, and
+# carries the section's no-baseline-row and whole-document guards.
 # Run from the repository root.
 set -u
 
@@ -80,6 +85,17 @@ guard_v021_h2_row() {
   local section
   section="$(sed -n '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/,/^## Paired workstation run:/{/^## Paired workstation run:/d;p}' "$1")"
   printf '%s\n' "$section" | grep -qE '^\| `h2-serve-4` \|'
+}
+guard_focused_client_baseline_rows() {
+  local path="$1" section
+  section="$(awk '/^## Focused client performance harness$/ {on=1; next} on && /^## / {exit} on' "$path")"
+  if [ -z "$section" ]; then
+    return 1
+  fi
+  if printf '%s\n' "$section" | grep -qE '^\|.*(req/s|median|p50|p99|round[[:space:]]+[0-9]|TBD|TODO|placeholder|<pending>).*\|[[:space:]]*$'; then
+    return 0
+  fi
+  printf '%s\n' "$section" | grep -qE '^\|.*(`?(bodyless|small|upload|streaming|duplex|subscription|handshake|backpressure)`?).*\|[[:space:]]*[0-9]+\.[0-9]+[[:space:]]*\|'
 }
 guard_end_forbidden_vocab() {
   grep -qE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b' "$1"
@@ -136,6 +152,16 @@ check_absence_control cross-run-two-column-row guard_historical_cross_run_row "$
 awk '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/ {print; print "| `h2-serve-4` | 1 | 2 |"; next} {print}' "$control_clean" >"$control_tmp/dirty-v021-row.md"
 check_absence_control v021-section-h2-row guard_v021_h2_row "$control_tmp/dirty-v021-row.md" "$control_clean"
 
+printf '## Focused client performance harness\n\nNo baseline rows.\n\n## Reproducing\n' >"$control_tmp/clean-focused-client-baseline.md"
+printf '%s\n' \
+  '## Focused client performance harness' \
+  '' \
+  '| Arm | Workload | Median req/s | p50 | p99 |' \
+  '| --- | --- | --- | --- | --- |' \
+  '| `lean-client-n1` | `bodyless` | 1234.56 | 1000 | 2000 |' \
+  '' \
+  '## Reproducing' >"$control_tmp/dirty-focused-client-baseline.md"
+check_absence_control focused-client-baseline-rows guard_focused_client_baseline_rows "$control_tmp/dirty-focused-client-baseline.md" "$control_tmp/clean-focused-client-baseline.md"
 
 cp -- "$control_clean" "$control_tmp/dirty-local-path.md"
 printf '\n/home/maren/example\n' >>"$control_tmp/dirty-local-path.md"
@@ -3203,6 +3229,257 @@ if [ "${harness_repro_matrix_count:-0}" -lt 1 ]; then
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS reproducing-harness: focused scaling harness driver, override, and shape commands present in Reproducing beside the historical matrix command\n'
+fi
+
+# --- Focused client performance harness ---
+focused_client_heading='## Focused client performance harness'
+focused_client_prior_heading='## Focused carrier-group scaling harness'
+group_fail=0
+focused_client_heading_count="$(grep -cxF -- "$focused_client_heading" "$doc" || true)"
+if [ "${focused_client_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-focused-client: focused client performance harness heading appears %s times, expected exactly 1\n' "${focused_client_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+focused_client_prior_line="$(awk -v h="$focused_client_prior_heading" '$0 == h {print NR; exit}' "$doc")"
+focused_client_line="$(awk -v h="$focused_client_heading" '$0 == h {print NR; exit}' "$doc")"
+focused_client_repro_line="$(awk -v h='## Reproducing' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$focused_client_prior_line" ] || [ -z "$focused_client_line" ] || [ -z "$focused_client_repro_line" ]; then
+  printf 'FAIL headings-focused-client: required headings for line order missing (focused scaling, focused client harness, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$focused_client_prior_line" -lt "$focused_client_line" ] && [ "$focused_client_line" -lt "$focused_client_repro_line" ]; }; then
+  printf 'FAIL headings-focused-client: heading line order invalid (focused scaling %s, focused client harness %s, Reproducing %s)\n' "$focused_client_prior_line" "$focused_client_line" "$focused_client_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-focused-client: focused client performance harness heading present once in required line order\n'
+fi
+
+focused_client_section="$(awk -v h="$focused_client_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+focused_client_flat="$(printf '%s\n' "$focused_client_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+group_fail=0
+if [ -z "$focused_client_section" ]; then
+  printf 'FAIL focused-client-facts: focused client performance harness section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_focused_client_fact() {
+  if ! printf '%s' "$focused_client_flat" | grep -qF -- "$2"; then
+    printf 'FAIL focused-client-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_focused_client_line() {
+  if ! printf '%s\n' "$focused_client_section" | grep -Fqx -- "$1"; then
+    printf 'FAIL focused-client-facts: missing exact line %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_focused_client_fact fc-pre-optimization 'pre-optimization client measurement harness before client fast-path work'
+require_focused_client_fact fc-no-optimization 'No client optimization is included in this change; the harness records the baseline that client fast-path work will be compared against.'
+require_focused_client_fact fc-historical-cfbench 'The historical `bench/contracts/client-facade-bench.sh` `cfbench` rows earlier in this document remain preserved as workstation development-loop smoke rows and history and are not replaced by this harness.'
+require_focused_client_fact fc-raw-never-asserted 'Raw focused-harness output is never asserted as a live invariant; measured values are recorded, never asserted in contracts.'
+require_focused_client_fact fc-root-devshell '`bench/scripts/run-client-perf.sh` runs from the repository root inside one dev-shell invocation and never calls `nix develop` from inside the shell.'
+require_focused_client_fact fc-single-builds 'It builds `TransportLeanin`, `TransportStd`, and the `anchor-hyper` release binary once'
+require_focused_client_fact fc-templates-cleanup 'copies the two owned templates `bench/scripts/client-perf-leanin-driver.lean` and `bench/scripts/client-perf-std-driver.lean` into the package build directories `packages/transport-leanin/.lake/build/client-perf/` and `packages/transport-std/.lake/build/client-perf/`, and removes the generated drivers and temporary files on exit.'
+require_focused_client_fact fc-fresh-peer 'starts one fresh `anchor-hyper` server peer on loopback `127.0.0.1` with FIFO-held stdin, waits for its `PORT` line, selects the peer workload mode, and passes `--max-streams 8` for HTTP/2 rows.'
+require_focused_client_fact fc-raw-row 'writes its raw 21-key `cperf-client` row (23-key for LeanIn HTTP/2 backpressure, with the two suffix keys after `p99_ns`) to a per-job `.row` file under `--out`'
+require_focused_client_fact fc-stdin-eof 'waits for stdin EOF so the orchestrator can sample process CPU before it exits.'
+require_focused_client_fact fc-meta-leading 'Stdout carries the leading 40-key `cperf-meta` block in fixed key order'
+require_focused_client_fact fc-cperf-order 'one 28-key `cperf` row per scheduled job in declared job order on odd rounds and exact reverse order on even rounds'
+require_focused_client_fact fc-headroom-adjacency 'immediately after each `hyper-h1-multi` or `hyper-h2-multi` `cperf` row one 29-key `cperf-headroom` row derived from that source row with `source_arm=hyper-<proto>-multi` appended.'
+require_focused_client_fact fc-cperf-keys '`round arm client runtime protocol workload workers clients connections max_connections m concurrency pending_limit handshake warmup_s measure_s wall_s completed failed busy req_s p50_ns p99_ns client_cpu_s server_cpu_s load_before load_after peer_port`'
+require_focused_client_fact fc-backpressure-suffix 'LeanIn HTTP/2 backpressure rows carry 30 keys by appending `backpressure_prefix_bytes=98304 backpressure_cancel=true` after `peer_port`.'
+require_focused_client_fact fc-metadata-file 'Raw metadata, `lscpu`, CPU online and affinity output, load average, `uname`, and toolchain versions are written to `<out>/metadata.txt`; the first 40 lines match the `cperf-meta` block.'
+require_focused_client_fact fc-defaults 'Defaults are `--rounds 3 --warmup-seconds 2 --measure-seconds 5 --out bench/results/client-perf`, all 13 arms and all 8 workloads, with `pinning=none` unless `--server-cpus` or `--client-cpus` is supplied.'
+require_focused_client_fact fc-options 'Options also include `--arms` and `--workloads` comma-separated subsets and `-h`/`--help`.'
+require_focused_client_line 'lean-client-n1 lean-client-n2 lean-client-n4 lean-client-n8 lean-standalone lean-originpool std-standalone node-h1 node-h2 hyper-h1-single hyper-h1-multi hyper-h2-single hyper-h2-multi'
+require_focused_client_fact fc-lean-connections 'H2 uses one connection per worker; H1 uses one pool per worker bounded by `maxConnections`, so row `connections` is `workers` for H2 and `workers` times the effective `max_connections` for H1.'
+require_focused_client_fact fc-originpool '`TransportLeanin.Client.OriginPool` shared by two `TransportLeanin.Client.Client` handles on worker lane 0 (`clients=2`, `workers=1`), resolving to the one shared `(worker, PoolKey)` entry.'
+require_focused_client_fact fc-std-surface '`TransportStd.Client.Client` standalone HTTP/1.1 only: one serialized reusable connection (`workers=1`, `max_connections=1`, `m=1`, `connections=1`), offered concurrency serialized behind that connection, no streaming, duplex, subscription, or source-body route.'
+require_focused_client_fact fc-node-surface '`bench/anchor-node/client.mjs` in one Node process: `node:http` keep-alive for H1 and `node:http2` h2c prior knowledge for H2, `runtime=single`, `workers=1`, `declared_workers=1`.'
+require_focused_client_fact fc-hyper-single 'explicit Tokio current-thread runtime (`runtime=single`, `workers=1`)'
+require_focused_client_fact fc-hyper-multi 'explicit Tokio multi-thread runtime and fixed `--tokio-workers 4` (`runtime=multi`, `workers=4`, `declared_workers=4`).'
+require_focused_client_fact fc-h1-applicability 'H1 configurable arms (`lean-client-n*`, `lean-standalone`, `lean-originpool`, `node-h1`, `hyper-h1-single`, `hyper-h1-multi`) run `bodyless` with the `maxConnections` sweep `default`/`1`/`2`/`4` at offered concurrency 8'
+require_focused_client_fact fc-std-applicability '`std-standalone` runs H1 `bodyless` at `max_connections=1`, `small`, `upload`, `handshake` cold/reuse at concurrency 1, and `backpressure` at concurrency 8; `streaming`, `duplex`, and `subscription` are not applicable to that surface and produce no row.'
+require_focused_client_fact fc-h2-applicability 'H2 arms (`lean-client-n*`, `lean-standalone`, `lean-originpool`, `node-h2`, `hyper-h2-single`, `hyper-h2-multi`) run `m=8` rows with the `bodyless` concurrency sweep `1`/`8`/`32`/`64`; `small` and `upload` at concurrency 8; `streaming` at concurrency 1; `duplex` and `subscription` at concurrency 2; `handshake` cold and reuse at concurrency equal to the arm'"'"'s workers; and `backpressure` at concurrency 1.'
+require_focused_client_fact fc-pending-limit 'Lean arms record `pending_limit=64` (above every offered concurrency, so smoke has `busy=0`); Node and hyper anchors record `pending_limit` equal to the offered concurrency.'
+require_focused_client_fact fc-handshake-construction '`handshake=cold` constructs a fresh connection/session per operation (LeanIn a fresh `Standalone` per operation, TransportStd a fresh `Client` per operation, Node a fresh agent/session per request, hyper a fresh connection per request); `handshake=reuse` retains the arm'"'"'s configured connection or pool across requests.'
+require_focused_client_line 'bodyless small upload streaming duplex subscription handshake backpressure'
+require_focused_client_fact fc-peer-workloads 'The peer serves the same workload semantics through `anchor-hyper --role server --workload <mode>`:'
+require_focused_client_fact fc-workload-bodyless '`bodyless`: GET `/`, status 200 with an empty body.'
+require_focused_client_fact fc-workload-small '`small`: GET `/`, status 200 with the fixed 200-byte `bench-serving` response body and its reference digest.'
+require_focused_client_fact fc-workload-upload '`upload`: POST `/` with a fixed 4096-byte request body whose byte `k` is `k % 251`; the peer validates the body and returns status 200 with the fixed 200-byte body.'
+require_focused_client_fact fc-workload-streaming '`streaming`: GET `/`, status 200 streamed as eight 512-byte chunks (chunk `i` is 512 copies of `0x41 + i`); LeanIn uses `openStream` with `.awaitOnly` and incremental `next?` pulls, Node and hyper read chunks incrementally, and `std-standalone` has no streaming route.'
+require_focused_client_fact fc-workload-duplex '`duplex` (H2 only): POST `/` with a request body source of eight 512-byte pieces (piece `i` is 512 copies of `0x31 + i`) and a response of eight 512-byte chunks (chunk `i` is 512 copies of `0x71 + i`); both sides stream and validate interleaved delivery. H1 and `std-standalone` do not run it.'
+require_focused_client_fact fc-workload-subscription '`subscription` (H2 only): GET `/`, status 200 with eight 512-byte message chunks (chunk `i` is 512 copies of `0x61 + i`); LeanIn receives `.message` events through `.subscription` and calls `complete`, while Node and hyper consume incremental response chunks. H1 and `std-standalone` do not run it.'
+require_focused_client_fact fc-workload-handshake '`handshake`: bodyless requests tagged `handshake=cold` or `handshake=reuse`, each as its own fixed-duration row; cold opens a fresh connection or session per operation and reuse retains the configured connection or pool.'
+require_focused_client_fact fc-workload-backpressure '`backpressure`: a 256 KiB response sent in 512-byte chunks with byte `k` equal to `k % 251`. H1 arms, including LeanIn H1 and `std-standalone`, and Node/hyper H1/H2 arms consume and validate the full body.'
+require_focused_client_fact fc-h2-frame-limit 'the production HTTP/2 core bounds one response at `Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024` frames'
+require_focused_client_fact fc-h2-too-many 'when hyper splits 512-byte chunks into smaller frames at the 64 KiB HTTP/2 window, a full 256 KiB response ends in `Http.H2.ProtocolError.tooManyFrames 1024`'
+require_focused_client_fact fc-h2-fragmentation 'a cancelled stream also leaves in-flight frames that fragment the next stream'"'"'s frames on a reused connection.'
+require_focused_client_fact fc-h2-prefix 'LeanIn H2 backpressure therefore consumes and validates a fixed 98,304-byte (96 KiB) prefix, which crosses the 64 KiB window and stays below the frame cap, then cancels the stream; each operation uses a fresh worker-bound `Standalone` connection on its lane (`handshake=cold`), and the row appends `backpressure_prefix_bytes=98304 backpressure_cancel=true`.'
+require_focused_client_fact fc-h2-finding 'This is a pre-optimization finding and limit, not harness success for a full-body response.'
+require_focused_client_fact fc-common-peer 'The common fast peer is `anchor-hyper` in server role for both protocols and every workload.'
+require_focused_client_fact fc-node-server-unchanged 'the Node server `bench/anchor-node/server.mjs` is unchanged.'
+require_focused_client_fact fc-headroom-row 'each `hyper-h1-multi` and `hyper-h2-multi` `cperf` row is followed by one `cperf-headroom` row with the same 28 core fields plus `source_arm=hyper-<proto>-multi`, derived from that client row with no separate headroom process.'
+require_focused_client_fact fc-cpu-deltas 'client and server CPU seconds from process-tree `utime+stime` deltas in `/proc/<pid>/stat` divided by `getconf CLK_TCK`'
+require_focused_client_fact fc-load 'host load before and after from the first field of `/proc/loadavg`.'
+require_focused_client_fact fc-pinning 'Optional `--server-cpus` and `--client-cpus` prefix the peer and client commands with `taskset -c <list>` and record `server_cpus`, `client_cpus`, and `pinning` (`none` or `server=...; client=...`).'
+require_focused_client_fact fc-meta-keys 'The 40 `cperf-meta` keys include host, kernel, architecture, `nproc`, `nproc --all`, CPU model and governor, `lscpu` topology fields, CPU online mask, `cpus_allowed_list`, `OMP_NUM_THREADS`, `LEAN_NUM_THREADS`, Node/cargo/rustc/Lean versions, the hyper and tokio lockfile versions, git HEAD, LeanIn pin, pinning, load, window and round settings, selected arms and workloads, output directory, headroom construction, and the same-host loopback caveat'
+require_focused_client_fact fc-topology-sampled 'Hardware topology is sampled at run time, not assumed.'
+require_focused_client_fact fc-command-driver 'nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh'
+require_focused_client_fact fc-command-dry-run '--rounds 1 --warmup-seconds 0 --measure-seconds 0.1 --out bench/results/client-perf-dry'
+require_focused_client_fact fc-command-shape 'nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh'
+require_focused_client_fact fc-command-anchor-workloads 'nix develop "path:$PWD" -c bash bench/contracts/anchor-workloads.sh'
+require_focused_client_fact fc-command-client-facade 'nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh'
+require_focused_client_fact fc-command-reference '--rounds 3 --warmup-seconds 2 --measure-seconds 5'
+require_focused_client_fact fc-command-reference-out '--out bench/results/client-perf-reference'
+require_focused_client_fact fc-shape-contract-description '`client-perf-shape.sh` checks the declared 13 arms and 8 workloads, the 40-key metadata block, the 28/30-key `cperf` and 29-key `cperf-headroom` rows, alternating round order, raw `.row` files, `metadata.txt`, CPU/load/pinning fields, cleanup, parser controls, and a bounded dry-run, without asserting measured values.'
+require_focused_client_fact fc-anchor-contract-description '`anchor-workloads.sh` checks the `anchor-hyper` server workload modes and Node/hyper client anchors on loopback.'
+require_focused_client_fact fc-historical-preserved 'The historical `client-facade-bench.sh` smoke script and its `cfbench` rows are preserved unchanged and are not replaced by this harness.'
+require_focused_client_fact fc-pending-no-rows 'The focused harness is ready for the canonical pre-optimization reference baseline, and no reference-instance rows are recorded yet.'
+require_focused_client_fact fc-pending-owned 'The baseline run is owned outside this documentation change and remains to be executed on the leased spot `c4-highcpu-8` reference instance after the harness lands'
+require_focused_client_fact fc-pending-bounded 'its bounded selection runs all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure.'
+require_focused_client_fact fc-pending-no-placeholders 'The canonical rows will follow in a later documentation commit; no rows or placeholders are recorded here.'
+require_focused_client_fact fc-pending-full-optional 'The prepared full default matrix command is documented as an available run command, not a requirement for that baseline, and the full matrix has not been run or recorded here:'
+require_focused_client_fact fc-reference-needs '(spot `c4-highcpu-8`, 8 vCPU and 16 GB, or a documented equivalent), no desktop session or background load, the Lean toolchain from the copied store closure (`lean-toolchain` 4.35.0) with materialized `leanin` `v0.26.0` (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`) and `sc_tls` `v0.7.0` (`bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`) git dependencies, Node 24 and cargo/rustc from the dev shell with the hyper anchor release build offline-capable, a writable untracked `--out` path, and enough time for the bounded selection.'
+require_focused_client_fact fc-reference-records 'The run records its actual git HEAD, LeanIn pin, host and topology metadata, load before and after, commands, and raw output path with the canonical baseline when recorded.'
+require_focused_client_fact fc-limits-loopback 'Rows are same-host loopback client-and-peer measurements, so they include peer and client CPU together and are not server-only attribution'
+require_focused_client_fact fc-limits-arms 'not every possible client configuration and no multi-process cluster or worker-process client variants'
+require_focused_client_fact fc-limits-concurrency 'H1 concurrency is bounded by the `maxConnections` sweep and H2 concurrency by `m=8` and the declared 1/8/32/64 sweep.'
+require_focused_client_fact fc-limits-prefix 'The LeanIn H2 backpressure rows are validated-prefix plus cancel rows, not full-body rows.'
+require_focused_client_fact fc-limits-dry-runs 'local checks use bounded dry-runs or selected arms and workloads.'
+require_focused_client_fact fc-limits-remeasure 'Re-measure the focused rows when the client facade, the LeanIn runtime or pin, the anchors, the peer, or `run-client-perf.sh` changes.'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS focused-client-facts: focused client performance harness construction, arms, workloads, backpressure limit, metadata, commands, pending baseline, limits, and cadence facts present\n'
+fi
+
+group_fail=0
+focused_fairness_section="$(awk '/^## Fairness$/ {on=1; next} on && /^## / {exit} on' "$doc")"
+focused_fairness_flat="$(printf '%s\n' "$focused_fairness_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+focused_reference_flat="$(printf '%s\n' "$reference_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+if ! printf '%s' "$opening_flat" | grep -qF -- 'A focused client performance harness for pre-optimization client measurement is documented under **Focused client performance harness**'; then
+  printf 'FAIL focused-client-context: opening intro mention missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- 'it records no reference-instance rows yet, its focused shape contract is `bench/contracts/client-perf-shape.sh`, and the historical client facade benchmark rows remain preserved as workstation development-loop smoke and history.'; then
+  printf 'FAIL focused-client-context: opening no-rows or historical preservation mention missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$construction_flat" | grep -qF -- '**Focused client harness rows.**'; then
+  printf 'FAIL focused-client-context: Construction focused client harness bullet missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$construction_flat" | grep -qF -- 'Its construction, arm and workload definitions, commands, limits, and pending canonical pre-optimization reference baseline are in **Focused client performance harness**; its focused shape contract is `bench/contracts/client-perf-shape.sh`.'; then
+  printf 'FAIL focused-client-context: Construction focused client pointer or shape contract missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$construction_flat" | grep -qF -- 'No measured values are asserted and no reference-instance rows are recorded yet.'; then
+  printf 'FAIL focused-client-context: Construction no-rows statement missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$construction_flat" | grep -qF -- 'The historical client facade rows above remain preserved as workstation development-loop smoke and history.'; then
+  printf 'FAIL focused-client-context: Construction historical client facade preservation missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$focused_fairness_flat" | grep -qF -- '**Focused client harness fairness.**'; then
+  printf 'FAIL focused-client-context: Fairness focused client harness bullet missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$focused_fairness_flat" | grep -qF -- 'odd rounds in declared order and even rounds in exact reverse order'; then
+  printf 'FAIL focused-client-context: Fairness alternating order fact missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$focused_fairness_flat" | grep -qF -- 'no CPU pinning by default (`pinning=none`) unless explicit `--server-cpus`/`--client-cpus` are given.'; then
+  printf 'FAIL focused-client-context: Fairness default pinning fact missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$focused_fairness_flat" | grep -qF -- 'same-host loopback rows include peer and client CPU together.'; then
+  printf 'FAIL focused-client-context: Fairness same-host CPU caveat missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$focused_fairness_flat" | grep -qF -- 'The historical client facade benchmark remains smoke history and is not part of the focused comparison.'; then
+  printf 'FAIL focused-client-context: Fairness historical client facade exclusion missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_reference_focused_fact() {
+  if ! printf '%s' "$focused_reference_flat" | grep -qF -- "$2"; then
+    printf 'FAIL focused-client-context: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_reference_focused_fact rf-pending-baseline 'The focused client performance harness baseline is prepared but not yet recorded: no reference-instance rows exist yet.'
+require_reference_focused_fact rf-bounded-selection 'using the bounded selection of all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure'
+require_reference_focused_fact rf-remeasure 'For the focused client rows, re-measure when the client facade, the LeanIn runtime or pin, the anchors, the peer, or `run-client-perf.sh` changes; a later reference-instance run replaces the pending baseline as the canonical client rows.'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS focused-client-context: intro, Construction, Fairness, and Reference instance focused client prose present\n'
+fi
+
+group_fail=0
+if guard_focused_client_baseline_rows "$doc"; then
+  printf 'FAIL focused-client-baseline: section carries a fabricated baseline row or placeholder\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS focused-client-baseline: section records no reference-instance baseline rows or placeholders\n'
+fi
+
+group_fail=0
+focused_client_repro_driver_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh' || true)"
+if [ "${focused_client_repro_driver_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-focused-client: run-client-perf driver command in Reproducing appears %s times, expected at least 1\n' "${focused_client_repro_driver_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+focused_client_repro_dry_count="$(printf '%s\n' "$repro_section" | grep -cF -- '--rounds 1 --warmup-seconds 0 --measure-seconds 0.1 --out bench/results/client-perf-dry' || true)"
+if [ "${focused_client_repro_dry_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-focused-client: dry-run override command in Reproducing appears %s times, expected at least 1\n' "${focused_client_repro_dry_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+focused_client_repro_reference_count="$(printf '%s\n' "$repro_section" | grep -cF -- '--out bench/results/client-perf-reference' || true)"
+if [ "${focused_client_repro_reference_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-focused-client: prepared reference command in Reproducing appears %s times, expected at least 1\n' "${focused_client_repro_reference_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+focused_client_repro_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh' || true)"
+if [ "${focused_client_repro_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-focused-client: client-perf-shape command in Reproducing appears %s times, expected exactly 1\n' "${focused_client_repro_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+focused_client_repro_anchor_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'nix develop "path:$PWD" -c bash bench/contracts/anchor-workloads.sh' || true)"
+if [ "${focused_client_repro_anchor_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-focused-client: anchor-workloads command in Reproducing appears %s times, expected exactly 1\n' "${focused_client_repro_anchor_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s\n' "$repro_section" | grep -qF -- '- Focused client performance harness (pre-optimization client harness over the declared 13 arms'; then
+  printf 'FAIL reproducing-focused-client: focused client harness bullet missing from Reproducing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-focused-client: focused client harness driver, dry-run, prepared reference, shape, and anchor-workloads commands present in Reproducing beside existing commands\n'
 fi
 
 group_fail=0
