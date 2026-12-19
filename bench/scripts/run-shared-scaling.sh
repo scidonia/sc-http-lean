@@ -51,6 +51,15 @@
 # `server_connections` is the sum of the server's observed accepted-connection rows.
 # Raw topology and thread-environment outputs are written to <out>/metadata.txt.
 #
+# Paired mode (`--server-a` and `--server-b` together): the driver skips the bench-serving
+# build, validates the two supplied binaries, and runs each selected arm with one fresh server
+# process per (arm, side, round) under the same h2load duration-mode construction. Odd rounds
+# run side A then side B; even rounds run side B then side A. Odd rounds run the selected arms in
+# the order given (the declared arm order when --arms is absent); even rounds run the exact
+# reverse. Paired rows are `scaling-pair` (carrying side=A|B), connection rows carry side, raw
+# files are named <out>/<arm>-<side>-r<round>.txt, and paired server/git/LeanIn facts are
+# recorded as extra `scaling-meta` keys.
+#
 # Run from the repository root through the dev shell:
 #   nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh
 # Short-window local dry-run:
@@ -65,6 +74,24 @@ measure_seconds=10
 clients=4
 h2_streams=8
 out_dir="bench/results/shared-scaling"
+
+server_a=""
+server_b=""
+server_a_set=0
+server_b_set=0
+arms_csv=""
+arms_set=0
+git_head_a=""
+git_head_b=""
+git_head_a_set=0
+git_head_b_set=0
+leanin_a="unknown"
+leanin_b="unknown"
+leanin_a_set=0
+leanin_b_set=0
+paired_mode=0
+selected_arms=()
+server_bin=""
 
 wait_tick_seconds=0.1
 port_wait_seconds=60
@@ -122,6 +149,23 @@ Options (positive integers unless noted):
   --h2-streams N       h2load concurrent streams per h2 client (default: 8)
   --out DIR            output directory (default: bench/results/shared-scaling)
   -h, --help           print this usage and exit
+
+Paired mode options (every paired option requires both --server-a and --server-b; using any
+paired option without both binaries is rejected):
+  --server-a PATH      server binary for side A (paired mode; skips the bench-serving build)
+  --server-b PATH      server binary for side B (paired mode; skips the bench-serving build)
+  --arms CSV           comma-separated declared arm subset, no empty entries or duplicates
+                       (default: all declared arms)
+  --git-head-a REV     git revision recorded for side A (default: git rev-parse --short HEAD)
+  --git-head-b REV     git revision recorded for side B (default: git rev-parse --short HEAD)
+  --leanin-a REV       LeanIn revision recorded for side A (default: unknown)
+  --leanin-b REV       LeanIn revision recorded for side B (default: unknown)
+
+Paired mode runs a fresh server process per (arm, side, round) with FIFO-held stdin, writes
+`scaling-pair` rows carrying side=A|B, emits `scaling-connection` rows carrying side, and names
+raw h2load files <out>/<arm>-<side>-r<round>.txt. Odd rounds run side A then side B and the
+selected arms in the order given (the declared arm order when --arms is absent); even rounds run
+side B then side A and the exact reverse arm order.
 EOF
 }
 
@@ -230,6 +274,83 @@ while [ "$#" -gt 0 ]; do
     out_dir="${1#--out=}"
     shift
     ;;
+  --server-a)
+    [ "$#" -ge 2 ] || fail "--server-a expects a path"
+    server_a="$2"
+    server_a_set=1
+    shift 2
+    ;;
+  --server-a=*)
+    server_a="${1#--server-a=}"
+    server_a_set=1
+    shift
+    ;;
+  --server-b)
+    [ "$#" -ge 2 ] || fail "--server-b expects a path"
+    server_b="$2"
+    server_b_set=1
+    shift 2
+    ;;
+  --server-b=*)
+    server_b="${1#--server-b=}"
+    server_b_set=1
+    shift
+    ;;
+  --arms)
+    [ "$#" -ge 2 ] || fail "--arms expects a comma-separated arm list"
+    arms_csv="$2"
+    arms_set=1
+    shift 2
+    ;;
+  --arms=*)
+    arms_csv="${1#--arms=}"
+    arms_set=1
+    shift
+    ;;
+  --git-head-a)
+    [ "$#" -ge 2 ] || fail "--git-head-a expects a revision"
+    git_head_a="$2"
+    git_head_a_set=1
+    shift 2
+    ;;
+  --git-head-a=*)
+    git_head_a="${1#--git-head-a=}"
+    git_head_a_set=1
+    shift
+    ;;
+  --git-head-b)
+    [ "$#" -ge 2 ] || fail "--git-head-b expects a revision"
+    git_head_b="$2"
+    git_head_b_set=1
+    shift 2
+    ;;
+  --git-head-b=*)
+    git_head_b="${1#--git-head-b=}"
+    git_head_b_set=1
+    shift
+    ;;
+  --leanin-a)
+    [ "$#" -ge 2 ] || fail "--leanin-a expects a revision"
+    leanin_a="$2"
+    leanin_a_set=1
+    shift 2
+    ;;
+  --leanin-a=*)
+    leanin_a="${1#--leanin-a=}"
+    leanin_a_set=1
+    shift
+    ;;
+  --leanin-b)
+    [ "$#" -ge 2 ] || fail "--leanin-b expects a revision"
+    leanin_b="$2"
+    leanin_b_set=1
+    shift 2
+    ;;
+  --leanin-b=*)
+    leanin_b="${1#--leanin-b=}"
+    leanin_b_set=1
+    shift
+    ;;
   -h | --help)
     usage
     exit 0
@@ -247,6 +368,67 @@ validate_positive --measure-seconds "$measure_seconds"
 validate_positive --clients "$clients"
 validate_positive --h2-streams "$h2_streams"
 [ -n "$out_dir" ] || fail "--out expects a non-empty directory"
+
+arm_is_declared() {
+  local candidate="$1" declared
+  for declared in "${declared_arms[@]}"; do
+    if [ "$candidate" = "$declared" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+if [ "$server_a_set" -eq 1 ] || [ "$server_b_set" -eq 1 ] || [ "$arms_set" -eq 1 ] ||
+  [ "$git_head_a_set" -eq 1 ] || [ "$git_head_b_set" -eq 1 ] ||
+  [ "$leanin_a_set" -eq 1 ] || [ "$leanin_b_set" -eq 1 ]; then
+  paired_mode=1
+fi
+
+if [ "$paired_mode" -eq 1 ]; then
+  if [ "$server_a_set" -ne 1 ] || [ "$server_b_set" -ne 1 ]; then
+    usage >&2
+    fail "paired mode requires both --server-a and --server-b"
+  fi
+  [ -n "$server_a" ] || fail "--server-a expects a non-empty path"
+  [ -n "$server_b" ] || fail "--server-b expects a non-empty path"
+  [ -x "$server_a" ] || fail "--server-a binary missing or not executable: $server_a"
+  [ -x "$server_b" ] || fail "--server-b binary missing or not executable: $server_b"
+  if [ "$git_head_a_set" -eq 1 ] && [ -z "$git_head_a" ]; then
+    fail "--git-head-a expects a non-empty revision"
+  fi
+  if [ "$git_head_b_set" -eq 1 ] && [ -z "$git_head_b" ]; then
+    fail "--git-head-b expects a non-empty revision"
+  fi
+  if [ "$leanin_a_set" -eq 1 ] && [ -z "$leanin_a" ]; then
+    fail "--leanin-a expects a non-empty revision"
+  fi
+  if [ "$leanin_b_set" -eq 1 ] && [ -z "$leanin_b" ]; then
+    fail "--leanin-b expects a non-empty revision"
+  fi
+  if [ "$arms_set" -eq 1 ]; then
+    [ -n "$arms_csv" ] || fail "--arms expects a non-empty comma-separated arm list"
+    case "$arms_csv" in
+    ,* | *, | *,,*) fail "--arms contains an empty entry" ;;
+    esac
+    IFS=',' read -r -a parsed_arms <<<"$arms_csv"
+    [ "${#parsed_arms[@]}" -gt 0 ] || fail "--arms expects a non-empty comma-separated arm list"
+    declare -A seen_arms=()
+    for arm_entry in "${parsed_arms[@]}"; do
+      [ -n "$arm_entry" ] || fail "--arms contains an empty entry"
+      if ! arm_is_declared "$arm_entry"; then
+        fail "--arms entry is not a declared arm: '$arm_entry'"
+      fi
+      if [ -n "${seen_arms[$arm_entry]+x}" ]; then
+        fail "--arms contains duplicate arm: '$arm_entry'"
+      fi
+      seen_arms[$arm_entry]=1
+      selected_arms+=("$arm_entry")
+    done
+  else
+    selected_arms=("${declared_arms[@]}")
+  fi
+fi
 
 if ! [ -f bench/lakefile.lean ] || ! [ -f bench/ServeBench.lean ]; then
   fail "run from the repository root (bench/lakefile.lean and bench/ServeBench.lean not found under $PWD)"
@@ -287,6 +469,14 @@ if ! timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; then
 fi
 if ! git_head="$(git rev-parse --short HEAD 2>/dev/null)"; then
   fail "git rev-parse --short HEAD failed"
+fi
+if [ "$paired_mode" -eq 1 ]; then
+  if [ "$git_head_a_set" -eq 0 ]; then
+    git_head_a="$git_head"
+  fi
+  if [ "$git_head_b_set" -eq 0 ]; then
+    git_head_b="$git_head"
+  fi
 fi
 if ! uname_sr="$(uname -sr 2>/dev/null)"; then
   fail "uname -sr failed"
@@ -363,18 +553,20 @@ cpus_allowed_list="$(awk '/^Cpus_allowed_list:/ { print $2; exit }' "/proc/$$/st
 omp_num_threads="${OMP_NUM_THREADS:-unset}"
 lean_num_threads="${LEAN_NUM_THREADS:-unset}"
 
-server_bin="$PWD/bench/.lake/build/bin/bench-serving"
-build_log="$(mktemp "${TMPDIR:-/tmp}/shared-scaling-build.XXXXXX")" || fail "could not create bench-serving build log"
-build_rc=0
-(cd bench && lake build bench-serving) >"$build_log" 2>&1 || build_rc=$?
-if [ "$build_rc" -ne 0 ]; then
-  cat "$build_log" >&2
-  fail "bench-serving build exited $build_rc"
-fi
-rm -f "$build_log"
-build_log=""
-if ! [ -x "$server_bin" ]; then
-  fail "bench-serving binary missing at $server_bin after build"
+if [ "$paired_mode" -eq 0 ]; then
+  server_bin="$PWD/bench/.lake/build/bin/bench-serving"
+  build_log="$(mktemp "${TMPDIR:-/tmp}/shared-scaling-build.XXXXXX")" || fail "could not create bench-serving build log"
+  build_rc=0
+  (cd bench && lake build bench-serving) >"$build_log" 2>&1 || build_rc=$?
+  if [ "$build_rc" -ne 0 ]; then
+    cat "$build_log" >&2
+    fail "bench-serving build exited $build_rc"
+  fi
+  rm -f "$build_log"
+  build_log=""
+  if ! [ -x "$server_bin" ]; then
+    fail "bench-serving binary missing at $server_bin after build"
+  fi
 fi
 
 mkdir -p "$out_dir" || fail "could not create output directory $out_dir"
@@ -393,6 +585,16 @@ mkdir -p "$out_dir" || fail "could not create output directory $out_dir"
   printf 'OMP_NUM_THREADS=%s\n' "$omp_num_threads"
   printf 'LEAN_NUM_THREADS=%s\n' "$lean_num_threads"
   printf 'clk_tck=%s\n' "$clk_tck"
+  if [ "$paired_mode" -eq 1 ]; then
+    printf 'server_a=%s\n' "$server_a"
+    printf 'server_b=%s\n' "$server_b"
+    printf 'git_head_a=%s\n' "$git_head_a"
+    printf 'git_head_b=%s\n' "$git_head_b"
+    printf 'leanin_a=%s\n' "$leanin_a"
+    printf 'leanin_b=%s\n' "$leanin_b"
+    printf 'arms=%s\n' "${selected_arms[*]}"
+    printf 'side_alternation=%s\n' "odd rounds run server A then server B; even rounds run server B then server A"
+  fi
   printf '\n--- lscpu ---\n'
   if [ -n "$lscpu_raw" ]; then
     printf '%s\n' "$lscpu_raw"
@@ -505,7 +707,11 @@ printf 'scaling-meta lean_version=%s\n' "$lean_version"
 printf 'scaling-meta git_head=%s\n' "$git_head"
 printf 'scaling-meta uname=%s\n' "$uname_sr"
 printf 'scaling-meta out_dir=%s\n' "$out_dir"
-printf 'scaling-meta arms=%s\n' "${declared_arms[*]}"
+if [ "$paired_mode" -eq 1 ]; then
+  printf 'scaling-meta arms=%s\n' "${selected_arms[*]}"
+else
+  printf 'scaling-meta arms=%s\n' "${declared_arms[*]}"
+fi
 printf 'scaling-meta rounds=%s\n' "$rounds"
 printf 'scaling-meta warmup_seconds=%s\n' "$warmup_seconds"
 printf 'scaling-meta measure_seconds=%s\n' "$measure_seconds"
@@ -532,6 +738,15 @@ printf 'scaling-meta cpu_online=%s\n' "$cpu_online"
 printf 'scaling-meta cpus_allowed_list=%s\n' "$cpus_allowed_list"
 printf 'scaling-meta OMP_NUM_THREADS=%s\n' "$omp_num_threads"
 printf 'scaling-meta LEAN_NUM_THREADS=%s\n' "$lean_num_threads"
+if [ "$paired_mode" -eq 1 ]; then
+  printf 'scaling-meta server_a=%s\n' "$server_a"
+  printf 'scaling-meta server_b=%s\n' "$server_b"
+  printf 'scaling-meta git_head_a=%s\n' "$git_head_a"
+  printf 'scaling-meta git_head_b=%s\n' "$git_head_b"
+  printf 'scaling-meta leanin_a=%s\n' "$leanin_a"
+  printf 'scaling-meta leanin_b=%s\n' "$leanin_b"
+  printf 'scaling-meta side_alternation=%s\n' "odd rounds run server A then server B; even rounds run server B then server A"
+fi
 
 read_loadavg() {
   local value
@@ -559,12 +774,12 @@ read_cpu_ticks() {
 }
 
 start_server() {
-  # $1 = mode, $2 = workers, $3 = capture path.
-  local mode="$1" workers="$2" capture="$3"
+  # $1 = server binary, $2 = mode, $3 = workers, $4 = capture path.
+  local binary="$1" mode="$2" workers="$3" capture="$4"
   server_capture="$capture"
   server_fifo="$(mktemp -u "${TMPDIR:-/tmp}/shared-scaling-in.XXXXXX")" || return 1
   mkfifo "$server_fifo" || return 1
-  "$server_bin" --mode "$mode" --workers "$workers" \
+  "$binary" --mode "$mode" --workers "$workers" \
     <"$server_fifo" >"$capture" 2>&1 &
   server_pid=$!
   exec 3>"$server_fifo" || return 1
@@ -676,10 +891,15 @@ is_latency() {
 h2load_timeout_seconds=$((warmup_seconds + measure_seconds + 60))
 
 run_measurement() {
-  # $1 = round, $2 = arm
-  local round="$1" arm="$2"
-  local label="round=$round arm=$arm"
-  local mode route topology placement handler_contract protocol workers acceptors
+  # Single mode: $1 = round, $2 = arm. Paired mode: $1 = round, $2 = arm, $3 = side (A|B).
+  local round="$1" arm="$2" side="${3:-}"
+  local label
+  if [ -n "$side" ]; then
+    label="round=$round arm=$arm side=$side"
+  else
+    label="round=$round arm=$arm"
+  fi
+  local binary mode route topology placement handler_contract protocol workers acceptors
   local capture port port_detail load_before load_after
   local ticks_before ticks_after delta_ticks server_cpu_s
   local raw_out wall_start_ns wall_end_ns wall_ns wall_s
@@ -688,7 +908,7 @@ run_measurement() {
   local carrier_row carrier_re carrier_seq=0
   local conn_line conn_re conn_total_re
   local loop sortkey conn server_connections=0 conn_total_count=0 conn_total_value=""
-  local sorted_entries line
+  local sorted_entries
   local -a load_args=()
   local -a carrier_rows=()
   local -a dist_entries=()
@@ -704,10 +924,20 @@ run_measurement() {
   topology="$(arm_topology "$arm")"
   acceptors="$(arm_acceptors "$arm")"
 
-  raw_out="$out_dir/$arm-r$round.txt"
+  case "$side" in
+  A) binary="$server_a" ;;
+  B) binary="$server_b" ;;
+  '') binary="$server_bin" ;;
+  *) fail "$label: unknown side $side" ;;
+  esac
+  if [ -n "$side" ]; then
+    raw_out="$out_dir/$arm-$side-r$round.txt"
+  else
+    raw_out="$out_dir/$arm-r$round.txt"
+  fi
   capture="$(mktemp "${TMPDIR:-/tmp}/shared-scaling-server.XXXXXX")" ||
     fail "$label: mktemp failed for server capture"
-  if ! start_server "$mode" "$workers" "$capture"; then
+  if ! start_server "$binary" "$mode" "$workers" "$capture"; then
     fail "$label: could not start $mode --workers $workers with FIFO-held stdin"
   fi
 
@@ -874,31 +1104,65 @@ run_measurement() {
 
   cleanup_current
 
-  printf 'scaling round=%s arm=%s route=%s mode=%s topology=%s placement=%s handler_contract=%s protocol=%s workers=%s acceptors=%s url_port=%s req_s=%s p50=%s p99=%s completed=%s failed=%s errored=%s timeout=%s wall_s=%s h2load_finished_s=%s warmup_s=%s measure_s=%s server_cpu_s=%s client_cpu_s=%s load_before=%s load_after=%s server_connections=%s client_connections=%s\n' \
-    "$round" "$arm" "$route" "$mode" "$topology" "$placement" "$handler_contract" "$protocol" \
-    "$workers" "$acceptors" "$port" "$req_s" "$p50" "$p99" "$succeeded" "$failed" "$errored" \
-    "$timed_out" "$wall_s" "$finished_s" "$warmup_seconds" "$measure_seconds" "$server_cpu_s" \
-    "$client_cpu_s" "$load_before" "$load_after" "$server_connections" "$clients"
+  local -a row_args=("$round" "$arm")
+  local row_format='scaling round=%s arm=%s route=%s mode=%s topology=%s placement=%s handler_contract=%s protocol=%s workers=%s acceptors=%s url_port=%s req_s=%s p50=%s p99=%s completed=%s failed=%s errored=%s timeout=%s wall_s=%s h2load_finished_s=%s warmup_s=%s measure_s=%s server_cpu_s=%s client_cpu_s=%s load_before=%s load_after=%s server_connections=%s client_connections=%s'
+  if [ -n "$side" ]; then
+    row_format='scaling-pair round=%s arm=%s side=%s route=%s mode=%s topology=%s placement=%s handler_contract=%s protocol=%s workers=%s acceptors=%s url_port=%s req_s=%s p50=%s p99=%s completed=%s failed=%s errored=%s timeout=%s wall_s=%s h2load_finished_s=%s warmup_s=%s measure_s=%s server_cpu_s=%s client_cpu_s=%s load_before=%s load_after=%s server_connections=%s client_connections=%s'
+    row_args+=("$side")
+  fi
+  row_args+=("$route" "$mode" "$topology" "$placement" "$handler_contract" "$protocol"
+    "$workers" "$acceptors" "$port" "$req_s" "$p50" "$p99" "$succeeded" "$failed" "$errored"
+    "$timed_out" "$wall_s" "$finished_s" "$warmup_seconds" "$measure_seconds" "$server_cpu_s"
+    "$client_cpu_s" "$load_before" "$load_after" "$server_connections" "$clients")
+  # shellcheck disable=SC2059 # row_format is an internal fixed %s template, never input
+  printf "$row_format\n" "${row_args[@]}"
 
   sorted_entries="$(printf '%s\n' "${dist_entries[@]}" | sort -k1,1n)" ||
     fail "$label: could not sort connection distribution"
+  local conn_format='scaling-connection round=%s arm=%s accepted_loop=%s connections=%s'
   while IFS=' ' read -r sortkey loop conn; do
     [ -n "${loop:-}" ] || continue
-    printf 'scaling-connection round=%s arm=%s accepted_loop=%s connections=%s\n' \
-      "$round" "$arm" "$loop" "$conn"
+    local -a conn_args=("$round" "$arm")
+    if [ -n "$side" ]; then
+      conn_format='scaling-connection round=%s arm=%s side=%s accepted_loop=%s connections=%s'
+      conn_args+=("$side")
+    fi
+    conn_args+=("$loop" "$conn")
+    # shellcheck disable=SC2059 # conn_format is an internal fixed %s template, never input
+    printf "$conn_format\n" "${conn_args[@]}"
   done <<<"$sorted_entries"
 }
 
-for ((round = 1; round <= rounds; round++)); do
-  round_arms=()
-  if [ $((round % 2)) -eq 1 ]; then
-    round_arms=("${declared_arms[@]}")
-  else
-    for ((i = ${#declared_arms[@]} - 1; i >= 0; i--)); do
-      round_arms+=("${declared_arms[$i]}")
+if [ "$paired_mode" -eq 1 ]; then
+  for ((round = 1; round <= rounds; round++)); do
+    round_arms=()
+    if [ $((round % 2)) -eq 1 ]; then
+      round_arms=("${selected_arms[@]}")
+      side_order=(A B)
+    else
+      for ((i = ${#selected_arms[@]} - 1; i >= 0; i--)); do
+        round_arms+=("${selected_arms[$i]}")
+      done
+      side_order=(B A)
+    fi
+    for arm in "${round_arms[@]}"; do
+      for side in "${side_order[@]}"; do
+        run_measurement "$round" "$arm" "$side"
+      done
     done
-  fi
-  for arm in "${round_arms[@]}"; do
-    run_measurement "$round" "$arm"
   done
-done
+else
+  for ((round = 1; round <= rounds; round++)); do
+    round_arms=()
+    if [ $((round % 2)) -eq 1 ]; then
+      round_arms=("${declared_arms[@]}")
+    else
+      for ((i = ${#declared_arms[@]} - 1; i >= 0; i--)); do
+        round_arms+=("${declared_arms[$i]}")
+      done
+    fi
+    for arm in "${round_arms[@]}"; do
+      run_measurement "$round" "$arm"
+    done
+  done
+fi

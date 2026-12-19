@@ -321,7 +321,9 @@ zero.
   `servePinnedBufferedGroup` they govern the request-head read and buffered body reads;
   `UpgradeChannel.recvWith?` takes caller-supplied per-call `LeanIn.Runtime.PinnedRecvControls` on
   the channel's route clock and returns the typed receive outcome unchanged. On `serveH2`,
-  `serveH2Inline` and `serveH2Shared` they govern the connection reader (`readerLoopMachine`).
+  `serveH2Inline` and `serveH2Shared` they govern the connection reader: under `.inline` the
+  connection machine's direct `PinnedConn.recvWith?` reads, and under `.mailbox` the compiled
+  `readerLoopMachine` child.
   Connection teardown stays on that owner lane: the routes issue no foreign close or cancel and no
   per-write abort, and each Pinned connection closes on its own owner when its body or handover
   returns. On `serve` and `serveUpgrade`, LeanIn stops accepting after the first handler error and
@@ -603,11 +605,14 @@ zero.
   `forceHandoff` and `announce` as the route's controls and no admission bound. One accepted
   `PinnedConn` owns the protocol on its owner lane: one long-lived compiled machine per connection
   runs the handshake and frame/event loop through the connection route's `route.run`, launched
-  once in `serveConnection`. A compiled reader child spawned on that lane awaits
-  `PinnedConn.recvWith?` and forwards octets into the connection's event channel, and the
-  compiled connection machine awaits each coalesced write batch through `PinnedConn.sendAsync`
-  (one chunk) or `PinnedConn.sendAllAsync` (several chunks) on the owner lane's machine-await, so
-  only the owner writes and every frame keeps its wire order. It answers the 24-octet client
+  once in `serveConnection`. Under `.mailbox`, a compiled reader child spawned on that lane awaits
+  `PinnedConn.recvWith?` and forwards octets into the connection's event channel (also the wake
+  path for work completed off the owner lane); under `.inline`, the connection machine reads the
+  connection directly with `PinnedConn.recvWith?` under the route's clock and read controls and
+  spawns no reader child and crosses no event channel for connection reads. The compiled
+  connection machine awaits each coalesced write batch through `PinnedConn.sendAsync` (one chunk)
+  or `PinnedConn.sendAllAsync` (several chunks) on the owner lane's machine-await, so only the
+  owner writes and every frame keeps its wire order. It answers the 24-octet client
   connection preface and initial SETTINGS with the server's SETTINGS and the SETTINGS
   acknowledgement, reads frames in wire order through the pure `Http.H2.Server` core, and submits
   every frame the core emits through those awaited batches (only the owner writes).
@@ -657,6 +662,35 @@ zero.
   `failAll` outcome, and one `H2Failure.connection detail` for the connection-level failure. The
   callback fires on every connection end — a transport-closed row plus one row per active stream
   on a normal disconnect — so callers do not treat disconnect noise as faults.
+- Inline HTTP/2 connection overhead. Under `.inline` (`serveH2` with `.inline` dispatch,
+  `serveH2Inline`, and `serveH2Shared`), owner-lane synchronous delivery and bookkeeping actions
+  (`dispatchHeadIO`, `dispatchBodyIO`, `dispatchTrailersIO`, `publishStreamIO`, inline work
+  consumption, and failure bookkeeping) run in step in the compiled connection machine with no
+  stop registration, machine crossing or carrier wake, and the connection machine reads directly
+  with `PinnedConn.recvWith?` under the route's clock and read controls with no reader child and
+  no event-channel crossing while `.mailbox` keeps its compiled reader child and event channel.
+  The inline request body cursor is lazy: a bodyless `initialEndStream` cursor holds no progress
+  ref and reports `.end` directly, while a request with a body owns one cursor-owned progress ref
+  whose state is created on first pull; inline consumption advances by a head index without array
+  copies, and buffer append/drop avoid copies when the buffer is empty or wholly consumed. The
+  diagnostic `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts:
+  inline request samples report `spawns=0` and `channel=0`, while `.mailbox` request samples
+  report `spawns>=1` and their channel crossings. The retained response path still runs response
+  body sources on the route's blocking pool (one blocking-pool action for an eligible opted-in
+  `inlineResponsePrefetch := true` response, per-pull streaming otherwise), and the awaited
+  handler computation, blocking-pool response action, `PinnedConn.sendAsync`/`sendAllAsync`
+  writes and `PinnedConn.recvWith?` reads remain pinned route awaits with LeanIn `v0.26.1`'s
+  foreign `commitStop` stop registration and carrier wake; no public owner-origin await or
+  restart-free handler probe exists at that pin. Paired workstation measurement at LeanIn
+  `v0.26.1` under `MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%` (`nproc=4`) recorded
+  median `h2-shared-n` req/s changes of +40.36% (n=1), +81.52% (n=2), +139.72% (n=4), and
+  +89.93% (n=8), with n=8 still CPU-bound near the 4-core cap (4 connections on 4 carriers,
+  server CPU near 3.9 cores); callgrind total Ir fell 24.16% (`h2-shared`) and 24.30%
+  (`h2-inline`), and inline stage `spawns` fell from 1 to 0. Values are recorded, never
+  asserted; raw rows, construction, limits, and cadence are in `docs/PERFORMANCE.md` under
+  **Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn
+  v0.26.1)**, and the focused structural contract pins inline `spawns=0`/`channel=0` against the
+  mailbox `h2-serve` control with no timing or throughput assertion.
 - Inline HTTP/2 response fast path. Across `serveH2` with `.inline` dispatch, `serveH2Inline`, and
   `serveH2Shared`, the additive `H2Options.inlineResponsePrefetch : Bool := false` and
   `H2InlineOptions.inlineResponsePrefetch : Bool := false` options gate the bounded buffered inline
@@ -698,9 +732,9 @@ zero.
   so no per-stream mailbox channel, worker computation or channel work item is created, each
   stream's request body is buffered on the connection's owner lane, and the handler computation
   runs on that owner lane with the next inline stream's handler starting only after the previous
-  one returns, serializing handler execution per connection. The connection machine, reader,
-  writer, body cursors, failure policy, blocking-pool response sources, stage instrument and
-  startup controls are `serveH2`'s unchanged. `serveH2Inline` maps
+  one returns, serializing handler execution per connection. The connection machine, direct-read
+  inline reader, writer, body cursors, failure policy, blocking-pool response sources, stage
+  instrument and startup controls are `serveH2`'s unchanged. `serveH2Inline` maps
   `H2InlineOptions.inlineResponsePrefetch` into inline delivery: with the default `false`, every
   inline response body source streams through the unchanged streaming machine (`HEADERS` written
   before opening or pulling, terminal `.end`); with `true`, the shared inline response fast path
@@ -2387,13 +2421,20 @@ unchanged.
   `h1-single-queued-n` convention of 1 dedicated acceptor on the caller-owned loop + `n` queued
   pool workers with `acceptors = 1`, and the `h1-single-pinned-1` convention of 1 acceptor on the
   caller-owned loop and worker 0 on that loop with `acceptors = 1`, defaults to 5 rounds, 2 s
-  discard warmup and 10 s measured
-  window in h2load duration mode (5 rounds across the seventeen arms = 85 measured runs), checks
-  metadata including runtime
+  discard warmup and 10 s measured window in h2load duration mode (5 rounds across the seventeen
+  arms = 85 measured runs), checks metadata including runtime
   `nproc`/`nproc --all`/`lscpu`/online CPU mask/affinity/thread env, server/client CPU, load
   before and after, connection count and accepted-loop distribution rows, raw per-arm/round files
-  and `metadata.txt`, and a bounded short-window dry-run with the documented overrides, while
-  asserting output shape and bindings only and never measured values; `serveShared` and
+  and `metadata.txt`, and a bounded short-window dry-run with the documented overrides, paired
+  mode (`--server-a PATH` and `--server-b PATH` together, requiring both and skipping the build)
+  accepts `--arms CSV` (a subset of the fixed seventeen declared arms), `--git-head-a REV`,
+  `--git-head-b REV`, `--leanin-a REV`, and `--leanin-b REV`, runs one fresh server process per
+  (arm, side, round) with odd rounds side A then side B and even rounds side B then side A, emits
+  `scaling-pair` rows carrying `side=A|B` and `scaling-connection` rows carrying `side`, and
+  names raw files `<arm>-<side>-r<round>.txt`, and the stage decomposition driver
+  `bench/scripts/run-stage-decomposition.sh` accepts `--server-bin PATH`, `--no-build`, and
+  `--git-head REV` with its defaults unchanged; while asserting output shape and bindings only
+  and never measured values; `serveShared` and
   `serveH2Shared` are single shapes and are not scaling arms (existing `h1-shared`/`serveShared`
   is preserved for the historical 20-arm matrix), and the historical matrix driver, contract, and
   recorded rows remain unchanged:
@@ -2584,6 +2625,18 @@ unchanged.
   nix develop "path:$PWD" -c bash bench/contracts/h1-verification-shape.sh
   ```
 
+- Inline HTTP/2 connection overhead shape: asserts the focused inline HTTP/2 structural contract
+  runs `bench-serving` from the repository root inside a dev-shell invocation with FIFO-held
+  stdin and `H2_STAGE_INSTRUMENT=<dump>|1`, serves sequential `h2c` `h2load -n 10 -c 1` requests
+  cleanly for every row, and parses non-empty `h2-stage` request records so the
+  `inline-direct-read-crossings` rows (`--mode h2-shared` and `--mode h2-inline`) report
+  `spawns=0` and `channel=0` while the `mailbox-fallback-control` row (`--mode h2-serve`) reports
+  `spawns>=1`, asserting structural crossings only with no timing, throughput, or Ir assertion:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh
+  ```
+
 - Performance doc shape: asserts `docs/PERFORMANCE.md` carries its construction, fairness,
   cadence, and reproduction sections with the recorded facts, including the final H1 verification
   section with its construction, host, commands, recorded metadata and rows, callgrind summary,
@@ -2596,7 +2649,11 @@ unchanged.
   cadence facts, its opt-in arm statement that `bench/ServeBench.lean`'s `h2-inline` and
   `h2-shared` arms set `inlineResponsePrefetch := true` while default routes remain streaming and
   `h2-serve` mailboxes are unchanged, its per-tree `lake update` materialization, pinned
-  checkout, rev-parse verification, and before/after build commands, and no process vocabulary:
+  checkout, rev-parse verification, and before/after build commands, and no process vocabulary,
+  and the recorded workstation development-loop HTTP/2 inline connection overhead measurement
+  section before Reproducing with its host and `systemd-run` scope metadata, callgrind/stage/
+  scaling construction and tables, ratio unit/construction cells, paired options, limits,
+  cadence, and focused structural-contract facts:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
@@ -2722,8 +2779,9 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   package's HTTP/2 route now runs one long-lived compiled connection machine per connection
   (handshake and frame/event loop in one machine, launched once through the connection route's
   `route.run` from the single `runPinnedMachine` site in `serveConnection`, with compiled
-  event-loop children called recursively and the reader spawned as a compiled child), and awaits
-  each coalesced write batch from that compiled machine through `PinnedConn.sendAsync` (one
+  event-loop children called recursively and, under `.mailbox`, the reader spawned as a compiled
+  child; under `.inline` the connection machine reads directly with `PinnedConn.recvWith?`), and
+  awaits each coalesced write batch from that compiled machine through `PinnedConn.sendAsync` (one
   chunk) or `PinnedConn.sendAllAsync` (several chunks) on the owner lane's machine-await, so no
   owner-lane writer child or write channel remains; the per-event route-event awaits and the
   interim CPS retention comment and its flip condition are retired. The compiled-machine/finalizer
@@ -2740,12 +2798,14 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   `Task.Async Unit` mailbox seam; and Exchange `wakeOn` and `startStopWatcher` are compiled
   machine children started through `Task.Async.spawn`, with `spawnSendStep` a compiled machine
   whose top-level `finally do` finalizer closes the exactly-once admission announcement. The
-  remaining retained sites name their real remaining prerequisites: H2 `readerLoopMachine` runs
-  as a compiled pinned-body child spawned from the connection's long-lived compiled machine
-  through the connection route's owner-lane machine-await using `PinnedConn.recvWith?` with the
-  route's clock and per-call controls, feeding the event channel, and `serveConnection` starts no
-  writer child (`Pinned.spawn` no longer starts any writer child at `serveH2`, because the
-  compiled connection machine awaits `PinnedConn.sendAsync`/`sendAllAsync` directly); Exchange
+  remaining retained sites name their real remaining prerequisites: under `.mailbox`, H2
+  `readerLoopMachine` runs as a compiled pinned-body child spawned from the connection's
+  long-lived compiled machine through the connection route's owner-lane machine-await using
+  `PinnedConn.recvWith?` with the route's clock and per-call controls, feeding the event channel
+  (under `.inline` the connection machine reads directly with no reader child or event-channel
+  crossing), and `serveConnection` starts no writer child (`Pinned.spawn` no longer starts any
+  writer child at `serveH2`, because the compiled connection machine awaits
+  `PinnedConn.sendAsync`/`sendAllAsync` directly); Exchange
   `settleAsData` keeps its item guard because raw IO step throws remain outside compiled
   finalizers and caller-supplied resolver children can throw, so its prerequisite is a compiled
   item-guard/finalizer covering raw step throws or a changed caller-child contract; and
@@ -2757,10 +2817,12 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   `ReceiveControls` — outer `none` for a caller stop, `some none` for end of stream,
   `some (some bytes)` for data, and the typed `StreamError.deadline` on expiry — pinned by
   `check/SocketStreamRecvContract.lean`. `PinnedConn.recvWith?` itself (#209) is now adopted at
-  the remaining pinned-conn read sites: H2 `readerLoopMachine` via the owner-route machine-await,
-  spawned as a compiled child of the connection's long-lived compiled machine (`Pinned.spawn`
-  starts no writer child at `serveH2`; the compiled connection machine awaits writes through
-  `PinnedConn.sendAsync`/`sendAllAsync`), the server pinned route read sites
+  the remaining pinned-conn read sites: under `.mailbox` H2 `readerLoopMachine` via the
+  owner-route machine-await, spawned as a compiled child of the connection's long-lived compiled
+  machine, and under `.inline` the connection machine's direct `PinnedConn.recvWith?` read through
+  the same owner-route machine-await (`Pinned.spawn` starts no writer child at `serveH2`; the
+  compiled connection machine awaits writes through `PinnedConn.sendAsync`/`sendAllAsync`), the
+  server pinned route read sites
   (`readHeadPinned`, `PinnedBodyCursor.next`) and
   `UpgradeChannel` (`recv` through `recvWith?`; additive `UpgradeChannel.recvWith?` with the typed
   receive outcome), with the additive route `PinnedReadControls` (`clock?`, `stop?`,

@@ -10,6 +10,11 @@
 # Raw dumps, raw h2load output, and analyzer logs are written under --out.
 # The figures are workstation development-loop baselines; canonical figures come
 # from the leased reference gcloud instance.
+#
+# Options: --server-bin PATH runs the supplied server executable instead of the built
+# bench-serving binary (validated executable); --no-build skips the bench-serving and
+# bench-h2-stage build; --git-head REV records the supplied revision in the
+# stage-driver-meta git_head field instead of git rev-parse --short HEAD.
 set -u
 
 passes=2
@@ -18,27 +23,107 @@ mode=h2-serve
 workers=1
 sample_rate=1
 out_dir="bench/results/w2-stage"
+server_bin=""
+server_bin_set=0
+no_build=0
+git_head_rev=""
+git_head_set=0
 
 usage() {
-  printf 'usage: bash bench/scripts/run-stage-decomposition.sh [--passes N] [--requests N] [--mode MODE] [--workers N] [--sample-rate N] [--out DIR]\n' >&2
+  printf 'usage: bash bench/scripts/run-stage-decomposition.sh [--passes N] [--requests N] [--mode MODE] [--workers N] [--sample-rate N] [--out DIR] [--server-bin PATH] [--no-build] [--git-head REV]\n' >&2
+  printf 'defaults: --passes 2 --requests 800 --mode h2-serve --workers 1 --sample-rate 1 --out bench/results/w2-stage (builds bench-serving and bench-h2-stage)\n' >&2
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-  --passes) passes="$2"; shift 2 ;;
-  --passes=*) passes="${1#--passes=}"; shift ;;
-  --requests) requests="$2"; shift 2 ;;
-  --requests=*) requests="${1#--requests=}"; shift ;;
-  --mode) mode="$2"; shift 2 ;;
-  --mode=*) mode="${1#--mode=}"; shift ;;
-  --workers) workers="$2"; shift 2 ;;
-  --workers=*) workers="${1#--workers=}"; shift ;;
-  --sample-rate) sample_rate="$2"; shift 2 ;;
-  --sample-rate=*) sample_rate="${1#--sample-rate=}"; shift ;;
-  --out) out_dir="$2"; shift 2 ;;
-  --out=*) out_dir="${1#--out=}"; shift ;;
-  -h | --help) usage; exit 0 ;;
-  *) usage; exit 2 ;;
+  --passes)
+    passes="$2"
+    shift 2
+    ;;
+  --passes=*)
+    passes="${1#--passes=}"
+    shift
+    ;;
+  --requests)
+    requests="$2"
+    shift 2
+    ;;
+  --requests=*)
+    requests="${1#--requests=}"
+    shift
+    ;;
+  --mode)
+    mode="$2"
+    shift 2
+    ;;
+  --mode=*)
+    mode="${1#--mode=}"
+    shift
+    ;;
+  --workers)
+    workers="$2"
+    shift 2
+    ;;
+  --workers=*)
+    workers="${1#--workers=}"
+    shift
+    ;;
+  --sample-rate)
+    sample_rate="$2"
+    shift 2
+    ;;
+  --sample-rate=*)
+    sample_rate="${1#--sample-rate=}"
+    shift
+    ;;
+  --out)
+    out_dir="$2"
+    shift 2
+    ;;
+  --out=*)
+    out_dir="${1#--out=}"
+    shift
+    ;;
+  --server-bin)
+    [ "$#" -ge 2 ] || {
+      usage
+      exit 2
+    }
+    server_bin="$2"
+    server_bin_set=1
+    shift 2
+    ;;
+  --server-bin=*)
+    server_bin="${1#--server-bin=}"
+    server_bin_set=1
+    shift
+    ;;
+  --no-build)
+    no_build=1
+    shift
+    ;;
+  --git-head)
+    [ "$#" -ge 2 ] || {
+      usage
+      exit 2
+    }
+    git_head_rev="$2"
+    git_head_set=1
+    shift 2
+    ;;
+  --git-head=*)
+    git_head_rev="${1#--git-head=}"
+    git_head_set=1
+    shift
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
   esac
 done
 
@@ -54,17 +139,29 @@ if ! command -v h2load >/dev/null 2>&1; then
   fail "h2load not found; run this driver inside the dev shell"
 fi
 
-(cd bench && lake build bench-serving bench-h2-stage) || fail "bench build failed"
-server_bin="$PWD/bench/.lake/build/bin/bench-serving"
+if [ "$no_build" -eq 0 ]; then
+  (cd bench && lake build bench-serving bench-h2-stage) || fail "bench build failed"
+fi
 analyzer_bin="$PWD/bench/.lake/build/bin/bench-h2-stage"
-[ -x "$server_bin" ] || fail "missing $server_bin"
+if [ "$server_bin_set" -eq 1 ]; then
+  [ -n "$server_bin" ] || fail "--server-bin expects a non-empty path"
+  [ -x "$server_bin" ] || fail "missing or non-executable server binary: $server_bin"
+else
+  server_bin="$PWD/bench/.lake/build/bin/bench-serving"
+  [ -x "$server_bin" ] || fail "missing $server_bin"
+fi
 [ -x "$analyzer_bin" ] || fail "missing $analyzer_bin"
 
 mkdir -p "$out_dir" || fail "could not create $out_dir"
 
 timestamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 lean_version="$(lean --version 2>&1 | head -n 1)"
-git_head="$(git rev-parse --short HEAD 2>/dev/null)"
+if [ "$git_head_set" -eq 1 ]; then
+  [ -n "$git_head_rev" ] || fail "--git-head expects a non-empty revision"
+  git_head="$git_head_rev"
+else
+  git_head="$(git rev-parse --short HEAD 2>/dev/null)"
+fi
 uname_out="$(uname -sr 2>/dev/null)"
 loadavg="$(cat /proc/loadavg)"
 governor="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || printf unknown)"
