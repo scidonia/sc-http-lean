@@ -2520,6 +2520,148 @@ def serveSingleQueuedBuffered {cap : Nat} {Context : Type}
             | .ok (), none => .ok ()
           pure (carriers, finalOutcome)
 
+/-! ## The single-acceptor pinned streaming H1 route
+
+  `serveSinglePinnedStreaming` serves streaming HTTP/1 on the caller's own carrier loop: one
+  acceptor drives accepts on the caller loop's worker-0 owner lane, and every accepted connection
+  is a `PinnedConn` body whose connection, body, request, handler, framing and send work stay on
+  that owner lane, with no queued placement, no carrier group, and no cross-carrier migration.
+  A response body source's blocking `IO` work runs on the route's width-4 blocking pool. -/
+
+/-- Serve one accepted connection on the single-acceptor pinned streaming route: when
+`onAccepted?` is `some observe`, read public `PinnedConn.acceptedLoopId?` once on the owner lane
+and pass the result to `observe` before serving; then run the pinned streaming connection machine
+over the live request-body cursor and finish each response through `finishResponsePinned`, with
+the caller's `PinnedHandler` invoked for each request. A connection-scoped failure is contained:
+the exact error is reported once to the required `onBodyFailure` on the owner lane and the body
+returns normally, so the connection closes through `PinnedConn.serve`'s close-on-exit lifetime
+while the route keeps serving. A throw from `observe` or from `onBodyFailure` itself is not
+caught and propagates out of the connection body as the runtime's terminal body failure. -/
+private def serveSinglePinnedStreamingConnection {Context : Type}
+    (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
+    (controls : LeanIn.Runtime.PinnedRecvControls)
+    (requestLimits : RequestLimits)
+    (context : Context) (handler : PinnedHandler Context)
+    (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
+  match onAccepted? with
+  | none => pure ()
+  | some observe =>
+      let loop? ← LeanIn.Runtime.PinnedConn.acceptedLoopId? pc
+      pinnedLiftIO pc (observe loop?)
+  try
+    handleConnectionPinned pool clock controls
+      (fun head cursor => handler context { head := head, body := { next := cursor.next } })
+      (finishResponsePinned pc pool clock controls) requestLimits pc ByteArray.empty
+  catch error =>
+    pinnedLiftIO pc (onBodyFailure error)
+
+/-- Serve streaming HTTP/1 on LeanIn's caller-owned pinned serving route. Protocol is `h1`,
+topology is `single`, placement is `pinned`, and the handler contract is `streaming` over
+`PinnedHandler Context`, with `n = 1`: one acceptor on the caller-owned `CarrierLoop` and worker
+`0` on that same loop and thread.
+
+The caller creates and owns `loop`, `executor` and `handlerContext` — with
+`Runtime.withCarrierLoop` on the loop's owning thread — and calls this route there. The route
+adopts LeanIn's public `Runtime.servePinned`: the caller loop and executor are checked before any
+bind, the listener is bound and announced on that loop, every accepted connection is launched
+non-blockingly as a `PinnedConn` body on worker `0`'s owner lane, and the runtime owns typed
+pre-start refusals, stop-safe drain, listener close-once and the returned
+`Except PinnedServeFailure Unit`. No carrier group, no carriers, no queued placement
+(`Runtime.spawnShared`, `Runtime.startCarriersFrom` and `serveGroupCarriers` are not used), no
+`ServerContext` and no caller client pool are created or exposed; the route starts no loop and
+stops no executor.
+
+`handler` receives the caller's own `handlerContext` and a live `PinnedRequest`: the parsed
+request head and a `PinnedBodyReader` whose `next` pulls decoded request body pieces
+incrementally on the connection's owner lane, not a buffered body read before dispatch. A
+response body source streams through the route's owned width-4 blocking pool: `openReader` and
+each `next` pull run on the pool while the status and framing policy, head and body-piece sends,
+response write ordering and keep-alive decisions stay on the owner lane, as on `serve`'s
+`PinnedHandler` contract. Request head-byte and field-count caps, body caps, framing refusals
+(`400` malformed or duplicate framing, `501` unsupported final coding, `413` fixed body over cap
+before dispatch, `431` head or field count and chunked trailer over cap), keep-alive reuse and
+response policy are `serve`'s.
+
+`requestLimits` applies the route's request bounds; `count?` bounds accepts on the runtime
+listener; `announce` receives the bound address and listener route once; `readControls` supplies
+the route clock, stop arm and per-read deadline to the head and body reads (default: the route's
+own live clock, no deadline, no stop arm). When `onAccepted?` is `some observe`, each accepted
+connection reads public `PinnedConn.acceptedLoopId?` once on its owner lane and passes the result
+to `observe`; a throw from `observe` propagates as a body failure and becomes the route's
+`.error (.failed ...)`.
+
+Failure containment follows the adapter's pinned routes. A handler failure, response-preparation
+or informational `101` refusal, response-source failure, or request-body framing or transport
+failure while serving one connection is contained to that connection: it writes no response byte
+when it happens before commitment, closes the connection through `PinnedConn.serve`'s
+close-on-exit lifetime, reports the exact `IO.Error` once to the required `onBodyFailure` on the
+connection's owner lane, returns normally from the connection body, and the route keeps accepting
+with result `.ok ()` (for a `count?`-bounded or stopped run). A throw from `onBodyFailure` itself
+is not caught: it fails that connection body, so `Runtime.servePinned` stops accepting, drains
+already-admitted bodies, and returns `.error (.failed callbackError)` with the callback's error.
+Typed refusals (`.nonOwner`, `.unregisteredThread`, `.stoppedLane`) and runtime failures
+otherwise pass through unchanged; stop-drain and listener close-once semantics are
+`Runtime.servePinned`'s. When an executor stop closes an awaited operation in flight (for example
+a blocking-pool response source's `openReader` or `next`), that closed-settlement error is
+contained like any other connection-scoped failure: it is reported once to `onBodyFailure`, the
+connection closes, and the route still returns `.ok ()` after draining when no other error was
+recorded.
+
+After `Runtime.servePinned` returns or throws, the route attempts its blocking pool's
+`shutdownAndWait` exactly once, which waits for every pool worker and is unbounded if a response
+source job never returns. A pool shutdown failure is never swallowed: a throw from
+`Runtime.servePinned` becomes an outer `IO.userError` keeping the original failure primary and
+appending the pool shutdown error; a `.ok ()` result becomes `.error (.failed poolError)`; a
+`.error (.failed cause)` result becomes `.error (.failed (.userError s!"{cause}; shutting down
+the response-source blocking pool also failed: {poolError}"))`; and a `.error (.refused ...)`
+result becomes an outer `IO.userError` naming both the refusal and the pool shutdown failure.
+With a successful shutdown the runtime's result returns unchanged. -/
+def serveSinglePinnedStreaming {cap : Nat} {Context : Type}
+    (loop : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
+    (handlerContext : Context)
+    (address : Std.Net.SocketAddress)
+    (handler : PinnedHandler Context)
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit) := none)
+    (readControls : PinnedReadControls := {}) :
+    IO (Except LeanIn.Runtime.PinnedServeFailure Unit) := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let pool ← LeanIn.Runtime.BlockingPool.new streamingPoolWidth
+  let (clock, controls) := resolveReadControls hooks readControls
+  let body : LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit :=
+    fun pc =>
+      serveSinglePinnedStreamingConnection pool clock controls requestLimits handlerContext
+        handler onBodyFailure onAccepted? pc
+  let outcome : Except IO.Error (Except LeanIn.Runtime.PinnedServeFailure Unit) ←
+    try
+      pure (.ok (← LeanIn.Runtime.servePinned loop executor hooks address count? announce body))
+    catch servingError => pure (.error servingError)
+  let shutdownFailure? : Option IO.Error ←
+    try
+      pool.shutdownAndWait
+      pure none
+    catch shutdownError => pure (some shutdownError)
+  match outcome, shutdownFailure? with
+  | .error servingError, some poolError =>
+      throw (.userError
+        s!"{servingError}; shutting down the response-source blocking pool also failed: {poolError}")
+  | .error servingError, none => throw servingError
+  | .ok (.ok ()), some poolError => pure (.error (.failed poolError))
+  | .ok (.error (.failed cause)), some poolError =>
+      pure (.error (.failed (.userError
+        s!"{cause}; shutting down the response-source blocking pool also failed: {poolError}")))
+  | .ok (.error (.refused refusal)), some poolError =>
+      throw (.userError
+        s!"the pinned serve route was refused ({reprStr refusal}); shutting down the response-source blocking pool also failed: {poolError}")
+  | .ok result, none => pure result
+
 /-! ## The carrier-group pinned buffered route
 
   `servePinnedBufferedGroup` serves buffered HTTP/1 on LeanIn's pinned group-carrier route: each
