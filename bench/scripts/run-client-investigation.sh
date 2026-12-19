@@ -1194,6 +1194,19 @@ git_head_rev() {
     git -C "$dir" rev-parse HEAD 2>/dev/null || true
 }
 
+git_dirty_tracked() {
+  local dir="$1" status_output
+  if ! status_output="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+    -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES -u GIT_COMMON_DIR \
+    git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null)"; then
+    return 2
+  fi
+  if [ -n "$status_output" ]; then
+    return 1
+  fi
+  return 0
+}
+
 ensure_cached_dep() {
   local label="$1" src="$2" dst="$3" want_rev="$4"
   [ -d "$src" ] ||
@@ -1205,12 +1218,28 @@ ensure_cached_dep() {
   if [ "$src_head" != "$want_rev" ]; then
     fail "materialized dependency $label at $src HEAD $src_head does not match manifest rev $want_rev"
   fi
+  local src_status
+  git_dirty_tracked "$src"
+  src_status=$?
+  if [ "$src_status" -eq 2 ]; then
+    fail "could not inspect tracked-file status of materialized dependency $label at $src (expected clean at manifest rev $want_rev)"
+  fi
+  if [ "$src_status" -ne 0 ]; then
+    fail "materialized dependency $label at $src has modified tracked files (expected clean source at manifest rev $want_rev)"
+  fi
   if [ -d "$dst" ]; then
-    local cached_head
+    local cached_head cached_status
     cached_head="$(git_head_rev "$dst")"
     if [ "$cached_head" != "$want_rev" ]; then
       rm -rf "$dst" ||
         fail "could not remove stale cached dependency $label at $dst (cached HEAD ${cached_head:-unreadable}, expected $want_rev)"
+    else
+      git_dirty_tracked "$dst"
+      cached_status=$?
+      if [ "$cached_status" -ne 0 ]; then
+        rm -rf "$dst" ||
+          fail "could not remove dirty cached dependency $label at $dst (expected clean tracked files at $want_rev)"
+      fi
     fi
   fi
   if [ ! -d "$dst" ]; then
@@ -1218,10 +1247,18 @@ ensure_cached_dep() {
     cp -a "$src" "$dst" ||
       fail "could not copy materialized dependency $label from $src into native scratch package"
   fi
-  local final_head
+  local final_head final_status
   final_head="$(git_head_rev "$dst")"
   if [ "$final_head" != "$want_rev" ]; then
     fail "cached dependency $label at $dst HEAD ${final_head:-unreadable} does not match manifest rev $want_rev after refresh"
+  fi
+  git_dirty_tracked "$dst"
+  final_status=$?
+  if [ "$final_status" -eq 2 ]; then
+    fail "could not inspect tracked-file status of cached dependency $label at $dst after refresh"
+  fi
+  if [ "$final_status" -ne 0 ]; then
+    fail "cached dependency $label at $dst has modified tracked files after refresh (expected clean at manifest rev $want_rev)"
   fi
 }
 
@@ -1259,15 +1296,20 @@ native_provenance_fingerprint() {
   [ -d Http ] || fail "native provenance input missing: Http"
   [ -f lean-toolchain ] || fail "native provenance input missing: lean-toolchain"
   [ -f "$native_dir/Main.lean" ] || fail "native provenance input missing: $native_dir/Main.lean"
+  [ -f "$native_dir/lakefile.lean" ] || fail "native provenance input missing: $native_dir/lakefile.lean"
+  [ -f "$native_dir/lake-manifest.json" ] || fail "native provenance input missing: $native_dir/lake-manifest.json"
   cmp -s "$template" "$native_dir/Main.lean" ||
     fail "native scratch Main.lean does not match $template"
   {
-    printf 'schema=cinv-native-provenance-v1\n'
+    printf 'schema=cinv-native-provenance-v2\n'
+    printf 'build_recipe=cinv-native-lake-build-v1\n'
     printf 'kind=%s\n' "$pkg"
     printf 'adapter=%s\n' "$adapter_name"
     printf 'template_sha256=%s\n' "$(sha256sum "$template" | awk '{print $1}')"
     printf 'main_sha256=%s\n' "$(sha256sum "$native_dir/Main.lean" | awk '{print $1}')"
     printf 'lean_toolchain_sha256=%s\n' "$(sha256sum lean-toolchain | awk '{print $1}')"
+    printf 'scratch_lakefile_sha256=%s\n' "$(sha256sum "$native_dir/lakefile.lean" | awk '{print $1}')"
+    printf 'scratch_manifest_sha256=%s\n' "$(sha256sum "$native_dir/lake-manifest.json" | awk '{print $1}')"
     printf 'pin:sc_tls:rev=%s\n' "$sc_tls_rev"
     printf 'pin:sc_tls:inputRev=%s\n' "$sc_tls_irev"
     if [ "$pkg" = "leanin" ]; then

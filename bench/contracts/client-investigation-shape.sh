@@ -45,7 +45,8 @@
 # execution (none for interpreted rows, the 64-hex digest matching the native
 # cache .lake/cinv-provenance file for native rows), and phase 8 refuses a
 # stale or missing provenance file before any peer/rows and accepts the
-# restored matching file; the summarizer emits a cross-cutting blocking-pool
+# restored matching file, plus phase-8 input-change refusal, dirty-cached-
+# dependency refresh, and dirty-source refusal checks; the summarizer emits a cross-cutting blocking-pool
 # sub-attribution line and top blocking-pool-symbol rows between the 14 fixed
 # bucket rows and syscall rows with the 14-bucket partition unchanged; all runs
 # clean up generated driver directories, temporary directories and processes.
@@ -68,6 +69,12 @@ native_cache_test_active=0
 provenance_dst=""
 provenance_backup=""
 provenance_test_active=0
+provenance_probe_file=""
+provenance_probe_active=0
+dirty_guard_file=""
+dirty_guard_backup=""
+dirty_guard_marker=""
+dirty_guard_active=0
 cleanup_sentinels() {
   local d
   if [ "$sentinels_active" -ne 1 ]; then
@@ -99,8 +106,33 @@ restore_native_provenance() {
   provenance_backup=""
   provenance_dst=""
 }
+cleanup_provenance_probe() {
+  if [ "$provenance_probe_active" -eq 1 ] && [ -n "$provenance_probe_file" ]; then
+    rm -f -- "$provenance_probe_file" 2>/dev/null || true
+  fi
+  provenance_probe_active=0
+  provenance_probe_file=""
+}
+restore_dirty_guard() {
+  if [ "$dirty_guard_active" -eq 1 ] && [ -n "$dirty_guard_file" ] &&
+    [ -n "$dirty_guard_backup" ]; then
+    if [ -f "$dirty_guard_backup" ] && [ -f "$dirty_guard_file" ] &&
+      grep -Fq -- "$dirty_guard_marker" "$dirty_guard_file" 2>/dev/null; then
+      cp -a -- "$dirty_guard_backup" "$dirty_guard_file" 2>/dev/null || true
+    fi
+  fi
+  if [ -n "$dirty_guard_backup" ]; then
+    rm -f -- "$dirty_guard_backup" 2>/dev/null || true
+  fi
+  dirty_guard_active=0
+  dirty_guard_file=""
+  dirty_guard_backup=""
+  dirty_guard_marker=""
+}
 cleanup_tmp() {
   restore_native_provenance
+  cleanup_provenance_probe
+  restore_dirty_guard
   restore_native_cache
   cleanup_sentinels
   rm -rf "$tmp_dir" 2>/dev/null || true
@@ -2868,11 +2900,213 @@ if [ -x "$std_native_bin" ]; then
           if [ "$LAST_RC" -ne 0 ] || [ "$prov_meta" != "$stored_prov" ] ||
             [ "$prov_file_after" != "$stored_prov" ]; then
             log_fail "native-provenance-match: rc=$LAST_RC meta='$prov_meta' file='$prov_file_after' expected '$stored_prov'"
+            prov_ok=0
           else
             printf 'PASS native-provenance-match: native --no-build timing row exits 0 with meta native_provenance matching the stored provenance file\n'
           fi
           check_run_tmp_empty "timing-native-prov-ok" "$prov_tmp3" || true
           check_cleanup "timing-native-prov-ok" "" || true
+        fi
+
+        # Input-change refusal: an untracked .lean input under Http changes the
+        # fingerprint and must be refused by --no-build before any peer/rows.
+        if [ "$prov_ok" -eq 1 ]; then
+          input_probe="Http/cinv-provenance-probe.lean"
+          if [ -e "$input_probe" ]; then
+            log_fail "native-provenance-input: probe path already exists: $input_probe"
+            prov_ok=0
+          else
+            provenance_probe_file="$input_probe"
+            provenance_probe_active=1
+            if ! printf '%s\n' '-- untracked contract provenance probe' >"$input_probe"; then
+              log_fail "native-provenance-input: could not create untracked Http probe"
+              prov_ok=0
+            else
+              prov_tmp4="$(make_run_tmp timing-native-prov-input)"
+              out_dir="$tmp_dir/out-timing-native-prov-input"
+              rm -rf "$out_dir"
+              run_cinv timing-native-prov-input 120 "" "$prov_tmp4" timing --native --no-build \
+                --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+                --arm std-standalone --protocol h1 --workload bodyless "${PIN_OPTS[@]}"
+              check_provenance_refusal "timing-native-prov-input" "$LAST_RC" \
+                "$LAST_STDOUT" "$LAST_STDERR" "$out_dir" || prov_ok=0
+              check_run_tmp_empty "timing-native-prov-input" "$prov_tmp4" || prov_ok=0
+              check_cleanup "timing-native-prov-input" "" || prov_ok=0
+            fi
+            cleanup_provenance_probe
+            if [ -e "$input_probe" ]; then
+              log_fail "native-provenance-input: untracked probe was not removed"
+              prov_ok=0
+            fi
+            if [ "$prov_ok" -eq 1 ]; then
+              printf 'PASS native-provenance-input-refusal: untracked Http .lean input change refused by --no-build provenance check and probe removed\n'
+            fi
+          fi
+        fi
+        if [ "$prov_ok" -eq 1 ]; then
+          prov_tmp5="$(make_run_tmp timing-native-prov-input-restored)"
+          out_dir="$tmp_dir/out-timing-native-prov-input-restored"
+          rm -rf "$out_dir"
+          run_cinv timing-native-prov-input-restored 300 "" "$prov_tmp5" timing --native --no-build \
+            --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+            --arm std-standalone --protocol h1 --workload bodyless "${PIN_OPTS[@]}"
+          fail_before=$fail
+          verify_timing_run "timing-native-prov-input-restored" "$LAST_RC" "$LAST_STDOUT" "$LAST_STDERR" \
+            "$out_dir" native std-standalone h1 bodyless 0.1 0.2 1 no std_h1 || true
+          if [ "$fail" -ne "$fail_before" ]; then prov_ok=0; fi
+          prov_meta="$(meta_val "$tmp_dir/timing-native-prov-input-restored.meta" native_provenance)"
+          prov_file_after="$(tr -d '[:space:]' <"$std_prov_file" 2>/dev/null || true)"
+          if [ "$LAST_RC" -ne 0 ] || [ "$prov_meta" != "$stored_prov" ] ||
+            [ "$prov_file_after" != "$stored_prov" ]; then
+            log_fail "native-provenance-input-match: rc=$LAST_RC meta='$prov_meta' file='$prov_file_after' expected '$stored_prov'"
+            prov_ok=0
+          else
+            printf 'PASS native-provenance-input-match: --no-build timing row exits 0 with meta native_provenance matching stored digest after probe removal\n'
+          fi
+          check_run_tmp_empty "timing-native-prov-input-restored" "$prov_tmp5" || prov_ok=0
+          check_cleanup "timing-native-prov-input-restored" "" || prov_ok=0
+        fi
+
+        std_cache_dep="$std_native_root/.lake/packages/sc_tls"
+        std_source_dep="packages/transport-std/.lake/packages/sc_tls"
+        # Dirty-cache refresh: a modified tracked file in the cached dependency
+        # is removed and re-copied from the clean materialized source.
+        if [ "$prov_ok" -eq 1 ] && [ -d "$std_cache_dep" ] && [ -d "$std_source_dep" ]; then
+          cache_readme="$std_cache_dep/README.md"
+          if [ ! -f "$cache_readme" ]; then
+            log_fail "native-provenance-dirty-cache: tracked README missing: $cache_readme"
+            prov_ok=0
+          else
+            dirty_guard_file="$cache_readme"
+            dirty_guard_backup="$tmp_dir/dirty-cache-backup"
+            dirty_guard_marker="# cinv-contract-dirty-cache-marker"
+            dirty_guard_active=1
+            if ! cp -a -- "$cache_readme" "$dirty_guard_backup"; then
+              log_fail "native-provenance-dirty-cache: could not back up cached README"
+              restore_dirty_guard
+              prov_ok=0
+            elif ! printf '\n%s\n' "$dirty_guard_marker" >>"$cache_readme"; then
+              log_fail "native-provenance-dirty-cache: could not append dirty marker to cached README"
+              restore_dirty_guard
+              prov_ok=0
+            else
+              dirty_tmp="$(make_run_tmp timing-native-prov-dirty-cache)"
+              out_dir="$tmp_dir/out-timing-native-prov-dirty-cache"
+              rm -rf "$out_dir"
+              run_cinv timing-native-prov-dirty-cache 300 "" "$dirty_tmp" timing --native --no-build \
+                --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+                --arm std-standalone --protocol h1 --workload bodyless "${PIN_OPTS[@]}"
+              fail_before=$fail
+              verify_timing_run "timing-native-prov-dirty-cache" "$LAST_RC" "$LAST_STDOUT" "$LAST_STDERR" \
+                "$out_dir" native std-standalone h1 bodyless 0.1 0.2 1 no std_h1 || true
+              if [ "$fail" -ne "$fail_before" ]; then prov_ok=0; fi
+              prov_meta="$(meta_val "$tmp_dir/timing-native-prov-dirty-cache.meta" native_provenance)"
+              prov_file_after="$(tr -d '[:space:]' <"$std_prov_file" 2>/dev/null || true)"
+              cache_status="$(git -C "$std_cache_dep" status --porcelain --untracked-files=no 2>/dev/null || echo INSPECT_FAILED)"
+              if [ "$LAST_RC" -ne 0 ] || [ "$prov_meta" != "$stored_prov" ] ||
+                [ "$prov_file_after" != "$stored_prov" ]; then
+                log_fail "native-provenance-dirty-cache: rc=$LAST_RC meta='$prov_meta' file='$prov_file_after' expected '$stored_prov'"
+                prov_ok=0
+              fi
+              if [ -n "$cache_status" ]; then
+                log_fail "native-provenance-dirty-cache: cached dep tracked status not clean: $cache_status"
+                prov_ok=0
+              fi
+              if [ -f "$cache_readme" ] && grep -Fq -- "$dirty_guard_marker" "$cache_readme"; then
+                log_fail "native-provenance-dirty-cache: dirty marker survived cache refresh"
+                prov_ok=0
+              fi
+              restore_dirty_guard
+              check_run_tmp_empty "timing-native-prov-dirty-cache" "$dirty_tmp" || prov_ok=0
+              check_cleanup "timing-native-prov-dirty-cache" "" || prov_ok=0
+              if [ "$prov_ok" -eq 1 ]; then
+                printf 'PASS native-provenance-dirty-cache: dirty tracked cached sc_tls refreshed clean from source with matching provenance meta\n'
+              fi
+            fi
+          fi
+        fi
+
+        # Dirty-source refusal (optional bounded check): a modified tracked file
+        # in the materialized dependency fails validation with a clear diagnostic.
+        if [ "$prov_ok" -eq 1 ] && [ -d "$std_source_dep" ]; then
+          src_readme="$std_source_dep/README.md"
+          if [ ! -f "$src_readme" ]; then
+            log_fail "native-provenance-dirty-source: tracked README missing: $src_readme"
+            prov_ok=0
+          else
+            dirty_guard_file="$src_readme"
+            dirty_guard_backup="$tmp_dir/dirty-source-backup"
+            dirty_guard_marker="# cinv-contract-dirty-source-marker"
+            dirty_guard_active=1
+            if ! cp -a -- "$src_readme" "$dirty_guard_backup"; then
+              log_fail "native-provenance-dirty-source: could not back up source README"
+              restore_dirty_guard
+              prov_ok=0
+            elif ! printf '\n%s\n' "$dirty_guard_marker" >>"$src_readme"; then
+              log_fail "native-provenance-dirty-source: could not append dirty marker to source README"
+              restore_dirty_guard
+              prov_ok=0
+            else
+              src_tmp="$(make_run_tmp timing-native-prov-dirty-source)"
+              out_dir="$tmp_dir/out-timing-native-prov-dirty-source"
+              rm -rf "$out_dir"
+              run_cinv timing-native-prov-dirty-source 120 "" "$src_tmp" timing --native --no-build \
+                --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+                --arm std-standalone --protocol h1 --workload bodyless "${PIN_OPTS[@]}"
+              src_ok=1
+              if [ "$LAST_RC" -eq 0 ]; then
+                log_fail "native-provenance-dirty-source: exited 0, expected dirty-source refusal"
+                src_ok=0
+              fi
+              if ! grep -Fq -- 'has modified tracked files (expected clean source at manifest rev' "$LAST_STDERR"; then
+                log_fail "native-provenance-dirty-source: stderr missing dirty materialized source diagnostic"
+                src_ok=0
+              fi
+              if grep -q '^cinv-' "$LAST_STDOUT" "$LAST_STDERR" ||
+                grep -q '^PORT ' "$LAST_STDOUT" "$LAST_STDERR"; then
+                log_fail "native-provenance-dirty-source: emitted rows or peer PORT on refusal"
+                src_ok=0
+              fi
+              if [ -d "$out_dir" ]; then
+                for entry in "$out_dir"/*; do
+                  [ -e "$entry" ] || continue
+                  log_fail "native-provenance-dirty-source: refusal wrote output artifact: $entry"
+                  src_ok=0
+                done
+              fi
+              if [ "$src_ok" -ne 1 ]; then prov_ok=0; fi
+              check_run_tmp_empty "timing-native-prov-dirty-source" "$src_tmp" || prov_ok=0
+              check_cleanup "timing-native-prov-dirty-source" "" || prov_ok=0
+              restore_dirty_guard
+              src_status="$(git -C "$std_source_dep" status --porcelain --untracked-files=no 2>/dev/null || echo INSPECT_FAILED)"
+              if [ -n "$src_status" ]; then
+                log_fail "native-provenance-dirty-source: materialized source not clean after restore: $src_status"
+                prov_ok=0
+              fi
+              if [ "$prov_ok" -eq 1 ]; then
+                printf 'PASS native-provenance-dirty-source: modified tracked materialized sc_tls refused with clean-source diagnostic and restored\n'
+                src_tmp2="$(make_run_tmp timing-native-prov-source-restored)"
+                out_dir="$tmp_dir/out-timing-native-prov-source-restored"
+                rm -rf "$out_dir"
+                run_cinv timing-native-prov-source-restored 300 "" "$src_tmp2" timing --native --no-build \
+                  --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+                  --arm std-standalone --protocol h1 --workload bodyless "${PIN_OPTS[@]}"
+                fail_before=$fail
+                verify_timing_run "timing-native-prov-source-restored" "$LAST_RC" "$LAST_STDOUT" "$LAST_STDERR" \
+                  "$out_dir" native std-standalone h1 bodyless 0.1 0.2 1 no std_h1 || true
+                if [ "$fail" -ne "$fail_before" ]; then prov_ok=0; fi
+                prov_meta="$(meta_val "$tmp_dir/timing-native-prov-source-restored.meta" native_provenance)"
+                if [ "$LAST_RC" -ne 0 ] || [ "$prov_meta" != "$stored_prov" ]; then
+                  log_fail "native-provenance-source-restored: rc=$LAST_RC meta='$prov_meta' expected '$stored_prov'"
+                  prov_ok=0
+                else
+                  printf 'PASS native-provenance-source-restored: --no-build timing row exits 0 after clean source restore with matching provenance meta\n'
+                fi
+                check_run_tmp_empty "timing-native-prov-source-restored" "$src_tmp2" || prov_ok=0
+                check_cleanup "timing-native-prov-source-restored" "" || prov_ok=0
+              fi
+            fi
+          fi
         fi
       fi
     fi
