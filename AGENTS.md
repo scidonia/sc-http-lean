@@ -286,11 +286,15 @@ zero.
   accepting when `count?` is reached or an accept failure stops it, and returns with its
   serving result. It runs on LeanIn's single-owner direct route (`Runtime.serveSingleOwner`), whose
   documented inline-body precondition is that the body's initial call runs inline on the accept
-  loop owner-thread step (no per-body `Runtime.Spawn.spawnCallerLaneOn` launch); this route's body
-  schedules the compiled connection machine on worker 0's pinned lane through public
-  `Runtime.Spawn.spawnCallerLane` and returns after scheduling, satisfying that precondition, and
-  forwards the machine's terminal
-  to the route `CompletionOf`. A qualifying connection accepted on the loop owner thread is a
+  loop owner-thread step (no per-body `Runtime.Spawn.spawnCallerLaneOn` launch), that a body
+  never invoking `completion` stays unsettled like a parked `serveShared` body, and that a raw
+  `IO.Error` thrown before the terminal becomes the body's `.error` terminal while one thrown
+  after the terminal is rethrown unchanged. This route's body schedules the compiled connection
+  machine on worker 0's pinned lane through public `Runtime.Spawn.spawnCallerLane` and returns
+  after scheduling, satisfying that precondition; its wrapper forwards the machine terminal to
+  the route `CompletionOf` (`completion.done`/`completion.fail`), maps a raw throw before the
+  terminal to `completion.fail`, and rethrows one after the terminal. A qualifying connection
+  accepted on the loop owner thread is a
   direct view whose raw receive/send leaves take the owner-only direct slot table, and other
   shapes fall back to the general path. A per-connection body failure is contained: the
   connection closes and its error is passed to the required `onBodyFailure` callback; the route

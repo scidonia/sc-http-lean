@@ -106,10 +106,15 @@ ticket and pool wait open.
 stops accepting when `count?` is reached or an accept failure stops it, and returns with
 its serving result. It runs on LeanIn's single-owner direct route (`Runtime.serveSingleOwner`):
 that route's documented inline-body precondition is that the body's initial call runs inline on
-the accept loop owner-thread step (no per-body `Runtime.Spawn.spawnCallerLaneOn` launch). This
-route's body schedules the compiled `serveSharedConnectionMachine` on worker 0's pinned lane
-through public `Runtime.Spawn.spawnCallerLane` and returns after scheduling, satisfying that
-precondition, with the machine's typed terminal forwarded to the route `CompletionOf`. When the
+the accept loop owner-thread step (no per-body `Runtime.Spawn.spawnCallerLaneOn` launch), that a
+body never invoking `completion` stays unsettled like a parked `serveShared` body, and that a raw
+`IO.Error` thrown before the terminal becomes the body's `.error` terminal while one thrown
+after the terminal is rethrown unchanged. This route's body schedules the compiled
+`serveSharedConnectionMachine` on worker 0's pinned lane through public
+`Runtime.Spawn.spawnCallerLane` and returns after scheduling, satisfying that precondition; its
+wrapper forwards the machine's typed terminal to the route `CompletionOf`
+(`completion.done`/`completion.fail`), maps a raw throw before the terminal to `completion.fail`,
+and rethrows one after the terminal. When the
 accept launch runs on the loop owner thread the body receives the route's direct-view `Conn`, so a qualifying connection's raw
 receive and send leaves take LeanIn's owner-only direct slot table, and every other shape falls
 back to the general path unchanged. The compiled connection machine sets up the connection's
