@@ -121,11 +121,11 @@ printf '\nplanner\n' >>"$control_tmp/dirty-process-vocab.md"
 check_absence_control forbidden-process-vocabulary guard_forbidden_vocab "$control_tmp/dirty-process-vocab.md" "$control_clean"
 
 cp -- "$control_clean" "$control_tmp/dirty-plan-vocab.md"
-printf '\nW13\n' >> "$control_tmp/dirty-plan-vocab.md"
+printf '\nW13\n' >>"$control_tmp/dirty-plan-vocab.md"
 check_absence_control forbidden-plan-vocabulary guard_forbidden_vocab "$control_tmp/dirty-plan-vocab.md" "$control_clean"
 
-printf 'planner (#232 S2) remains deferred.\n' > "$control_tmp/dirty-exempt-line.md"
-printf '(#232 S2) remains deferred.\n' > "$control_tmp/clean-exempt-line.md"
+printf 'planner (#232 S2) remains deferred.\n' >"$control_tmp/dirty-exempt-line.md"
+printf '(#232 S2) remains deferred.\n' >"$control_tmp/clean-exempt-line.md"
 check_absence_control upstream-label-exemption guard_forbidden_vocab "$control_tmp/dirty-exempt-line.md" "$control_tmp/clean-exempt-line.md"
 
 awk '/^## Dependencies$/{print "planner"; print; next} {print}' "$control_clean" >"$control_tmp/dirty-block-vocab.md"
@@ -458,14 +458,14 @@ require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/
 require_outbound_contract_line "--load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so ${backslash}"
 require_outbound_contract_line "--run check/contracts/OutboundMailboxContract.lean \"\$artifacts/peer\"'"
 common_count="$(grep -oF -- 'liblane_handoff_common.so' "$doc" | wc -l | tr -d ' ')"
-if [ "$common_count" -ne 5 ]; then
-  printf 'FAIL outbound-contract: liblane_handoff_common.so appears %s times, expected exactly 5 (mailbox, lane-handoff, pinned-receive, connect-placement, connect-wake-key commands)\n' "$common_count" >&2
+if [ "$common_count" -ne 6 ]; then
+  printf 'FAIL outbound-contract: liblane_handoff_common.so appears %s times, expected exactly 6 (mailbox, lane-handoff, pinned-receive, connect-placement, connect-wake-key, client-stream-policy commands)\n' "$common_count" >&2
   fail=1
   group_fail=1
 fi
 mpsc_count="$(grep -oF -- 'liblane_handoff_mpsc.so' "$doc" | wc -l | tr -d ' ')"
-if [ "$mpsc_count" -ne 5 ]; then
-  printf 'FAIL outbound-contract: liblane_handoff_mpsc.so appears %s times, expected exactly 5 (mailbox, lane-handoff, pinned-receive, connect-placement, connect-wake-key commands)\n' "$mpsc_count" >&2
+if [ "$mpsc_count" -ne 6 ]; then
+  printf 'FAIL outbound-contract: liblane_handoff_mpsc.so appears %s times, expected exactly 6 (mailbox, lane-handoff, pinned-receive, connect-placement, connect-wake-key, client-stream-policy commands)\n' "$mpsc_count" >&2
   fail=1
   group_fail=1
 fi
@@ -516,6 +516,7 @@ require_standalone_command 'OutboundPinnedRecvContract.lean' yes
 require_standalone_command 'ConnectPlacementContract.lean' yes
 require_standalone_command 'ConnectWakeKeyContract.lean' yes
 require_standalone_command 'OwnerAffinityContract.lean' no
+require_standalone_command 'ClientStreamPolicyContract.lean' yes
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS outbound-contract: outbound mailbox contract entry and command present\n'
 fi

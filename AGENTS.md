@@ -1294,7 +1294,8 @@ Run every command through the flake from the repository root.
   directory outside the repository and passes them as positional arguments
   `[duplexPeer, profilePeer, h2Peer]`: `check/H2OutboundDuplexPeer.c`,
   `check/H2OutboundProfilePeer.c`, and the tracked `fixtures/h2/h2-peer.c` with `-lssl -lcrypto`,
-  all compiled with `-pthread`. It loads the three LeanIn library `--load-dynlib` flags. Its 17
+  all compiled with `-pthread`. It loads the three LeanIn library and two LaneHandoff
+  shared-library `--load-dynlib` flags. Its 17
   rows are `csp-unified-await-policy`, `csp-unified-duplex-policy`,
   `csp-unified-subscription-policy`, `csp-subscription-delivery-failure`,
   `csp-owner-guard-refusals`, `csp-unsupported-kind-and-raw-errors`,
@@ -1308,16 +1309,6 @@ Run every command through the flake from the repository root.
   fails its loopback row with a named `setup:` failure and makes the executable exit nonzero. Each
   row prints `PASS <row-id>` or `FAIL <row-id>: <details>`.
 
-  Known issue: the command below as written exits 127 at dynamic load
-  (`libleanin_LeanIn.so: undefined symbol: np_lane_slot_new`), because
-  `ClientStreamPolicyContract` imports `TransportLeanin.H2.Outbound` and exercises
-  `LaneHandoff.Mpsc` while the command loads only the three base LeanIn libraries. Add the
-  two LaneHandoff shared-library `--load-dynlib` entries shown in the other
-  `transport-leanin` blocks (common and mpsc) before the `libleanin_LeanIn` entry; with those
-  two entries the executable runs and all 17 rows pass. The command text below and the
-  duplicate header in `packages/transport-leanin/check/ClientStreamPolicyContract.lean` are
-  left as recorded here; a separate documentation change repairs the command and header.
-
   ```bash
   nix develop "path:$PWD" -c bash -c '
     cd packages/transport-leanin &&
@@ -1328,6 +1319,8 @@ Run every command through the flake from the repository root.
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/profile-peer" check/H2OutboundProfilePeer.c &&
     cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/h2-peer" ../../fixtures/h2/h2-peer.c -lssl -lcrypto &&
     timeout --kill-after=1s 60s lake env lean \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
+      --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
       --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \

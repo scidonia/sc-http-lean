@@ -524,9 +524,8 @@ five under `check/contracts/`, the top-level `check/H2OutboundLaneHandoffContrac
 `check/ClientStreamPolicyContract.lean` also take a peer compiled into a temporary directory
 outside the repository, and each wraps its Lean program in a process timeout. All eight load the
 three LeanIn library `--load-dynlib` flags; the commands that import
-`TransportLeanin.H2.Outbound` also load the LaneHandoff common and Mpsc libraries;
-`check/ClientStreamPolicyContract.lean` loads the three LeanIn library flags and takes three peer
-paths.
+`TransportLeanin.H2.Outbound` (including `check/ClientStreamPolicyContract.lean`, which also
+takes three peer paths) also load the LaneHandoff common and Mpsc libraries.
 
 `check/ClientStreamPolicyContract.lean` pins the unified session stream policy and its pool and H2
 adapter alignment in 17 rows. Its pure rows run in process over in-memory `Transport`/`RawStream`
@@ -544,7 +543,7 @@ The three loopback rows (`csp-loopback-duplex-unified-policy`,
 `check/H2OutboundProfilePeer.c`, and the tracked `fixtures/h2/h2-peer.c` with `-lssl -lcrypto`.
 Each row prints `PASS <row-id>` or `FAIL <row-id>: <details>`; each missing loopback peer argument
 fails its row with a named `setup:` failure and makes the executable exit nonzero. The file header
-carries the focused command with the temporary peer builds and LeanIn `--load-dynlib` flags.
+carries the focused command with the temporary peer builds and the five `--load-dynlib` flags.
 `check/contracts/ConnectPlacementContract.lean` pins a driven-lane `Outbound.connect`: a lane-1
 task on a three-carrier executor, with lane 0's carrier thread held from the B-open wait through
 `Session.close` and lane 2 held across both stream outcomes, gets `.ok session` homed on lane 1,
