@@ -14,14 +14,17 @@
 
   Rows:
     `caller-owned-route` — a dedicated route task serves a loopback h2c exchange with
-      non-default `H2InlineOptions.serverSettings`; the server SETTINGS frame carries the
-      configured settings, the response carries the constructed 200-byte fixed body with explicit
-      `Content-Length`, `onFailure` records one clean-close connection row, and the route returns
-      `.ok ()`.
-    `refusal-control` — a stopped executor returns `.error (.refused .stoppedLane)` and a
-      non-owner calling thread returns `.error (.refused .nonOwner)`, each with no announce and no
-      body launched, paired in the same run with a valid loopback serve returning `.ok ()` and
-      serving the fixed response.
+      non-default `H2InlineOptions.serverSettings`; the announce captures the `ListenerRoute`
+      `.exclusive`, the server SETTINGS frame carries the configured settings, the response
+      carries the constructed 200-byte fixed body with explicit `Content-Length`, the client's
+      received-frame log contains stream-1 HEADERS and DATA response frames, `onFailure` records
+      one clean-close connection row, and the route returns `.ok ()`.
+    `refusal-control` — a stopped executor returns `.error (.refused .stoppedLane)`, a non-owner
+      calling thread returns `.error (.refused .nonOwner)`, and an owning thread whose loop is not
+      registered as its carrier loop returns `.error (.refused .unregisteredThread)`, each with no
+      announce and no body launched, paired in the same run with a valid loopback serve capturing
+      the `.exclusive` route, invoking the shared handler once, returning `.ok ()`, and serving
+      the fixed response.
     `stop-drain` — executor stop while an accepted connection's handler is parked leaves the route
       in flight until the handler's gate is released and the body's stop-closed terminal settles;
       the route returns `.error (.failed)` with the typed closed-await settlement error, the raw
@@ -93,6 +96,26 @@ def checkFixedResponse (label : String) (response : WireResponse) : IO Bool := d
     s!"{label}: response body equals the constructed fixed 200-byte body"
     fixedBody response.body) && ok
   pure ok
+
+def responseFramesFor (frames : Array Frame) (streamId : UInt32) : Array Frame :=
+  (streamFramesFor frames streamId).filter fun frame =>
+    frame.frameType == .headers || frame.frameType == .data
+
+def checkExclusiveRoute (label : String)
+    (route? : Option LeanIn.Runtime.ListenerRoute) : IO Bool :=
+  match route? with
+  | some .exclusive => do
+      reportPass label
+      pure true
+  | some .reuseport => do
+      reportFailure label "observed .reuseport"
+      pure false
+  | some .handoff => do
+      reportFailure label "observed .handoff"
+      pure false
+  | none => do
+      reportFailure label "no ListenerRoute was captured"
+      pure false
 
 def cleanCloseDetail : String :=
   reprStr ((Http.H2.Server.ServerError.transport Http.H2.TransportError.closed) :
@@ -239,6 +262,7 @@ structure SharedRouteRun (α : Type) where
   clientResult : Except IO.Error α
   routeOutcome? : Option (Except LeanIn.Runtime.PinnedServeFailure Unit)
   announced? : Option Std.Net.SocketAddress
+  announcedRoute? : Option LeanIn.Runtime.ListenerRoute
   announceCount : Nat
   failures : Array FailureObservation
 
@@ -251,6 +275,7 @@ def withSharedRoute {α : Type} (connections : Nat)
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let announce ← Announce.new
   let announcedRef ← IO.mkRef (none : Option Std.Net.SocketAddress)
+  let announcedRouteRef ← IO.mkRef (none : Option LeanIn.Runtime.ListenerRoute)
   let announceCountRef ← IO.mkRef (0 : Nat)
   let routeOutcomeRef ← IO.mkRef
     (none : Option (Except LeanIn.Runtime.PinnedServeFailure Unit))
@@ -260,8 +285,9 @@ def withSharedRoute {α : Type} (connections : Nat)
           serveH2Shared loop executor () (LeanIn.Runtime.loopback 0) handler
             (recordFailure failures) options
             (count? := some connections)
-            (announce := fun address _ => do
+            (announce := fun address route => do
               announcedRef.set (some address)
+              announcedRouteRef.set (some route)
               announceCountRef.modify fun count => count + 1
               Announce.publish announce address)
         routeOutcomeRef.set (some result)
@@ -280,11 +306,12 @@ def withSharedRoute {α : Type} (connections : Nat)
       LeanIn.Runtime.Io.stop
       let failuresSnapshot ← snapshotFailures failures
       let announced? ← announcedRef.get
+      let announcedRoute? ← announcedRouteRef.get
       let announceCount ← announceCountRef.get
       let routeOutcome? ← routeOutcomeRef.get
       pure { clientResult := .error error, routeOutcome? := routeOutcome?,
-             announced? := announced?, announceCount := announceCount,
-             failures := failuresSnapshot }
+             announced? := announced?, announcedRoute? := announcedRoute?,
+             announceCount := announceCount, failures := failuresSnapshot }
   | .ok address => do
       let port :=
         match address with
@@ -305,11 +332,12 @@ def withSharedRoute {α : Type} (connections : Nat)
       LeanIn.Runtime.Io.stop
       let failuresSnapshot ← snapshotFailures failures
       let announced? ← announcedRef.get
+      let announcedRoute? ← announcedRouteRef.get
       let announceCount ← announceCountRef.get
       let routeOutcome? ← routeOutcomeRef.get
       pure { clientResult := outcome, routeOutcome? := routeOutcome?,
-             announced? := announced?, announceCount := announceCount,
-             failures := failuresSnapshot }
+             announced? := announced?, announcedRoute? := announcedRoute?,
+             announceCount := announceCount, failures := failuresSnapshot }
 
 /-! ## Raw client exchange -/
 
@@ -317,6 +345,7 @@ structure CallerOwnedObservations where
   firstFrame : Frame
   secondFrame : Frame
   response : WireResponse
+  frames : Array Frame
 
 def callerOwnedClient (request : RequestSpec) (port : Nat) :
     LeanIn.Task.EAsync IO.Error CallerOwnedObservations := do
@@ -327,8 +356,10 @@ def callerOwnedClient (request : RequestSpec) (port : Nat) :
   peer.sendFrames #[Http.H2.Codec.Settings.ackFrame]
   peer.sendFrames #[request.frame true]
   let response ← readResponse peer request.streamId
+  let frames ← eio peer.log.get
   try PeerClient.close peer catch _error => pure ()
-  pure { firstFrame := firstFrame, secondFrame := secondFrame, response := response }
+  pure { firstFrame := firstFrame, secondFrame := secondFrame, response := response,
+         frames := frames }
 
 /-! ## Row 1 — `caller-owned-route` -/
 
@@ -349,6 +380,9 @@ def runCallerOwnedRoute : IO Bool := do
         ok := (← checkAnnouncedLoopback
           s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
           run.announced?) && ok
+        ok := (← checkExclusiveRoute
+          s!"{label}: the announce listener route is .exclusive"
+          run.announcedRoute?) && ok
         ok := (← checkEq s!"{label}: announce was called once" 1 run.announceCount) && ok
         ok := (← checkInlineServerSettingsFrame
           s!"{label}: the server's initial SETTINGS frame carries the configured settings"
@@ -357,6 +391,15 @@ def runCallerOwnedRoute : IO Bool := do
           s!"{label}: the server acknowledges the client's SETTINGS"
           observed.secondFrame) && ok
         ok := (← checkFixedResponse label observed.response) && ok
+        let responseFrames := responseFramesFor observed.frames routeRequest.streamId
+        ok := (← checkTrue
+          s!"{label}: the response-frame detector finds nonempty response frames for stream 1"
+          (!responseFrames.isEmpty)) && ok
+        ok := (← checkEq
+          s!"{label}: the stream 1 response frames include HEADERS and DATA frames"
+          (true, true)
+          (responseFrames.any (fun frame => frame.frameType == .headers),
+           responseFrames.any (fun frame => frame.frameType == .data))) && ok
         ok := (← checkEq
           s!"{label}: the failure register records exactly one clean-close connection failure"
           #[FailureObservation.connection cleanCloseDetail] run.failures) && ok
@@ -440,7 +483,8 @@ def runRefusalValidControl : IO Bool := do
   let label := "refusal-control valid control"
   try
     let failures ← Std.Mutex.new (#[] : Array FailureObservation)
-    let run ← withSharedRoute 1 fixedHandler failures ({} : H2InlineOptions)
+    let invocations ← IO.mkRef (0 : Nat)
+    let run ← withSharedRoute 1 (countHandler invocations) failures ({} : H2InlineOptions)
       (callerOwnedClient controlRequest)
     match run.clientResult with
     | .error error =>
@@ -453,6 +497,9 @@ def runRefusalValidControl : IO Bool := do
         ok := (← checkAnnouncedLoopback
           s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
           run.announced?) && ok
+        ok := (← checkExclusiveRoute
+          s!"{label}: the announce listener route is .exclusive"
+          run.announcedRoute?) && ok
         ok := (← checkEq s!"{label}: announce was called once" 1 run.announceCount) && ok
         ok := (← checkInlineServerSettingsFrame
           s!"{label}: the server's initial SETTINGS frame carries the default settings"
@@ -461,6 +508,8 @@ def runRefusalValidControl : IO Bool := do
           s!"{label}: the server acknowledges the client's SETTINGS"
           observed.secondFrame) && ok
         ok := (← checkFixedResponse label observed.response) && ok
+        ok := (← checkEq s!"{label}: the handler was invoked once" 1
+          (← invocations.get)) && ok
         ok := (← checkEq
           s!"{label}: the failure register records exactly one clean-close connection failure"
           #[FailureObservation.connection cleanCloseDetail] run.failures) && ok
@@ -470,11 +519,64 @@ def runRefusalValidControl : IO Bool := do
       (describeErrorText error)
     pure false
 
+def runUnregisteredLoopRefusal : IO Bool := do
+  let label := "refusal-control unregistered loop"
+  try
+    let failures ← Std.Mutex.new (#[] : Array FailureObservation)
+    let invocations ← IO.mkRef (0 : Nat)
+    let announceCount ← IO.mkRef (0 : Nat)
+    let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+    let probeOutcomeRef ← IO.mkRef
+      (none : Option (Except LeanIn.Runtime.PinnedServeFailure Unit))
+    let probeFailureRef ← IO.mkRef (none : Option String)
+    let cleanupFailureRef ← IO.mkRef (none : Option String)
+    let probeTask : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
+        let loop ← LeanIn.Runtime.Io.CarrierLoop.new
+        let cleanup : IO Unit := do
+          try
+            loop.shutdownAndFree
+          catch error =>
+            cleanupFailureRef.set (some (describeErrorText error))
+        try
+          let outcome ← serveH2Shared loop executor () (LeanIn.Runtime.loopback 0)
+            (countHandler invocations) (recordFailure failures)
+            ({} : H2InlineOptions)
+            (announce := fun _ _ => announceCount.modify fun count => count + 1)
+          probeOutcomeRef.set (some outcome)
+        finally
+          cleanup)
+      _root_.Task.Priority.dedicated
+    match ← IO.wait probeTask with
+    | .ok () => pure ()
+    | .error error =>
+        if (← probeFailureRef.get).isNone then
+          probeFailureRef.set (some (describeErrorText error))
+        pure ()
+    try executor.stop catch _error => pure ()
+    LeanIn.Runtime.Io.stop
+    let mut ok := true
+    ok := (← checkEq s!"{label}: the probe reported no setup exception"
+      (none : Option String) (← probeFailureRef.get)) && ok
+    ok := (← checkEq s!"{label}: the loop cleanup reported no failure"
+      (none : Option String) (← cleanupFailureRef.get)) && ok
+    ok := (← checkRouteRefused
+      s!"{label}: an owning thread without a registered carrier loop is refused with .error (.refused .unregisteredThread)"
+      LeanIn.Runtime.PinnedServeRefusal.unregisteredThread (← probeOutcomeRef.get)) && ok
+    ok := (← checkEq s!"{label}: announce was never called" 0 (← announceCount.get)) && ok
+    ok := (← checkEq s!"{label}: no handler or body was launched" 0
+      (← invocations.get)) && ok
+    pure ok
+  catch error =>
+    reportFailure s!"{label}: the row completed without a setup or client failure"
+      (describeErrorText error)
+    pure false
+
 def runRefusalControl : IO Bool := do
   let stoppedOk ← runStoppedLaneRefusal
   let nonOwnerOk ← runNonOwnerRefusal
+  let unregisteredOk ← runUnregisteredLoopRefusal
   let controlOk ← runRefusalValidControl
-  pure (stoppedOk && nonOwnerOk && controlOk)
+  pure (stoppedOk && nonOwnerOk && unregisteredOk && controlOk)
 
 /-! ## Row 3 — `stop-drain` -/
 
@@ -515,8 +617,7 @@ def stopDrainClient (port : Nat) :
 
 def checkResponseFramesAbsent (label : String) (frames : Array Frame)
     (streamId : UInt32) : IO Bool :=
-  let found := (streamFramesFor frames streamId).filter fun frame =>
-    frame.frameType == .headers || frame.frameType == .data
+  let found := responseFramesFor frames streamId
   if found.isEmpty then do
     reportPass label
     pure true
