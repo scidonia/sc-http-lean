@@ -81,9 +81,6 @@ guard_v021_h2_row() {
   section="$(sed -n '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/,/^## Paired workstation run:/{/^## Paired workstation run:/d;p}' "$1")"
   printf '%s\n' "$section" | grep -qE '^\| `h2-serve-4` \|'
 }
-guard_harness_baseline_row() {
-  grep -qE '^\| `h[12]-shared-[1248]` \| [0-9]+\.[0-9]+' "$1"
-}
 guard_end_forbidden_vocab() {
   grep -qE '\b(planner|coder|reviewer|conductor|ledger|journal|W13|S1|S2|S3b|S3|S4)\b' "$1"
 }
@@ -139,12 +136,6 @@ check_absence_control cross-run-two-column-row guard_historical_cross_run_row "$
 awk '/^## Recorded workstation development-loop run at LeanIn v0\.21\.0$/ {print; print "| `h2-serve-4` | 1 | 2 |"; next} {print}' "$control_clean" >"$control_tmp/dirty-v021-row.md"
 check_absence_control v021-section-h2-row guard_v021_h2_row "$control_tmp/dirty-v021-row.md" "$control_clean"
 
-printf '# Performance\n\n## Focused carrier-group scaling harness\n\nNo reference-instance baseline rows are recorded for this harness yet.\n' >"$control_tmp/clean-harness.md"
-{
-  cat "$control_tmp/clean-harness.md"
-  printf '\n| `h1-shared-4` | 1234.56 (1200.00–1300.00) |\n'
-} >"$control_tmp/dirty-harness-row.md"
-check_absence_control harness-baseline-row guard_harness_baseline_row "$control_tmp/dirty-harness-row.md" "$control_tmp/clean-harness.md"
 
 cp -- "$control_clean" "$control_tmp/dirty-local-path.md"
 printf '\n/home/maren/example\n' >>"$control_tmp/dirty-local-path.md"
@@ -3090,9 +3081,8 @@ require_harness_line() {
     group_fail=1
   fi
 }
-require_harness_fact harness-no-reference 'No reference-instance baseline rows are recorded for this harness yet'
-require_harness_fact harness-section-records "this section records only the driver's fixed construction, metadata, route naming, and commands"
-require_harness_fact harness-never-asserted 'Measured figures from this harness are never asserted.'
+require_harness_fact harness-reference-baseline 'A corrected reference-instance baseline is recorded below, together with the driver'"'"'s fixed construction, metadata, route naming, and commands.'
+require_harness_fact harness-raw-output-not-asserted 'Raw scaling output is never asserted as a live invariant; the shape contract checks the recorded baseline rows below and the driver/run structure.'
 require_harness_fact harness-axis-topology 'topology (`single` or `carrier-group`)'
 require_harness_fact harness-axis-placement 'placement (`pinned` or `queued`)'
 require_harness_fact harness-axis-handler 'handler contract (`streaming` or `buffered`)'
@@ -3164,16 +3154,21 @@ require_harness_fact harness-command-h2-shape 'nix develop "path:$PWD" -c bash b
 require_harness_line 'h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'
 require_harness_line '| `h1-shared-n` (`n` in `{1,2,4,8}`) | `--mode h1-shared-group --workers n` | `HttpServerLeanin.serveSharedGroup` | `carrier-group` | `queued` | `buffered` | `h1` | `n` | `n` |'
 require_harness_line '| `h2-shared-n` (`n` in `{1,2,4,8}`) | `--mode h2-shared --workers n` | `HttpServerLeanin.serveH2Inline` | `carrier-group` | `pinned` | `streaming` | `h2` | `n` | `n` |'
-harness_section_tmp="$(mktemp)"
-printf '%s\n' "$harness_section" >"$harness_section_tmp"
-if guard_harness_baseline_row "$harness_section_tmp"; then
-  printf 'FAIL harness-no-baseline: baseline measured row present in focused carrier-group scaling harness section\n' >&2
-  fail=1
-  group_fail=1
-fi
-rm -f -- "$harness_section_tmp"
+require_harness_line '### Reference-instance baseline rows'
+require_harness_fact harness-baseline-run '2026-12-19T13:53:03Z'
+require_harness_fact harness-baseline-head 'git head `e52bdc8`'
+require_harness_fact harness-baseline-topology '8 online CPUs (`nproc=8`, `nproc --all=8`, `Cpus_allowed_list` 0-7), 4 cores x 2 SMT threads per core'
+require_harness_fact harness-baseline-scope '`CPUQuota=750%` and `MemoryMax=14G`'
+require_harness_fact harness-baseline-h1-shared-1 '| `h1-shared-1` | 80177.50 (77567.40-81696.10) | 49 us | 61 us | 9.15 s | 5.65 s | 1.00x |'
+require_harness_fact harness-baseline-h1-shared-2 '| `h1-shared-2` | 114973.10 (78692.80-127969.80) | 36 us | 50 us | 18.54 s | 6.96 s | 1.43x |'
+require_harness_fact harness-baseline-h1-shared-4 '| `h1-shared-4` | 132041.30 (128913.20-134948.00) | 29 us | 44 us | 27.15 s | 7.92 s | 1.65x |'
+require_harness_fact harness-baseline-h1-shared-8 '| `h1-shared-8` | 134531.70 (131088.70-136780.80) | 28 us | 43 us | 37.07 s | 7.94 s | 1.68x |'
+require_harness_fact harness-baseline-h2-shared-1 '| `h2-shared-1` | 7824.40 (7570.50-8105.70) | 4020 us | 4560 us | 14.02 s | 0.93 s | 1.00x |'
+require_harness_fact harness-baseline-h2-shared-2 '| `h2-shared-2` | 7344.70 (6661.20-7383.20) | 5640 us | 6510 us | 22.38 s | 1.14 s | 0.94x |'
+require_harness_fact harness-baseline-h2-shared-4 '| `h2-shared-4` | 6463.80 (6269.90-7066.40) | 4940 us | 7000 us | 36.64 s | 1.33 s | 0.83x |'
+require_harness_fact harness-baseline-h2-shared-8 '| `h2-shared-8` | 4619.70 (3808.70-5175.60) | 5610 us | 10630 us | 60.35 s | 1.31 s | 0.59x |'
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS harness-facts: focused carrier-group scaling harness construction, route, metadata, dry-run, and command facts present with no baseline rows\n'
+  printf 'PASS harness-facts: focused carrier-group scaling harness construction, route, baseline rows, metadata, dry-run, and command facts present\n'
 fi
 
 group_fail=0

@@ -3500,10 +3500,10 @@ workstation development-loop baselines as the canonical client facade figures.
 
 The focused scaling harness measures long-duration serving for the carrier-group serving shapes
 over fixed arms. The historical 20-arm short-run serving matrix rows earlier in this document are
-preserved as history and are not re-run or replaced by this harness. No reference-instance
-baseline rows are recorded for this harness yet: the canonical run follows separately on the
-leased reference gcloud instance, and this section records only the driver's fixed construction,
-metadata, route naming, and commands. Measured figures from this harness are never asserted.
+preserved as history and are not re-run or replaced by this harness. A corrected reference-instance
+baseline is recorded below, together with the driver's fixed construction, metadata, route naming,
+and commands. Raw scaling output is never asserted as a live invariant; the shape contract checks
+the recorded baseline rows below and the driver/run structure.
 
 ### Axes and route mapping
 
@@ -3569,6 +3569,62 @@ requests are discarded from h2load's measured `requests:` line, while the `finis
 includes the warmup window and is recorded separately as `h2load_finished_s` beside the
 driver-observed invocation wall time `wall_s`.
 
+### Reference-instance baseline rows
+
+The corrected reference baseline is the focused run of `2026-12-19T13:53:03Z` at git head `e52bdc8`
+(LeanIn v0.26.0) on a leased spot `c4-highcpu-8` (8 vCPU, 16 GB) in `europe-west9-a`, Linux
+6.18.64, Intel Xeon Platinum 8581C CPU @ 2.30 GHz, 8 online CPUs (`nproc=8`, `nproc --all=8`,
+`Cpus_allowed_list` 0-7), 4 cores x 2 SMT threads per core, with `OMP_NUM_THREADS` and
+`LEAN_NUM_THREADS` unset. The run used the defaults above (`--rounds 5`, `--warmup-seconds 2`,
+`--measure-seconds 10`, `--clients 4`, `--h2-streams 8`) inside one systemd scope capped at
+`CPUQuota=750%` and `MemoryMax=14G`; server and h2load share that scope, and the 4 client
+connections mean n=8 cannot occupy all 8 acceptors simultaneously (each round's
+`scaling-connection` rows carry the accepted-loop distribution). All 40 measured runs completed
+with zero failed, errored, or timed-out requests.
+
+The focused arm names `h1-shared-n` and `h2-shared-n`, route identifiers `serveSharedGroup`,
+`serveShared`, and `serveH2Shared`, handler type `SharedHandler`, and driver/mode/script names
+containing `shared` are existing identifiers retained for interface compatibility; the matrix axes
+(`topology`, `placement`, `handler contract`, `protocol`, count) name their actual shapes. In this
+section, `queued`/`pinned` describe placement and `buffered`/`streaming` describe the handler
+contract; `shared` is not a placement term.
+
+| Arm | Median req/s (min-max) | Median p50 | Median p99 | Median server CPU | Median client CPU | vs n=1 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `h1-shared-1` | 80177.50 (77567.40-81696.10) | 49 us | 61 us | 9.15 s | 5.65 s | 1.00x |
+| `h1-shared-2` | 114973.10 (78692.80-127969.80) | 36 us | 50 us | 18.54 s | 6.96 s | 1.43x |
+| `h1-shared-4` | 132041.30 (128913.20-134948.00) | 29 us | 44 us | 27.15 s | 7.92 s | 1.65x |
+| `h1-shared-8` | 134531.70 (131088.70-136780.80) | 28 us | 43 us | 37.07 s | 7.94 s | 1.68x |
+| `h2-shared-1` | 7824.40 (7570.50-8105.70) | 4020 us | 4560 us | 14.02 s | 0.93 s | 1.00x |
+| `h2-shared-2` | 7344.70 (6661.20-7383.20) | 5640 us | 6510 us | 22.38 s | 1.14 s | 0.94x |
+| `h2-shared-4` | 6463.80 (6269.90-7066.40) | 4940 us | 7000 us | 36.64 s | 1.33 s | 0.83x |
+| `h2-shared-8` | 4619.70 (3808.70-5175.60) | 5610 us | 10630 us | 60.35 s | 1.31 s | 0.59x |
+
+Per-round `req_s` values (alternating arm order; raw files under the run output directory):
+
+| Arm | Round 1 | Round 2 | Round 3 | Round 4 | Round 5 |
+| --- | --- | --- | --- | --- | --- |
+| `h1-shared-1` | 81696.10 | 77696.70 | 77567.40 | 80177.50 | 81054.80 |
+| `h1-shared-2` | 114973.10 | 110075.80 | 122743.30 | 78692.80 | 127969.80 |
+| `h1-shared-4` | 134948.00 | 131977.90 | 128913.20 | 132041.30 | 133135.90 |
+| `h1-shared-8` | 136780.80 | 133278.40 | 131088.70 | 134531.70 | 136718.40 |
+| `h2-shared-1` | 8105.70 | 7965.20 | 7570.50 | 7752.00 | 7824.40 |
+| `h2-shared-2` | 7383.20 | 6661.20 | 7344.70 | 7183.10 | 7361.20 |
+| `h2-shared-4` | 6438.00 | 7066.40 | 6487.30 | 6463.80 | 6269.90 |
+| `h2-shared-8` | 4619.70 | 4666.60 | 5175.60 | 4482.70 | 3808.70 |
+
+The corrected baseline shows the expected carrier-group queued-buffered H1 scaling: `h1-shared-n`
+rises from 80177.50 req/s at n=1 to 132041.30 at n=4 and 134531.70 at n=8 (1.65x and 1.68x over
+n=1), saturating at the 4 physical cores while n=8 adds little over n=4. `h1-shared-2` has one
+low outlier round (78692.80; median 114973.10, spread 42.9%) while n=4 and n=8 spreads are 4.6% and
+4.2%. In contrast `h2-shared-n` declines with n: 7824.40 at n=1, 7344.70 at n=2, 6463.80 at n=4,
+and 4619.70 at n=8 (0.59x n=1), while median server CPU rises from 14.02 s to 60.35 s and p50
+rises from 4020 us to 5610 us; with only 4 client connections this is contention/overhead rather
+than connection scaling and is the baseline for the following H2 investigation. Historical
+20-arm short-run rows and the single caller-loop `h1-shared` rows remain preserved as history and
+are not rewritten; `h1-shared-1` here is the carrier-group queued-buffered route, not the older
+single caller-loop route.
+
 ### Recorded fields, metadata, and raw files
 
 The driver prints keyed `scaling-meta`, `scaling`, and `scaling-connection` lines and writes raw
@@ -3625,12 +3681,10 @@ shape, raw files, and a bounded short-window dry-run. `serving-modes.sh` now inc
 `h2-serving-shape.sh` includes the `h1-shared-group` usage token. The historical 20-arm matrix,
 its driver, contract, and recorded rows remain unchanged.
 
-The harness is a workstation development-loop instrument on a shared host with no CPU pinning,
-loopback `127.0.0.1` traffic only, and the fixed 200-byte `bench-serving` response body, matching
-the caveat on the other workstation development-loop baselines in this document. Re-measure when
-the routes, the LeanIn runtime or pin, or `bench-serving` changes; a later run on the leased
-reference gcloud instance supplies the canonical baseline rows and replaces the workstation
-development-loop figures.
+The driver remains a development-loop instrument on a shared host with no CPU pinning, loopback
+`127.0.0.1` traffic only, and the fixed 200-byte `bench-serving` response body. The reference
+baseline above was recorded on the leased reference gcloud instance; re-measure it when the
+routes, the LeanIn runtime or pin, or `bench-serving` changes.
 
 ## Reproducing
 
@@ -3879,7 +3933,8 @@ flake.
   alternating rounds with 2 s discard warmup and 10 s measured window; `h1-shared-n` drives
   `serveSharedGroup` through `bench-serving --mode h1-shared-group` and `h2-shared-n` drives
   `serveH2Inline` through `bench-serving --mode h2-shared`, while existing `h1-shared`/`serveShared`
-  is preserved for the historical 20-arm matrix; no reference baseline rows are recorded yet):
+  is preserved for the historical 20-arm matrix; the corrected reference-instance baseline rows
+  are recorded above):
 
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh
