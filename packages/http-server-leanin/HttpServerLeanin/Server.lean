@@ -16,8 +16,13 @@ namespace HttpServerLeanin
 open Http
 open HttpServerLeanin.Dispatch
 
-abbrev SharedHandler (Context : Type) :=
+abbrev BufferedHandler (Context : Type) :=
   Context → Http.Server.Request → LeanIn.Task.EAsync IO.Error Http.Server.Response
+
+/-- Deprecated alias of `BufferedHandler`. -/
+@[deprecated "use HttpServerLeanin.BufferedHandler" (since := "2026-12-20")]
+abbrev SharedHandler (Context : Type) :=
+  BufferedHandler Context
 
 /-- A request body on a pinned route: each pull is a `Pinned` computation over the accepted
 connection, so the handler issues the read on the connection's own worker lane and waits there for
@@ -26,7 +31,7 @@ structure PinnedBodyReader where
   /-- The next observation from the request body. -/
   next : LeanIn.Runtime.Pinned Http.BodyRead
 
-/-- A request as a pinned route delivers it to a `PinnedHandler`: the head as it arrived, and a
+/-- A request as a pinned route delivers it to a `PinnedStreamingHandler`: the head as it arrived, and a
 live cursor over the body bytes on the connection's owner lane. -/
 structure PinnedRequest where
   /-- The parsed head. -/
@@ -38,8 +43,13 @@ structure PinnedRequest where
 effect. The request body's pulls and the handler's later work are the accepted connection's
 owner-lane operations, and the context is the caller's value rather than `ServerContext`, so the
 caller-loop pool is not exposed to a pinned route. -/
-abbrev PinnedHandler (Context : Type) :=
+abbrev PinnedStreamingHandler (Context : Type) :=
   Context → PinnedRequest → LeanIn.Runtime.Pinned Http.Server.Response
+
+/-- Deprecated alias of `PinnedStreamingHandler`. -/
+@[deprecated "use HttpServerLeanin.PinnedStreamingHandler" (since := "2026-12-20")]
+abbrev PinnedHandler (Context : Type) :=
+  PinnedStreamingHandler Context
 
 /-- A handover on a pinned route: the response head the route writes, and the pinned continuation
 that takes the connection out of HTTP dispatch. The continuation receives the bytes the route had
@@ -62,10 +72,15 @@ inductive PinnedHandlerResult (Channel : Type) where
   further HTTP request on this connection. -/
   | handover (handover : PinnedHandover Channel)
 
-/-- A pinned upgrade-capable handler: like `PinnedHandler`, but it may hand its connection to a
+/-- A pinned upgrade-capable handler: like `PinnedStreamingHandler`, but it may hand its connection to a
 scoped pinned continuation. -/
-abbrev PinnedUpgradeHandler (Context Channel : Type) :=
+abbrev PinnedStreamingUpgradeHandler (Context Channel : Type) :=
   Context → PinnedRequest → LeanIn.Runtime.Pinned (PinnedHandlerResult Channel)
+
+/-- Deprecated alias of `PinnedStreamingUpgradeHandler`. -/
+@[deprecated "use HttpServerLeanin.PinnedStreamingUpgradeHandler" (since := "2026-12-20")]
+abbrev PinnedUpgradeHandler (Context Channel : Type) :=
+  PinnedStreamingUpgradeHandler Context Channel
 
 /-- The bounds one serving route applies to each request's head, field lines, and body. The head
 and field caps default to the wire codec's own defaults; the body cap defaults to `none`, which
@@ -95,7 +110,7 @@ end RequestLimits
 
 /-- Per-call controls for the pinned routes' connection reads. Default empty preserves the
 route's existing read behavior: the route's own live clock, no per-call deadline and no stop arm. -/
-structure PinnedReadControls where
+structure ReadControls where
   /-- Caller-supplied clock for per-call read deadlines; `none` uses the route's live clock. -/
   clock? : Option LeanIn.Runtime.Clock := none
   /-- Caller-owned stop arm observed by parked reads; `none` arms no stop. -/
@@ -103,11 +118,15 @@ structure PinnedReadControls where
   /-- Relative bound for each connection read; `none` applies no per-read bound. -/
   readDeadline? : Option Std.Time.Millisecond.Offset := none
 
+/-- Deprecated alias of `ReadControls`. -/
+@[deprecated "use HttpServerLeanin.ReadControls" (since := "2026-12-20")]
+abbrev PinnedReadControls := ReadControls
+
 /-- Resolve the route's clock and per-call receive controls once from its hooks and the caller's
 read controls: an absent clock falls back to the route's live clock, and an absent deadline or stop
 leaves that control unarmed. -/
 private def resolveReadControls (hooks : LeanIn.Runtime.Hooks)
-    (readControls : PinnedReadControls) :
+    (readControls : ReadControls) :
     LeanIn.Runtime.Clock × LeanIn.Runtime.PinnedRecvControls :=
   (readControls.clock?.getD (LeanIn.Runtime.Clock.live hooks),
    { size := 65536, deadline := readControls.readDeadline?, stop := readControls.stop? })
@@ -226,11 +245,11 @@ its `openReader` and every `next` pull run on a pool thread and the carrier that
 parked inside the producer stays free for the next connection. Several unknown-length streams may
 be waiting on their producers at the same time, so the width is more than one: one blocked provider
 must not hold up another streaming body. The pool is the route's, created with the route;
-`serve` and `serveUpgrade` shut it down after the group call returns, and `serveDispatched` closes
+`serveH1CarrierGroupPinnedStreaming` and `serveH1CarrierGroupPinnedStreamingUpgrade` shut it down after the group call returns, and `serveH1CarrierGroupPinnedDispatch` closes
 it in its teardown report's `closeBlockingPool` step; `shutdownAndWait` waits for every pool
 worker to exit and drain its queue, so a job that never returns makes this wait unbounded. The
-three pinned routes (`serve`,
-`serveUpgrade`, and `serveDispatched`) send every response body source's IO work through the pool
+three pinned routes (`serveH1CarrierGroupPinnedStreaming`,
+`serveH1CarrierGroupPinnedStreamingUpgrade`, and `serveH1CarrierGroupPinnedDispatch`) send every response body source's IO work through the pool
 whatever its framing — the mailbox selection sends response-source work through the pool the same
 way — so no producer's blocking IO parks its connection's owner lane. -/
 private def streamingPoolWidth : Nat := 4
@@ -290,8 +309,8 @@ private partial def readHeadIO (conn : LeanIn.Runtime.Conn) (requestLimits : Req
 /-! ## Route-level request framing
 
   A parsed head is not yet a message whose body this route can read: the framing fields are
-  validated before the handler is invoked and before any body byte is consumed. `serve`,
-  `serveUpgrade`, `serveDispatched` (both selections), and `serveShared` all reject the same invalid
+  validated before the handler is invoked and before any body byte is consumed. `serveH1CarrierGroupPinnedStreaming`,
+  `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1CarrierGroupPinnedDispatch` (both selections), and `serveH1SinglePinnedBuffered` all reject the same invalid
   framing before dispatch. The shared framing verdict reports every refusal as one wire error, so
   the route maps that verdict to the status the client observes and closes the connection in every
   case. A request the client got wrong — a malformed or duplicated `Content-Length`, a
@@ -398,8 +417,8 @@ private def headLimitRefusal : Http.Server.Response :=
 /-! ## The buffered route's request and response bodies
 
   The caller-owned route keeps the whole request body in memory and drains the handler's whole
-  response body before writing. These helpers are that route's; `serve`, `serveUpgrade`, and
-  `serveDispatched`'s inline selection stream both bodies instead, while `serveDispatched`'s mailbox
+  response body before writing. These helpers are that route's; `serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, and
+  `serveH1CarrierGroupPinnedDispatch`'s inline selection stream both bodies instead, while `serveH1CarrierGroupPinnedDispatch`'s mailbox
   selection buffers the request body before dispatch and still streams the response. -/
 
 /-- The refusal a decoded request-body piece would carry past its configured byte cap, naming the
@@ -555,7 +574,7 @@ private inductive ExchangeOutcome where
 /-! ## The final-response status policy
 
   These final-response writers emit one response and do not implement interim responses or
-  protocol handover. The explicit `serveUpgrade` handover branch is handled separately; an
+  protocol handover. The explicit `serveH1CarrierGroupPinnedStreamingUpgrade` handover branch is handled separately; an
   informational status returned as an ordinary response is refused before any response byte is
   written. A 205 response carries no content: its handler body source is never opened, the
   framing is `Content-Length: 0` unless the handler already declared a zero, and any other
@@ -915,7 +934,7 @@ from its outcome: a handler failure or response preparation error settles the ce
 response settles the cell with the prepared response and the request's rest bytes. Raw throws in
 the step and in its completion arbitrate on the request's slot through `failExchange`. -/
 private def invokeBufferedHandler {Context : Type} (context : Context)
-    (handler : SharedHandler Context) (state : ConnectionState)
+    (handler : BufferedHandler Context) (state : ConnectionState)
     (slot : ExchangeSlot)
     (head : Http.H1.RequestHead) (reader : Http.BodyReader) (rest : ByteArray)
     (requestScan : RequestHeadScan) : IO Unit := do
@@ -941,7 +960,7 @@ refusal, over-cap fixed body or trailer limit prepares the route's refusal witho
 handler; a request head reaches the bodyless or body-bearing handler path. Typed outcomes settle
 the slot through `settleExchange`; raw throws use `failExchange`. -/
 private def handleHeadResult {Context : Type} (conn : LeanIn.Runtime.Conn)
-    (context : Context) (handler : SharedHandler Context)
+    (context : Context) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (state : ConnectionState)
     (slot : ExchangeSlot)
     (headResult : Except IO.Error HeadRead) : IO Unit := do
@@ -993,7 +1012,7 @@ private def handleHeadResult {Context : Type} (conn : LeanIn.Runtime.Conn)
 from `pending`, and route all typed outcomes through `settleExchange` and raw throws through
 `failExchange`. -/
 private def startExchange {Context : Type} (conn : LeanIn.Runtime.Conn)
-    (context : Context) (handler : SharedHandler Context)
+    (context : Context) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (state : ConnectionState)
     (cell : LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome))
     (pending : ByteArray) : IO Unit := do
@@ -1019,7 +1038,7 @@ through one raw completion cell and its own pending exchange slot, and the respo
 one raw send leaf before a reusable exchange rebinds `pending` and recurses. -/
 private async def handleConnectionBuffered (conn : LeanIn.Runtime.Conn) (Context : Type)
     (context : Context)
-    (handler : SharedHandler Context) (requestLimits : RequestLimits)
+    (handler : BufferedHandler Context) (requestLimits : RequestLimits)
     (state : ConnectionState) (pending : ByteArray) : Unit := do
   let cell : LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome) :=
     await (LeanIn.Runtime.RawCell.new)
@@ -1154,7 +1173,7 @@ def handoverRefusal? (framing : Http.Wire.RequestFraming)
 
 /-! ## The pinned group-carrier route
 
-  `serve`, `serveUpgrade`, and `serveDispatched` run on LeanIn's pinned group-carrier entrypoint:
+  `serveH1CarrierGroupPinnedStreaming`, `serveH1CarrierGroupPinnedStreamingUpgrade`, and `serveH1CarrierGroupPinnedDispatch` run on LeanIn's pinned group-carrier entrypoint:
   the caller supplies the executor the group starts its carriers on, its own handler context, and
   the address the group binds, and LeanIn starts one dedicated worker per carrier. Each accepted
   connection is delivered as a `PinnedConn` body, so the route's reads, writes and handler dispatch
@@ -1165,10 +1184,10 @@ def handoverRefusal? (framing : Http.Wire.RequestFraming)
   connection is not a `Conn`. The published operations are used instead: `PinnedConn.recvWith?`
   reads and `PinnedConn.send` writes the connection on its owner lane, and `PinnedConn.awaitLeaf`
   runs one `IO` action and resumes the pinned step on that owner. Each route resolves its read
-  controls once from its hooks and the caller's optional `PinnedReadControls`: by default the
+  controls once from its hooks and the caller's optional `ReadControls`: by default the
   route uses its own live clock with no per-call deadline and no stop arm. The pinned routes'
-  handlers are `PinnedHandler` and
-  `PinnedUpgradeHandler`, and the dispatched route adds `DispatchHandler`, whose request body is
+  handlers are `PinnedStreamingHandler` and
+  `PinnedStreamingUpgradeHandler`, and the dispatched route adds `DispatchHandler`, whose request body is
   live on the owner lane, and `MailboxHandler`, whose request body the route buffered before the
   offer. The pinned handlers' request-body pulls and their own work are pinned computations on the
   same owner lane: there is no IO handler thread and no body handover queue.
@@ -1708,8 +1727,8 @@ private def finishUpgradePinned {cap : Nat} (pc : LeanIn.Runtime.PinnedConn)
 `finish` returns the next request's already-read bytes when the connection stays in HTTP dispatch,
 and `none` when this connection is finished. The request body's framing is validated before the
 handler runs, so a contradictory request never reaches it. A handler that raises writes no
-response byte and ends the connection, which is the handler-error behavior of `serve`,
-`serveUpgrade`, and `serveDispatched`'s inline selection. -/
+response byte and ends the connection, which is the handler-error behavior of `serveH1CarrierGroupPinnedStreaming`,
+`serveH1CarrierGroupPinnedStreamingUpgrade`, and `serveH1CarrierGroupPinnedDispatch`'s inline selection. -/
 private partial def handleConnectionPinned {Result : Type}
     (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls)
@@ -1765,7 +1784,7 @@ pool down before the failure leaves the route. -/
 private def servePinnedWithControls {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (p : Nat)
     (address : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
-    (readControls : PinnedReadControls)
+    (readControls : ReadControls)
     (body : LeanIn.Runtime.BlockingPool → LeanIn.Runtime.Clock →
       LeanIn.Runtime.PinnedRecvControls → LeanIn.Runtime.PinnedConn →
       LeanIn.Runtime.Pinned Unit) :
@@ -1784,7 +1803,7 @@ private def servePinnedWithControls {cap : Nat} (executor : LeanIn.Runtime.Execu
 
 /-- Run a pinned route on LeanIn's group-carrier entrypoint with the default read controls: the
 route's own live clock, no per-call read deadline and no stop arm. -/
-def servePinned {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (p : Nat)
+def serveGroupCarriersPinned {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (p : Nat)
     (address : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
     (body : LeanIn.Runtime.BlockingPool → LeanIn.Runtime.PinnedConn →
@@ -1792,6 +1811,16 @@ def servePinned {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (p : Nat)
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   servePinnedWithControls executor p address count? forceHandoff announce {}
     (fun pool _clock _controls pc => body pool pc)
+
+/-- Deprecated alias of `serveGroupCarriersPinned`. -/
+@[deprecated "use HttpServerLeanin.serveGroupCarriersPinned" (since := "2026-12-20")]
+def servePinned {cap : Nat} (executor : LeanIn.Runtime.Executor cap) (p : Nat)
+    (address : Std.Net.SocketAddress) (count? : Option Nat) (forceHandoff : Bool)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
+    (body : LeanIn.Runtime.BlockingPool → LeanIn.Runtime.PinnedConn →
+      LeanIn.Runtime.Pinned Unit) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  serveGroupCarriersPinned executor p address count? forceHandoff announce body
 
 /-- Serve ordinary HTTP responses on LeanIn's pinned group-carrier route. The group binds
 `address` on `p` carriers of `executor`, and every accepted connection is a `PinnedConn` body
@@ -1801,19 +1830,19 @@ own value for the handler; the route does not take or pass `ServerContext`, so t
 pool is not exposed while the pinned Context work is blocked. `count?` bounds the group's accepts
 and `forceHandoff` selects its single-acceptor fallback, both LeanIn startup controls; `announce`
 reports the bound address and the listener route that bound it. The handler is a
-`PinnedHandler Context` invoked once per parsed request, whose body pulls are the accepted
+`PinnedStreamingHandler Context` invoked once per parsed request, whose body pulls are the accepted
 connection's owner-lane operations and whose optional response body source the route streams.
 `readControls` supplies the route clock, stop arm and per-read deadline for the route's request
 head and body reads; its default uses the route's own live clock, no per-call deadline and no stop
 arm. -/
-def serve {cap : Nat} {Context : Type}
+def serveH1CarrierGroupPinnedStreaming {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
-    (address : Std.Net.SocketAddress) (handler : PinnedHandler Context)
+    (address : Std.Net.SocketAddress) (handler : PinnedStreamingHandler Context)
     (requestLimits : RequestLimits := {})
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
-    (readControls : PinnedReadControls := {}) :
+    (readControls : ReadControls := {}) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   servePinnedWithControls executor p address count? forceHandoff announce readControls
     (fun pool clock recvControls pc =>
@@ -1821,30 +1850,44 @@ def serve {cap : Nat} {Context : Type}
         (fun head cursor => handler handlerContext { head := head, body := { next := cursor.next } })
         (finishResponsePinned pc pool clock recvControls) requestLimits pc ByteArray.empty)
 
+/-- Deprecated alias of `serveH1CarrierGroupPinnedStreaming`. -/
+@[deprecated "use HttpServerLeanin.serveH1CarrierGroupPinnedStreaming" (since := "2026-12-20")]
+def serve {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress) (handler : PinnedStreamingHandler Context)
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (readControls : ReadControls := {}) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  serveH1CarrierGroupPinnedStreaming executor handlerContext p address handler requestLimits
+    count? forceHandoff announce readControls
+
 /-- Serve upgrade-capable results on LeanIn's pinned group-carrier route. An ordinary response is
-written exactly as `serve` writes it, with the response body source's IO work on the route's
+written exactly as `serveH1CarrierGroupPinnedStreaming` writes it, with the response body source's IO work on the route's
 blocking pool and every framing decision and socket send on the connection's owner lane. A
 handover writes its 101 head and runs its pinned continuation over the same accepted connection,
 which then parses no further HTTP request. A handover the route refuses is delivered to
 `onRefusal` as its typed `HandoverRefusal` before any response byte; only that connection then
 closes without a response, and the route keeps serving. `onRefusal` is required, so a refusal is
-never dropped. This is the only route that executes a handover: `serveDispatched`, `serveShared`,
+never dropped. This is the only route that executes a handover: `serveH1CarrierGroupPinnedDispatch`, `serveH1SinglePinnedBuffered`,
 `StdHandler`, and `Compat` keep their own response policies and no upgrade path. The handler is a
-`PinnedUpgradeHandler Context (UpgradeChannel cap)` invoked once per parsed request. The group
+`PinnedStreamingUpgradeHandler Context (UpgradeChannel cap)` invoked once per parsed request. The group
 binds `address` on `p` carriers of `executor`; `handlerContext` is the caller's own value, never
 `ServerContext`, and `count?`, `forceHandoff` and `announce` are the same LeanIn startup controls
-`serve` exposes. `readControls` supplies the same per-call read controls as `serve`, and the
+`serveH1CarrierGroupPinnedStreaming` exposes. `readControls` supplies the same per-call read controls as `serveH1CarrierGroupPinnedStreaming`, and the
 accepted `UpgradeChannel` carries the route's resolved clock and controls. -/
-def serveUpgrade {cap : Nat} {Context : Type}
+def serveH1CarrierGroupPinnedStreamingUpgrade {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress)
-    (handler : PinnedUpgradeHandler Context (UpgradeChannel cap))
+    (handler : PinnedStreamingUpgradeHandler Context (UpgradeChannel cap))
     (onRefusal : HandoverRefusal → IO Unit)
     (requestLimits : RequestLimits := {})
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
-    (readControls : PinnedReadControls := {}) :
+    (readControls : ReadControls := {}) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   servePinnedWithControls executor p address count? forceHandoff announce readControls
     (fun pool clock recvControls pc =>
@@ -1852,13 +1895,29 @@ def serveUpgrade {cap : Nat} {Context : Type}
         (fun head cursor => handler handlerContext { head := head, body := { next := cursor.next } })
         (finishUpgradePinned pc pool clock recvControls onRefusal) requestLimits pc ByteArray.empty)
 
-/-- The per-connection body of `serveShared`: builds the per-connection runtime state through one
+/-- Deprecated alias of `serveH1CarrierGroupPinnedStreamingUpgrade`. -/
+@[deprecated "use HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade" (since := "2026-12-20")]
+def serveUpgrade {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress)
+    (handler : PinnedStreamingUpgradeHandler Context (UpgradeChannel cap))
+    (onRefusal : HandoverRefusal → IO Unit)
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (readControls : ReadControls := {}) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  serveH1CarrierGroupPinnedStreamingUpgrade executor handlerContext p address handler onRefusal
+    requestLimits count? forceHandoff announce readControls
+
+/-- The per-connection body of `serveH1SinglePinnedBuffered`: builds the per-connection runtime state through one
 raw setup cell, runs the compiled buffered connection loop machine, contains a loop failure by
 reporting it once to `onBodyFailure` through `liftIOCell`, and lets a failure raised by the
 callback itself propagate to the enclosing fail channel. -/
 private async def serveSharedConnectionMachine
     (client : LeanIn.Runtime.Conn) (Context : Type) (context : Context)
-    (handler : SharedHandler Context)
+    (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
     (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do
   let state : ConnectionState :=
@@ -1889,7 +1948,7 @@ serving result. The caller creates and owns the loop and executor with `Runtime.
 and calls this route on that owning thread; the package starts no loop, executor, or carrier, and
 this route binds no listener other than its own.
 
-The handler is a `SharedHandler (ServerContext cap)`: it reads the complete request body before
+The handler is a `BufferedHandler (ServerContext cap)`: it reads the complete request body before
 dispatch and its response body is drained before the head declares its size. The handler enters on
 the caller's worker-0 lane, as do the admitted bodies and their completion. `context.pool` is the
 `TransportLeanin.sharedPooledPool` built over this same loop and executor; from the loop's owner
@@ -1937,11 +1996,11 @@ settles that request's cell error and is contained to the connection; a raw thro
 settlement rethrows unchanged as the route's error. A handler failure still reaches
 `onBodyFailure` and is contained to that connection, and a failure raised by the callback itself
 propagates as the route's error. -/
-def serveShared {cap : Nat} (context : ServerContext cap)
+def serveH1SinglePinnedBuffered {cap : Nat} (context : ServerContext cap)
     (address : Std.Net.SocketAddress) (count? : Option Nat := none)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
-    (handler : SharedHandler (ServerContext cap))
+    (handler : BufferedHandler (ServerContext cap))
     (requestLimits : RequestLimits := {})
     (onBodyFailure : IO.Error → IO Unit) :
     IO (Except IO.Error Unit) := do
@@ -1974,6 +2033,19 @@ def serveShared {cap : Nat} (context : ServerContext cap)
       pure ()
   LeanIn.Runtime.serveSingleOwner context.loop context.executor hooks address count? announce body
 
+/-- Deprecated alias of `serveH1SinglePinnedBuffered`. -/
+@[deprecated "use HttpServerLeanin.serveH1SinglePinnedBuffered" (since := "2026-12-20")]
+def serveShared {cap : Nat} (context : ServerContext cap)
+    (address : Std.Net.SocketAddress) (count? : Option Nat := none)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (handler : BufferedHandler (ServerContext cap))
+    (requestLimits : RequestLimits := {})
+    (onBodyFailure : IO.Error → IO Unit) :
+    IO (Except IO.Error Unit) :=
+  serveH1SinglePinnedBuffered context address count? announce handler requestLimits
+    onBodyFailure
+
 /-- Observe the accepting loop of one accepted connection: read public `Conn.acceptedLoopId?`
 once and hand its result to the caller's observer. A failure of either action travels as the
 connection body's error. -/
@@ -1990,12 +2062,12 @@ Protocol is `h1`, topology is `carrier-group` with `p` workers = `p` carriers = 
 one acceptor runs on each worker/carrier, and the acceptors share one group-bound listener and
 port. Placement is `queued`: each accepted connection's body is queued on the shared work pool,
 with no per-connection pinned delivery route installed. The handler contract is
-`buffered` over `SharedHandler Context`: the complete request body is read before dispatch, and
+`buffered` over `BufferedHandler Context`: the complete request body is read before dispatch, and
 the response body is drained before the head declares its size. `handlerContext` is the caller's
-own value for the handler. The route applies `serveShared`'s buffered request and response
-semantics: refusals are framed as `serveShared` frames them, keep-alive reuses a connection when
+own value for the handler. The route applies `serveH1SinglePinnedBuffered`'s buffered request and response
+semantics: refusals are framed as `serveH1SinglePinnedBuffered` frames them, keep-alive reuses a connection when
 its policy allows, and each exchange produces at most one final response. `requestLimits`,
-`count?`, `forceHandoff` and `announce` carry their `serveShared` and LeanIn group-route meanings.
+`count?`, `forceHandoff` and `announce` carry their `serveH1SinglePinnedBuffered` and LeanIn group-route meanings.
 
 A failure while serving one admitted connection is contained to that connection: the connection
 closes, `onBodyFailure` receives the error once, and the route keeps serving while its result stays
@@ -2004,9 +2076,9 @@ the route's result error; startup, accept and close failures surface in the rout
 When `onAccepted?` is `some observe`, each accepted connection calls public `Conn.acceptedLoopId?`
 once and passes the result to `observe`; `none` performs no observation call. `p = 1` is one
 worker = one carrier = one acceptor, the same route's single-acceptor instance. -/
-def serveSharedGroup {cap : Nat} {Context : Type}
+def serveH1CarrierGroupQueuedBuffered {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
-    (address : Std.Net.SocketAddress) (handler : SharedHandler Context)
+    (address : Std.Net.SocketAddress) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits := {})
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
@@ -2036,16 +2108,31 @@ def serveSharedGroup {cap : Nat} {Context : Type}
           withObservation
   LeanIn.Runtime.serveGroupCarriersShared executor hooks p address count? forceHandoff announce body
 
+/-- Deprecated alias of `serveH1CarrierGroupQueuedBuffered`. -/
+@[deprecated "use HttpServerLeanin.serveH1CarrierGroupQueuedBuffered" (since := "2026-12-20")]
+def serveSharedGroup {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress) (handler : BufferedHandler Context)
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit) := none) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  serveH1CarrierGroupQueuedBuffered executor handlerContext p address handler requestLimits
+    count? forceHandoff announce onBodyFailure onAccepted?
+
 /-! ## The single-acceptor queued buffered route
 
-  `serveSingleQueuedBuffered` serves buffered HTTP/1 with one dedicated acceptor on the
+  `serveH1SingleQueuedBuffered` serves buffered HTTP/1 with one dedicated acceptor on the
   caller-owned loop and `n` queued pool workers on the caller's executor. The acceptor is not one
   of the `n` pool workers: the caller's loop owner drives the accept loop and must remain free to
   service the loop while a pool worker runs a handler. Each accepted connection's body is queued
   on the pool executor's shared inject through `Runtime.spawnShared` and `Conn.serveBody`, which
   publishes the pool executor's shared route on the connection before the body's first step and
   closes the connection on exit. The buffered request and response semantics are
-  `serveShared`'s own `serveSharedConnectionMachine`/`handleConnectionBuffered` machine. -/
+  `serveH1SinglePinnedBuffered`'s own `serveSharedConnectionMachine`/`handleConnectionBuffered` machine. -/
 
 /-- The refusal for a route request with no queued pool worker. -/
 private def singleQueuedZeroWorkersMessage : String :=
@@ -2163,7 +2250,7 @@ private def observeSingleQueuedBody (state : SingleQueuedServingState)
 compiled buffered connection machine, with the pool executor's shared push. -/
 private def serveSingleQueuedConnectionMachine {Context : Type}
     (client : LeanIn.Runtime.Conn) (handlerContext : Context)
-    (handler : SharedHandler Context) (requestLimits : RequestLimits)
+    (handler : BufferedHandler Context) (requestLimits : RequestLimits)
     (onBodyFailure : IO.Error → IO Unit)
     (push : LeanIn.Task.Item → BaseIO Unit)
     (onAccepted? : Option (Option Nat → IO Unit)) :
@@ -2179,7 +2266,7 @@ terminal becomes the task's `.error` value, a typed machine failure stays `.erro
 throw after the terminal rethrows unchanged. -/
 private def serveSingleQueuedConnectionE {Context : Type}
     (client : LeanIn.Runtime.Conn) (handlerContext : Context)
-    (handler : SharedHandler Context) (requestLimits : RequestLimits)
+    (handler : BufferedHandler Context) (requestLimits : RequestLimits)
     (onBodyFailure : IO.Error → IO Unit)
     (push : LeanIn.Task.Item → BaseIO Unit)
     (onAccepted? : Option (Option Nat → IO Unit)) :
@@ -2238,7 +2325,7 @@ private partial def serveSingleQueuedAcceptLoop {cap : Nat} {Context : Type}
     (push : LeanIn.Task.Item → BaseIO Unit)
     (hooks : LeanIn.Runtime.Hooks)
     (state : SingleQueuedServingState)
-    (handlerContext : Context) (handler : SharedHandler Context)
+    (handlerContext : Context) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit))
     (count? : Option Nat) (served : Nat)
@@ -2305,7 +2392,7 @@ private def serveSingleQueuedProgram {cap : Nat} {Context : Type}
     (push : LeanIn.Task.Item → BaseIO Unit)
     (hooks : LeanIn.Runtime.Hooks) (state : SingleQueuedServingState)
     (closeAttempt : IO.Ref Bool) (handlerContext : Context)
-    (handler : SharedHandler Context) (requestLimits : RequestLimits)
+    (handler : BufferedHandler Context) (requestLimits : RequestLimits)
     (count? : Option Nat) (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit)) :
     LeanIn.Task.EAsync IO.Error Unit := do
@@ -2370,7 +2457,7 @@ private def stopSingleQueuedAcceptor (executor : LeanIn.Runtime.Executor 256) :
 
 /-- Serve buffered HTTP/1 through one dedicated acceptor on the caller-owned loop and `n` queued
 pool workers on the caller's executor. Topology is `single`, placement is `queued`, handler
-contract is `buffered` over `SharedHandler Context`, and protocol is `h1`.
+contract is `buffered` over `BufferedHandler Context`, and protocol is `h1`.
 
 The caller creates and owns `loop` and `executor` with `Runtime.withCarrierLoop` and calls this
 route on the loop's owning thread. The route checks the calling thread's loop ownership and the
@@ -2385,7 +2472,7 @@ connection before the body's first step and closes the connection on exit, so th
 machine and the handler run on the `n` pool workers while the caller thread keeps servicing the
 loop and accepts.
 
-Request parsing, refusals, keep-alive reuse and response policy are `serveShared`'s buffered
+Request parsing, refusals, keep-alive reuse and response policy are `serveH1SinglePinnedBuffered`'s buffered
 semantics, with at most one final response per exchange and no handover. `RequestLimits` applies
 to each request, `count?` bounds admissions, and `announce` reports the bound address and route
 once before serving. When `onAccepted?` is `some observe`, each accepted connection calls public
@@ -2410,11 +2497,11 @@ before returning, stops and joins its pool carriers, stops its acceptor executor
 the stopped `Carriers cap` capability with the serving outcome. No `ServerContext` or caller
 client pool is exposed: the handler is the caller's generic `Context` and may run on any of the
 `n` pool workers. -/
-def serveSingleQueuedBuffered {cap : Nat} {Context : Type}
+def serveH1SingleQueuedBuffered {cap : Nat} {Context : Type}
     (loop : LeanIn.Runtime.Io.CarrierLoop)
     (executor : LeanIn.Runtime.Executor cap)
     (handlerContext : Context) (n : Nat)
-    (address : Std.Net.SocketAddress) (handler : SharedHandler Context)
+    (address : Std.Net.SocketAddress) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits := {})
     (count? : Option Nat := none)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
@@ -2520,9 +2607,26 @@ def serveSingleQueuedBuffered {cap : Nat} {Context : Type}
             | .ok (), none => .ok ()
           pure (carriers, finalOutcome)
 
+/-- Deprecated alias of `serveH1SingleQueuedBuffered`. -/
+@[deprecated "use HttpServerLeanin.serveH1SingleQueuedBuffered" (since := "2026-12-20")]
+def serveSingleQueuedBuffered {cap : Nat} {Context : Type}
+    (loop : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
+    (handlerContext : Context) (n : Nat)
+    (address : Std.Net.SocketAddress) (handler : BufferedHandler Context)
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit) := none) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  serveH1SingleQueuedBuffered loop executor handlerContext n address handler
+    requestLimits count? announce onBodyFailure onAccepted?
+
 /-! ## The single-acceptor pinned streaming H1 route
 
-  `serveSinglePinnedStreaming` serves streaming HTTP/1 on the caller's own carrier loop: one
+  `serveH1SinglePinnedStreaming` serves streaming HTTP/1 on the caller's own carrier loop: one
   acceptor drives accepts on the caller loop's worker-0 owner lane, and every accepted connection
   is a `PinnedConn` body whose connection, body, request, handler, framing and send work stay on
   that owner lane, with no queued placement, no carrier group, and no cross-carrier migration.
@@ -2532,7 +2636,7 @@ def serveSingleQueuedBuffered {cap : Nat} {Context : Type}
 `onAccepted?` is `some observe`, read public `PinnedConn.acceptedLoopId?` once on the owner lane
 and pass the result to `observe` before serving; then run the pinned streaming connection machine
 over the live request-body cursor and finish each response through `finishResponsePinned`, with
-the caller's `PinnedHandler` invoked for each request. A connection-scoped failure is contained:
+the caller's `PinnedStreamingHandler` invoked for each request. A connection-scoped failure is contained:
 the exact error is reported once to the required `onBodyFailure` on the owner lane and the body
 returns normally, so the connection closes through `PinnedConn.serve`'s close-on-exit lifetime
 while the route keeps serving. A throw from `observe` or from `onBodyFailure` itself is not
@@ -2541,7 +2645,7 @@ private def serveSinglePinnedStreamingConnection {Context : Type}
     (pool : LeanIn.Runtime.BlockingPool) (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls)
     (requestLimits : RequestLimits)
-    (context : Context) (handler : PinnedHandler Context)
+    (context : Context) (handler : PinnedStreamingHandler Context)
     (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit))
     (pc : LeanIn.Runtime.PinnedConn) : LeanIn.Runtime.Pinned Unit := do
@@ -2559,7 +2663,7 @@ private def serveSinglePinnedStreamingConnection {Context : Type}
 
 /-- Serve streaming HTTP/1 on LeanIn's caller-owned pinned serving route. Protocol is `h1`,
 topology is `single`, placement is `pinned`, and the handler contract is `streaming` over
-`PinnedHandler Context`, with `n = 1`: one acceptor on the caller-owned `CarrierLoop` and worker
+`PinnedStreamingHandler Context`, with `n = 1`: one acceptor on the caller-owned `CarrierLoop` and worker
 `0` on that same loop and thread.
 
 The caller creates and owns `loop`, `executor` and `handlerContext` — with
@@ -2578,14 +2682,14 @@ request head and a `PinnedBodyReader` whose `next` pulls decoded request body pi
 incrementally on the connection's owner lane, not a buffered body read before dispatch. A
 response body source streams through the route's owned width-4 blocking pool: `openReader` and
 each `next` pull run on the pool while the status and framing policy, head and body-piece sends,
-response write ordering and keep-alive decisions stay on the owner lane, as on `serve`'s
-`PinnedHandler` contract. Request limits and refusals follow `serve`: a request over the head-byte
+response write ordering and keep-alive decisions stay on the owner lane, as on `serveH1CarrierGroupPinnedStreaming`'s
+`PinnedStreamingHandler` contract. Request limits and refusals follow `serveH1CarrierGroupPinnedStreaming`: a request over the head-byte
 or field-count cap is refused with `431`, a declared fixed body over the configured body cap is
 refused with `413` before dispatch, malformed or duplicate framing is refused with `400`, and an
 unsupported final transfer coding is refused with `501`. A chunked body that crosses the
 configured body cap or a chunked trailer section that crosses the field-count cap after dispatch
 suppresses the handler's response and closes the connection without a numeric status, as on
-`serve`'s streaming path. Keep-alive reuse and response policy are `serve`'s.
+`serveH1CarrierGroupPinnedStreaming`'s streaming path. Keep-alive reuse and response policy are `serveH1CarrierGroupPinnedStreaming`'s.
 
 `requestLimits` applies the route's request bounds; `count?` bounds accepts on the runtime
 listener; `announce` receives the bound address and listener route once; `readControls` supplies
@@ -2621,19 +2725,19 @@ appending the pool shutdown error; a `.ok ()` result becomes `.error (.failed po
 the response-source blocking pool also failed: {poolError}"))`; and a `.error (.refused ...)`
 result becomes an outer `IO.userError` naming both the refusal and the pool shutdown failure.
 With a successful shutdown the runtime's result returns unchanged. -/
-def serveSinglePinnedStreaming {cap : Nat} {Context : Type}
+def serveH1SinglePinnedStreaming {cap : Nat} {Context : Type}
     (loop : LeanIn.Runtime.Io.CarrierLoop)
     (executor : LeanIn.Runtime.Executor cap)
     (handlerContext : Context)
     (address : Std.Net.SocketAddress)
-    (handler : PinnedHandler Context)
+    (handler : PinnedStreamingHandler Context)
     (requestLimits : RequestLimits := {})
     (count? : Option Nat := none)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
     (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit) := none)
-    (readControls : PinnedReadControls := {}) :
+    (readControls : ReadControls := {}) :
     IO (Except LeanIn.Runtime.PinnedServeFailure Unit) := do
   let hooks ← LeanIn.Runtime.Hooks.new
   let pool ← LeanIn.Runtime.BlockingPool.new streamingPoolWidth
@@ -2665,12 +2769,31 @@ def serveSinglePinnedStreaming {cap : Nat} {Context : Type}
         s!"the pinned serve route was refused ({reprStr refusal}); shutting down the response-source blocking pool also failed: {poolError}")
   | .ok result, none => pure result
 
+/-- Deprecated alias of `serveH1SinglePinnedStreaming`. -/
+@[deprecated "use HttpServerLeanin.serveH1SinglePinnedStreaming" (since := "2026-12-20")]
+def serveSinglePinnedStreaming {cap : Nat} {Context : Type}
+    (loop : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
+    (handlerContext : Context)
+    (address : Std.Net.SocketAddress)
+    (handler : PinnedStreamingHandler Context)
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit) := none)
+    (readControls : ReadControls := {}) :
+    IO (Except LeanIn.Runtime.PinnedServeFailure Unit) :=
+  serveH1SinglePinnedStreaming loop executor handlerContext address handler
+    requestLimits count? announce onBodyFailure onAccepted? readControls
+
 /-! ## The carrier-group pinned buffered route
 
-  `servePinnedBufferedGroup` serves buffered HTTP/1 on LeanIn's pinned group-carrier route: each
+  `serveH1CarrierGroupPinnedBuffered` serves buffered HTTP/1 on LeanIn's pinned group-carrier route: each
   accepted connection is a `PinnedConn` body owned by the accepting carrier's owner lane, with no
   queued placement, no shared inject, no cross-carrier migration, and no route-owned blocking
-  pool. The buffered request and response semantics are `serveShared`'s; the connection loop is a
+  pool. The buffered request and response semantics are `serveH1SinglePinnedBuffered`'s; the connection loop is a
   compiled pinned-body machine and the handler's `EAsync` runs under the connection route's own
   operation context and owner push. -/
 
@@ -2807,7 +2930,7 @@ scheduled wrapped item — is a post-settlement route-fatal failure: it is recor
 never delivered to `onBodyFailure`. -/
 private def startBufferedHandlerPinned {Context : Type}
     (pc : LeanIn.Runtime.PinnedConn)
-    (context : Context) (handler : SharedHandler Context)
+    (context : Context) (handler : BufferedHandler Context)
     (request : Http.Server.Request)
     (cell : LeanIn.Runtime.RawCell (Except IO.Error Http.Server.Response))
     (pending : IO.Ref Bool) (fatal : IO.Ref (Option IO.Error)) :
@@ -2868,7 +2991,7 @@ private async def invokeBufferedHandlerPinned
     (push : LeanIn.Task.Item → BaseIO Unit)
     (Context : Type)
     (context : Context)
-    (handler : SharedHandler Context)
+    (handler : BufferedHandler Context)
     (fatal : IO.Ref (Option IO.Error))
     (request : Http.Server.Request) :
     Except IO.Error Http.Server.Response := do
@@ -2951,7 +3074,7 @@ private async def handleConnectionBufferedPinned
     (push : LeanIn.Task.Item → BaseIO Unit)
     (Context : Type)
     (context : Context)
-    (handler : SharedHandler Context)
+    (handler : BufferedHandler Context)
     (requestLimits : RequestLimits)
     (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls)
@@ -3050,7 +3173,7 @@ propagates out of the connection body as the group route's exact error and is ne
 `onBodyFailure`; a failure raised by `onBodyFailure` itself propagates the same way. Startup,
 accept and close errors surface through the group route. -/
 private def servePinnedBufferedConnection {Context : Type}
-    (context : Context) (handler : SharedHandler Context)
+    (context : Context) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits) (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls)
     (onBodyFailure : IO.Error → IO Unit)
@@ -3077,7 +3200,7 @@ private def servePinnedBufferedConnection {Context : Type}
 /-- Serve buffered HTTP/1 on LeanIn's pinned group-carrier route. Protocol is `h1`, topology is
 `carrier-group` with `p` workers = `p` carriers = `p` acceptors (one acceptor per worker, all
 sharing one group-bound listener and port), placement is `pinned`, and the handler contract is
-`buffered` over `SharedHandler Context`: the complete request body is read before dispatch and
+`buffered` over `BufferedHandler Context`: the complete request body is read before dispatch and
 the response body is drained before the head declares its size. The route runs LeanIn's pinned
 group route `serveGroupCarriers` over `PinnedConn` bodies — not the shared group route — so every
 accepted connection's body, request parsing, buffered request-body read, handler computation,
@@ -3085,12 +3208,12 @@ buffered response preparation/drain, and response write stay on the accepting ca
 lane: no queued placement, no shared inject, no cross-carrier migration, and no route-owned
 blocking pool. The handler's `EAsync` runs on that owner lane under the connection route's own
 operation context and owner push, and each response is written as one owner-lane
-`PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` batch. Unlike `serveShared`, this route has no
+`PinnedConn.sendAsync`/`PinnedConn.sendAllAsync` batch. Unlike `serveH1SinglePinnedBuffered`, this route has no
 raw `Conn` and no direct-view slot table: its connections are `PinnedConn` values and every write
 goes through the pinned asynchronous send verbs. `handlerContext` is the caller's own value for the
 handler, not `ServerContext`.
 
-The buffered request and response semantics are `serveShared`'s: the refusal policy answers 431
+The buffered request and response semantics are `serveH1SinglePinnedBuffered`'s: the refusal policy answers 431
 for a head over its configured head-byte or field-count cap and for a chunked trailer section over
 the field cap, 400 for malformed or duplicate request framing, 413 for a declared fixed body over
 the configured body cap, and 501 for an unsupported final transfer coding; a refused request never
@@ -3115,16 +3238,16 @@ to `observe`; `none` performs no observation call and changes no semantics. `p =
 one carrier = one acceptor, the route's single-acceptor instance. `readControls` supplies the route
 clock, stop arm and per-read deadline for connection reads; its default uses the route's own live
 clock, no per-call deadline and no stop arm. -/
-def servePinnedBufferedGroup {cap : Nat} {Context : Type}
+def serveH1CarrierGroupPinnedBuffered {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
-    (address : Std.Net.SocketAddress) (handler : SharedHandler Context)
+    (address : Std.Net.SocketAddress) (handler : BufferedHandler Context)
     (requestLimits : RequestLimits := {})
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
     (onBodyFailure : IO.Error → IO Unit)
     (onAccepted? : Option (Option Nat → IO Unit) := none)
-    (readControls : PinnedReadControls := {}) :
+    (readControls : ReadControls := {}) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
   let hooks ← LeanIn.Runtime.Hooks.new
   let (clock, controls) := resolveReadControls hooks readControls
@@ -3133,6 +3256,22 @@ def servePinnedBufferedGroup {cap : Nat} {Context : Type}
       servePinnedBufferedConnection handlerContext handler requestLimits clock controls
         onBodyFailure onAccepted? pc
   LeanIn.Runtime.serveGroupCarriers executor hooks p address count? forceHandoff announce body
+
+/-- Deprecated alias of `serveH1CarrierGroupPinnedBuffered`. -/
+@[deprecated "use HttpServerLeanin.serveH1CarrierGroupPinnedBuffered" (since := "2026-12-20")]
+def servePinnedBufferedGroup {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress) (handler : BufferedHandler Context)
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit) := none)
+    (readControls : ReadControls := {}) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  serveH1CarrierGroupPinnedBuffered executor handlerContext p address handler requestLimits
+    count? forceHandoff announce onBodyFailure onAccepted? readControls
 
 
 /-- The admission counter of one dispatched route: the bound and the occupancy of connections
@@ -4261,7 +4400,7 @@ private def serveDispatchedConnectionBody {cap : Nat} {Context : Type}
 /-- Serve ordinary HTTP responses on the pinned group-carrier route through the one dispatch
 interface, returning the route's observational teardown report beside the existing pair.
 `DispatchSelection.inline` runs the handler on the connection's owner lane with the same
-pipeline, refusal, limits, framing, reuse and handler-error behavior `serve` has: a handler that
+pipeline, refusal, limits, framing, reuse and handler-error behavior `serveH1CarrierGroupPinnedStreaming` has: a handler that
 raises writes no response byte, ends the connection, and LeanIn stops accepting.
 
 `DispatchSelection.mailbox` drains the request body on the owner lane into a buffer, then offers
@@ -4305,10 +4444,10 @@ admits every accepted connection. The count is occupancy, so a refused connectio
 and a connection's slot is released when its keep-alive session ends. The trailing `readControls`
 supplies the per-call controls for the route's request-head and request-body reads; its default
 preserves the existing read behavior, and `options.stop?` remains route teardown only, so an idle
-keep-alive read is not interrupted unless the caller supplies `readControls.stop?`. `serve` and
-`serveUpgrade` take no `DispatchOptions`; both accept the same trailing `readControls` parameter
+keep-alive read is not interrupted unless the caller supplies `readControls.stop?`. `serveH1CarrierGroupPinnedStreaming` and
+`serveH1CarrierGroupPinnedStreamingUpgrade` take no `DispatchOptions`; both accept the same trailing `readControls` parameter
 for their request reads. -/
-def serveDispatchedWithReport {cap : Nat} {Context : Type}
+def serveH1CarrierGroupPinnedDispatchWithReport {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress)
     (selection : DispatchSelection Context)
@@ -4317,7 +4456,7 @@ def serveDispatchedWithReport {cap : Nat} {Context : Type}
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
-    (readControls : PinnedReadControls := {}) :
+    (readControls : ReadControls := {}) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit × DispatchReport) := do
   let gate? ← match options.admission? with
     | some bound => some <$> AdmissionGate.new bound
@@ -4438,12 +4577,46 @@ def serveDispatchedWithReport {cap : Nat} {Context : Type}
           refusedConnections := refusedConnections, mailbox? := teardown.mailboxReport? }
       pure (carriers, outcome, report)
 
+/-- Deprecated alias of `serveH1CarrierGroupPinnedDispatchWithReport`. -/
+@[deprecated "use HttpServerLeanin.serveH1CarrierGroupPinnedDispatchWithReport" (since := "2026-12-20")]
+def serveDispatchedWithReport {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress)
+    (selection : DispatchSelection Context)
+    (options : DispatchOptions := {})
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (readControls : ReadControls := {}) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit × DispatchReport) :=
+  serveH1CarrierGroupPinnedDispatchWithReport executor handlerContext p address selection options
+    requestLimits count? forceHandoff announce readControls
+
 /-- Serve ordinary HTTP responses on the pinned group-carrier route through the one dispatch
-interface. Same parameters and pair result as `serveDispatchedWithReport`, which it calls and
+interface. Same parameters and pair result as `serveH1CarrierGroupPinnedDispatchWithReport`, which it calls and
 whose observational report it discards; `options.admission?` bounds connections currently being
 served on both selection branches, the trailing `readControls` is forwarded to
-`serveDispatchedWithReport` for the route's connection reads; `serve` and `serveUpgrade` take no
+`serveH1CarrierGroupPinnedDispatchWithReport` for the route's connection reads; `serveH1CarrierGroupPinnedStreaming` and `serveH1CarrierGroupPinnedStreamingUpgrade` take no
 `DispatchOptions` and accept their own trailing `readControls`. -/
+def serveH1CarrierGroupPinnedDispatch {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress)
+    (selection : DispatchSelection Context)
+    (options : DispatchOptions := {})
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (readControls : ReadControls := {}) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
+  let (carriers, outcome, _report) ←
+    serveH1CarrierGroupPinnedDispatchWithReport executor handlerContext p address selection options
+      requestLimits count? forceHandoff announce readControls
+  pure (carriers, outcome)
+
+/-- Deprecated alias of `serveH1CarrierGroupPinnedDispatch`. -/
+@[deprecated "use HttpServerLeanin.serveH1CarrierGroupPinnedDispatch" (since := "2026-12-20")]
 def serveDispatched {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
     (address : Std.Net.SocketAddress)
@@ -4453,11 +4626,9 @@ def serveDispatched {cap : Nat} {Context : Type}
     (count? : Option Nat := none) (forceHandoff : Bool := false)
     (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
       fun _ _ => pure ())
-    (readControls : PinnedReadControls := {}) :
-    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
-  let (carriers, outcome, _report) ←
-    serveDispatchedWithReport executor handlerContext p address selection options
-      requestLimits count? forceHandoff announce readControls
-  pure (carriers, outcome)
+    (readControls : ReadControls := {}) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  serveH1CarrierGroupPinnedDispatch executor handlerContext p address selection options
+    requestLimits count? forceHandoff announce readControls
 
 end HttpServerLeanin

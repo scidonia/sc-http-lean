@@ -96,3 +96,12 @@ lean_exe «http-server-leanin-mailbox-lanehandoff-contract» where
   root := `MailboxLaneHandoffContract
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The route-matrix API contract: a downstream consumer loads the `HttpServerLeanin` module
+environment and checks the canonical route matrix names, handler/control types, legacy aliases and
+unchanged public names, reporting each assertion and failing when a canonical name is absent or a
+type/telescope relation differs. It is not a default target and links the same native libraries. -/
+lean_exe «http-server-leanin-route-matrix-api-contract» where
+  root := `RouteMatrixApiContract
+  srcDir := "."
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

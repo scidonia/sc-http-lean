@@ -5,13 +5,13 @@
   against `Std.Http.Server`'s request and response metadata runs on this package's caller-owned
   LeanIn loop with only its monad and body types changed: the request body is a live
   `HttpServerLeanin.H1.BodyReader` and the response body a push `ResponseBody`. The route is a
-  conversion at dispatch, not a second protocol driver: `serve` hands each accepted connection to
+  conversion at dispatch, not a second protocol driver: `serveH1SinglePinnedStreaming` hands each accepted connection to
   the package-local streaming driver, whose handler is the `Std`-shaped conversion below, so the
   request head, body framing, keep-alive, and interim-response decisions stay with the
   compatibility policy the rest of this package's LeanIn serving applies.
 
   The writer in this module is the route's own policy. It is deliberately not the core
-  `HttpServerLeanin.serve`/`serveShared` final-response writer: those routes write one final
+  `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming`/`serveH1SinglePinnedBuffered` final-response writer: those routes write one final
   response and refuse a handler-returned informational status, while this compatibility route
   preserves the pinned v0.9.2 `StdHandler` behavior, including a returned 1xx head as the
   handler's answered response and a 205 that still carries its body. A generated `Date` comes
@@ -358,14 +358,16 @@ private def toStream (handler : Handler) (date? : Option (IO Int)) : H1.StreamHa
 
 /-! ## The route -/
 
-/-- Serve a `Std.Http`-shaped handler on the caller-owned loop.
+/-- Serve a `Std.Http`-shaped streaming handler on the caller-owned loop (`h1` / `single` /
+`pinned` / `streaming`).
 
 The caller binds the listener and runs this route with `LeanIn.Runtime.runOn` on the same
 `Runtime.withCarrierLoop` loop and executor its `ServerContext` names; the route accepts until the
 executor is stopping and drains the connections already in flight. Each connection is handed to
 the package-local compatibility driver with the Std conversion above, and the continue decision
 is the handler's `onContinue`, so the driver's own automatic answer is off. -/
-def serve {cap : Nat} (context : ServerContext cap) (listener : LeanIn.Runtime.Listener)
+def serveH1SinglePinnedStreaming {cap : Nat} (context : ServerContext cap)
+    (listener : LeanIn.Runtime.Listener)
     (handler : Handler) (config : Config := {}) : LeanIn.Task.EAsync IO.Error Unit := do
   let hooks ← (monadLift (LeanIn.Runtime.Hooks.new : IO LeanIn.Runtime.Hooks) :
     LeanIn.Task.EAsync IO.Error LeanIn.Runtime.Hooks)
@@ -377,5 +379,11 @@ def serve {cap : Nat} (context : ServerContext cap) (listener : LeanIn.Runtime.L
     H1.serveConn driver (LeanIn.Runtime.Clock.live hooks) conn (toStream handler config.date?)
   LeanIn.Runtime.serveUntilStopped hooks context.executor listener
     (Std.Time.Millisecond.Offset.ofNat 10) body []
+
+/-- Deprecated alias of `HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming`. -/
+@[deprecated "use HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming" (since := "2026-12-20")]
+def serve {cap : Nat} (context : ServerContext cap) (listener : LeanIn.Runtime.Listener)
+    (handler : Handler) (config : Config := {}) : LeanIn.Task.EAsync IO.Error Unit :=
+  serveH1SinglePinnedStreaming context listener handler config
 
 end HttpServerLeanin.StdHandler

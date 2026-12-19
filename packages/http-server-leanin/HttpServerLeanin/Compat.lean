@@ -140,14 +140,15 @@ def ofStockVm {σ : Type} [Std.Http.Server.Handler σ] (state : σ) : H1.StreamH
 
 /-! ## The route -/
 
-/-- Serve a stock handler on the caller-owned loop.
+/-- Serve a stock handler on the caller-owned loop (`h1` / `single` / `pinned` / `buffered`).
 
 The caller binds the listener and runs this route with `LeanIn.Runtime.runOn` on the same
 `Runtime.withCarrierLoop` loop and executor its `ServerContext` names; the route accepts until the
 executor is stopping and drains the connections already in flight. Each connection is handed to
 the package-local H1 streaming driver with the buffered conversion above, and the continue
 decision is the driver's own automatic answer, so the stock handler's hook is not consulted. -/
-def serve {cap : Nat} {σ : Type} [Std.Http.Server.Handler σ] (context : ServerContext cap)
+def serveH1SinglePinnedBuffered {cap : Nat} {σ : Type} [Std.Http.Server.Handler σ]
+    (context : ServerContext cap)
     (listener : LeanIn.Runtime.Listener) (state : σ) (config : Config := {}) :
     LeanIn.Task.EAsync IO.Error Unit := do
   let hooks ← (monadLift (LeanIn.Runtime.Hooks.new : IO LeanIn.Runtime.Hooks) :
@@ -160,5 +161,9 @@ def serve {cap : Nat} {σ : Type} [Std.Http.Server.Handler σ] (context : Server
     H1.serveConn driver (LeanIn.Runtime.Clock.live hooks) conn (ofStockVm state)
   LeanIn.Runtime.serveUntilStopped hooks context.executor listener
     (Std.Time.Millisecond.Offset.ofNat 10) body []
+
+/-- Deprecated alias of `HttpServerLeanin.Compat.serveH1SinglePinnedBuffered`. -/
+@[deprecated "use HttpServerLeanin.Compat.serveH1SinglePinnedBuffered" (since := "2026-12-20")]
+abbrev serve := @serveH1SinglePinnedBuffered
 
 end HttpServerLeanin.Compat
