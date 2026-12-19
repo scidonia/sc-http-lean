@@ -1951,23 +1951,23 @@ run_selection() {
 
 # Two-round alternation on both hyper-multi arms covers every H1/H2 workload,
 # both sweeps, handshake concurrency=4, and headroom pairing for non-backpressure rows.
-run_selection hyper-multi-2round 2 0.05 0.05 300 \
+run_selection hyper-multi-2round 2 0.1 0.3 300 \
   'hyper-h1-multi,hyper-h2-multi' 'bodyless,small,upload,streaming,duplex,subscription,handshake'
 
 # Lean non-std arms: non-backpressure workloads on both H1/H2, sweeps, handshakes.
-run_selection lean-a 1 0.05 0.05 300 \
+run_selection lean-a 1 0.1 0.3 300 \
   'lean-client-n1,lean-client-n2,lean-client-n4' \
   'bodyless,small,upload,streaming,duplex,subscription,handshake'
 run_selection lean-n8 1 0.1 0.3 300 \
   'lean-client-n8' \
   'bodyless,small,upload,streaming,duplex,subscription,handshake'
-run_selection lean-b 1 0.05 0.05 300 \
+run_selection lean-b 1 0.1 0.3 300 \
   'lean-standalone,lean-originpool' \
   'bodyless,small,upload,streaming,duplex,subscription,handshake'
 
 # TransportStd and Node/hyper single-runtime anchors: std H1-only subset plus
 # Node H1/H2, hyper single H1/H2 with protocol applicability.
-run_selection anchors 1 0.05 0.05 300 \
+run_selection anchors 1 0.1 0.3 300 \
   'std-standalone,node-h1,node-h2,hyper-h1-single,hyper-h2-single' \
   'bodyless,small,upload,streaming,duplex,subscription,handshake'
 
@@ -2008,9 +2008,9 @@ pin_server_cpu="${allowed_cpus[0]}"
 pin_client_cpu="${allowed_cpus[1]:-${allowed_cpus[0]}}"
 printf '\nDeclared allowed CPUs %s -> pinning server=%s client=%s\n' \
   "$allowed_list" "$pin_server_cpu" "$pin_client_cpu"
-run_selection pinning-both 1 0.05 0.05 120 \
+run_selection pinning-both 1 0.1 0.3 120 \
   'std-standalone' 'bodyless' "$pin_server_cpu" "$pin_client_cpu"
-run_selection pinning-server-only 1 0.05 0.05 120 \
+run_selection pinning-server-only 1 0.1 0.3 120 \
   'std-standalone' 'bodyless' "$pin_server_cpu" ''
 
 # ---------------------------------------------------------------------------
