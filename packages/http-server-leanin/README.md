@@ -699,8 +699,8 @@ nix develop "path:$PWD" -c bash -c '
 ```
 
 The HTTP/2 contract targets run from the package directory as outer-package executables; the
-gated credit and reset-drain contracts, the HTTP/2 dispatch contract, and the failure, seam,
-shared-serve and caller-owned serve contracts run under an outer `timeout`.
+gated credit and reset-drain contracts, the HTTP/2 dispatch and inline fast-path contracts, and
+the failure, seam, shared-serve and caller-owned serve contracts run under an outer `timeout`.
 
 ```bash
 nix develop "path:$PWD" -c bash -c '
