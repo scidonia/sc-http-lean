@@ -100,10 +100,13 @@ implements those decisions.
  the bench mode/matrix/contract and AGENTS inventory changes; V1 remains owner of final
  post-merge measured rows and new-section assertions.
 - LeanIn v0.26.0 is tagged on `8e75510` (release `df967f3`): includes P259 public
- `Runtime.servePinned` (caller-owned pinned serve entry) and D254 `serveSingleOwner` docs
- clarification plus A255/L256/R248. U26 (#183) pins v0.26.0 and refreshes stale
- current-pin docs (#181); H2C (#179) implements the caller-owned/shared HTTP/2 route on
- `Runtime.servePinned` and depends H2S/U26. V1 joins both items.
+  `Runtime.servePinned` (caller-owned pinned serve entry) and D254 `serveSingleOwner` docs
+  clarification plus A255/L256/R248. U26 (#183) pins v0.26.0 and refreshes stale
+  current-pin docs (#181); its wiki stage also repaired the pre-existing
+  `ClientStreamPolicyContract` LaneHandoff command across the contract header comment
+  (granted) and `bench/contracts/agents-inventory.sh` (granted), preserving contract rows.
+  H2C (#179) implements the caller-owned/shared HTTP/2 route on `Runtime.servePinned` and
+  depends H2S/U26. V1 joins both items.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
  (#150); the final verification item (#151) records the measured rows and updates the
  performance record after all code items land.
@@ -502,6 +505,69 @@ implements those decisions.
             "bench/contracts/serving-matrix-shape.sh",
             "AGENTS.md",
             "docs/PERFORMANCE.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 15,
+      "source": "#proposal",
+      "reason": "U26's wiki/review stage required the coordinated ClientStreamPolicyContract LaneHandoff command repair across the contract header comment and agents-inventory assertions; conductor granted both paths.",
+      "changes": [
+        {
+          "item": "U26",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "bench/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "tests/suite/lakefile.lean",
+            "tests/suite/lake-manifest.json",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "packages/http-server-leanin/README.md",
+            "packages/transport-leanin/README.md",
+            "packages/websocket-leanin/README.md",
+            "AGENTS.md",
+            "THIRD_PARTY.md",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+            "bench/scripts/H1-VERIFICATION.md"
+          ],
+          "to": [
+            "bench/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "tests/suite/lakefile.lean",
+            "tests/suite/lake-manifest.json",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "packages/http-server-leanin/README.md",
+            "packages/transport-leanin/README.md",
+            "packages/websocket-leanin/README.md",
+            "AGENTS.md",
+            "THIRD_PARTY.md",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
+            "bench/scripts/H1-VERIFICATION.md",
+            "packages/transport-leanin/check/ClientStreamPolicyContract.lean",
+            "bench/contracts/agents-inventory.sh"
           ],
           "basis": "boundary"
         }
@@ -1019,7 +1085,9 @@ implements those decisions.
         "packages/transport-leanin/TransportLeanin/Exchange.lean",
         "packages/transport-leanin/TransportLeanin/Pool.lean",
         "packages/websocket-leanin/WebSocketLeanin/Socket.lean",
-        "bench/scripts/H1-VERIFICATION.md"
+        "bench/scripts/H1-VERIFICATION.md",
+        "packages/transport-leanin/check/ClientStreamPolicyContract.lean",
+        "bench/contracts/agents-inventory.sh"
       ],
       "profile": "Standard",
       "workflow": "build-first",
