@@ -142,11 +142,14 @@ implements those decisions.
   carrier-group; **placement** = pinned (connection stays on the accepting worker) |
   queued (accepted connection body goes to the shared work pool; "queued" replaces
   "shared-inject"/"shared queue" as a placement term); **handler contract** = streaming |
-  buffered; **protocol** = h1 | h2; plus worker/accept count n. Existing identifiers
-  (`serveShared`, `serveSharedGroup`, `serveH2Shared`, `SharedHandler`) keep their names
-  where needed but are defined through this model; reader-facing prose and new route/arm
-  names should prefer the queued/buffered terms and must not use bare "shared" for
-  placement.
+  buffered; **protocol** = h1 | h2; plus worker/accept count n. For **carrier-group**
+  shapes, `n` means both workers and acceptors: there is one acceptor on each worker/carrier
+  (`n` workers = `n` accept loops/carriers). For **single** shapes, there is one acceptor
+  and the worker count is stated explicitly, including whether the acceptor is itself one
+  of the pool workers. Existing identifiers (`serveShared`, `serveSharedGroup`,
+  `serveH2Shared`, `SharedHandler`) keep their names where needed but are defined through
+  this model; reader-facing prose and new route/arm names should prefer the queued/buffered
+  terms and must not use bare "shared" for placement.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
   (#150); the final verification item (#151) records the measured rows and updates the
   performance record after all code items land.
