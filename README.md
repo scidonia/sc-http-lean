@@ -30,7 +30,7 @@ import closure contains neither `LeanIn` nor `Std.Async`.
 | root `http` | none | HTTP values, wire codecs, client exchange engine, server H1 codec and handler interface, policy, pure client core, session driver, connection pool, UTC formatting, WebSocket codecs, signing accessors and request signer hook |
 | `packages/transport-std` | `Std.Async` | HTTP/1.1 client adapter over a `Std.Async.TCP.Socket.Client`, with verified HTTPS |
 | `packages/transport-leanin` | LeanIn | HTTP/1.1 client adapter over a `LeanIn.Net.Tcp.PinnedClient`, with verified HTTPS; pinned HTTP/2 session, outbound dispatcher and redirect-following route, and subscription streams over one long-lived connection |
-| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`, carrier-group queued-placement/buffered/h1 `serveSharedGroup` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `SharedHandler Context`, required `onBodyFailure`, optional `onAccepted?`), carrier-group pinned-placement/buffered/h1 `servePinnedBufferedGroup` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `SharedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no route-owned blocking pool), dispatched `serveDispatched`/`serveDispatchedWithReport` with route-owned teardown and report, caller-owned `serveShared` (single/pinned/buffered/h1, 1 acceptor and 1 worker with acceptor on worker 0) taking its address, `count?` bound, and `announce` callback; listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 routes `serveH2`, the carrier-group pinned/streaming `serveH2Inline` (`H2InlineOptions`, fixed inline dispatch, p-carrier accept, optional `onAccepted?`), and the caller-owned `serveH2Shared` (single/pinned/streaming/h2, 1 acceptor on the caller loop and worker 0, not a scaling arm) on the caller's `CarrierLoop` via `Runtime.servePinned` (`H2InlineOptions`, fixed inline dispatch, typed `PinnedServeFailure`) |
+| `packages/http-server-leanin` | LeanIn | HTTP/1.1 routes: pinned group-carrier `serve`/`serveUpgrade`, carrier-group queued-placement/buffered/h1 `serveSharedGroup` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `SharedHandler Context`, required `onBodyFailure`, optional `onAccepted?`), carrier-group pinned-placement/buffered/h1 `servePinnedBufferedGroup` (`p` workers = `p` carriers = `p` acceptors sharing one group-bound listener/port, generic `SharedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no route-owned blocking pool), dispatched `serveDispatched`/`serveDispatchedWithReport` with route-owned teardown and report, caller-owned `serveShared` (single/pinned/buffered/h1, 1 acceptor and 1 worker with acceptor on worker 0) taking its address, `count?` bound, and `announce` callback, caller-owned `serveSingleQueuedBuffered` (single/queued/buffered/h1, 1 dedicated acceptor on the caller-owned loop + `n` queued pool workers, generic `SharedHandler Context`, required `onBodyFailure`, optional `onAccepted?`, no `ServerContext`); listener-bound `Std.Http`-compatible `StdHandler`/`Compat`; h2c HTTP/2 routes `serveH2`, the carrier-group pinned/streaming `serveH2Inline` (`H2InlineOptions`, fixed inline dispatch, p-carrier accept, optional `onAccepted?`), and the caller-owned `serveH2Shared` (single/pinned/streaming/h2, 1 acceptor on the caller loop and worker 0, not a scaling arm) on the caller's `CarrierLoop` via `Runtime.servePinned` (`H2InlineOptions`, fixed inline dispatch, typed `PinnedServeFailure`) |
 | `packages/websocket-std` | `Std.Async` via `transport-std` | RFC 6455 client |
 | `packages/websocket-leanin` | LeanIn via `transport-leanin` | RFC 6455 client |
 
@@ -245,7 +245,7 @@ perform a close handshake.
 
 `packages/http-server-leanin` serves HTTP/1.1 and h2c HTTP/2 over LeanIn's runtime. The protocol
 work stays in the core: `HttpServerLeanin.serve`, `serveUpgrade`, `serveShared`,
-`serveSharedGroup`, `servePinnedBufferedGroup`, `serveDispatched` and
+`serveSharedGroup`, `servePinnedBufferedGroup`, `serveSingleQueuedBuffered`, `serveDispatched` and
 `serveDispatchedWithReport` parse request heads and frame request bodies through the shared
 `Http.H1` and `Http.Wire` code, dispatch a handler, and
 reuse the `Http.Value` and `Http.Server.Response` types and the wire syntax the client uses;
@@ -343,6 +343,44 @@ route's live clock, no per-read deadline and no stop arm. The focused scaling ha
 `h1-pinned-buffered-n` (`bench-serving --mode h1-pinned-buffered --workers n`), and the contract
 `http-server-leanin-h1-pinned-buffered-group-contract` pins 178 PASS assertions across rows R1–R7
 with no measured values asserted.
+
+`serveSingleQueuedBuffered` serves HTTP/1.1 on the single/queued/buffered/h1 route. The caller
+supplies the `CarrierLoop`, an `Executor cap` with at least `n` workers, its own generic handler
+context, `n`, the address, a `SharedHandler Context` handler, optional `RequestLimits`, `count?`,
+`announce` and `onAccepted?`, the required `onBodyFailure : IO.Error → IO Unit` callback, and
+calls the route on the loop's owning thread inside `Runtime.withCarrierLoop`. Topology is `single`
+with one dedicated acceptor on the caller-owned loop, and the count is `n` queued pool workers:
+the acceptor is not one of the `n` pool workers because the caller-owned loop owner must keep
+driving the loop (running handler callbacks on the acceptor thread or parking the loop would stall
+it). Placement is `queued` on the pool executor's shared inject, handler contract is `buffered`
+over the `SharedHandler` alias, and protocol is `h1`. The route binds its listener on the
+caller-owned loop with `Listener.bind`, announces once, runs one accept loop on a route-owned
+single-worker acceptor executor through `Runtime.runOn`, starts `n` pool carriers at worker
+indices `0..n-1` on the caller's executor through `Runtime.startCarriersFrom`, and queues each
+accepted connection with `Runtime.spawnShared executor` and `Conn.serveBody`, which publishes the
+pool executor's shared route on the connection before the body's first step and closes it on
+exit; request and response semantics reuse `serveShared`'s
+`serveSharedConnectionMachine`/`handleConnectionBuffered` machine (refusals `431`
+head/trailer, `400` malformed/duplicate framing, `413` fixed body over cap, `501` unsupported
+final coding, keep-alive reuse, at most one final response, informational `101` refused before
+any response byte as a contained connection error reported once to `onBodyFailure` with zero
+response bytes, no handover). A per-connection failure is contained: the connection closes, the
+exact `IO.Error` is reported once to `onBodyFailure`, and the route keeps serving with result
+`.ok ()`; a failure raised by `onBodyFailure` becomes the route's exact error and stops accepting,
+and startup, accept or close failures surface in the route result. When `onAccepted?` is
+`some observe`, each accepted connection calls public `Conn.acceptedLoopId?` once on its pool
+body worker; `none` performs no observation call and changes no serving semantics. `count?` bounds
+admits, `announce` reports the bound address and listener route once, and `n = 0`, `n` greater
+than the executor's worker count, an absent carrier loop, or a loop owned by another thread are
+rejected with named `IO.userError`s before bind, announce or carrier start. The route stops and
+joins its pool carriers, stops the acceptor executor, drains every admitted body, closes its
+listener once, and returns the stopped `Carriers cap` capability with the serving outcome. No
+`ServerContext` or client pool is exposed: the handler uses the caller's generic context and may
+run on any pool worker, so a blocking handler occupies a pool worker rather than the acceptor
+(`n = 1` serializes handlers; `n >= 2` can proceed on another pool worker). The focused scaling
+harness drives it as `h1-single-queued-n` (`bench-serving --mode h1-single-queued --workers n`),
+and the contract `http-server-leanin-h1-single-queued-contract` pins 215 PASS assertions across
+rows R1–R7 with no measured values asserted.
 
 `serveDispatched` serves HTTP/1.1 through a `DispatchSelection`: `.inline` gives the handler the
 connection's owner lane and `serve`'s pipeline, refusal, limits, framing, reuse and handler-error
@@ -510,9 +548,9 @@ generated when the response carries none. `HttpServerLeanin.Compat` is the buffe
 serves a stock `Std.Http.Server.Handler` after reading the whole request body, generates no `Date`,
 and does not consult the stock `onContinue` or `onFailure` hooks. Both compatibility routes run
 that driver over LeanIn's runtime and transport APIs and import no `LeanIn.Http` module; only the
-seven core HTTP/1.1 routes above use the shared `Http` parser, framing, and encoder, while
+eight core HTTP/1.1 routes above use the shared `Http` parser, framing, and encoder, while
 `serveH2`, `serveH2Inline` and `serveH2Shared` use the pure `Http.H2.Server` core. The
-[package README](packages/http-server-leanin/README.md) documents all eleven routes, their limits and
+[package README](packages/http-server-leanin/README.md) documents all twelve routes, their limits and
 their configuration.
 
 ## Using the library
@@ -559,9 +597,12 @@ the executor, your own handler context, the carrier count and the address (plus 
 call `serveH2` or `serveH2Inline` with the executor, handler context, carrier count, address,
 handler and required `onFailure`, call `serveH2Shared` on the `withCarrierLoop` owning thread with
 your executor, handler context, address, handler, required `onFailure`, optional `H2InlineOptions`,
-`count?` and `announce`, or call `serveShared` on the `withCarrierLoop` owning thread
-with a built
-`ServerContext`, the address, the `count?` bound, and an `announce` callback; the route binds its
+`count?` and `announce`, call `serveSingleQueuedBuffered` on the `withCarrierLoop` owning thread
+with the loop, a pool executor supplying at least `n` workers, your handler context, `n`, the
+address, the handler, the required `onBodyFailure`, and optional
+`RequestLimits`/`count?`/`announce`/`onAccepted?`, or call `serveShared` on the `withCarrierLoop`
+owning thread with a built
+`ServerContext`, the address, the `count?` bound, and an `announce` callback; each route binds its
 own listener. The package READMEs document their configuration
 and event surfaces.
 
@@ -687,23 +728,27 @@ metadata and raw rows are in `docs/PERFORMANCE.md`:
 nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
 ```
 
-The focused scaling driver `bench/scripts/run-shared-scaling.sh` runs only the fixed carrier-group
-arms `h1-shared-1`/`2`/`4`/`8`, `h1-pinned-buffered-1`/`2`/`4`/`8`, and
-`h2-shared-1`/`2`/`4`/`8` (default 5 alternating rounds, 2 s same-process discard warmup plus a
-fixed 10 s measured window in `h2load` duration mode, keyed metadata, raw per-arm/round files,
-and accepted-connection distribution rows, with measured values never asserted):
+The focused scaling driver `bench/scripts/run-shared-scaling.sh` runs the fixed sixteen arms
+`h1-shared-1`/`2`/`4`/`8`, `h1-pinned-buffered-1`/`2`/`4`/`8`,
+`h1-single-queued-1`/`2`/`4`/`8`, and `h2-shared-1`/`2`/`4`/`8` (default 5 alternating rounds
+across the sixteen arms = 80 measured runs, 2 s same-process discard warmup plus a fixed 10 s
+measured window in `h2load` duration mode, keyed metadata, raw per-arm/round files, and
+accepted-connection distribution rows, with measured values never asserted):
 `h1-shared-n` maps to `bench-serving --mode h1-shared-group --workers n` and
 `HttpServerLeanin.serveSharedGroup` (carrier-group/queued/buffered/h1, `n` workers = `n` carriers
 = `n` acceptors), `h1-pinned-buffered-n` maps to `bench-serving --mode h1-pinned-buffered --workers n` and `HttpServerLeanin.servePinnedBufferedGroup`
-(carrier-group/pinned/buffered/h1, `n` workers = `n` carriers = `n` acceptors), and
-`h2-shared-n` maps to `bench-serving --mode h2-shared --workers n` and
-`HttpServerLeanin.serveH2Inline` (carrier-group/pinned/streaming/h2, `n` workers = `n` carriers =
-`n` acceptors). The single shapes `serveShared` (single/pinned/buffered/h1) and `serveH2Shared`
+(carrier-group/pinned/buffered/h1, `n` workers = `n` carriers = `n` acceptors),
+`h1-single-queued-n` maps to `bench-serving --mode h1-single-queued --workers n` and
+`HttpServerLeanin.serveSingleQueuedBuffered` (single/queued/buffered/h1, 1 dedicated acceptor on
+the caller-owned loop + `n` queued pool workers, `acceptors = 1`), and `h2-shared-n` maps to
+`bench-serving --mode h2-shared --workers n` and `HttpServerLeanin.serveH2Inline`
+(carrier-group/pinned/streaming/h2, `n` workers = `n` carriers = `n` acceptors). The historical
+single shapes `serveShared` (single/pinned/buffered/h1) and `serveH2Shared`
 (single/pinned/streaming/h2) are not scaling arms, and the existing `bench-serving --mode h1-shared` drives `serveShared` and is preserved for the historical 20-arm matrix. The recorded
 baseline rows cover the historical eight-arm run; no baseline is recorded for the added
-`h1-pinned-buffered-n` arms yet. The harness construction, axes, recorded fields, dry-run
-overrides, and commands are documented in `docs/PERFORMANCE.md` under **Focused carrier-group
-scaling harness**. Its shape contract is:
+`h1-pinned-buffered-n` and `h1-single-queued-n` arms yet. The harness construction, axes, recorded
+fields, dry-run overrides, and commands are documented in `docs/PERFORMANCE.md` under **Focused
+carrier-group scaling harness**. Its shape contract is:
 
 ```bash
 nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh
@@ -727,9 +772,9 @@ see `LICENSE` and `NOTICE`.
 
 ## Further reading
 
-- [http-server-leanin](packages/http-server-leanin/README.md) — the eleven server routes, request
-  limits, the caller-owned loop for `serveShared` and `serveH2Shared` and the context for
-  `serveShared`/`StdHandler`/`Compat`, and the build and checks
+- [http-server-leanin](packages/http-server-leanin/README.md) — the twelve server routes, request
+  limits, the caller-owned loop for `serveShared`, `serveSingleQueuedBuffered` and `serveH2Shared`
+  and the context for `serveShared`/`StdHandler`/`Compat`, and the build and checks
 - [transport-std](packages/transport-std/README.md)
 - [transport-leanin](packages/transport-leanin/README.md)
 - [websocket-std](packages/websocket-std/README.md)

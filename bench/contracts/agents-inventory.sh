@@ -22,11 +22,12 @@
 # dispatch and outbound mailbox behavior
 # paragraphs, the outbound mailbox contract entry/command, the dispatch
 # mailbox-lanehandoff contract command and description, the focused scaling
-# driver advisory bullet (fixed twelve carrier-group arms, pinned-buffered
-# route/axis/count mapping, defaults, metadata, dry-run overrides, bounded
-# shape-only assertions, and preserved historical matrix), the serving-modes
-# and H2 serving shape updates, the `serveSharedGroup` and
-# `servePinnedBufferedGroup` routes and package check entries, and the inventory's
+# driver advisory bullet (fixed sixteen arms, queued buffered and pinned
+# buffered route/axis/count mappings, defaults, metadata, dry-run overrides,
+# bounded shape-only assertions, and preserved historical matrix), the
+# serving-modes and H2 serving shape updates, the `serveSharedGroup`,
+# `servePinnedBufferedGroup` and `serveSingleQueuedBuffered` routes and package
+# check entries, and the inventory's
 # existing anchors (the Checks heading, the Dependencies heading, and the last
 # pre-existing check command) are intact; and the document carries no process
 # or plan vocabulary, local paths, escape artifacts, or follow-on item names.
@@ -684,14 +685,17 @@ require_scaling_block_fact() {
   fi
 }
 require_scaling_block_fact scaling-bullet '- Focused scaling driver shape: asserts `bench/scripts/run-shared-scaling.sh`'
-require_scaling_block_fact scaling-arms '`h1-shared-1`, `h1-shared-2`, `h1-shared-4`, `h1-shared-8`, `h1-pinned-buffered-1`, `h1-pinned-buffered-2`, `h1-pinned-buffered-4`, `h1-pinned-buffered-8`, `h2-shared-1`, `h2-shared-2`, `h2-shared-4`, `h2-shared-8`'
-require_scaling_block_fact scaling-twelve-arms 'runs only the fixed twelve carrier-group arms'
+require_scaling_block_fact scaling-arms '`h1-shared-1`, `h1-shared-2`, `h1-shared-4`, `h1-shared-8`, `h1-pinned-buffered-1`, `h1-pinned-buffered-2`, `h1-pinned-buffered-4`, `h1-pinned-buffered-8`, `h1-single-queued-1`, `h1-single-queued-2`, `h1-single-queued-4`, `h1-single-queued-8`, `h2-shared-1`, `h2-shared-2`, `h2-shared-4`, `h2-shared-8`'
+require_scaling_block_fact scaling-sixteen-arms 'runs the fixed sixteen arms'
 require_scaling_block_fact scaling-odd-even 'odd rounds declared order, even rounds exact reverse'
 require_scaling_block_fact scaling-h1-map '`bench-serving --mode h1-shared-group --workers n` to `serveSharedGroup` (carrier-group/queued/buffered/h1)'
 require_scaling_block_fact scaling-h1-pinned-buffered-map '`h1-pinned-buffered-n` through `bench-serving --mode h1-pinned-buffered --workers n` to `servePinnedBufferedGroup` (carrier-group/pinned/buffered/h1)'
+require_scaling_block_fact scaling-h1-single-queued-map '`h1-single-queued-n` through `bench-serving --mode h1-single-queued --workers n` to `serveSingleQueuedBuffered` (single/queued/buffered/h1, one dedicated acceptor on the caller-owned loop plus `n` queued pool workers, `acceptors = 1`)'
 require_scaling_block_fact scaling-h2-map '`bench-serving --mode h2-shared --workers n` to `serveH2Inline` (carrier-group/pinned/streaming/h2)'
 require_scaling_block_fact scaling-count 'count convention `n` workers = `n` carriers = `n` acceptors with `workers` and `acceptors` fields'
+require_scaling_block_fact scaling-single-queued-count '`h1-single-queued-n` convention of 1 dedicated acceptor on the caller-owned loop + `n` queued pool workers with `acceptors = 1`'
 require_scaling_block_fact scaling-defaults 'defaults to 5 rounds, 2 s discard warmup and 10 s measured window in h2load duration mode'
+require_scaling_block_fact scaling-defaults-80 '5 rounds across the sixteen arms = 80 measured runs'
 require_scaling_block_fact scaling-metadata 'runtime `nproc`/`nproc --all`/`lscpu`/online CPU mask/affinity/thread env, server/client CPU, load before and after, connection count and accepted-loop distribution rows, raw per-arm/round files and `metadata.txt`'
 require_scaling_block_fact scaling-dryrun 'bounded short-window dry-run with the documented overrides'
 require_scaling_block_fact scaling-shape-only 'while asserting output shape and bindings only and never measured values'
@@ -700,7 +704,8 @@ require_scaling_block_fact scaling-h2shared-not-arm '`serveShared` and `serveH2S
 require_scaling_block_fact scaling-historical-matrix 'historical matrix driver, contract, and recorded rows remain unchanged'
 require_scaling_block_fact serving-modes-h1-shared-group 'also drives the `h1-shared-group` and `h1-shared-group --workers 4` rows and the `h1-pinned-buffered` and `h1-pinned-buffered --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'
 require_scaling_block_fact serving-modes-h1-pinned-buffered 'the `h1-pinned-buffered` and `h1-pinned-buffered --workers 4` rows'
-require_scaling_block_fact h2-shape-token 'with the usage/help line listing the eleven supported mode tokens including `h2-shared`, `h1-shared-group` and `h1-pinned-buffered`'
+require_scaling_block_fact serving-modes-h1-single-queued 'also the `h1-single-queued` and `h1-single-queued --workers 4` rows with sorted `serve-connection` rows and one `serve-connection-total` row for the row'"'"'s mode'
+require_scaling_block_fact h2-shape-token 'with the usage/help line listing the twelve supported mode tokens including `h2-shared`, `h1-shared-group`, `h1-pinned-buffered` and `h1-single-queued`'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS scaling-advisory: focused scaling driver bullet and updated serving/h2 shape facts present\n'
 fi
@@ -739,7 +744,24 @@ require_package_route_fact serve-pinned-buffered-blocking-drain 'blocking respon
 require_package_route_fact serve-pinned-buffered-contract-row '`HttpServerLeanin.servePinnedBufferedGroup` route over check-owned loopback'
 require_package_route_fact serve-pinned-buffered-pass-rows '178 PASS across rows R1–R7'
 require_package_route_fact serve-pinned-buffered-contract-bullet 'The contract `http-server-leanin-h1-pinned-buffered-group-contract` pins its behavior in 178 PASS assertions across rows R1–R7 with no measured values asserted.'
-require_package_route_fact route-count-seven-core 'the package'"'"'s seven core HTTP/1.1 routes'
+require_package_route_fact serve-single-queued-bullet '`serveSingleQueuedBuffered` serves buffered HTTP/1 on the single-topology queued route'
+require_package_route_fact serve-single-queued-axes 'On the five axes it is single/queued/buffered/h1: topology is `single` with one dedicated acceptor on the caller-owned loop, placement is `queued`, handler contract is `buffered` (complete request body before dispatch, response body drained before the head declares its size), protocol is `h1`, and the count is `n` queued pool workers.'
+require_package_route_fact serve-single-queued-acceptor 'The acceptor is dedicated rather than one of the `n` pool workers because the caller-owned loop owner must keep driving the loop; running handler callbacks on the acceptor thread or parking the loop would stall it.'
+require_package_route_fact serve-single-queued-bind 'The route binds its listener on the caller-owned loop with `Listener.bind`, announces once, runs one accept loop on a route-owned single-worker acceptor executor through `Runtime.runOn`, starts `n` pool carriers at worker indices `0..n-1` on the caller'"'"'s executor through `Runtime.startCarriersFrom`'
+require_package_route_fact serve-single-queued-spawn 'queues each accepted connection with `Runtime.spawnShared executor` and `Conn.serveBody`, which publishes the pool executor'"'"'s shared route on the connection before the body'"'"'s first step and closes it on exit'
+require_package_route_fact serve-single-queued-machine 'Request and response semantics reuse `serveShared`'"'"'s `serveSharedConnectionMachine`/ `handleConnectionBuffered` machine'
+require_package_route_fact serve-single-queued-refusals 'machine: refusals (`431` head/trailer, `400` malformed/duplicate framing, `413` fixed body over cap, `501` unsupported final coding) close before the handler runs'
+require_package_route_fact serve-single-queued-101 'informational `101` refused before any response byte as a contained connection error reported once to `onBodyFailure` with the exact user error `the response status 101 is informational; this route writes one final response` and zero response bytes'
+require_package_route_fact serve-single-queued-containment 'A per-connection failure (handler throw, response preparation failure, malformed body, transport failure) is contained to that connection: it closes with zero bytes when before a response, the exact `IO.Error` is reported once to the required `onBodyFailure`, and the route keeps serving with result `.ok ()`; a failure raised by `onBodyFailure` becomes the route'"'"'s exact error and stops accepting'
+require_package_route_fact serve-single-queued-controls 'When `onAccepted?` is `some observe`, each accepted connection calls public `Conn.acceptedLoopId?` once on its pool body worker; `none` performs no observation call and changes no serving semantics. `count?` bounds admits, `announce` reports the bound address and listener route once, and `n = 0`, `n` greater than the executor'"'"'s worker count, an absent carrier loop, or a loop owned by another thread are rejected with named `IO.userError`s before bind, announce or carrier start.'
+require_package_route_fact serve-single-queued-lifecycle 'The route stops and joins its pool carriers, stops the acceptor executor, drains every admitted body, closes its listener once, and returns the stopped `Carriers cap` capability with the serving outcome.'
+require_package_route_fact serve-single-queued-no-server-context 'No `ServerContext` or client pool is exposed: the handler uses the caller'"'"'s generic `Context` and may run on any pool worker, so a blocking handler occupies one pool worker rather than the acceptor (`n = 1` is one dedicated acceptor plus one pool worker; `n >= 2` distributes accepted connection bodies across the pool workers).'
+require_package_route_fact serve-single-queued-post-terminal 'Post-terminal raw throws are not separately claimed beyond the existing machine behavior.'
+require_package_route_fact serve-single-queued-contract-bullet 'The contract `http-server-leanin-h1-single-queued-contract` pins its behavior in 215 PASS assertions across rows R1–R7 with no measured values asserted.'
+require_package_route_fact serve-single-queued-contract-row 'The H1 single-queued contract drives the public `HttpServerLeanin.serveSingleQueuedBuffered` route over check-owned loopback for single/queued/buffered/h1'
+require_package_route_fact serve-single-queued-pass-rows '215 PASS across rows R1–R7'
+require_package_route_fact route-count-eight-core 'the package'"'"'s eight core HTTP/1.1 routes'
+require_package_route_fact route-list-eight-core '(`serve`, `serveUpgrade`, `serveShared`, `serveSharedGroup`, `servePinnedBufferedGroup`, `serveSingleQueuedBuffered`, `serveDispatched` and `serveDispatchedWithReport`)'
 package_check_block="$(awk '
   /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
   inblock && /^[[:space:]]*```[[:space:]]*$/ {
@@ -757,7 +779,9 @@ else
     'lake build http-server-leanin-h1-shared-group-contract &&' \
     'lake exe http-server-leanin-h1-shared-group-contract &&' \
     'lake build http-server-leanin-h1-pinned-buffered-group-contract &&' \
-    'lake exe http-server-leanin-h1-pinned-buffered-group-contract &&'; do
+    'lake exe http-server-leanin-h1-pinned-buffered-group-contract &&' \
+    'lake build http-server-leanin-h1-single-queued-contract &&' \
+    'lake exe http-server-leanin-h1-single-queued-contract &&'; do
     if ! printf '%s\n' "$package_check_block" | grep -qF -- "$line"; then
       printf 'FAIL package-check: missing line %s\n' "$line" >&2
       fail=1
