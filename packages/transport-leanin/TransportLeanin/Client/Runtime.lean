@@ -15,8 +15,10 @@ import Http.Value
 import LeanIn.Runtime.Basic
 import LeanIn.Runtime.Net
 import LeanIn.Sched.Executor
+import LeanIn.Sched.LaneProvenance
 import LeanIn.Task.Basic
 import LeanIn.Task.Error
+import Std.Sync.Mutex
 import TransportLeanin.Exchange
 import TransportLeanin.Error
 import TransportLeanin.Client.Error
@@ -83,6 +85,181 @@ def runPinnedOn {cap : Nat} {α : Type} (e : LeanIn.Runtime.Executor cap) (worke
           | .error error => throw error
     | .refused =>
         throw (IO.userError "the pinned owner lane refused the operation")⟩
+
+/-- Run one owner-affine `Async` computation on `worker`'s pinned lane and return its outcome
+without rethrowing a body failure. The push refusal is reported as an `IO.Error`. -/
+def runPinnedOnResult {cap : Nat} {α : Type} (e : LeanIn.Runtime.Executor cap) (worker : Nat)
+    (action : LeanIn.Task.Async α) : LeanIn.Task.Async (Except IO.Error α) :=
+  ⟨fun k ctx => do
+    let cell ← LeanIn.Task.Join.new (α := Except IO.Error α)
+    let token ← LeanIn.Task.Cancel.new
+    let resolvePush : LeanIn.Task.Item → BaseIO Unit :=
+      match ctx.ownerWake? with
+      | some wake =>
+          fun item => do
+            let _ ← wake item
+            pure ()
+      | none => LeanIn.Runtime.sharedPush e
+    let complete (outcome : Except IO.Error α) : IO Unit := do
+      let _ ← LeanIn.Task.Join.resolveFirst? cell resolvePush outcome
+      pure ()
+    let guardItem (item : LeanIn.Task.Item) : LeanIn.Task.Item :=
+      { item with act := fun firing => do
+          try item.act firing
+          catch error => complete (.error error) }
+    let pushItem (item : LeanIn.Task.Item) : BaseIO Unit := do
+      LeanIn.Sched.Executor.pushPinnedRaw e worker
+        (LeanIn.Task.Item.sendable (guardItem item)).val
+    let pushWake (item : LeanIn.Task.Item) :
+        BaseIO LeanIn.Sched.Executor.PinnedAdmission := do
+      LeanIn.Sched.Executor.tryPushPinnedRaw e worker
+        (LeanIn.Task.Item.sendable (guardItem item)).val
+    let bodyCtx : LeanIn.Task.Ctx :=
+      LeanIn.Task.Ctx.at token
+        (fun _ item => pushItem item)
+        (fun item => pushItem item)
+        (fun _ item => pushWake item)
+        (LeanIn.Sched.Executor.ownerToken e) {} worker
+        (some fun item => pushWake item)
+        (some (LeanIn.Sched.Executor.ownerStop e
+          (LeanIn.Sched.Executor.workerId e worker)))
+        (LeanIn.Runtime.ownerIdentities e)
+    let root : LeanIn.Task.Item :=
+      LeanIn.Task.Item.ofIndexed (some token) (fun _ => do
+        try
+          action.step (fun value _ => complete (.ok value)) bodyCtx
+        catch error => complete (.error error))
+    let admitted ← BaseIO.toIO
+      (LeanIn.Sched.Executor.tryPushPinnedRaw e worker
+        (LeanIn.Task.Item.sendable root).val)
+    match admitted with
+    | .accepted =>
+        LeanIn.Task.Join.onReady cell ctx fun outcome _ => k outcome ctx
+    | .refused =>
+        k (.error (IO.userError "the pinned owner lane refused the operation")) ctx⟩
+
+/-- Whether the calling thread is currently registered as a lane of `e`'s executor. A blocking
+IO bridge must not wait for that same executor's pinned lane while occupying it. -/
+def onOwnExecutorLane {cap : Nat} (e : LeanIn.Runtime.Executor cap) : IO Bool := do
+  match ← LeanIn.Sched.LaneProvenance.currentLane? with
+  | some (instanceId, _) => pure (instanceId == LeanIn.Sched.Executor.ownerInstanceId e)
+  | none => pure false
+
+/-- Run one `Async` action on `worker`'s pinned lane and block the calling unpinned IO thread until
+it settles. The caller must not be on one of `e`'s lanes; that is the documented precondition of
+the bridge. Carriers for `e` must be running. -/
+def runLaneIO {cap : Nat} {α : Type} (e : LeanIn.Runtime.Executor cap) (worker : Nat)
+    (action : LeanIn.Task.Async α) : IO (Except IO.Error α) := do
+  let state ← Std.Mutex.new (none : Option (Except IO.Error α))
+  let cv ← Std.Condvar.new
+  let token ← LeanIn.Task.Cancel.new
+  let publish (outcome : Except IO.Error α) : IO Unit := do
+    state.atomically do
+      let current ← get
+      if current.isNone then
+        set (some outcome)
+    cv.notifyAll
+  let resolvePush : LeanIn.Task.Item → BaseIO Unit := LeanIn.Runtime.sharedPush e
+  let complete (outcome : Except IO.Error α) : IO Unit := publish outcome
+  let guardItem (item : LeanIn.Task.Item) : LeanIn.Task.Item :=
+    { item with act := fun firing => do
+        try item.act firing
+        catch error => complete (.error error) }
+  let pushItem (item : LeanIn.Task.Item) : BaseIO Unit := do
+    LeanIn.Sched.Executor.pushPinnedRaw e worker
+      (LeanIn.Task.Item.sendable (guardItem item)).val
+  let pushWake (item : LeanIn.Task.Item) :
+      BaseIO LeanIn.Sched.Executor.PinnedAdmission := do
+    LeanIn.Sched.Executor.tryPushPinnedRaw e worker
+      (LeanIn.Task.Item.sendable (guardItem item)).val
+  let bodyCtx : LeanIn.Task.Ctx :=
+    LeanIn.Task.Ctx.at token
+      (fun _ item => pushItem item)
+      (fun item => pushItem item)
+      (fun _ item => pushWake item)
+      (LeanIn.Sched.Executor.ownerToken e) {} worker
+      (some fun item => pushWake item)
+      (some (LeanIn.Sched.Executor.ownerStop e
+        (LeanIn.Sched.Executor.workerId e worker)))
+      (LeanIn.Runtime.ownerIdentities e)
+  let root : LeanIn.Task.Item :=
+    LeanIn.Task.Item.ofIndexed (some token) (fun _ => do
+      try
+        action.step (fun value _ => complete (.ok value)) bodyCtx
+      catch error => complete (.error error))
+  match ← LeanIn.Sched.Executor.tryPushPinnedRaw e worker
+      (LeanIn.Task.Item.sendable root).val with
+  | .refused => pure (.error (IO.userError "the pinned owner lane refused the operation"))
+  | .accepted =>
+      state.atomicallyOnce cv (pred := do return (← get).isSome) (k := pure ())
+      match ← state.atomically do pure (← get) with
+      | some outcome => pure outcome
+      | none => pure (.error (IO.userError "the pinned owner lane did not settle"))
+
+/-- Run several `Async` actions on their workers' pinned lanes concurrently and block the
+unpinned caller until all settle. The caller must not be on one of `e`'s lanes. -/
+def runLaneIOMany {cap : Nat} {α : Type} (e : LeanIn.Runtime.Executor cap)
+    (jobs : List (Nat × LeanIn.Task.Async α)) : IO (List (Except IO.Error α)) := do
+  let count := jobs.length
+  if count == 0 then pure [] else do
+  let initial : Array (Option (Except IO.Error α)) :=
+    (List.replicate count none).toArray
+  let state ← Std.Mutex.new initial
+  let cv ← Std.Condvar.new
+  let publish (index : Nat) (outcome : Except IO.Error α) : IO Unit := do
+    state.atomically do
+      let current : Array (Option (Except IO.Error α)) ← get
+      match current[index]? with
+      | some none => set (current.set! index (some outcome))
+      | _ => pure ()
+    cv.notifyAll
+  let mut index : Nat := 0
+  for job in jobs do
+    let worker := job.1
+    let action := job.2
+    let idx := index
+    index := index + 1
+    let token ← LeanIn.Task.Cancel.new
+    let complete (outcome : Except IO.Error α) : IO Unit := publish idx outcome
+    let guardItem (item : LeanIn.Task.Item) : LeanIn.Task.Item :=
+      { item with act := fun firing => do
+          try item.act firing
+          catch error => complete (.error error) }
+    let pushItem (item : LeanIn.Task.Item) : BaseIO Unit := do
+      LeanIn.Sched.Executor.pushPinnedRaw e worker
+        (LeanIn.Task.Item.sendable (guardItem item)).val
+    let pushWake (item : LeanIn.Task.Item) :
+        BaseIO LeanIn.Sched.Executor.PinnedAdmission := do
+      LeanIn.Sched.Executor.tryPushPinnedRaw e worker
+        (LeanIn.Task.Item.sendable (guardItem item)).val
+    let bodyCtx : LeanIn.Task.Ctx :=
+      LeanIn.Task.Ctx.at token
+        (fun _ item => pushItem item)
+        (fun item => pushItem item)
+        (fun _ item => pushWake item)
+        (LeanIn.Sched.Executor.ownerToken e) {} worker
+        (some fun item => pushWake item)
+        (some (LeanIn.Sched.Executor.ownerStop e
+          (LeanIn.Sched.Executor.workerId e worker)))
+        (LeanIn.Runtime.ownerIdentities e)
+    let root : LeanIn.Task.Item :=
+      LeanIn.Task.Item.ofIndexed (some token) (fun _ => do
+        try
+          action.step (fun value _ => complete (.ok value)) bodyCtx
+        catch error => complete (.error error))
+    match ← LeanIn.Sched.Executor.tryPushPinnedRaw e worker
+        (LeanIn.Task.Item.sendable root).val with
+    | .accepted => pure ()
+    | .refused =>
+        complete (.error (IO.userError "the pinned owner lane refused the operation"))
+  state.atomicallyOnce cv
+    (pred := do
+      let current : Array (Option (Except IO.Error α)) ← get
+      return current.all (fun entry => entry.isSome))
+    (k := pure ())
+  let entries : Array (Option (Except IO.Error α)) ← state.atomically do pure (← get)
+  pure (entries.toList.map (fun entry =>
+    entry.getD (.error (IO.userError "missing job outcome"))))
 
 /-- The identity a worker-bound resource records: the runtime executor token, the executor's
 instance id, the normalized worker index and the public session owner token minted from them. -/

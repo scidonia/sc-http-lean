@@ -1,0 +1,225 @@
+/-
+  Shared per-worker connection backends for `Standalone`, `Client` and `OriginPool` entries.
+
+  A backend is either one HTTP/2 connection actor or a bounded per-worker HTTP/1.1 pool, both
+  started on the owning worker's pinned lane through `Runtime.Pinned.start` and retained as a
+  `PinnedEntry`. Construction plans the protocol through `Negotiation.plan` and opens no socket;
+  the actor opens lazily on the first request. All socket and protocol state stays on the owner
+  lane.
+-/
+import Http.Client.Config
+import Http.Session
+import Http.Session.Transport
+import Http.Value
+import Http.Wire.BodyAccumulator
+import Http.Wire.Types
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Net
+import LeanIn.Sched.Executor
+import LeanIn.Task.Basic
+import LeanIn.Task.Error
+import TransportLeanin.Config
+import TransportLeanin.Error
+import TransportLeanin.Exchange
+import TransportLeanin.Negotiation
+import TransportLeanin.Client.Error
+import TransportLeanin.Client.Connection
+import TransportLeanin.Client.Runtime
+import TransportLeanin.Client.H1Pool
+import TransportLeanin.Client.H2Connection
+import TransportLeanin.Client.Stream
+
+namespace TransportLeanin.Client.Internal
+
+open Http
+
+/-- One per-worker connection/pool backing a standalone client, a multi-worker client's worker
+entry or an `OriginPool` entry. -/
+inductive Backend where
+  | h1 (pool : H1Pool) (entry : LeanIn.Runtime.PinnedEntry Unit)
+  | h2 (conn : H2Connection) (entry : LeanIn.Runtime.PinnedEntry Unit)
+
+/-- The origin's URL for planning and connecting. -/
+def originUrl (origin : Http.Client.Origin) : Url :=
+  { scheme := origin.scheme, host := origin.host, port := some origin.port, path := "/" }
+
+/-- Build the adapter exchange configuration for one connection endpoint. -/
+def exchangeConfigFor (endpoint : EndpointConfig) (alpn : Array String) :
+    TransportLeanin.Config :=
+  { limits := endpoint.connection.limits
+    recvChunkSize := endpoint.connection.recvChunkSize
+    connectTimeout := endpoint.connection.connectTimeout
+    clientKind := .pinned
+    resolver := endpoint.connection.resolver
+    caFile := endpoint.connection.tls.verification.caFile
+    tlsClientCertFile := endpoint.connection.tls.clientIdentity.map fun id => id.certFile
+    tlsClientKeyFile := endpoint.connection.tls.clientIdentity.map fun id => id.keyFile
+    tlsAlpn := alpn
+    protocol := endpoint.connection.protocol }
+
+/-- Create a backend for `endpoint` on the owner lane. The protocol is planned first with the
+adapter's capabilities; unsupported preferences and schemes return `protocolRefused` before any
+socket. The owner-lane actor is started with `Runtime.Pinned.start` and retained as a
+`PinnedEntry`. -/
+def Backend.create {cap : Nat} (e : LeanIn.Runtime.Executor cap) (binding : OwnerBinding)
+    (endpoint : EndpointConfig) (controls : IO TransportLeanin.Controls) :
+    LeanIn.Task.Async (Except Error Backend) := do
+  let probeUrl := originUrl endpoint.origin
+  let probe : Request := { method := .get, url := probeUrl }
+  let base := exchangeConfigFor endpoint #[]
+  match TransportLeanin.Negotiation.plan base probe with
+  | .error refusal => pure (.error (.protocolRefused refusal))
+  | .ok plan =>
+      match plan.selected with
+      | .http2 =>
+          let conn ← LeanIn.Task.Async.ofIO
+            (H2Connection.create e binding.worker
+              endpoint.origin.host endpoint.origin.port endpoint.connection.resolver
+              endpoint.connection.connectTimeout endpoint.pendingLimit
+              endpoint.drainDeadlineMs endpoint.maxBodyBytes controls)
+          match ← startEntry e (H2Connection.actorLoop e conn) with
+          | .error err => pure (.error err)
+          | .ok entry => pure (.ok (.h2 conn entry))
+      | .http1 =>
+          let connectConfig := TransportLeanin.Negotiation.configure base plan
+          let pool ← LeanIn.Task.Async.ofIO
+            (H1Pool.create connectConfig probe controls endpoint.maxConnections
+              endpoint.pendingLimit endpoint.drainDeadlineMs
+              (LeanIn.Runtime.sharedPush e) binding)
+          match ← startEntry e (H1Pool.actorLoop pool) with
+          | .error err => pure (.error err)
+          | .ok entry => pure (.ok (.h1 pool entry))
+      | .http3 => pure (.error (.protocolRefused (.reserved .http3)))
+
+private def h1Error (pool : H1Pool) (base : Error) : LeanIn.Task.Async Error := do
+  if ← LeanIn.Task.Async.ofIO (H1Pool.drainExpired pool) then
+    pure .drainDeadline
+  else
+    pure base
+
+/-- Carry one whole request over the backend under `limit`, assembling the response body and
+returning the adapter's typed error. `controls` supplies the caller's hooks and clock; each
+HTTP/1.1 exchange gets its own stop task from the pool lease. -/
+def Backend.runBuffered (binding : OwnerBinding) (backend : Backend)
+    (controls : IO TransportLeanin.Controls) (request : Request) (limit : Nat) :
+    LeanIn.Task.Async (Except Error Response) := do
+  match backend with
+  | .h2 conn _ =>
+      match ← H2Connection.runBuffered conn request limit with
+      | .error err => pure (.error err)
+      | .ok response =>
+          if response.body.size > limit then
+            pure (.error (.transport (.protocolFailed (.wire (.bodyTooLarge limit)))))
+          else
+            pure (.ok response)
+  | .h1 pool _ =>
+      match ← H1Pool.acquire pool with
+      | .error err => pure (.error err)
+      | .ok lease =>
+          let baseControls ← LeanIn.Task.Async.ofIO controls
+          let exControls : TransportLeanin.Controls :=
+            { baseControls with stop := lease.stop }
+          match ← binding.runAsync
+              (TransportLeanin.Connection.start lease.connection request
+                exControls .keepAlive) with
+          | .error terr => do
+              let _ ← H1Pool.release pool lease false
+              let mapped := errorOfTransportError terr
+              pure (.error (← h1Error pool mapped))
+          | .ok (.error cerr) => do
+              let _ ← H1Pool.release pool lease false
+              let mapped := errorOfConnectionError cerr
+              pure (.error (← h1Error pool mapped))
+          | .ok (.ok stream) => do
+              match ← binding.runAsync
+                  (drainStream (fun action => binding.runAsync action) stream
+                    (Http.Wire.BodyAccumulator.bounded limit)) with
+              | .error err => do
+                  let _ ← binding.runAsync (TransportLeanin.Stream.close stream)
+                  let _ ← H1Pool.release pool lease false
+                  pure (.error (← h1Error pool err))
+              | .ok response => do
+                  let reusableRes ← binding.runAsync
+                    (TransportLeanin.Connection.reusable? lease.connection)
+                  let reusable :=
+                    match reusableRes with
+                    | .ok value => value
+                    | .error _ => false
+                  let _ ← H1Pool.release pool lease reusable
+                  pure (.ok response)
+
+/-- Open one raw stream of `kind` over the backend. HTTP/2 serves every kind; HTTP/1.1 serves
+await-only and refuses the other kinds typed before any pool work. -/
+def Backend.openStreamRaw (binding : OwnerBinding) (backend : Backend)
+    (controls : IO TransportLeanin.Controls) (request : Request)
+    (kind : Http.Session.StreamKind) (limit : Nat) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) RawHandleBackend) := do
+  match backend with
+  | .h2 conn _ =>
+      match ← H2Connection.openStream conn request kind limit with
+      | .error err => pure (.error (.stream (.transport err)))
+      | .ok handleId =>
+          pure (.ok (.h2 conn handleId kind limit))
+  | .h1 pool _ =>
+      match kind with
+      | .awaitOnly =>
+          match ← H1Pool.acquire pool with
+          | .error err => pure (.error (.stream (.transport err)))
+          | .ok lease =>
+              let baseControls ← LeanIn.Task.Async.ofIO controls
+              let exControls : TransportLeanin.Controls :=
+                { baseControls with stop := lease.stop }
+              match ← binding.runAsync
+                  (TransportLeanin.Connection.start lease.connection request
+                    exControls .keepAlive) with
+              | .error terr => do
+                  let _ ← H1Pool.release pool lease false
+                  let mapped := errorOfTransportError terr
+                  pure (.error (.stream (.transport (← h1Error pool mapped))))
+              | .ok (.error cerr) => do
+                  let _ ← H1Pool.release pool lease false
+                  let mapped := errorOfConnectionError cerr
+                  pure (.error (.stream (.transport (← h1Error pool mapped))))
+              | .ok (.ok stream) => do
+                  let state ← LeanIn.Task.Async.ofIO (Std.Mutex.new ({
+                    stream? := some stream
+                    lease := lease
+                    head := stream.response
+                    completed := false
+                    released := false
+                    result? := none
+                    failure? := none } : HandleState))
+                  pure (.ok (.h1 pool state limit))
+      | other => pure (.error (.refusal (.unsupportedKind other)))
+
+/-- Open one stream of `kind` and wrap its raw handle in the owner-bound public handle. -/
+def Backend.openStream (binding : OwnerBinding) (backend : Backend)
+    (controls : IO TransportLeanin.Controls) (request : Request)
+    (kind : Http.Session.StreamKind) (limit : Nat) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) StreamHandle) := do
+  match ← Backend.openStreamRaw binding backend controls request kind limit with
+  | .error failure => pure (.error failure)
+  | .ok raw => pure (.ok (mkStreamHandle { binding := binding, backend := .raw raw }))
+
+/-- Close a backend actor: drain admitted work up to the configured deadline, close its
+connections and settle the retained pinned entry. -/
+def Backend.close (binding : OwnerBinding) : Backend →
+    LeanIn.Task.Async (Except Error (Option Error))
+  | .h1 pool entry => do
+      match ← H1Pool.close pool with
+      | .error err => pure (.error err)
+      | .ok closeError? => do
+          let _ ← cancelEntry entry (IO.userError "client closed")
+          let _ ← binding.runAsync (awaitEntry entry)
+          pure (.ok closeError?)
+  | .h2 conn entry => do
+      match ← H2Connection.close conn with
+      | .error err => pure (.error err)
+      | .ok closeError? => do
+          let _ ← cancelEntry entry (IO.userError "client closed")
+          let _ ← binding.runAsync (awaitEntry entry)
+          pure (.ok closeError?)
+
+end TransportLeanin.Client.Internal

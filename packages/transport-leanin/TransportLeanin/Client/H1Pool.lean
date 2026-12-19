@@ -22,7 +22,7 @@ import TransportLeanin.Config
 import TransportLeanin.Error
 import TransportLeanin.Exchange
 import TransportLeanin.Client.Error
-import TransportLeanin.Client.Config
+import TransportLeanin.Client.Connection
 import TransportLeanin.Client.Runtime
 
 namespace TransportLeanin.Client.Internal
@@ -62,6 +62,8 @@ private structure PoolState where
   closeWaiters : Array (Latch (Option Error)) := #[]
   commands : Array (LeanIn.Runtime.Pinned Unit) := #[]
   wake : Option (LeanIn.Task.Join Unit) := none
+  drainExpired : Bool := false
+  drainTimerCancel? : Option LeanIn.Task.Cancel := none
 
 private structure PoolShared where
   state : Std.Mutex PoolState
@@ -72,6 +74,7 @@ private structure PoolShared where
   controls : IO TransportLeanin.Controls
   maxConnections : Nat
   pendingLimit : Nat
+  drainDeadlineMs : Nat
 
 private def runOnOwner {α : Type} (shared : PoolShared)
     (action : LeanIn.Task.Async α) : LeanIn.Task.Async α :=
@@ -137,6 +140,18 @@ private def recordCloseError (shared : PoolShared) (err : Option Error) : IO Uni
     match err, st.closeError? with
     | some value, none => set { st with closeError? := some value }
     | _, _ => pure ()
+
+private def forceCloseCommand (shared : PoolShared) : LeanIn.Runtime.Pinned Unit := do
+  let stops ← pinnedIO (α := Array (LeanIn.Task.Task Unit))
+    (shared.state.atomically do
+      let st ← get
+      if st.closed || !st.closing then
+        pure #[]
+      else
+        set { st with drainExpired := true }
+        pure ((st.slots.filter fun s => s.busy).filterMap fun s => s.stop?))
+  for stop in stops.toList do
+    pinnedIO (LeanIn.Task.Task.cancel stop shared.push ())
 
 private def resolveWaiters (shared : PoolShared) (waiters : Array Waiter) (err : Error) :
     IO Unit := do
@@ -206,6 +221,15 @@ partial def H1Pool.actorLoop (pool : H1Pool) : LeanIn.Runtime.Pinned Unit := do
           H1Pool.actorLoop pool
 
 /-! ## Connection open and close on the owner lane -/
+
+private def cancelDrainTimer (shared : PoolShared) : IO Unit := do
+  let token? ← shared.state.atomically do
+    let st ← get
+    set { st with drainTimerCancel? := none }
+    pure st.drainTimerCancel?
+  match token? with
+  | some token => LeanIn.Task.Cancel.cancel token
+  | none => pure ()
 
 private def closeConnection (shared : PoolShared) (conn : TransportLeanin.Connection) :
     LeanIn.Runtime.Pinned (Option Error) := do
@@ -404,6 +428,7 @@ private def releaseCommand (shared : PoolShared) (slotId : Nat) (keep : Bool)
       let (closing, closed) ← pinnedIO (shared.state.atomically do
         let st ← get
         pure (st.closing, st.closed))
+      if closed then pinnedIO (cancelDrainTimer shared)
       if !closing && !closed then
         serviceWaiters shared
 
@@ -447,6 +472,7 @@ private def closeCommand (shared : PoolShared) (latch : Latch (Option Error)) :
   | .alreadyClosed =>
       pinnedIO (Latch.resolve latch shared.push (.ok none))
   | .finish idle pending waiters =>
+      pinnedIO (cancelDrainTimer shared)
       pinnedIO (resolveWaiters shared pending .closing)
       for slot in idle.toList do
         let err? ← closeConnection shared slot.conn
@@ -457,6 +483,20 @@ private def closeCommand (shared : PoolShared) (latch : Latch (Option Error)) :
       for slot in idle.toList do
         let err? ← closeConnection shared slot.conn
         pinnedIO (recordCloseError shared err?)
+      let ctrl ← pinnedIO shared.controls
+      let timerCancel ← pinnedIO LeanIn.Task.Cancel.new
+      pinnedIO (α := Unit) (shared.state.atomically do
+        modify fun st => { st with drainTimerCancel? := some timerCancel })
+      if shared.drainDeadlineMs == 0 then
+        pinnedIO (do
+          let _ ← enqueue shared (forceCloseCommand shared)
+          pure ())
+      else
+        pinnedIO (ctrl.clock.schedule
+          (Std.Time.Millisecond.Offset.ofNat shared.drainDeadlineMs) timerCancel
+          (do
+            let _ ← enqueue shared (forceCloseCommand shared)
+            pure ()))
 
 /-! ## Public pool operations -/
 
@@ -466,6 +506,7 @@ def H1Pool.create (connectConfig : TransportLeanin.Config)
     (originRequest : Http.Request)
     (controls : IO TransportLeanin.Controls)
     (maxConnections pendingLimit : Nat)
+    (drainDeadlineMs : Nat)
     (push : LeanIn.Task.Item → BaseIO Unit)
     (binding : OwnerBinding) :
     IO H1Pool := do
@@ -481,7 +522,9 @@ def H1Pool.create (connectConfig : TransportLeanin.Config)
     closeError? := none
     closeWaiters := #[]
     commands := #[]
-    wake := none }
+    wake := none
+    drainExpired := false
+    drainTimerCancel? := none }
   pure (H1Pool.ofImpl { shared := {
     state := state
     push := push
@@ -490,7 +533,8 @@ def H1Pool.create (connectConfig : TransportLeanin.Config)
     originRequest := originRequest
     controls := controls
     maxConnections := bound
-    pendingLimit := pendingLimit } })
+    pendingLimit := pendingLimit
+    drainDeadlineMs := drainDeadlineMs } })
 
 /-- Acquire one connection lease for the calling task, queued FIFO when the pool is at its
 connection bound and the bounded pending queue has room. Queue overflow returns typed `busy`
@@ -533,7 +577,8 @@ def H1Pool.release (pool : H1Pool) (lease : Lease) (keep : Bool) :
     latch.await
 
 /-- Close the pool: refuse and resolve queued waiters with `closing`, close idle connections,
-drain active leases, and close their connections as they release. Idempotent. -/
+drain active leases up to the configured drain deadline (cancelling active exchange stops at
+expiry), and close their connections as they release. Idempotent. -/
 def H1Pool.close (pool : H1Pool) :
     LeanIn.Task.Async (Except Error (Option Error)) := do
   let shared := pool.shared
@@ -543,5 +588,9 @@ def H1Pool.close (pool : H1Pool) :
     pure (.ok none)
   else
     latch.await
+
+/-- Whether the pool's drain deadline expired and cancelled active exchanges. -/
+def H1Pool.drainExpired (pool : H1Pool) : IO Bool :=
+  pool.shared.state.atomically do pure (← get).drainExpired
 
 end TransportLeanin.Client.Internal

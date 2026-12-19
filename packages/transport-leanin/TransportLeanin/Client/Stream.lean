@@ -1,0 +1,637 @@
+/-
+  Owner-bound live stream handles shared by `Standalone` and the multi-worker `Client`.
+
+  Every public operation observes `Async.currentOwnerLane?` through
+  `Internal.checkStreamOwner` before touching the adapter: an absent lane refuses
+  `.refusal .unboundContext`, another worker or executor refuses `.refusal .wrongWorker`,
+  and only the opening owner lane reaches the pool lease, HTTP/2 connection actor or policy
+  driver. Handles never migrate.
+
+  A handle either wraps a raw HTTP/1.1 lease or HTTP/2 stream, or a policy driver that applies
+  the shared profile/signer per attempt and hop, retry policy (idempotence and signer
+  `allowRetry`), redirect policy, `followRedirects` and body bound over replacement raw
+  handles. All driver state stays on the owner lane.
+-/
+import Http.Session
+import Http.Session.Transport
+import Http.Value
+import Http.Wire.BodyAccumulator
+import Http.Wire.Types
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Net
+import LeanIn.Sched.Executor
+import LeanIn.Task.Basic
+import LeanIn.Task.Error
+import Std.Sync.Mutex
+import TransportLeanin.Config
+import TransportLeanin.Error
+import TransportLeanin.Exchange
+import TransportLeanin.Client.Error
+import TransportLeanin.Client.Runtime
+import TransportLeanin.Client.H1Pool
+import TransportLeanin.Client.H2Connection
+import TransportLeanin.Client.Policy
+
+namespace TransportLeanin.Client
+
+open Http
+
+namespace Internal
+
+/-- Drain one HTTP/1.1 stream into a bounded accumulator on the owner lane. -/
+partial def drainStream
+    (run : {β : Type} → LeanIn.Task.Async β → LeanIn.Task.Async β)
+    (stream : TransportLeanin.Stream)
+    (acc : Http.Wire.BodyAccumulator) :
+    LeanIn.Task.Async (Except Error Response) := do
+  match ← run (TransportLeanin.Stream.read? stream) with
+  | .error err => pure (.error (errorOfTransportError err))
+  | .ok none =>
+      pure (.ok {
+        version := stream.response.version
+        status := stream.response.status
+        headers := stream.response.headers
+        body := acc.body })
+  | .ok (some (.data bytes)) =>
+      match acc.add bytes with
+      | .error wireError =>
+          pure (.error (.transport (.protocolFailed (.wire wireError))))
+      | .ok next => drainStream run stream next
+  | .ok (some (.trailers _)) => drainStream run stream acc
+
+/-- The live HTTP/1.1 handle state guarded by one mutex. -/
+structure HandleState where
+  stream? : Option TransportLeanin.Stream
+  lease : Lease
+  head : StreamResponse
+  completed : Bool := false
+  released : Bool := false
+  result? : Option Response := none
+  failure? : Option Error := none
+
+/-- The raw backend handle for one concrete attempt. -/
+inductive RawHandleBackend where
+  | h1 (pool : H1Pool) (state : Std.Mutex HandleState) (limit : Nat)
+  | h2 (conn : H2Connection) (handleId : Nat)
+      (kind : Http.Session.StreamKind) (limit : Nat)
+
+/-- The mutable policy state shared by one owner-bound policy stream handle. -/
+structure PolicyStreamState where
+  raw : RawHandleBackend
+  request : Request
+  base : Request
+  hops : Nat
+  remaining : Nat
+  attempt : Nat := 1
+  bodyStarted : IO.Ref Bool
+  signal : Option (Http.Session.StreamFailure Error) := none
+  deliveryStarted : Bool := false
+  deliveredBytes : Nat := 0
+  terminalRefusal : Option Http.Session.StreamRefusal := none
+
+/-- The policy driver attached to a live stream handle: shared settings, the opener for a
+replacement raw attempt, per-call options and mutable run state. -/
+structure PolicyHandleBackend where
+  settings : PolicySettings
+  kind : Http.Session.StreamKind
+  options : Http.Session.StreamOptions
+  baseLimit : Nat
+  openRaw : Request → Http.Session.StreamKind → Nat →
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) RawHandleBackend)
+  state : Std.Mutex PolicyStreamState
+
+/-- Which backend owns a live handle: a raw attempt or a policy driver over raw attempts. -/
+inductive HandleBackend where
+  | raw (backend : RawHandleBackend)
+  | policy (backend : PolicyHandleBackend)
+
+structure HandleImpl where
+  binding : OwnerBinding
+  backend : HandleBackend
+
+private structure HandleSpec where
+  ty : Type
+  ofImpl : HandleImpl → ty
+  toImpl : ty → HandleImpl
+
+private def handleSpecImpl : HandleSpec where
+  ty := HandleImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque handleSpec : HandleSpec := handleSpecImpl
+
+end Internal
+
+/-- An owner-bound live stream handle. -/
+def StreamHandle : Type := Internal.handleSpec.ty
+
+namespace Internal
+
+/-- Construct the owner-bound handle representation shared by `Standalone` and `Client`. -/
+def mkStreamHandle (impl : HandleImpl) : StreamHandle := handleSpec.ofImpl impl
+
+/-- Project the handle representation for the operations in this module. -/
+def handleImpl (handle : StreamHandle) : HandleImpl := handleSpec.toImpl handle
+
+private def streamSignerFailure {Error : Type} (error : Http.Client.SignerFailure) :
+    Http.Session.StreamPolicyFailure Error :=
+  .stream (.adapterFailure (error.describe))
+
+private def checkBodyBound? (limit : Nat) (size : Nat) :
+    Option Http.Session.StreamRefusal :=
+  if size > limit then some (.bodyTooLarge limit) else none
+
+private def observeBodySource (source : BodySource) (started : IO.Ref Bool) : BodySource :=
+  { source with
+    openReader := do
+      let reader ← source.openReader
+      pure { next := do
+        let observation ← reader.next
+        match observation with
+        | .piece bytes =>
+            if !bytes.isEmpty then
+              started.set true
+            pure (.piece bytes)
+        | .end => pure .end
+        | .error detail => pure (.error detail) } }
+
+private def observeRequestBody (request : Request) (started : IO.Ref Bool) : Request :=
+  match request.bodySource with
+  | some source => { request with bodySource := some (observeBodySource source started) }
+  | none => request
+
+/-! ## Raw backend operations -/
+
+private def rawStreamId? (binding : OwnerBinding) (backend : RawHandleBackend) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) (Option UInt32)) := do
+  let _ := binding
+  match backend with
+  | .h1 _ _ _ => pure (.ok none)
+  | .h2 conn handleId _ _ =>
+      match ← H2Connection.streamId? conn handleId with
+      | .ok id? => pure (.ok id?)
+      | .error err => pure (.error (.stream (.transport err)))
+
+private def rawNext? (binding : OwnerBinding) (backend : RawHandleBackend) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error)
+        (Option Http.Session.StreamEvent)) := do
+  let _ := binding
+  match backend with
+  | .h1 _ _ _ => pure (.ok none)
+  | .h2 conn handleId kind _ =>
+      match kind with
+      | .awaitOnly => pure (.ok none)
+      | .duplex =>
+          match ← H2Connection.nextPiece conn handleId with
+          | .ok none => pure (.ok none)
+          | .ok (some bytes) => pure (.ok (some (.piece (.data bytes))))
+          | .error err => pure (.error (.stream (.transport err)))
+      | .subscription =>
+          match ← H2Connection.nextPiece conn handleId with
+          | .ok none => pure (.ok none)
+          | .ok (some bytes) => pure (.ok (some (.message bytes)))
+          | .error err => pure (.error (.stream (.transport err)))
+
+private def rawAwait (binding : OwnerBinding) (backend : RawHandleBackend) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Response) := do
+  match backend with
+  | .h2 conn handleId _ limit =>
+      match ← H2Connection.awaitResponse conn handleId with
+      | .error err => pure (.error (.stream (.transport err)))
+      | .ok result =>
+          match result with
+          | .response response =>
+              if response.body.size > limit then
+                pure (.error (.refusal (.bodyTooLarge limit)))
+              else
+                pure (.ok response)
+          | .cancelled => pure (.error (.stream .cancelled))
+          | .deadline => pure (.error (.stream .deadline))
+          | .failure err => pure (.error (.stream (.transport err)))
+  | .h1 pool state limit =>
+      let st ← LeanIn.Task.Async.ofIO (state.atomically do pure (← get))
+      match st.result? with
+      | some response => pure (.ok response)
+      | none =>
+          match st.failure? with
+          | some err => pure (.error (.stream (.transport err)))
+          | none =>
+              match st.stream? with
+              | none =>
+                  if st.completed then
+                    pure (.ok { version := st.head.version, status := st.head.status,
+                                headers := st.head.headers, body := ByteArray.empty })
+                  else
+                    pure (.error (.stream (.transport .closed)))
+              | some stream =>
+                  match ← drainStream binding.runAsync stream
+                      (Http.Wire.BodyAccumulator.bounded limit) with
+                  | .error err => do
+                      let _ ← binding.runAsync (TransportLeanin.Stream.close stream)
+                      let _ ← H1Pool.release pool st.lease false
+                      let mapped ← LeanIn.Task.Async.ofIO do
+                        if ← H1Pool.drainExpired pool then pure Error.drainDeadline else pure err
+                      let _ ← LeanIn.Task.Async.ofIO (state.atomically do
+                        let cur ← get
+                        set { cur with completed := true, released := true,
+                                       stream? := none, failure? := some mapped })
+                      pure (.error (.stream (.transport mapped)))
+                  | .ok response => do
+                      let reusableRes ← binding.runAsync
+                        (TransportLeanin.Connection.reusable? st.lease.connection)
+                      let reusable :=
+                        match reusableRes with
+                        | .ok value => value
+                        | .error _ => false
+                      let _ ← H1Pool.release pool st.lease reusable
+                      let _ ← LeanIn.Task.Async.ofIO (state.atomically do
+                        let cur ← get
+                        set { cur with completed := true, released := true,
+                                       stream? := none, result? := some response })
+                      pure (.ok response)
+
+private def rawComplete (binding : OwnerBinding) (backend : RawHandleBackend) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit) := do
+  let _ := binding
+  match backend with
+  | .h1 _ _ _ => pure (.ok ())
+  | .h2 conn handleId kind _ =>
+      match kind with
+      | .subscription =>
+          match ← H2Connection.completeStream conn handleId with
+          | .ok () => pure (.ok ())
+          | .error err => pure (.error (.stream (.transport err)))
+      | _ => pure (.ok ())
+
+private def rawCancel (binding : OwnerBinding) (backend : RawHandleBackend) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit) := do
+  match backend with
+  | .h2 conn handleId _ _ =>
+      match ← H2Connection.cancelStream conn handleId with
+      | .ok () => pure (.ok ())
+      | .error err => pure (.error (.stream (.transport err)))
+  | .h1 pool state _ => do
+      let st ← LeanIn.Task.Async.ofIO (state.atomically do pure (← get))
+      match st.stream? with
+      | some stream => do
+          let _ ← binding.runAsync (TransportLeanin.Stream.close stream)
+          let _ ← H1Pool.release pool st.lease false
+          let _ ← LeanIn.Task.Async.ofIO (state.atomically do
+            let cur ← get
+            set { cur with completed := true, released := true, stream? := none })
+          pure (.ok ())
+      | none => pure (.ok ())
+
+private def rawDeadline (binding : OwnerBinding) (backend : RawHandleBackend) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit) := do
+  match backend with
+  | .h2 conn handleId _ _ =>
+      match ← H2Connection.deadlineStream conn handleId with
+      | .ok () => pure (.ok ())
+      | .error err => pure (.error (.stream (.transport err)))
+  | .h1 pool state _ => do
+      let st ← LeanIn.Task.Async.ofIO (state.atomically do pure (← get))
+      match st.stream? with
+      | some stream => do
+          let _ ← binding.runAsync (TransportLeanin.Stream.close stream)
+          let _ ← H1Pool.release pool st.lease false
+          let _ ← LeanIn.Task.Async.ofIO (state.atomically do
+            let cur ← get
+            set { cur with completed := true, released := true, stream? := none })
+          pure (.ok ())
+      | none => pure (.ok ())
+
+/-! ## Policy stream operations -/
+
+private def finishPolicyBounded (pb : PolicyHandleBackend) (response : Response) :
+    Except (Http.Session.StreamPolicyFailure Error) Response :=
+  let limit := pb.options.maxBodyBytes.getD pb.baseLimit
+  match checkBodyBound? limit response.body.size with
+  | some refusal => .error (.refusal refusal)
+  | none => .ok response
+
+private partial def policyAwait (binding : OwnerBinding) (pb : PolicyHandleBackend) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Response) := do
+  let pre ← LeanIn.Task.Async.ofIO (pb.state.atomically do
+    let st ← get
+    pure (st.terminalRefusal, st.raw, st.request, st.base, st.hops,
+      st.remaining, st.attempt, st.bodyStarted, st.deliveryStarted))
+  match pre with
+  | (some refusal, _, _, _, _, _, _, _, _) => pure (.error (.refusal refusal))
+  | (none, raw, request, base, hops, remaining, attempt, bodyStarted, deliveryStarted) => do
+      let outcome ← rawAwait binding raw
+      let sourceStarted ← LeanIn.Task.Async.ofIO bodyStarted.get
+      let started := deliveryStarted || sourceStarted
+      let idempotent := Http.Policy.Retry.isIdempotent request.method
+      let replay? : Option Nat ←
+        if !signerAllowsReplay pb.settings then
+          pure none
+        else
+          match outcome with
+          | .ok response =>
+              if started then pure none
+              else
+                let failed : Http.Policy.Retry.Attempt Nat :=
+                  { attempt := attempt, code := some response.status.code }
+                pure (replayDelay? pb.settings idempotent failed)
+          | .error (.stream (.transport error)) =>
+              if started then pure none
+              else
+                match classifyError error with
+                | .permanent => pure none
+                | .retryable =>
+                    let failed : Http.Policy.Retry.Attempt Nat :=
+                      { attempt := attempt, transportFailure := true }
+                    pure (replayDelay? pb.settings idempotent failed)
+                | .unprocessed =>
+                    let failed : Http.Policy.Retry.Attempt Nat :=
+                      { attempt := attempt, transportFailure := true }
+                    pure (replayDelay? pb.settings idempotent failed)
+          | _ => pure none
+      match replay? with
+      | some _ => do
+          let sig? ← LeanIn.Task.Async.ofIO (pb.state.atomically do pure (← get).signal)
+          match sig? with
+          | some failure => pure (.error (.stream failure))
+          | none => do
+              match ← signAttempt pb.settings hops (attempt + 1) base with
+              | .error signerFailure => pure (.error (streamSignerFailure signerFailure))
+              | .ok nextSigned => do
+                  let limit := pb.options.maxBodyBytes.getD pb.baseLimit
+                  let submitRequest := observeRequestBody nextSigned bodyStarted
+                  match ← pb.openRaw submitRequest pb.kind limit with
+                  | .error failure =>
+                      let sig2? ← LeanIn.Task.Async.ofIO (pb.state.atomically do pure (← get).signal)
+                      match sig2? with
+                      | some signal => pure (.error (.stream signal))
+                      | none => pure (.error failure)
+                  | .ok nextRaw =>
+                      let installed ← LeanIn.Task.Async.ofIO (pb.state.atomically do
+                        let st ← get
+                        match st.signal with
+                        | some failure => pure (some failure)
+                        | none =>
+                            set { st with raw := nextRaw, request := nextSigned, attempt := attempt + 1 }
+                            pure none)
+                      match installed with
+                      | some failure => do
+                          let _ ← rawCancel binding nextRaw
+                          pure (.error (.stream failure))
+                      | none => policyAwait binding pb
+      | none =>
+          match outcome with
+          | .error failure => pure (.error failure)
+          | .ok response => do
+              if !pb.options.followRedirects then
+                pure (finishPolicyBounded pb response)
+              else
+                match resolveRedirectStep pb.settings base response hops with
+                | .notFollowable => pure (finishPolicyBounded pb response)
+                | .noLocation => pure (finishPolicyBounded pb response)
+                | .unsupported reference =>
+                    pure (.error (.refusal (.unsupportedLocation reference)))
+                | .decided _ destination decision =>
+                    match decision with
+                    | .notFollowed _ => pure (finishPolicyBounded pb response)
+                    | .follow next =>
+                        let retainsStartedSource :=
+                          next.request.bodySource.isSome && sourceStarted
+                        let continuesDelivered := deliveryStarted
+                        if retainsStartedSource || continuesDelivered then
+                          pure (finishPolicyBounded pb response)
+                        else
+                          match remaining with
+                          | 0 => pure (finishPolicyBounded pb response)
+                          | remaining + 1 => do
+                              match ← signAttempt pb.settings next.followed 1 next.request with
+                              | .error signerFailure =>
+                                  pure (.error (streamSignerFailure signerFailure))
+                              | .ok nextSigned => do
+                                  let _ ← rawCancel binding raw
+                                  let newBodyStarted ← LeanIn.Task.Async.ofIO (IO.mkRef false)
+                                  let limit := pb.options.maxBodyBytes.getD pb.baseLimit
+                                  let submitRequest := observeRequestBody nextSigned newBodyStarted
+                                  match ← pb.openRaw submitRequest pb.kind limit with
+                                  | .error failure => pure (.error failure)
+                                  | .ok nextRaw =>
+                                      LeanIn.Task.Async.ofIO (pb.state.atomically do
+                                        let st ← get
+                                        set { st with raw := nextRaw, request := nextSigned, base := next.request, hops := next.followed, remaining := remaining, attempt := 1, bodyStarted := newBodyStarted, deliveryStarted := false, deliveredBytes := 0, terminalRefusal := none })
+                                      policyAwait binding pb
+
+private def policyNext? (binding : OwnerBinding) (pb : PolicyHandleBackend) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error)
+        (Option Http.Session.StreamEvent)) := do
+  let _ := binding
+  if pb.kind == .awaitOnly then
+    pure (.ok none)
+  else do
+    let pre ← LeanIn.Task.Async.ofIO (pb.state.atomically do
+      let st ← get
+      pure (st.terminalRefusal, st.raw))
+    match pre with
+    | (some refusal, _) => pure (.error (.refusal refusal))
+    | (none, raw) =>
+        match ← rawNext? binding raw with
+        | .error failure => pure (.error failure)
+        | .ok none => pure (.ok none)
+        | .ok (some event) => do
+            let bytes :=
+              match event with
+              | .piece (.data data) => data.size
+              | .piece (.trailers _) => 0
+              | .message payload => payload.size
+            let limit := pb.options.maxBodyBytes.getD pb.baseLimit
+            let updated ← LeanIn.Task.Async.ofIO
+              (α := Except Http.Session.StreamRefusal Http.Session.StreamEvent)
+              (pb.state.atomically do
+                let st ← get
+                let total := st.deliveredBytes + bytes
+                match checkBodyBound? limit total with
+                | some refusal =>
+                    set { st with terminalRefusal := some refusal }
+                    pure (.error refusal)
+                | none =>
+                    set { st with deliveredBytes := total, deliveryStarted := true }
+                    pure (.ok event))
+            match updated with
+            | .error refusal => do
+                let _ ← rawCancel binding raw
+                pure (.error (.refusal refusal))
+            | .ok event => pure (.ok (some event))
+
+private def policyCompleteRaw (binding : OwnerBinding) (pb : PolicyHandleBackend) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit) := do
+  match pb.kind with
+  | .subscription =>
+      let raw ← LeanIn.Task.Async.ofIO (pb.state.atomically do pure (← get).raw)
+      rawComplete binding raw
+  | _ => pure (.ok ())
+
+private def policySignal (binding : OwnerBinding) (pb : PolicyHandleBackend)
+    (signal : Http.Session.StreamFailure Error)
+    (forward : OwnerBinding → RawHandleBackend →
+      LeanIn.Task.Async (Except (Http.Session.StreamPolicyFailure Error) Unit)) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit) := do
+  let raw ← LeanIn.Task.Async.ofIO (pb.state.atomically do
+    let st ← get
+    set { st with signal := some signal }
+    pure st.raw)
+  forward binding raw
+
+private def policyCancel (binding : OwnerBinding) (pb : PolicyHandleBackend) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit) :=
+  policySignal binding pb .cancelled rawCancel
+
+private def policyDeadline (binding : OwnerBinding) (pb : PolicyHandleBackend) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit) :=
+  policySignal binding pb .deadline rawDeadline
+
+/-- Open one policy stream: check the attempt budget, prepare and sign the first attempt, open
+its raw handle and wrap it in an owner-bound `StreamHandle` whose await applies retry,
+redirect, signer and body-bound policy over replacement raw attempts. -/
+def openPolicyStream (binding : OwnerBinding) (settings : PolicySettings)
+    (openRaw : Request → Http.Session.StreamKind → Nat →
+      LeanIn.Task.Async
+        (Except (Http.Session.StreamPolicyFailure Error) RawHandleBackend))
+    (request : Request) (kind : Http.Session.StreamKind)
+    (options : Http.Session.StreamOptions) (baseLimit : Nat) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) StreamHandle) := do
+  if settings.retry.maxAttempts == 0 then
+    pure (.error (.stream .invalidRetryBudget))
+  else
+    match Http.Client.prepareBaseRequest settings.profile request with
+    | .error signerFailure => pure (.error (streamSignerFailure signerFailure))
+    | .ok base =>
+        match ← signAttempt settings 0 1 base with
+        | .error signerFailure => pure (.error (streamSignerFailure signerFailure))
+        | .ok signed => do
+            let bodyStarted ← LeanIn.Task.Async.ofIO (IO.mkRef false)
+            let limit := options.maxBodyBytes.getD baseLimit
+            let submitRequest := observeRequestBody signed bodyStarted
+            match ← openRaw submitRequest kind limit with
+            | .error failure => pure (.error failure)
+            | .ok firstRaw =>
+                let state ← LeanIn.Task.Async.ofIO (Std.Mutex.new ({
+                  raw := firstRaw
+                  request := signed
+                  base := base
+                  hops := 0
+                  remaining := settings.redirectLimits.maxRedirects
+                  attempt := 1
+                  bodyStarted := bodyStarted
+                  signal := none
+                  deliveryStarted := false
+                  deliveredBytes := 0
+                  terminalRefusal := none } : PolicyStreamState))
+                let pb : PolicyHandleBackend := {
+                  settings := settings
+                  kind := kind
+                  options := options
+                  baseLimit := baseLimit
+                  openRaw := openRaw
+                  state := state }
+                pure (.ok (mkStreamHandle {
+                  binding := binding
+                  backend := .policy pb }))
+
+end Internal
+
+namespace StreamHandle
+
+/-- Report the stream identifier, or `none` when the transport exposes none. Owner-checked. -/
+def streamId? (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) (Option UInt32)) := do
+  let impl := Internal.handleImpl handle
+  match ← Internal.checkStreamOwner impl.binding with
+  | .error failure => pure (.error failure)
+  | .ok () =>
+      match impl.backend with
+      | .raw backend => Internal.rawStreamId? impl.binding backend
+      | .policy pb =>
+          let raw ← LeanIn.Task.Async.ofIO (pb.state.atomically do pure (← get).raw)
+          Internal.rawStreamId? impl.binding raw
+
+/-- Pull the next incremental stream event. Await-only streams never consult the incremental
+surface. Owner-checked. -/
+def next? (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error)
+        (Option Http.Session.StreamEvent)) := do
+  let impl := Internal.handleImpl handle
+  match ← Internal.checkStreamOwner impl.binding with
+  | .error failure => pure (.error failure)
+  | .ok () =>
+      match impl.backend with
+      | .raw backend => Internal.rawNext? impl.binding backend
+      | .policy pb => Internal.policyNext? impl.binding pb
+
+/-- Wait for the stream's terminal response, draining its body under the handle's body bound
+(and applying retry/redirect/signer policy for a policy-backed handle). Owner-checked before
+touching the stream. -/
+def await (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Response) := do
+  let impl := Internal.handleImpl handle
+  match ← Internal.checkStreamOwner impl.binding with
+  | .error failure => pure (.error failure)
+  | .ok () =>
+      match impl.backend with
+      | .raw backend => Internal.rawAwait impl.binding backend
+      | .policy pb => Internal.policyAwait impl.binding pb
+
+/-- Complete the client side of the stream. Owner-checked. -/
+def complete (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit) := do
+  let impl := Internal.handleImpl handle
+  match ← Internal.checkStreamOwner impl.binding with
+  | .error failure => pure (.error failure)
+  | .ok () =>
+      match impl.backend with
+      | .raw backend => Internal.rawComplete impl.binding backend
+      | .policy pb => Internal.policyCompleteRaw impl.binding pb
+
+/-- Cancel the stream, closing its connection when the stream is live. Owner-checked first. -/
+def cancel (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit) := do
+  let impl := Internal.handleImpl handle
+  match ← Internal.checkStreamOwner impl.binding with
+  | .error failure => pure (.error failure)
+  | .ok () =>
+      match impl.backend with
+      | .raw backend => Internal.rawCancel impl.binding backend
+      | .policy pb => Internal.policyCancel impl.binding pb
+
+/-- Deliver the deadline signal, closing the stream when live. Owner-checked first. -/
+def deadline (handle : StreamHandle) :
+    LeanIn.Task.Async
+      (Except (Http.Session.StreamPolicyFailure Error) Unit) := do
+  let impl := Internal.handleImpl handle
+  match ← Internal.checkStreamOwner impl.binding with
+  | .error failure => pure (.error failure)
+  | .ok () =>
+      match impl.backend with
+      | .raw backend => Internal.rawDeadline impl.binding backend
+      | .policy pb => Internal.policyDeadline impl.binding pb
+
+end StreamHandle
+
+end TransportLeanin.Client

@@ -42,7 +42,7 @@ import Std.Sync.Mutex
 import TransportLeanin.Config
 import TransportLeanin.Error
 import TransportLeanin.Client.Error
-import TransportLeanin.Client.Config
+import TransportLeanin.Client.Connection
 import TransportLeanin.Client.Runtime
 
 namespace TransportLeanin.Client.Internal
