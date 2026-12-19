@@ -186,8 +186,7 @@ zero.
   reaches `run`, `runWithBodyLimit` and `runWithBodySource` as `Failure.signer` or
   `SourceSendFailure.signer` before the attempt writes any request byte (the bounded route wraps
   `BoundedFailure.error (Failure.signer _)`), while stream routes (`openStream`, `openStreamWith`,
-  `openDuplex`, `openSubscription`) report `StreamPolicyFailure.stream (.adapterFailure
-  (SignerFailure.describe _))`, or `StreamFailure.adapterFailure` for legacy `openStream`, with
+  `openDuplex`, `openSubscription`) report `StreamPolicyFailure.stream (.adapterFailure (SignerFailure.describe _))`, or `StreamFailure.adapterFailure` for legacy `openStream`, with
   the stable `signer: ...` detail. Replay after a transport loss, retryable status or unprocessed
   stream failure is gated on top of the existing retry policy by `signerAllowsReplay`: no signer
   keeps the existing rules, a `RequestSigner` requires `allowRetry` (default `false`), and a
@@ -285,10 +284,13 @@ zero.
   `serveShared` is called directly on the `withCarrierLoop`
   owning thread; it binds its own listener on that loop, announces the bound address, stops
   accepting when `count?` is reached or an accept failure stops it, and returns with its
-  serving result. It runs on LeanIn's single-owner direct route: the route body schedules the
-  compiled connection machine on worker 0's pinned lane through public
-  `Runtime.Spawn.spawnCallerLane` and returns after scheduling, forwarding the machine's terminal
-  to the route `CompletionOf`; a qualifying connection accepted on the loop owner thread is a
+  serving result. It runs on LeanIn's single-owner direct route (`Runtime.serveSingleOwner`), whose
+  documented inline-body precondition is that the body's initial call runs inline on the accept
+  loop owner-thread step (no per-body `Runtime.Spawn.spawnCallerLaneOn` launch); this route's body
+  schedules the compiled connection machine on worker 0's pinned lane through public
+  `Runtime.Spawn.spawnCallerLane` and returns after scheduling, satisfying that precondition, and
+  forwards the machine's terminal
+  to the route `CompletionOf`. A qualifying connection accepted on the loop owner thread is a
   direct view whose raw receive/send leaves take the owner-only direct slot table, and other
   shapes fall back to the general path. A per-connection body failure is contained: the
   connection closes and its error is passed to the required `onBodyFailure` callback; the route
@@ -440,23 +442,21 @@ zero.
   writer, body cursors, failure policy, blocking-pool response sources, stage instrument and
   startup controls are `serveH2`'s unchanged; `serveH2` and `H2Options` keep their existing
   behavior.
-- Caller-owned HTTP/2 route runtime prerequisite. No caller-owned HTTP/2 route is exposed. With
-  the pinned LeanIn `v0.23.0` release at commit
-  `60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`, the public `Runtime.serveShared` route runs each
-  connection body through `Conn.serveBody`, whose first step publishes the shared delivery
-  route, and `Conn.servePinned` installs its route through the one-shot `Conn.setDelivery`, so it
-  refuses the already-served connection with the already-served message.
-  `Runtime.servePinnedJoin` is public but fixed-count batch join only, does not own or close the
-  listener, and has no unbounded/stop or per-connection failure containment mode. The pinned
-  launch (`servePinnedAccepted`, `spawnPinned`, `PinnedConn.serve`), stop-safe served-body drain
-  and owner-poll session cleanup (`ServeBodySlot`, `awaitServeBody`, `drainServeBodies`,
-  `closeOwnerPollSession`), listener close-once rollback and accept-loop stop handling are
-  private, and the public `Spawn.spawnCallerLaneOn` handle is not stop-safe. A public
-  caller-owned pinned serve entry is therefore a runtime prerequisite for a `serveShared`-shaped
-  caller-owned HTTP/2 route; until it exists the package exposes only the group-carrier
-  h2-shared route `serveH2Inline`, and the runtime-prerequisite row of
-  `http-server-leanin-h2-shared-serve-contract` pins the public refusal beside an ordinary
-  caller-lane control.
+- Caller-owned HTTP/2 route. No caller-owned HTTP/2 route is exposed. With the pinned LeanIn
+  `v0.26.0` release at commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8`, public
+  `Runtime.servePinned` exists for `PinnedConn → Pinned Unit` bodies on a caller-owned
+  `CarrierLoop`, with `count?`/announce/close-once rollback, non-blocking per-connection launch on
+  the accepting worker's owner lane with pinned delivery installed, typed
+  `PinnedServeRefusal`/`PinnedServeFailure`, and stop-safe drain. The package still exposes no
+  caller-owned HTTP/2 route; consuming `Runtime.servePinned` for one remains outside the package's
+  exposed routes, and `serveH2Inline` remains the package's h2-shared group-carrier route.
+  `Runtime.serveShared` still publishes its delivery route before the body runs (the direct-view
+  branch installs it before the handler; the fallback `Conn.serveBody` publishes it in its first
+  step), and `Conn.servePinned` still refuses an already-served connection through its one-shot
+  `Conn.setDelivery` with the already-served message, so the runtime-prerequisite row of
+  `http-server-leanin-h2-shared-serve-contract` remains valid.
+  `Runtime.servePinnedJoin` remains public fixed-count batch join only, does not own or close the
+  listener, and has no unbounded/stop or per-connection failure containment mode.
 - The loop, executor, context, and client pool stay inside the `withCarrierLoop` continuation
   that `serveShared`, `StdHandler` and `Compat` use; `StdHandler` and `Compat` also take the
   listener the caller binds there. `ServerContext.create` builds the one pool over exactly that
@@ -1769,7 +1769,7 @@ Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.
 The adapter and server packages pin their native dependencies. The suite and bench require them by
 path, so their manifests inherit the adapters' resolved pins; the nested
 `http-server-leanin/check/contracts` package carries its own LeanIn requirement at the same
-`v0.25.0` tag.
+`v0.26.0` tag.
 
 - `sc_tls` is pinned to the `v0.7.0` release tag (`bc21224`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
@@ -1800,13 +1800,13 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
 
-- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.25.0`
-  release tag (`b79cb0d482c651a50b30d4999c8f9fa90b429cb0`). It carries `cancelled` in
+- `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.26.0`
+  release tag (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`). It carries `cancelled` in
   `LeanIn.Net.Error`, reported distinctly from `deadline` (`v0.15.0` re-typed the
   `ConnectedStream` error channel from `IO.Error` to `Net.Error`); the carrier failure mapping
   keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
-  concurrency runtime and the TCP carrier only: `v0.25.0` declares no `sc_tls` requirement and
+  concurrency runtime and the TCP carrier only: `v0.26.0` declares no `sc_tls` requirement and
   ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
@@ -1866,7 +1866,7 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   sections "Spawn, select, and timer forms", "Composition: machine-to-machine call as
   semantics", and "The await story: context-independence and delivery"). The `v0.18.0`
   `race2` adoption noted above was therefore superseded. That `Runtime.select` lane park is
-  itself superseded at the current `v0.25.0` pin by the `LaneHandoff.Mpsc` owner-wake path
+  itself superseded at the current `v0.26.0` pin by the `LaneHandoff.Mpsc` owner-wake path
   described above, which removes the read cell, wake cell and `Runtime.select` park. This
   note records the upstream retirement and the dispatcher's historical adoption.
 
@@ -1998,8 +1998,8 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   retry or coalescing, and no socket refinement proof is claimed. The owner-origin commit fast
   path (#232 S2) remains deferred.
 
-  LeanIn `v0.24.0` and `v0.25.0` are the releases on the current line; the current pin is
-  `v0.25.0` at commit `b79cb0d482c651a50b30d4999c8f9fa90b429cb0` (release commit `ddc9463`).
+  LeanIn `v0.24.0`, `v0.25.0` and `v0.26.0` are the releases on the current line; the current pin
+  is `v0.26.0` at commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8` (release commit `df967f3`).
   `v0.24.0` adds controlled no-loss UDP receive and caches the
   `NETUV_RAW_CHECK` flag at context init. `v0.25.0` adds echo-path allocation/refcount/GC and
   lock/waiter-registration reductions (#243, #244), the public `Task.Async.currentOwnerLane?` and
@@ -2015,6 +2015,16 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   `http-server-leanin-h1-fastpath-adoption-contract` pins the public pinned entry, the
   worker/owner-lane observations and the qualifying `serveShared` direct-op counts. No production
   client facade consuming `Pinned.start` is changed by this pin move.
+
+  LeanIn `v0.26.0` adds public `Runtime.servePinned` (P259) for `PinnedConn → Pinned Unit` bodies
+  on a caller-owned `CarrierLoop` with `count?`/announce/close-once rollback, non-blocking
+  per-connection launch on the accepting worker's owner lane with pinned delivery installed, typed
+  `PinnedServeRefusal`/`PinnedServeFailure`, and stop-safe drain; ordinary qualified `serveShared`
+  direct delivery (#254) and the D254 `serveSingleOwner` inline-body documentation clarification;
+  compiled async allocation/refcount reductions (#255, A255); lock/syscall and executor hot-path
+  reductions (#256, L256); and native-registration expectation reconciliation (#248, R248).
+  Existing `serveShared`/`serveSingleOwner`/`Conn.servePinned`/`servePinnedJoin`/group serving
+  behavior is unchanged, and no source adoption of `Runtime.servePinned` is made by this pin move.
 
 ### LeanIn 0.10 follow-ups
 

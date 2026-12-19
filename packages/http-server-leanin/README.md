@@ -31,16 +31,16 @@ continuation.
 ## Requirements
 
 The package is its own Lake workspace. It requires the root `http` package, the existing LeanIn
-client adapter for its pool and carrier types, and LeanIn directly at the `v0.25.0` release tag:
+client adapter for its pool and carrier types, and LeanIn directly at the `v0.26.0` release tag:
 
 ```lean
 require http from "../.."
 require «transport-leanin» from "../transport-leanin"
-require leanin from git "https://github.com/scidonia/leanin"@"v0.25.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.26.0"
 ```
 
-The manifest records LeanIn at revision `b79cb0d482c651a50b30d4999c8f9fa90b429cb0` for the
-`v0.25.0` tag; the workspace's `sc_tls` entry stays at `v0.7.0`, inherited through
+The manifest records LeanIn at revision `8e75510b78165c89c7d1f1207c4e1de42dc093f8` for the
+`v0.26.0` tag; the workspace's `sc_tls` entry stays at `v0.7.0`, inherited through
 `transport-leanin`. The root `http` package has no dependencies and does not require this package,
 so the build runs from the package directory. The root dev shell provides the pinned toolchain,
 `libuv`, and OpenSSL the linked check executables need.
@@ -105,10 +105,12 @@ ticket and pool wait open.
 `serveShared` binds its own listener on the caller's loop,
 stops accepting when `count?` is reached or an accept failure stops it, and returns with
 its serving result. It runs on LeanIn's single-owner direct route (`Runtime.serveSingleOwner`):
-the route body schedules the compiled `serveSharedConnectionMachine` on worker 0's pinned lane
-through public `Runtime.Spawn.spawnCallerLane` and returns after scheduling, with the machine's
-typed terminal forwarded to the route `CompletionOf`. When the accept launch runs on the loop
-owner thread the body receives the route's direct-view `Conn`, so a qualifying connection's raw
+that route's documented inline-body precondition is that the body's initial call runs inline on
+the accept loop owner-thread step (no per-body `Runtime.Spawn.spawnCallerLaneOn` launch). This
+route's body schedules the compiled `serveSharedConnectionMachine` on worker 0's pinned lane
+through public `Runtime.Spawn.spawnCallerLane` and returns after scheduling, satisfying that
+precondition, with the machine's typed terminal forwarded to the route `CompletionOf`. When the
+accept launch runs on the loop owner thread the body receives the route's direct-view `Conn`, so a qualifying connection's raw
 receive and send leaves take LeanIn's owner-only direct slot table, and every other shape falls
 back to the general path unchanged. The compiled connection machine sets up the connection's
 cancellation token and push once and runs `handleConnectionBuffered` as a compiled
@@ -320,21 +322,19 @@ is serialized per connection. The connection machine, reader, writer, body curso
 policy, blocking-pool response sources, stage instrument and group startup controls are `serveH2`'s
 unchanged; `serveH2` and `H2Options` keep their existing behavior.
 
-No caller-owned HTTP/2 route is exposed. With the pinned LeanIn `v0.23.0` release at commit
-`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`, the public caller-owned entry
-`Runtime.serveShared` runs each connection body through `Conn.serveBody`, whose first step
-publishes the shared delivery route; `Conn.servePinned` installs its route through the one-shot
-`Conn.setDelivery` and therefore refuses an already-served connection with the already-served
-message. `Runtime.servePinnedJoin` is public but fixed-count batch join only, does not own or
-close the listener, and has no unbounded/stop or per-connection failure containment mode. The
-pinned launch (`servePinnedAccepted`, `spawnPinned`, `PinnedConn.serve`), stop-safe served-body
-drain and owner-poll session cleanup (`ServeBodySlot`, `awaitServeBody`, `drainServeBodies`,
-`closeOwnerPollSession`), listener close-once rollback and accept-loop stop handling are private,
-and the public `Spawn.spawnCallerLaneOn` handle is not stop-safe. A public caller-owned pinned
-serve entry is therefore a runtime prerequisite for a `serveShared`-shaped caller-owned HTTP/2
-route; until it exists the package exposes only the group-carrier h2-shared route
-`serveH2Inline`, and the runtime-prerequisite row of `http-server-leanin-h2-shared-serve-contract`
-pins the public refusal beside an ordinary caller-lane control.
+No caller-owned HTTP/2 route is exposed. With the pinned LeanIn `v0.26.0` release at commit
+`8e75510b78165c89c7d1f1207c4e1de42dc093f8`, public `Runtime.servePinned` exists for
+`PinnedConn → Pinned Unit` bodies on a caller-owned `CarrierLoop`, with `count?`/announce/close-once
+rollback, non-blocking per-connection launch on the accepting worker's owner lane with pinned
+delivery installed, typed `PinnedServeRefusal`/`PinnedServeFailure`, and stop-safe drain. The
+package still exposes no caller-owned HTTP/2 route, `serveH2Inline` remains its group-carrier
+h2-shared route, and consuming `Runtime.servePinned` for a caller-owned route remains outside the
+package's exposed routes. `Runtime.serveShared` still publishes its delivery route before the
+body runs (the direct-view branch installs it before the handler; the fallback `Conn.serveBody`
+publishes it in its first step), and `Conn.servePinned` still refuses an already-served connection
+through its one-shot `Conn.setDelivery` with the already-served message; `Runtime.servePinnedJoin`
+remains fixed-count batch join only. The runtime-prerequisite row of
+`http-server-leanin-h2-shared-serve-contract` therefore remains valid.
 
 ## Server-sent events
 

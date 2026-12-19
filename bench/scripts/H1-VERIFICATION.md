@@ -4,7 +4,10 @@ Reusable loopback-only fixture for the Gavin-shape H1 regression and gated callg
 old-shape request-throughput table for the serving arms (`h1-shared`, `h1-compat`, `node-h1`)
 and a callgrind profile summary over 200 sequential keep-alive requests. Every figure below is a
 workstation development-loop baseline recorded from an executed run; values are printed and
-documented, never asserted.
+documented, never asserted. The current LeanIn pin is `v0.26.0` at commit
+`8e75510b78165c89c7d1f1207c4e1de42dc093f8`; the recorded rows below are historical workstation
+development-loop baselines from an earlier pin, recorded and never asserted, and a later re-run
+replaces them.
 
 ## Construction
 
@@ -366,7 +369,7 @@ commands above; they are never asserted.
 ## Historical old LeanIn reference
 
 `ROADMAP.v025-now.md` records the project's historical A/B context: the old-codec H1-compat route
-on the current runtime costs about 238.6k Ir/req versus 48.4k Ir/req for the old LeanIn `554e3b0`
+on the recorded pinned runtime costs about 238.6k Ir/req versus 48.4k Ir/req for the old LeanIn `554e3b0`
 server. The 48.4k Ir/req figure is a historical external reference; this fixture does not
 re-measure it. The observed `h1-compat` row above is 236586.2 Ir/req and `h1-shared` is
 249172.6 Ir/req on this host.
