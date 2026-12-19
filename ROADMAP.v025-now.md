@@ -138,6 +138,15 @@ implements those decisions.
   `serveUpgrade` preserved), a loopback route/contract proving shared port/owner affinity/
   no-migration/p=1/p>1/failure containment, and the shape-1 focused bench arm for n in
   {1,2,4,8}. Reader-facing docs get the route vocabulary and two-shape comparison table.
+- Serving-route vocabulary for B2/B3 and reader-facing docs: **topology** = single |
+  carrier-group; **placement** = pinned (connection stays on the accepting worker) |
+  queued (accepted connection body goes to the shared work pool; "queued" replaces
+  "shared-inject"/"shared queue" as a placement term); **handler contract** = streaming |
+  buffered; **protocol** = h1 | h2; plus worker/accept count n. Existing identifiers
+  (`serveShared`, `serveSharedGroup`, `serveH2Shared`, `SharedHandler`) keep their names
+  where needed but are defined through this model; reader-facing prose and new route/arm
+  names should prefer the queued/buffered terms and must not use bare "shared" for
+  placement.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
   (#150); the final verification item (#151) records the measured rows and updates the
   performance record after all code items land.
