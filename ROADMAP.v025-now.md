@@ -156,6 +156,11 @@ implements those decisions.
   explicitly and safely; existing `serveShared`/B2/B3 routes preserved), with loopback
   contract, focused arm, and route-matrix docs. H2 queued connection-level and H2 buffered
   remain intentionally out of the target matrix; dispatch/mailbox stays deprioritized.
+- B5 (#194) follows B4: closes the last core H1 matrix cell, single-acceptor **pinned
+  streaming** (one caller-owned accept loop/owner lane; connection body, request parsing,
+  streaming `PinnedHandler`-equivalent handler and streamed response stay on the owner lane;
+  no queued/carrier-group handoff; compatibility `StdHandler`/`Compat` routes preserved),
+  with loopback contract, focused arm, and route-matrix docs.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
   (#150); the final verification item (#151) records the measured rows and updates the
   performance record after all code items land.
@@ -1365,6 +1370,36 @@ implements those decisions.
         "focused single-acceptor queued arm dry run clean; focused contracts and standard full gate green; existing serveShared/B2/B3 routes preserved"
       ],
       "commit": "http-server-leanin: add single-acceptor queued buffered H1 route"
+    },
+    {
+      "id": "B5",
+      "overlap": "advisory",
+      "overlapNote": "Follows B4 and shares Server.lean, lakefile, check, bench harness/contracts, and README/AGENTS/PERFORMANCE docs additively; depends on B4 so edits serialize.",
+      "title": "Single-acceptor pinned streaming H1 serving route",
+      "outcome": "Adds the remaining core H1 shape: first-class single-acceptor pinned streaming route in HttpServerLeanin over the caller-owned loop/owner lane (topology single, placement pinned, handler contract streaming, protocol h1, n=1): incremental request body cursor/PinnedHandler-equivalent handler, streamed response source, connection/body/handler/response stay on the owner lane, no queued/shared-inject migration and no carrier group. Preserves existing serveShared (single buffered), serve/serveUpgrade (group pinned streaming), StdHandler/Compat compatibility routes, and H2 routes/contracts; supports caller-owned loop/executor/context, count?/announce/request limits/read controls, documented failure containment/onBodyFailure, streaming request/response behavior, clean shutdown/stop; adds loopback contract proving single accept loop, owner-lane affinity, streaming body/response, n=1, limits/refusal/containment with same-run controls; extends focused driver with single-acceptor pinned streaming arm; updates route vocabulary/matrix docs; local dry run and standard full gate green; no generic H2/dispatch/unrelated optimization; #194 closes.",
+      "dependsOn": [
+        "B4"
+      ],
+      "ownedPaths": [
+        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check/",
+        "bench/ServeBench.lean",
+        "bench/lakefile.lean",
+        "bench/scripts/",
+        "bench/contracts/",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "AGENTS.md",
+        "packages/http-server-leanin/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "loopback route contract proves single accept loop, owner-lane pinned connection/handler/response affinity, streaming request body and streamed response, n=1, limits/refusal/containment with same-run controls",
+        "focused single-acceptor pinned streaming arm dry run clean; focused contracts and standard full gate green; existing routes preserved"
+      ],
+      "commit": "http-server-leanin: add single-acceptor pinned streaming H1 route"
     }
   ]
 }
