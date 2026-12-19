@@ -41,9 +41,8 @@
 #   nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
 # It never calls nix develop. It builds bench-serving once with
 # `(cd bench && lake build bench-serving)` and runs
-# bench/.lake/build/bin/bench-serving directly (or --server-bin PATH to skip
-# the build and use a supplied binary), and builds TransportLeanin once with
-# `(cd packages/transport-leanin && lake build TransportLeanin)`.
+# bench/.lake/build/bin/bench-serving directly, and builds TransportLeanin
+# once with `(cd packages/transport-leanin && lake build TransportLeanin)`.
 #
 # Temporary lifecycle: the generated Lean driver is written to
 # packages/transport-leanin/.lake/build/client-facade-bench/Driver.lean and run
@@ -54,7 +53,6 @@
 # the same trap.
 set -u
 
-server_override=""
 port_wait_seconds=60
 exit_wait_seconds=30
 driver_timeout_seconds=180
@@ -93,17 +91,8 @@ trap 'cleanup; exit 143' TERM
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-  --server-bin)
-    [ "$#" -ge 2 ] || fail "--server-bin expects a path"
-    server_override="$2"
-    shift 2
-    ;;
-  --server-bin=*)
-    server_override="${1#--server-bin=}"
-    shift
-    ;;
   *)
-    fail "unexpected argument '$1'; usage: bash bench/contracts/client-facade-bench.sh [--server-bin PATH]"
+    fail "unexpected argument '$1'; usage: bash bench/contracts/client-facade-bench.sh"
     ;;
   esac
 done
@@ -116,16 +105,10 @@ for tool in lake lean git mkfifo timeout nproc date uname awk sed head tail wc c
   command -v "$tool" >/dev/null 2>&1 || fail "required tool not found in dev shell: $tool"
 done
 
-if [ -n "$server_override" ]; then
-  server_bin="$server_override"
-  [ -x "$server_bin" ] || fail "--server-bin missing or not executable: $server_bin"
-  printf 'PASS server-binary supplied\n'
-else
-  (cd bench && lake build bench-serving) || fail "build bench-serving failed"
-  server_bin="bench/.lake/build/bin/bench-serving"
-  [ -x "$server_bin" ] || fail "bench-serving binary missing or not executable: $server_bin"
-  printf 'PASS build bench-serving\n'
-fi
+(cd bench && lake build bench-serving) || fail "build bench-serving failed"
+server_bin="bench/.lake/build/bin/bench-serving"
+[ -x "$server_bin" ] || fail "bench-serving binary missing or not executable: $server_bin"
+printf 'PASS build bench-serving\n'
 
 (cd packages/transport-leanin && lake build TransportLeanin) || fail "build TransportLeanin failed"
 printf 'PASS build TransportLeanin\n'
