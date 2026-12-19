@@ -162,6 +162,14 @@ implements those decisions.
   historical benchmark rows with annotations, document the LeanIn-name mapping, and add a
   reader-facing route-matrix glossary. No behavior change; scheduled after the v0.25 fast
   benchmark work.
+- **Client performance next issues (`enhancement,planned,next`):** #196 focused client
+  performance harness (longer warmup/duration, fast common peer, Node/hyper client anchors,
+  client+server CPU, canonical pre-optimization baseline); #197 client bottleneck
+  investigation (callgrind/stage attribution, H1/H2 and Node/hyper comparison, ranking);
+  #198 client fast paths (buffered request/response, H2 stream concurrency, await/stop-item/
+  alloc/pool overhead, contract preservation); #197 follows #196 and #198 follows #196/#197;
+  #199 client multi-worker scaling and OriginPool/standalone/Node-cluster anchors follows
+  #196/#197.
 
 - **U25 / #152 / #160 are not deferred:** LeanIn **v0.25.0 is now tagged** on merge
   commit `b79cb0d` (release commit `ddc9463`, including #243/#244/#249/#246/#251/#252).
