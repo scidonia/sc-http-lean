@@ -72,7 +72,12 @@
 # 25 native profiles / 27 total, the campaign3 raw path, the per-run driver
 # directory and native dependency pin-validation construction, and the added
 # lean-client-n1 / std-standalone upload, streaming, and handshake rows and
-# observations.
+# observations. It also carries the Blocking-pool attribution subsection
+# heading/order/table/facts (cross-cutting runtime-other sub-attribution,
+# interpreted/native/std values, helper cluster, absence of separate
+# BlockingPool.submit/take/spawnBlocking body self-symbols, body-source
+# wrapper separation) and the native provenance construction/refusal/
+# native_provenance meta facts.
 # Run from the repository root.
 set -u
 
@@ -4137,6 +4142,7 @@ for subheading in \
   '### Handshake, upload, streaming, subscription, and metered observations' \
   '### Native callgrind attribution across profiles' \
   '### Top symbols and per-request call/syscall counts' \
+  '### Blocking-pool attribution' \
   '### Per-surface comparison' \
   '### Explanation of the per-request floor and concurrency behavior' \
   '### Ranked fix candidates' \
@@ -4151,6 +4157,31 @@ for subheading in \
 done
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS headings-s3-sub: all client investigation subheadings present once\n'
+fi
+
+group_fail=0
+s3_blocking_heading='### Blocking-pool attribution'
+s3_blocking_heading_count="$(printf '%s\n' "$s3_section" | grep -cxF -- "$s3_blocking_heading" || true)"
+if [ "${s3_blocking_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-s3-blocking: Blocking-pool attribution heading appears %s times in section, expected exactly 1\n' "${s3_blocking_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+s3_top_symbols_line="$(awk -v h='### Top symbols and per-request call/syscall counts' '$0 == h {print NR; exit}' "$doc")"
+s3_blocking_line="$(awk -v h="$s3_blocking_heading" '$0 == h {print NR; exit}' "$doc")"
+s3_surface_line="$(awk -v h='### Per-surface comparison' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$s3_top_symbols_line" ] || [ -z "$s3_blocking_line" ] || [ -z "$s3_surface_line" ]; then
+  printf 'FAIL headings-s3-blocking: required headings missing for line order (Top symbols, Blocking-pool attribution, Per-surface comparison)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$s3_top_symbols_line" -lt "$s3_blocking_line" ] && [ "$s3_blocking_line" -lt "$s3_surface_line" ]; }; then
+  printf 'FAIL headings-s3-blocking: heading line order invalid (Top symbols %s, Blocking-pool attribution %s, Per-surface %s)\n' \
+    "$s3_top_symbols_line" "$s3_blocking_line" "$s3_surface_line" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s3-blocking: Blocking-pool attribution heading present once between Top symbols and Per-surface comparison\n'
 fi
 
 require_s3_fact() {
@@ -4480,6 +4511,40 @@ if [ "$group_fail" -eq 0 ]; then
 fi
 
 group_fail=0
+require_s3_fact provenance-build 'After each native build the script stores a deterministic provenance fingerprint (driver `Main.lean`/template, `lean-toolchain`, adapter `TransportLeanin`/`TransportStd` `.lean` files plus package `lakefile.lean`/`lake-manifest.json`, root `Http` `.lean` source, and dependency pins) at `bench/results/client-investigation/native-build/<pkg>/.lake/cinv-provenance`'
+require_s3_fact provenance-refusal 'the native `--no-build` path recomputes and compares it and refuses with a nonzero diagnostic before starting a peer or driver when the file is missing or stale.'
+require_s3_fact provenance-meta '`cinv-meta` additionally records `native_provenance=` immediately after `execution=` (full 64-hex digest for native rows, `none` for interpreted rows).'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-provenance: native provenance file construction, refusal diagnostic, and native_provenance meta position facts present\n'
+fi
+
+group_fail=0
+require_s3_fact blocking-subattr '`blocking-pool` is a cross-cutting sub-attribution independent of the 14-bucket partition; matching symbols keep their own bucket classification (the real `Std_Mutex.atomically` helpers match the earlier `std_mutex` rule and classify in `io-ref-latch`, while other matching `BlockingPool`/`spawnBlocking` symbols fall in `runtime-other`); the 14-bucket partition and sums are unchanged.'
+require_s3_fact blocking-helper-only 'Only `Std_Mutex.atomically` helpers specialized at the `LeanIn.Runtime.BlockingPool.take` spec appear'
+require_s3_fact blocking-helper-cluster 'Std_Mutex.atomicallyOnce`/`Std_Condvar.waitUntil` in the same helper cluster on the two h2 `upload` profiles'
+require_s3_fact blocking-native-range 'native profiles show `17.0-195.3` calls/req and `0.045-0.362%` Ir'
+require_s3_fact blocking-std-zero 'all `std-standalone` profiles are `0.0` calls/req and `0.000%` Ir'
+require_s3_fact blocking-interp-range 'interpreted baselines are `27.3-36.0` calls/req and `0.003-0.007%` Ir'
+require_s3_fact blocking-no-separate-symbols 'No separate `BlockingPool.submit`, `BlockingPool.take`, or `spawnBlocking` body self-symbols appear in the client instrumented window'
+require_s3_fact blocking-body-source-separation 'body-source `openReader`/`next` work is separately measured by the driver wrapper and the `body-source-reader` bucket'
+require_s3_fact blocking-summarizer-source 'Values are the summarizer'"'"'s `blocking-pool` aggregate and `blocking-pool-symbol` rows over the same raw profiles, verified against every raw profile.'
+require_s3_fact blocking-table-header '| Profile (execution, requests) | blocking-pool calls/req | blocking-pool Ir/req | blocking-pool share | Unit and construction |'
+require_s3_fact blocking-row-interp-h1 '| interpreted `lean-standalone` h1 `bodyless` c1 (3) | 27.3 | 1060.3 | 0.007% |'
+require_s3_fact blocking-row-interp-h2 '| interpreted `lean-standalone` h2 `bodyless` c1 (3) | 36.0 | 1404.0 | 0.003% |'
+require_s3_fact blocking-row-stand-bodyless '| `lean-standalone` h1 `bodyless` c1 (100) | 17.0 | 936.4 | 0.117% |'
+require_s3_fact blocking-row-stand-streaming '| `lean-standalone` h1 `streaming` c1 (60) | 17.0 | 937.4 | 0.045% |'
+require_s3_fact blocking-row-n1-h2-upload '| `lean-client-n1` h2 `upload` c1 (60) | 195.3 | 10977.4 | 0.362% |'
+require_s3_fact blocking-row-stand-h2-upload '| `lean-standalone` h2 `upload` c1 (60) | 191.5 | 10762.3 | 0.356% |'
+require_s3_fact blocking-row-std-bodyless '| `std-standalone` h1 `bodyless` c1 (100) | 0.0 | 0.0 | 0.000% |'
+require_s3_fact blocking-row-std-upload '| `std-standalone` h1 `upload` c1 (60) | 0.0 | 0.0 | 0.000% |'
+require_s3_fact blocking-unit-calls 'calls/req = 82 / 3'
+require_s3_fact blocking-unit-ir 'Ir/req = 3,181 / 3'
+require_s3_fact blocking-unit-share 'share = blocking-pool Ir / total Ir * 100%'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-blocking: Blocking-pool attribution subsection facts, table header/rows, and row-local unit constructions present\n'
+fi
+
+group_fail=0
 require_s3_line profile-mode-header '| Profile | Requests | Ir total | Ir/req | runtime-other share | http-protocol / h1-pool-queue / stream-dispatch / body-source-reader Ir/req | Unit and construction |'
 require_s3_line execution-timing-header '| Row | Execution | Requests | req/s | p50 (us) | p99 (us) | pre-window CPU (s) | window CPU (s) | Unit and construction |'
 require_s3_line native-timing-header '| Row (arm, protocol, workload, concurrency, maxConnections, m) | Requests | req/s | p50 (us) | p99 (us) | wall (s) | window CPU (s) | pre-window CPU (s) | server CPU (s) | CPU/req (us) | CPU/wall | load before -> after | Unit and construction |'
@@ -4490,6 +4555,7 @@ require_s3_line workload-header '| Workload / row | Requests | req/s | p50 (us) 
 require_s3_line callgrind-summary-header '| Profile (arm, protocol, workload, execution, requests) | Ir total | Ir/req | alloc calls/req | alloc Ir/req | alloc share | system share | http share | runtime share | other share | Unit and construction |'
 require_s3_line bucket-ir-header '| Profile (requests) | awaited-send-recv | pinned-entry-stop-item | io-ref-latch | refcount-mark | alloc | body-source-reader | machine-cell-join | stream-dispatch | h1-pool-queue | driver-schedule-wait | http-protocol | runtime-other | system | other | Unit and construction |'
 require_s3_line top-symbols-header '| Profile (requests) | Symbol | calls/req | Ir/req | Unit and construction |'
+require_s3_line blocking-table-header '| Profile (execution, requests) | blocking-pool calls/req | blocking-pool Ir/req | blocking-pool share | Unit and construction |'
 require_s3_line bucket-calls-header '| Profile (requests) | awaited-send-recv | pinned-entry-stop-item | io-ref-latch | refcount-mark | alloc | body-source-reader | machine-cell-join | stream-dispatch | h1-pool-queue | driver-schedule-wait | http-protocol | Unit and construction |'
 require_s3_line syscall-header '| Profile (requests) | read | write | uv_mutex_lock | uv_mutex_unlock | uv_async_send | uv_timer_start | uv_timer_stop | uv\_\_io_poll | uv\_\_hrtime | uv_run | uv_cond_signal | Unit and construction |'
 require_s3_line surface-header '| Surface / arm | Protocol | Timing row | req/s | p50 (us) | CPU/req (us) | callgrind Ir/req | alloc calls/req | refcount calls/req | pinned calls/req | Unit and construction |'

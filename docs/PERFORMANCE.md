@@ -4664,8 +4664,16 @@ Host and toolchain metadata read from the raw run metadata and `metadata.txt` fi
   removes only that directory (and the parent when it created it and it is empty). Before
   reusing the cached dependency
   copies it validates the materialized and cached `leanin`/`sc_tls` git HEADs against the
-  adapter manifest revisions and refreshes any stale cached dependency. All metadata, rows, and
-  summaries record `execution=interpreted|native`.
+  adapter manifest revisions and refreshes any stale cached dependency. After each native build
+  the script stores a deterministic provenance fingerprint (driver `Main.lean`/template,
+  `lean-toolchain`, adapter `TransportLeanin`/`TransportStd` `.lean` files plus package
+  `lakefile.lean`/`lake-manifest.json`, root `Http` `.lean` source, and dependency pins) at
+  `bench/results/client-investigation/native-build/<pkg>/.lake/cinv-provenance`; the native
+  `--no-build` path recomputes and compares it and refuses with a nonzero diagnostic before
+  starting a peer or driver when the file is missing or stale. All metadata, rows, and
+  summaries record `execution=interpreted|native`; `cinv-meta` additionally records
+  `native_provenance=` immediately after `execution=` (full 64-hex digest for native rows,
+  `none` for interpreted rows).
 - Timings use `--warmup-seconds 0.2 --measure-seconds 0.8` for campaign rows and
   `--warmup-seconds 0.2 --measure-seconds 1.0 --rounds 1` for compare rows. `window_cpu_s` is
   the client process-tree CPU delta inside the measured window; `pre_window_cpu_s` is the
@@ -5246,6 +5254,54 @@ summary emitted no row for that symbol):
 | `lean-client-n1` h2 handshake reuse (50) | 3.2 | 3.0 | 209.3 | 209.3 | 53.1 | 2.0 | 4.1 | 2.0 | 4.0 | 2.0 | - | `calls/req = syscall calls / 50`; read 158, write 151, uv_mutex_lock 10,464, uv_async_send 2,655, uv_timer_start 101, uv\_\_io_poll 101 |
 | `std-standalone` h1 upload (60) | 12.8 | 20.7 | 33.8 | 35.5 | 12.3 | - | - | 21.5 | 43.2 | 21.5 | 14.0 | `calls/req = syscall calls / 60`; read 769, write 1,242, uv_mutex_lock 2,030, uv_async_send 740, uv\_\_io_poll 1,291 |
 | `std-standalone` h1 handshake reuse (50) | 4.9 | 4.8 | 10.4 | 11.9 | 4.0 | - | - | 6.4 | 13.5 | 6.4 | 5.6 | `calls/req = syscall calls / 50`; read 247, write 240, uv_mutex_lock 519, uv_async_send 201, uv\_\_io_poll 319 |
+
+### Blocking-pool attribution
+
+`blocking-pool` is a cross-cutting sub-attribution independent of the 14-bucket partition;
+matching symbols keep their own bucket classification (the real `Std_Mutex.atomically` helpers
+match the earlier `std_mutex` rule and classify in `io-ref-latch`, while other matching
+`BlockingPool`/`spawnBlocking` symbols fall in `runtime-other`); the 14-bucket partition and
+sums are unchanged. Only
+`Std_Mutex.atomically` helpers specialized at the `LeanIn.Runtime.BlockingPool.take` spec appear
+(with `Std_Mutex.atomicallyOnce`/`Std_Condvar.waitUntil` in the same helper cluster on the two
+h2 `upload` profiles): native profiles show `17.0-195.3` calls/req and `0.045-0.362%` Ir; all
+`std-standalone` profiles are `0.0` calls/req and `0.000%` Ir; interpreted baselines are
+`27.3-36.0` calls/req and `0.003-0.007%` Ir. No separate `BlockingPool.submit`,
+`BlockingPool.take`, or `spawnBlocking` body self-symbols appear in the client instrumented
+window (inlined or under `runtime-other` if any), so blocking-pool hot-path attribution is
+small; body-source `openReader`/`next` work is separately measured by the driver wrapper and
+the `body-source-reader` bucket. Values are the summarizer's `blocking-pool` aggregate and
+`blocking-pool-symbol` rows over the same raw profiles, verified against every raw profile.
+
+| Profile (execution, requests) | blocking-pool calls/req | blocking-pool Ir/req | blocking-pool share | Unit and construction |
+| --- | --- | --- | --- | --- |
+| interpreted `lean-standalone` h1 `bodyless` c1 (3) | 27.3 | 1060.3 | 0.007% | `calls/req = 82 / 3`; `Ir/req = 3,181 / 3`; `share = blocking-pool Ir / total Ir * 100%` |
+| interpreted `lean-standalone` h2 `bodyless` c1 (3) | 36.0 | 1404.0 | 0.003% | `calls/req = 108 / 3`; `Ir/req = 4,212 / 3`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n1` h1 `bodyless` c8 (80) | 21.0 | 1152.8 | 0.143% | `calls/req = 1,682 / 80`; `Ir/req = 92,222 / 80`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n1` h2 `bodyless` c8 (80) | 31.0 | 1521.0 | 0.186% | `calls/req = 2,480 / 80`; `Ir/req = 121,680 / 80`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-originpool` h2 `bodyless` c1 (60) | 31.0 | 1521.0 | 0.187% | `calls/req = 1,860 / 60`; `Ir/req = 91,260 / 60`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-standalone` h1 `bodyless` c1 (100) | 17.0 | 936.4 | 0.117% | `calls/req = 1,702 / 100`; `Ir/req = 93,642 / 100`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-standalone` h1 `upload` c1 (60) | 17.0 | 937.4 | 0.075% | `calls/req = 1,022 / 60`; `Ir/req = 56,242 / 60`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-standalone` h2 `bodyless` c1 (100) | 27.0 | 1305.0 | 0.161% | `calls/req = 2,700 / 100`; `Ir/req = 130,500 / 100`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-standalone` h2 `streaming` c1 (60) | 137.0 | 6252.0 | 0.188% | `calls/req = 8,220 / 60`; `Ir/req = 375,120 / 60`; `share = blocking-pool Ir / total Ir * 100%` |
+| `std-standalone` h1 `bodyless` c1 (100) | 0.0 | 0.0 | 0.000% | `calls/req = 0 / 100`; `Ir/req = 0 / 100`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-standalone` h1 `handshake` cold c1 (25) | 31.0 | 1786.0 | 0.122% | `calls/req = 775 / 25`; `Ir/req = 44,650 / 25`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-standalone` h2 `handshake` cold c1 (25) | 56.0 | 2677.0 | 0.133% | `calls/req = 1,400 / 25`; `Ir/req = 66,925 / 25`; `share = blocking-pool Ir / total Ir * 100%` |
+| `std-standalone` h1 `handshake` cold c1 (25) | 0.0 | 0.0 | 0.000% | `calls/req = 0 / 25`; `Ir/req = 0 / 25`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n1` h1 `handshake` cold c1 (25) | 31.0 | 1786.0 | 0.121% | `calls/req = 775 / 25`; `Ir/req = 44,650 / 25`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n1` h1 `handshake` reuse c1 (50) | 21.0 | 1153.8 | 0.143% | `calls/req = 1,052 / 50`; `Ir/req = 57,692 / 50`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n1` h1 `streaming` c1 (60) | 21.0 | 1153.4 | 0.055% | `calls/req = 1,262 / 60`; `Ir/req = 69,202 / 60`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n1` h1 `upload` c1 (60) | 21.0 | 1153.4 | 0.091% | `calls/req = 1,262 / 60`; `Ir/req = 69,202 / 60`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n1` h2 `handshake` cold c1 (25) | 56.0 | 2677.0 | 0.132% | `calls/req = 1,400 / 25`; `Ir/req = 66,925 / 25`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n1` h2 `handshake` reuse c1 (50) | 31.0 | 1521.0 | 0.187% | `calls/req = 1,550 / 50`; `Ir/req = 76,050 / 50`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n1` h2 `streaming` c1 (60) | 144.0 | 6613.0 | 0.198% | `calls/req = 8,640 / 60`; `Ir/req = 396,780 / 60`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n1` h2 `upload` c1 (60) | 195.3 | 10977.4 | 0.362% | `calls/req = 11,718 / 60`; `Ir/req = 658,646 / 60`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-standalone` h1 `handshake` reuse c1 (50) | 17.0 | 937.8 | 0.117% | `calls/req = 852 / 50`; `Ir/req = 46,892 / 50`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-standalone` h1 `streaming` c1 (60) | 17.0 | 937.4 | 0.045% | `calls/req = 1,022 / 60`; `Ir/req = 56,242 / 60`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-standalone` h2 `handshake` reuse c1 (50) | 27.0 | 1305.0 | 0.162% | `calls/req = 1,350 / 50`; `Ir/req = 65,250 / 50`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-standalone` h2 `upload` c1 (60) | 191.5 | 10762.3 | 0.356% | `calls/req = 11,488 / 60`; `Ir/req = 645,736 / 60`; `share = blocking-pool Ir / total Ir * 100%` |
+| `std-standalone` h1 `handshake` reuse c1 (50) | 0.0 | 0.0 | 0.000% | `calls/req = 0 / 50`; `Ir/req = 0 / 50`; `share = blocking-pool Ir / total Ir * 100%` |
+| `std-standalone` h1 `upload` c1 (60) | 0.0 | 0.0 | 0.000% | `calls/req = 0 / 60`; `Ir/req = 0 / 60`; `share = blocking-pool Ir / total Ir * 100%` |
 
 ### Per-surface comparison
 
