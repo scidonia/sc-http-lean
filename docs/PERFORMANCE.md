@@ -3496,6 +3496,142 @@ Re-measure with the same script whenever the client facade, the LeanIn runtime o
 `bench-serving` modes change; a later run on the leased reference gcloud instance replaces these
 workstation development-loop baselines as the canonical client facade figures.
 
+## Focused carrier-group scaling harness
+
+The focused scaling harness measures long-duration serving for the carrier-group serving shapes
+over fixed arms. The historical 20-arm short-run serving matrix rows earlier in this document are
+preserved as history and are not re-run or replaced by this harness. No reference-instance
+baseline rows are recorded for this harness yet: the canonical run follows separately on the
+leased reference gcloud instance, and this section records only the driver's fixed construction,
+metadata, route naming, and commands. Measured figures from this harness are never asserted.
+
+### Axes and route mapping
+
+Every route and focused arm is described on five axes: topology (`single` or `carrier-group`),
+placement (`pinned` or `queued`), handler contract (`streaming` or `buffered`), protocol (`h1` or
+`h2`), and worker/accept count `n`. On the placement axis, `pinned` means the accepted connection
+body runs on its accepting owner lane, and `queued` means the accepted connection body is placed
+on the runtime's shared work pool with no per-connection pinned delivery route installed. On the
+handler-contract axis, `streaming` means the handler runs with a live body cursor, and `buffered`
+means the complete request body is read before handler dispatch.
+
+For carrier-group shapes the count convention is `n` workers = `n` carriers = `n` acceptors,
+with one acceptor on each carrier/worker sharing one group-bound listener and port. For single
+shapes the count convention is one acceptor and one worker, with the acceptor on worker 0 on the
+caller-owned loop. The driver's `scaling-meta` output records this convention in its
+`count_convention` line and records each arm's effective `workers` and `acceptors` fields.
+
+The driver runs only these eight fixed arms in this declared order:
+
+```text
+h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8
+```
+
+| Arm | bench-serving mode | Route | Topology | Placement | Handler contract | Protocol | Workers | Acceptors |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `h1-shared-n` (`n` in `{1,2,4,8}`) | `--mode h1-shared-group --workers n` | `HttpServerLeanin.serveSharedGroup` | `carrier-group` | `queued` | `buffered` | `h1` | `n` | `n` |
+| `h2-shared-n` (`n` in `{1,2,4,8}`) | `--mode h2-shared --workers n` | `HttpServerLeanin.serveH2Inline` | `carrier-group` | `pinned` | `streaming` | `h2` | `n` | `n` |
+
+`HttpServerLeanin.serveSharedGroup` is the carrier-group/queued/buffered/h1 route: `p` carriers
+accept on one group-bound listener/port shared across the carriers, each accepted connection's
+buffered request is placed on the shared work pool, the handler is the generic
+`SharedHandler Context` alias (`Context → Http.Server.Request → LeanIn.Task.EAsync IO.Error Http.Server.Response`; the identifier names the handler type, not a placement), and
+`onBodyFailure` contains per-connection failures while the route keeps serving. `h1-shared-n` for
+every `n` including `1` drives this route; `n = 1` is the one-worker = one-carrier =
+one-acceptor instance of `serveSharedGroup` and never uses `serveShared`.
+
+`HttpServerLeanin.serveShared` is the single/pinned/buffered/h1 route: one caller-owned loop with
+1 acceptor and 1 worker, the acceptor being worker 0 on that loop, and the compiled connection
+body scheduled on worker 0's pinned lane. The existing `bench-serving --mode h1-shared` mode
+drives `serveShared` and is preserved for the historical 20-arm serving matrix; it is not a
+scaling arm of this driver.
+
+`HttpServerLeanin.serveH2Inline` is the carrier-group/pinned/streaming/h2 route: `n` workers =
+`n` carriers = `n` acceptors, each accepted `PinnedConn` body on its accepting owner lane, fixed
+inline dispatch, and an `H2Handler` that consumes the live `H2BodyReader` cursor.
+`HttpServerLeanin.serveH2Shared` is the single/pinned/streaming/h2 caller-owned route on one
+`CarrierLoop` with 1 acceptor on the caller loop and worker 0; it is not a scaling arm. An
+owner-pinned carrier-group buffered h1 shape is not an arm of this driver and is not provided by
+these routes.
+
+### Default construction
+
+The driver defaults to `--rounds 5`, `--warmup-seconds 2`, `--measure-seconds 10`, `--clients 4`,
+`--h2-streams 8`, and `--out bench/results/shared-scaling`. Each round runs all eight arms: odd
+rounds (`1`, `3`, `5`) run the declared order and even rounds (`2`, `4`) run the exact reverse
+order, giving 40 measured runs for the default five rounds. Each arm and round starts one fresh
+`bench-serving` process with FIFO-held stdin and waits for its announced `PORT` line. One
+`h2load` duration-mode invocation per arm and round runs a same-process discard warmup of 2
+seconds followed by a fixed 10-second measured window (`-D 10 --warm-up-time=2`, with no `-n`
+request-count flag): HTTP/1.1 arms run `--h1 -c 4`, and HTTP/2 arms run `-p h2c -m 8 -c 4`, all
+against loopback `127.0.0.1` and the fixed 200-byte `bench-serving` response body. Warmup
+requests are discarded from h2load's measured `requests:` line, while the `finished in` duration
+includes the warmup window and is recorded separately as `h2load_finished_s` beside the
+driver-observed invocation wall time `wall_s`.
+
+### Recorded fields, metadata, and raw files
+
+The driver prints keyed `scaling-meta`, `scaling`, and `scaling-connection` lines and writes raw
+per-arm/round h2load files (`<arm>-r<round>.txt`) plus `metadata.txt` under the output directory.
+Each `scaling` line records the round, arm, route, mode, axes (`topology`, `placement`,
+`handler_contract`, `protocol`), `workers = n` and `acceptors = n`, announced `url_port`, actual
+measured-phase completed requests (`completed`), `req_s`, `p50`, `p99`, zero
+`failed`/`errored`/`timeout`, `wall_s`, `h2load_finished_s`, `warmup_s`, `measure_s`, server CPU
+seconds (`server_cpu_s`, from the server process's `/proc/<pid>/stat` utime+stime delta), client
+CPU seconds (`client_cpu_s`, h2load user+system time), load average before and after
+(`load_before`/`load_after`, first field of `/proc/loadavg`), `server_connections`, and
+`client_connections`. Each `scaling-connection` line immediately after its `scaling` row records
+one accepted-loop/worker identity (`accepted_loop=<nat|none>`, the accepting loop id) and its
+`connections=<n>`, sorted by accepted-loop key, and the block's connections sum to the row's
+`server_connections`.
+
+`scaling-meta` records the timestamp, h2load, Lean, git head, and uname metadata; the arms,
+rounds, warmup, measure, clients, h2-streams, alternation, mode/route mappings,
+`count_convention`, `workers`, and `acceptors` fields; and the actual runtime topology, CPU
+affinity, and thread environment sampled at run time: `nproc`, `nproc_all` (`nproc --all`),
+`lscpu` summary fields, CPU online mask, process affinity `Cpus_allowed_list`, and
+`OMP_NUM_THREADS` and `LEAN_NUM_THREADS` (recorded as `unset` when absent). No fixed `nproc`
+number is assumed or documented here; the actual topology is whatever the run records, and
+`metadata.txt` holds the raw sampled topology and thread-environment output. Figures and
+snapshot values are never asserted by the contracts; only structure, bindings, and clean-run
+relations are checked.
+
+### Dry-run overrides and commands
+
+Short-window local dry-runs accept `--rounds`, `--warmup-seconds`, `--measure-seconds`,
+`--clients`, `--h2-streams`, and `--out` (positive integers for the numeric options; `--out`
+names a directory); `--help` prints the usage and exits 0 without starting a server. Run from the
+repository root through the dev shell:
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh
+nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh \
+  --rounds 2 --warmup-seconds 2 --measure-seconds 1 --out bench/results/shared-scaling-dry
+```
+
+The driver's shape contract and the updated serving-mode and usage contracts run through the
+same flake:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh
+nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
+nix develop "path:$PWD" -c bash bench/contracts/h2-serving-shape.sh
+```
+
+`shared-scaling-shape.sh` checks the fixed eight arms, their route/axis/count mapping, the
+alternating order and per-arm/round h2load duration/warmup argv, metadata and connection-row
+shape, raw files, and a bounded short-window dry-run. `serving-modes.sh` now includes the
+`h1-shared-group` and `h1-shared-group --workers 4` rows with their `serve-connection` rows, and
+`h2-serving-shape.sh` includes the `h1-shared-group` usage token. The historical 20-arm matrix,
+its driver, contract, and recorded rows remain unchanged.
+
+The harness is a workstation development-loop instrument on a shared host with no CPU pinning,
+loopback `127.0.0.1` traffic only, and the fixed 200-byte `bench-serving` response body, matching
+the caveat on the other workstation development-loop baselines in this document. Re-measure when
+the routes, the LeanIn runtime or pin, or `bench-serving` changes; a later run on the leased
+reference gcloud instance supplies the canonical baseline rows and replaces the workstation
+development-loop figures.
+
 ## Reproducing
 
 Run every command through the flake from the repository root. Raw benchmark output under
@@ -3736,6 +3872,20 @@ flake.
 
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --connections 4 --in-flight 4 --workers 4 --out bench/results/websocket-concurrent
+  ```
+
+- Focused scaling harness (fixed carrier-group arms `h1-shared-1`, `h1-shared-2`, `h1-shared-4`,
+  `h1-shared-8`, `h2-shared-1`, `h2-shared-2`, `h2-shared-4`, and `h2-shared-8`; default 5
+  alternating rounds with 2 s discard warmup and 10 s measured window; `h1-shared-n` drives
+  `serveSharedGroup` through `bench-serving --mode h1-shared-group` and `h2-shared-n` drives
+  `serveH2Inline` through `bench-serving --mode h2-shared`, while existing `h1-shared`/`serveShared`
+  is preserved for the historical 20-arm matrix; no reference baseline rows are recorded yet):
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh
+  nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh \
+    --rounds 2 --warmup-seconds 2 --measure-seconds 1 --out bench/results/shared-scaling-dry
+  nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh
   ```
 
 - Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-serve`;

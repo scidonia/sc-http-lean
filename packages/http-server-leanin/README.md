@@ -3,15 +3,17 @@
 The HTTP/1.1 and h2c server adapter over LeanIn's runtime. `HttpServerLeanin.serve` and
 `serveUpgrade` run on LeanIn's pinned group-carrier entrypoint: the caller supplies an executor,
 its own handler context, the carrier count and the address, the group starts one dedicated worker
-per carrier, and the package starts no loop or executor; the group and `serveShared` bind the
-callers' addresses.
+per carrier, and the package starts no loop or executor; the group (including `serveSharedGroup`)
+and `serveShared` bind the callers' addresses.
 Every accepted connection is a `PinnedConn`, so the request reads, the
 `PinnedHandler`/`PinnedUpgradeHandler` work and every socket write — and, on `serveUpgrade`, a
 handover continuation — stay on that connection's owner lane; a response body source's
 `openReader` and `next` run on the route-owned blocking pool. `serveShared` is the caller-owned
 route over a `ServerContext`: it is called on the caller's `withCarrierLoop` thread and binds and
-announces its own listener, and the package also ships `Std.Http`-shaped `StdHandler` and `Compat`
-compatibility routes. The four
+announces its own listener, and `serveSharedGroup` serves buffered HTTP/1 on the carrier-group
+queued-placement route with `p` workers = `p` carriers = `p` acceptors sharing one group-bound
+listener/port and accepted connection bodies placed on the runtime's shared work pool. The
+package also ships `Std.Http`-shaped `StdHandler` and `Compat` compatibility routes. The six
 core routes parse request heads and frame request bodies through the shared `Http.H1` and
 `Http.Wire` code; `serveH2` serves h2c HTTP/2 over the pure `Http.H2.Server` connection core,
 `serveH2Inline` exposes the same h2c route as the h2-shared serving shape with fixed inline
@@ -48,11 +50,22 @@ so the build runs from the package directory. The root dev shell provides the pi
 
 ## Routes
 
-`import HttpServerLeanin` brings in the context, all nine routes, and the server-sent-events
+`import HttpServerLeanin` brings in the context, all ten routes, and the server-sent-events
 response module.
+
+Every serving route is described on five axes: topology (`single` or `carrier-group`), placement
+(`pinned` or `queued`), handler contract (`streaming` or `buffered`), protocol (`h1` or `h2`), and
+the worker/accept count `n`. A `single` route has one acceptor and one worker, with the acceptor
+on worker 0 where named; a `carrier-group` route with `n` has `n` workers = `n` carriers = `n`
+acceptors, one acceptor on each carrier/worker, sharing one group-bound listener/port across the
+carriers. `pinned` placement runs the accepted connection body on its accepting owner lane;
+`queued` placement places the accepted connection body on the runtime's shared work pool with no
+per-connection pinned delivery route installed. A `streaming` handler runs with a live body
+cursor; a `buffered` handler receives the complete request body before dispatch.
 
 | Entry point | Route |
 | --- | --- |
+| `HttpServerLeanin.serveSharedGroup` | Carrier-group queued-placement buffered HTTP/1.1 route. Topology is `carrier-group`: `p` workers = `p` carriers = `p` acceptors, one acceptor on each carrier/worker, sharing one group-bound listener/port. Placement is `queued`: each accepted connection's body is placed on LeanIn's shared work pool with no per-connection pinned delivery route installed. Handler contract is `buffered` over the generic `SharedHandler Context` alias: the complete request body is read before dispatch and the response body is drained before the head declares its size; protocol is `h1`. The route takes the executor, caller handler context, `p`, address, handler, optional `RequestLimits`, `count?`, `forceHandoff` and `announce`, required `onBodyFailure : IO.Error → IO Unit`, and optional `onAccepted? : Option (Option Nat → IO Unit)`. A failure while serving one admitted connection is contained to that connection: the connection closes, `onBodyFailure` receives the error once, and the route keeps serving while its result stays `.ok ()`; a callback error, or a startup, accept, or close failure, surfaces in the route result. With `onAccepted? := some observe`, each accepted connection calls public `Conn.acceptedLoopId?` once and passes the result; `none` performs no observation call. `p = 1` is one worker = one carrier = one acceptor, the same route's single-carrier instance. Existing `serveShared` stays single/pinned/buffered/h1 unchanged. |
 | `HttpServerLeanin.serve` | Pinned group-carrier route. The group binds the caller's address on the executor's carriers and delivers each accepted connection as a `PinnedConn`; the handler is a `PinnedHandler Context` whose request body pulls and later work are pinned operations on that connection's owner lane, and whose optional response body source the route streams with every `openReader`/`next` on its blocking pool. The route reads each connection through `PinnedConn.recvWith?` under an optional trailing `(readControls : PinnedReadControls := {})`. |
 | `HttpServerLeanin.serveUpgrade` | Pinned group-carrier route that may hand a connection over. It runs the same accepted-connection path as `serve`, with the handler a `PinnedUpgradeHandler Context (UpgradeChannel cap)` whose `PinnedHandlerResult` is an ordinary response or a `PinnedHandover`; a handover's pinned continuation receives the bytes already read past the request head and an `UpgradeChannel` over the same accepted `PinnedConn`. An ordinary response is written exactly as `serve` writes it; a valid handover leaves the HTTP request loop for that connection. The required `onRefusal : HandoverRefusal → IO Unit` receives every refused handover. It takes the same trailing `readControls` parameter as `serve` and carries the route's resolved clock and controls on the accepted `UpgradeChannel`. |
 | `HttpServerLeanin.serveShared` | Caller-owned route. The caller creates the loop and executor with `Runtime.withCarrierLoop` and calls this route on that owning thread; it binds `address` on the context's loop, announces the bound address, and runs on LeanIn's single-owner direct route. Its body schedules the compiled connection machine on worker 0's pinned lane through public `Runtime.Spawn.spawnCallerLane` and returns after scheduling, with the machine's terminal forwarded to the route `CompletionOf`; a qualifying connection accepted on the loop owner thread is a direct view whose raw receive/send leaves take the owner-only direct slot table, and every other shape falls back to the general path unchanged. `count?` bounds the accepts, `announce` reports readiness, and the required `onBodyFailure` callback receives a contained per-connection body failure (a failure the callback raises is the route's error). The handler is a `HttpServerLeanin.SharedHandler (ServerContext cap)`, the complete request body is read before dispatch and handed over as a `BodyReader`, and the handler's response body is drained before the head declares its size. Its per-connection loop runs as a compiled `async def`/`recurse` machine over raw `Io.recvRaw`/`Io.sendAllRaw` leaves with one per-request `RawCell` completion slot; the route's one-final-response, containment and worker-0 lane contract is unchanged. |
@@ -137,7 +150,35 @@ the call's error; that fail-stop policy is available only by not using this adap
 `StdHandler` and `Compat` serve the caller-bound listener, accept until the caller's executor
 reports stopping, and then drain the connections already in flight.
 
-The four core routes answer a request whose framing fields they cannot process before the handler
+On the five axes `serveShared` is single/pinned/buffered/h1: one caller-owned loop with 1
+acceptor and 1 worker, the acceptor being worker 0 on that loop, and the compiled connection
+body scheduled on worker 0's pinned lane; the existing `bench-serving --mode h1-shared` mode
+drives it and is preserved for the historical 20-arm matrix.
+
+`serveSharedGroup` serves HTTP/1.1 on the carrier-group/queued/buffered/h1 route. The caller
+supplies the executor, its own generic handler `Context`, `p` carriers, the address, a
+`SharedHandler Context` handler, optional `RequestLimits`, optional `count?`, `forceHandoff` and
+`announce` startup controls, the required `onBodyFailure : IO.Error → IO Unit` callback, and
+optional `onAccepted? : Option (Option Nat → IO Unit)`. On the five axes: topology is
+`carrier-group`, with `p` workers = `p` carriers = `p` acceptors, one acceptor on each
+carrier/worker sharing one group-bound listener/port; placement is `queued`, with each accepted
+connection's body placed on LeanIn's shared work pool and no per-connection pinned delivery route
+installed; handler contract is `buffered` over the `SharedHandler` alias (`Context → Http.Server.Request → LeanIn.Task.EAsync IO.Error Http.Server.Response`; the identifier names the
+handler type, not a placement), so the complete request body is read before dispatch and the
+response body is drained before the head declares its size; protocol is `h1`. Request semantics
+match `serveShared`: request-limits refusals, keep-alive reuse, at most one final response per
+exchange, and a complete buffered response. A failure while serving one admitted connection is
+contained to that connection: the connection closes, `onBodyFailure` receives the error once, and
+the route keeps serving while its result stays `.ok ()`; a failure raised by `onBodyFailure`
+itself propagates as the route's result error, and startup, accept, or close failures surface in
+the route result as well. When `onAccepted?` is `some observe`, each accepted connection calls
+public `Conn.acceptedLoopId?` once and passes the result to `observe`; `none` performs no
+observation call, and observation changes no serving semantics. `p = 1` is one worker = one
+carrier = one acceptor, the same route's single-carrier instance. The existing `serveShared`
+stays single/pinned/buffered/h1 unchanged. An owner-pinned carrier-group buffered h1 shape is
+not provided by these routes and is not a scaling arm.
+
+The six core routes answer a request whose framing fields they cannot process before the handler
 runs. A malformed, non-decimal, or duplicated `Content-Length`, a `Content-Length` together with
 `Transfer-Encoding`, a transfer-coding list that does not end in `chunked`, or a `chunked` coding
 before the final one is `400`; a final `chunked` behind a coding this server does not decode is
@@ -145,7 +186,7 @@ before the final one is `400`; a final `chunked` behind a coding this server doe
 returned as an ordinary response before any response byte is written; the only switching-protocols
 head they write is a `serveUpgrade` handover.
 
-The four core routes reuse the connection for the next request when the request and the response
+The six core routes reuse the connection for the next request when the request and the response
 are both HTTP/1.1 and neither names `Connection: close`; any other ordinary exchange ends the
 connection after its response. A connection a `serveUpgrade` handover took over never returns to
 the HTTP request loop.
@@ -274,7 +315,13 @@ it starts: an absent value leaves the stage instrument dormant with no clock rea
 touch, while its value names a dump path optionally followed by `|N` to sample one request in
 `N` (default 64; an empty path uses `/tmp/h2-stage-instrument.dump`), keeps a bounded ring of
 1024 request records (oldest overwritten), and writes one single-line record per sampled
-request at route end; no request or option field is added to the public surface.
+request at route end; no request or option field is added to the public surface. On the five
+axes `serveH2` is carrier-group/pinned/streaming/h2 with `n` workers = `n` carriers = `n`
+acceptors, one per carrier/worker; `H2Handler` receives an `H2Request` whose `body` is a live
+`H2BodyReader` cursor. An optional trailing `onAccepted? : Option (Option Nat → IO Unit) := none`
+observes accepted connections: with `some observe`, each accepted connection calls public
+`PinnedConn.acceptedLoopId?` once on its owner lane and passes the result to `observe` before
+serving; `none` performs no observation call, and observation changes no serving semantics.
 
 `serveH2`'s failure policy: a handler or response-policy failure before any response byte is
 stream-local: the route writes `RST_STREAM(INTERNAL_ERROR)` for that stream, writes no response
@@ -329,7 +376,13 @@ buffered on the connection's owner lane, and the handler computation runs on tha
 the next inline stream's handler starting only after the previous one returns — handler execution
 is serialized per connection. The connection machine, reader, writer, body cursors, failure
 policy, blocking-pool response sources, stage instrument and group startup controls are `serveH2`'s
-unchanged; `serveH2` and `H2Options` keep their existing behavior.
+unchanged; `serveH2` and `H2Options` keep their existing behavior. On the five axes
+`serveH2Inline` is carrier-group/pinned/streaming/h2 with `n` workers = `n` carriers = `n`
+acceptors, one per carrier/worker. It is the route the focused `h2-shared-n` arms drive
+(`bench-serving --mode h2-shared --workers n` for `n` in `{1,2,4,8}`). Its optional trailing
+`onAccepted? : Option (Option Nat → IO Unit) := none` observes accepted connections through
+`PinnedConn.acceptedLoopId?` on each connection's owner lane, with `none` performing no
+observation call.
 
 `serveH2Shared` is the caller-owned h2c route on LeanIn `v0.26.0`'s public `Runtime.servePinned`.
 It takes the caller's `CarrierLoop`, executor, handler context, address, `H2Handler Context`,
@@ -345,7 +398,9 @@ each stream's handler runs on the connection's owner lane and mailbox dispatch i
 The route owns a response-source blocking pool of width 4 and shuts it down with
 `shutdownAndWait` after the runtime call returns or throws, which waits for every worker and is
 unbounded if a response-source job never returns, and it reads the diagnostic
-`H2_STAGE_INSTRUMENT` exactly as `serveH2` does.
+`H2_STAGE_INSTRUMENT` exactly as `serveH2` does. On the five axes `serveH2Shared` is
+single/pinned/streaming/h2: one caller-owned `CarrierLoop` with 1 acceptor on the caller loop and
+worker 0. It is not a scaling arm of the focused harness and takes no `onAccepted?` parameter.
 
 On executor stop, `Runtime.servePinned` closes registered pinned awaits with
 `LeanIn.Runtime.pinnedClosedMessage`. The route stays in flight while an admitted body is parked
@@ -451,8 +506,8 @@ claimed.
 Run the build and the package checks from the repository root through the root dev shell. No check
 target is a default target and none takes arguments. The C3–C12 route checks, the W2 upgrade
 contract, the C2 pinned-upgrade contract, the H1 machine-seam contract, the H1 compatibility
-fast-path contract, the H1 shared fast-path contract, the H1 shared-loop check, the H1 fast-path
-adoption contract, the eight HTTP/2
+fast-path contract, the H1 shared fast-path contract, the H1 shared-loop check, the H1
+shared-group contract, the H1 fast-path adoption contract, the eight HTTP/2
 route contracts, and the two pinned-receive contracts under `check/contracts/` each bind a loopback
 listener with a check-owned client; the HTTP/2 seam contract binds one `127.0.0.1` listener per
 scenario and drives it with the repository's own HTTP/2 client stack, the HTTP/2 outbound seam
@@ -485,6 +540,10 @@ refusal with zero response bytes beside a normal response parsing as exactly one
 response, and the late raw-failure paths (a pending raw item
 throw contained to its connection with a same-run control, and a synchronous or scheduled raw
 throw after settlement becoming the route's exact error without calling `onBodyFailure`); the H1
+shared-group contract drives the public `HttpServerLeanin.serveSharedGroup` route over
+check-owned loopback for carrier-group/queued/buffered/h1: p=2 carrier-group listener/port and
+buffered handler exchange, refusal paths, containment and callback-error propagation,
+accepted-connection observation, and the p=1 single-carrier instance; the H1
 fast-path adoption contract drives the public `Runtime.Pinned.start`/`startOn`/`startShared`/
 `startOnShared` and `PinnedEntry.await`/`awaitShared`/`cancelShared` entry with loopback client
 streaming over a check-owned peer, the public `Task.Async.currentOwnerLane?`/`worker?`
@@ -500,7 +559,8 @@ check module with `Lean.importModules`. Because it resolves
 every check module, the block below builds every check target before it, including
 `http-server-leanin-h1-machine-contract`, `http-server-leanin-h1-compat-fastpath-contract`,
 `http-server-leanin-h1-shared-fastpath-contract`, `http-server-leanin-h1-shared-loop-contract`,
-`http-server-leanin-h1-fastpath-adoption-contract`, `http-server-leanin-h2-shared-serve-contract`,
+`http-server-leanin-h1-shared-group-contract`, `http-server-leanin-h1-fastpath-adoption-contract`,
+`http-server-leanin-h2-shared-serve-contract`,
 `http-server-leanin-h2-caller-owned-serve-contract`, and `http-server-leanin-c12-check`. No external
 network,
 external peer process, or fixture file is involved; `lake` may fetch the pinned LeanIn and
@@ -529,6 +589,8 @@ nix develop "path:$PWD" -c bash -c '
   lake exe http-server-leanin-h1-shared-fastpath-contract &&
   lake build http-server-leanin-h1-shared-loop-contract &&
   lake exe http-server-leanin-h1-shared-loop-contract &&
+  lake build http-server-leanin-h1-shared-group-contract &&
+  lake exe http-server-leanin-h1-shared-group-contract &&
   lake build http-server-leanin-h1-fastpath-adoption-contract &&
   lake exe http-server-leanin-h1-fastpath-adoption-contract &&
   lake build http-server-leanin-h1-machine-contract &&
@@ -584,6 +646,7 @@ nix develop "path:$PWD" -c bash -c '
 
 | Target | What it checks |
 | --- | --- |
+| `http-server-leanin-h1-shared-group-contract` | Check-owned loopback contract for the public `HttpServerLeanin.serveSharedGroup` route (carrier-group/queued/buffered/h1), 164 assertions across rows R1–R6 with no measured values asserted: `carrier-group-listener-port-p2` (single announce on IPv4 loopback nonzero port, two carriers with distinct thread ids and loop observations `[0,1]`, both clients on one port get the fixed 200-byte body with explicit `Content-Length`, `onAccepted?` once per accept with ids in `Carriers.tids`, route `.ok`, clean teardown, no body failures); `queued-buffered-handler-exchange-p2` (keep-alive bodyless, fixed, chunked-with-trailer, second-bodyless and close exchange bound to scripted statuses, bodies and `Content-Length`, complete request bodies observed by the buffered handler before response, reusable responses with no `Connection` field, close response with exactly one `Connection: close` and closed follow-up, informational 101 committing zero bytes beside a same-run 200 control); `queued-refusal-paths-p2` (431 over-cap head, 400 duplicate `Content-Length`, 413 over-cap fixed body and 431 over-cap chunked trailer each close with no handler invocation, then a same-run valid 200/body control with the handler register containing only that control); `queued-containment-and-callback-error-p2` (contained handler throw reports the exact error once to `onBodyFailure` with zero response bytes, route `.ok ()`, and a following 200 control served; a fresh route with throwing `onBodyFailure` returns the exact callback error as the route result with zero response bytes and the callback register holding the exact handler error once); `queued-p1-single-carrier` (p=1 announces once, returns one carrier with worker index `[0]`, `onAccepted?` entry some id in carrier tids, scripted 200 response, and p=1 contained failure with a following 200 control and route `.ok ()`); `queued-accepted-connection-observation` (p=2 four connections invoke `onAccepted?` exactly four times with every value a member of `Carriers.tids`, all responses exact, and a same-run `onAccepted? := none` control serves the same responses with route `.ok ()`). |
 | `http-server-leanin-c2-pinned-upgrade-contract` | Check-owned contract for the pinned `serveUpgrade` handover: the raw bytes after the parsed head equal the shared tail the client sent, the channel response equals the continuation's sent bytes, a typed refusal emits no wire byte, and the route keeps serving after it. |
 | `http-server-leanin-c3-check` | `serve` forwards its handler's status and body source over the pinned group-carrier route with a caller-owned handler context. |
 | `http-server-leanin-c4-check` | `serveShared` does the same on the caller-owned route, including its status and informational-refusal policy. |
