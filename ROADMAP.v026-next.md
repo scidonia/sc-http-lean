@@ -9,6 +9,7 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
 - **Client performance package:** #196 focused harness/Node-hyper anchors/pre-optimization baseline; #197 investigation; #198 fast paths; #199 multi-worker scaling/anchors. C2/C3/C4 depend on the earlier baseline/investigation; C3/C4 can proceed in parallel and reconcile shared bench/docs surfaces advisory at acceptance.
 - **Remaining H1 shapes:** #192 carrier-group pinned buffered (shape 1), #193 single-acceptor queued buffered, #194 single-acceptor pinned streaming, chained so shared `Server.lean`/bench/docs edits serialize.
 - **Rename (#195)** runs after the route-shape and H2 fast-path items so it incorporates the final route/benchmark names; legacy `shared` identifiers remain readable until then and are defined through the topology/placement/handler-contract/protocol/count axes.
+- **sc-tls v0.8.0 bump (#205, D1)** is an additive, independent dependency bump: v0.8.0's `Tls.Handshake` is a new record-free TLS 1.3 handshake surface for future QUIC/h3, `Tls.Session` behavior is unchanged, and our dev shell OpenSSL (3.5.8) satisfies its 3.5.0 minimum. D1 pins v0.8.0 across all surfaces, updates pin docs/AGENTS, and runs the TLS/transport/websocket/interop contracts; it does not adopt or use `Tls.Handshake` yet.
 - **Final verification (#203)** records final gate/benchmark/doc rows after all items land; historical rows remain preserved.
 - **Not in this wave / later:** LeanIn #261 slice B; node-cluster/hyper anchor follow-ups beyond the client scaling item; H2 queue/priority API, extra connections per worker, idle eviction/background reconnect, cookies/compression, WebSocket facade, actual H3 transport, proxy CONNECT; old open parent trackers #128/#141/#142/#143 were superseded by the merged v0.25 child items.
 
@@ -357,6 +358,51 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
       "commit": "bench: add client scaling and cluster anchors"
     },
     {
+      "id": "D1",
+      "overlap": "advisory",
+      "overlapNote": "Pin surfaces (bench/package/test lakefiles/manifests) and pin documentation (README/AGENTS/PERFORMANCE/package READMEs) are shared additively with active H2R/B3/C1 and later C2-C4/V2; advisory, reconcile at acceptance; no source behavior changes.",
+      "title": "Bump sc-tls-lean to v0.8.0 (record-free TLS 1.3 handshake surface; additive pin refresh)",
+      "outcome": "Pins sc-tls-lean v0.8.0 (tag 766d720d0cc55416b634772b192f807265c2e6c2, release 2026-12-19T14:16:23Z) across all bench/package/test lakefiles/manifests with materialized rev read-back; confirms compile-time OpenSSL >=3.5.0 (current dev shell OpenSSL 3.5.8) and that Tls.Session behavior is unchanged; does not adopt/use Tls.Handshake (future QUIC/h3 item only); updates current-pin docs/AGENTS/README/PERFORMANCE statements without rewriting historical rows; runs standard full gate plus transport-leanin/transport-std/websocket-leanin/websocket-std/interop mTLS/H2/WS and TLS contracts green on final bytes; #205 closes.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "bench/lake-manifest.json",
+        "packages/http-server-leanin/check/contracts/lakefile.lean",
+        "packages/http-server-leanin/check/contracts/lake-manifest.json",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/lake-manifest.json",
+        "packages/transport-leanin/lakefile.lean",
+        "packages/transport-leanin/lake-manifest.json",
+        "packages/transport-std/lakefile.lean",
+        "packages/transport-std/lake-manifest.json",
+        "packages/websocket-leanin/lakefile.lean",
+        "packages/websocket-leanin/lake-manifest.json",
+        "packages/websocket-std/lakefile.lean",
+        "packages/websocket-std/lake-manifest.json",
+        "tests/interop/h2/lakefile.lean",
+        "tests/interop/h2/lake-manifest.json",
+        "tests/interop/mtls/lakefile.lean",
+        "tests/interop/mtls/lake-manifest.json",
+        "tests/interop/ws/lakefile.lean",
+        "tests/interop/ws/lake-manifest.json",
+        "tests/sse/lakefile.lean",
+        "tests/sse/lake-manifest.json",
+        "tests/suite/lakefile.lean",
+        "tests/suite/lake-manifest.json",
+        "docs/PERFORMANCE.md",
+        "README.md",
+        "AGENTS.md",
+        "packages/transport-leanin/README.md",
+        "packages/transport-std/README.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "evidence": [
+        "all sc_tls pins read back v0.8.0 tag commit; OpenSSL version and Tls.Session-change audit recorded; no Tls.Handshake adoption",
+        "standard full gate and TLS/mTLS/transport/websocket/interop contracts green on final bytes; docs/AGENTS pin statements accurate"
+      ],
+      "commit": "deps: bump sc-tls-lean to v0.8.0"
+    },
+    {
       "id": "V2",
       "overlap": "advisory",
       "overlapNote": "Final verification/docs after all items; owns final PERFORMANCE/AGENTS/README and doc-shape contracts, advisory with all preceding doc edits.",
@@ -373,7 +419,8 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
         "C1",
         "C2",
         "C3",
-        "C4"
+        "C4",
+        "D1"
       ],
       "ownedPaths": [
         "docs/PERFORMANCE.md",
