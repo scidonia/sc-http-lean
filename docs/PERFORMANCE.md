@@ -465,10 +465,10 @@ Run at git head `978479b` (LeanIn v0.26.0, Lean 4.35.0, Node v24.21.0, hyper 1.1
 | `h2-serve-4` | 8818.73 (7115.04–9981.53) | 9981.53 | 7115.04 | 8818.73 | `serveH2` per-stream mailbox dispatch, 4 carriers (`bench-serving --mode h2-serve --workers 4`); `-p h2c -m 8` |
 | `h2-inline` | 9262.87 (9067.28–9281.89) | 9281.89 | 9067.28 | 9262.87 | `serveH2` inline selection (no per-stream mailbox), 1 carrier; `-p h2c -m 8` |
 | `h2-inline-m1` | 8277.57 (7844.72–8402.75) | 7844.72 | 8277.57 | 8402.75 | `serveH2` inline selection (no per-stream mailbox), 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
-| `h2-inline-4` | 7237.59 (7215.12–7241.18) | 7241.18 | 7215.12 | 7237.59 | `serveH2Inline` per-connection owner-lane inline selection, 4 carriers (`bench-serving --mode h2-inline --workers 4`); `-p h2c -m 8` |
-| `h2-shared` | 9132.14 (9006.42–9425.96) | 9132.14 | 9425.96 | 9006.42 | `serveH2Shared` caller-owned carrier-loop route, 1 carrier; `-p h2c -m 8` |
-| `h2-shared-m1` | 7915.39 (7723.49–8184.45) | 7915.39 | 7723.49 | 8184.45 | `serveH2Shared` caller-owned carrier-loop route, 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
-| `h2-shared-4` | 7067.11 (6287.52–7530.10) | 7067.11 | 6287.52 | 7530.10 | `serveH2Shared` caller-owned carrier-loop route, 4 carriers (`bench-serving --mode h2-shared --workers 4`); `-p h2c -m 8` |
+| `h2-inline-4` | 7237.59 (7215.12–7241.18) | 7241.18 | 7215.12 | 7237.59 | `serveH2` inline selection (no per-stream mailbox), 4 carriers (`bench-serving --mode h2-inline --workers 4`); `-p h2c -m 8` |
+| `h2-shared` | 9132.14 (9006.42–9425.96) | 9132.14 | 9425.96 | 9006.42 | `serveH2Inline` route (shared-serve serving shape), 1 carrier; `-p h2c -m 8` |
+| `h2-shared-m1` | 7915.39 (7723.49–8184.45) | 7915.39 | 7723.49 | 8184.45 | `serveH2Inline` route (shared-serve serving shape), 1 carrier; matched `-p h2c -m 1 -c 4` (4 outstanding) |
+| `h2-shared-4` | 7067.11 (6287.52–7530.10) | 7067.11 | 6287.52 | 7530.10 | `serveH2Inline` route (shared-serve serving shape), 4 carriers (`bench-serving --mode h2-shared --workers 4`); `-p h2c -m 8` |
 | `node-h2` | 66155.94 (60706.50–69323.13) | 66155.94 | 60706.50 | 69323.13 | anchor: `node:http2`, Node v24.21.0; `-p h2c -m 8` |
 | `node-h2-m1` | 44675.77 (38793.82–45729.34) | 44675.77 | 38793.82 | 45729.34 | anchor: `node:http2`, Node v24.21.0; matched `-p h2c -m 1 -c 4` (4 outstanding) |
 | `hyper-h2` | 330011.22 (329077.27–338317.88) | 330011.22 | 329077.27 | 338317.88 | anchor: hyper 1.13.1 on Tokio 1.54.2; `-p h2c -m 8` |
@@ -550,11 +550,15 @@ shared; the dispatch selection is the difference. On this machine the inline sel
 than the per-stream mailbox in both the `-m 8` and matched `-m 1` pairs: at `-p h2c -m 8`,
 `h2-inline` median 9262.87 req/s (9067.28–9281.89) against `h2-serve` median 7950.55 req/s
 (7658.72–8188.27); at `-p h2c -m 1 -c 4`, `h2-inline-m1` median 8277.57 req/s (7844.72–8402.75)
-against `h2-serve-m1` median 6809.37 req/s (6618.13–7240.56). The caller-owned `serveH2Shared`
-route lands close to the inline selection at one carrier: `h2-shared` median 9132.14 req/s
-(9006.42–9425.96) and `h2-shared-m1` median 7915.39 req/s (7723.49–8184.45); the four-carrier
-variants (`h2-inline-4`, `h2-shared-4`) are slower than their one-carrier counterparts on this
-guest, while `h2-serve-4` was the noisiest arm.
+against `h2-serve-m1` median 6809.37 req/s (6618.13–7240.56). The `h2-shared` mode drives
+`serveH2Inline` (the shared-serve serving shape, fixed inline dispatch) and lands close to the
+`h2-inline` selection at one carrier: `h2-shared` median 9132.14 req/s (9006.42–9425.96) and
+`h2-shared-m1` median 7915.39 req/s (7723.49–8184.45); the four-carrier variants (`h2-inline-4`,
+`h2-shared-4`) are slower than their one-carrier counterparts on this guest, while `h2-serve-4`
+was the noisiest arm. The caller-owned `serveH2Shared` entry point is covered by
+`H2CallerOwnedServeContract` but is not a separate arm in this serving matrix;
+`bench-serving --mode h2-shared` drives `serveH2Inline`, and `h2-inline` drives `serveH2`'s
+`.inline` dispatch.
 
 An immediate repeat of the full serving matrix on the same reference instance reproduced every
 arm's median within ±7% except `h2-serve-4` (-15.0%, the noisiest 4-carrier arm); `h1-shared`
