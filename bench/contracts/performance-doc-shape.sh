@@ -50,7 +50,12 @@
 # heading order, construction, arm and workload definitions, backpressure
 # limit, metadata, commands, pending reference baseline, limits, and cadence
 # facts, asserts that section records no reference-instance baseline rows, and
-# carries the section's no-baseline-row and whole-document guards.
+# carries the section's no-baseline-row and whole-document guards. It also
+# carries the LeanIn H2 duplex receive-cancellation finding subsection with its
+# issue #211 production race evidence, symptoms, stability, server strace,
+# pre-optimization finding/limit, stable-arm bounded-contract scope and exact
+# n4/n8 H2 duplex exemptions, full harness/matrix selectability, pending
+# canonical baseline stable-arm choice/limitation, and revisit-after-fix facts.
 # Run from the repository root.
 set -u
 
@@ -3257,6 +3262,30 @@ if [ "$group_fail" -eq 0 ]; then
   printf 'PASS headings-focused-client: focused client performance harness heading present once in required line order\n'
 fi
 
+group_fail=0
+focused_duplex_heading='### LeanIn H2 duplex receive-cancellation finding'
+focused_duplex_heading_count="$(grep -cxF -- "$focused_duplex_heading" "$doc" || true)"
+if [ "${focused_duplex_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-focused-client-duplex: duplex receive-cancellation heading appears %s times, expected exactly 1\n' "${focused_duplex_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+focused_duplex_line="$(awk -v h="$focused_duplex_heading" '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$focused_duplex_line" ] || [ -z "$focused_client_line" ] ||
+  [ -z "$focused_client_repro_line" ]; then
+  printf 'FAIL headings-focused-client-duplex: required headings for line order missing (focused client harness, duplex finding, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$focused_client_line" -lt "$focused_duplex_line" ] && [ "$focused_duplex_line" -lt "$focused_client_repro_line" ]; }; then
+  printf 'FAIL headings-focused-client-duplex: heading line order invalid (focused client harness %s, duplex finding %s, Reproducing %s)\n' \
+    "$focused_client_line" "$focused_duplex_line" "$focused_client_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-focused-client-duplex: duplex receive-cancellation finding heading present once in required line order\n'
+fi
+
 focused_client_section="$(awk -v h="$focused_client_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
 focused_client_flat="$(printf '%s\n' "$focused_client_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
 group_fail=0
@@ -3324,6 +3353,14 @@ require_focused_client_fact fc-h2-too-many 'when hyper splits 512-byte chunks in
 require_focused_client_fact fc-h2-fragmentation 'a cancelled stream also leaves in-flight frames that fragment the next stream'"'"'s frames on a reused connection.'
 require_focused_client_fact fc-h2-prefix 'LeanIn H2 backpressure therefore consumes and validates a fixed 98,304-byte (96 KiB) prefix, which crosses the 64 KiB window and stays below the frame cap, then cancels the stream; each operation uses a fresh worker-bound `Standalone` connection on its lane (`handshake=cold`), and the row appends `backpressure_prefix_bytes=98304 backpressure_cancel=true`.'
 require_focused_client_fact fc-h2-finding 'This is a pre-optimization finding and limit, not harness success for a full-body response.'
+require_focused_client_fact fc-duplex-issue 'tracked as separate bug issue #211, `http/lean-in client: concurrent H2 duplex receive cancellation drops in-flight HEADERS/DATA`.'
+require_focused_client_fact fc-duplex-waitread 'Production `TransportLeanin.Client.H2Connection.waitRead` arms `readStop?` with `PinnedConn.recvWith?`, and `notifyWork` cancels that stop on queued `.bodyChunk` or `.pull` commands; an in-flight native recv completion can be discarded, losing in-flight HEADERS or DATA.'
+require_focused_client_fact fc-duplex-symptoms 'The client-visible symptoms are `chunk N bytes mismatch` and `Http.H2.ProtocolError.unexpectedFrame (FrameType.data)`.'
+require_focused_client_fact fc-duplex-strace 'Server strace across failing runs showed zero server frame errors: HEADERS preceded DATA, the exact `0x71..0x78` chunks arrived in order, and no streams overlapped.'
+require_focused_client_fact fc-duplex-stability '`lean-client-n1`, `lean-client-n2`, `lean-standalone`, and `lean-originpool` were stable, while `lean-client-n8` was intermittent under load, and server pacing did not eliminate the failure.'
+require_focused_client_fact fc-duplex-finding 'This is recorded as a pre-optimization correctness finding and limit, not harness success or a fabricated pass; no production fix is included in this change.'
+require_focused_client_fact fc-duplex-contract-scope 'The bounded contract `bench/contracts/client-perf-shape.sh` therefore exercises H2 duplex rows on the stable Lean arms `lean-client-n1`, `lean-client-n2`, `lean-standalone`, and `lean-originpool` (beside the Node and hyper anchors) and exempts exactly the two rows `lean-client-n4` H2 duplex and `lean-client-n8` H2 duplex with the documented exemption naming the stable-arm scope and the production race.'
+require_focused_client_fact fc-duplex-harness-matrix 'The full harness and matrix in `bench/scripts/run-client-perf.sh` still support all 13 arms and all 8 workloads, including `lean-client-n4` and `lean-client-n8` H2 duplex when selected via `run-client-perf.sh`; the exemption narrows only the bounded shape contract coverage, not the harness. No retry-as-pass or masking is used.'
 require_focused_client_fact fc-common-peer 'The common fast peer is `anchor-hyper` in server role for both protocols and every workload.'
 require_focused_client_fact fc-node-server-unchanged 'the Node server `bench/anchor-node/server.mjs` is unchanged.'
 require_focused_client_fact fc-headroom-row 'each `hyper-h1-multi` and `hyper-h2-multi` `cperf` row is followed by one `cperf-headroom` row with the same 28 core fields plus `source_arm=hyper-<proto>-multi`, derived from that client row with no separate headroom process.'
@@ -3347,16 +3384,19 @@ require_focused_client_fact fc-pending-owned 'The baseline run is owned outside 
 require_focused_client_fact fc-pending-bounded 'its bounded selection runs all 13 arms for `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure.'
 require_focused_client_fact fc-pending-no-placeholders 'The canonical rows will follow in a later documentation commit; no rows or placeholders are recorded here.'
 require_focused_client_fact fc-pending-full-optional 'The prepared full default matrix command is documented as an available run command, not a requirement for that baseline, and the full matrix has not been run or recorded here:'
+require_focused_client_fact fc-pending-stable-duplex 'The canonical reference baseline remains pending and outside-owned; the reference-instance run owner chooses the stable duplex arms for the baseline and records the issue #211 limitation with the baseline.'
 require_focused_client_fact fc-reference-needs '(spot `c4-highcpu-8`, 8 vCPU and 16 GB, or a documented equivalent), no desktop session or background load, the Lean toolchain from the copied store closure (`lean-toolchain` 4.35.0) with materialized `leanin` `v0.26.0` (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`) and `sc_tls` `v0.7.0` (`bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`) git dependencies, Node 24 and cargo/rustc from the dev shell with the hyper anchor release build offline-capable, a writable untracked `--out` path, and enough time for the bounded selection.'
 require_focused_client_fact fc-reference-records 'The run records its actual git HEAD, LeanIn pin, host and topology metadata, load before and after, commands, and raw output path with the canonical baseline when recorded.'
 require_focused_client_fact fc-limits-loopback 'Rows are same-host loopback client-and-peer measurements, so they include peer and client CPU together and are not server-only attribution'
 require_focused_client_fact fc-limits-arms 'not every possible client configuration and no multi-process cluster or worker-process client variants'
 require_focused_client_fact fc-limits-concurrency 'H1 concurrency is bounded by the `maxConnections` sweep and H2 concurrency by `m=8` and the declared 1/8/32/64 sweep.'
 require_focused_client_fact fc-limits-prefix 'The LeanIn H2 backpressure rows are validated-prefix plus cancel rows, not full-body rows.'
+require_focused_client_fact fc-limits-duplex 'The LeanIn H2 duplex rows are subject to the production receive-cancellation race documented under **LeanIn H2 duplex receive-cancellation finding**; bounded contract coverage uses the stable Lean arms and exempts exactly `lean-client-n4` and `lean-client-n8` H2 duplex, while the full harness keeps all 13 arms and 8 workloads selectable.'
 require_focused_client_fact fc-limits-dry-runs 'local checks use bounded dry-runs or selected arms and workloads.'
 require_focused_client_fact fc-limits-remeasure 'Re-measure the focused rows when the client facade, the LeanIn runtime or pin, the anchors, the peer, or `run-client-perf.sh` changes.'
+require_focused_client_fact fc-limits-revisit 'Revisit the duplex exemption only after a verified production fix for issue #211.'
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS focused-client-facts: focused client performance harness construction, arms, workloads, backpressure limit, metadata, commands, pending baseline, limits, and cadence facts present\n'
+  printf 'PASS focused-client-facts: focused client performance harness construction, arms, workloads, backpressure limit, duplex receive-cancellation finding and exemption, metadata, commands, pending baseline, limits, and cadence facts present\n'
 fi
 
 group_fail=0

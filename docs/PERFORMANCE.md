@@ -374,7 +374,8 @@ canonical rows will follow in a later documentation commit. The historical clien
 `cfbench` rows remain preserved as workstation development-loop smoke and history, not canonical
 figures. For the focused client rows, re-measure when the client facade, the LeanIn runtime or
 pin, the anchors, the peer, or `run-client-perf.sh` changes; a later reference-instance run
-replaces the pending baseline as the canonical client rows.
+replaces the pending baseline as the canonical client rows. Revisit the LeanIn H2 duplex
+bounded-contract exemption only after a verified production fix for issue #211.
 
 ### Superseded 9-arm serving matrix (2026-12-16T19:23:51Z)
 
@@ -3820,7 +3821,8 @@ The peer serves the same workload semantics through `anchor-hyper --role server 
 - `duplex` (H2 only): POST `/` with a request body source of eight 512-byte pieces (piece `i` is
   512 copies of `0x31 + i`) and a response of eight 512-byte chunks (chunk `i` is 512 copies of
   `0x71 + i`); both sides stream and validate interleaved delivery. H1 and `std-standalone` do not
-  run it.
+  run it. LeanIn H2 duplex rows carry the pre-optimization correctness finding recorded under
+  **LeanIn H2 duplex receive-cancellation finding** below.
 - `subscription` (H2 only): GET `/`, status 200 with eight 512-byte message chunks (chunk `i` is
   512 copies of `0x61 + i`); LeanIn receives `.message` events through `.subscription` and calls
   `complete`, while Node and hyper consume incremental response chunks. H1 and `std-standalone` do
@@ -3840,6 +3842,29 @@ The peer serves the same workload semantics through `anchor-hyper --role server 
   operation uses a fresh worker-bound `Standalone` connection on its lane (`handshake=cold`), and
   the row appends `backpressure_prefix_bytes=98304 backpressure_cancel=true`. This is a
   pre-optimization finding and limit, not harness success for a full-body response.
+
+### LeanIn H2 duplex receive-cancellation finding
+
+LeanIn H2 duplex rows expose a pre-optimization production correctness finding tracked as separate
+bug issue #211, `http/lean-in client: concurrent H2 duplex receive cancellation drops in-flight HEADERS/DATA`. Production `TransportLeanin.Client.H2Connection.waitRead` arms `readStop?` with
+`PinnedConn.recvWith?`, and `notifyWork` cancels that stop on queued `.bodyChunk` or `.pull`
+commands; an in-flight native recv completion can be discarded, losing in-flight HEADERS or DATA.
+The client-visible symptoms are `chunk N bytes mismatch` and
+`Http.H2.ProtocolError.unexpectedFrame (FrameType.data)`. Server strace across failing runs showed
+zero server frame errors: HEADERS preceded DATA, the exact `0x71..0x78` chunks arrived in order,
+and no streams overlapped. `lean-client-n1`, `lean-client-n2`, `lean-standalone`, and
+`lean-originpool` were stable, while `lean-client-n8` was intermittent under load, and server
+pacing did not eliminate the failure. This is recorded as a pre-optimization correctness finding
+and limit, not harness success or a fabricated pass; no production fix is included in this change.
+
+The bounded contract `bench/contracts/client-perf-shape.sh` therefore exercises H2 duplex rows on
+the stable Lean arms `lean-client-n1`, `lean-client-n2`, `lean-standalone`, and `lean-originpool`
+(beside the Node and hyper anchors) and exempts exactly the two rows `lean-client-n4` H2 duplex
+and `lean-client-n8` H2 duplex with the documented exemption naming the stable-arm scope and the
+production race. The full harness and matrix in `bench/scripts/run-client-perf.sh` still support
+all 13 arms and all 8 workloads, including `lean-client-n4` and `lean-client-n8` H2 duplex when
+selected via `run-client-perf.sh`; the exemption narrows only the bounded shape contract coverage,
+not the harness. No retry-as-pass or masking is used.
 
 ### Fast peer, headroom, CPU, and metadata
 
@@ -3883,7 +3908,11 @@ nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
 `client-perf-shape.sh` checks the declared 13 arms and 8 workloads, the 40-key metadata block,
 the 28/30-key `cperf` and 29-key `cperf-headroom` rows, alternating round order, raw `.row` files,
 `metadata.txt`, CPU/load/pinning fields, cleanup, parser controls, and a bounded dry-run, without
-asserting measured values. `anchor-workloads.sh` checks the `anchor-hyper` server workload modes
+asserting measured values. Its bounded duplex selections exercise the stable Lean arms
+`lean-client-n1`, `lean-client-n2`, `lean-standalone`, and `lean-originpool` and exempt exactly
+`lean-client-n4` and `lean-client-n8` H2 duplex under the documented finding, while the full
+harness keeps all 13 arms and 8 workloads and those rows selectable. `anchor-workloads.sh` checks
+the `anchor-hyper` server workload modes
 and Node/hyper client anchors on loopback. The historical `client-facade-bench.sh` smoke script
 and its `cfbench` rows are preserved unchanged and are not replaced by this harness.
 
@@ -3894,7 +3923,9 @@ reference-instance rows are recorded yet. The baseline run is owned outside this
 change and remains to be executed on the leased spot `c4-highcpu-8` reference instance after the
 harness lands; its bounded selection runs all 13 arms for `bodyless`, `small`, `handshake`, and
 `backpressure` plus representative arms for `upload`, `streaming`, `duplex`, and `subscription`,
-with 3 rounds, 2 s warmup, and 5 s measure. The canonical rows will follow in a later
+with 3 rounds, 2 s warmup, and 5 s measure. The canonical reference baseline remains pending and
+outside-owned; the reference-instance run owner chooses the stable duplex arms for the baseline
+and records the issue #211 limitation with the baseline. The canonical rows will follow in a later
 documentation commit; no rows or placeholders are recorded here. The prepared full default
 matrix command is documented as an available run command, not a requirement for that baseline,
 and the full matrix has not been run or recorded here:
@@ -3926,10 +3957,14 @@ connection, single-process Node, and explicit single-thread or fixed `--tokio-wo
 multi-thread hyper), not every possible client configuration and no multi-process cluster or
 worker-process client variants; H1 concurrency is bounded by the `maxConnections` sweep and H2
 concurrency by `m=8` and the declared 1/8/32/64 sweep. The LeanIn
-H2 backpressure rows are validated-prefix plus cancel rows, not full-body rows. The full default
-matrix takes substantial time, so local checks use bounded dry-runs or selected arms and
-workloads. Re-measure the focused rows when the client facade, the LeanIn runtime or pin, the
-anchors, the peer, or `run-client-perf.sh` changes.
+H2 backpressure rows are validated-prefix plus cancel rows, not full-body rows. The LeanIn H2
+duplex rows are subject to the production receive-cancellation race documented under **LeanIn H2
+duplex receive-cancellation finding**; bounded contract coverage uses the stable Lean arms and
+exempts exactly `lean-client-n4` and `lean-client-n8` H2 duplex, while the full harness keeps all
+13 arms and 8 workloads selectable. The full default matrix takes substantial time, so local
+checks use bounded dry-runs or selected arms and workloads. Re-measure the focused rows when the
+client facade, the LeanIn runtime or pin, the anchors, the peer, or `run-client-perf.sh` changes.
+Revisit the duplex exemption only after a verified production fix for issue #211.
 
 ## Reproducing
 

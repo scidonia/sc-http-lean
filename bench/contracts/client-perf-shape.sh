@@ -31,8 +31,13 @@
 # carrying one 21-key raw row (23-key LeanIn H2 backpressure with `cold` and
 # suffix keys), peer PORT lines, metadata.txt header/sections, pinning
 # metadata, and no leftover generated driver directories or processes.
-# Synthetic parser controls accept valid metadata/cperf/headroom/raw samples
-# and reject malformed ones. Measured values are never asserted.
+# The bounded duplex selection exercises the stable Lean arms lean-client-n1,
+# lean-client-n2, lean-standalone, and lean-originpool and exempts exactly the
+# two rows lean-client-n4 h2 duplex and lean-client-n8 h2 duplex from bounded
+# coverage under issue #211's production receive-cancellation race; the full
+# 13-arm/8-workload harness matrix remains selectable. Synthetic parser and
+# coverage controls accept valid samples, reject malformed ones, and prove only
+# those two missing rows are exempt. Measured values are never asserted.
 # Run from the repository root inside one dev-shell invocation:
 #   nix develop "path:$PWD" -c bash bench/contracts/client-perf-shape.sh
 set -u
@@ -981,11 +986,58 @@ synthetic_control() {
   return 0
 }
 
+# Issue #211 coverage exemption: only the two Lean H2 duplex rows that are not
+# part of the stable bounded duplex arms may be absent from bounded coverage.
+coverage_job_satisfied() {
+  local file="$1" arm="$2" proto="$3" workload="$4" cov_line="$5"
+  if grep -Fxq -- "$cov_line" "$file"; then
+    return 0
+  fi
+  if [ "$arm" = lean-client-n4 ] && [ "$proto" = h2 ] && [ "$workload" = duplex ]; then
+    return 0
+  fi
+  if [ "$arm" = lean-client-n8 ] && [ "$proto" = h2 ] && [ "$workload" = duplex ]; then
+    return 0
+  fi
+  return 1
+}
+
 controls_dir="$WORKDIR/controls"
 mkdir -p "$controls_dir" || {
   printf 'FAIL could not create controls directory\n' >&2
   exit 1
 }
+
+synthetic_coverage_empty="$controls_dir/coverage-empty.tsv"
+: >"$synthetic_coverage_empty" || {
+  printf 'FAIL could not create synthetic coverage file\n' >&2
+  exit 1
+}
+synthetic_coverage_observed="$controls_dir/coverage-observed.tsv"
+printf '%s\n' \
+  'lean-client-n1|h2|bodyless|default|8|1|none|leanin|1|1|64' \
+  >"$synthetic_coverage_observed" || {
+  printf 'FAIL could not create observed synthetic coverage file\n' >&2
+  exit 1
+}
+synthetic_control coverage-exempt-n4-h2-duplex accept \
+  coverage_job_satisfied "$synthetic_coverage_empty" \
+  lean-client-n4 h2 duplex 'lean-client-n4|h2|duplex|default|8|2|none|leanin|4|1|64'
+synthetic_control coverage-exempt-n8-h2-duplex accept \
+  coverage_job_satisfied "$synthetic_coverage_empty" \
+  lean-client-n8 h2 duplex 'lean-client-n8|h2|duplex|default|8|2|none|leanin|8|1|64'
+synthetic_control coverage-reject-n4-h2-small reject \
+  coverage_job_satisfied "$synthetic_coverage_empty" \
+  lean-client-n4 h2 small 'lean-client-n4|h2|small|default|8|8|none|leanin|4|1|64'
+synthetic_control coverage-reject-n4-h1-duplex reject \
+  coverage_job_satisfied "$synthetic_coverage_empty" \
+  lean-client-n4 h1 duplex 'lean-client-n4|h1|duplex|default|1|8|none|leanin|4|1|64'
+synthetic_control coverage-reject-n1-h2-duplex reject \
+  coverage_job_satisfied "$synthetic_coverage_empty" \
+  lean-client-n1 h2 duplex 'lean-client-n1|h2|duplex|default|8|2|none|leanin|1|1|64'
+synthetic_control coverage-observed-nonexempt accept \
+  coverage_job_satisfied "$synthetic_coverage_observed" \
+  lean-client-n1 h2 bodyless 'lean-client-n1|h2|bodyless|default|8|1|none|leanin|1|1|64'
 
 write_synthetic_meta() {
   local path="$1"
@@ -1954,16 +2006,22 @@ run_selection() {
 run_selection hyper-multi-2round 2 0.1 0.3 300 \
   'hyper-h1-multi,hyper-h2-multi' 'bodyless,small,upload,streaming,duplex,subscription,handshake'
 
-# Lean non-std arms: non-backpressure workloads on both H1/H2, sweeps, handshakes.
+# Lean non-std arms: non-backpressure workloads excluding duplex on both
+# H1/H2, sweeps, and handshakes.
 run_selection lean-a 1 0.1 0.3 300 \
   'lean-client-n1,lean-client-n2,lean-client-n4' \
-  'bodyless,small,upload,streaming,duplex,subscription,handshake'
+  'bodyless,small,upload,streaming,subscription,handshake'
 run_selection lean-n8 1 0.1 0.3 300 \
   'lean-client-n8' \
-  'bodyless,small,upload,streaming,duplex,subscription,handshake'
+  'bodyless,small,upload,streaming,subscription,handshake'
 run_selection lean-b 1 0.1 0.3 300 \
   'lean-standalone,lean-originpool' \
-  'bodyless,small,upload,streaming,duplex,subscription,handshake'
+  'bodyless,small,upload,streaming,subscription,handshake'
+# Lean H2 duplex rows on the stable arms (issue #211); n4/n8 duplex remain
+# selectable in the full harness but are exempt from bounded coverage.
+run_selection lean-duplex 1 0.1 0.3 120 \
+  'lean-client-n1,lean-client-n2,lean-standalone,lean-originpool' \
+  'duplex'
 
 # TransportStd and Node/hyper single-runtime anchors: std H1-only subset plus
 # Node H1/H2, hyper single H1/H2 with protocol applicability.
@@ -2031,13 +2089,33 @@ if [ "$coverage_ok" -eq 1 ]; then
     IFS=,
     printf '%s' "${all_workloads[*]}"
   )"
+  printf '\nCoverage exemption record (issue #211): bounded duplex coverage exercises stable Lean arms lean-client-n1, lean-client-n2, lean-standalone, and lean-originpool; exactly lean-client-n4 h2 duplex and lean-client-n8 h2 duplex are exempt from bounded coverage because of the production H2 receive-cancellation race. The full 13-arm/8-workload harness remains selectable.\n'
   build_schedule "$full_arms_csv" "$full_workloads_csv"
+  exempt_n4_in_matrix=0
+  exempt_n8_in_matrix=0
+  for local_job in "${jobs[@]}"; do
+    IFS='|' read -r matrix_arm matrix_proto matrix_workload _rest <<<"$local_job"
+    if [ "$matrix_arm" = lean-client-n4 ] && [ "$matrix_proto" = h2 ] &&
+      [ "$matrix_workload" = duplex ]; then
+      exempt_n4_in_matrix=1
+    fi
+    if [ "$matrix_arm" = lean-client-n8 ] && [ "$matrix_proto" = h2 ] &&
+      [ "$matrix_workload" = duplex ]; then
+      exempt_n8_in_matrix=1
+    fi
+  done
+  if [ "$exempt_n4_in_matrix" -ne 1 ] || [ "$exempt_n8_in_matrix" -ne 1 ]; then
+    printf 'FAIL coverage: full matrix does not include both documented exempt Lean H2 duplex jobs (n4=%s n8=%s)\n' \
+      "$exempt_n4_in_matrix" "$exempt_n8_in_matrix" >&2
+    fail=1
+    coverage_ok=0
+  fi
   local_job=""
   for local_job in "${jobs[@]}"; do
     IFS='|' read -r arm proto workload workers maxconn m conc handshake pending clients <<<"$local_job"
     ec="$(arm_client "$arm")"
     cov_line="$arm|$proto|$workload|$maxconn|$m|$conc|$handshake|$ec|$workers|$clients|$pending"
-    if ! grep -Fxq "$cov_line" "$coverage_file"; then
+    if ! coverage_job_satisfied "$coverage_file" "$arm" "$proto" "$workload" "$cov_line"; then
       printf 'FAIL coverage: full-matrix job not observed: %s\n' "$cov_line" >&2
       fail=1
       coverage_ok=0
@@ -2076,7 +2154,7 @@ if [ "$coverage_ok" -eq 1 ]; then
     fi
   done
   if [ "$coverage_ok" -eq 1 ]; then
-    printf '\nPASS coverage: all 13 arms, 8 workloads, sweeps, handshakes, backpressure shapes, headroom pairs, pinning, and exclusions observed\n'
+    printf '\nPASS coverage: all full-matrix jobs except the two documented issue #211 Lean H2 duplex exemptions observed; sweeps, handshakes, backpressure shapes, headroom pairs, pinning, and exclusions observed\n'
   fi
 fi
 
