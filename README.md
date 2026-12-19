@@ -250,13 +250,22 @@ frame request bodies through the shared `Http.H1` and `Http.Wire` code, dispatch
 reuse the `Http.Value` and `Http.Server.Response` types and the wire syntax the client uses;
 `serveH2`, its h2-shared serving shape `serveH2Inline` (carrier-group/pinned/streaming/h2), and
 the caller-owned `serveH2Shared` (single/pinned/streaming/h2) serve h2c HTTP/2 through the pure
-`Http.H2.Server` connection core. `serve` and `serveUpgrade` run on LeanIn's
+`Http.H2.Server` connection core. `HttpServerLeanin.h2InlineResponseBufferLimit` (`4096`) bounds
+the shared inline HTTP/2 response fast path: a response body source whose exact declared length
+`source.length` is at most `4096` and whose response carries no `Trailer` header field (matched
+ASCII-case-insensitively) is drained in one blocking-pool action and its `HEADERS`/`CONTINUATION`
+and `DATA` events are stepped through the pure core as one action batch, coalescing into one write
+batch where flow control permits; unknown-length, over-limit, `Trailer`-header, head-only and
+overrunning responses keep the existing streaming delivery machine, and the default `.mailbox`
+response path is unchanged. `serve` and `serveUpgrade` run on LeanIn's
 pinned group-carrier entrypoint: the caller supplies the executor, its own handler context, the
 carrier count and the
 address, and each accepted connection is a `PinnedConn` whose request pulls, handler work and
 socket writes — and, on `serveUpgrade`, a handover continuation — stay on that connection's owner
 lane. A response body source's `openReader`
-and `next` instead run on the route-owned blocking pool, while HTTP framing and socket writes stay
+and `next` instead run on the route-owned blocking pool — except that an eligible inline HTTP/2
+fast-path response drains its source in one blocking-pool action while every other response keeps
+per-pull streaming — while HTTP framing and socket writes stay
 pinned. Pinned connections are read through `PinnedConn.recvWith?` under the route's clock and
 per-call controls: `serve`, `serveUpgrade`, `serveDispatchedWithReport` and `serveDispatched` take
 an optional trailing `(readControls : PinnedReadControls := {})`, `serveH2` takes
@@ -348,7 +357,9 @@ frame the core emits. Each stream's handler work is dispatched per `H2Options.di
 `trySend`-only offers — a stalled worker withholds that stream's receive credit while sibling
 streams complete; under `.inline`, the handler computation runs on the connection's owner lane
 with no mailbox channel or stream worker. Body pieces carry cumulative stream offsets asserted
-for contiguity, and response body sources' IO runs on the route's blocking pool. A stream-local handler or response-policy failure before any response byte
+for contiguity, and response body sources' IO runs on the route's blocking pool; under `.inline`
+and on `serveH2Inline`/`serveH2Shared`, an eligible response takes the bounded buffered fast path
+while `.mailbox` response delivery keeps the existing streaming machine. A stream-local handler or response-policy failure before any response byte
 resets only that stream (`RST_STREAM` INTERNAL_ERROR); a failure after the response head has
 started (including a response body-source failure), a malformed or oversized header block, or a
 flow-control or frame refusal ends the connection with a GOAWAY carrying the mapped RFC 9113
@@ -368,7 +379,12 @@ accepting carrier's owner lane; dispatch is fixed `.inline`, so each stream's ha
 connection's owner lane with no per-stream mailbox channel, worker computation or channel work
 item, and handler execution is serialized per connection. The connection machine, reader, writer,
 body cursors, failure policy, blocking-pool response sources, stage instrument and startup
-controls are `serveH2`'s unchanged; `serveH2` keeps its existing behavior when `onAccepted?` is
+controls are `serveH2`'s unchanged; the shared inline response fast path drains a known-length
+body source of at most `HttpServerLeanin.h2InlineResponseBufferLimit` (`4096`) octets whose
+response carries no `Trailer` header field in one blocking-pool action and steps its
+`HEADERS`/`CONTINUATION` and `DATA` frames into one write batch where flow control allows;
+unknown-length, over-limit, `Trailer`-header, head-only and overrunning responses stream as before,
+preserving flow control, failure, reset and stop behavior. `serveH2` keeps its existing behavior when `onAccepted?` is
 `none` (its optional trailing observer), and `H2Options` is unchanged. On
 the five axes `serveH2Inline` is carrier-group/pinned/streaming/h2 with `n` workers = `n`
 carriers = `n` acceptors, one per carrier/worker, and it is the route the focused `h2-shared-n`
@@ -386,7 +402,9 @@ the caller's loop with `count?`/announce/close-once rollback and stop-safe drain
 accepted `PinnedConn` body non-blockingly on the accepting worker's owner lane with pinned delivery
 installed; typed `PinnedServeRefusal` (`.nonOwner`, `.unregisteredThread`, `.stoppedLane`) and
 `PinnedServeFailure` (`.refused`, `.failed`) pass through unchanged. The connection core is
-`serveH2`'s with fixed `.inline`; the route owns and shuts down its response-source blocking pool
+`serveH2`'s with fixed `.inline`, so it shares the bounded inline response fast path
+(`h2InlineResponseBufferLimit`) for eligible known-length non-`Trailer` response bodies while other
+responses keep streaming; the route owns and shuts down its response-source blocking pool
 (width 4, `shutdownAndWait` waits for every worker and is unbounded if a job never returns) and
 reads the diagnostic `H2_STAGE_INSTRUMENT` as `serveH2` does. On executor stop, registered pinned
 awaits close with `LeanIn.Runtime.pinnedClosedMessage`; the route stays in flight while an
@@ -394,8 +412,9 @@ admitted body is parked and returns
 `.error (.failed (.userError LeanIn.Runtime.pinnedClosedMessage))` after its terminal, with no
 response written and an empty `onFailure` register. Stream-local failure callback rows are pinned
 for the unchanged connection core by `http-server-leanin-h2-shared-serve-contract` and
-`http-server-leanin-h2-failure-contract`, and the caller-owned serve contract pins the connection
-callback rows and the empty register under executor stop; blocking-pool shutdown and the
+`http-server-leanin-h2-failure-contract`, the inline HTTP/2 response fast-path boundary and
+fallback rows by `http-server-leanin-h2-inline-fastpath-contract`, and the caller-owned serve
+contract pins the connection callback rows and the empty register under executor stop; blocking-pool shutdown and the
 stage-instrument dump are inherited implementation and diagnostic behavior rather than assertions
 of the new check. `Runtime.serveShared` still publishes its delivery route
 before the body runs (the direct-view branch installs it before the handler; the fallback

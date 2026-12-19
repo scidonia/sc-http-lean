@@ -7,11 +7,14 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the twelve benchmark contract commands (including the h1
-# decomposition shape command, the WebSocket shape command, and the focused
-# scaling shape command) appears
+# Outcome: each of the fourteen benchmark contract commands (including the h1
+# decomposition shape command, the WebSocket shape command, the focused
+# scaling shape command, the paired HTTP/2 serving shape command, and the
+# gated HTTP/2 callgrind shape command) appears
 # exactly once; the focused scaling shape command appears exactly once in the
-# document and in the advisory block; both paired shape contract commands (paired-serving-shape.sh
+# document and in the advisory block; the paired HTTP/2 serving and gated
+# HTTP/2 callgrind shape commands appear exactly once in the document and in
+# the advisory block; both paired shape contract commands (paired-serving-shape.sh
 # and paired-dispatcher-shape.sh) appear exactly once in the document and in
 # the advisory block; the advisory (non-gating) statement and the
 # PERFORMANCE.md pointer are present; the advisory block carries the WebSocket
@@ -25,7 +28,11 @@
 # driver advisory bullet (fixed carrier-group arms, route/axis/count mapping,
 # defaults, metadata, dry-run overrides, bounded shape-only assertions, and
 # preserved historical matrix), the serving-modes and H2 serving shape updates,
-# the `serveSharedGroup` route and package check entries, and the inventory's
+# the `serveSharedGroup` route and package check entries, the
+# `http-server-leanin-h2-inline-fastpath-contract` route-contract inventory and
+# commands (its HTTP/2 route-contract build and timeout-exe lines in order, the
+# package build entry, the route-contract count, and the
+# `h2-inline-fastpath-contract` description facts), and the inventory's
 # existing anchors (the Checks heading, the Dependencies heading, and the last
 # pre-existing check command) are intact; and the document carries no process
 # or plan vocabulary, local paths, escape artifacts, or follow-on item names.
@@ -208,7 +215,9 @@ for cmd in \
   bench/contracts/paired-h2-serve-4-shape.sh \
   bench/contracts/h1-decomp-shape.sh \
   bench/contracts/websocket-shape.sh \
-  bench/contracts/shared-scaling-shape.sh; do
+  bench/contracts/shared-scaling-shape.sh \
+  bench/contracts/paired-h2-serving-shape.sh \
+  bench/contracts/h2-callgrind-shape.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times, expected exactly 1\n' "$cmd" "$n" >&2
@@ -246,8 +255,32 @@ if [ "${shared_scaling_doc_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: shared-scaling-shape contract command appears %d times in the document, expected exactly 1\n' "${shared_scaling_doc_command_count:-0}" >&2
   fail=1
 fi
+# shellcheck disable=SC2016
+paired_h2_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serving-shape.sh' || true)"
+if [ "${paired_h2_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: paired-h2-serving-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${paired_h2_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+paired_h2_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serving-shape.sh' "$doc" || true)"
+if [ "${paired_h2_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: paired-h2-serving-shape contract command appears %d times in the document, expected exactly 1\n' "${paired_h2_doc_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+h2_callgrind_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/h2-callgrind-shape.sh' || true)"
+if [ "${h2_callgrind_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: h2-callgrind-shape contract command appears %d times in the appended advisory block, expected exactly 1\n' "${h2_callgrind_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+h2_callgrind_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/h2-callgrind-shape.sh' "$doc" || true)"
+if [ "${h2_callgrind_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: h2-callgrind-shape contract command appears %d times in the document, expected exactly 1\n' "${h2_callgrind_doc_command_count:-0}" >&2
+  fail=1
+fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all twelve bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all fourteen bench contract commands listed exactly once\n'
 fi
 
 require_block_fact() {
@@ -747,6 +780,126 @@ else
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS package-route: serveSharedGroup route description and package check entries present\n'
+fi
+
+# --- Paired HTTP/2 serving and gated callgrind driver advisory facts ---
+group_fail=0
+require_h2fp_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL h2fp-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h2fp_block_fact paired-bullet '- Paired HTTP/2 serving driver shape: asserts `bench/scripts/run-paired-h2-serving.sh`'
+require_h2fp_block_fact paired-meta 'keyed `h2paired-meta` metadata bound to the inputs'
+require_h2fp_block_fact paired-rows 'alternating A/B `h2paired` rows for `h2-shared` and `h2-inline`'
+require_h2fp_block_fact paired-fresh 'one fresh server process per arm per run (FIFO-held stdin)'
+require_h2fp_block_fact paired-warmup 'one discard warmup run per arm before round 1'
+require_h2fp_block_fact paired-h2load '`h2load -n <requests> -p h2c -m <streams> -c <clients>` on loopback'
+require_h2fp_block_fact paired-raw 'raw per-(round, arm) files'
+require_h2fp_block_fact paired-opt-mode '`--mode h2-shared|h2-inline`'
+require_h2fp_block_fact paired-opt-workers '`--workers N`'
+require_h2fp_block_fact paired-opt-clients '`--clients N`'
+require_h2fp_block_fact paired-opt-streams '`--h2-streams N`'
+require_h2fp_block_fact paired-opt-requests '`--requests N`'
+require_h2fp_block_fact paired-opt-warmup '`--warmup N`'
+require_h2fp_block_fact paired-opt-rounds '`--rounds N`'
+require_h2fp_block_fact paired-opt-server-a '`--server-a PATH`'
+require_h2fp_block_fact paired-opt-server-b '`--server-b PATH`'
+require_h2fp_block_fact paired-opt-git-a '`--git-head-a REV`'
+require_h2fp_block_fact paired-opt-git-b '`--git-head-b REV`'
+require_h2fp_block_fact paired-opt-leanin-a '`--leanin-a REV`'
+require_h2fp_block_fact paired-opt-leanin-b '`--leanin-b REV`'
+require_h2fp_block_fact paired-opt-out '`--out DIR`'
+require_h2fp_block_fact paired-defaults '`--mode h2-shared --workers 1 --clients 4 --h2-streams 8 --requests 4000 --warmup 1000 --rounds 3`'
+require_h2fp_block_fact paired-shape-only 'shape only, with measured values never asserted'
+require_h2fp_block_fact callgrind-bullet '- Gated HTTP/2 callgrind driver shape: asserts `bench/scripts/run-h2-callgrind.sh`'
+require_h2fp_block_fact callgrind-gate 'refuses missing host `valgrind`, `callgrind_control`, `taskset`, `node` or `python3` tools before any build, run or output directory with exit status 2 and a named `callgrind-tooling-unavailable` diagnostic'
+require_h2fp_block_fact callgrind-entry-validation 'validates `--arm h2-shared|h2-inline` and `--workers` before the gate'
+require_h2fp_block_fact callgrind-valgrind '`valgrind --tool=callgrind --instr-atstart=no`'
+require_h2fp_block_fact callgrind-control '`callgrind_control -i on` before `GO` and `-i off` after `DONE` validated while the connection stays open'
+require_h2fp_block_fact callgrind-requests '200 sequential keep-alive `GET /bench` requests on one loopback connection with disjoint `taskset` CPUs'
+require_h2fp_block_fact callgrind-meta-events '20 ordered `cg-meta` keys, nine ordered monotonic `cg-event` boundary lines'
+require_h2fp_block_fact callgrind-rows 'summarizer `cg` rows (`Ir`, five categories, `alloc`, `call`, symbol rows)'
+require_h2fp_block_fact callgrind-opt-arm '`--arm`, `--workers`, `--requests`, `--path`, `--server-cpu`, `--client-cpu`, `--out`, `--server-bin`, `--valgrind`, `--callgrind-control`, and `--no-build`'
+require_h2fp_block_fact callgrind-shape-only 'shape only and never asserts measured values'
+require_h2fp_block_fact doc-shape-section 'recorded workstation development-loop HTTP/2 inline response fast-path measurement section before Reproducing'
+require_h2fp_block_fact doc-shape-facts 'paired throughput construction, raw rows, median/min-max/delta table, gated callgrind construction, Ir/alloc/category summary tables and ratio unit/construction cells, limits, and cadence facts'
+require_h2fp_block_fact driver-intro 'The paired HTTP/2 serving and gated callgrind drivers'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS h2fp-advisory: paired HTTP/2 serving and gated callgrind driver bullets, usage, defaults, and doc-shape facts present\n'
+fi
+
+# --- HTTP/2 inline fast-path route-contract inventory and commands ---
+group_fail=0
+h2_inline_route_block="$(awk '
+  /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
+  inblock && /^[[:space:]]*```[[:space:]]*$/ {
+    if (index(buf, "http-server-leanin-h2-inline-fastpath-contract") > 0 && index(buf, "timeout --kill-after=1s 40s lake exe http-server-leanin-h2-inline-fastpath-contract &&") > 0) print buf
+    inblock=0; buf=""; next
+  }
+  inblock {buf=buf $0 "\n"}
+' "$doc")"
+h2_inline_build='lake build http-server-leanin-h2-inline-fastpath-contract &&'
+h2_inline_run='timeout --kill-after=1s 40s lake exe http-server-leanin-h2-inline-fastpath-contract &&'
+if [ -z "$h2_inline_route_block" ]; then
+  printf 'FAIL route-contract: HTTP/2 route-contract block containing h2-inline-fastpath-contract missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s\n' "$h2_inline_route_block" | grep -qF -- "$h2_inline_build"; then
+  printf 'FAIL route-contract: HTTP/2 route-contract block missing build line for h2-inline-fastpath-contract\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s\n' "$h2_inline_route_block" | grep -qF -- "$h2_inline_run"; then
+  printf 'FAIL route-contract: HTTP/2 route-contract block missing timeout exe line for h2-inline-fastpath-contract\n' >&2
+  fail=1
+  group_fail=1
+fi
+h2_inline_build_line="$(printf '%s\n' "$h2_inline_route_block" | grep -nF -- "$h2_inline_build" | head -n 1 | cut -d: -f1)"
+h2_inline_run_line="$(printf '%s\n' "$h2_inline_route_block" | grep -nF -- "$h2_inline_run" | head -n 1 | cut -d: -f1)"
+if [ -z "$h2_inline_build_line" ] || [ -z "$h2_inline_run_line" ] || [ "$h2_inline_build_line" -ge "$h2_inline_run_line" ]; then
+  printf 'FAIL route-contract: h2-inline-fastpath-contract build line does not precede its timeout exe line in the route-contract block\n' >&2
+  fail=1
+  group_fail=1
+fi
+h2_inline_package_block="$(awk '
+  /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
+  inblock && /^[[:space:]]*```[[:space:]]*$/ {
+    if (index(buf, "lake exe http-server-leanin-import-closure-check") > 0) print buf
+    inblock=0; buf=""; next
+  }
+  inblock {buf=buf $0 "\n"}
+' "$doc")"
+if [ -z "$h2_inline_package_block" ]; then
+  printf 'FAIL route-contract: package build block containing import-closure check missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s\n' "$h2_inline_package_block" | grep -qF -- "$h2_inline_build"; then
+  printf 'FAIL route-contract: package build block missing build line for h2-inline-fastpath-contract\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_route_contract_fact() {
+  if ! printf '%s' "$doc_flat" | grep -qF -- "$2"; then
+    printf 'FAIL route-contract: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_route_contract_fact server-core-nine 'The pure server-core contract and the nine route contracts'
+require_route_contract_fact nine-share 'The nine route contracts share the check-owned raw-HTTP/2'
+require_route_contract_fact inline-description 'The `h2-inline-fastpath-contract` covers the shared inline response fast path'
+require_route_contract_fact inline-limit '`h2InlineResponseBufferLimit`, 4096'
+require_route_contract_fact h2fp1 'H2FP1'
+require_route_contract_fact h2fp7 'H2FP7'
+require_route_contract_fact route-intro 'the HTTP/2 inline fast-path, shared-serve and caller-owned serve contracts'
+require_route_contract_fact outer-timeout 'credit, reset-drain, dispatch, inline fast-path, failure, shared-serve and caller-owned serve commands run under the outer `timeout`'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS route-contract: HTTP/2 inline fast-path route-contract inventory, commands, counts, and description facts present\n'
 fi
 
 # --- Whole-document guards ---

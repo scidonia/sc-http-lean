@@ -497,7 +497,10 @@ zero.
   once the request side is complete — immediately for a bodyless request — runs the handler
   computation on the connection's owner lane, so a later inline stream's handler starts only
   after the previous one returns; a response body source's `openReader` and every `next` pull
-  still run on `servePinned`'s blocking pool. Request body pieces carry the core's cumulative
+  still run on `servePinned`'s blocking pool, except that on the inline response path an eligible
+  known-length source at most `h2InlineResponseBufferLimit` octets with no `Trailer` header field
+  drains in one blocking-pool action while other responses keep per-pull streaming and `.mailbox`
+  response delivery is unchanged. Request body pieces carry the core's cumulative
   stream offsets and the body cursor asserts contiguity under both selections; under `.mailbox`
   handler computations run as cooperative async work on the executor, while under `.inline` the
   owner lane runs them. A peer `RST_STREAM` drains and closes that stream's mailbox, or retires
@@ -521,6 +524,19 @@ zero.
   `failAll` outcome, and one `H2Failure.connection detail` for the connection-level failure. The
   callback fires on every connection end — a transport-closed row plus one row per active stream
   on a normal disconnect — so callers do not treat disconnect noise as faults.
+- Inline HTTP/2 response fast path. Across `serveH2` with `.inline` dispatch, `serveH2Inline`, and
+  `serveH2Shared`, the public `HttpServerLeanin.h2InlineResponseBufferLimit` (`4096`) bounds the
+  buffered inline response fast path: a response body source with a known exact `source.length`
+  at most `4096` and a response carrying no `Trailer` header field (matched ASCII-case-insensitively)
+  is drained in one blocking-pool action (open plus the pulls up to the declared length, with no
+  terminal `.end` pull for a positive length) and its `HEADERS`/`CONTINUATION` and `DATA` events
+  are stepped through the pure core in one action batch so contiguous frames coalesce into one
+  write batch where flow control permits. Unknown-length/streaming sources, over-limit sources,
+  responses carrying a `Trailer` header field, head-only/bodyless responses, and a source that
+  overruns its declared length keep the existing streaming delivery machine; `HEADERS`/`DATA`
+  framing, flow control, failure mapping, reset, stop and cancellation behavior are preserved,
+  and the default `serveH2` `.mailbox` response path is unchanged. The route contract
+  `http-server-leanin-h2-inline-fastpath-contract` pins these rows as H2FP1–H2FP7.
 - `serveH2Inline` serves h2c HTTP/2 as the h2-shared serving shape on the same connection core:
   the caller supplies the executor, its own handler context, the carrier count `p`, the address,
   an `H2Handler` and the required `onFailure`, with the same `count?`, `forceHandoff` and
@@ -533,7 +549,9 @@ zero.
   runs on that owner lane with the next inline stream's handler starting only after the previous
   one returns, serializing handler execution per connection. The connection machine, reader,
   writer, body cursors, failure policy, blocking-pool response sources, stage instrument and
-  startup controls are `serveH2`'s unchanged; `serveH2` keeps its existing behavior when
+  startup controls are `serveH2`'s unchanged; the shared inline response fast path applies to
+  `serveH2Inline` for an eligible known-length non-`Trailer` response body at most
+  `h2InlineResponseBufferLimit` octets while other responses keep streaming; `serveH2` keeps its existing behavior when
   `onAccepted?` is `none` (its optional trailing observer), and `H2Options` is unchanged.
   `serveH2Inline` is the route the `h2-shared-n` arms drive (`bench-serving --mode h2-shared --workers n` for `n` in `{1,2,4,8}`): carrier-group/pinned/streaming/h2 with `n`
   workers = `n` carriers = `n` acceptors, one per carrier/worker. Optional trailing
@@ -550,7 +568,9 @@ zero.
   `PinnedConn → Pinned Unit` body non-blockingly on the accepting worker's owner lane with pinned
   delivery installed, and returns typed `PinnedServeRefusal` (`.nonOwner`, `.unregisteredThread`,
   `.stoppedLane`) and `PinnedServeFailure` (`.refused`, `.failed`). The connection core is
-  `serveH2`'s unchanged with fixed `.inline`; the route owns a width-4 response-source blocking
+  `serveH2`'s unchanged with fixed `.inline`, sharing the bounded inline response fast path
+  (`h2InlineResponseBufferLimit`) for eligible known-length non-`Trailer` response bodies while
+  other responses keep streaming; the route owns a width-4 response-source blocking
   pool and shuts it down with `shutdownAndWait` after the runtime call returns or throws (waiting
   for every worker and unbounded if a response-source job never returns), and it reads the
   diagnostic `H2_STAGE_INSTRUMENT` as `serveH2` does. On executor stop, registered pinned awaits
@@ -559,7 +579,8 @@ zero.
   `.error (.failed (.userError LeanIn.Runtime.pinnedClosedMessage))` with no response written and
   an empty `onFailure` register. Executor stop is not `.ok ()`, a response or a clean-close
   callback. Stream-local `onFailure` rows are pinned for the unchanged connection core by
-  `http-server-leanin-h2-shared-serve-contract` and `http-server-leanin-h2-failure-contract`; the
+  `http-server-leanin-h2-shared-serve-contract` and `http-server-leanin-h2-failure-contract`, and
+  the inline HTTP/2 response fast-path rows by `http-server-leanin-h2-inline-fastpath-contract`; the
   caller-owned serve contract pins the connection callback rows and the empty register under
   executor stop, while blocking-pool shutdown and the stage-instrument dump are inherited
   implementation and diagnostic behavior rather than contract-row assertions.
@@ -712,8 +733,8 @@ Run every command through the flake from the repository root.
   contract, the W2 upgrade contract, the SSE/WebSocket interleaving contract, the H1
   machine-seam contract, the H1 compatibility fast-path contract, the H1 shared fast-path
   contract, the H1 shared-loop check, the H1 shared-group contract, the H1 fast-path adoption
-  contract, the HTTP/2 shared-serve and caller-owned serve contracts, and the import-closure
-  check run from the package directory;
+  contract, the HTTP/2 inline fast-path, shared-serve and caller-owned serve contracts, and the
+  import-closure check run from the package directory;
   each route check binds
   `127.0.0.1` and
   drives the route with a check-owned TCP client, while the import-closure check binds nothing and
@@ -747,6 +768,7 @@ Run every command through the flake from the repository root.
     lake exe http-server-leanin-h1-fastpath-adoption-contract &&
     lake build http-server-leanin-h1-machine-contract &&
     lake exe http-server-leanin-h1-machine-contract &&
+    lake build http-server-leanin-h2-inline-fastpath-contract &&
     lake build http-server-leanin-h2-shared-serve-contract &&
     lake build http-server-leanin-h2-caller-owned-serve-contract &&
     lake build http-server-leanin-c12-check &&
@@ -803,7 +825,8 @@ Run every command through the flake from the repository root.
   every check module with `Lean.importModules`, so it runs after every other check target is
   built, and the block above builds the H1 machine-seam contract, the H1 compatibility fast-path
   contract, the H1 shared fast-path contract, the H1 shared-loop check, the H1 shared-group
-  contract, the H1 fast-path adoption contract, the HTTP/2 shared-serve contract's module, the
+  contract, the H1 fast-path adoption contract, the HTTP/2 inline fast-path contract's module, the
+  HTTP/2 shared-serve contract's module, the
   HTTP/2 caller-owned serve contract's
   module and `c12`'s check module for it, without running the `c12` check. The `c12` event-stream
   check then runs on its own under an outer `timeout`,
@@ -913,7 +936,7 @@ Run every command through the flake from the repository root.
   stream failures, handler invocation or frame and a `.ok ()` route outcome; its default-control
   part is the affirmative control for the register, close and route detectors).
 
-- `http-server-leanin` HTTP/2 contracts. The pure server-core contract and the eight route
+- `http-server-leanin` HTTP/2 contracts. The pure server-core contract and the nine route
   contracts run from the package directory as outer-package executables; the pure contract binds
   no listener and links no native library, while each route contract binds a loopback `127.0.0.1`
   listener and drives `serveH2`, `serveH2Inline` or `serveH2Shared` with a check-owned raw HTTP/2
@@ -938,6 +961,8 @@ Run every command through the flake from the repository root.
     timeout --kill-after=1s 40s lake exe http-server-leanin-h2-failure-contract &&
     lake build http-server-leanin-h2-dispatch-contract &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-h2-dispatch-contract &&
+    lake build http-server-leanin-h2-inline-fastpath-contract &&
+    timeout --kill-after=1s 40s lake exe http-server-leanin-h2-inline-fastpath-contract &&
     lake build http-server-leanin-h2-shared-serve-contract &&
     timeout --kill-after=1s 40s lake exe http-server-leanin-h2-shared-serve-contract &&
     lake build http-server-leanin-h2-caller-owned-serve-contract &&
@@ -949,7 +974,7 @@ Run every command through the flake from the repository root.
   fragmented/trailers outcome, DATA offset contiguity with `WINDOW_UPDATE` withheld until
   `bodyConsumed` releases the exact consumed octets plus padding, connection-level flow-control
   refusal with once-only `failAll` outcomes, and response DATA under the peer's send windows with
-  `END_STREAM` on the final frame. The eight route contracts share the check-owned raw-HTTP/2
+  `END_STREAM` on the final frame. The nine route contracts share the check-owned raw-HTTP/2
   loopback client and check-owned handler register, gates and callback register; their only doubles
   are scripted handlers, in-process gates and that register. The `h2-preface-contract` covers the
   preface answer and two requests framed on distinct streams: the server's SETTINGS and SETTINGS
@@ -966,7 +991,22 @@ Run every command through the flake from the repository root.
   `h2-dispatch-contract` covers the public `serveH2` dispatch selection: `.mailbox` and `.inline`
   serve byte-identical responses for the same fixed body, inline handler execution is serialized
   on the connection's owner lane, and a request with a body delivers the full buffered body to an
-  inline handler. The `h2-failure-contract` covers the route's typed failure policy: a pre-response
+  inline handler. The `h2-inline-fastpath-contract` covers the shared inline response fast path
+  (`h2InlineResponseBufferLimit`, 4096) across `serveH2Inline`, `serveH2` (`.inline`), and
+  `serveH2Shared` with the default `serveH2` `.mailbox` route as a streaming control, in seven
+  rows: H2FP1 fast-wire parity (200 single/multi-piece, 4096 at the bound, zero, early-end and
+  overrun sources match unknown-length controls, with eligible positive exact-length sources
+  opening once and stopping at their declared length without a terminal `.end` pull); H2FP2 inline
+  entry points share the source boundary and wire output while `.mailbox` drains to `.end`; H2FP3
+  fallback controls for 4097-octet, gated unknown-length and case-varied `Trailer`-header
+  responses, preserving the header and streaming to `.end`; H2FP4 zero-window flow control writes
+  HEADERS only then exact DATA on `WINDOW_UPDATE`; H2FP5 typed failures for pre-response/policy
+  failures, open/first-pull errors with HEADERS before GOAWAY, pull-then-error lookahead
+  withholding, overrun fallback and a paired fast success control; H2FP6 reset/stop preservation
+  with a peer reset retiring an incomplete stream and a pre-fired read-control stop preventing
+  handler invocation; H2FP7 bounded buffering for over-bound single pieces and gated sources
+  falling back and streaming early HEADERS/DATA beside a paired fast control. The
+  `h2-failure-contract` covers the route's typed failure policy: a pre-response
   handler failure writes `RST_STREAM(INTERNAL_ERROR)` and no response bytes with one stream-scoped
   callback while
   siblings and a third request keep serving; a flow-control-violating DATA frame and an oversized
@@ -1000,8 +1040,8 @@ Run every command through the flake from the repository root.
   worker-0 owner-lane TID in started-then-completed order. Its stream-local failure callback rows,
   blocking-pool shutdown and stage-instrument dump are covered by source inspection and the
   existing shared-serve/failure contracts rather than this check. The
-  credit, reset-drain, dispatch, failure, shared-serve and caller-owned serve commands run under
-  the outer `timeout`; a hang is that case's failure.
+  credit, reset-drain, dispatch, inline fast-path, failure, shared-serve and caller-owned serve
+  commands run under the outer `timeout`; a hang is that case's failure.
 
 - `http-server-leanin` HTTP/2 seam contract. The seam contract pairs the repository's own HTTP/2
   client stack with the public `serveH2` route over one real loopback `127.0.0.1` TCP connection:
@@ -1959,7 +1999,11 @@ Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.
 **Paired workstation run: outbound CommandMailbox LaneHandoff wake path (LeanIn v0.23.0)**. The
 final measured H1 verification rows live in `docs/PERFORMANCE.md` under **Final workstation
 development-loop H1 verification (LeanIn v0.26.0)** and in `bench/scripts/H1-VERIFICATION.md`
-under **Recorded workstation development-loop final verification (LeanIn v0.26.0)**.
+under **Recorded workstation development-loop final verification (LeanIn v0.26.0)**. The paired
+HTTP/2 serving and gated callgrind drivers (`bench/scripts/run-paired-h2-serving.sh` and
+`bench/scripts/run-h2-callgrind.sh`) measure two exported trees in one session and record gated
+before/after profiles; the recorded rows live in `docs/PERFORMANCE.md` under **Recorded
+workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**.
 
 - Dev-shell anchor toolchains: asserts the dev shell resolves `node`, `cargo`, and `rustc`
   hermetically under `/nix/store` with `h2load` present; invoked with plain bash from the
@@ -2001,6 +2045,35 @@ under **Recorded workstation development-loop final verification (LeanIn v0.26.0
   snapshot and throughput values never asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/h2-serving-shape.sh
+  ```
+- Paired HTTP/2 serving driver shape: asserts `bench/scripts/run-paired-h2-serving.sh` prints
+  keyed `h2paired-meta` metadata bound to the inputs (timestamp, h2load/Lean/host metadata, git
+  heads, LeanIn revisions, server paths, mode, workers, requests, warmup, rounds, clients,
+  `h2_max_concurrent_streams`, construction notes, pinning and caveat) and alternating A/B
+  `h2paired` rows for `h2-shared` and `h2-inline` with one fresh server process per arm per run
+  (FIFO-held stdin), one discard warmup run per arm before round 1, `h2load -n <requests> -p h2c -m <streams> -c <clients>` on loopback, clean request counts, numeric `req_s`/`p50`/`p99`/
+  `wall_s`/load fields, and raw per-(round, arm) files; its options are `--mode h2-shared|h2-inline`,
+  `--workers N`, `--clients N`, `--h2-streams N`, `--requests N`, `--warmup N`, `--rounds N`,
+  `--server-a PATH`, `--server-b PATH`, `--git-head-a REV`, `--git-head-b REV`, `--leanin-a REV`,
+  `--leanin-b REV`, and `--out DIR`, with defaults `--mode h2-shared --workers 1 --clients 4 --h2-streams 8 --requests 4000 --warmup 1000 --rounds 3`; it asserts construction and output
+  shape only, with measured values never asserted:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serving-shape.sh
+  ```
+- Gated HTTP/2 callgrind driver shape: asserts `bench/scripts/run-h2-callgrind.sh` refuses missing
+  host `valgrind`, `callgrind_control`, `taskset`, `node` or `python3` tools before any build, run
+  or output directory with exit status 2 and a named `callgrind-tooling-unavailable` diagnostic,
+  validates `--arm h2-shared|h2-inline` and `--workers` before the gate, and runs one
+  `bench-serving` arm under `valgrind --tool=callgrind --instr-atstart=no` with `callgrind_control -i on` before `GO` and `-i off` after `DONE` validated while the connection stays open over 200
+  sequential keep-alive `GET /bench` requests on one loopback connection with disjoint `taskset`
+  CPUs; it prints 20 ordered `cg-meta` keys, nine ordered monotonic `cg-event` boundary lines,
+  one `PORT`, one `READY`, one bound `DONE`, a non-empty profile, and the summarizer `cg` rows
+  (`Ir`, five categories, `alloc`, `call`, symbol rows), with options `--arm`, `--workers`,
+  `--requests`, `--path`, `--server-cpu`, `--client-cpu`, `--out`, `--server-bin`, `--valgrind`,
+  `--callgrind-control`, and `--no-build`; it asserts output shape only and never asserts measured
+  values:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/h2-callgrind-shape.sh
   ```
 - Focused scaling driver shape: asserts `bench/scripts/run-shared-scaling.sh` runs only the fixed
   eight carrier-group arms `h1-shared-1`, `h1-shared-2`, `h1-shared-4`, `h1-shared-8`,
@@ -2129,9 +2202,13 @@ under **Recorded workstation development-loop final verification (LeanIn v0.26.0
 - Performance doc shape: asserts `docs/PERFORMANCE.md` carries its construction, fairness,
   cadence, and reproduction sections with the recorded facts, including the final H1 verification
   section with its construction, host, commands, recorded metadata and rows, callgrind summary,
-  limits, and cadence facts, and the final client facade benchmark and verification section with
+  limits, and cadence facts, the final client facade benchmark and verification section with
   its construction, host, commands, script hash, recorded metadata, raw rows, summary tables,
-  verification contract rows, limits, and cadence facts, and no process vocabulary:
+  verification contract rows, limits, and cadence facts, and the recorded workstation
+  development-loop HTTP/2 inline response fast-path measurement section before Reproducing with
+  its paired throughput construction, raw rows, median/min-max/delta table, gated callgrind
+  construction, Ir/alloc/category summary tables and ratio unit/construction cells, limits, and
+  cadence facts, and no process vocabulary:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
   ```
