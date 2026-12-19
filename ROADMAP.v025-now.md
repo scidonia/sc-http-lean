@@ -119,11 +119,18 @@ implements those decisions.
  deferred by S2/U25/B1 and the client/client-facade verification rows after all items land.
 - B2 (#190) is added before the v0.25.0 release: the previous 20-arm canonical rows used
   `-n 10000 -c 4` in 3 rounds, giving 30-170 ms runs for the fastest arms and 5-15% repeat
-  drift. B2 builds only the focused `h1-shared-n` / `h2-shared-n` long-duration warmup
-  harness (n in {1,2,4,8}; record actual CPU topology instead of hardcoding the observed
+  drift. B2 builds the focused `h1-shared-n` / `h2-shared-n` long-duration warmup harness
+  (n in {1,2,4,8}; record actual CPU topology instead of hardcoding the observed
   `nproc=7`), and the corrected reference baseline will be recorded in
-  `docs/PERFORMANCE.md` before v0.25.0 is tagged. It does not optimize serving hot paths;
-  those wait for the next release after the baseline.
+  `docs/PERFORMANCE.md` before v0.25.0 is tagged. Scope clarification during execution:
+  `h1-shared-n` must be a real N-worker shared-port route, so B2 also adds the adapter
+  multi-carrier shared H1 route over LeanIn `Runtime.serveGroupCarriersShared` (group
+  bind/fanout across p carrier loops, SharedHandler bodies on the shared inject, no
+  per-connection pinned delivery, preserving existing single-loop `serveShared` and its
+  containment behavior) and a loopback route/contract, and the focused bench arm exercises
+  it. `h2-shared-n` route naming/coverage (`serveH2Inline` group shape vs `serveH2Shared`
+  caller loop) is resolved honestly. B2 does not optimize serving hot paths; those wait
+  for the next release after the baseline.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
   (#150); the final verification item (#151) records the measured rows and updates the
   performance record after all code items land.
