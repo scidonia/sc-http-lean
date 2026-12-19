@@ -69,10 +69,14 @@
 # limits/cadence facts, table row-local unit and construction cells with
 # consistent table shape, and section-scoped process-vocabulary, local-path,
 # and escape-artifact guards. It also carries the campaign 3 correction facts:
-# 25 native profiles / 27 total, the campaign3 raw path, the per-run driver
-# directory and native dependency pin-validation construction, and the added
-# lean-client-n1 / std-standalone upload, streaming, and handshake rows and
-# observations. It also carries the Blocking-pool attribution subsection
+# 14 additional campaign3 native profiles and the final all-campaign counts
+# (31 native profiles / 33 total, including campaign 4 below), the campaign3
+# raw path, the per-run driver directory and native dependency pin-validation
+# construction, the qualified http-protocol share (`1.0-16.7%` across thirteen
+# of the fourteen profiles and `23.3%` on std-standalone h1 handshake reuse),
+# the interpreted pre_window_cpu_s values, and `25-60` request windows, plus
+# the added lean-client-n1 / std-standalone upload, streaming, and handshake
+# rows and observations. It also carries the Blocking-pool attribution subsection
 # heading/order/table/facts (cross-cutting runtime-other sub-attribution,
 # interpreted/native/std values, helper cluster, absence of separate
 # BlockingPool.submit/take/spawnBlocking body self-symbols, body-source
@@ -4256,8 +4260,9 @@ require_s3_fact throughput-ratio-upload '`36.2x` h1 `upload`'
 require_s3_fact throughput-ratio-streaming '`7.5x` h2 `streaming`'
 require_s3_fact startup-caveat 'That `client_cpu_s` includes Lean driver elaboration startup and must not be divided by completed requests as per-request CPU.'
 require_s3_fact startup-latency '`122.7` us p50 h1 and `208.5` us p50 h2'
+require_s3_fact interpreted-pre-window 'The interpreted rows in the table above record `pre_window_cpu_s` of `2.010`, `1.880`, `2.070`, and `2.040` s versus `0.140-0.210` s for the single-worker native rows'
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS s3-facts-execution: execution-mode finding, interpreted/native Ir/req and throughput rows, and startup CPU separation facts present\n'
+  printf 'PASS s3-facts-execution: execution-mode finding, interpreted/native Ir/req and throughput rows, interpreted pre_window_cpu_s values, and startup CPU separation facts present\n'
 fi
 
 group_fail=0
@@ -4435,7 +4440,8 @@ require_s3_fact campaign3-selection-n1-handshake '`lean-client-n1` h1/h2 `handsh
 require_s3_fact campaign3-selection-std-upload '`std-standalone` h1 `upload` (`60`/`10`)'
 require_s3_fact campaign3-selection-std-handshake '`std-standalone` h1 `handshake` `reuse` (`50`/`10`)'
 require_s3_fact campaign3-summary-profiles "Campaign 3's 14 additional native profiles"
-require_s3_fact campaign3-summary-http 'http-protocol` share is `1.0-16.7%`'
+require_s3_fact campaign3-summary-http 'http-protocol` share is `1.0-16.7%` across thirteen of the fourteen profiles and `23.3%` on `std-standalone` h1 `handshake` reuse'
+require_s3_fact campaign3-summary-http-exception '`23.3%` on `std-standalone` h1 `handshake` reuse'
 require_s3_fact campaign3-summary-body 'body-source-reader` is nonzero on upload profiles (`771.0` Ir/req h2 LeanIn, `1,594.0` Ir/req std h1)'
 require_s3_fact campaign3-summary-dispatch 'stream dispatch is `105,507.1` Ir/req on h2 upload'
 require_s3_fact campaign3-timing-n1-h1-upload '| `lean-client-n1` h1 upload c1 mc1 m1 | 2,702 | 3,377.500 | 253.153 | 1,030.593 |'
@@ -4481,7 +4487,7 @@ require_s3_fact campaign3-workload-prose-upload '`lean-standalone` h2 `upload` i
 require_s3_fact campaign3-workload-prose-std '`std-standalone` h1 `upload` is `448,835.2` Ir/req'
 require_s3_fact campaign3-workload-prose-body '`body-source-reader` `1,594.0` Ir/req'
 require_s3_fact campaign3-workload-prose-dispatch '`stream-dispatch` `105,470.5-105,507.1` Ir/req'
-require_s3_fact campaign3-workload-window '`20-60` requests per gated window'
+require_s3_fact campaign3-workload-window '`25-60` requests per gated window'
 require_s3_fact campaign3-summary-h2-upload '| `lean-standalone` h2 `upload` native c1 (60) | 181,434,305 | 3,023,905.1 |'
 require_s3_fact campaign3-summary-h1-streaming '| `lean-standalone` h1 `streaming` native c1 (60) | 124,984,373 | 2,083,072.9 |'
 require_s3_fact campaign3-summary-stand-reuse '| `lean-standalone` h1 `handshake` reuse native c1 (50) | 40,145,233 | 802,904.7 |'
@@ -4523,7 +4529,7 @@ require_s3_fact campaign3-surface-prose-std '`std-standalone` h1 `upload` is `44
 require_s3_fact campaign3-surface-prose-limitation 'observed wall-time gap whose cause is not isolated by these rows and is recorded as a limitation'
 require_s3_fact campaign3-limits-fill 'Campaign 3'"'"'s 14 native profiles and 10 timing rows fill the `upload`, `streaming`, and `handshake` coverage for `lean-standalone`, `lean-client-n1`, and `std-standalone`'
 require_s3_fact campaign3-limits-gap 'the `std-standalone` h1 `upload` timing gap (`20` requests, p50 `41,871.9` us) is recorded as an observed limitation, not explained by instruction count'
-require_s3_fact campaign3-limits-window 'The campaign 3 native profiles use `20-60` requests per gated window (the `handshake` cold rows `25` requests over `10` warmup; the other campaign 3 profiles `50` or `60` requests over `10` warmup)'
+require_s3_fact campaign3-limits-window 'The campaign 3 native profiles use `25-60` requests per gated window (the `handshake` cold rows `25` requests over `10` warmup; the other campaign 3 profiles `50` or `60` requests over `10` warmup)'
 require_s3_fact campaign3-limits-native 'All campaign 3 rows are native (`execution=native`) and were collected with the working-tree script fixes for per-run driver directories and native dependency pin validation at `git_head=5864fc1dd36f7a18afa47f950bb28c89820bdda5`'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS s3-facts-campaign3: campaign3 profile counts, selection, raw path, script-fix construction, and added native rows/facts present\n'

@@ -4750,7 +4750,8 @@ the interpreted callgrind rows below show why that matters.
 Campaign 3's 14 additional native profiles (`upload`, `streaming`, `handshake` cold/reuse
 across `lean-standalone`, `lean-client-n1` and `std-standalone`) show no interpreted
 `runtime-other` dominance or Lean IR interpreter frames: their `http-protocol` share is
-`1.0-16.7%`, `body-source-reader` is nonzero on upload profiles (`771.0` Ir/req h2 LeanIn,
+`1.0-16.7%` across thirteen of the fourteen profiles and `23.3%` on `std-standalone` h1
+`handshake` reuse, `body-source-reader` is nonzero on upload profiles (`771.0` Ir/req h2 LeanIn,
 `1,594.0` Ir/req std h1), and stream dispatch is `105,507.1` Ir/req on h2 upload.
 
 Native compiled execution is `19.6x` fewer Ir per request than interpreted on h1 `bodyless`
@@ -4782,14 +4783,14 @@ Timing shows the same execution-mode separation:
 
 Native/interpreted throughput ratios (`native req/s / interpreted req/s`): `8.3x` h1 `bodyless`
 (`7,055.000 / 846.250`), `9.5x` h2 `bodyless` (`4,705.000 / 493.750`), `36.2x` h1 `upload`
-(`3,346.250 / 92.500`), and `7.5x` h2 `streaming` (`1,307.500 / 173.750`). The interpreted
-`pre_window_cpu_s` is `2.010`, `1.960`, `1.880`, `2.060`, and `2.070` s across the interpreted
-rows versus `0.140-0.210` s native, and the focused harness's `client_cpu_s` is `2.8-3.3` s over
-about `1.2` s wall for interpreted LeanIn rows. That `client_cpu_s` includes Lean driver
-elaboration startup and must not be divided by completed requests as per-request CPU. The
-`~1.0-1.5` ms per-request floor in the focused client harness and historical interpreted rows is
-dominated by Lean IR interpreter service time per request; native compiled clients run at
-`122.7` us p50 h1 and `208.5` us p50 h2 in the single-worker rows.
+(`3,346.250 / 92.500`), and `7.5x` h2 `streaming` (`1,307.500 / 173.750`). The interpreted rows
+in the table above record `pre_window_cpu_s` of `2.010`, `1.880`, `2.070`, and `2.040` s versus
+`0.140-0.210` s for the single-worker native rows, and the focused harness's `client_cpu_s` is
+`2.8-3.3` s over about `1.2` s wall for interpreted LeanIn rows. That `client_cpu_s` includes
+Lean driver elaboration startup and must not be divided by completed requests as per-request
+CPU. The `~1.0-1.5` ms per-request floor in the focused client harness and historical
+interpreted rows is dominated by Lean IR interpreter service time per request; native compiled
+clients run at `122.7` us p50 h1 and `208.5` us p50 h2 in the single-worker rows.
 
 ### Native timing: throughput, latency, and concurrency
 
@@ -5028,7 +5029,7 @@ profiles. `lean-standalone` h2 `upload` is `3,023,905.1` Ir/req (`181,434,305 / 
 h1 bodyless (`+1,282,138.7`), `lean-client-n1` h1 `streaming` is `2,091,589.4` Ir/req, and
 `lean-client-n1` h2 `streaming` is `3,346,910.2` Ir/req versus `816,241.3` h2 bodyless
 (`+2,530,668.9`); `h2_pull_p50` `812,338` ns versus `h2_open_p50` `85,873` ns on `n1` is `9.5x`,
-matching the standalone pull/open ratio (`9.2x`). The campaign 3 profiles use `20-60` requests
+matching the standalone pull/open ratio (`9.2x`). The campaign 3 profiles use `25-60` requests
 per gated window and all show native symbol distributions rather than interpreted IR frames.
 Campaign 4 adds six 80-request native profiles (`lean-client-n2`, `n4`, `n8`, h1/h2
 `bodyless`, concurrency 8): their `Ir/req` ranges from `843,383.9` (`n2` h1) to `1,132,563.5`
@@ -5558,7 +5559,7 @@ change is included, and the coordinate anchor is LeanIn `v0.26.1` (`9d091e61...`
   `handshake` coverage for `lean-standalone`, `lean-client-n1`, and `std-standalone`; the
   `std-standalone` h1 `upload` timing gap (`20` requests, p50 `41,871.9` us) is recorded as an
   observed limitation, not explained by instruction count. The campaign 3 native profiles use
-  `20-60` requests per gated window (the `handshake` cold rows `25` requests over `10` warmup;
+  `25-60` requests per gated window (the `handshake` cold rows `25` requests over `10` warmup;
   the other campaign 3 profiles `50` or `60` requests over `10` warmup). All campaign 3 rows
   are native (`execution=native`) and were
   collected with the working-tree script fixes for per-run driver directories and native
