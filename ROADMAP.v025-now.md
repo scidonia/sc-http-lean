@@ -131,13 +131,6 @@ implements those decisions.
   it. `h2-shared-n` route naming/coverage (`serveH2Inline` group shape vs `serveH2Shared`
   caller loop) is resolved honestly. B2 does not optimize serving hot paths; those wait
   for the next release after the baseline.
-- B3 (#192) follows B2: adds the second carrier-group H1 shape, **owner-pinned buffered**
-  (group bind/fanout across p carriers; each accepted connection's body, request parsing,
-  handler and response stay on the accepting carrier's owner lane; no shared inject/migration;
-  buffered fast path; existing caller-loop `serveShared` and pinned streaming `serve`/
-  `serveUpgrade` preserved), a loopback route/contract proving shared port/owner affinity/
-  no-migration/p=1/p>1/failure containment, and the shape-1 focused bench arm for n in
-  {1,2,4,8}. Reader-facing docs get the route vocabulary and two-shape comparison table.
 - Serving-route vocabulary for B2/B3 and reader-facing docs: **topology** = single |
   carrier-group; **placement** = pinned (connection stays on the accepting worker) |
   queued (accepted connection body goes to the shared work pool; "queued" replaces
@@ -150,22 +143,20 @@ implements those decisions.
   `serveH2Shared`, `SharedHandler`) keep their names where needed but are defined through
   this model; reader-facing prose and new route/arm names should prefer the queued/buffered
   terms and must not use bare "shared" for placement.
-- B4 (#193) follows B3: closes the remaining sensible H1 shape, single-acceptor **queued
-  buffered** (one caller-owned accept loop queues accepted connection bodies to a shared
-  work pool of n workers; acceptor participation/inclusion vs dedicated acceptor stated
-  explicitly and safely; existing `serveShared`/B2/B3 routes preserved), with loopback
-  contract, focused arm, and route-matrix docs. H2 queued connection-level and H2 buffered
-  remain intentionally out of the target matrix; dispatch/mailbox stays deprioritized.
-- B5 (#194) follows B4: closes the last core H1 matrix cell, single-acceptor **pinned
-  streaming** (one caller-owned accept loop/owner lane; connection body, request parsing,
-  streaming `PinnedHandler`-equivalent handler and streamed response stay on the owner lane;
-  no queued/carrier-group handoff; compatibility `StdHandler`/`Compat` routes preserved),
-  with loopback contract, focused arm, and route-matrix docs.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
   (#150); the final verification item (#151) records the measured rows and updates the
   performance record after all code items land.
 
 ## Not in this wave
+
+- **Deferred to next (serious route/machine work, issues tagged `next`):** B3/#192
+  carrier-group owner-pinned buffered H1 route (needs a pinned-group buffered machine, not
+  the B2 queued route), B4/#193 single-acceptor queued buffered H1 route (caller-owned-loop
+  acceptor/pool architecture work), and B5/#194 single-acceptor pinned streaming H1 route
+  (core PinnedHandler single-loop route). H2 queued connection-level/buffered, dispatch,
+  and single/queued upgrade remain outside this wave; keep them as next-issue candidates
+  only when a use case appears. Route vocabulary (`single|carrier-group`, `pinned|queued`,
+  `streaming|buffered`) is recorded above for future items.
 
 - **U25 / #152 / #160 are not deferred:** LeanIn **v0.25.0 is now tagged** on merge
   commit `b79cb0d` (release commit `ddc9463`, including #243/#244/#249/#246/#251/#252).
@@ -1310,96 +1301,6 @@ implements those decisions.
         "focused matrix/mode/duration contracts and doc inventories pass; standard full gate green; existing 20-arm historical matrix unchanged"
       ],
       "commit": "bench: add focused shared-serving scaling harness"
-    },
-    {
-      "id": "B3",
-      "overlap": "advisory",
-      "overlapNote": "Follows B2 and shares Server.lean, lakefile, check, bench harness/contracts, and README/AGENTS/PERFORMANCE docs additively; depends on B2 so edits serialize.",
-      "title": "Carrier-group owner-pinned buffered H1 serving route (shape 1)",
-      "outcome": "Adds the carrier-group owner-pinned buffered H1 route in HttpServerLeanin over LeanIn's pinned group route: p carriers share the group bind/fanout listener/port and each accepted connection's body, request parsing, handler and response stay entirely on the accepting carrier's owner lane (no shared inject, no migration to another carrier), with buffered SharedHandler-equivalent semantics and the fast compiled buffered/direct connection path where the pinned group route permits; preserves existing caller-loop serveShared and pinned streaming serve/serveUpgrade routes/contracts, supports count?/announce/request limits/per-connection failure containment/p=1/p>1/shutdown; adds a loopback route contract for shared port/accepting-carrier affinity/no-migration/buffered behavior/failure containment, extends the focused driver with a shape-1 arm (e.g. h1-shared-pinned-n) for n in {1,2,4,8}, and updates reader-facing route vocabulary/two-shape docs; local dry run and standard full gate green; no generic H2 or unrelated hot-path optimization; #192 closes.",
-      "dependsOn": [
-        "B2"
-      ],
-      "ownedPaths": [
-        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
-        "packages/http-server-leanin/lakefile.lean",
-        "packages/http-server-leanin/check/",
-        "bench/ServeBench.lean",
-        "bench/lakefile.lean",
-        "bench/scripts/",
-        "bench/contracts/",
-        "docs/PERFORMANCE.md",
-        "README.md",
-        "AGENTS.md",
-        "packages/http-server-leanin/README.md"
-      ],
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "loopback route contract proves p-carrier shared bind/port, owner-lane no-migration, buffered handler semantics, p=1/p>1 and failure containment with same-run controls",
-        "focused shape-1 bench arm dry run clean; focused contracts and standard full gate green; existing serveShared/serve routes preserved"
-      ],
-      "commit": "http-server-leanin: add carrier-group owner-pinned buffered H1 route"
-    },
-    {
-      "id": "B4",
-      "overlap": "advisory",
-      "overlapNote": "Follows B3 and shares Server.lean, lakefile, check, bench harness/contracts, and README/AGENTS/PERFORMANCE docs additively; depends on B3 so edits serialize.",
-      "title": "Single-acceptor queued buffered H1 serving route",
-      "outcome": "Adds the remaining sensible H1 shape: one caller-owned accept loop queues accepted connection bodies to a shared work pool of n workers (topology single, placement queued, handler contract buffered, protocol h1). Acceptor participation is explicit and safe: determine and document whether the acceptor can be one of the n pool workers or whether a dedicated acceptor plus n workers is required by the caller-owned-loop architecture; record any limitation rather than hiding it. Preserves existing single pinned serveShared and carrier-group queued B2 routes/contracts; supports buffered SharedHandler semantics, failure containment/required onBodyFailure, count?/announce/request limits, n=1 control vs n>=2, clean shutdown/stop; adds loopback contract proving one accept loop, queue distribution, chosen acceptor/worker participation, buffered semantics and failure containment with same-run controls; extends focused driver with single-acceptor queued buffered arm for sensible n; updates route vocabulary/matrix docs; local dry run and standard full gate green; no generic H2/dispatch/unrelated hot-path optimization; #193 closes.",
-      "dependsOn": [
-        "B3"
-      ],
-      "ownedPaths": [
-        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
-        "packages/http-server-leanin/lakefile.lean",
-        "packages/http-server-leanin/check/",
-        "bench/ServeBench.lean",
-        "bench/lakefile.lean",
-        "bench/scripts/",
-        "bench/contracts/",
-        "docs/PERFORMANCE.md",
-        "README.md",
-        "AGENTS.md",
-        "packages/http-server-leanin/README.md"
-      ],
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "loopback route contract proves single accept loop, queued body distribution across pool, stated acceptor/worker participation, buffered semantics, n=1/n>=2 and failure containment with same-run controls",
-        "focused single-acceptor queued arm dry run clean; focused contracts and standard full gate green; existing serveShared/B2/B3 routes preserved"
-      ],
-      "commit": "http-server-leanin: add single-acceptor queued buffered H1 route"
-    },
-    {
-      "id": "B5",
-      "overlap": "advisory",
-      "overlapNote": "Follows B4 and shares Server.lean, lakefile, check, bench harness/contracts, and README/AGENTS/PERFORMANCE docs additively; depends on B4 so edits serialize.",
-      "title": "Single-acceptor pinned streaming H1 serving route",
-      "outcome": "Adds the remaining core H1 shape: first-class single-acceptor pinned streaming route in HttpServerLeanin over the caller-owned loop/owner lane (topology single, placement pinned, handler contract streaming, protocol h1, n=1): incremental request body cursor/PinnedHandler-equivalent handler, streamed response source, connection/body/handler/response stay on the owner lane, no queued/shared-inject migration and no carrier group. Preserves existing serveShared (single buffered), serve/serveUpgrade (group pinned streaming), StdHandler/Compat compatibility routes, and H2 routes/contracts; supports caller-owned loop/executor/context, count?/announce/request limits/read controls, documented failure containment/onBodyFailure, streaming request/response behavior, clean shutdown/stop; adds loopback contract proving single accept loop, owner-lane affinity, streaming body/response, n=1, limits/refusal/containment with same-run controls; extends focused driver with single-acceptor pinned streaming arm; updates route vocabulary/matrix docs; local dry run and standard full gate green; no generic H2/dispatch/unrelated optimization; #194 closes.",
-      "dependsOn": [
-        "B4"
-      ],
-      "ownedPaths": [
-        "packages/http-server-leanin/HttpServerLeanin/Server.lean",
-        "packages/http-server-leanin/lakefile.lean",
-        "packages/http-server-leanin/check/",
-        "bench/ServeBench.lean",
-        "bench/lakefile.lean",
-        "bench/scripts/",
-        "bench/contracts/",
-        "docs/PERFORMANCE.md",
-        "README.md",
-        "AGENTS.md",
-        "packages/http-server-leanin/README.md"
-      ],
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "loopback route contract proves single accept loop, owner-lane pinned connection/handler/response affinity, streaming request body and streamed response, n=1, limits/refusal/containment with same-run controls",
-        "focused single-acceptor pinned streaming arm dry run clean; focused contracts and standard full gate green; existing routes preserved"
-      ],
-      "commit": "http-server-leanin: add single-acceptor pinned streaming H1 route"
     }
   ]
 }
