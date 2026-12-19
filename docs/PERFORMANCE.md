@@ -3021,39 +3021,41 @@ oldshape-meta caveat=these are workstation development-loop baselines; values ar
 
 The 27 old-shape rows as printed:
 
-| arm | workload | connections | requests | elapsed_ms | req_s |
-| --- | --- | --- | --- | --- | --- |
-| h1-shared | d1 | 1 | 216820 | 5000.0 | 43364.20 |
-| h1-shared | d1 | 8 | 491484 | 5002.9 | 98240.43 |
-| h1-shared | d1 | 32 | 538195 | 5001.9 | 107598.05 |
-| h1-shared | p16 | 1 | 417282 | 5000.4 | 83450.34 |
-| h1-shared | p16 | 8 | 613927 | 5002.3 | 122727.73 |
-| h1-shared | p16 | 32 | 653227 | 5014.3 | 130273.00 |
-| h1-shared | churn | 1 | 53807 | 5000.1 | 10761.14 |
-| h1-shared | churn | 8 | 87103 | 5000.4 | 17419.23 |
-| h1-shared | churn | 32 | 94067 | 5000.9 | 18810.18 |
-| h1-compat | d1 | 1 | 146912 | 5000.2 | 29380.94 |
-| h1-compat | d1 | 8 | 287726 | 5001.1 | 57532.65 |
-| h1-compat | d1 | 32 | 329664 | 5003.5 | 65886.72 |
-| h1-compat | p16 | 1 | 221278 | 5002.1 | 44236.76 |
-| h1-compat | p16 | 8 | 338738 | 5005.9 | 67667.14 |
-| h1-compat | p16 | 32 | 366734 | 5016.2 | 73109.55 |
-| h1-compat | churn | 1 | 483 | 5009.5 | 96.42 |
-| h1-compat | churn | 8 | 3784 | 5008.0 | 755.60 |
-| h1-compat | churn | 32 | 12422 | 5009.6 | 2479.62 |
-| node-h1 | d1 | 1 | 244917 | 5000.0 | 48983.85 |
-| node-h1 | d1 | 8 | 459326 | 5002.9 | 91812.28 |
-| node-h1 | d1 | 32 | 465998 | 5005.2 | 93103.58 |
-| node-h1 | p16 | 1 | 576925 | 5000.8 | 115367.31 |
-| node-h1 | p16 | 8 | 571257 | 5004.7 | 114144.55 |
-| node-h1 | p16 | 32 | 573343 | 5012.0 | 114393.99 |
-| node-h1 | churn | 1 | 60830 | 5000.2 | 12165.62 |
-| node-h1 | churn | 8 | 86334 | 5000.4 | 17265.39 |
-| node-h1 | churn | 32 | 91986 | 5000.8 | 18394.23 |
+| arm | workload | connections | requests | elapsed_ms | req_s | req_s unit and construction |
+| --- | --- | --- | --- | --- | --- | --- |
+| h1-shared | d1 | 1 | 216820 | 5000.0 | 43364.20 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | d1 | 8 | 491484 | 5002.9 | 98240.43 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | d1 | 32 | 538195 | 5001.9 | 107598.05 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | p16 | 1 | 417282 | 5000.4 | 83450.34 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | p16 | 8 | 613927 | 5002.3 | 122727.73 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | p16 | 32 | 653227 | 5014.3 | 130273.00 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | churn | 1 | 53807 | 5000.1 | 10761.14 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | churn | 8 | 87103 | 5000.4 | 17419.23 | req/s = requests * 1000 / elapsed_ms |
+| h1-shared | churn | 32 | 94067 | 5000.9 | 18810.18 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 1 | 146912 | 5000.2 | 29380.94 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 8 | 287726 | 5001.1 | 57532.65 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | d1 | 32 | 329664 | 5003.5 | 65886.72 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 1 | 221278 | 5002.1 | 44236.76 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 8 | 338738 | 5005.9 | 67667.14 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | p16 | 32 | 366734 | 5016.2 | 73109.55 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 1 | 483 | 5009.5 | 96.42 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 8 | 3784 | 5008.0 | 755.60 | req/s = requests * 1000 / elapsed_ms |
+| h1-compat | churn | 32 | 12422 | 5009.6 | 2479.62 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 1 | 244917 | 5000.0 | 48983.85 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 8 | 459326 | 5002.9 | 91812.28 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | d1 | 32 | 465998 | 5005.2 | 93103.58 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 1 | 576925 | 5000.8 | 115367.31 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 8 | 571257 | 5004.7 | 114144.55 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | p16 | 32 | 573343 | 5012.0 | 114393.99 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 1 | 60830 | 5000.2 | 12165.62 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 8 | 86334 | 5000.4 | 17265.39 | req/s = requests * 1000 / elapsed_ms |
+| node-h1 | churn | 32 | 91986 | 5000.8 | 18394.23 | req/s = requests * 1000 / elapsed_ms |
 
 `req_s` is requests per second, computed as completed requests multiplied by 1000 divided by
 elapsed milliseconds: `requests * 1000 / elapsed_ms`, as `bench/scripts/h1-old-shape-client.mjs`
-computes from its measured `completed` count and `elapsedMs`.
+computes from its measured `completed` count and `elapsedMs`. The table prints `elapsed_ms` to one
+decimal place while `req_s` is computed from the unrounded elapsed time and printed to two decimal
+places, so recomputing from the displayed `elapsed_ms` agrees within that 0.1 ms display rounding.
 
 The four raw `cg-meta` blocks as printed, in run order (before `h1-shared`, before `h1-compat`,
 after `h1-shared`, after `h1-compat`).
@@ -3152,12 +3154,12 @@ cg-meta caveat=these are workstation development-loop baselines; values are reco
 
 Callgrind summary (copied from the four runs above; the raw rows remain authoritative):
 
-| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req |
-| --- | --- | --- | --- | --- | --- | --- |
-| `h1-shared` | before (`v0.23.0`) | 20697607 | 103488.0 | 153824 | 2510036 | 12550.2 |
-| `h1-shared` | after (`v0.26.0`) | 13625164 | 68125.8 | 113145 | 1861803 | 9309.0 |
-| `h1-compat` | before (`v0.23.0`) | 31682898 | 158414.5 | 296088 | 4603695 | 23018.5 |
-| `h1-compat` | after (`v0.26.0`) | 20620262 | 103101.3 | 209762 | 3236697 | 16183.5 |
+| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `h1-shared` | before (`v0.23.0`) | 20697607 | 103488.0 | 153824 | 2510036 | 12550.2 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h1-shared` | after (`v0.26.0`) | 13625164 | 68125.8 | 113145 | 1861803 | 9309.0 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h1-compat` | before (`v0.23.0`) | 31682898 | 158414.5 | 296088 | 4603695 | 23018.5 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h1-compat` | after (`v0.26.0`) | 20620262 | 103101.3 | 209762 | 3236697 | 16183.5 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
 
 `Ir/req` is instructions per request: total `Ir` divided by `requests`, and `alloc Ir/req` is
 allocation instructions per request: allocation `Ir` divided by `requests`. Each recorded callgrind
@@ -3277,16 +3279,16 @@ averaged):
 | 2 | 2 | 20 | 1925750 | 3987598 | 1378426 | 1438300 |
 | 4 | 4 | 40 | 5158078 | 18784340 | 1873760 | 3776515 |
 
-| Row | Mode | Setting | Requests | req_s | p50_ns | p99_ns |
-| --- | --- | --- | --- | --- | --- | --- |
-| `stream` | `h2-concurrency` | `concurrency=1` | 5 | 562.36 | 1520868 | 2319519 |
-| `stream` | `h2-concurrency` | `concurrency=8` | 40 | 847.61 | 6011774 | 7474782 |
-| `stream` | `h2-concurrency` | `concurrency=32` | 160 | 825.07 | 24894153 | 29128600 |
-| `backpressure` | `h1-concurrency` | `max_connections=1 offered=8` | 40 | 962.90 | 4400724 | 8432457 |
-| `h1max` | `h1-shared` | `max_connections=default offered=8` | 40 | 948.66 | 5004285 | 8655843 |
-| `h1max` | `h1-shared` | `max_connections=1 offered=8` | 40 | 983.74 | 4669036 | 8089142 |
-| `h1max` | `h1-shared` | `max_connections=2 offered=8` | 40 | 1051.58 | 4393351 | 7216951 |
-| `h1max` | `h1-shared` | `max_connections=4 offered=8` | 40 | 1142.56 | 4797200 | 7281313 |
+| Row | Mode | Setting | Requests | req_s | p50_ns | p99_ns | req_s unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `stream` | `h2-concurrency` | `concurrency=1` | 5 | 562.36 | 1520868 | 2319519 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `stream` | `h2-concurrency` | `concurrency=8` | 40 | 847.61 | 6011774 | 7474782 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `stream` | `h2-concurrency` | `concurrency=32` | 160 | 825.07 | 24894153 | 29128600 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `backpressure` | `h1-concurrency` | `max_connections=1 offered=8` | 40 | 962.90 | 4400724 | 8432457 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `h1max` | `h1-shared` | `max_connections=default offered=8` | 40 | 948.66 | 5004285 | 8655843 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `h1max` | `h1-shared` | `max_connections=1 offered=8` | 40 | 983.74 | 4669036 | 8089142 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `h1max` | `h1-shared` | `max_connections=2 offered=8` | 40 | 1051.58 | 4393351 | 7216951 | requests/second = requests * 1_000_000_000 / duration_ns |
+| `h1max` | `h1-shared` | `max_connections=4 offered=8` | 40 | 1142.56 | 4797200 | 7281313 | requests/second = requests * 1_000_000_000 / duration_ns |
 
 Final verification commands, all exited with exit status 0:
 

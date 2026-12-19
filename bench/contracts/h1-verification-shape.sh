@@ -21,8 +21,10 @@
 # files; loopback TCP sockets on 127.0.0.1. Nothing inside the routes, clients'
 # parsers, or the runtime is reached.
 # Outcome: the H1 verification document exists, carries the required headings
-# in order, section-scoped construction, host, command, recorded-row, ratio
-# unit and construction definitions, limits, and cadence facts, preserves the
+# in order, section-scoped construction, host, command, recorded-row tables
+# with row-local ratio unit/construction cells and numeric ratio relation
+# checks, ratio unit and construction definitions, limits, and cadence facts,
+# preserves the
 # historical baseline and old LeanIn reference
 # sections, and contains no forbidden process vocabulary, local paths, or escape
 # artifacts; the tiny old-shape run exits 0 and prints exactly the 15 bound
@@ -500,7 +502,7 @@ else
 
   validate_doc_final_oldshape_rows() {
     local section="$1" group="$2"
-    local header='| arm | workload | connections | requests | elapsed_ms | req_s |'
+    local header='| arm | workload | connections | requests | elapsed_ms | req_s | req_s unit and construction |'
     local header_count
     header_count="$(printf '%s\n' "$section" | grep -cxF -- "$header" || true)"
     if [ "${header_count:-0}" -ne 1 ]; then
@@ -522,7 +524,7 @@ else
       doc_group_fail=1
       return 1
     fi
-    if ! printf '%s\n' "${rows[0]}" | grep -qE '^\|[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*){5}\|$'; then
+    if ! printf '%s\n' "${rows[0]}" | grep -qE '^\|[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*){6}\|$'; then
       printf 'FAIL %s: malformed old-shape table separator row\n' "$group" >&2
       fail=$((fail + 1))
       doc_group_fail=1
@@ -565,15 +567,15 @@ node-h1|churn|1|60830|5000.2|12165.62
 node-h1|churn|8|86334|5000.4|17265.39
 node-h1|churn|32|91986|5000.8|18394.23
 OLD_ROWS
-    local i row cleaned joined cell j
+    local i row cleaned joined cell j ratio_cell requests_val elapsed_val req_s_val
     for ((i = 0; i < data_count; i++)); do
       row="${rows[$((i + 1))]}"
       cleaned="${row#|}"
       cleaned="${cleaned%|}"
       local -a cells=()
       IFS='|' read -r -a cells <<<"$cleaned"
-      if [ "${#cells[@]}" -ne 6 ]; then
-        printf 'FAIL %s: old-shape row %d has %d cells, expected 6\n' "$group" "$((i + 1))" "${#cells[@]}" >&2
+      if [ "${#cells[@]}" -ne 7 ]; then
+        printf 'FAIL %s: old-shape row %d has %d cells, expected 7\n' "$group" "$((i + 1))" "${#cells[@]}" >&2
         fail=$((fail + 1))
         doc_group_fail=1
         continue
@@ -596,13 +598,33 @@ OLD_ROWS
         fail=$((fail + 1))
         doc_group_fail=1
       fi
+      ratio_cell="$(doc_trim_cell "${cells[6]}")"
+      if [ "$ratio_cell" != 'req/s = requests * 1000 / elapsed_ms' ]; then
+        printf 'FAIL %s: old-shape row %d ratio unit/construction cell is %s, expected req/s = requests * 1000 / elapsed_ms\n' "$group" "$((i + 1))" "$ratio_cell" >&2
+        fail=$((fail + 1))
+        doc_group_fail=1
+      fi
+      requests_val="$(doc_trim_cell "${cells[3]}")"
+      elapsed_val="$(doc_trim_cell "${cells[4]}")"
+      req_s_val="$(doc_trim_cell "${cells[5]}")"
+      if [[ $requests_val =~ ^[0-9]+$ && $elapsed_val =~ ^[0-9]+(\.[0-9]+)?$ && $req_s_val =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        if ! awk -v req_s="$req_s_val" -v requests="$requests_val" -v elapsed_ms="$elapsed_val" 'BEGIN { if (requests == 0 || elapsed_ms <= 0.05) exit 1; lo = requests * 1000 / (elapsed_ms + 0.05) - 0.0051; hi = requests * 1000 / (elapsed_ms - 0.05) + 0.0051; exit (req_s >= lo && req_s <= hi ? 0 : 1) }'; then
+          printf 'FAIL %s: old-shape row %d req_s %s outside rounding-aware interval [requests * 1000 / (elapsed_ms + 0.05) - 0.0051, requests * 1000 / (elapsed_ms - 0.05) + 0.0051] (requests=%s elapsed_ms=%s)\n' "$group" "$((i + 1))" "$req_s_val" "$requests_val" "$elapsed_val" >&2
+          fail=$((fail + 1))
+          doc_group_fail=1
+        fi
+      else
+        printf 'FAIL %s: old-shape row %d ratio fields not numeric (requests=%s elapsed_ms=%s req_s=%s)\n' "$group" "$((i + 1))" "$requests_val" "$elapsed_val" "$req_s_val" >&2
+        fail=$((fail + 1))
+        doc_group_fail=1
+      fi
     done
     return 0
   }
 
   validate_doc_final_callgrind_summary() {
     local section="$1" group="$2"
-    local header='| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req |'
+    local header='| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |'
     local header_count
     header_count="$(printf '%s\n' "$section" | grep -cxF -- "$header" || true)"
     if [ "${header_count:-0}" -ne 1 ]; then
@@ -636,15 +658,15 @@ OLD_ROWS
       'h1-compat|before|31682898|158414.5|296088|4603695|23018.5'
       'h1-compat|after|20620262|103101.3|209762|3236697|16183.5'
     )
-    local i row cleaned arm side side_kind version joined num j
+    local i row cleaned arm side side_kind version joined num j ir_total ir_req alloc_ir alloc_req ir_ratio_cell alloc_ratio_cell
     for ((i = 0; i < data_count; i++)); do
       row="${rows[$((i + 1))]}"
       cleaned="${row#|}"
       cleaned="${cleaned%|}"
       local -a cells=()
       IFS='|' read -r -a cells <<<"$cleaned"
-      if [ "${#cells[@]}" -ne 7 ]; then
-        printf 'FAIL %s: callgrind summary row %d has %d cells, expected 7\n' "$group" "$((i + 1))" "${#cells[@]}" >&2
+      if [ "${#cells[@]}" -ne 9 ]; then
+        printf 'FAIL %s: callgrind summary row %d has %d cells, expected 9\n' "$group" "$((i + 1))" "${#cells[@]}" >&2
         fail=$((fail + 1))
         doc_group_fail=1
         continue
@@ -689,6 +711,42 @@ OLD_ROWS
         fail=$((fail + 1))
         doc_group_fail=1
       fi
+      ir_ratio_cell="$(doc_trim_cell "${cells[7]}")"
+      if [ "$ir_ratio_cell" != 'Ir/request = Ir total / 200' ]; then
+        printf 'FAIL %s: callgrind summary row %d Ir/req unit/construction cell is %s, expected Ir/request = Ir total / 200\n' "$group" "$((i + 1))" "$ir_ratio_cell" >&2
+        fail=$((fail + 1))
+        doc_group_fail=1
+      fi
+      alloc_ratio_cell="$(doc_trim_cell "${cells[8]}")"
+      if [ "$alloc_ratio_cell" != 'alloc Ir/request = alloc Ir / 200' ]; then
+        printf 'FAIL %s: callgrind summary row %d alloc Ir/req unit/construction cell is %s, expected alloc Ir/request = alloc Ir / 200\n' "$group" "$((i + 1))" "$alloc_ratio_cell" >&2
+        fail=$((fail + 1))
+        doc_group_fail=1
+      fi
+      ir_total="$(doc_trim_cell "${cells[2]}")"
+      ir_total="${ir_total//,/}"
+      ir_req="$(doc_trim_cell "${cells[3]}")"
+      ir_req="${ir_req//,/}"
+      alloc_ir="$(doc_trim_cell "${cells[5]}")"
+      alloc_ir="${alloc_ir//,/}"
+      alloc_req="$(doc_trim_cell "${cells[6]}")"
+      alloc_req="${alloc_req//,/}"
+      if [[ $ir_total =~ ^[0-9]+$ && $ir_req =~ ^[0-9]+(\.[0-9]+)?$ && $alloc_ir =~ ^[0-9]+$ && $alloc_req =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        if ! awk -v ir_req="$ir_req" -v ir_total="$ir_total" 'BEGIN { diff = ir_req - ir_total / 200; if (diff < 0) diff = -diff; exit (ir_total > 0 && diff <= 0.051 ? 0 : 1) }'; then
+          printf 'FAIL %s: callgrind summary row %d Ir/req %s violates abs(Ir/req - Ir total / 200) <= 0.051 (Ir total=%s)\n' "$group" "$((i + 1))" "$ir_req" "$ir_total" >&2
+          fail=$((fail + 1))
+          doc_group_fail=1
+        fi
+        if ! awk -v alloc_req="$alloc_req" -v alloc_ir="$alloc_ir" 'BEGIN { diff = alloc_req - alloc_ir / 200; if (diff < 0) diff = -diff; exit (alloc_ir > 0 && diff <= 0.051 ? 0 : 1) }'; then
+          printf 'FAIL %s: callgrind summary row %d alloc Ir/req %s violates abs(alloc Ir/req - alloc Ir / 200) <= 0.051 (alloc Ir=%s)\n' "$group" "$((i + 1))" "$alloc_req" "$alloc_ir" >&2
+          fail=$((fail + 1))
+          doc_group_fail=1
+        fi
+      else
+        printf 'FAIL %s: callgrind summary row %d ratio fields not numeric (Ir total=%s Ir/req=%s alloc Ir=%s alloc Ir/req=%s)\n' "$group" "$((i + 1))" "$ir_total" "$ir_req" "$alloc_ir" "$alloc_req" >&2
+        fail=$((fail + 1))
+        doc_group_fail=1
+      fi
     done
     return 0
   }
@@ -709,7 +767,7 @@ OLD_ROWS
       doc_group_fail=1
     fi
   }
-  doc_final_ratio_s1='`req_s` is requests per second, computed as completed requests multiplied by 1000 divided by elapsed milliseconds: `requests * 1000 / elapsed_ms`, as `bench/scripts/h1-old-shape-client.mjs` computes from its measured `completed` count and `elapsedMs`.'
+  doc_final_ratio_s1='`req_s` is requests per second, computed as completed requests multiplied by 1000 divided by elapsed milliseconds: `requests * 1000 / elapsed_ms`, as `bench/scripts/h1-old-shape-client.mjs` computes from its measured `completed` count and `elapsedMs`. The table prints `elapsed_ms` to one decimal place while `req_s` is computed from the unrounded elapsed time and printed to two decimal places, so recomputing from the displayed `elapsed_ms` agrees within that 0.1 ms display rounding.'
   doc_final_ratio_s2='`Ir/req` is instructions per request: total `Ir` divided by `requests`, and `alloc Ir/req` is allocation instructions per request: allocation `Ir` divided by `requests`. Each recorded callgrind run used `requests=200`, and `bench/scripts/h1-callgrind-summarize.py` reports both ratios to one decimal place, so every row'"'"'s `Ir/req` is its `Ir total / 200` and its `alloc Ir/req` is its `alloc Ir / 200`.'
   require_doc_final_ratio doc-oldshape-req-s-definition "$doc_final_ratio_s1"
   require_doc_final_ratio doc-callgrind-ratios-definition "$doc_final_ratio_s2"
