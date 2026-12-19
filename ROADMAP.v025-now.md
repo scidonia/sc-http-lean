@@ -107,6 +107,12 @@ implements those decisions.
   (granted) and `bench/contracts/agents-inventory.sh` (granted), preserving contract rows.
   H2C (#179) implements the caller-owned/shared HTTP/2 route on `Runtime.servePinned` and
   depends H2S/U26. V1 joins both items.
+- F3V owns the two independent loopback verification contracts, the client-facade benchmark
+ contract, `docs/PERFORMANCE.md` and `AGENTS.md`; its terminal wiki stage also updated
+ `bench/contracts/agents-inventory.sh` (LaneHandoff count 6->7 and the new command guard) and
+ the three READMEs (`README.md`, `packages/transport-leanin/README.md`,
+ `packages/transport-std/README.md`) for verification suite/benchmark inventory, all granted
+ and recorded in this revision.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
  (#150); the final verification item (#151) records the measured rows and updates the
  performance record after all code items land.
@@ -572,6 +578,37 @@ implements those decisions.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 16,
+      "source": "#proposal",
+      "reason": "F3V wiki stage needed two conductor-granted path sets: bench/contracts/agents-inventory.sh for the LaneHandoff occurrence/list guard update (6->7) and the three READMEs (README.md, packages/transport-leanin/README.md, packages/transport-std/README.md) for verification suite contract counts/inventory/benchmark links.",
+      "changes": [
+        {
+          "item": "F3V",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/transport-leanin/check/ClientVerificationContract.lean",
+            "packages/transport-std/check/ClientStandaloneVerification.lean",
+            "bench/contracts/client-facade-bench.sh",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "packages/transport-leanin/check/ClientVerificationContract.lean",
+            "packages/transport-std/check/ClientStandaloneVerification.lean",
+            "bench/contracts/client-facade-bench.sh",
+            "bench/contracts/agents-inventory.sh",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "packages/transport-leanin/README.md",
+            "packages/transport-std/README.md",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/v025-now",
@@ -948,7 +985,11 @@ implements those decisions.
         "packages/transport-leanin/check/ClientVerificationContract.lean",
         "packages/transport-std/check/ClientStandaloneVerification.lean",
         "bench/contracts/client-facade-bench.sh",
+        "bench/contracts/agents-inventory.sh",
         "docs/PERFORMANCE.md",
+        "README.md",
+        "packages/transport-leanin/README.md",
+        "packages/transport-std/README.md",
         "AGENTS.md"
       ],
       "profile": "Standard",
