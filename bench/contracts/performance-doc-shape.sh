@@ -145,7 +145,6 @@ check_absence_control stale-owner-pinned-singular guard_harness_owner_pinned "$c
 printf '%s\n' 'owner-pinned carrier-group buffered h1 shape are not arms' >"$control_tmp/dirty-owner-pinned-plural.md"
 check_absence_control stale-owner-pinned-plural guard_harness_owner_pinned "$control_tmp/dirty-owner-pinned-plural.md" "$control_tmp/clean-owner-pinned.md"
 
-
 cp -- "$control_clean" "$control_tmp/dirty-local-path.md"
 printf '\n/home/maren/example\n' >>"$control_tmp/dirty-local-path.md"
 check_absence_control local-machine-path guard_local_home_path "$control_tmp/dirty-local-path.md" "$control_clean"
@@ -3235,6 +3234,397 @@ if [ "${harness_repro_matrix_count:-0}" -lt 1 ]; then
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS reproducing-harness: focused scaling harness driver, override, and shape commands present in Reproducing beside the historical matrix command\n'
+fi
+
+# --- Recorded workstation development-loop HTTP/2 inline response fast-path measurement ---
+h2fp_heading='## Recorded workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)'
+h2fp_guard_section_process_vocab() {
+  local path="$1"
+  awk -v h="$h2fp_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|slice|reconstruction|ownership)\b'
+}
+h2fp_guard_section_local_path() {
+  local path="$1"
+  awk -v h="$h2fp_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qE '(/home/|/tmp/)'
+}
+h2fp_guard_missing_ratio_units() {
+  local path="$1" section
+  section="$(awk -v h="$h2fp_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  ! {
+    printf '%s\n' "$section" | grep -qF -- 'Ir/request = Ir total / 200' &&
+      printf '%s\n' "$section" | grep -qF -- 'alloc Ir/request = alloc Ir / 200'
+  }
+}
+h2fp_guard_copied_packages() {
+  local path="$1" section bullet
+  section="$(awk -v h="$h2fp_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  bullet="$(awk '/^- HTTP\/2 inline response fast-path measurement \(/ {on=1; print; next} on && /^- / {exit} on' "$path")"
+  printf '%s\n%s\n' "$section" "$bullet" |
+    grep -qE 'cp -a bench/\.lake/packages/(leanin|sc_tls)'
+}
+h2fp_guard_bare_before_build() {
+  local path="$1" section bullet
+  section="$(awk -v h="$h2fp_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  bullet="$(awk '/^- HTTP\/2 inline response fast-path measurement \(/ {on=1; print; next} on && /^- / {exit} on' "$path")"
+  printf '%s\n%s\n' "$section" "$bullet" |
+    grep -qE '^[[:space:]]*nix develop "path:\$TREE_BEFORE" -c bash -c '"'"'cd bench && lake build bench-serving'"'"'$'
+}
+
+# --- Same-run affirmative controls for the new section detectors ---
+h2fp_control_tmp="$(mktemp -d)"
+h2fp_control_clean="$h2fp_control_tmp/clean.md"
+cp -- "$doc" "$h2fp_control_clean"
+awk -v h="$h2fp_heading" '$0 == h {print; print ""; print "planner"; next} {print}' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-vocab.md"
+check_absence_control h2fp-section-process-vocabulary h2fp_guard_section_process_vocab \
+  "$h2fp_control_tmp/dirty-vocab.md" "$h2fp_control_clean"
+awk -v h="$h2fp_heading" '$0 == h {print; print ""; print "/tmp/example"; next} {print}' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-path.md"
+check_absence_control h2fp-section-local-path h2fp_guard_section_local_path \
+  "$h2fp_control_tmp/dirty-path.md" "$h2fp_control_clean"
+sed 's#Ir/request = Ir total / 200#Ir/request = placeholder#' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-ratio.md"
+check_absence_control h2fp-section-ratio-units h2fp_guard_missing_ratio_units \
+  "$h2fp_control_tmp/dirty-ratio.md" "$h2fp_control_clean"
+awk -v h="$h2fp_heading" '$0 == h {print; print ""; print "cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls \"$TREE_BEFORE/bench/.lake/packages/\""; next} {print}' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-cp-section.md"
+check_absence_control h2fp-scoped-copied-packages-section h2fp_guard_copied_packages \
+  "$h2fp_control_tmp/dirty-cp-section.md" "$h2fp_control_clean"
+awk '/^- HTTP\/2 inline response fast-path measurement \(/ {print; print "  cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls \"$TREE_BEFORE/bench/.lake/packages/\""; next} {print}' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-cp-repro.md"
+check_absence_control h2fp-scoped-copied-packages-repro h2fp_guard_copied_packages \
+  "$h2fp_control_tmp/dirty-cp-repro.md" "$h2fp_control_clean"
+h2fp_dirty_before_build="nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving'"
+awk -v h="$h2fp_heading" -v d="$h2fp_dirty_before_build" '$0 == h {print; print ""; print d; next} {print}' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-build-cwd-section.md"
+check_absence_control h2fp-scoped-bare-before-build-section h2fp_guard_bare_before_build \
+  "$h2fp_control_tmp/dirty-build-cwd-section.md" "$h2fp_control_clean"
+awk -v d="$h2fp_dirty_before_build" '/^- HTTP\/2 inline response fast-path measurement \(/ {print; print "  " d; next} {print}' \
+  "$h2fp_control_clean" >"$h2fp_control_tmp/dirty-build-cwd-repro.md"
+check_absence_control h2fp-scoped-bare-before-build-repro h2fp_guard_bare_before_build \
+  "$h2fp_control_tmp/dirty-build-cwd-repro.md" "$h2fp_control_clean"
+rm -rf -- "$h2fp_control_tmp"
+
+group_fail=0
+h2fp_heading_count="$(grep -cxF -- "$h2fp_heading" "$doc" || true)"
+if [ "${h2fp_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-h2fp: new measurement heading appears %s times, expected exactly 1\n' "${h2fp_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+h2fp_final_cfbench_line="$(awk -v h='## Final workstation development-loop client facade benchmark and verification (LeanIn v0.26.0)' '$0 == h {print NR; exit}' "$doc")"
+h2fp_line="$(awk -v h="$h2fp_heading" '$0 == h {print NR; exit}' "$doc")"
+h2fp_repro_line="$(awk -v h='## Reproducing' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$h2fp_final_cfbench_line" ] || [ -z "$h2fp_line" ] || [ -z "$h2fp_repro_line" ]; then
+  printf 'FAIL headings-h2fp: required headings missing for line order (final client facade, inline fast-path measurement, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$h2fp_final_cfbench_line" -lt "$h2fp_line" ] && [ "$h2fp_line" -lt "$h2fp_repro_line" ]; }; then
+  printf 'FAIL headings-h2fp: new measurement heading line order invalid (final client facade %s, inline fast-path %s, Reproducing %s)\n' "$h2fp_final_cfbench_line" "$h2fp_line" "$h2fp_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- 'A recorded workstation development-loop HTTP/2 inline response fast-path measurement at LeanIn `v0.26.0`'; then
+  printf 'FAIL headings-h2fp: intro paragraph mention of the inline fast-path measurement missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- '**Recorded workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**'; then
+  printf 'FAIL headings-h2fp: intro paragraph section pointer missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-h2fp: new measurement heading, intro mention, and Reproducing order present\n'
+fi
+
+h2fp_section="$(awk -v h="$h2fp_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+h2fp_flat="$(printf '%s\n' "$h2fp_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+h2fp_repro_bullet="$(awk '/^- HTTP\/2 inline response fast-path measurement \(/ {on=1; print; next} on && /^- / {exit} on' "$doc")"
+group_fail=0
+if [ -z "$h2fp_section" ]; then
+  printf 'FAIL h2fp-facts: inline fast-path measurement section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_h2fp_fact() {
+  if ! printf '%s' "$h2fp_flat" | grep -qF -- "$2"; then
+    printf 'FAIL h2fp-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h2fp_fact before-commit '9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92'
+require_h2fp_fact after-commit 'a4e8d26863c92e55efda3ad1c5e6d0bd1988879f'
+require_h2fp_fact leanin-pin '8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact leanin-tag 'v0.26.0'
+require_h2fp_fact sctls-pin 'bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_fact sctls-tag 'v0.7.0'
+require_h2fp_fact public-bound '`h2InlineResponseBufferLimit`, 4096 octets'
+require_h2fp_fact history-preserved 'All earlier sections above are preserved as history and unchanged.'
+require_h2fp_fact host-uname 'uname=Linux 6.18.68'
+require_h2fp_fact host-nproc 'nproc=32'
+require_h2fp_fact host-cpu 'cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor'
+require_h2fp_fact host-governor 'governor=performance'
+require_h2fp_fact lean-version 'Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)'
+require_h2fp_fact h2load-version 'h2load nghttp2/1.70.0'
+require_h2fp_fact valgrind-version 'valgrind-3.27.1'
+require_h2fp_fact node-version 'node_version=v24.21.0'
+require_h2fp_fact opt-in-arms 'The benchmark arms `h2-inline` and `h2-shared` set `inlineResponsePrefetch := true` in `bench/ServeBench.lean` to measure the opt-in bounded fast path'
+require_h2fp_fact opt-in-default-streaming 'default routes (`inlineResponsePrefetch := false`) remain streaming'
+require_h2fp_fact opt-in-mailbox-unchanged '`h2-serve`'"'"'s `.mailbox` dispatch is unchanged'
+require_h2fp_fact paired-timestamp-w4 '2026-12-19T15:50:01Z'
+require_h2fp_fact paired-timestamp-inline '2026-12-19T15:50:14Z'
+require_h2fp_fact paired-timestamp-w1 '2026-12-19T15:50:27Z'
+require_h2fp_fact callgrind-timestamp-before-shared '2026-12-19T15:50:43Z'
+require_h2fp_fact callgrind-timestamp-before-inline '2026-12-19T15:50:58Z'
+require_h2fp_fact callgrind-timestamp-after-shared '2026-12-19T15:51:13Z'
+require_h2fp_fact callgrind-timestamp-after-inline '2026-12-19T15:51:26Z'
+require_h2fp_fact caveat-never-asserted 'values are recorded, never asserted'
+require_h2fp_fact caveat-no-pinning 'throughput uses no CPU pinning'
+require_h2fp_fact caveat-shared-host 'the host load is shared and recorded per row'
+require_h2fp_fact caveat-reference 'canonical figures come from the leased reference gcloud instance'
+require_h2fp_fact export-archive 'git archive 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 | tar -x -C "$TREE_BEFORE"'
+require_h2fp_fact materialization-prose 'The dependencies are not copied from the current checkout: each tree materializes them with `lake update` in its own `bench` workspace at the pinned revisions'
+require_h2fp_fact preflight-tree 'TREE_PRE="$(mktemp -d)"'
+require_h2fp_fact preflight-archive 'git archive 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 | tar -x -C "$TREE_PRE"'
+require_h2fp_fact preflight-lake-update "(cd \"\$TREE_PRE\" && nix develop \"path:\$TREE_PRE\" -c bash -c 'cd bench && lake update')"
+require_h2fp_fact preflight-leanin-revparse 'git -C "$TREE_PRE/bench/.lake/packages/leanin" rev-parse HEAD'
+require_h2fp_fact preflight-sctls-revparse 'git -C "$TREE_PRE/bench/.lake/packages/sc_tls" rev-parse HEAD'
+require_h2fp_fact lake-update-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+require_h2fp_fact lake-update-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+require_h2fp_fact checkout-before-leanin 'git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact checkout-before-sctls 'git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_fact checkout-after-leanin 'git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact checkout-after-sctls 'git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_fact verify-before-leanin 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact verify-before-sctls 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_fact verify-after-leanin 'test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact verify-after-sctls 'test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_fact build-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving')"
+require_h2fp_fact build-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake build bench-serving'"
+require_h2fp_fact paired-driver 'bench/scripts/run-paired-h2-serving.sh'
+require_h2fp_fact paired-w4-args '--mode h2-shared --workers 4 --clients 4 --h2-streams 8'
+require_h2fp_fact paired-w1-args '--mode h2-shared --workers 1 --clients 4 --h2-streams 8'
+require_h2fp_fact paired-inline-args '--mode h2-inline --workers 1 --clients 4 --h2-streams 8'
+require_h2fp_fact paired-request-args '--requests 4000 --warmup 1000 --rounds 3'
+require_h2fp_fact paired-server-a '--server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving"'
+require_h2fp_fact paired-server-b '--server-b "$PWD/bench/.lake/build/bin/bench-serving"'
+require_h2fp_fact paired-git-head-a '--git-head-a 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92'
+require_h2fp_fact paired-git-head-b '--git-head-b a4e8d26863c92e55efda3ad1c5e6d0bd1988879f'
+require_h2fp_fact paired-leanin-a '--leanin-a 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact paired-leanin-b '--leanin-b 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_fact paired-out-w4 '--out bench/results/paired-h2-serving-h2-shared-w4'
+require_h2fp_fact paired-out-w1 '--out bench/results/paired-h2-serving-h2-shared-w1'
+require_h2fp_fact paired-out-inline '--out bench/results/paired-h2-serving-h2-inline-w1'
+require_h2fp_fact callgrind-driver 'bench/scripts/run-h2-callgrind.sh'
+require_h2fp_fact callgrind-arm-shared '--arm h2-shared --workers 1 --requests 200 --path /bench'
+require_h2fp_fact callgrind-arm-inline '--arm h2-inline --workers 1 --requests 200 --path /bench'
+require_h2fp_fact callgrind-cpus '--server-cpu 2 --client-cpu 3'
+require_h2fp_fact callgrind-out-before '--out bench/results/h2-callgrind-before'
+require_h2fp_fact callgrind-out-after '--out bench/results/h2-callgrind-after'
+require_h2fp_fact callgrind-server-before '--server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build'
+require_h2fp_fact callgrind-server-after '--server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build'
+require_h2fp_fact raw-row-fields 'Every `h2paired` row records `round`, `arm`, `order`, `url_port`, `mode`, `workers`, `clients`, `streams`, `completed`, `failed`, `errored`, `timeout`, `req_s`, `p50`, `p99`, `wall_s`, `load_before`, `load_after`, `git_head`, `leanin_rev`, and the server binding.'
+require_h2fp_fact paired-fresh-server 'each measured run starts one fresh `bench-serving` process per arm per run with FIFO-held stdin'
+require_h2fp_fact paired-h2load '`h2load -n 4000 -p h2c -m 8 -c 4` on loopback `127.0.0.1`'
+require_h2fp_fact paired-warmup 'one discard 1000-request warmup `h2load` run is made per arm (A then B) before round 1'
+require_h2fp_fact paired-alternation 'one session alternates A then B per round for 3 rounds'
+require_h2fp_fact paired-no-pinning 'no CPU pinning is used'
+require_h2fp_fact paired-loadavg 'the first field of `/proc/loadavg`, read before and after every measured run and recorded per row'
+require_h2fp_fact paired-wall-construction '`wall_s` is the elapsed seconds across the `h2load` process invocation measured with `date +%s%N`'
+require_h2fp_fact paired-raw-path-w4 'bench/results/paired-h2-serving-h2-shared-w4'
+require_h2fp_fact paired-raw-path-w1 'bench/results/paired-h2-serving-h2-shared-w1'
+require_h2fp_fact paired-raw-path-inline 'bench/results/paired-h2-serving-h2-inline-w1'
+require_h2fp_fact median-header '| Arm | Before median req/s (min-max) | After median req/s (min-max) | Median delta | req/s unit and construction |'
+require_h2fp_fact median-row-arm-w4 '| `h2-shared --workers 4` |'
+require_h2fp_fact median-row-arm-inline '| `h2-inline --workers 1` |'
+require_h2fp_fact median-row-arm-w1 '| `h2-shared --workers 1` |'
+require_h2fp_fact median-unit-construction 'req/s = h2load printed `req_s` field; arm headline = median of the 3 raw rounds with min-max; delta = (after median - before median) / before median * 100%'
+require_h2fp_fact noisy-w4 'All three runs record arm B above arm A in all three rounds'
+require_h2fp_fact no-causal 'No causal attribution beyond the recorded paired numbers is claimed.'
+require_h2fp_fact callgrind-disjoint 'taskset -c 2` for the server and `taskset -c 3` for the client (disjoint CPUs)'
+require_h2fp_fact callgrind-valgrind 'valgrind --tool=callgrind --instr-atstart=no'
+require_h2fp_fact callgrind-control-window '`callgrind_control -i on <pid>` before `GO` and off with `callgrind_control -i off <pid>` after `DONE` is validated while the connection is still open'
+require_h2fp_fact callgrind-requests '200 sequential keep-alive `GET /bench` requests over that one connection'
+require_h2fp_fact callgrind-excluded 'connection setup and shutdown are excluded'
+require_h2fp_fact callgrind-profile-before-shared 'bench/results/h2-callgrind-before/callgrind.h2-shared.out'
+require_h2fp_fact callgrind-profile-before-inline 'bench/results/h2-callgrind-before/callgrind.h2-inline.out'
+require_h2fp_fact callgrind-profile-after-shared 'bench/results/h2-callgrind-after/callgrind.h2-shared.out'
+require_h2fp_fact callgrind-profile-after-inline 'bench/results/h2-callgrind-after/callgrind.h2-inline.out'
+require_h2fp_fact cg-meta-pinning 'cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)'
+require_h2fp_fact cg-meta-requests 'cg-meta requests=200'
+require_h2fp_fact cg-meta-path 'cg-meta path=/bench'
+require_h2fp_fact cg-meta-server-cpu 'cg-meta server_cpu=2'
+require_h2fp_fact cg-meta-client-cpu 'cg-meta client_cpu=3'
+require_h2fp_fact cg-meta-instrumentation 'cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)'
+require_h2fp_fact cg-meta-caveat 'cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted'
+require_h2fp_fact summary-header '| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |'
+require_h2fp_fact summary-ratio-cell '| Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |'
+require_h2fp_fact summary-row-shared-before '| `h2-shared` | before |'
+require_h2fp_fact summary-row-shared-after '| `h2-shared` | after |'
+require_h2fp_fact summary-row-inline-before '| `h2-inline` | before |'
+require_h2fp_fact summary-row-inline-after '| `h2-inline` | after |'
+require_h2fp_fact category-header '| arm | side | http Ir | runtime Ir | alloc Ir | system Ir | other Ir |'
+require_h2fp_fact ratio-prose '`Ir/req` is instructions per request: total `Ir` divided by `requests`, and `alloc Ir/req` is allocation instructions per request: allocation `Ir` divided by `requests`.'
+require_h2fp_fact ratio-row-prose 'every row'\''s `Ir/req` is its `Ir total / 200` and its `alloc Ir/req` is its `alloc Ir / 200`'
+require_h2fp_fact delta-prose 'Each percentage is the change relative to the before value, `(after - before) / before * 100%`, rounded to two decimal places.'
+require_h2fp_fact delta-observed 'Observed deltas (after minus before):'
+require_h2fp_fact limits-shared-host 'Limits and cadence: throughput rows are workstation development-loop baselines on a shared host'
+require_h2fp_fact limits-loopback 'loopback `127.0.0.1` traffic only'
+require_h2fp_fact limits-body 'fixed 200-byte `bench-serving` response body'
+require_h2fp_fact limits-never-asserted 'Values are recorded and never asserted.'
+require_h2fp_fact cadence-statement 'Re-measure this section whenever the inline HTTP/2 response delivery path, the LeanIn pin, or `bench-serving` changes; a later run on the leased reference gcloud instance replaces these workstation development-loop baselines as the canonical figures.'
+require_h2fp_fact fastpath-flow-control 'The fast path preserves core HTTP/2 flow control: under a zero or insufficient peer send window, an eligible opted-in response remains on the bounded fast path with its body of at most `4096` octets buffered in the core response body and `DATA` withheld until `WINDOW_UPDATE`; source-side gated or backpressured sources and ineligible shapes remain streaming under default routes, and no send window is bypassed.'
+h2fp_require_prebuild() {
+  local name="$1" text="$2" needle="$3" build_line needle_line
+  build_line="$(printf '%s\n' "$text" | awk '/lake build bench-serving/ {print NR; exit}')"
+  needle_line="$(printf '%s\n' "$text" | awk -v n="$needle" 'index($0, n) {print NR; exit}')"
+  if [ -z "$build_line" ] || [ -z "$needle_line" ] || [ "$needle_line" -ge "$build_line" ]; then
+    printf 'FAIL h2fp-materialization: %s not present before lake build bench-serving\n' "$name" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+h2fp_require_prebuild preflight-tree "$h2fp_section" 'TREE_PRE="$(mktemp -d)"'
+h2fp_require_prebuild preflight-lake-update "$h2fp_section" "(cd \"\$TREE_PRE\" && nix develop \"path:\$TREE_PRE\" -c bash -c 'cd bench && lake update')"
+h2fp_require_prebuild lake-update-before "$h2fp_section" "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+h2fp_require_prebuild lake-update-after "$h2fp_section" "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+h2fp_require_prebuild verify-before-leanin "$h2fp_section" 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+h2fp_require_prebuild verify-before-sctls "$h2fp_section" 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+h2fp_require_prebuild verify-after-leanin "$h2fp_section" 'test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+h2fp_require_prebuild verify-after-sctls "$h2fp_section" 'test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS h2fp-facts: inline fast-path measurement section construction, metadata, commands, table shapes, ratios, limits, and cadence facts present\n'
+fi
+
+group_fail=0
+h2fp_repro_driver_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'bench/scripts/run-paired-h2-serving.sh' || true)"
+if [ "${h2fp_repro_driver_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-h2fp: paired HTTP/2 serving driver command in Reproducing appears %s times, expected at least 1\n' "${h2fp_repro_driver_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+h2fp_repro_callgrind_count="$(printf '%s\n' "$repro_section" | grep -cF -- 'bench/scripts/run-h2-callgrind.sh' || true)"
+if [ "${h2fp_repro_callgrind_count:-0}" -lt 1 ]; then
+  printf 'FAIL reproducing-h2fp: callgrind driver command in Reproducing appears %s times, expected at least 1\n' "${h2fp_repro_callgrind_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+h2fp_shape_cmd='nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serving-shape.sh'
+h2fp_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- "$h2fp_shape_cmd" || true)"
+if [ "${h2fp_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-h2fp: paired-h2-serving-shape command in Reproducing appears %s times, expected exactly 1\n' "${h2fp_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+h2fp_cg_shape_cmd='nix develop "path:$PWD" -c bash bench/contracts/h2-callgrind-shape.sh'
+h2fp_cg_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- "$h2fp_cg_shape_cmd" || true)"
+if [ "${h2fp_cg_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-h2fp: h2-callgrind-shape command in Reproducing appears %s times, expected exactly 1\n' "${h2fp_cg_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+for needle in \
+  '--mode h2-shared --workers 4 --clients 4 --h2-streams 8' \
+  '--mode h2-shared --workers 1 --clients 4 --h2-streams 8' \
+  '--mode h2-inline --workers 1 --clients 4 --h2-streams 8' \
+  '--out bench/results/paired-h2-serving-h2-shared-w4' \
+  '--out bench/results/paired-h2-serving-h2-shared-w1' \
+  '--out bench/results/paired-h2-serving-h2-inline-w1' \
+  '--arm h2-shared --workers 1 --requests 200 --path /bench' \
+  '--arm h2-inline --workers 1 --requests 200 --path /bench' \
+  '--out bench/results/h2-callgrind-before' \
+  '--out bench/results/h2-callgrind-after'; do
+  if ! printf '%s\n' "$repro_section" | grep -qF -- "$needle"; then
+    printf 'FAIL reproducing-h2fp: missing %s in Reproducing\n' "$needle" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+if ! printf '%s\n' "$repro_section" | grep -qF -- '- HTTP/2 inline response fast-path measurement ('; then
+  printf 'FAIL reproducing-h2fp: inline fast-path measurement bullet missing from Reproducing\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_h2fp_repro_bullet_fact() {
+  if ! printf '%s\n' "$h2fp_repro_bullet" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-h2fp: missing %s in inline fast-path Reproducing bullet\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h2fp_repro_bullet_fact materialization-prose 'each tree materializes its dependencies with `lake update` in its own `bench` workspace at LeanIn'
+require_h2fp_repro_bullet_fact lake-update-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+require_h2fp_repro_bullet_fact lake-update-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+require_h2fp_repro_bullet_fact checkout-before-leanin 'git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_repro_bullet_fact checkout-before-sctls 'git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_repro_bullet_fact checkout-after-leanin 'git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_repro_bullet_fact checkout-after-sctls 'git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_repro_bullet_fact verify-before-leanin 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_repro_bullet_fact verify-before-sctls 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_repro_bullet_fact verify-after-leanin 'test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+require_h2fp_repro_bullet_fact verify-after-sctls 'test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+require_h2fp_repro_bullet_fact build-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving')"
+h2fp_repro_require_prebuild() {
+  local name="$1" needle="$2" build_line needle_line
+  build_line="$(printf '%s\n' "$h2fp_repro_bullet" | awk '/lake build bench-serving/ {print NR; exit}')"
+  needle_line="$(printf '%s\n' "$h2fp_repro_bullet" | awk -v n="$needle" 'index($0, n) {print NR; exit}')"
+  if [ -z "$build_line" ] || [ -z "$needle_line" ] || [ "$needle_line" -ge "$build_line" ]; then
+    printf 'FAIL reproducing-h2fp-materialization: %s not present before lake build bench-serving\n' "$name" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+h2fp_repro_require_prebuild lake-update-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+h2fp_repro_require_prebuild lake-update-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+h2fp_repro_require_prebuild verify-before-leanin 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+h2fp_repro_require_prebuild verify-before-sctls 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+h2fp_repro_require_prebuild verify-after-leanin 'test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8'
+h2fp_repro_require_prebuild verify-after-sctls 'test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-h2fp: paired driver, callgrind driver, and shape commands present in Reproducing\n'
+fi
+
+group_fail=0
+if h2fp_guard_section_process_vocab "$doc"; then
+  printf 'FAIL guards-h2fp: process vocabulary in inline fast-path section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if h2fp_guard_section_local_path "$doc"; then
+  printf 'FAIL guards-h2fp: machine-local path in inline fast-path section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if h2fp_guard_missing_ratio_units "$doc"; then
+  printf 'FAIL guards-h2fp: inline fast-path section missing row-local ratio unit and construction cells\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-h2fp: inline fast-path section clean of process vocabulary and local paths with ratio unit cells present\n'
+fi
+
+group_fail=0
+if h2fp_guard_copied_packages "$doc"; then
+  printf 'FAIL guards-h2fp-copy: copied bench/.lake package step in inline fast-path section or Reproducing bullet\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-h2fp-copy: no copied bench/.lake package step in inline fast-path section or Reproducing bullet\n'
+fi
+
+group_fail=0
+if h2fp_guard_bare_before_build "$doc"; then
+  printf 'FAIL guards-h2fp-cwd: before-tree build lacks TREE_BEFORE cwd in inline fast-path section or Reproducing bullet\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-h2fp-cwd: before-tree build uses TREE_BEFORE cwd in inline fast-path section and Reproducing bullet\n'
 fi
 
 group_fail=0

@@ -32,7 +32,18 @@
   `Dispatch.lean`, so the dispatch seam does not depend on how a handler is authored.
 
   Handler response sources run on `servePinned`'s blocking pool (`BlockingPool`) through the pool
-  the route's pinned entrypoint creates. A handler or response-policy failure before any response
+  the route's pinned entrypoint creates. Inline response delivery streams by default: with
+  `inlineResponsePrefetch := false` (the default) every inline response body source takes the
+  generic streaming machine, writing HEADERS before opening or pulling the source and pulling to
+  its terminal `.end`. With `inlineResponsePrefetch := true` on an inline route, a body source
+  whose exact declared length is at most `h2InlineResponseBufferLimit` and whose response carries
+  no `Trailer` header field is drained in one blocking-pool action (opening the source and pulling
+  its pieces up to the declared length) and its response head and pieces are stepped through the
+  pure core as one action batch, so the contiguous HEADERS/CONTINUATION and DATA frames go out as
+  one write batch where flow control allows; larger, unknown-length, trailer-bearing and
+  head-only inline responses, and a source that overruns its declared length, keep the streaming
+  delivery machine. The option is ignored under the default `.mailbox` dispatch, whose response
+  machine is unchanged. A handler or response-policy failure before any response
   byte is stream-local: the route writes `RST_STREAM(INTERNAL_ERROR)` for that stream, writes no
   response byte, retires the stream with its withheld connection credit returned, and keeps
   serving the other streams. A peer reset or a connection-level failure closes the stream's
@@ -115,7 +126,8 @@ abbrev H2Handler (Context : Type) :=
 /-- The HTTP/2 route's options. `serverSettings` is what the server advertises in its initial
 SETTINGS frame and applies to inbound frames; `dispatch` selects how each request stream's handler
 computation is dispatched; `readControls` supplies the per-call controls for the connection
-reader's reads. -/
+reader's reads; `inlineResponsePrefetch` opts the route's inline response delivery into the bounded
+buffered fast path. -/
 structure H2Options where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
@@ -126,14 +138,40 @@ structure H2Options where
   stop arm. The default empty value preserves the route's read behavior: live clock, no deadline
   and no stop arm. -/
   readControls : PinnedReadControls := {}
+  /-- Opt in to the bounded buffered inline response fast path. Default `false` streams every
+  inline response body source through the unchanged generic inline branch, writing `HEADERS`
+  before opening or pulling the source and pulling to the source's terminal `.end`. When `true`,
+  a response body source with an exact declared length at most `h2InlineResponseBufferLimit` and
+  no `Trailer` header field is drained in one blocking-pool action and its head and body are
+  framed in one write batch where flow control allows; this is the caller's attestation that
+  response body sources on the route are safe to pre-read. Ignored under `.mailbox` dispatch,
+  whose streaming response machine is unchanged. -/
+  inlineResponsePrefetch : Bool := false
 
-/-- The non-dispatched HTTP/2 route's options: the server's advertised SETTINGS and the
-connection reader's per-call read controls. Handler dispatch is fixed `.inline`. -/
+/-- The non-dispatched HTTP/2 route's options: the server's advertised SETTINGS, the connection
+reader's per-call read controls, and the inline response fast-path opt-in. Handler dispatch is
+fixed `.inline`. -/
 structure H2InlineOptions where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
   /-- Per-call controls for the connection reader's reads. Default `{}`. -/
   readControls : PinnedReadControls := {}
+  /-- Opt in to the bounded buffered inline response fast path. Default `false` streams every
+  inline response body source through the unchanged generic inline branch, writing `HEADERS`
+  before opening or pulling the source and pulling to the source's terminal `.end`. When `true`,
+  a response body source with an exact declared length at most `h2InlineResponseBufferLimit` and
+  no `Trailer` header field is drained in one blocking-pool action and its head and body are
+  framed in one write batch where flow control allows; this is the caller's attestation that
+  response body sources on the route are safe to pre-read. -/
+  inlineResponsePrefetch : Bool := false
+
+/-- The most response-body octets the inline HTTP/2 routes buffer in their opt-in response fast
+path. With `inlineResponsePrefetch := true`, an inline response body source with an exact declared
+length at most this bound and no `Trailer` header field is drained in one blocking-pool action and
+its head and body steps are performed as one write batch; larger, unknown-length, trailer-bearing,
+head-only and otherwise ineligible responses keep the streaming delivery machine, as does every
+response while `inlineResponsePrefetch` is its default `false`. -/
+def h2InlineResponseBufferLimit : Nat := 4096
 
 /-- One failure observation `serveH2` reports through its required `onFailure` callback. A
 stream-scoped failure is local to one stream and leaves the connection serving its siblings; a
@@ -301,6 +339,7 @@ private structure ConnectionRuntime where
   pool : LeanIn.Runtime.BlockingPool
   hooks : LeanIn.Runtime.Hooks
   dispatch : H2Dispatch
+  inlineResponsePrefetch : Bool
   events : LeanIn.Task.Sync.Channel ServerEvent
   streamsRef : IO.Ref (Array StreamRuntime)
   inlineRef : IO.Ref InlineState
@@ -1836,6 +1875,187 @@ private inductive InlineResponseOutcome where
   | streamFailure (detail : String)
   | connectionFailure (state : Http.H2.Server.State) (error : Http.H2.Server.ServerError)
 
+/-- What one blocking-pool drain of an eligible inline response body source produced: the
+collected non-empty pieces up to the declared length or an early end, an overrun with the open
+reader and the oversized piece for streaming fallback, or a failure detail with the non-empty
+pieces already collected. Zero-sized pieces are never stored; `lastEmpty` records only whether the
+last observed piece before a complete or failed outcome was zero-sized, so the accumulated
+metadata stays bounded by the declared octet count plus that one flag and the final framing still
+matches the streaming pump's one-piece lookahead. -/
+private inductive InlinePrefetch where
+  | complete (pieces : Array ByteArray) (lastEmpty : Bool)
+  | overrun (pieces : Array ByteArray) (reader : Http.BodyReader) (held : ByteArray)
+  | failed (detail : String) (pieces : Array ByteArray) (lastEmpty : Bool)
+
+/-- Pull pieces from an open response body reader until exactly `remaining` more octets have been
+collected, without a terminal pull once the declared length is reached. A piece that exceeds the
+declared length is returned unbuffered with the open reader; an end before the length is success
+with the non-empty pieces collected and `lastEmpty` recording whether the last observed piece was
+zero-sized; a source exception or `.error` returns its detail with the non-empty pieces collected
+before the failure and the same `lastEmpty` record. Zero-sized pieces are dropped from the
+collected list (they produce no wire action unless they are the final piece), so a source yielding
+many empty pieces cannot grow the accumulator. -/
+private partial def drainInlineResponseExact (reader : Http.BodyReader) (remaining : Nat)
+    (collected : Array ByteArray) (lastEmpty : Bool) : IO InlinePrefetch := do
+  let pulled : Except IO.Error Http.BodyRead ←
+    try pure (.ok (← reader.next)) catch error => pure (.error error)
+  match pulled with
+  | .error error => pure (.failed (toString error) collected lastEmpty)
+  | .ok (.error detail) => pure (.failed detail collected lastEmpty)
+  | .ok .end => pure (.complete collected lastEmpty)
+  | .ok (.piece piece) =>
+      if piece.size == 0 then
+        drainInlineResponseExact reader remaining collected true
+      else if piece.size <= remaining then
+        let collected := collected.push piece
+        let remaining := remaining - piece.size
+        if remaining == 0 then pure (.complete collected false)
+        else drainInlineResponseExact reader remaining collected false
+      else pure (.overrun collected reader piece)
+
+/-- Drain an open response body reader declared zero octets long to its end, never storing its
+zero-sized pieces, and returning the first non-empty piece unbuffered as an overrun. A source that
+ends after only zero-sized pieces completes with an empty collected list, which frames as one
+empty final chunk. -/
+private partial def drainInlineResponseZero (reader : Http.BodyReader)
+    (lastEmpty : Bool) : IO InlinePrefetch := do
+  let pulled : Except IO.Error Http.BodyRead ←
+    try pure (.ok (← reader.next)) catch error => pure (.error error)
+  match pulled with
+  | .error error => pure (.failed (toString error) #[] lastEmpty)
+  | .ok (.error detail) => pure (.failed detail #[] lastEmpty)
+  | .ok .end => pure (.complete #[] lastEmpty)
+  | .ok (.piece piece) =>
+      if piece.size == 0 then drainInlineResponseZero reader true
+      else pure (.overrun #[] reader piece)
+
+/-- Open one eligible inline response body source and pull it in the single blocking-pool action:
+a positive declared length stops at exactly that octet count without a terminal pull, a zero
+length drains to its end, and an overrun returns the open reader and the oversized piece for the
+streaming lookahead pump. -/
+private def prefetchInlineResponseSource (source : Http.BodySource) (length : Nat) :
+    IO InlinePrefetch := do
+  let opened : Except IO.Error Http.BodyReader ←
+    try pure (.ok (← source.openReader)) catch error => pure (.error error)
+  match opened with
+  | .error error => pure (.failed (toString error) #[] false)
+  | .ok reader =>
+      if length == 0 then drainInlineResponseZero reader false
+      else drainInlineResponseExact reader length #[] false
+
+/-- The declared body length an inline response is eligible to prefetch, or `none` when the
+response keeps the streaming delivery machine: an unknown length, a length above
+`h2InlineResponseBufferLimit`, or a `Trailer` header field (matched ASCII-case-insensitively).
+The caller also requires the route's `inlineResponsePrefetch` option to be `true` before taking
+the fast path. -/
+private def inlineFastResponseLength? (response : Http.Server.Response)
+    (source : Http.BodySource) : Option Nat :=
+  match source.length with
+  | some length =>
+      let hasTrailer : Bool :=
+        response.headers.any fun header => header.nameEq "trailer"
+      if length <= h2InlineResponseBufferLimit && !hasTrailer then
+        some length
+      else
+        none
+  | none => none
+
+/-- The outcome of stepping a batch of inline response events through the pure core without
+performing actions: the last accepted state, the ordered actions accepted so far, and the first
+step refusal when one event was refused. -/
+private structure InlineEventBatch where
+  state : Http.H2.Server.State
+  actions : List Http.H2.Server.Action
+  error? : Option Http.H2.Server.ServerError
+
+/-- Step each event through the pure server core in order, accumulating its actions without
+performing them until the list ends or an event is refused. A refusal keeps the last accepted
+state and every action accepted before the refused event. -/
+private def stepInlineEventBatch (state : Http.H2.Server.State)
+    (events : List Http.H2.Server.Event)
+    (actions : Array Http.H2.Server.Action := #[]) : InlineEventBatch :=
+  match events with
+  | [] => { state := state, actions := actions.toList, error? := none }
+  | event :: rest =>
+      match Http.H2.Server.step state event with
+      | .error error =>
+          { state := state, actions := actions.toList, error? := some error }
+      | .ok stepped =>
+          let actions := stepped.2.foldl (fun acc action => acc.push action) actions
+          stepInlineEventBatch stepped.1 rest actions
+
+/-- Step a list of inline response events through the pure core on the owner lane, then perform
+every action the accepted steps produced once in order so contiguous frame writes coalesce into
+one write batch. A core step refusal still performs the earlier accepted actions before returning
+the refusal; a write failure of the batch wins over a later step refusal. -/
+private async def performInlineEventBatchMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (events : List Http.H2.Server.Event) :
+    Http.H2.Server.State × Option Http.H2.Server.ServerError := do
+  let _unused := pc
+  let batch := stepInlineEventBatch state events
+  let nextState : Http.H2.Server.State := batch.state
+  let actions : List Http.H2.Server.Action := batch.actions
+  let stepError? : Option Http.H2.Server.ServerError := batch.error?
+  let failure? : Option Http.H2.Server.ServerError :=
+    await (performActionsMachine.run pc connection nextState actions)
+  match failure? with
+  | some error => return (nextState, some error)
+  | .none =>
+      match stepError? with
+      | some error => return (nextState, some error)
+      | .none => return (nextState, none)
+
+/-- The response-chunk events for a complete inline fast-path body: each collected piece in
+order with the last piece flagged final, or one empty final chunk when no piece was collected. -/
+private def inlineFinalChunkEventsFrom (streamId : UInt32)
+    (pieces : List ByteArray) : List Http.H2.Server.Event :=
+  match pieces with
+  | [] => []
+  | piece :: rest =>
+      (.responseChunk streamId piece rest.isEmpty)
+        :: inlineFinalChunkEventsFrom streamId rest
+
+/-- The response-chunk events for a complete inline fast-path body: every collected non-empty
+piece in order, with the last piece flagged final unless `lastEmpty` records that the source's last
+observed piece before its end was zero-sized, in which case all collected pieces are non-final and
+one empty final chunk follows. An empty collected list likewise frames as one empty final chunk,
+matching the streaming pump's one-piece lookahead. -/
+private def inlineCompleteChunkEvents (streamId : UInt32) (pieces : Array ByteArray)
+    (lastEmpty : Bool) : List Http.H2.Server.Event :=
+  match pieces.toList with
+  | [] => [.responseChunk streamId ByteArray.empty true]
+  | list =>
+      if lastEmpty then
+        list.map (fun piece => .responseChunk streamId piece false)
+          ++ [.responseChunk streamId ByteArray.empty true]
+      else
+        inlineFinalChunkEventsFrom streamId list
+
+/-- The response-chunk events for collected inline pieces that are all non-final, used when an
+overrun fallback has already sent the pieces before its held piece. -/
+private def inlineNonFinalChunkEvents (streamId : UInt32) (pieces : Array ByteArray) :
+    List Http.H2.Server.Event :=
+  pieces.toList.map fun piece => .responseChunk streamId piece false
+
+/-- The response-chunk events for a prefetch failure: every collected piece except the held last
+piece, flagged non-final the way the streaming pump withholds its last piece. -/
+private def inlineHeldExcludedChunkEvents (streamId : UInt32) (pieces : Array ByteArray) :
+    List Http.H2.Server.Event :=
+  if pieces.isEmpty then []
+  else inlineNonFinalChunkEvents streamId (pieces.extract 0 (pieces.size - 1))
+
+/-- The response-chunk events for a prefetch failure: when the last observed piece was zero-sized,
+every collected non-empty piece precedes that withheld empty piece and is emitted non-final;
+otherwise the last collected piece is the withheld held piece and is excluded. The withheld piece
+is never emitted before the failure, matching the streaming pump's lookahead. -/
+private def inlineFailureChunkEvents (streamId : UInt32) (pieces : Array ByteArray)
+    (lastEmpty : Bool) : List Http.H2.Server.Event :=
+  if lastEmpty then
+    inlineNonFinalChunkEvents streamId pieces
+  else
+    inlineHeldExcludedChunkEvents streamId pieces
+
 /-- Step one inline response or consumption event through the pure server core and perform its
 actions on the owner lane. -/
 private async def stepInlineServerEventMachine (pc : LeanIn.Runtime.PinnedConn)
@@ -1901,11 +2121,89 @@ private async def pumpInlineBodyMachine (pc : LeanIn.Runtime.PinnedConn)
               let held := some piece
               recurse
 
+/-- Deliver an eligible inline response on the owner lane through the bounded buffered fast path:
+one blocking-pool action opens the source and pulls it to the declared length (or early end),
+then the owner steps the response head and every collected piece through the pure core and
+performs their accumulated actions once so coalesced frame writes share one write batch. An
+overrun source first sends the head and the pieces before the oversized piece, then continues the
+streaming pump with the open reader and the oversized piece held; a prefetch failure first sends
+the head and the earlier non-held pieces, then reports the connection-level failure. -/
+private async def deliverInlineFastResponseMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (ticket : Nat)
+    (state : Http.H2.Server.State) (streamId : UInt32)
+    (response : Http.Server.Response) (source : Http.BodySource) (expected : Nat) :
+    InlineProgress := do
+  let _unused := pc
+  stageRecord connection.stage? ticket stageIndexResponseEncode
+  let prefetched : Except IO.Error InlinePrefetch :=
+    await (LeanIn.Async.awaitOp connection.push
+      (blockingPoolIO connection.pool connection.hooks
+        (prefetchInlineResponseSource source expected)))
+  match prefetched with
+  | .error error =>
+      let failureDetail : String := toString error
+      let events : List Http.H2.Server.Event :=
+        [.responseHead streamId response.status response.headers false]
+      let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+        await (performInlineEventBatchMachine.run pc connection state events)
+      let nextState : Http.H2.Server.State := stepped.1
+      let error? : Option Http.H2.Server.ServerError := stepped.2
+      match error? with
+      | some stepError => return (.failed nextState stepError)
+      | .none => return (.failed nextState (.invalidEvent failureDetail))
+  | .ok (.complete pieces lastEmpty) =>
+      let collected : Array ByteArray := pieces
+      let events : List Http.H2.Server.Event :=
+        .responseHead streamId response.status response.headers false
+          :: inlineCompleteChunkEvents streamId collected lastEmpty
+      let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+        await (performInlineEventBatchMachine.run pc connection state events)
+      let nextState : Http.H2.Server.State := stepped.1
+      let error? : Option Http.H2.Server.ServerError := stepped.2
+      match error? with
+      | some error => return (.failed nextState error)
+      | .none => return (.done nextState)
+  | .ok (.failed detail pieces lastEmpty) =>
+      let failureDetail : String := detail
+      let collected : Array ByteArray := pieces
+      let events : List Http.H2.Server.Event :=
+        .responseHead streamId response.status response.headers false
+          :: inlineFailureChunkEvents streamId collected lastEmpty
+      let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+        await (performInlineEventBatchMachine.run pc connection state events)
+      let nextState : Http.H2.Server.State := stepped.1
+      let error? : Option Http.H2.Server.ServerError := stepped.2
+      match error? with
+      | some error => return (.failed nextState error)
+      | .none => return (.failed nextState (.invalidEvent failureDetail))
+  | .ok (.overrun pieces reader held) =>
+      let collected : Array ByteArray := pieces
+      let heldPiece : ByteArray := held
+      let openReader : Http.BodyReader := reader
+      let events : List Http.H2.Server.Event :=
+        .responseHead streamId response.status response.headers false
+          :: inlineNonFinalChunkEvents streamId collected
+      let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+        await (performInlineEventBatchMachine.run pc connection state events)
+      let nextState : Http.H2.Server.State := stepped.1
+      let error? : Option Http.H2.Server.ServerError := stepped.2
+      match error? with
+      | some error => return (.failed nextState error)
+      | .none =>
+          let pumped : InlineProgress :=
+            await (pumpInlineBodyMachine.run pc connection streamId openReader nextState
+              (some heldPiece))
+          return pumped
+
 /-- Deliver one inline handler's response on the owner lane with the route's response policy: the
 same status validation, HEAD/no-body/205 handling, bodyless head, response head then body source
 pumped on the blocking pool, and the same response head and chunk events stepped through the pure
-core as the mailbox path's delivery. A pre-byte policy failure stays stream-local; a body-source
-failure after the head has started is connection-level. -/
+core as the mailbox path's delivery. Only when the route's `inlineResponsePrefetch` option is
+`true` does a known-length body source at most `h2InlineResponseBufferLimit` octets long whose
+response carries no `Trailer` header field take the bounded buffered fast path (one
+blocking-pool drain and one action batch); every other body source — including every source
+under the default `false` — keeps the streaming pump. A pre-byte policy failure stays
+stream-local; a body-source failure after the head has started is connection-level. -/
 private async def deliverInlineResponseMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (ticket : Nat)
     (state : Http.H2.Server.State) (streamId : UInt32) (method : Http.Method)
@@ -1952,31 +2250,49 @@ private async def deliverInlineResponseMachine (pc : LeanIn.Runtime.PinnedConn)
                       stageRecord connection.stage? ticket stageIndexWriteComplete
                       return (.done nextState)
               | Bool.false =>
-                  stageRecord connection.stage? ticket stageIndexResponseEncode
-                  let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
-                    await (stepInlineServerEventMachine.run pc connection state
-                      (.responseHead streamId response.status response.headers false))
-                  let nextState : Http.H2.Server.State := stepped.1
-                  let error? : Option Http.H2.Server.ServerError := stepped.2
-                  match error? with
-                  | some error => return (.connectionFailure nextState error)
+                  let fastLength? : Option Nat :=
+                    match connection.inlineResponsePrefetch with
+                    | Bool.true => inlineFastResponseLength? response source
+                    | Bool.false => none
+                  match fastLength? with
+                  | some expected =>
+                      let fast : InlineProgress :=
+                        await (deliverInlineFastResponseMachine.run pc connection ticket
+                          state streamId response source expected)
+                      match fast with
+                      | .done finalState =>
+                          stageRecord connection.stage? ticket stageIndexWriteComplete
+                          return (.done finalState)
+                      | .failed finalState error =>
+                          return (.connectionFailure finalState error)
                   | .none =>
-                      let opened : Except IO.Error Http.BodyReader :=
-                        await (LeanIn.Async.awaitOp connection.push
-                          (blockingPoolIO connection.pool connection.hooks source.openReader))
-                      match opened with
-                      | .error error =>
-                          return (.connectionFailure nextState (.invalidEvent (toString error)))
-                      | .ok reader =>
-                          let pumped : InlineProgress :=
-                            await (pumpInlineBodyMachine.run pc connection streamId reader
-                              nextState none)
-                          match pumped with
-                          | .done finalState =>
-                              stageRecord connection.stage? ticket stageIndexWriteComplete
-                              return (.done finalState)
-                          | .failed finalState error =>
-                              return (.connectionFailure finalState error)
+                      stageRecord connection.stage? ticket stageIndexResponseEncode
+                      let stepped : Http.H2.Server.State × Option Http.H2.Server.ServerError :=
+                        await (stepInlineServerEventMachine.run pc connection state
+                          (.responseHead streamId response.status response.headers false))
+                      let nextState : Http.H2.Server.State := stepped.1
+                      let error? : Option Http.H2.Server.ServerError := stepped.2
+                      match error? with
+                      | some error => return (.connectionFailure nextState error)
+                      | .none =>
+                          let opened : Except IO.Error Http.BodyReader :=
+                            await (LeanIn.Async.awaitOp connection.push
+                              (blockingPoolIO connection.pool connection.hooks
+                                source.openReader))
+                          match opened with
+                          | .error error =>
+                              return (.connectionFailure nextState
+                                (.invalidEvent (toString error)))
+                          | .ok reader =>
+                              let pumped : InlineProgress :=
+                                await (pumpInlineBodyMachine.run pc connection streamId reader
+                                  nextState none)
+                              match pumped with
+                              | .done finalState =>
+                                  stageRecord connection.stage? ticket stageIndexWriteComplete
+                                  return (.done finalState)
+                              | .failed finalState error =>
+                                  return (.connectionFailure finalState error)
 
 /-- What running one ready inline stream's handler did: its response was delivered, its
 pre-response-byte handler or response-policy failure must be handled as a stream-local failure, or
@@ -2598,6 +2914,8 @@ private def serveConnection {cap : Nat} {Context : Type}
       pure ()
   let connection : ConnectionRuntime :=
     { handler := routeHandler, pool := pool, hooks := hooks, dispatch := options.dispatch
+      inlineResponsePrefetch :=
+        options.dispatch == .inline && options.inlineResponsePrefetch
       events := events, streamsRef := streamsRef, inlineRef := inlineRef
       stage? := stage?, onFailure := onFailure, clock := clock, readControls := readControls
       push := push, sharedPush := sharedPush, spawnWorker := spawnWorker }
@@ -2641,9 +2959,17 @@ mailbox is closed and drained (or its inline stream reset and cleared) with its 
 and closes the event channel. Every failure reaches the required `onFailure` callback: a
 stream-scoped `H2Failure.stream streamId detail` for
 a stream-local failure and for each active stream's `failAll` outcome, and one
-`H2Failure.connection detail` for the connection-level failure. The route is h2c only, with no
-admission bound; `handlerContext` is the caller's own value, `count?`, `forceHandoff` and
-`announce` are the group startup controls `serve` exposes. When `onAccepted?` is `some observe`,
+`H2Failure.connection detail` for the connection-level failure. Inline response delivery streams
+by default: with `inlineResponsePrefetch := false` (the default) every inline response body source
+is streamed through the generic machine, writing HEADERS before opening or pulling the source and
+pulling to its terminal `.end`. With `inlineResponsePrefetch := true` under `.inline` or the
+inline routes, an inline response body source with an exact declared length at most
+`h2InlineResponseBufferLimit` and no `Trailer` header field is drained in one blocking-pool action
+and its head and body are framed in one write batch where flow control allows; larger,
+unknown-length, trailer-bearing and head-only inline responses keep the streaming machine. Under
+`.mailbox` dispatch the option is ignored and the mailbox response machine is unchanged. The route
+is h2c only, with no admission bound; `handlerContext` is the caller's own value, `count?`,
+`forceHandoff` and `announce` are the group startup controls `serve` exposes. When `onAccepted?` is `some observe`,
 each accepted connection calls public `PinnedConn.acceptedLoopId?` once on its owner lane and
 passes the result to `observe` before that connection is served; `none` performs no observation
 call. -/
@@ -2676,8 +3002,9 @@ dispatch is fixed `.inline`: no per-stream mailbox channel, worker computation, 
 item is created, the connection's owner lane buffers the request body and runs each stream's
 handler computation itself, and within one connection the next inline stream's handler starts only
 after the previous one returns. The route is `serveH2` with `dispatch := .inline`;
-`H2InlineOptions` carries only the advertised `serverSettings` and the connection reader's
-`readControls`, so a mailbox dispatch is unrepresentable. Connection machine, reader, writer, body
+`H2InlineOptions` carries only the advertised `serverSettings`, the connection reader's
+`readControls`, and the `inlineResponsePrefetch` fast-path opt-in (enabled by `true`, streaming
+when `false`), so a mailbox dispatch is unrepresentable. Connection machine, reader, writer, body
 cursors, failure policy, blocking-pool response sources, stage instrument, and the `count?`,
 `forceHandoff` and `announce` group startup controls are those of `serveH2` unchanged, and
 `onAccepted?` carries the same optional accepted-connection observation. -/
@@ -2693,7 +3020,8 @@ def serveH2Inline {cap : Nat} {Context : Type}
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   serveH2 executor handlerContext p address handler onFailure
     { serverSettings := options.serverSettings, dispatch := .inline,
-      readControls := options.readControls }
+      readControls := options.readControls,
+      inlineResponsePrefetch := options.inlineResponsePrefetch }
     count? forceHandoff announce onAccepted?
 
 /-- The caller-owned HTTP/2 route's response-source blocking-pool width, matching the H1 pinned
@@ -2704,9 +3032,11 @@ private def serveH2SharedPoolWidth : Nat := 4
 `Runtime.servePinned`: one caller-owned `CarrierLoop` accept with `count?`, `announce`
 and close-once rollback in the runtime; every accepted `PinnedConn` gets a non-blocking
 `PinnedConn → Pinned Unit` body on the accepting worker's owner lane with pinned delivery
-installed. The connection core is `serveH2`'s unchanged with fixed `.inline` stream
-dispatch; the route owns and shuts down its response-source blocking pool and reads the
-diagnostic `H2_STAGE_INSTRUMENT` exactly as `serveH2` does. Returns the runtime's typed
+installed. The connection core is `serveH2`'s unchanged with fixed `.inline` stream dispatch,
+and `H2InlineOptions.inlineResponsePrefetch` enables the bounded buffered inline response fast
+path exactly as on `serveH2Inline`; the route owns and shuts down its response-source blocking
+pool and reads the diagnostic `H2_STAGE_INSTRUMENT` exactly as `serveH2` does. Returns the
+runtime's typed
 refusal/failure result unchanged. -/
 def serveH2Shared {cap : Nat} {Context : Type}
     (loop : LeanIn.Runtime.Io.CarrierLoop)
@@ -2725,7 +3055,8 @@ def serveH2Shared {cap : Nat} {Context : Type}
   let pool ← LeanIn.Runtime.BlockingPool.new serveH2SharedPoolWidth
   let internalOptions : H2Options :=
     { serverSettings := options.serverSettings, dispatch := .inline,
-      readControls := options.readControls }
+      readControls := options.readControls,
+      inlineResponsePrefetch := options.inlineResponsePrefetch }
   let result ←
     try
       let result ← LeanIn.Runtime.servePinned loop executor hooks address count? announce

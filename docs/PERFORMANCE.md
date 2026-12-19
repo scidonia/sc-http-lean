@@ -43,12 +43,16 @@ recorded sections are preserved as history. A final workstation development-loop
 benchmark and verification run at LeanIn `v0.26.0`, covering the final client facade benchmark
 re-run and the final verification contracts, is recorded under **Final workstation development-loop
 client facade benchmark and verification (LeanIn v0.26.0)**; the historical client facade
-benchmark section is preserved as history. The current LeanIn pin is `v0.26.0` at
+benchmark section is preserved as history. A recorded workstation development-loop HTTP/2 inline
+response fast-path measurement at LeanIn `v0.26.0`, covering paired `h2-shared` and `h2-inline`
+throughput tables and same-session before/after callgrind profiles, is recorded under **Recorded
+workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**.
+The current LeanIn pin is `v0.26.0` at
 commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8`; earlier recorded rows below are history and
-are not re-measured by this pin move, while the final H1 verification and final client facade
-sections below record the runs at this pin. The current `sc_tls` pin is `v0.8.0` at commit
-`766d720d0cc55416b634772b192f807265c2e6c2`; earlier recorded rows naming `v0.7.0`/`bc21224` are
-history and are not rewritten or re-measured.
+are not re-measured by this pin move, while the final H1 verification, final client facade, and
+HTTP/2 inline response fast-path sections below record the runs at this pin. The current
+`sc_tls` pin is `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`; earlier recorded
+rows naming `v0.7.0`/`bc21224` are history and are not rewritten or re-measured.
 
 ## Construction
 
@@ -3727,6 +3731,255 @@ The driver remains a development-loop instrument on a shared host with no CPU pi
 baseline above was recorded on the leased reference gcloud instance; re-measure it when the
 routes, the LeanIn runtime or pin, or `bench-serving` changes.
 
+## Recorded workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)
+
+This section records the paired workstation development-loop measurement of the opt-in HTTP/2
+inline response fast path in `HttpServerLeanin` (`h2InlineResponseBufferLimit`, 4096 octets). The
+benchmark arms `h2-inline` and `h2-shared` set `inlineResponsePrefetch := true` in
+`bench/ServeBench.lean` to measure the opt-in bounded fast path; default routes
+(`inlineResponsePrefetch := false`) remain streaming, and `h2-serve`'s `.mailbox` dispatch is
+unchanged. The fast path preserves core HTTP/2 flow control: under a zero or insufficient peer
+send window, an eligible opted-in response remains on the bounded fast path with its body of at
+most `4096` octets buffered in the core response body and `DATA` withheld until `WINDOW_UPDATE`;
+source-side gated or backpressured sources and ineligible shapes remain streaming under default
+routes, and no send window is bypassed. The before tree is base commit
+`9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92` and the after
+tree is production commit `a4e8d26863c92e55efda3ad1c5e6d0bd1988879f`; both pin LeanIn `v0.26.0` at
+commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8` and `sc_tls` `v0.7.0` at commit
+`bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`. Documentation edits were made only after the measured
+production commit and do not change the bench binaries or production sources. The dependencies
+are not copied from the current checkout: each tree materializes them with `lake update` in its
+own `bench` workspace at the pinned revisions, then pins and verifies them with
+`git checkout --detach` and `git rev-parse` before building. All earlier sections above are
+preserved as history and unchanged.
+
+Host and tool metadata recorded by the paired and callgrind drivers: `uname=Linux 6.18.68`,
+`nproc=32`, `cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor`, `governor=performance`,
+`Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)`,
+`h2load nghttp2/1.70.0`, `valgrind-3.27.1`, and `node_version=v24.21.0`. These are workstation
+development-loop baselines: values are recorded, never asserted; throughput uses no CPU pinning;
+the host load is shared and recorded per row; canonical figures come from the leased reference
+gcloud instance. The `h2paired-meta` timestamps were `2026-12-19T15:50:01Z`
+(`h2-shared --workers 4`), `2026-12-19T15:50:14Z` (`h2-inline --workers 1`), and
+`2026-12-19T15:50:27Z` (`h2-shared --workers 1`).
+
+Fresh-export preflight (run outside the build block to confirm `lake update` materializes both
+pinned dependencies from the manifest):
+
+```bash
+TREE_PRE="$(mktemp -d)"
+git archive 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 | tar -x -C "$TREE_PRE"
+(cd "$TREE_PRE" && nix develop "path:$TREE_PRE" -c bash -c 'cd bench && lake update')
+git -C "$TREE_PRE/bench/.lake/packages/leanin" rev-parse HEAD
+git -C "$TREE_PRE/bench/.lake/packages/sc_tls" rev-parse HEAD
+```
+
+Exact export, build, and measurement commands (run from the repository root through the flake):
+
+```bash
+# Export the before tree outside the repository and materialize each tree's manifest dependencies.
+TREE_BEFORE="$(mktemp -d)"
+git archive 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 | tar -x -C "$TREE_BEFORE"
+# Materialize each tree's bench manifest dependencies in that tree's own workspace.
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake update')
+nix develop "path:$PWD" -c bash -c 'cd bench && lake update'
+# Pin and verify the materialized dependencies at the recorded revisions.
+git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 8e75510b78165c89c7d1f1207c4e1de42dc093f8
+git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 8e75510b78165c89c7d1f1207c4e1de42dc093f8
+git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8
+test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8
+test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+# Build bench-serving on both trees.
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving')
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving'
+
+# Paired throughput runs: h2-shared --workers 4, h2-shared --workers 1, h2-inline --workers 1.
+nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serving.sh \
+  --mode h2-shared --workers 4 --clients 4 --h2-streams 8 \
+  --requests 4000 --warmup 1000 --rounds 3 \
+  --server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" \
+  --server-b "$PWD/bench/.lake/build/bin/bench-serving" \
+  --git-head-a 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 \
+  --git-head-b a4e8d26863c92e55efda3ad1c5e6d0bd1988879f \
+  --leanin-a 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
+  --leanin-b 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
+  --out bench/results/paired-h2-serving-h2-shared-w4
+nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serving.sh \
+  --mode h2-shared --workers 1 --clients 4 --h2-streams 8 \
+  --requests 4000 --warmup 1000 --rounds 3 \
+  --server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" \
+  --server-b "$PWD/bench/.lake/build/bin/bench-serving" \
+  --git-head-a 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 \
+  --git-head-b a4e8d26863c92e55efda3ad1c5e6d0bd1988879f \
+  --leanin-a 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
+  --leanin-b 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
+  --out bench/results/paired-h2-serving-h2-shared-w1
+nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serving.sh \
+  --mode h2-inline --workers 1 --clients 4 --h2-streams 8 \
+  --requests 4000 --warmup 1000 --rounds 3 \
+  --server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" \
+  --server-b "$PWD/bench/.lake/build/bin/bench-serving" \
+  --git-head-a 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 \
+  --git-head-b a4e8d26863c92e55efda3ad1c5e6d0bd1988879f \
+  --leanin-a 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
+  --leanin-b 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
+  --out bench/results/paired-h2-serving-h2-inline-w1
+
+# Gated callgrind runs: before and after for h2-shared and h2-inline.
+nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+  --arm h2-shared --workers 1 --requests 200 --path /bench \
+  --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind-before \
+  --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build
+nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+  --arm h2-inline --workers 1 --requests 200 --path /bench \
+  --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind-before \
+  --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build
+nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+  --arm h2-shared --workers 1 --requests 200 --path /bench \
+  --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind-after \
+  --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build
+nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+  --arm h2-inline --workers 1 --requests 200 --path /bench \
+  --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind-after \
+  --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build
+```
+
+### Paired throughput construction and rows
+
+Paired throughput construction: each measured run starts one fresh `bench-serving` process per arm
+per run with FIFO-held stdin and `--mode <mode> --workers <workers>`, driven by
+`h2load -n 4000 -p h2c -m 8 -c 4` on loopback `127.0.0.1`; one discard 1000-request warmup
+`h2load` run is made per arm (A then B) before round 1; one session alternates A then B per round
+for 3 rounds; no CPU pinning is used. Every `h2paired` row records `round`, `arm`, `order`,
+`url_port`, `mode`, `workers`, `clients`, `streams`, `completed`, `failed`, `errored`, `timeout`,
+`req_s`, `p50`, `p99`, `wall_s`, `load_before`, `load_after`, `git_head`, `leanin_rev`, and the
+server binding. The host load average is the first field of `/proc/loadavg`, read before and after
+every measured run and recorded per row; `wall_s` is the elapsed seconds across the `h2load`
+process invocation measured with `date +%s%N`. Raw per-(round, arm) `h2load` files (A-r1.txt
+through B-r3.txt) are under `bench/results/paired-h2-serving-h2-shared-w4`,
+`bench/results/paired-h2-serving-h2-shared-w1`, and
+`bench/results/paired-h2-serving-h2-inline-w1`.
+
+Raw `h2paired` rows as printed with the server path shown as `$TREE_BEFORE` or `$PWD`:
+
+```text
+h2paired round=1 arm=A order=1 url_port=34879 mode=h2-shared workers=4 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=8553.26 p50=2.99ms p99=5.82ms wall_s=0.476 load_before=10.48 load_after=10.48 git_head=9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$TREE_BEFORE/bench/.lake/build/bin/bench-serving
+h2paired round=1 arm=B order=2 url_port=36665 mode=h2-shared workers=4 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=13351.05 p50=2.19ms p99=4.11ms wall_s=0.309 load_before=10.48 load_after=10.48 git_head=a4e8d26863c92e55efda3ad1c5e6d0bd1988879f leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$PWD/bench/.lake/build/bin/bench-serving
+h2paired round=2 arm=A order=3 url_port=34921 mode=h2-shared workers=4 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=9358.80 p50=2.64ms p99=6.28ms wall_s=0.436 load_before=10.48 load_after=10.48 git_head=9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$TREE_BEFORE/bench/.lake/build/bin/bench-serving
+h2paired round=2 arm=B order=4 url_port=37321 mode=h2-shared workers=4 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=11525.78 p50=2.20ms p99=5.21ms wall_s=0.356 load_before=10.20 load_after=10.20 git_head=a4e8d26863c92e55efda3ad1c5e6d0bd1988879f leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$PWD/bench/.lake/build/bin/bench-serving
+h2paired round=3 arm=A order=5 url_port=42723 mode=h2-shared workers=4 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=9095.13 p50=2.69ms p99=5.53ms wall_s=0.448 load_before=10.20 load_after=10.20 git_head=9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$TREE_BEFORE/bench/.lake/build/bin/bench-serving
+h2paired round=3 arm=B order=6 url_port=36881 mode=h2-shared workers=4 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=14199.10 p50=1.68ms p99=4.05ms wall_s=0.289 load_before=10.20 load_after=10.20 git_head=a4e8d26863c92e55efda3ad1c5e6d0bd1988879f leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$PWD/bench/.lake/build/bin/bench-serving
+h2paired round=1 arm=A order=1 url_port=42781 mode=h2-inline workers=1 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=10443.76 p50=2.91ms p99=4.42ms wall_s=0.391 load_before=11.26 load_after=11.26 git_head=9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$TREE_BEFORE/bench/.lake/build/bin/bench-serving
+h2paired round=1 arm=B order=2 url_port=36687 mode=h2-inline workers=1 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=16113.83 p50=2.06ms p99=2.59ms wall_s=0.257 load_before=11.26 load_after=11.26 git_head=a4e8d26863c92e55efda3ad1c5e6d0bd1988879f leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$PWD/bench/.lake/build/bin/bench-serving
+h2paired round=2 arm=A order=3 url_port=40239 mode=h2-inline workers=1 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=10543.63 p50=2.81ms p99=4.18ms wall_s=0.388 load_before=11.26 load_after=11.26 git_head=9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$TREE_BEFORE/bench/.lake/build/bin/bench-serving
+h2paired round=2 arm=B order=4 url_port=37941 mode=h2-inline workers=1 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=16557.32 p50=1.81ms p99=2.68ms wall_s=0.251 load_before=11.26 load_after=11.26 git_head=a4e8d26863c92e55efda3ad1c5e6d0bd1988879f leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$PWD/bench/.lake/build/bin/bench-serving
+h2paired round=3 arm=A order=5 url_port=37461 mode=h2-inline workers=1 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=10221.55 p50=2.97ms p99=4.31ms wall_s=0.400 load_before=11.26 load_after=11.26 git_head=9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$TREE_BEFORE/bench/.lake/build/bin/bench-serving
+h2paired round=3 arm=B order=6 url_port=34785 mode=h2-inline workers=1 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=17851.56 p50=1.67ms p99=2.66ms wall_s=0.232 load_before=11.26 load_after=11.26 git_head=a4e8d26863c92e55efda3ad1c5e6d0bd1988879f leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$PWD/bench/.lake/build/bin/bench-serving
+h2paired round=1 arm=A order=1 url_port=44059 mode=h2-shared workers=1 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=10454.05 p50=2.96ms p99=4.33ms wall_s=0.391 load_before=10.36 load_after=10.36 git_head=9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$TREE_BEFORE/bench/.lake/build/bin/bench-serving
+h2paired round=1 arm=B order=2 url_port=43929 mode=h2-shared workers=1 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=17554.87 p50=1.80ms p99=2.29ms wall_s=0.236 load_before=10.36 load_after=10.36 git_head=a4e8d26863c92e55efda3ad1c5e6d0bd1988879f leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$PWD/bench/.lake/build/bin/bench-serving
+h2paired round=2 arm=A order=3 url_port=40827 mode=h2-shared workers=1 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=10861.51 p50=2.87ms p99=5.03ms wall_s=0.377 load_before=9.61 load_after=9.61 git_head=9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$TREE_BEFORE/bench/.lake/build/bin/bench-serving
+h2paired round=2 arm=B order=4 url_port=38261 mode=h2-shared workers=1 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=17148.39 p50=1.74ms p99=2.55ms wall_s=0.241 load_before=9.61 load_after=9.61 git_head=a4e8d26863c92e55efda3ad1c5e6d0bd1988879f leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$PWD/bench/.lake/build/bin/bench-serving
+h2paired round=3 arm=A order=5 url_port=34737 mode=h2-shared workers=1 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=10252.44 p50=3.05ms p99=4.08ms wall_s=0.399 load_before=9.61 load_after=9.61 git_head=9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$TREE_BEFORE/bench/.lake/build/bin/bench-serving
+h2paired round=3 arm=B order=6 url_port=43055 mode=h2-shared workers=1 clients=4 streams=8 completed=4000 failed=0 errored=0 timeout=0 req_s=15469.70 p50=1.99ms p99=2.66ms wall_s=0.267 load_before=9.61 load_after=9.61 git_head=a4e8d26863c92e55efda3ad1c5e6d0bd1988879f leanin_rev=8e75510b78165c89c7d1f1207c4e1de42dc093f8 server=$PWD/bench/.lake/build/bin/bench-serving
+```
+
+Median, min-max, and delta table (values copied from the raw rows above; raw rows are
+authoritative):
+
+| Arm | Before median req/s (min-max) | After median req/s (min-max) | Median delta | req/s unit and construction |
+| --- | --- | --- | --- | --- |
+| `h2-shared --workers 4` | 9095.13 (8553.26-9358.80) | 13351.05 (11525.78-14199.10) | +46.79% | req/s = h2load printed `req_s` field; arm headline = median of the 3 raw rounds with min-max; delta = (after median - before median) / before median * 100% |
+| `h2-inline --workers 1` | 10443.76 (10221.55-10543.63) | 16557.32 (16113.83-17851.56) | +58.54% | req/s = h2load printed `req_s` field; arm headline = median of the 3 raw rounds with min-max; delta = (after median - before median) / before median * 100% |
+| `h2-shared --workers 1` | 10454.05 (10252.44-10861.51) | 17148.39 (15469.70-17554.87) | +64.04% | req/s = h2load printed `req_s` field; arm headline = median of the 3 raw rounds with min-max; delta = (after median - before median) / before median * 100% |
+
+All three runs record arm B above arm A in all three rounds: `h2-shared --workers 4`,
+`h2-inline --workers 1`, and `h2-shared --workers 1` each show the after arm's median above the
+before arm's median with every round paired in the same direction. No causal attribution beyond
+the recorded paired numbers is claimed.
+
+### Callgrind construction and rows
+
+Callgrind construction: each arm runs one `bench-serving --mode <arm> --workers 1` server and one
+loopback connection with `taskset -c 2` for the server and `taskset -c 3` for the client (disjoint
+CPUs), the server started under `valgrind --tool=callgrind --instr-atstart=no --callgrind-out-file=<profile>`. The Node client drives 200 sequential keep-alive `GET /bench`
+requests over that one connection. Instrumentation is turned on with `callgrind_control -i on <pid>` before `GO` and off with `callgrind_control -i off <pid>` after `DONE` is validated while
+the connection is still open, so connection setup and shutdown are excluded. Profiles are under
+`bench/results/h2-callgrind-before/callgrind.h2-shared.out`,
+`bench/results/h2-callgrind-before/callgrind.h2-inline.out`,
+`bench/results/h2-callgrind-after/callgrind.h2-shared.out`, and
+`bench/results/h2-callgrind-after/callgrind.h2-inline.out`.
+
+Shared `cg-meta` fields printed by all four runs:
+
+```text
+cg-meta workers=1
+cg-meta requests=200
+cg-meta path=/bench
+cg-meta server_cpu=2
+cg-meta client_cpu=3
+cg-meta pinning=taskset -c 2 server; taskset -c 3 client (disjoint)
+cg-meta valgrind_version=valgrind-3.27.1
+cg-meta lean_version=Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)
+cg-meta node_version=v24.21.0
+cg-meta uname=Linux 6.18.68
+cg-meta nproc=32
+cg-meta cpu_model=AMD Ryzen 9 7950X3D 16-Core Processor
+cg-meta governor=performance
+cg-meta instrumentation=callgrind_control -i on before GO and -i off after DONE is validated while the connection is still open; server started with --instr-atstart=no; connection setup and shutdown excluded (setup before -i on; client close and server shutdown after -i off)
+cg-meta caveat=these are workstation development-loop baselines; values are recorded, never asserted
+```
+
+Per-run `cg-meta` bindings (the server path is shown as `$TREE_BEFORE` or `$PWD`):
+
+| Run | arm | mode | timestamp | profile | server_bin |
+| --- | --- | --- | --- | --- | --- |
+| before `h2-shared` | `h2-shared` | `h2-shared` | 2026-12-19T15:50:43Z | `bench/results/h2-callgrind-before/callgrind.h2-shared.out` | `$TREE_BEFORE/bench/.lake/build/bin/bench-serving` |
+| before `h2-inline` | `h2-inline` | `h2-inline` | 2026-12-19T15:50:58Z | `bench/results/h2-callgrind-before/callgrind.h2-inline.out` | `$TREE_BEFORE/bench/.lake/build/bin/bench-serving` |
+| after `h2-shared` | `h2-shared` | `h2-shared` | 2026-12-19T15:51:13Z | `bench/results/h2-callgrind-after/callgrind.h2-shared.out` | `$PWD/bench/.lake/build/bin/bench-serving` |
+| after `h2-inline` | `h2-inline` | `h2-inline` | 2026-12-19T15:51:26Z | `bench/results/h2-callgrind-after/callgrind.h2-inline.out` | `$PWD/bench/.lake/build/bin/bench-serving` |
+
+Callgrind summary (copied from the four runs above; the raw rows remain authoritative):
+
+| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `h2-shared` | before | 130724535 | 653622.7 | 1174469 | 19177326 | 95886.6 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h2-shared` | after | 97161257 | 485806.3 | 910996 | 15020352 | 75101.8 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h2-inline` | before | 131346028 | 656730.1 | 1180580 | 19279837 | 96399.2 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h2-inline` | after | 97191871 | 485959.4 | 911608 | 15028889 | 75144.4 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+
+Category rows (instructions by category as printed by `bench/scripts/h1-callgrind-summarize.py`):
+
+| arm | side | http Ir | runtime Ir | alloc Ir | system Ir | other Ir |
+| --- | --- | --- | --- | --- | --- | --- |
+| `h2-shared` | before | 14466099 | 67024860 | 19177326 | 6647962 | 23408288 |
+| `h2-shared` | after | 14208422 | 47432418 | 15020352 | 4039806 | 16460259 |
+| `h2-inline` | before | 14473449 | 67353337 | 19279837 | 6742990 | 23496415 |
+| `h2-inline` | after | 14204720 | 47453110 | 15028889 | 4044175 | 16460977 |
+
+`Ir/req` is instructions per request: total `Ir` divided by `requests`, and `alloc Ir/req` is
+allocation instructions per request: allocation `Ir` divided by `requests`. Each recorded callgrind
+run used `requests=200`, and `bench/scripts/h1-callgrind-summarize.py` reports both ratios to one
+decimal place, so every row's `Ir/req` is its `Ir total / 200` and its `alloc Ir/req` is its
+`alloc Ir / 200`.
+
+Observed deltas (after minus before): for `h2-shared`, `-33,563,278 Ir (-25.67%)`,
+`-167,816.4 Ir/req (-25.67%)`, `-263,473 allocation calls (-22.43%)`, `-4,156,974 allocation Ir (-21.68%, -20,784.8 Ir/req)`, `http Ir -257,677 (-1.78%)`, and `runtime Ir -19,592,442 (-29.23%)`;
+for `h2-inline`, `-34,154,157 Ir (-26.00%)`, `-170,770.7 Ir/req (-26.00%)`, `-268,972 allocation calls (-22.78%)`, `-4,250,948 allocation Ir (-22.05%, -21,254.8 Ir/req)`, `http Ir -268,729 (-1.86%)`, and `runtime Ir -19,900,227 (-29.55%)`. Each percentage is the change relative to the
+before value, `(after - before) / before * 100%`, rounded to two decimal places.
+
+Limits and cadence: throughput rows are workstation development-loop baselines on a shared host
+with no CPU pinning, loopback `127.0.0.1` traffic only, and the fixed 200-byte `bench-serving`
+response body. The callgrind rows cover 200 sequential keep-alive requests over one loopback
+connection with one 200-byte response body and one run of each command; connection setup and
+shutdown are excluded, and the rows record observed instruction and allocation counts with no
+timing or causal attribution beyond the recorded counts. Values are recorded and never asserted.
+Re-measure this section whenever the inline HTTP/2 response delivery path, the LeanIn pin, or
+`bench-serving` changes; a later run on the leased reference gcloud instance replaces these
+workstation development-loop baselines as the canonical figures.
+
 ## Reproducing
 
 Run every command through the flake from the repository root. Raw benchmark output under
@@ -3986,6 +4239,82 @@ flake.
   nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh \
     --rounds 2 --warmup-seconds 2 --measure-seconds 1 --out bench/results/shared-scaling-dry
   nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh
+  ```
+
+- HTTP/2 inline response fast-path measurement (paired throughput for `h2-shared --workers 4`,
+  `h2-shared --workers 1`, and `h2-inline --workers 1` with one fresh server per arm per run and
+  FIFO-held stdin, one discard 1000-request warmup per arm before round 1, `h2load -n 4000 -p h2c -m 8 -c 4`, and 3 alternating rounds, plus gated before/after callgrind profiles for `h2-shared`
+  and `h2-inline` with `taskset -c 2 server; taskset -c 3 client (disjoint)`, `requests=200`,
+  `path=/bench`, `--instr-atstart=no`, and `callgrind_control -i on` before `GO` and `-i off`
+  after `DONE` while the connection is open; the before tree is exported with `git archive 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92`, each tree materializes its dependencies with `lake update` in its own `bench` workspace at LeanIn
+  `8e75510b78165c89c7d1f1207c4e1de42dc093f8` (`v0.26.0`) and `sc_tls`
+  `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472` (`v0.7.0`), verified with `git rev-parse`, and both trees build `bench-serving` with
+  their own flake; the recorded rows, host metadata, limits, and cadence are under **Recorded
+  workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**):
+
+  ```bash
+  TREE_BEFORE="$(mktemp -d)"
+  git archive 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 | tar -x -C "$TREE_BEFORE"
+  (cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake update')
+  nix develop "path:$PWD" -c bash -c 'cd bench && lake update'
+  git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 8e75510b78165c89c7d1f1207c4e1de42dc093f8
+  git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+  git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 8e75510b78165c89c7d1f1207c4e1de42dc093f8
+  git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+  test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8
+  test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+  test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 8e75510b78165c89c7d1f1207c4e1de42dc093f8
+  test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472
+  (cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving')
+  nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving'
+  nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serving.sh \
+    --mode h2-shared --workers 4 --clients 4 --h2-streams 8 \
+    --requests 4000 --warmup 1000 --rounds 3 \
+    --server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" \
+    --server-b "$PWD/bench/.lake/build/bin/bench-serving" \
+    --git-head-a 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 \
+    --git-head-b a4e8d26863c92e55efda3ad1c5e6d0bd1988879f \
+    --leanin-a 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
+    --leanin-b 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
+    --out bench/results/paired-h2-serving-h2-shared-w4
+  nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serving.sh \
+    --mode h2-shared --workers 1 --clients 4 --h2-streams 8 \
+    --requests 4000 --warmup 1000 --rounds 3 \
+    --server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" \
+    --server-b "$PWD/bench/.lake/build/bin/bench-serving" \
+    --git-head-a 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 \
+    --git-head-b a4e8d26863c92e55efda3ad1c5e6d0bd1988879f \
+    --leanin-a 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
+    --leanin-b 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
+    --out bench/results/paired-h2-serving-h2-shared-w1
+  nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serving.sh \
+    --mode h2-inline --workers 1 --clients 4 --h2-streams 8 \
+    --requests 4000 --warmup 1000 --rounds 3 \
+    --server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" \
+    --server-b "$PWD/bench/.lake/build/bin/bench-serving" \
+    --git-head-a 9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92 \
+    --git-head-b a4e8d26863c92e55efda3ad1c5e6d0bd1988879f \
+    --leanin-a 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
+    --leanin-b 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
+    --out bench/results/paired-h2-serving-h2-inline-w1
+  nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+    --arm h2-shared --workers 1 --requests 200 --path /bench \
+    --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind-before \
+    --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build
+  nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+    --arm h2-inline --workers 1 --requests 200 --path /bench \
+    --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind-before \
+    --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build
+  nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+    --arm h2-shared --workers 1 --requests 200 --path /bench \
+    --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind-after \
+    --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build
+  nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+    --arm h2-inline --workers 1 --requests 200 --path /bench \
+    --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind-after \
+    --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build
+  nix develop "path:$PWD" -c bash bench/contracts/paired-h2-serving-shape.sh
+  nix develop "path:$PWD" -c bash bench/contracts/h2-callgrind-shape.sh
   ```
 
 - Serving matrix (defaults: 3 rounds, 10000 requests, all 16 arms, warmup on `h1-serve`;
