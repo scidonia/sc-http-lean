@@ -1658,9 +1658,11 @@ Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.
 - Serving matrix shape: asserts the matrix driver executes all twenty arms (ours and the anchors,
   including the matched `-m 1` h2 arms) in alternating rounds with keyed summaries, version
   metadata, and raw files, including the added `h2-inline-4`, `h2-shared`, `h2-shared-m1`, and
-  `h2-shared-4` arms and the `h2-shared` mode binding, and asserts `matrix-carrier` row grouping
-  beside each measured Lean arm's `matrix` row and their absence for anchors and warmup, with
-  snapshot values never asserted:
+  `h2-shared-4` arms and the `h2-shared` mode binding, asserts `matrix-carrier` row grouping
+  beside each measured Lean arm's `matrix` row and their absence for anchors and warmup, and
+  observes each `h2load` invocation's argv (request count, protocol/concurrency flags, and target
+  URL port bound to its matrix line) through a transparent wrapper that `exec`s the real
+  `h2load`, with snapshot values never asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-matrix-shape.sh
   ```
