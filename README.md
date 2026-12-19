@@ -415,7 +415,11 @@ owns the protocol on its owner lane: it answers the client connection preface an
 with the server's SETTINGS and a SETTINGS acknowledgement, reads its connection bytes through
 `PinnedConn.recvWith?` under `H2Options.readControls` (default `{}`, the same `PinnedReadControls`
 fields) and routes frames in wire order through the pure `Http.H2.Server` core, and writes every
-frame the core emits. Each stream's handler work is dispatched per `H2Options.dispatch`: under the default
+frame the core emits. Under `.mailbox` a compiled reader child spawned on the connection's owner
+lane awaits `PinnedConn.recvWith?` and forwards octets through the connection's event channel;
+under `.inline` the connection machine reads directly with `PinnedConn.recvWith?` under the
+route's clock and read controls with no reader child and no event-channel crossing for connection
+reads. Each stream's handler work is dispatched per `H2Options.dispatch`: under the default
 `.mailbox`, it goes through its own bounded mailbox with one receiving computation and
 `trySend`-only offers — a stalled worker withholds that stream's receive credit while sibling
 streams complete; under `.inline`, the handler computation runs on the connection's owner lane
@@ -455,7 +459,7 @@ the advertised `serverSettings`, the connection reader's `readControls` (default
 The group accepts on `p` carriers and each accepted connection is a `PinnedConn` handled on its
 accepting carrier's owner lane; dispatch is fixed `.inline`, so each stream's handler runs on its
 connection's owner lane with no per-stream mailbox channel, worker computation or channel work
-item, and handler execution is serialized per connection. The connection machine, reader, writer,
+item, and handler execution is serialized per connection. The connection machine, direct-read inline reader, writer,
 body cursors, failure policy, blocking-pool response sources, stage instrument and startup
 controls are `serveH2`'s unchanged. `serveH2Inline` maps `H2InlineOptions.inlineResponsePrefetch`
 into inline delivery: with the default `false`, every inline response body source streams through
@@ -521,6 +525,35 @@ and `Runtime.servePinnedJoin` remains fixed-count batch join only, so the packag
 `http-server-leanin-h2-shared-serve-contract` runtime-prerequisite row remains valid. On the
 five axes `serveH2Shared` is single/pinned/streaming/h2: 1 acceptor on the caller loop and worker
 index 0. It is not a scaling arm of the focused harness and takes no `onAccepted?` parameter.
+
+Inline HTTP/2 connection overhead. Under `.inline` (`serveH2` with `.inline` dispatch,
+`serveH2Inline`, and `serveH2Shared`), the connection machine reads directly with
+`PinnedConn.recvWith?` under the route's clock and read controls with no reader child and no
+event-channel crossing; `.mailbox` keeps its compiled reader child and event channel. Owner-lane
+synchronous head, body, trailers, publish and inline-work bookkeeping actions run in step in the
+compiled connection machine rather than as stop-registered awaited operations. The inline request
+body cursor is lazy: a bodyless `initialEndStream` cursor holds no progress ref and reports `.end`
+directly, while a request with a body owns one cursor-owned progress ref whose state is created on
+first pull; inline consumption advances by a head index without array copies, and buffer
+append/drop avoid copies when the buffer is empty or wholly consumed. The diagnostic
+`H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts: every inline
+request sample reports `spawns=0` and `channel=0`, while a `.mailbox` request sample reports
+`spawns>=1` and its channel crossings. The retained response path still runs response body sources
+on the route's blocking pool (one blocking-pool action for an eligible opted-in
+`inlineResponsePrefetch := true` response, per-pull streaming otherwise), and the awaited handler
+computation, blocking-pool response action, `PinnedConn.sendAsync`/`sendAllAsync` writes and
+`PinnedConn.recvWith?` reads remain pinned route awaits with LeanIn `v0.26.1`'s foreign
+`commitStop` stop registration and carrier wake; no public owner-origin await or restart-free
+handler probe exists at that pin. Paired workstation measurement at LeanIn `v0.26.1` under
+`MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%` (`nproc=4`) recorded median `h2-shared-n`
+req/s changes of +40.36% (n=1), +81.52% (n=2), +139.72% (n=4), and +89.92% (n=8), with n=8 still
+CPU-bound near the 4-core cap (4 connections on 4 carriers, server CPU near 3.9 cores); callgrind
+total Ir fell 24.16% (`h2-shared`) and 24.30% (`h2-inline`), and inline stage `spawns` fell from 1
+to 0. Values are recorded, never asserted; raw rows, construction, limits, and cadence are in
+`docs/PERFORMANCE.md` under **Recorded workstation development-loop HTTP/2 inline connection
+overhead measurement (LeanIn v0.26.1)**. The focused structural contract
+`bench/contracts/h2-inline-overhead.sh` pins inline `spawns=0` and `channel=0` against the mailbox
+`h2-serve` control with no timing or throughput assertion.
 
 `RequestLimits` bounds request-head bytes and fields, chunked-trailer fields, and, optionally,
 decoded request-body octets. An over-limit request head receives `431` before the handler runs;
@@ -781,6 +814,25 @@ scaling harness**. Its shape contract is:
 
 ```bash
 nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh
+```
+
+Paired mode for the focused scaling driver requires both `--server-a PATH` and `--server-b PATH`
+(skipping the `bench-serving` build), accepts `--arms CSV` (a subset of the fixed twelve declared
+arms) and `--git-head-a REV`, `--git-head-b REV`, `--leanin-a REV`, `--leanin-b REV`, runs one
+fresh server process per (arm, side, round), runs side A then side B on odd rounds and side B then
+side A on even rounds with the selected arms in the order given or exact reverse, and prints
+`scaling-pair` rows carrying `side=A|B`, `scaling-connection` rows carrying `side`, and raw files
+`<arm>-<side>-r<round>.txt`; single-binary invocation and its defaults are unchanged. The stage
+decomposition driver `bench/scripts/run-stage-decomposition.sh` accepts `--server-bin PATH` for a
+supplied server binary, `--no-build` to skip the `bench-serving`/`bench-h2-stage` build, and
+`--git-head REV` to record the revision in `stage-driver-meta`; its default behavior and
+construction are unchanged. The focused inline HTTP/2 structural contract
+`bench/contracts/h2-inline-overhead.sh` checks `spawns=0` and `channel=0` for `--mode h2-shared`
+and `--mode h2-inline` and `spawns>=1` for the `--mode h2-serve` mailbox control through
+`H2_STAGE_INSTRUMENT`, asserting output shape only and never timing or throughput values:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh
 ```
 
 The linked package READMEs describe their APIs and configuration; see [Further reading](#further-reading).

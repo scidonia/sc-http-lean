@@ -56,7 +56,11 @@ pin adoption against the `v0.26.0` base pin, is recorded under **Recorded workst
 development-loop raw-op pin adoption (LeanIn v0.26.1)**; earlier recorded rows below are history
 and are not re-measured by this pin move. The current `sc_tls` pin is `v0.8.0` at commit
 `766d720d0cc55416b634772b192f807265c2e6c2`; earlier recorded rows naming `v0.7.0`/`bc21224` are
-history and are not rewritten or re-measured.
+history and are not rewritten or re-measured. A recorded workstation development-loop HTTP/2
+inline connection overhead measurement at LeanIn `v0.26.1`, covering paired `h2-shared` and
+`h2-inline` callgrind profiles, stage decomposition rows, and focused `h2-shared-n` scaling
+rows, is recorded under **Recorded workstation development-loop HTTP/2 inline connection
+overhead measurement (LeanIn v0.26.1)**.
 
 ## Construction
 
@@ -4261,6 +4265,400 @@ changes. Raw output directories (`bench/results/raw-op-callgrind/`,
 `bench/results/shared-scaling-raw-op-*` output directories) are ignored and uncommitted run
 state; the recorded values live in this document.
 
+## Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn v0.26.1)
+
+This section records the paired workstation development-loop HTTP/2 inline connection overhead
+measurement at LeanIn `v0.26.1` for `serveH2` with `.inline` dispatch, `serveH2Inline`, and
+`serveH2Shared`, covering callgrind profiles, stage decomposition, and focused `h2-shared-n`
+scaling rows. The before tree is base commit
+`a26530314985d48f1e318b790d381ffb8439464a` (with LeanIn `v0.26.1` at commit
+`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87` and `sc_tls` `v0.8.0` at commit
+`766d720d0cc55416b634772b192f807265c2e6c2`); the after tree is production commit
+`56ed238b1a4249499c2045ac2b566796d2185fd0` (commits `075d3ae`, `41e1d61`, and `56ed238`) on
+harness commit `2c0363cada3ab8d76b7ae00bdb5b0b0e9b3e1cd5` (`2c0363c`), with the same LeanIn
+`v0.26.1` and `sc_tls` `v0.8.0` pins. Documentation edits were made only after the measured
+production commit and do not change the bench binaries or production sources. All earlier
+sections above are preserved as history and unchanged.
+
+### Measured code state
+
+- The measured production changes are owner-lane synchronous work performed in step in the
+  compiled connection machine (`dispatchHeadIO`, `dispatchBodyIO`, `dispatchTrailersIO`,
+  `publishStreamIO`, inline work consumption, and failure bookkeeping) instead of one
+  stop-registered awaited operation each; the direct-read inline connection loop, where `.inline`
+  reads directly through `PinnedConn.recvWith?` under the route's clock and read controls with no
+  reader child and no event-channel crossing while `.mailbox` keeps its reader child and event
+  channel; and the lazy inline request-body cursor and copy reductions. A bodyless
+  `initialEndStream` cursor holds no progress ref and reports `.end` directly; a request with a
+  body owns one cursor-owned progress ref whose state is created on first pull; the consumption
+  queue advances by a head index without array copies, and buffer append/drop avoid copies when
+  the buffer is empty or wholly consumed. Handler execution remains serialized per inline
+  connection, and the full H2 flow-control, backpressure, ordering, multiplexing, trailers,
+  `RST_STREAM`/`GOAWAY`, reset, stop, cancellation and typed-failure behavior is preserved.
+- The `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts. Every
+  inline request sample reports `spawns=0` and `channel=0` (no per-stream worker, no reader child,
+  no event-channel crossing for connection reads or inline delivery); a `.mailbox` request sample
+  reports `spawns>=1` (the per-stream mailbox worker spawn and response-source blocking-pool spawn
+  bumps) and its channel crossings. The instrument records only and changes no response bytes or
+  behavior.
+- The retained response path still sends every response body source through the route's
+  blocking-pool hop (one blocking-pool action for an eligible opted-in `inlineResponsePrefetch := true` response; per-pull streaming otherwise, with the default `false` unchanged). The awaited
+  handler computation, blocking-pool response action, `PinnedConn.sendAsync`/`sendAllAsync`
+  writes and `PinnedConn.recvWith?` reads remain pinned route awaits and still settle through
+  LeanIn `v0.26.1`'s foreign `commitStop` stop registration and carrier wake; no public
+  owner-origin await or restart-free handler probe exists at that pin.
+- The before tree was exported with
+  `git archive a26530314985d48f1e318b790d381ffb8439464a | tar -x -C "$TREE_BEFORE"`, its
+  dependencies materialized with `lake update` in its own `bench` workspace, detached and
+  verified at LeanIn `v0.26.1` (`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`) and `sc_tls` `v0.8.0`
+  (`766d720d0cc55416b634772b192f807265c2e6c2`), and `bench-serving` and `bench-h2-stage` built
+  with its own flake. A minimal detached `.git` metadata at the before tree root held `HEAD` at
+  `a26530314985d48f1e318b790d381ffb8439464a` (no commit and no identity written) so scaling
+  metadata resolved; the commands also pass the revisions explicitly. The after tree rebuilt
+  `bench-serving` and `bench-h2-stage` (`cd bench && lake build bench-serving bench-h2-stage`,
+  exit 0, 384 jobs) at harness commit `2c0363c`.
+
+### Host and construction
+
+Host and tool metadata recorded by the runs: all commands ran inside the mandatory user cgroup
+scope `systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c ...`; the scope reported `nproc=4` and caps total CPU at 4 cores, while
+the host `lscpu` reports 32 CPUs (`nproc_all=32`), CPU `AMD Ryzen 9 7950X3D 16-Core Processor`,
+governor `performance`, `uname=Linux 6.18.68` (host `guanyin`), `cpus_allowed_list=0-31`,
+`OMP_NUM_THREADS=unset`, `LEAN_NUM_THREADS=unset`, `clk_tck=100`, Lean `4.35.0` commit `eb6cafb7`
+(`Lean (version 4.35.0, x86_64-unknown-linux-gnu, commit eb6cafb7290e8bd5f2937522d8d804f58f02bafc, Release)`), `h2load nghttp2/1.70.0`, `valgrind-3.27.1`,
+and `node_version=v24.21.0`. All traffic was loopback `127.0.0.1` against the fixed 200-byte
+`bench-serving` response body. These are workstation development-loop baselines: values are
+recorded, never asserted, the host load is shared and recorded per row, and canonical figures
+come from the leased reference gcloud instance.
+
+### Reproducible commands
+
+Run from the repository root through the flake; raw output directories under `bench/results/`
+are ignored, uncommitted run state. The before tree is exported outside the repository and each
+tree materializes its own dependencies with `lake update` in its own `bench` workspace at the
+pinned revisions; no `bench/.lake/packages` copy is used.
+
+```bash
+TREE_BEFORE="$(mktemp -d)"
+git archive a26530314985d48f1e318b790d381ffb8439464a | tar -x -C "$TREE_BEFORE"
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake update')
+nix develop "path:$PWD" -c bash -c 'cd bench && lake update'
+git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87
+git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2
+git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87
+git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2
+test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87
+test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = 766d720d0cc55416b634772b192f807265c2e6c2
+test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87
+test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = 766d720d0cc55416b634772b192f807265c2e6c2
+(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage')
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage'
+```
+
+Paired callgrind commands (each a separate `systemd-run` scope invocation; before and after in
+the same session):
+
+```bash
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+  nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+    --arm h2-shared --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
+    --out bench/results/h2c-callgrind-before \
+    --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+  nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+    --arm h2-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
+    --out bench/results/h2c-callgrind-before \
+    --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+  nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+    --arm h2-shared --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
+    --out bench/results/h2c-callgrind-after \
+    --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+  nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+    --arm h2-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
+    --out bench/results/h2c-callgrind-after \
+    --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build
+```
+
+Paired stage decomposition commands (`h2-inline`, `h2-shared`, and the mailbox control
+`h2-serve`, each before then after):
+
+```bash
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+  nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
+    --mode h2-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+    --out bench/results/h2c-stage-before \
+    --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build \
+    --git-head a26530314985d48f1e318b790d381ffb8439464a
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+  nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
+    --mode h2-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+    --out bench/results/h2c-stage-after \
+    --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build \
+    --git-head 56ed238b1a4249499c2045ac2b566796d2185fd0
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+  nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
+    --mode h2-shared --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+    --out bench/results/h2c-stage-before \
+    --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build \
+    --git-head a26530314985d48f1e318b790d381ffb8439464a
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+  nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
+    --mode h2-shared --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+    --out bench/results/h2c-stage-after \
+    --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build \
+    --git-head 56ed238b1a4249499c2045ac2b566796d2185fd0
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+  nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
+    --mode h2-serve --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+    --out bench/results/h2c-stage-before \
+    --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build \
+    --git-head a26530314985d48f1e318b790d381ffb8439464a
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+  nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
+    --mode h2-serve --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+    --out bench/results/h2c-stage-after \
+    --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build \
+    --git-head 56ed238b1a4249499c2045ac2b566796d2185fd0
+```
+
+Paired focused `h2-shared-n` scaling command (paired mode options `--arms`, `--server-a`,
+`--server-b`, `--git-head-a`, `--git-head-b`, `--leanin-a`, `--leanin-b`):
+
+```bash
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+  nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh \
+    --arms h2-shared-1,h2-shared-2,h2-shared-4,h2-shared-8 \
+    --rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8 \
+    --server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" \
+    --server-b "$PWD/bench/.lake/build/bin/bench-serving" \
+    --git-head-a a26530314985d48f1e318b790d381ffb8439464a \
+    --git-head-b 56ed238b1a4249499c2045ac2b566796d2185fd0 \
+    --leanin-a 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87 \
+    --leanin-b 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87 \
+    --out bench/results/h2c-shared-scaling-paired
+```
+
+Shape contract commands:
+
+```bash
+nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh
+nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh
+nix develop "path:$PWD" -c bash bench/contracts/h2-callgrind-shape.sh
+nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
+```
+
+### Callgrind construction and rows
+
+Callgrind construction: each arm runs one `bench-serving --mode <arm> --workers 1` server and one
+loopback connection with `taskset -c 2` for the server and `taskset -c 3` for the client (disjoint
+CPUs), the server started under `valgrind --tool=callgrind --instr-atstart=no`, with
+`callgrind_control -i on` before `GO` and `-i off` after `DONE` while the connection stays open;
+connection setup and shutdown are excluded. Each run sends 200 sequential keep-alive `GET /bench`
+requests on one connection. `cg-meta` timestamps: before `h2-shared` `2026-12-19T19:59:37Z`,
+before `h2-inline` `2026-12-19T19:59:42Z`, after `h2-shared` `2026-12-19T19:59:46Z`, after
+`h2-inline` `2026-12-19T19:59:51Z`. Raw profiles:
+`bench/results/h2c-callgrind-before/callgrind.h2-shared.out`,
+`bench/results/h2c-callgrind-before/callgrind.h2-inline.out`,
+`bench/results/h2c-callgrind-after/callgrind.h2-shared.out`, and
+`bench/results/h2c-callgrind-after/callgrind.h2-inline.out`.
+
+| Arm | Side | Ir total | Ir/req | Alloc calls | Alloc Ir | Alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `h2-shared` | before | 86250227 | 431251.1 | 918937 | 15158400 | 75792.0 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h2-shared` | after | 65410583 | 327052.9 | 710051 | 11822799 | 59114.0 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h2-inline` | before | 86256258 | 431281.3 | 919067 | 15159203 | 75796.0 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+| `h2-inline` | after | 65294472 | 326472.4 | 708586 | 11800950 | 59004.8 | Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |
+
+`Ir/req` is instructions per request: total `Ir` divided by `requests`, and `alloc Ir/req` is
+allocation instructions per request: allocation `Ir` divided by `requests`. Each run used
+`requests=200`, so every row's `Ir/req` is its `Ir total / 200` and its `alloc Ir/req` is its
+`alloc Ir / 200`. Each percentage is the change relative to the before value,
+`(after - before) / before * 100%`, rounded to two decimal places.
+
+Category rows (Ir and share):
+
+| Arm | Side | http Ir (share) | runtime Ir (share) | alloc Ir (share) | system Ir (share) | other Ir (share) | Unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `h2-shared` | before | 14201315 (16.5%) | 47786449 (55.4%) | 15158400 (17.6%) | 4078792 (4.7%) | 5025271 (5.8%) | category Ir and share = category Ir / total Ir of the same run |
+| `h2-shared` | after | 14049657 (21.5%) | 32417198 (49.6%) | 11822799 (18.1%) | 3230891 (4.89%) | 3890038 (5.9%) | category Ir and share = category Ir / total Ir of the same run |
+| `h2-inline` | before | 14208449 (16.5%) | 47786542 (55.4%) | 15159203 (17.6%) | 4074743 (4.7%) | 5027321 (5.8%) | category Ir and share = category Ir / total Ir of the same run |
+| `h2-inline` | after | 14046144 (21.5%) | 32361164 (49.6%) | 11800950 (18.1%) | 3209827 (4.9%) | 3876387 (5.9%) | category Ir and share = category Ir / total Ir of the same run |
+
+Observed deltas (after minus before): for `h2-shared`, `-20,839,644 Ir (-24.16%)`,
+`Ir/req -104,198.2`, `alloc calls -208,886 (-22.73%)`, `alloc Ir -3,335,601 (-22.00%)`,
+`runtime Ir -15,369,251 (-32.16%)`, and `http Ir -151,658 (-1.07%)`; for `h2-inline`,
+`-20,961,786 Ir (-24.30%)`, `Ir/req -104,808.9`, `alloc calls -210,481 (-22.90%)`,
+`alloc Ir -3,358,253 (-22.15%)`, `runtime Ir -15,425,378 (-32.28%)`, and `http Ir -162,305 (-1.14%)`.
+
+Deterministic symbol call counts (callgrind incoming call records, identical for both arms):
+
+| Symbol | Before calls | After calls | Before self Ir | After self Ir | Unit and construction |
+| --- | --- | --- | --- | --- | --- |
+| `Executor.onStopItem` (all variants) | 2400 | 1200 | 660000 | 330000 | call records targeting the symbol; self Ir of the same symbol |
+| `Executor.commitStopItemCore` (all variants) | 2400 | 1200 | 1147200 | 573600 | call records targeting the symbol; self Ir of the same symbol |
+| `PinnedConn.pinnedAwaitOp` (all variants) | 1800 | 800 | 390600 | 173600 | call records targeting the symbol; self Ir of the same symbol |
+| `Executor.removeStopHook` (all variants) | 8600 | 2800 | 1698000 | 554400 | call records targeting the symbol; self Ir of the same symbol |
+| `PinnedConn.sendAsyncCore` | 10000 | 10000 | 805200 | 805200 | call records targeting the symbol; self Ir of the same symbol |
+| `PinnedConn.recvWith?` | 11000 | 11000 | 881600 | 881600 | call records targeting the symbol; self Ir of the same symbol |
+
+### Stage decomposition construction and rows
+
+Stage construction: 400 sequential requests per run (`--workers 1 --requests 400 --passes 1 --sample-rate 1`), `H2_STAGE_INSTRUMENT=<dump>|1` (`sample_rate=1`), mode `h2-inline`, `h2-shared`,
+and the mailbox control `h2-serve`. `stage-driver-meta` timestamps
+`2026-12-19T19:59:56Z`-`2026-12-19T19:59:57Z`, loadavg `10.51 9.25 10.01`, `cpu_count=4`,
+`pinning=none`, and 400/400 records in every run. Raw dumps, loads, analyses and server output:
+`bench/results/h2c-stage-before/h2-{inline,shared,serve}-pass1.{dump,h2load,analysis.txt,server.txt}`
+and
+`bench/results/h2c-stage-after/h2-{inline,shared,serve}-pass1.{dump,h2load,analysis.txt,server.txt}`.
+
+p50 latency (us; before -> after):
+
+| Mode | Stage | Before p50 (us) | After p50 (us) | Unit and construction |
+| --- | --- | --- | --- | --- |
+| `h2-inline` | route-span | 65.886 | 66.386 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-inline` | response-encode->write-complete | 49.133 | 51.498 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-inline` | read->decode | 8.366 | 8.166 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-inline` | stream-open->handler-start | 4.519 | 2.034 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-inline` | handler-start->done | 1.783 | 2.514 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-inline` | handler-done->response-encode | 1.042 | 1.162 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-inline` | decode->stream-open | 0.862 | 0.922 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-inline` | connection-setup | 135.538 | 86.855 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-shared` | route-span | 67.809 | 62.960 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-shared` | response-encode->write-complete | 50.806 | 48.363 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-shared` | read->decode | 8.356 | 7.936 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-shared` | stream-open->handler-start | 4.529 | 1.894 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-shared` | handler-start->done | 1.813 | 2.335 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-shared` | handler-done->response-encode | 1.072 | 1.102 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-shared` | decode->stream-open | 0.831 | 0.832 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-shared` | connection-setup | 120.239 | 82.397 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-serve` (mailbox control) | route-span | 85.843 | 79.622 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-serve` (mailbox control) | response-encode->write-complete | 59.723 | 57.790 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-serve` (mailbox control) | read->decode | 9.699 | 9.188 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-serve` (mailbox control) | stream-open->handler-start | 10.560 | 6.983 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-serve` (mailbox control) | handler-start->done | 0.551 | 0.521 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-serve` (mailbox control) | handler-done->response-encode | 1.733 | 1.853 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-serve` (mailbox control) | decode->stream-open | 2.815 | 2.906 | p50 in microseconds (us) from the stage record timestamps |
+| `h2-serve` (mailbox control) | connection-setup | 133.564 | 117.283 | p50 in microseconds (us) from the stage record timestamps |
+
+Crossings (mean; min and max recorded where printed): for `h2-inline`, spawns `1.00 (1,1)` ->
+`0.00 (0,0)`, channel `0.00` -> `0.00`, outcome-awaits `1.00` -> `1.00`; for `h2-shared`, spawns
+`1.00` -> `0.00`, channel `0.00` -> `0.00`, outcome-awaits `1.00` -> `1.00`; for `h2-serve`,
+spawns `5.00 (5,5)` -> `4.00 (4,4)`, channel `6.00 (6,6)` -> `6.00 (6,6)`, outcome-awaits `1.00`
+-> `1.00`.
+
+| Mode | Counter | Before mean | After mean | Unit and construction |
+| --- | --- | --- | --- | --- |
+| `h2-inline` | spawns | 1.00 | 0.00 | mean over the 400 sampled requests |
+| `h2-inline` | channel | 0.00 | 0.00 | mean over the 400 sampled requests |
+| `h2-inline` | outcome-awaits | 1.00 | 1.00 | mean over the 400 sampled requests |
+| `h2-shared` | spawns | 1.00 | 0.00 | mean over the 400 sampled requests |
+| `h2-shared` | channel | 0.00 | 0.00 | mean over the 400 sampled requests |
+| `h2-shared` | outcome-awaits | 1.00 | 1.00 | mean over the 400 sampled requests |
+| `h2-serve` (mailbox control) | spawns | 5.00 | 4.00 | mean over the 400 sampled requests |
+| `h2-serve` (mailbox control) | channel | 6.00 | 6.00 | mean over the 400 sampled requests |
+| `h2-serve` (mailbox control) | outcome-awaits | 1.00 | 1.00 | mean over the 400 sampled requests |
+
+### Paired h2-shared scaling construction and rows
+
+Paired scaling construction: `run-shared-scaling.sh` paired mode requires both `--server-a` and
+`--server-b` and skips the build; `--arms h2-shared-1,h2-shared-2,h2-shared-4,h2-shared-8` selects
+the four arms; 3 rounds, 2 s discard warmup, 5 s measured window, 4 clients, 8 streams (`h2load -D 5 --warm-up-time=2 -p h2c -m 8 -c 4`), one fresh `bench-serving` process per (arm, side, round)
+with FIFO-held stdin, loopback `127.0.0.1` and the fixed 200-byte response body. Odd rounds run
+side A then side B and even rounds run side B then side A; the selected arms run in the order
+given on odd rounds and the exact reverse on even rounds. `scaling-meta` timestamp
+`2026-12-19T19:59:58Z`; `metadata.txt` records `nproc=4`, `nproc_all=32`, online CPUs `0-31`,
+`cpus_allowed_list=0-31`, `OMP_NUM_THREADS=unset`, `LEAN_NUM_THREADS=unset`, `clk_tck=100`, the
+`server_a` and `server_b` bindings, `git_head_a` =
+`a26530314985d48f1e318b790d381ffb8439464a`, `git_head_b` =
+`56ed238b1a4249499c2045ac2b566796d2185fd0`, `leanin_a` = `leanin_b` =
+`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`, arms, side alternation
+(`odd rounds run server A then server B; even rounds run server B then server A`), mode `h2-shared`
+(`serveH2Inline`, carrier-group/pinned/streaming/h2, 4 connections, m=8), 3 rounds, warmup 2s,
+measure 5s, arm order declared odd / reverse even. Every row completed with `failed=0 errored=0 timeout=0`, `server_connections=4`, and `client_connections=4`. Raw rows and connection rows are
+in `bench/results/h2c-shared-scaling-paired/h2-shared-{1,2,4,8}-{A,B}-r{1,2,3}.txt` and
+`bench/results/h2c-shared-scaling-paired/metadata.txt`.
+
+Raw `scaling-pair` rows (24 rows in 3 rounds x 4 arms x 2 sides):
+
+```text
+scaling-pair round=1 arm=h2-shared-1 side=A route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=1 acceptors=1 url_port=35259 req_s=17727.20 p50=1.79ms p99=2.47ms completed=88636 failed=0 errored=0 timeout=0 wall_s=7.013 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=7.720 client_cpu_s=1.096 load_before=10.51 load_after=11.03 server_connections=4 client_connections=4
+scaling-pair round=1 arm=h2-shared-1 side=B route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=1 acceptors=1 url_port=44013 req_s=24265.60 p50=1.27ms p99=2.02ms completed=121328 failed=0 errored=0 timeout=0 wall_s=7.015 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=7.960 client_cpu_s=1.524 load_before=11.03 load_after=11.35 server_connections=4 client_connections=4
+scaling-pair round=1 arm=h2-shared-2 side=A route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=2 acceptors=2 url_port=37005 req_s=16218.60 p50=2.01ms p99=4.43ms completed=81093 failed=0 errored=0 timeout=0 wall_s=7.013 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=13.360 client_cpu_s=1.189 load_before=11.35 load_after=11.24 server_connections=4 client_connections=4
+scaling-pair round=1 arm=h2-shared-2 side=B route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=2 acceptors=2 url_port=45539 req_s=29439.60 p50=989us p99=1.83ms completed=147198 failed=0 errored=0 timeout=0 wall_s=7.017 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=14.380 client_cpu_s=2.023 load_before=11.24 load_after=11.80 server_connections=4 client_connections=4
+scaling-pair round=1 arm=h2-shared-4 side=A route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=4 acceptors=4 url_port=38367 req_s=14030.00 p50=2.14ms p99=4.89ms completed=70150 failed=0 errored=0 timeout=0 wall_s=7.012 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=21.730 client_cpu_s=1.120 load_before=11.80 load_after=11.41 server_connections=4 client_connections=4
+scaling-pair round=1 arm=h2-shared-4 side=B route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=4 acceptors=4 url_port=41779 req_s=29318.80 p50=996us p99=2.07ms completed=146594 failed=0 errored=0 timeout=0 wall_s=7.018 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=23.800 client_cpu_s=2.067 load_before=11.41 load_after=11.19 server_connections=4 client_connections=4
+scaling-pair round=1 arm=h2-shared-8 side=A route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=8 acceptors=8 url_port=34257 req_s=7889.80 p50=3.28ms p99=25.15ms completed=39449 failed=0 errored=0 timeout=0 wall_s=7.010 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=27.420 client_cpu_s=0.661 load_before=11.19 load_after=11.33 server_connections=4 client_connections=4
+scaling-pair round=1 arm=h2-shared-8 side=B route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=8 acceptors=8 url_port=33743 req_s=13364.00 p50=1.56ms p99=27.69ms completed=66820 failed=0 errored=0 timeout=0 wall_s=7.034 h2load_finished_s=7.02 warmup_s=2 measure_s=5 server_cpu_s=27.100 client_cpu_s=1.041 load_before=11.33 load_after=12.82 server_connections=4 client_connections=4
+scaling-pair round=2 arm=h2-shared-8 side=B route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=8 acceptors=8 url_port=34989 req_s=15424.40 p50=1.52ms p99=28.30ms completed=77122 failed=0 errored=0 timeout=0 wall_s=7.012 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=26.960 client_cpu_s=1.221 load_before=12.82 load_after=12.67 server_connections=4 client_connections=4
+scaling-pair round=2 arm=h2-shared-8 side=A route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=8 acceptors=8 url_port=39103 req_s=7006.80 p50=3.16ms p99=28.60ms completed=35034 failed=0 errored=0 timeout=0 wall_s=7.011 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=27.550 client_cpu_s=0.627 load_before=12.67 load_after=13.20 server_connections=4 client_connections=4
+scaling-pair round=2 arm=h2-shared-4 side=B route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=4 acceptors=4 url_port=38553 req_s=22291.00 p50=1.52ms p99=2.77ms completed=111455 failed=0 errored=0 timeout=0 wall_s=7.015 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=21.260 client_cpu_s=1.649 load_before=13.20 load_after=12.87 server_connections=4 client_connections=4
+scaling-pair round=2 arm=h2-shared-4 side=A route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=4 acceptors=4 url_port=33797 req_s=11961.60 p50=2.66ms p99=6.07ms completed=59808 failed=0 errored=0 timeout=0 wall_s=7.012 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=21.100 client_cpu_s=0.922 load_before=12.87 load_after=12.72 server_connections=4 client_connections=4
+scaling-pair round=2 arm=h2-shared-2 side=B route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=2 acceptors=2 url_port=36167 req_s=33866.00 p50=1.03ms p99=1.91ms completed=169330 failed=0 errored=0 timeout=0 wall_s=7.019 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=14.500 client_cpu_s=2.073 load_before=12.72 load_after=12.86 server_connections=4 client_connections=4
+scaling-pair round=2 arm=h2-shared-2 side=A route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=2 acceptors=2 url_port=45971 req_s=14195.00 p50=2.15ms p99=6.14ms completed=70975 failed=0 errored=0 timeout=0 wall_s=7.013 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=13.430 client_cpu_s=1.246 load_before=12.86 load_after=13.59 server_connections=4 client_connections=4
+scaling-pair round=2 arm=h2-shared-1 side=B route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=1 acceptors=1 url_port=35983 req_s=22035.20 p50=1.35ms p99=2.43ms completed=110176 failed=0 errored=0 timeout=0 wall_s=7.019 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=8.260 client_cpu_s=1.663 load_before=13.59 load_after=13.96 server_connections=4 client_connections=4
+scaling-pair round=2 arm=h2-shared-1 side=A route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=1 acceptors=1 url_port=35917 req_s=14672.60 p50=2.04ms p99=3.42ms completed=73363 failed=0 errored=0 timeout=0 wall_s=7.013 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=8.040 client_cpu_s=1.158 load_before=13.96 load_after=16.29 server_connections=4 client_connections=4
+scaling-pair round=3 arm=h2-shared-1 side=A route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=1 acceptors=1 url_port=43061 req_s=16587.20 p50=1.88ms p99=2.81ms completed=82936 failed=0 errored=0 timeout=0 wall_s=7.013 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=7.960 client_cpu_s=1.132 load_before=16.29 load_after=15.99 server_connections=4 client_connections=4
+scaling-pair round=3 arm=h2-shared-1 side=B route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=1 acceptors=1 url_port=37379 req_s=23281.40 p50=1.33ms p99=1.87ms completed=116407 failed=0 errored=0 timeout=0 wall_s=7.016 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=8.190 client_cpu_s=1.538 load_before=15.99 load_after=15.75 server_connections=4 client_connections=4
+scaling-pair round=3 arm=h2-shared-2 side=A route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=2 acceptors=2 url_port=44699 req_s=17371.60 p50=2.00ms p99=4.07ms completed=86858 failed=0 errored=0 timeout=0 wall_s=7.014 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=13.600 client_cpu_s=1.328 load_before=15.75 load_after=15.97 server_connections=4 client_connections=4
+scaling-pair round=3 arm=h2-shared-2 side=B route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=2 acceptors=2 url_port=33585 req_s=26590.60 p50=1.20ms p99=2.80ms completed=132953 failed=0 errored=0 timeout=0 wall_s=7.016 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=14.330 client_cpu_s=2.019 load_before=15.97 load_after=15.65 server_connections=4 client_connections=4
+scaling-pair round=3 arm=h2-shared-4 side=A route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=4 acceptors=4 url_port=45611 req_s=11139.80 p50=2.79ms p99=6.48ms completed=55699 failed=0 errored=0 timeout=0 wall_s=7.011 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=20.860 client_cpu_s=0.963 load_before=15.65 load_after=15.18 server_connections=4 client_connections=4
+scaling-pair round=3 arm=h2-shared-4 side=B route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=4 acceptors=4 url_port=46349 req_s=28674.60 p50=1.04ms p99=2.22ms completed=143373 failed=0 errored=0 timeout=0 wall_s=7.016 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=24.080 client_cpu_s=2.236 load_before=15.18 load_after=15.16 server_connections=4 client_connections=4
+scaling-pair round=3 arm=h2-shared-8 side=A route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=8 acceptors=8 url_port=37659 req_s=7036.40 p50=3.25ms p99=27.20ms completed=35182 failed=0 errored=0 timeout=0 wall_s=7.009 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=27.440 client_cpu_s=0.581 load_before=15.16 load_after=15.15 server_connections=4 client_connections=4
+scaling-pair round=3 arm=h2-shared-8 side=B route=serveH2Inline mode=h2-shared topology=carrier-group placement=pinned handler_contract=streaming protocol=h2 workers=8 acceptors=8 url_port=44447 req_s=12213.00 p50=1.73ms p99=26.04ms completed=61065 failed=0 errored=0 timeout=0 wall_s=7.013 h2load_finished_s=7.00 warmup_s=2 measure_s=5 server_cpu_s=27.150 client_cpu_s=0.999 load_before=15.15 load_after=14.79 server_connections=4 client_connections=4
+```
+
+Per-(arm, side) medians and min-max (3 rounds; median = middle sorted value):
+
+| Arm | Side | req/s median (min-max) | p50 median (min-max ms) | p99 median (min-max ms) | server CPU s median (min-max) | Delta vs A | Unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `h2-shared-1` | A before | 16587.20 (14672.60-17727.20) | 1.88 (1.79-2.04) | 2.81 (2.47-3.42) | 7.960 (7.720-8.040) | - | 3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100% |
+| `h2-shared-1` | B after | 23281.40 (22035.20-24265.60) | 1.33 (1.27-1.35) | 2.02 (1.87-2.43) | 8.190 (7.960-8.260) | +40.36% | 3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100% |
+| `h2-shared-2` | A before | 16218.60 (14195.00-17371.60) | 2.01 (2.00-2.15) | 4.43 (4.07-6.14) | 13.430 (13.360-13.600) | - | 3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100% |
+| `h2-shared-2` | B after | 29439.60 (26590.60-33866.00) | 1.03 (0.989-1.20) | 1.91 (1.83-2.80) | 14.380 (14.330-14.500) | +81.52% | 3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100% |
+| `h2-shared-4` | A before | 11961.60 (11139.80-14030.00) | 2.66 (2.14-2.79) | 6.07 (4.89-6.48) | 21.100 (20.860-21.730) | - | 3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100% |
+| `h2-shared-4` | B after | 28674.60 (22291.00-29318.80) | 1.04 (0.996-1.52) | 2.22 (2.07-2.77) | 23.800 (21.260-24.080) | +139.72% | 3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100% |
+| `h2-shared-8` | A before | 7036.40 (7006.80-7889.80) | 3.25 (3.16-3.28) | 27.20 (25.15-28.60) | 27.440 (27.420-27.550) | - | 3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100% |
+| `h2-shared-8` | B after | 13364.00 (12213.00-15424.40) | 1.56 (1.52-1.73) | 27.69 (26.04-28.30) | 27.100 (26.960-27.150) | +89.92% | 3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100% |
+
+Connection distribution observed per run is in the raw `scaling-connection` rows (also in
+`bench/results/h2c-shared-scaling-paired/metadata.txt` and the raw
+`bench/results/h2c-shared-scaling-paired/h2-shared-{1,2,4,8}-{A,B}-r{1,2,3}.txt` files):
+`h2-shared-1` has 4 connections on 1 loop every run; `h2-shared-2` has 2 loops (3+1 or 2+2) every
+run; `h2-shared-4` has 2-3 loops (3+1 or 1+1+2) every run; `h2-shared-8` has 3-4 loops (four 1s
+or 2+1+1) every run.
+
+### Analysis, limits, and cadence
+
+- All runs used the mandatory user cgroup scope with `MemoryMax=6G`, `MemorySwapMax=0`, and
+  `CPUQuota=400%`; the scope reported `nproc=4` and caps total CPU at 4 cores, so n=8 runs are
+  CPU-bound near the cap. Shared-host loadavg was ~10.5-16.3 across the scaling rows.
+- Deterministic callgrind counts show the intended reductions: total Ir -24.16% (`h2-shared`) and
+  -24.30% (`h2-inline`), runtime Ir -32.16%/-32.28%, alloc calls -22.73%/-22.90%, alloc Ir
+  -22.00%/-22.15%; route `pinnedAwaitOp` calls 1800 -> 800, stop-hook registrations/commits
+  2400 -> 1200, and `removeStopHook` calls 8600 -> 2800. HttpClient/HPACK Http Ir is nearly
+  unchanged (-1.07%/-1.14%), so its share rises to 21.5%.
+- Stage counters show inline spawns 1 -> 0 and channel 0 (reader child/event channel removed for
+  inline); mailbox control spawns 5 -> 4 and channel 6 unchanged. Stream-open->handler-start p50
+  halved for both inline arms; the response stage (response-encode->write-complete, ~48-51us p50)
+  remains ~73-78% of route span, dominated by the retained blocking-pool response prefetch hop and
+  coalesced write completion.
+- Paired scaling medians: n=1 +40.36%, n=2 +81.52%, n=4 +139.72%, n=8 +89.92% (after vs before
+  median req/s). The before arm declines n=1 16587.20 -> n=8 7036.40 (-57.59%); the after arm
+  rises n=1 23281.40 -> n=2 29439.60 (+26.45%), is roughly flat n=4 28674.60 (-2.60%), and
+  declines at n=8 13364.00 (-53.39%) under the 4-core CPUQuota cap with 4 connections on 4
+  carriers and server CPU near 3.9 cores. Raw rows are recorded as observed; no causal throughput
+  claim beyond the deterministic callgrind/topology/row observations is made.
+- Retained limitations: awaited handler, blocking-pool response prefetch, and LeanIn internal
+  `sendAsync`/`recvWith?` stop settlements still go through LeanIn v0.26.1 pinned route awaits
+  (foreign `commitStop`); no attested synchronous response-source API exists so the prepopulated
+  blocking-pool hop stays; the `.inline` path remains serialized per connection by design;
+  mailbox path unchanged. Values are recorded and never asserted.
+- Cadence: re-measure this section whenever the inline HTTP/2 connection/delivery path, the
+  LeanIn pin, or `bench-serving` changes; a later run on the leased reference gcloud instance
+  replaces these workstation development-loop baselines as the canonical figures.
+
 ## Reproducing
 
 Run every command through the flake from the repository root. Raw benchmark output under
@@ -4763,4 +5161,102 @@ flake.
   nix develop "path:$PWD" -c bash bench/contracts/h1-decomp-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
+  ```
+
+- HTTP/2 inline connection overhead measurement (paired callgrind profiles for `h2-shared` and
+  `h2-inline`, stage decomposition for `h2-inline`, `h2-shared`, and `h2-serve`, and focused
+  `h2-shared-n` n=1,2,4,8 scaling rows under the `MemoryMax=6G`, `MemorySwapMax=0`, and
+  `CPUQuota=400%` scope; the before tree is exported with `git archive a26530314985d48f1e318b790d381ffb8439464a` and each tree materializes its dependencies with
+  `lake update` in its own `bench` workspace at LeanIn
+  `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87` (`v0.26.1`) and `sc_tls`
+  `766d720d0cc55416b634772b192f807265c2e6c2` (`v0.8.0`), verified with `git rev-parse`, and both
+  trees build `bench-serving` and `bench-h2-stage` with their own flake; paired scaling options
+  are `--arms`, `--server-a`, `--server-b`, `--git-head-a`, `--git-head-b`, `--leanin-a`, and
+  `--leanin-b`, and `run-stage-decomposition.sh` accepts `--server-bin`, `--no-build`, and
+  `--git-head`; the recorded rows, host metadata, limits, and cadence are under **Recorded
+  workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn v0.26.1)**):
+
+  ```bash
+  TREE_BEFORE="$(mktemp -d)"
+  git archive a26530314985d48f1e318b790d381ffb8439464a | tar -x -C "$TREE_BEFORE"
+  (cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake update')
+  nix develop "path:$PWD" -c bash -c 'cd bench && lake update'
+  git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87
+  git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2
+  git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87
+  git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2
+  test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87
+  test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = 766d720d0cc55416b634772b192f807265c2e6c2
+  test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87
+  test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = 766d720d0cc55416b634772b192f807265c2e6c2
+  (cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage')
+  nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage'
+  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+    nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+      --arm h2-shared --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
+      --out bench/results/h2c-callgrind-before \
+      --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build
+  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+    nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+      --arm h2-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
+      --out bench/results/h2c-callgrind-before \
+      --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build
+  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+    nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+      --arm h2-shared --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
+      --out bench/results/h2c-callgrind-after \
+      --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build
+  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+    nix develop "path:$PWD" -c bash bench/scripts/run-h2-callgrind.sh \
+      --arm h2-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 \
+      --out bench/results/h2c-callgrind-after \
+      --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build
+  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+    nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
+      --mode h2-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+      --out bench/results/h2c-stage-before \
+      --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build \
+      --git-head a26530314985d48f1e318b790d381ffb8439464a
+  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+    nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
+      --mode h2-inline --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+      --out bench/results/h2c-stage-after \
+      --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build \
+      --git-head 56ed238b1a4249499c2045ac2b566796d2185fd0
+  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+    nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
+      --mode h2-shared --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+      --out bench/results/h2c-stage-before \
+      --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build \
+      --git-head a26530314985d48f1e318b790d381ffb8439464a
+  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+    nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
+      --mode h2-shared --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+      --out bench/results/h2c-stage-after \
+      --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build \
+      --git-head 56ed238b1a4249499c2045ac2b566796d2185fd0
+  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+    nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
+      --mode h2-serve --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+      --out bench/results/h2c-stage-before \
+      --server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build \
+      --git-head a26530314985d48f1e318b790d381ffb8439464a
+  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+    nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
+      --mode h2-serve --workers 1 --requests 400 --passes 1 --sample-rate 1 \
+      --out bench/results/h2c-stage-after \
+      --server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build \
+      --git-head 56ed238b1a4249499c2045ac2b566796d2185fd0
+  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- \
+    nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh \
+      --arms h2-shared-1,h2-shared-2,h2-shared-4,h2-shared-8 \
+      --rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8 \
+      --server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" \
+      --server-b "$PWD/bench/.lake/build/bin/bench-serving" \
+      --git-head-a a26530314985d48f1e318b790d381ffb8439464a \
+      --git-head-b 56ed238b1a4249499c2045ac2b566796d2185fd0 \
+      --leanin-a 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87 \
+      --leanin-b 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87 \
+      --out bench/results/h2c-shared-scaling-paired
+  nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh
   ```

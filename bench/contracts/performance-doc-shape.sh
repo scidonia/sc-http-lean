@@ -3657,4 +3657,651 @@ if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-lh: no forbidden vocabulary, local paths, or escape artifacts\n'
 fi
 
+# --- Recorded workstation development-loop HTTP/2 inline connection overhead measurement ---
+h2io_heading='## Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn v0.26.1)'
+h2io_rawop_heading='## Recorded workstation development-loop raw-op pin adoption (LeanIn v0.26.1)'
+h2io_guard_section_process_vocab() {
+  local path="$1"
+  awk -v h="$h2io_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|slice|reconstruction|ownership)\b'
+}
+h2io_guard_section_local_path() {
+  local path="$1"
+  awk -v h="$h2io_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qE '(/home/|/tmp/)'
+}
+h2io_guard_missing_ratio_units() {
+  local path="$1" section
+  section="$(awk -v h="$h2io_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  [ -z "$section" ] && return 1
+  ! {
+    printf '%s\n' "$section" | grep -qF -- 'Ir/request = Ir total / 200' &&
+      printf '%s\n' "$section" | grep -qF -- 'alloc Ir/request = alloc Ir / 200'
+  }
+}
+h2io_guard_copied_packages() {
+  local path="$1" section bullet
+  section="$(awk -v h="$h2io_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  bullet="$(awk '/^- HTTP\/2 inline connection overhead measurement \(/ {on=1; print; next} on && /^- / {exit} on' "$path")"
+  printf '%s\n%s\n' "$section" "$bullet" |
+    grep -qE 'cp -a bench/\.lake/packages/(leanin|sc_tls)'
+}
+h2io_guard_bare_before_build() {
+  local path="$1" section bullet
+  section="$(awk -v h="$h2io_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  bullet="$(awk '/^- HTTP\/2 inline connection overhead measurement \(/ {on=1; print; next} on && /^- / {exit} on' "$path")"
+  printf '%s\n%s\n' "$section" "$bullet" | awk '
+    index($0, "nix develop \"path:$TREE_BEFORE\"") > 0 &&
+    index($0, "lake build bench-serving bench-h2-stage") > 0 &&
+    index($0, "cd \"$TREE_BEFORE\"") == 0 { found = 1 }
+    END { exit !found }
+  '
+}
+
+# --- Same-run affirmative controls for the inline overhead section detectors ---
+h2io_control_tmp="$(mktemp -d)"
+h2io_control_clean="$h2io_control_tmp/clean.md"
+{
+  printf '%s\n' "$h2io_heading"
+  printf '%s\n' 'Ir/request = Ir total / 200'
+  printf '%s\n' 'alloc Ir/request = alloc Ir / 200'
+  printf '%s\n' '(cd "$TREE_BEFORE" && nix develop "path:$TREE_BEFORE" -c bash -c '"'"'cd bench && lake build bench-serving bench-h2-stage'"'"')'
+} >"$h2io_control_clean"
+cp -- "$h2io_control_clean" "$h2io_control_tmp/dirty-vocab.md"
+printf '\nplanner\n' >>"$h2io_control_tmp/dirty-vocab.md"
+check_absence_control h2io-section-process-vocabulary h2io_guard_section_process_vocab \
+  "$h2io_control_tmp/dirty-vocab.md" "$h2io_control_clean"
+cp -- "$h2io_control_clean" "$h2io_control_tmp/dirty-path.md"
+printf '\n/tmp/example\n' >>"$h2io_control_tmp/dirty-path.md"
+check_absence_control h2io-section-local-path h2io_guard_section_local_path \
+  "$h2io_control_tmp/dirty-path.md" "$h2io_control_clean"
+sed 's#alloc Ir/request = alloc Ir / 200#alloc Ir/request = placeholder#' \
+  "$h2io_control_clean" >"$h2io_control_tmp/dirty-ratio.md"
+check_absence_control h2io-section-ratio-units h2io_guard_missing_ratio_units \
+  "$h2io_control_tmp/dirty-ratio.md" "$h2io_control_clean"
+cp -- "$h2io_control_clean" "$h2io_control_tmp/dirty-cp-section.md"
+printf '\ncp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"\n' \
+  >>"$h2io_control_tmp/dirty-cp-section.md"
+check_absence_control h2io-scoped-copied-packages-section h2io_guard_copied_packages \
+  "$h2io_control_tmp/dirty-cp-section.md" "$h2io_control_clean"
+{
+  printf '%s\n' "$h2io_heading"
+  printf '%s\n' '- HTTP/2 inline connection overhead measurement (synthetic)'
+  printf '%s\n' '  cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"'
+} >"$h2io_control_tmp/dirty-cp-repro.md"
+check_absence_control h2io-scoped-copied-packages-repro h2io_guard_copied_packages \
+  "$h2io_control_tmp/dirty-cp-repro.md" "$h2io_control_clean"
+h2io_dirty_before_build="nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage'"
+cp -- "$h2io_control_clean" "$h2io_control_tmp/dirty-build-cwd-section.md"
+printf '\n%s\n' "$h2io_dirty_before_build" >>"$h2io_control_tmp/dirty-build-cwd-section.md"
+check_absence_control h2io-scoped-bare-before-build-section h2io_guard_bare_before_build \
+  "$h2io_control_tmp/dirty-build-cwd-section.md" "$h2io_control_clean"
+{
+  printf '%s\n' "$h2io_heading"
+  printf '%s\n' '- HTTP/2 inline connection overhead measurement (synthetic)'
+  printf '%s\n' "  $h2io_dirty_before_build"
+} >"$h2io_control_tmp/dirty-build-cwd-repro.md"
+check_absence_control h2io-scoped-bare-before-build-repro h2io_guard_bare_before_build \
+  "$h2io_control_tmp/dirty-build-cwd-repro.md" "$h2io_control_clean"
+rm -rf -- "$h2io_control_tmp"
+
+group_fail=0
+h2io_heading_count="$(grep -cxF -- "$h2io_heading" "$doc" || true)"
+if [ "${h2io_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-inline-overhead: new inline overhead heading appears %s times, expected exactly 1\n' "${h2io_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+h2io_rawop_line="$(awk -v h="$h2io_rawop_heading" '$0 == h {print NR; exit}' "$doc")"
+h2io_line="$(awk -v h="$h2io_heading" '$0 == h {print NR; exit}' "$doc")"
+h2io_repro_line="$(awk -v h='## Reproducing' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$h2io_rawop_line" ] || [ -z "$h2io_line" ] || [ -z "$h2io_repro_line" ]; then
+  printf 'FAIL headings-inline-overhead: required headings missing for line order (raw-op v0.26.1, inline overhead, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$h2io_rawop_line" -lt "$h2io_line" ] && [ "$h2io_line" -lt "$h2io_repro_line" ]; }; then
+  printf 'FAIL headings-inline-overhead: new inline overhead heading line order invalid (raw-op %s, inline overhead %s, Reproducing %s)\n' "$h2io_rawop_line" "$h2io_line" "$h2io_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- 'A recorded workstation development-loop HTTP/2 inline connection overhead measurement at LeanIn `v0.26.1`'; then
+  printf 'FAIL headings-inline-overhead: intro paragraph mention of the inline connection overhead measurement missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- '**Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn v0.26.1)**'; then
+  printf 'FAIL headings-inline-overhead: intro paragraph section pointer missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-inline-overhead: new inline overhead heading, intro mention, and Reproducing order present\n'
+fi
+
+h2io_section="$(awk -v h="$h2io_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+h2io_flat="$(printf '%s\n' "$h2io_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+h2io_repro_bullet="$(printf '%s\n' "$repro_section" | awk '/^- HTTP\/2 inline connection overhead measurement \(/ {on=1; print; next} on && /^- / {exit} on')"
+group_fail=0
+if [ -z "$h2io_section" ]; then
+  printf 'FAIL inline-overhead-facts: inline connection overhead section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_h2io_fact() {
+  if ! printf '%s' "$h2io_flat" | grep -qF -- "$2"; then
+    printf 'FAIL inline-overhead-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h2io_fact before-commit 'a26530314985d48f1e318b790d381ffb8439464a'
+require_h2io_fact after-commit '56ed238b1a4249499c2045ac2b566796d2185fd0'
+require_h2io_fact after-commits '(commits `075d3ae`, `41e1d61`, and `56ed238`)'
+require_h2io_fact harness-commit '2c0363cada3ab8d76b7ae00bdb5b0b0e9b3e1cd5'
+require_h2io_fact leanin-tag 'LeanIn `v0.26.1`'
+require_h2io_fact leanin-pin '9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_fact sctls-tag '`sc_tls` `v0.8.0`'
+require_h2io_fact sctls-pin '766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_fact docs-after-production 'Documentation edits were made only after the measured production commit'
+require_h2io_fact history-preserved 'All earlier sections above are preserved as history and unchanged.'
+require_h2io_fact owner-lane-actions 'owner-lane synchronous work performed in step in the compiled connection machine'
+require_h2io_fact owner-lane-actions-list '`dispatchHeadIO`, `dispatchBodyIO`, `dispatchTrailersIO`, `publishStreamIO`, inline work consumption, and failure bookkeeping'
+require_h2io_fact direct-read-inline "direct-read inline connection loop, where \`.inline\` reads directly through \`PinnedConn.recvWith?\` under the route's clock and read controls with no reader child and no event-channel crossing while \`.mailbox\` keeps its reader child and event channel"
+require_h2io_fact lazy-cursor 'lazy inline request-body cursor and copy reductions'
+require_h2io_fact lazy-bodyless 'bodyless `initialEndStream` cursor holds no progress ref and reports `.end` directly'
+require_h2io_fact lazy-head-index 'the consumption queue advances by a head index without array copies'
+require_h2io_fact lazy-buffer-copies 'buffer append/drop avoid copies when the buffer is empty or wholly consumed'
+require_h2io_fact stage-counters 'The `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts.'
+require_h2io_fact stage-inline-zero 'Every inline request sample reports `spawns=0` and `channel=0`'
+require_h2io_fact stage-mailbox-spawns '`.mailbox` request sample reports `spawns>=1`'
+require_h2io_fact retained-blocking-pool "retained response path still sends every response body source through the route's blocking-pool hop"
+require_h2io_fact retained-commit-stop 'LeanIn `v0.26.1`'"'"'s foreign `commitStop` stop registration and carrier wake'
+require_h2io_fact retained-no-probe 'no public owner-origin await or restart-free handler probe exists at that pin'
+require_h2io_fact scope-command 'systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% -- nix develop "path:$PWD" -c'
+require_h2io_fact scope-cgroup 'mandatory user cgroup scope with `MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%`'
+require_h2io_fact scope-nproc 'scope reported `nproc=4` and caps total CPU at 4 cores'
+require_h2io_fact host-nproc-all '32 CPUs (`nproc_all=32`)'
+require_h2io_fact host-cpu 'AMD Ryzen 9 7950X3D 16-Core Processor'
+require_h2io_fact host-governor 'governor `performance`'
+require_h2io_fact host-uname '`uname=Linux 6.18.68`'
+require_h2io_fact host-name 'host `guanyin`'
+require_h2io_fact host-cpus-allowed '`cpus_allowed_list=0-31`'
+require_h2io_fact host-omp '`OMP_NUM_THREADS=unset`'
+require_h2io_fact host-lean-threads '`LEAN_NUM_THREADS=unset`'
+require_h2io_fact host-clk '`clk_tck=100`'
+require_h2io_fact lean-version 'Lean `4.35.0` commit `eb6cafb7`'
+require_h2io_fact h2load-version '`h2load nghttp2/1.70.0`'
+require_h2io_fact valgrind-version '`valgrind-3.27.1`'
+require_h2io_fact node-version '`node_version=v24.21.0`'
+require_h2io_fact loopback 'loopback `127.0.0.1`'
+require_h2io_fact fixed-body 'fixed 200-byte `bench-serving` response body'
+require_h2io_fact caveat-workstation 'workstation development-loop baselines'
+require_h2io_fact caveat-values 'values are recorded, never asserted'
+require_h2io_fact caveat-shared-load 'host load is shared and recorded per row'
+require_h2io_fact caveat-reference 'canonical figures come from the leased reference gcloud instance'
+require_h2io_fact values-never-asserted 'Values are recorded and never asserted.'
+require_h2io_fact retained-limitations 'Retained limitations: awaited handler, blocking-pool response prefetch, and LeanIn internal `sendAsync`/`recvWith?` stop settlements still go through LeanIn v0.26.1 pinned route awaits (foreign `commitStop`)'
+require_h2io_fact cadence 'Cadence: re-measure this section whenever the inline HTTP/2 connection/delivery path, the LeanIn pin, or `bench-serving` changes; a later run on the leased reference gcloud instance replaces these workstation development-loop baselines as the canonical figures.'
+require_h2io_fact no-causal 'no causal throughput claim beyond the deterministic callgrind/topology/row observations is made'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inline-overhead-facts: inline overhead section construction, host, code-state, limits, and cadence facts present\n'
+fi
+
+group_fail=0
+require_h2io_section_line() {
+  if ! printf '%s\n' "$h2io_section" | grep -qF -- "$2"; then
+    printf 'FAIL inline-overhead-commands: missing %s in inline overhead section\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h2io_section_line tree-temp 'TREE_BEFORE="$(mktemp -d)"'
+require_h2io_section_line archive 'git archive a26530314985d48f1e318b790d381ffb8439464a | tar -x -C "$TREE_BEFORE"'
+require_h2io_section_line lake-update-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+require_h2io_section_line lake-update-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+require_h2io_section_line checkout-before-leanin 'git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_section_line checkout-before-sctls 'git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_section_line checkout-after-leanin 'git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_section_line checkout-after-sctls 'git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_section_line verify-before-leanin 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_section_line verify-before-sctls 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = 766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_section_line verify-after-leanin 'test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_section_line verify-after-sctls 'test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = 766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_section_line build-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage')"
+require_h2io_section_line build-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage'"
+require_h2io_section_line callgrind-driver 'bench/scripts/run-h2-callgrind.sh'
+require_h2io_section_line callgrind-arm-shared '--arm h2-shared --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3'
+require_h2io_section_line callgrind-arm-inline '--arm h2-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3'
+require_h2io_section_line callgrind-out-before '--out bench/results/h2c-callgrind-before'
+require_h2io_section_line callgrind-out-after '--out bench/results/h2c-callgrind-after'
+require_h2io_section_line callgrind-server-before '--server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build'
+require_h2io_section_line callgrind-server-after '--server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build'
+require_h2io_section_line stage-driver 'bench/scripts/run-stage-decomposition.sh'
+require_h2io_section_line stage-mode-inline '--mode h2-inline --workers 1 --requests 400 --passes 1 --sample-rate 1'
+require_h2io_section_line stage-mode-shared '--mode h2-shared --workers 1 --requests 400 --passes 1 --sample-rate 1'
+require_h2io_section_line stage-mode-serve '--mode h2-serve --workers 1 --requests 400 --passes 1 --sample-rate 1'
+require_h2io_section_line stage-out-before '--out bench/results/h2c-stage-before'
+require_h2io_section_line stage-out-after '--out bench/results/h2c-stage-after'
+require_h2io_section_line stage-git-before '--git-head a26530314985d48f1e318b790d381ffb8439464a'
+require_h2io_section_line stage-git-after '--git-head 56ed238b1a4249499c2045ac2b566796d2185fd0'
+require_h2io_section_line scaling-driver 'bench/scripts/run-shared-scaling.sh'
+require_h2io_section_line scaling-arms '--arms h2-shared-1,h2-shared-2,h2-shared-4,h2-shared-8'
+require_h2io_section_line scaling-window '--rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8'
+require_h2io_section_line scaling-server-a '--server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving"'
+require_h2io_section_line scaling-server-b '--server-b "$PWD/bench/.lake/build/bin/bench-serving"'
+require_h2io_section_line scaling-git-a '--git-head-a a26530314985d48f1e318b790d381ffb8439464a'
+require_h2io_section_line scaling-git-b '--git-head-b 56ed238b1a4249499c2045ac2b566796d2185fd0'
+require_h2io_section_line scaling-leanin-a '--leanin-a 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_section_line scaling-leanin-b '--leanin-b 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_section_line scaling-out '--out bench/results/h2c-shared-scaling-paired'
+require_h2io_section_line shape-inline-overhead 'nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh'
+require_h2io_section_line shape-shared-scaling 'nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh'
+require_h2io_section_line shape-h2-callgrind 'nix develop "path:$PWD" -c bash bench/contracts/h2-callgrind-shape.sh'
+require_h2io_section_line shape-performance-doc 'nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh'
+require_h2io_section_line raw-callgrind-before-shared 'bench/results/h2c-callgrind-before/callgrind.h2-shared.out'
+require_h2io_section_line raw-callgrind-before-inline 'bench/results/h2c-callgrind-before/callgrind.h2-inline.out'
+require_h2io_section_line raw-callgrind-after-shared 'bench/results/h2c-callgrind-after/callgrind.h2-shared.out'
+require_h2io_section_line raw-callgrind-after-inline 'bench/results/h2c-callgrind-after/callgrind.h2-inline.out'
+require_h2io_section_line raw-stage-before 'bench/results/h2c-stage-before/h2-{inline,shared,serve}-pass1.{dump,h2load,analysis.txt,server.txt}'
+require_h2io_section_line raw-stage-after 'bench/results/h2c-stage-after/h2-{inline,shared,serve}-pass1.{dump,h2load,analysis.txt,server.txt}'
+require_h2io_section_line raw-scaling-files 'bench/results/h2c-shared-scaling-paired/h2-shared-{1,2,4,8}-{A,B}-r{1,2,3}.txt'
+require_h2io_section_line raw-scaling-metadata 'bench/results/h2c-shared-scaling-paired/metadata.txt'
+h2io_require_prebuild() {
+  local name="$1" text="$2" needle="$3" build_line needle_line
+  build_line="$(printf '%s\n' "$text" | awk -v n="(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage')" 'index($0, n) {print NR; exit}')"
+  needle_line="$(printf '%s\n' "$text" | awk -v n="$needle" 'index($0, n) {print NR; exit}')"
+  if [ -z "$build_line" ] || [ -z "$needle_line" ] || [ "$needle_line" -ge "$build_line" ]; then
+    printf 'FAIL inline-overhead-commands: %s not present before lake build bench-serving bench-h2-stage in section\n' "$name" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+h2io_require_prebuild tree-temp "$h2io_section" 'TREE_BEFORE="$(mktemp -d)"'
+h2io_require_prebuild archive "$h2io_section" 'git archive a26530314985d48f1e318b790d381ffb8439464a | tar -x -C "$TREE_BEFORE"'
+h2io_require_prebuild lake-update-before "$h2io_section" "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+h2io_require_prebuild lake-update-after "$h2io_section" "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+h2io_require_prebuild checkout-before-leanin "$h2io_section" 'git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+h2io_require_prebuild checkout-before-sctls "$h2io_section" 'git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+h2io_require_prebuild checkout-after-leanin "$h2io_section" 'git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+h2io_require_prebuild checkout-after-sctls "$h2io_section" 'git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+h2io_require_prebuild verify-before-leanin "$h2io_section" 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/leanin" rev-parse HEAD)" = 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+h2io_require_prebuild verify-before-sctls "$h2io_section" 'test "$(git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" rev-parse HEAD)" = 766d720d0cc55416b634772b192f807265c2e6c2'
+h2io_require_prebuild verify-after-leanin "$h2io_section" 'test "$(git -C "$PWD/bench/.lake/packages/leanin" rev-parse HEAD)" = 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+h2io_require_prebuild verify-after-sctls "$h2io_section" 'test "$(git -C "$PWD/bench/.lake/packages/sc_tls" rev-parse HEAD)" = 766d720d0cc55416b634772b192f807265c2e6c2'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inline-overhead-commands: inline overhead section commands, materialization order, shape commands, and raw paths present\n'
+fi
+
+group_fail=0
+if ! printf '%s\n' "$repro_section" | grep -qF -- '- HTTP/2 inline connection overhead measurement ('; then
+  printf 'FAIL reproducing-inline-overhead: inline overhead measurement bullet missing from Reproducing\n' >&2
+  fail=1
+  group_fail=1
+fi
+h2io_repro_new_line="$(printf '%s\n' "$repro_section" | grep -nF -- '- HTTP/2 inline connection overhead measurement (' | head -n 1 | cut -d: -f1)"
+h2io_repro_prev_line="$(printf '%s\n' "$repro_section" | grep -nF -- 'nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh' | head -n 1 | cut -d: -f1)"
+if [ -z "$h2io_repro_new_line" ] || [ -z "$h2io_repro_prev_line" ] || [ "$h2io_repro_new_line" -le "$h2io_repro_prev_line" ]; then
+  printf 'FAIL reproducing-inline-overhead: new bullet is not appended after the existing Reproducing body\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_h2io_repro_bullet_fact() {
+  if ! printf '%s\n' "$h2io_repro_bullet" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-inline-overhead: missing %s in inline overhead Reproducing bullet\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_h2io_repro_bullet_fact tree-temp 'TREE_BEFORE="$(mktemp -d)"'
+require_h2io_repro_bullet_fact archive 'git archive a26530314985d48f1e318b790d381ffb8439464a | tar -x -C "$TREE_BEFORE"'
+require_h2io_repro_bullet_fact lake-update-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+require_h2io_repro_bullet_fact lake-update-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+require_h2io_repro_bullet_fact checkout-before-leanin 'git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_repro_bullet_fact checkout-before-sctls 'git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_repro_bullet_fact checkout-after-leanin 'git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_repro_bullet_fact checkout-after-sctls 'git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+require_h2io_repro_bullet_fact build-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage')"
+require_h2io_repro_bullet_fact build-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage'"
+require_h2io_repro_bullet_fact callgrind-driver 'bench/scripts/run-h2-callgrind.sh'
+require_h2io_repro_bullet_fact callgrind-arm-shared '--arm h2-shared --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3'
+require_h2io_repro_bullet_fact callgrind-arm-inline '--arm h2-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3'
+require_h2io_repro_bullet_fact callgrind-out-before '--out bench/results/h2c-callgrind-before'
+require_h2io_repro_bullet_fact callgrind-out-after '--out bench/results/h2c-callgrind-after'
+require_h2io_repro_bullet_fact callgrind-server-before '--server-bin "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" --no-build'
+require_h2io_repro_bullet_fact callgrind-server-after '--server-bin "$PWD/bench/.lake/build/bin/bench-serving" --no-build'
+require_h2io_repro_bullet_fact stage-driver 'bench/scripts/run-stage-decomposition.sh'
+require_h2io_repro_bullet_fact stage-mode-inline '--mode h2-inline --workers 1 --requests 400 --passes 1 --sample-rate 1'
+require_h2io_repro_bullet_fact stage-mode-shared '--mode h2-shared --workers 1 --requests 400 --passes 1 --sample-rate 1'
+require_h2io_repro_bullet_fact stage-mode-serve '--mode h2-serve --workers 1 --requests 400 --passes 1 --sample-rate 1'
+require_h2io_repro_bullet_fact stage-out-before '--out bench/results/h2c-stage-before'
+require_h2io_repro_bullet_fact stage-out-after '--out bench/results/h2c-stage-after'
+require_h2io_repro_bullet_fact stage-git-before '--git-head a26530314985d48f1e318b790d381ffb8439464a'
+require_h2io_repro_bullet_fact stage-git-after '--git-head 56ed238b1a4249499c2045ac2b566796d2185fd0'
+require_h2io_repro_bullet_fact scaling-driver 'bench/scripts/run-shared-scaling.sh'
+require_h2io_repro_bullet_fact scaling-arms '--arms h2-shared-1,h2-shared-2,h2-shared-4,h2-shared-8'
+require_h2io_repro_bullet_fact scaling-window '--rounds 3 --warmup-seconds 2 --measure-seconds 5 --clients 4 --h2-streams 8'
+require_h2io_repro_bullet_fact scaling-server-a '--server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving"'
+require_h2io_repro_bullet_fact scaling-server-b '--server-b "$PWD/bench/.lake/build/bin/bench-serving"'
+require_h2io_repro_bullet_fact scaling-git-a '--git-head-a a26530314985d48f1e318b790d381ffb8439464a'
+require_h2io_repro_bullet_fact scaling-git-b '--git-head-b 56ed238b1a4249499c2045ac2b566796d2185fd0'
+require_h2io_repro_bullet_fact scaling-leanin-a '--leanin-a 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_repro_bullet_fact scaling-leanin-b '--leanin-b 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+require_h2io_repro_bullet_fact scaling-out '--out bench/results/h2c-shared-scaling-paired'
+require_h2io_repro_bullet_fact shape-inline-overhead 'nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh'
+h2io_repro_require_prebuild() {
+  local name="$1" needle="$2" build_line needle_line
+  build_line="$(printf '%s\n' "$h2io_repro_bullet" | awk -v n="(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage')" 'index($0, n) {print NR; exit}')"
+  needle_line="$(printf '%s\n' "$h2io_repro_bullet" | awk -v n="$needle" 'index($0, n) {print NR; exit}')"
+  if [ -z "$build_line" ] || [ -z "$needle_line" ] || [ "$needle_line" -ge "$build_line" ]; then
+    printf 'FAIL reproducing-inline-overhead: %s not present before lake build bench-serving bench-h2-stage in bullet\n' "$name" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+h2io_repro_require_prebuild tree-temp 'TREE_BEFORE="$(mktemp -d)"'
+h2io_repro_require_prebuild archive 'git archive a26530314985d48f1e318b790d381ffb8439464a | tar -x -C "$TREE_BEFORE"'
+h2io_repro_require_prebuild lake-update-before "(cd \"\$TREE_BEFORE\" && nix develop \"path:\$TREE_BEFORE\" -c bash -c 'cd bench && lake update')"
+h2io_repro_require_prebuild lake-update-after "nix develop \"path:\$PWD\" -c bash -c 'cd bench && lake update'"
+h2io_repro_require_prebuild checkout-before-leanin 'git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+h2io_repro_require_prebuild checkout-before-sctls 'git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+h2io_repro_require_prebuild checkout-after-leanin 'git -C "$PWD/bench/.lake/packages/leanin" checkout --detach 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87'
+h2io_repro_require_prebuild checkout-after-sctls 'git -C "$PWD/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-inline-overhead: inline overhead materialization, commands, and shape command appended in Reproducing\n'
+fi
+
+group_fail=0
+h2io_summary_table="$(printf '%s\n' "$h2io_section" | awk '/^\| Arm \| Side \| Ir total \|/ {on=1} on {print} on && /^$/ {exit}')"
+if [ -z "$h2io_summary_table" ]; then
+  printf 'FAIL inline-overhead-tables: callgrind summary table missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s\n' "$h2io_summary_table" | grep -qF -- '| Arm | Side | Ir total | Ir/req | Alloc calls | Alloc Ir | Alloc Ir/req | Ir/req unit and construction | alloc Ir/req unit and construction |'; then
+    printf 'FAIL inline-overhead-tables: callgrind summary table header or unit cells missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_summary_table" | grep -qF -- '| --- | --- | --- | --- | --- | --- | --- | --- | --- |'; then
+    printf 'FAIL inline-overhead-tables: callgrind summary table delimiter missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  for label in \
+    '| `h2-shared` | before |' \
+    '| `h2-shared` | after |' \
+    '| `h2-inline` | before |' \
+    '| `h2-inline` | after |'; do
+    h2io_row="$(printf '%s\n' "$h2io_summary_table" | grep -F -- "$label" | head -n 1)"
+    if [ -z "$h2io_row" ]; then
+      printf 'FAIL inline-overhead-tables: summary row missing %s\n' "$label" >&2
+      fail=1
+      group_fail=1
+    elif ! printf '%s' "$h2io_row" | grep -qF -- '| Ir/request = Ir total / 200 | alloc Ir/request = alloc Ir / 200 |'; then
+      printf 'FAIL inline-overhead-tables: summary row missing row-local ratio unit cells for %s\n' "$label" >&2
+      fail=1
+      group_fail=1
+    fi
+  done
+fi
+if ! printf '%s' "$h2io_flat" | grep -qF -- '`Ir/req` is instructions per request: total `Ir` divided by `requests`, and `alloc Ir/req` is allocation instructions per request: allocation `Ir` divided by `requests`.'; then
+  printf 'FAIL inline-overhead-tables: ratio prose definition missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$h2io_flat" | grep -qF -- 'every row'"'"'s `Ir/req` is its `Ir total / 200` and its `alloc Ir/req` is its `alloc Ir / 200`'; then
+  printf 'FAIL inline-overhead-tables: row-local ratio prose relation missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$h2io_flat" | grep -qF -- '`(after - before) / before * 100%`, rounded to two decimal places'; then
+  printf 'FAIL inline-overhead-tables: delta construction prose missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+
+h2io_category_table="$(printf '%s\n' "$h2io_section" | awk '/^\| Arm \| Side \| http Ir \(share\) \|/ {on=1} on {print} on && /^$/ {exit}')"
+if [ -z "$h2io_category_table" ]; then
+  printf 'FAIL inline-overhead-tables: category table missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s\n' "$h2io_category_table" | grep -qF -- '| Arm | Side | http Ir (share) | runtime Ir (share) | alloc Ir (share) | system Ir (share) | other Ir (share) | Unit and construction |'; then
+    printf 'FAIL inline-overhead-tables: category table header missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_category_table" | grep -qF -- '| category Ir and share = category Ir / total Ir of the same run |'; then
+    printf 'FAIL inline-overhead-tables: category table unit cell missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+
+h2io_symbol_table="$(printf '%s\n' "$h2io_section" | awk '/^\| Symbol \| Before calls \|/ {on=1} on {print} on && /^$/ {exit}')"
+if [ -z "$h2io_symbol_table" ]; then
+  printf 'FAIL inline-overhead-tables: deterministic symbol table missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s\n' "$h2io_symbol_table" | grep -qF -- '| Symbol | Before calls | After calls | Before self Ir | After self Ir | Unit and construction |'; then
+    printf 'FAIL inline-overhead-tables: deterministic symbol table header missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_symbol_table" | grep -qF -- '| call records targeting the symbol; self Ir of the same symbol |'; then
+    printf 'FAIL inline-overhead-tables: deterministic symbol table unit cell missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  for label in \
+    '| `Executor.onStopItem` (all variants) |' \
+    '| `Executor.commitStopItemCore` (all variants) |' \
+    '| `PinnedConn.pinnedAwaitOp` (all variants) |' \
+    '| `Executor.removeStopHook` (all variants) |' \
+    '| `PinnedConn.sendAsyncCore` |' \
+    '| `PinnedConn.recvWith?` |'; do
+    if ! printf '%s\n' "$h2io_symbol_table" | grep -qF -- "$label"; then
+      printf 'FAIL inline-overhead-tables: deterministic symbol row missing %s\n' "$label" >&2
+      fail=1
+      group_fail=1
+    fi
+  done
+fi
+
+h2io_stage_table="$(printf '%s\n' "$h2io_section" | awk '/^\| Mode \| Stage \| Before p50 \(us\) \|/ {on=1} on {print} on && /^$/ {exit}')"
+if [ -z "$h2io_stage_table" ]; then
+  printf 'FAIL inline-overhead-tables: stage p50 table missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s\n' "$h2io_stage_table" | grep -qF -- '| Mode | Stage | Before p50 (us) | After p50 (us) | Unit and construction |'; then
+    printf 'FAIL inline-overhead-tables: stage p50 table header missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_stage_table" | grep -qF -- '| p50 in microseconds (us) from the stage record timestamps |'; then
+    printf 'FAIL inline-overhead-tables: stage p50 table unit cell missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  h2io_stage_rows=0
+  while IFS= read -r label; do
+    [ -z "$label" ] && continue
+    h2io_stage_rows=$((h2io_stage_rows + 1))
+    if ! printf '%s\n' "$h2io_stage_table" | grep -qF -- "$label"; then
+      printf 'FAIL inline-overhead-tables: stage p50 row missing %s\n' "$label" >&2
+      fail=1
+      group_fail=1
+    fi
+  done <<'EOF'
+| `h2-inline` | route-span |
+| `h2-inline` | response-encode->write-complete |
+| `h2-inline` | read->decode |
+| `h2-inline` | stream-open->handler-start |
+| `h2-inline` | handler-start->done |
+| `h2-inline` | handler-done->response-encode |
+| `h2-inline` | decode->stream-open |
+| `h2-inline` | connection-setup |
+| `h2-shared` | route-span |
+| `h2-shared` | response-encode->write-complete |
+| `h2-shared` | read->decode |
+| `h2-shared` | stream-open->handler-start |
+| `h2-shared` | handler-start->done |
+| `h2-shared` | handler-done->response-encode |
+| `h2-shared` | decode->stream-open |
+| `h2-shared` | connection-setup |
+| `h2-serve` (mailbox control) | route-span |
+| `h2-serve` (mailbox control) | response-encode->write-complete |
+| `h2-serve` (mailbox control) | read->decode |
+| `h2-serve` (mailbox control) | stream-open->handler-start |
+| `h2-serve` (mailbox control) | handler-start->done |
+| `h2-serve` (mailbox control) | handler-done->response-encode |
+| `h2-serve` (mailbox control) | decode->stream-open |
+| `h2-serve` (mailbox control) | connection-setup |
+EOF
+  if [ "$h2io_stage_rows" -ne 24 ]; then
+    printf 'FAIL inline-overhead-tables: stage p50 row shape invalid\n' >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+
+h2io_crossings_table="$(printf '%s\n' "$h2io_section" | awk '/^\| Mode \| Counter \| Before mean \|/ {on=1} on {print} on && /^$/ {exit}')"
+if [ -z "$h2io_crossings_table" ]; then
+  printf 'FAIL inline-overhead-tables: crossings table missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s' "$h2io_flat" | grep -qF -- 'Crossings (mean; min and max recorded where printed)'; then
+    printf 'FAIL inline-overhead-tables: crossings narrative missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_crossings_table" | grep -qF -- '| Mode | Counter | Before mean | After mean | Unit and construction |'; then
+    printf 'FAIL inline-overhead-tables: crossings table header missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_crossings_table" | grep -qF -- '| mean over the 400 sampled requests |'; then
+    printf 'FAIL inline-overhead-tables: crossings table unit cell missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+
+h2io_scaling_fence="$(printf '%s\n' "$h2io_section" | awk '/^```text$/ {on=1; next} on && /^```$/ {exit} on')"
+h2io_pair_total="$(printf '%s\n' "$h2io_scaling_fence" | grep -c . || true)"
+h2io_pair_count="$(printf '%s\n' "$h2io_scaling_fence" | grep -c '^scaling-pair round=' || true)"
+if [ -z "$h2io_scaling_fence" ] || [ "${h2io_pair_total:-0}" -ne 24 ] || [ "${h2io_pair_count:-0}" -ne 24 ]; then
+  printf 'FAIL inline-overhead-tables: scaling-pair text fence row shape invalid (total %s, scaling-pair %s, expected 24 each)\n' "${h2io_pair_total:-0}" "${h2io_pair_count:-0}" >&2
+  fail=1
+  group_fail=1
+else
+  h2io_pair_bad="$(printf '%s\n' "$h2io_scaling_fence" | awk '
+    BEGIN {
+      n = split("arm route mode topology placement handler_contract protocol workers acceptors url_port req_s p50 p99 completed failed errored timeout wall_s h2load_finished_s warmup_s measure_s server_cpu_s client_cpu_s load_before load_after server_connections client_connections", keys, " ")
+      bad = 0
+    }
+    {
+      if ($1 != "scaling-pair" || $2 !~ /^round=[^ ]+$/) {
+        print "bad prefix: " $0
+        bad = 1
+      }
+      for (i = 1; i <= n; i++) {
+        if ($0 !~ ("(^|[ \t])" keys[i] "=[^ \t]+")) {
+          print "missing " keys[i] " in " $0
+          bad = 1
+        }
+      }
+      if ($0 !~ /(^|[ \t])side=(A|B)([ \t]|$)/) {
+        print "missing side=A|B in " $0
+        bad = 1
+      }
+    }
+    END { exit bad }
+  ' || true)"
+  if [ -n "$h2io_pair_bad" ]; then
+    printf 'FAIL inline-overhead-tables: scaling-pair row shape invalid: %s\n' "$h2io_pair_bad" >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+
+h2io_medians_table="$(printf '%s\n' "$h2io_section" | awk '/^\| Arm \| Side \| req\/s median / {on=1} on {print} on && /^$/ {exit}')"
+if [ -z "$h2io_medians_table" ]; then
+  printf 'FAIL inline-overhead-tables: medians table missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  if ! printf '%s\n' "$h2io_medians_table" | grep -qF -- '| Arm | Side | req/s median (min-max) | p50 median (min-max ms) | p99 median (min-max ms) | server CPU s median (min-max) | Delta vs A | Unit and construction |'; then
+    printf 'FAIL inline-overhead-tables: medians table header missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  if ! printf '%s\n' "$h2io_medians_table" | grep -qF -- '3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100%'; then
+    printf 'FAIL inline-overhead-tables: medians table unit and construction cell missing\n' >&2
+    fail=1
+    group_fail=1
+  fi
+  for label in \
+    '| `h2-shared-1` | A before |' \
+    '| `h2-shared-1` | B after |' \
+    '| `h2-shared-2` | A before |' \
+    '| `h2-shared-2` | B after |' \
+    '| `h2-shared-4` | A before |' \
+    '| `h2-shared-4` | B after |' \
+    '| `h2-shared-8` | A before |' \
+    '| `h2-shared-8` | B after |'; do
+    if ! printf '%s\n' "$h2io_medians_table" | grep -qF -- "$label"; then
+      printf 'FAIL inline-overhead-tables: medians row missing %s\n' "$label" >&2
+      fail=1
+      group_fail=1
+    fi
+  done
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inline-overhead-tables: inline overhead callgrind, category, symbol, stage, crossings, scaling, and medians table shapes present\n'
+fi
+
+group_fail=0
+if h2io_guard_section_process_vocab "$doc"; then
+  printf 'FAIL guards-inline-overhead: process vocabulary in inline overhead section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if h2io_guard_section_local_path "$doc"; then
+  printf 'FAIL guards-inline-overhead: machine-local path in inline overhead section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if h2io_guard_missing_ratio_units "$doc"; then
+  printf 'FAIL guards-inline-overhead: inline overhead section missing row-local ratio unit and construction cells\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-inline-overhead: inline overhead section clean of process vocabulary and local paths with ratio unit cells present\n'
+fi
+
+group_fail=0
+if h2io_guard_copied_packages "$doc"; then
+  printf 'FAIL guards-inline-overhead-copy: copied bench/.lake package step in inline overhead section or Reproducing bullet\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-inline-overhead-copy: no copied bench/.lake package step in inline overhead section or Reproducing bullet\n'
+fi
+
+group_fail=0
+if h2io_guard_bare_before_build "$doc"; then
+  printf 'FAIL guards-inline-overhead-cwd: before-tree build lacks TREE_BEFORE cwd in inline overhead section or Reproducing bullet\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-inline-overhead-cwd: before-tree build uses TREE_BEFORE cwd in inline overhead section and Reproducing bullet\n'
+fi
+
 exit "$fail"

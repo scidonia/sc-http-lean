@@ -24,7 +24,11 @@ core routes parse request heads and frame request bodies through the shared `Htt
 `Http.Wire` code; `serveH2` serves h2c HTTP/2 over the pure `Http.H2.Server` connection core,
 `serveH2Inline` exposes the same h2c route as the h2-shared serving shape with fixed inline
 dispatch, and `serveH2Shared` exposes the caller-owned h2c route on LeanIn's public
-`Runtime.servePinned` over the caller's `CarrierLoop` with the same fixed inline dispatch. The
+`Runtime.servePinned` over the caller's `CarrierLoop` with the same fixed inline dispatch. Under
+`.inline` dispatch (`serveH2` with `.inline`, `serveH2Inline`, and `serveH2Shared`), the
+connection machine reads the connection directly with `PinnedConn.recvWith?` under the route's
+clock and read controls with no reader child and no event-channel crossing, while the default
+`.mailbox` dispatch keeps its compiled reader child and event channel. The
 compatibility routes run a package-local compatibility driver over LeanIn's runtime and transport
 APIs with the request and response types `Std.Http` defines; that driver
 keeps the pinned v0.9.2 request parsing, body framing, trailer consumption, and raw response-head
@@ -384,7 +388,13 @@ client connection preface and initial SETTINGS with the server's own SETTINGS an
 acknowledgement of the client's SETTINGS, reads frames in wire order through the pure
 `Http.H2.Server` core, and writes every frame the core emits. The connection reader reads through
 `PinnedConn.recvWith?` under `H2Options.readControls`; the default empty controls preserve the
-route's live clock, no per-call deadline and no stop arm. Request streams are framed on distinct
+route's live clock, no per-call deadline and no stop arm. Under the default `.mailbox` dispatch a
+compiled reader child spawned on the owner lane awaits `PinnedConn.recvWith?` and forwards octets
+through the connection's event channel; under `.inline` the connection machine reads directly
+with `PinnedConn.recvWith?` and spawns no reader child and crosses no event channel for
+connection reads. Owner-lane synchronous head, body, trailers, publish and inline-work
+bookkeeping actions run in step in the compiled machine with no stop registration, machine
+crossing or carrier wake. Request streams are framed on distinct
 stream identifiers under receive-side flow control: credit is withheld until the handler consumes
 the body bytes. `H2Options.dispatch` selects how
 each stream's handler work runs. Under the default `.mailbox`, each stream's handler work goes
@@ -396,7 +406,11 @@ per-stream worker computation is spawned, and no `H2WorkItem` is offered through
 owner buffers the request body on its lane (reporting each buffered piece as consumed) and, once
 the request side is complete — immediately for a bodyless request — runs the handler computation
 on the connection's owner lane, so a later inline stream's handler starts only after the previous
-one returns. A peer `RST_STREAM` drains and closes that stream's mailbox, or retires its inline
+one returns. The inline request body cursor is lazy: a bodyless `initialEndStream` cursor holds no
+progress ref and reports `.end` directly, while a request with a body owns one cursor-owned
+progress ref whose state is created on first pull; inline consumption advances by a head index
+without array copies, and buffer append/drop avoid copies when the buffer is empty or wholly
+consumed. A peer `RST_STREAM` drains and closes that stream's mailbox, or retires its inline
 stream with its reset flag set, so no queued work starts and a body cursor reports the reset
 instead of a queued piece. Request body pieces carry the core's cumulative stream offsets, and
 the body cursor asserts contiguity under both selections; under `.mailbox` handler computations
@@ -409,12 +423,31 @@ known-length response at most `h2InlineResponseBufferLimit` octets with no `Trai
 drains in one blocking-pool action while other responses keep per-pull streaming, and `true` is
 the caller's attestation that response body sources on the route are safe to pre-read;
 `inlineResponsePrefetch` is ignored under `.mailbox`, whose response delivery is unchanged. The
+retained response path still runs response body sources on the route's blocking pool (one
+blocking-pool action for an eligible opted-in `inlineResponsePrefetch := true` response, per-pull
+streaming otherwise), and the awaited handler computation, blocking-pool response action,
+`PinnedConn.sendAsync`/`sendAllAsync` writes and `PinnedConn.recvWith?` reads remain pinned route
+awaits with LeanIn `v0.26.1`'s foreign `commitStop` stop registration and carrier wake; no public
+owner-origin await or restart-free handler probe exists at that pin. Paired workstation
+measurement at LeanIn `v0.26.1` under `MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%`
+(`nproc=4`) recorded median `h2-shared-n` req/s changes of +40.36% (n=1), +81.52% (n=2),
++139.72% (n=4), and +89.92% (n=8), with n=8 still CPU-bound near the 4-core cap (4 connections
+on 4 carriers, server CPU near 3.9 cores); callgrind total Ir fell 24.16% (`h2-shared`) and
+24.30% (`h2-inline`), and inline stage `spawns` fell from 1 to 0. Values are recorded, never
+asserted; raw rows, construction, limits, and cadence are in `docs/PERFORMANCE.md` under
+**Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn
+v0.26.1)**. The focused structural contract `bench/contracts/h2-inline-overhead.sh` pins inline
+`spawns=0`/`channel=0` against the `.mailbox` `h2-serve` control with no timing or throughput
+assertion. The
 route also reads the diagnostic environment variable `H2_STAGE_INSTRUMENT` once when
 it starts: an absent value leaves the stage instrument dormant with no clock read or ring
 touch, while its value names a dump path optionally followed by `|N` to sample one request in
 `N` (default 64; an empty path uses `/tmp/h2-stage-instrument.dump`), keeps a bounded ring of
 1024 request records (oldest overwritten), and writes one single-line record per sampled
-request at route end; no request or option field is added to the public surface. On the five
+request at route end; the spawn and channel counters are structural crossing counts: every
+inline request sample reports `spawns=0` and `channel=0`, while a `.mailbox` request sample
+reports `spawns>=1` and its channel crossings; no request or option field is added to the public
+surface. On the five
 axes `serveH2` is carrier-group/pinned/streaming/h2 with `n` workers = `n` carriers = `n`
 acceptors, one per carrier/worker; `H2Handler` receives an `H2Request` whose `body` is a live
 `H2BodyReader` cursor. An optional trailing `onAccepted? : Option (Option Nat → IO Unit) := none`
@@ -474,9 +507,10 @@ loop, and
 channel, worker computation or channel work item is created, each stream's request body is
 buffered on the connection's owner lane, and the handler computation runs on that owner lane with
 the next inline stream's handler starting only after the previous one returns — handler execution
-is serialized per connection. The connection machine, reader, writer, body cursors, failure
-policy, blocking-pool response sources, stage instrument and group startup controls are `serveH2`'s
-unchanged. `serveH2Inline` maps `H2InlineOptions.inlineResponsePrefetch` into inline delivery:
+is serialized per connection. The connection machine, direct-read inline reader, writer, body
+cursors, failure policy, blocking-pool response sources, stage instrument and group startup
+controls are `serveH2`'s unchanged. `serveH2Inline` maps
+`H2InlineOptions.inlineResponsePrefetch` into inline delivery:
 with the default `false`, every inline response body source streams through the unchanged
 streaming machine (`HEADERS` before opening or pulling, terminal `.end`); with `true`, the shared
 inline response fast path applies to `serveH2Inline` for an eligible known-length body source at

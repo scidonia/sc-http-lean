@@ -7,10 +7,11 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the fourteen benchmark contract commands (including the h1
+# Outcome: each of the fifteen benchmark contract commands (including the h1
 # decomposition shape command, the WebSocket shape command, the focused
-# scaling shape command, the paired HTTP/2 serving shape command, and the
-# gated HTTP/2 callgrind shape command) appears
+# scaling shape command, the paired HTTP/2 serving shape command, the
+# gated HTTP/2 callgrind shape command, and the inline HTTP/2 connection
+# overhead shape command) appears
 # exactly once; the focused scaling shape command appears exactly once in the
 # document and in the advisory block; the paired HTTP/2 serving and gated
 # HTTP/2 callgrind shape commands appear exactly once in the document and in
@@ -219,7 +220,8 @@ for cmd in \
   bench/contracts/websocket-shape.sh \
   bench/contracts/shared-scaling-shape.sh \
   bench/contracts/paired-h2-serving-shape.sh \
-  bench/contracts/h2-callgrind-shape.sh; do
+  bench/contracts/h2-callgrind-shape.sh \
+  bench/contracts/h2-inline-overhead.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times, expected exactly 1\n' "$cmd" "$n" >&2
@@ -281,8 +283,20 @@ if [ "${h2_callgrind_doc_command_count:-0}" -ne 1 ]; then
   printf 'FAIL inventory: h2-callgrind-shape contract command appears %d times in the document, expected exactly 1\n' "${h2_callgrind_doc_command_count:-0}" >&2
   fail=1
 fi
+# shellcheck disable=SC2016
+h2_inline_overhead_block_command_count="$(printf '%s\n' "$block" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh' || true)"
+if [ "${h2_inline_overhead_block_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: h2-inline-overhead contract command appears %d times in the appended advisory block, expected exactly 1\n' "${h2_inline_overhead_block_command_count:-0}" >&2
+  fail=1
+fi
+# shellcheck disable=SC2016
+h2_inline_overhead_doc_command_count="$(grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh' "$doc" || true)"
+if [ "${h2_inline_overhead_doc_command_count:-0}" -ne 1 ]; then
+  printf 'FAIL inventory: h2-inline-overhead contract command appears %d times in the document, expected exactly 1\n' "${h2_inline_overhead_doc_command_count:-0}" >&2
+  fail=1
+fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all fourteen bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all fifteen bench contract commands listed exactly once\n'
 fi
 
 require_block_fact() {
@@ -951,6 +965,113 @@ require_prefetch_fact source-backpressure-streaming 'Source-side gated or backpr
 require_prefetch_fact no-window-bypass 'no send window is bypassed'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS prefetch: H2 inline response prefetch option, default streaming, bench and contract facts present\n'
+fi
+
+# --- Inline HTTP/2 connection overhead advisory bullet ---
+group_fail=0
+require_inline_overhead_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL inline-overhead-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_inline_overhead_block_fact bullet '- Inline HTTP/2 connection overhead shape: asserts the focused inline HTTP/2 structural contract'
+require_inline_overhead_block_fact root-invocation 'runs `bench-serving` from the repository root inside a dev-shell invocation with FIFO-held stdin and `H2_STAGE_INSTRUMENT=<dump>|1`'
+require_inline_overhead_block_fact h2load-sequence 'serves sequential `h2c` `h2load -n 10 -c 1` requests cleanly for every row'
+require_inline_overhead_block_fact h2-stage-records 'parses non-empty `h2-stage` request records'
+require_inline_overhead_block_fact inline-crossings '`inline-direct-read-crossings` rows (`--mode h2-shared` and `--mode h2-inline`) report `spawns=0` and `channel=0`'
+require_inline_overhead_block_fact mailbox-control '`mailbox-fallback-control` row (`--mode h2-serve`) reports `spawns>=1`'
+require_inline_overhead_block_fact structural-only 'asserting structural crossings only with no timing, throughput, or Ir assertion'
+h2io_inventory_block="$(awk '
+  /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
+  inblock && /^[[:space:]]*```[[:space:]]*$/ {
+    if (index(buf, "bench/contracts/h2-inline-overhead.sh") > 0) print buf
+    inblock=0; buf=""; next
+  }
+  inblock {buf=buf $0 "\n"}
+' "$doc")"
+if [ -z "$h2io_inventory_block" ]; then
+  printf 'FAIL inline-overhead-advisory: inline overhead bullet command block missing\n' >&2
+  fail=1
+  group_fail=1
+else
+  # shellcheck disable=SC2016
+  if ! printf '%s\n' "$h2io_inventory_block" | grep -qF -- 'nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh'; then
+    printf 'FAIL inline-overhead-advisory: missing command line in inline overhead bullet command block\n' >&2
+    fail=1
+    group_fail=1
+  fi
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inventory-inline-overhead-bullet: inline overhead shape bullet, structural facts, and command present\n'
+fi
+
+# --- Paired harness options and performance doc-shape advisory facts ---
+group_fail=0
+require_paired_harness_block_fact() {
+  if ! printf '%s' "$block_flat" | grep -qF -- "$2"; then
+    printf 'FAIL paired-harness-advisory: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_paired_harness_block_fact paired-mode 'paired mode (`--server-a PATH` and `--server-b PATH` together, requiring both and skipping the build)'
+require_paired_harness_block_fact paired-accepts 'accepts `--arms CSV`, `--git-head-a REV`, `--git-head-b REV`, `--leanin-a REV`, and `--leanin-b REV`'
+require_paired_harness_block_fact paired-fresh-rounds 'runs one fresh server process per (arm, side, round) with odd rounds side A then side B and even rounds side B then side A'
+require_paired_harness_block_fact paired-rows 'emits `scaling-pair` rows carrying `side=A|B` and `scaling-connection` rows carrying `side`'
+require_paired_harness_block_fact paired-raw-files 'names raw files `<arm>-<side>-r<round>.txt`'
+require_paired_harness_block_fact stage-options 'and the stage decomposition driver `bench/scripts/run-stage-decomposition.sh` accepts `--server-bin PATH`, `--no-build`, and `--git-head REV` with its defaults unchanged'
+require_paired_harness_block_fact doc-shape-inline-section 'and the recorded workstation development-loop HTTP/2 inline connection overhead measurement section before Reproducing with its host and `systemd-run` scope metadata'
+require_paired_harness_block_fact doc-shape-inline-facts 'callgrind/stage/ scaling construction and tables, ratio unit/construction cells, paired options, limits, cadence, and focused structural-contract facts'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inventory-paired-harness-facts: paired scaling/stage options and performance doc-shape bullet facts present\n'
+fi
+
+# --- Advisory bullet counts and performance doc-shape facts ---
+group_fail=0
+for bullet in \
+  '- Inline HTTP/2 connection overhead shape:' \
+  '- Performance doc shape:'; do
+  doc_bullet_count="$(grep -cF -- "$bullet" "$doc" || true)"
+  if [ "${doc_bullet_count:-0}" -ne 1 ]; then
+    printf 'FAIL doc-shape-advisory: advisory bullet %s appears %s times in document, expected exactly 1\n' "$bullet" "${doc_bullet_count:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+  block_bullet_count="$(printf '%s\n' "$block" | grep -cF -- "$bullet" || true)"
+  if [ "${block_bullet_count:-0}" -ne 1 ]; then
+    printf 'FAIL doc-shape-advisory: advisory bullet %s appears %s times in advisory block, expected exactly 1\n' "$bullet" "${block_bullet_count:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+if ! printf '%s' "$block_flat" | grep -qF -- 'and the recorded workstation development-loop HTTP/2 inline connection overhead measurement section before Reproducing with its host and `systemd-run` scope metadata'; then
+  printf 'FAIL doc-shape-advisory: performance doc shape bullet missing inline overhead measurement section fact\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inventory-doc-shape-facts: inline overhead and performance doc-shape bullets appear exactly once with the recorded section facts\n'
+fi
+
+# --- Inline HTTP/2 direct-read, stage-counter, and retained-limitation route facts ---
+group_fail=0
+require_inline_route_fact() {
+  if ! printf '%s' "$doc_flat" | grep -qF -- "$2"; then
+    printf 'FAIL inline-overhead-route: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_inline_route_fact direct-read-inline "Under \`.inline\` (\`serveH2\` with \`.inline\` dispatch, \`serveH2Inline\`, and \`serveH2Shared\`), owner-lane synchronous delivery and bookkeeping actions (\`dispatchHeadIO\`, \`dispatchBodyIO\`, \`dispatchTrailersIO\`, \`publishStreamIO\`, inline work consumption, and failure bookkeeping) run in step in the compiled connection machine with no stop registration, machine crossing or carrier wake, and the connection machine reads directly with \`PinnedConn.recvWith?\` under the route's clock and read controls with no reader child and no event-channel crossing while \`.mailbox\` keeps its compiled reader child and event channel."
+require_inline_route_fact lazy-cursor 'The inline request body cursor is lazy: a bodyless `initialEndStream` cursor holds no progress ref and reports `.end` directly'
+require_inline_route_fact lazy-copies 'inline consumption advances by a head index without array copies, and buffer append/drop avoid copies when the buffer is empty or wholly consumed'
+require_inline_route_fact stage-counters 'The diagnostic `H2_STAGE_INSTRUMENT` spawn and channel counters are structural crossing counts: inline request samples report `spawns=0` and `channel=0`, while `.mailbox` request samples report `spawns>=1` and their channel crossings.'
+require_inline_route_fact retained-limitations "The retained response path still runs response body sources on the route's blocking pool (one blocking-pool action for an eligible opted-in \`inlineResponsePrefetch := true\` response, per-pull streaming otherwise), and the awaited handler computation, blocking-pool response action, \`PinnedConn.sendAsync\`/\`sendAllAsync\` writes and \`PinnedConn.recvWith?\` reads remain pinned route awaits with LeanIn \`v0.26.1\`'s foreign \`commitStop\` stop registration and carrier wake; no public owner-origin await or restart-free handler probe exists at that pin."
+require_inline_route_fact direct-read-reader 'The connection machine, direct-read inline reader, writer, body cursors, failure policy, blocking-pool response sources, stage instrument and startup controls are `serveH2`'"'"'s unchanged.'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inline-overhead-route: direct-read inline path, lazy cursor/copy, stage-counter, and retained-limitation facts present\n'
 fi
 
 # --- Whole-document guards ---
