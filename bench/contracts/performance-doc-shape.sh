@@ -43,9 +43,9 @@
 # preserving the earlier H1 adoption and historical client facade sections,
 # the H1 verification fixture reproduction commands, and the added
 # whole-document guards. It also carries the focused carrier-group scaling
-# harness section with its construction, route mapping, metadata, dry-run, and
-# command facts, asserts that section records no reference-instance baseline
-# rows, and carries the section's no-baseline-row and whole-document guards.
+# harness section with its sixteen-arm construction, route/axis mapping,
+# metadata, dry-run, baseline-preservation, and command facts, the
+# single-queued route and contract facts, and the whole-document guards.
 # Run from the repository root.
 set -u
 
@@ -3115,7 +3115,7 @@ if guard_harness_owner_pinned <(printf '%s' "$harness_flat"); then
   fail=1
   group_fail=1
 fi
-require_harness_fact harness-twelve-arms 'The driver runs only these twelve fixed arms in this declared order'
+require_harness_fact harness-sixteen-arms 'The driver runs only these sixteen fixed arms in this declared order'
 require_harness_fact harness-pinned-buffered-route '`HttpServerLeanin.servePinnedBufferedGroup` is the carrier-group/pinned/buffered/h1 route'
 require_harness_fact harness-pinned-buffered-runtime '`Runtime.serveGroupCarriers` (`PinnedConn → Pinned Unit`)'
 require_harness_fact harness-pinned-buffered-pinned-placement 'with no queued placement, no shared inject, no cross-carrier migration and no route-owned blocking pool'
@@ -3131,14 +3131,30 @@ require_harness_fact harness-pinned-buffered-postsettlement 'A synchronous or sc
 require_harness_fact harness-pinned-buffered-blocking-drain 'blocking response-body producer occupies its accepting carrier'
 require_harness_fact harness-pinned-buffered-readcontrols '`readControls` governs the head and buffered body reads'
 require_harness_fact harness-pinned-buffered-contract '`http-server-leanin-h1-pinned-buffered-group-contract` (178 PASS assertions across rows R1–R7, no measured values asserted)'
+require_harness_fact harness-single-queued-count 'For the `h1-single-queued-n` arms the count convention is 1 dedicated acceptor on the caller-owned loop plus `n` queued pool workers: the dedicated acceptor is not one of the `n` pool workers, and the route starts `n` pool carriers at worker indices `0..n-1` on the caller'"'"'s executor.'
+require_harness_fact harness-single-queued-route '`HttpServerLeanin.serveSingleQueuedBuffered` is the single/queued/buffered/h1 route: topology is `single` with one dedicated acceptor on the caller-owned loop, not one of the `n` queued pool workers; placement is `queued`; handler contract is `buffered` over the generic `SharedHandler Context` alias; protocol is `h1`; and the count is `n` queued pool workers.'
+require_harness_fact harness-single-queued-signature 'The caller supplies the `CarrierLoop`, an `Executor cap` with at least `n` workers, its own generic handler `Context`, `n`, the address, a `SharedHandler Context` handler, optional `RequestLimits`, `count?`, `announce` and `onAccepted?`, the required `onBodyFailure : IO.Error → IO Unit`, and calls the route on the loop'"'"'s owning thread inside `Runtime.withCarrierLoop`; it returns `IO (Carriers cap × Except IO.Error Unit)`.'
+require_harness_fact harness-single-queued-rationale 'The acceptor is dedicated rather than one of the `n` pool workers because the caller-owned loop owner must keep driving the loop; running handler callbacks on the acceptor thread or parking the loop in a handler would stall it.'
+require_harness_fact harness-single-queued-bind 'The route binds `address` on that loop through `Listener.bind`, announces once, runs one accept loop on a route-owned single-worker acceptor executor through `Runtime.runOn`, and starts `n` pool carriers at worker indices `0..n-1` on the caller'"'"'s executor through `Runtime.startCarriersFrom`.'
+require_harness_fact harness-single-queued-spawn 'Each accepted connection is queued on the pool executor'"'"'s shared inject with `Runtime.spawnShared executor` and `Conn.serveBody`, so `Conn.serveBody` publishes the pool executor'"'"'s shared route on the connection before the body'"'"'s first step and closes the connection on exit; the buffered request and response semantics are `serveShared`'"'"'s own `serveSharedConnectionMachine`/`handleConnectionBuffered` machine.'
+require_harness_fact harness-single-queued-refusals 'Refusals match `serveShared` (`431` head/trailer, `400` malformed/duplicate framing, `413` fixed body over cap, `501` unsupported final coding), with keep-alive reuse, at most one final response, and an informational `101` refused before any response byte as a contained connection error reported once to `onBodyFailure` with the exact user error `the response status 101 is informational; this route writes one final response` and zero response bytes, with no handover.'
+require_harness_fact harness-single-queued-containment 'A per-connection failure is contained: the connection closes, the exact `IO.Error` is reported once to the required `onBodyFailure`, and the route keeps serving with result `.ok ()`; a failure raised by `onBodyFailure` becomes the route'"'"'s exact error and stops accepting, and startup, accept or close failures surface in the route result.'
+require_harness_fact harness-single-queued-controls '`onAccepted? := some observe` calls public `Conn.acceptedLoopId?` once per accepted connection on its pool body worker (`none` makes no call and changes no serving semantics); `count?` bounds admits; `announce` reports the bound address and listener route once; `n = 0`, `n` greater than the executor'"'"'s worker count, an absent carrier loop, or a supplied loop owned by another thread are rejected with named `IO.userError`s before bind, announce or carrier start.'
+require_harness_fact harness-single-queued-lifecycle 'The route stops and joins its pool carriers, stops the acceptor executor, drains every admitted body, closes its listener once, and returns the stopped `Carriers cap` capability with the serving outcome.'
+require_harness_fact harness-single-queued-no-server-context 'No `ServerContext` or client pool is exposed: the handler uses the caller'"'"'s generic `Context` and may run on any pool worker, so a blocking handler occupies one pool worker rather than the acceptor (`n = 1` serializes handlers on the one pool worker; `n >= 2` lets another pool worker proceed).'
+require_harness_fact harness-single-queued-post-terminal 'Post-terminal raw throws are not separately claimed beyond the existing machine behavior.'
+require_harness_fact harness-single-queued-drives '`h1-single-queued-n` for every `n` including `1` drives this route; `n = 1` is one dedicated acceptor plus one pool worker, and `n >= 2` distributes accepted connection bodies across the pool workers.'
+require_harness_fact harness-single-queued-contract 'Its behavior is pinned by `http-server-leanin-h1-single-queued-contract` (215 PASS assertions across rows R1–R7, no measured values asserted).'
+require_harness_fact harness-single-queued-names '`h1-single-queued-n` and `serveSingleQueuedBuffered` name the single-topology queued-buffered arm and route directly'
 require_harness_fact harness-default-rounds '--rounds 5'
 require_harness_fact harness-default-warmup '--warmup-seconds 2'
 require_harness_fact harness-default-measure '--measure-seconds 10'
 require_harness_fact harness-default-clients '--clients 4'
 require_harness_fact harness-default-streams '--h2-streams 8'
 require_harness_fact harness-default-out '--out bench/results/shared-scaling'
-require_harness_fact harness-odd-even-order 'odd rounds (`1`, `3`, `5`) run the declared order and even rounds (`2`, `4`) run the exact reverse order, giving 60 measured runs'
-require_harness_fact harness-measured-runs '60 measured runs'
+require_harness_fact harness-sixteen-arms-round 'Each round runs all sixteen arms'
+require_harness_fact harness-odd-even-order 'odd rounds (`1`, `3`, `5`) run the declared order and even rounds (`2`, `4`) run the exact reverse order, giving 80 measured runs'
+require_harness_fact harness-measured-runs '80 measured runs'
 require_harness_fact harness-fresh-process 'one fresh `bench-serving` process with FIFO-held stdin'
 require_harness_fact harness-port '`PORT` line'
 require_harness_fact harness-warmup-window 'discard warmup of 2 seconds followed by a fixed 10-second measured window (`-D 10 --warm-up-time=2`, with no `-n` request-count flag)'
@@ -3153,6 +3169,7 @@ require_harness_fact harness-field-handler-contract '`handler_contract`'
 require_harness_fact harness-field-protocol '`protocol`'
 require_harness_fact harness-field-workers '`workers`'
 require_harness_fact harness-field-acceptors '`acceptors`'
+require_harness_fact harness-acceptors-single-queued '`workers = n` and `acceptors = n` on carrier-group arms or `acceptors = 1` on `h1-single-queued-n` arms'
 require_harness_fact harness-field-url-port '`url_port`'
 require_harness_fact harness-field-completed '`completed`'
 require_harness_fact harness-field-req-s '`req_s`'
@@ -3180,16 +3197,22 @@ require_harness_fact harness-command-override '--rounds 2 --warmup-seconds 2 --m
 require_harness_fact harness-command-shape 'nix develop "path:$PWD" -c bash bench/contracts/shared-scaling-shape.sh'
 require_harness_fact harness-command-serving-modes 'nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh'
 require_harness_fact harness-command-h2-shape 'nix develop "path:$PWD" -c bash bench/contracts/h2-serving-shape.sh'
-require_harness_line 'h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'
+require_harness_line 'h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'
 require_harness_line '| `h1-shared-n` (`n` in `{1,2,4,8}`) | `--mode h1-shared-group --workers n` | `HttpServerLeanin.serveSharedGroup` | `carrier-group` | `queued` | `buffered` | `h1` | `n` | `n` |'
 require_harness_line '| `h1-pinned-buffered-n` (`n` in `{1,2,4,8}`) | `--mode h1-pinned-buffered --workers n` | `HttpServerLeanin.servePinnedBufferedGroup` | `carrier-group` | `pinned` | `buffered` | `h1` | `n` | `n` |'
+require_harness_line '| `h1-single-queued-n` (`n` in `{1,2,4,8}`) | `--mode h1-single-queued --workers n` | `HttpServerLeanin.serveSingleQueuedBuffered` | `single` | `queued` | `buffered` | `h1` | `n` | `1` |'
 require_harness_line '| `h2-shared-n` (`n` in `{1,2,4,8}`) | `--mode h2-shared --workers n` | `HttpServerLeanin.serveH2Inline` | `carrier-group` | `pinned` | `streaming` | `h2` | `n` | `n` |'
 require_harness_line '### Reference-instance baseline rows'
 require_harness_fact harness-baseline-run '2026-12-19T13:53:03Z'
 require_harness_fact harness-baseline-head 'git head `e52bdc8`'
 require_harness_fact harness-baseline-topology '8 online CPUs (`nproc=8`, `nproc --all=8`, `Cpus_allowed_list` 0-7), 4 cores x 2 SMT threads per core'
 require_harness_fact harness-baseline-scope '`CPUQuota=750%` and `MemoryMax=14G`'
-require_harness_fact harness-baseline-historical-preservation 'These baseline rows cover the historical eight-arm run; no baseline is claimed here for the added `h1-pinned-buffered-n` arms.'
+require_harness_fact harness-baseline-historical-preservation 'These baseline rows cover the historical eight-arm run; no baseline is claimed here for the added `h1-pinned-buffered-n` and `h1-single-queued-n` arms.'
+require_harness_fact harness-dryrun-shape 'A 2-round short-window run executes all sixteen arms twice, producing 32 scaling rows, 32 duration-mode `h2load` invocations, and 32 raw per-(arm, round) files plus `metadata.txt`.'
+require_harness_fact harness-shape-sixteen '`shared-scaling-shape.sh` checks the fixed sixteen arms, their route/axis/count mapping, the alternating order and per-arm/round h2load duration/warmup argv, metadata and connection-row shape, raw files, and a bounded short-window dry-run.'
+require_harness_fact harness-serving-modes-single-queued '`serving-modes.sh` now includes the `h1-shared-group`, `h1-shared-group --workers 4`, `h1-pinned-buffered`, `h1-pinned-buffered --workers 4`, `h1-single-queued` and `h1-single-queued --workers 4` rows with their `serve-connection` rows'
+require_harness_fact harness-h2-shape-twelve-tokens '`h2-serving-shape.sh` includes the `h1-pinned-buffered`, `h1-shared-group` and `h1-single-queued` usage tokens among the twelve supported mode tokens.'
+require_harness_fact harness-historical-matrix-unchanged 'The historical 20-arm matrix, its driver, contract, and recorded rows remain unchanged.'
 require_harness_fact harness-baseline-h1-shared-1 '| `h1-shared-1` | 80177.50 (77567.40-81696.10) | 49 us | 61 us | 9.15 s | 5.65 s | 1.00x |'
 require_harness_fact harness-baseline-h1-shared-2 '| `h1-shared-2` | 114973.10 (78692.80-127969.80) | 36 us | 50 us | 18.54 s | 6.96 s | 1.43x |'
 require_harness_fact harness-baseline-h1-shared-4 '| `h1-shared-4` | 132041.30 (128913.20-134948.00) | 29 us | 44 us | 27.15 s | 7.92 s | 1.65x |'
@@ -3221,8 +3244,19 @@ if [ "${harness_repro_shape_count:-0}" -ne 1 ]; then
   fail=1
   group_fail=1
 fi
-if ! printf '%s\n' "$repro_section" | grep -qF -- '- Focused scaling harness (fixed carrier-group arms'; then
+if ! printf '%s\n' "$repro_section" | grep -qF -- '- Focused scaling harness (fixed arms `h1-shared-1`'; then
   printf 'FAIL reproducing-harness: focused scaling harness bullet missing from Reproducing\n' >&2
+  fail=1
+  group_fail=1
+fi
+harness_repro_flat="$(printf '%s\n' "$repro_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+if ! printf '%s' "$harness_repro_flat" | grep -qF -- '`h1-single-queued-n` drives `serveSingleQueuedBuffered` through `bench-serving --mode h1-single-queued --workers n` (one dedicated acceptor on the caller-owned loop + `n` queued pool workers)'; then
+  printf 'FAIL reproducing-harness: single-queued arm mapping missing from Reproducing bullet\n' >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$harness_repro_flat" | grep -qF -- 'the corrected reference-instance baseline rows cover the historical eight-arm run and no baseline is claimed for the added `h1-pinned-buffered-n` and `h1-single-queued-n` arms'; then
+  printf 'FAIL reproducing-harness: baseline-preservation wording missing from Reproducing bullet\n' >&2
   fail=1
   group_fail=1
 fi

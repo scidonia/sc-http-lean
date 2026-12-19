@@ -2036,6 +2036,490 @@ def serveSharedGroup {cap : Nat} {Context : Type}
           withObservation
   LeanIn.Runtime.serveGroupCarriersShared executor hooks p address count? forceHandoff announce body
 
+/-! ## The single-acceptor queued buffered route
+
+  `serveSingleQueuedBuffered` serves buffered HTTP/1 with one dedicated acceptor on the
+  caller-owned loop and `n` queued pool workers on the caller's executor. The acceptor is not one
+  of the `n` pool workers: the caller's loop owner drives the accept loop and must remain free to
+  service the loop while a pool worker runs a handler. Each accepted connection's body is queued
+  on the pool executor's shared inject through `Runtime.spawnShared` and `Conn.serveBody`, which
+  publishes the pool executor's shared route on the connection before the body's first step and
+  closes the connection on exit. The buffered request and response semantics are
+  `serveShared`'s own `serveSharedConnectionMachine`/`handleConnectionBuffered` machine. -/
+
+/-- The refusal for a route request with no queued pool worker. -/
+private def singleQueuedZeroWorkersMessage : String :=
+  "serveSingleQueuedBuffered: at least one queued pool worker is required; pass n >= 1"
+
+/-- The refusal for a route request whose queued pool exceeds the executor's workers. -/
+private def singleQueuedExceedWorkersMessage (n workers : Nat) : String :=
+  s!"serveSingleQueuedBuffered: {n} queued pool workers exceed the executor's {workers} workers; pass n at most the executor's worker count or use an executor with {n} workers"
+
+/-- The refusal for a route request from a thread that owns no carrier loop. -/
+private def singleQueuedNoCarrierLoopMessage : String :=
+  "serveSingleQueuedBuffered: the calling thread owns no carrier loop; call this route on the loop's owner thread inside Runtime.withCarrierLoop"
+
+/-- The refusal for a route request whose supplied loop belongs to another thread. -/
+private def singleQueuedLoopOwnerMessage (owner here : Nat) : String :=
+  s!"serveSingleQueuedBuffered: the supplied carrier loop belongs to carrier thread {owner}, not the calling thread {here}; call this route on the loop's owner thread"
+
+/-- The refusal for a route request whose supplied loop has no owner. -/
+private def singleQueuedLoopUnownedMessage : String :=
+  "serveSingleQueuedBuffered: the supplied carrier loop has no owning carrier thread; call this route on the loop's owner thread inside Runtime.withCarrierLoop"
+
+/-- Join ordered cleanup contexts with `"; "`. -/
+private def joinSingleQueuedCleanupContexts : List String → String
+  | [] => ""
+  | [entry] => entry
+  | entry :: rest => entry ++ "; " ++ joinSingleQueuedCleanupContexts rest
+
+/-- Aggregate ordered `(label, Option IO.Error)` cleanup entries: none when all are none, one
+present error returned unchanged, and multiple present errors combined in the given order as
+`label: error; label: error; ...`. -/
+private def combineSingleQueuedErrors (entries : List (String × Option IO.Error)) :
+    Option IO.Error :=
+  let labelled : List String := entries.filterMap fun (label, failure?) =>
+    match failure? with
+    | some failure => some s!"{label}: {failure}"
+    | none => none
+  match entries.filterMap fun (_, failure?) => failure? with
+  | [] => none
+  | [failure] => some failure
+  | _ => some (.userError (joinSingleQueuedCleanupContexts labelled))
+
+/-- The route's shared serving state: the bound listener, the acceptor executor's shared push used
+to wake its parked accept when a pool body fails, the first recorded terminal failure, and the
+first refused accept abort. -/
+private structure SingleQueuedServingState where
+  /-- The listener this route bound and accepts on. -/
+  listener : LeanIn.Runtime.Listener
+  /-- The acceptor executor's shared route, the wake for a parked accept. -/
+  acceptPush : LeanIn.Task.Item → BaseIO Unit
+  /-- The first accept, launch or body terminal failure, when one was recorded. -/
+  terminalError : Std.Mutex (Option IO.Error)
+  /-- The first refused accept abort, when one was observed. -/
+  abortError : Std.Mutex (Option IO.Error)
+
+/-- Create the serving state for one bound listener. -/
+private def SingleQueuedServingState.new (listener : LeanIn.Runtime.Listener)
+    (acceptPush : LeanIn.Task.Item → BaseIO Unit) : IO SingleQueuedServingState := do
+  let terminalError ← Std.Mutex.new (none : Option IO.Error)
+  let abortError ← Std.Mutex.new (none : Option IO.Error)
+  pure { listener := listener, acceptPush := acceptPush,
+         terminalError := terminalError, abortError := abortError }
+
+/-- Record the first terminal failure only; a later failure never replaces it. -/
+private def SingleQueuedServingState.recordTerminal (state : SingleQueuedServingState)
+    (error : IO.Error) : IO Unit :=
+  state.terminalError.atomically do
+    let current ← get
+    if current.isNone then
+      set (some error)
+
+/-- Read the first recorded terminal failure. -/
+private def SingleQueuedServingState.terminalError? (state : SingleQueuedServingState) :
+    IO (Option IO.Error) :=
+  state.terminalError.atomically do return (← get)
+
+/-- Record the first refused accept abort only. -/
+private def SingleQueuedServingState.recordAbort (state : SingleQueuedServingState)
+    (error : IO.Error) : IO Unit :=
+  state.abortError.atomically do
+    let current ← get
+    if current.isNone then
+      set (some error)
+
+/-- Read the first refused accept abort. -/
+private def SingleQueuedServingState.abortError? (state : SingleQueuedServingState) :
+    IO (Option IO.Error) :=
+  state.abortError.atomically do return (← get)
+
+/-- Stop accepting through the listener's abort side when it is still accepting. The abort is
+resolved through the acceptor executor's shared route, and a refusal is recorded rather than
+thrown so the failing body still settles its handle. -/
+private def SingleQueuedServingState.stopAccepting (state : SingleQueuedServingState) :
+    IO Unit := do
+  unless ← LeanIn.Runtime.Io.Listener.acceptWasStopped state.listener do
+    try
+      LeanIn.Runtime.Listener.abortAcceptForeign state.listener state.acceptPush
+    catch error =>
+      state.recordAbort error
+
+/-- Wrap one queued connection body so its terminal task error records the route's first terminal
+failure and stops a parked accept on an unbounded route before the handle settles. -/
+private def observeSingleQueuedBody (state : SingleQueuedServingState)
+    (body : LeanIn.Task.EAsync IO.Error Unit) :
+    LeanIn.Task.EAsync IO.Error Unit :=
+  ⟨fun k ctx => do
+    body.step (fun outcome ctx' => do
+      match outcome with
+      | .ok () => pure ()
+      | .error error => do
+          state.recordTerminal error
+          state.stopAccepting
+      k outcome ctx') ctx⟩
+
+/-- One queued connection body: the optional accepted-loop observation and then the existing
+compiled buffered connection machine, with the pool executor's shared push. -/
+private def serveSingleQueuedConnectionMachine {Context : Type}
+    (client : LeanIn.Runtime.Conn) (handlerContext : Context)
+    (handler : SharedHandler Context) (requestLimits : RequestLimits)
+    (onBodyFailure : IO.Error → IO Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit)) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let _observed : Unit ←
+    match onAccepted? with
+    | none => pure ()
+    | some observe => observeAcceptedConnection client observe
+  serveSharedConnectionMachine client Context handlerContext handler requestLimits onBodyFailure push
+
+/-- The queued body task's error channel: a raw throw before the compiled machine reaches its
+terminal becomes the task's `.error` value, a typed machine failure stays `.error`, and a raw
+throw after the terminal rethrows unchanged. -/
+private def serveSingleQueuedConnectionE {Context : Type}
+    (client : LeanIn.Runtime.Conn) (handlerContext : Context)
+    (handler : SharedHandler Context) (requestLimits : RequestLimits)
+    (onBodyFailure : IO.Error → IO Unit)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit)) :
+    LeanIn.Task.EAsync IO.Error Unit :=
+  ⟨fun k ctx => do
+    let delivered ← IO.mkRef (false : Bool)
+    let machine :=
+      serveSingleQueuedConnectionMachine client handlerContext handler requestLimits
+        onBodyFailure push onAccepted?
+    let finish (outcome : Except IO.Error Unit) (ctx' : LeanIn.Task.Ctx) : IO Unit := do
+      delivered.set true
+      k outcome ctx'
+    try
+      machine.step finish ctx
+    catch error =>
+      if ← delivered.get then
+        throw error
+      else do
+        delivered.set true
+        k (.error error) ctx⟩
+
+/-- Await every admitted queued body handle to its terminal and report the first body error in
+list order. Every handle is awaited even after a failure. -/
+private def drainSingleQueuedHandles
+    (handles : List (LeanIn.Task.Task (Except IO.Error Unit))) :
+    LeanIn.Task.EAsync IO.Error (Option IO.Error) :=
+  handles.foldlM (fun first handle => do
+    let outcome ← LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.await handle)
+    match outcome with
+    | .ok () => pure first
+    | .error bodyError => pure (if first.isNone then some bodyError else first))
+    (none : Option IO.Error)
+
+/-- Close the route's listener at most once. -/
+private def closeSingleQueuedListenerOnce (attempted : IO.Ref Bool)
+    (listener : LeanIn.Runtime.Listener) : IO Unit := do
+  let already ← attempted.modifyGet fun seen => (seen, true)
+  unless already do
+    LeanIn.Runtime.Listener.close listener
+
+/-- Apply the calling loop's queued submissions twice, preserving both pump failures in order. -/
+private def pumpSingleQueuedLoopTwice : IO (Option IO.Error) := do
+  let once : IO (Option IO.Error) := do
+    try
+      let _ ← LeanIn.Runtime.npUvRunNowait
+      pure none
+    catch error => pure (some error)
+  let first ← once
+  let second ← once
+  pure (combineSingleQueuedErrors [("loop pump 1", first), ("loop pump 2", second)])
+
+/-- Accept queued connections until the count is reached, the accept loop is deliberately stopped,
+or an accept or launch failure ends admission. Every admitted handle is kept for the drain. -/
+private partial def serveSingleQueuedAcceptLoop {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (hooks : LeanIn.Runtime.Hooks)
+    (state : SingleQueuedServingState)
+    (handlerContext : Context) (handler : SharedHandler Context)
+    (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit))
+    (count? : Option Nat) (served : Nat)
+    (handles : List (LeanIn.Task.Task (Except IO.Error Unit))) :
+    LeanIn.Task.EAsync IO.Error (List (LeanIn.Task.Task (Except IO.Error Unit))) := do
+  let reached : Bool :=
+    match count? with
+    | none => false
+    | some limit => served >= limit
+  if reached then
+    pure handles
+  else
+    let accepted : Except IO.Error LeanIn.Runtime.Conn ←
+      try
+        pure (.ok (← LeanIn.Runtime.Listener.accept state.listener hooks))
+      catch acceptError => pure (.error acceptError)
+    match accepted with
+    | .error acceptError =>
+        let stopped : Bool ←
+          monadLift (LeanIn.Runtime.Io.Listener.acceptWasStopped state.listener)
+        if stopped then
+          pure handles
+        else do
+          monadLift (state.recordTerminal acceptError)
+          pure handles
+    | .ok client =>
+        let body : LeanIn.Task.EAsync IO.Error Unit :=
+          LeanIn.Runtime.Conn.serveBody
+            (fun acceptedClient =>
+              serveSingleQueuedConnectionE acceptedClient handlerContext handler requestLimits
+                onBodyFailure push onAccepted?)
+            client
+        let observed := observeSingleQueuedBody state body
+        let spawned : Except IO.Error (LeanIn.Task.Task (Except IO.Error Unit)) ←
+          monadLift (show IO (Except IO.Error (LeanIn.Task.Task (Except IO.Error Unit))) from do
+            try
+              let handle ← LeanIn.Runtime.spawnShared executor observed
+              pure (.ok handle)
+            catch launchError => pure (.error launchError))
+        match spawned with
+        | .ok handle =>
+            serveSingleQueuedAcceptLoop executor push hooks state handlerContext handler
+              requestLimits onBodyFailure onAccepted? count? (served + 1) (handle :: handles)
+        | .error launchError =>
+            let closeFailure? : Option IO.Error ←
+              monadLift (show IO (Option IO.Error) from
+                try
+                  LeanIn.Runtime.Io.close client
+                  pure none
+                catch closeError => pure (some closeError))
+            let recorded : IO.Error :=
+              match closeFailure? with
+              | none => launchError
+              | some closeError =>
+                  .userError s!"{launchError}; closing the accepted connection also failed: {closeError}"
+            monadLift (state.recordTerminal recorded)
+            pure handles
+
+/-- The route's serving program on the acceptor executor: accept, close the listener once,
+drain every admitted body, and select the result with the recorded terminal first, a drained body
+error next, and a listener-close failure appended to a serving failure or reported alone. -/
+private def serveSingleQueuedProgram {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap)
+    (push : LeanIn.Task.Item → BaseIO Unit)
+    (hooks : LeanIn.Runtime.Hooks) (state : SingleQueuedServingState)
+    (closeAttempt : IO.Ref Bool) (handlerContext : Context)
+    (handler : SharedHandler Context) (requestLimits : RequestLimits)
+    (count? : Option Nat) (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit)) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let handles ← serveSingleQueuedAcceptLoop executor push hooks state handlerContext handler
+    requestLimits onBodyFailure onAccepted? count? 0 []
+  let closeFailure? : Option IO.Error ←
+    monadLift (show IO (Option IO.Error) from
+      try
+        closeSingleQueuedListenerOnce closeAttempt state.listener
+        pure none
+      catch closeError => pure (some closeError))
+  let bodyError? ← drainSingleQueuedHandles handles
+  let terminalError? ← monadLift state.terminalError?
+  let abortError? ← monadLift state.abortError?
+  let recordedError? : Option IO.Error :=
+    match terminalError?, abortError? with
+    | some terminalError, some abortError =>
+        some (.userError s!"{terminalError}; stopping the listener also failed: {abortError}")
+    | some terminalError, none => some terminalError
+    | none, some abortError => some abortError
+    | none, none => none
+  let servingError? : Option IO.Error :=
+    match recordedError?, bodyError? with
+    | some recordedError, _ => some recordedError
+    | none, some bodyError => some bodyError
+    | none, none => none
+  match servingError?, closeFailure? with
+  | some servingError, some closeError =>
+      throw (.userError s!"{servingError}; the listener close also failed: {closeError}")
+  | some servingError, none => throw servingError
+  | none, some closeError => throw closeError
+  | none, none => pure ()
+
+/-- Stop and join the route's started pool carriers, attempting the join even when the stop
+fails and reporting the first failure. -/
+private def stopAndJoinSingleQueuedCarriers {cap : Nat}
+    (carriers : LeanIn.Runtime.Carriers cap) : IO (Option IO.Error) := do
+  let stopFailure? : Option IO.Error ←
+    try
+      LeanIn.Runtime.Carriers.stop carriers
+      pure none
+    catch error => pure (some error)
+  let joinFailure? : Option IO.Error ←
+    try
+      LeanIn.Runtime.Carriers.join carriers
+      pure none
+    catch error => pure (some error)
+  match stopFailure?, joinFailure? with
+  | some stopError, some joinError =>
+      pure (some (.userError s!"{stopError}; joining the pool carriers also failed: {joinError}"))
+  | some stopError, none => pure (some stopError)
+  | none, some joinError => pure (some joinError)
+  | none, none => pure none
+
+/-- Stop the route's acceptor executor, reporting a failure as a value. -/
+private def stopSingleQueuedAcceptor (executor : LeanIn.Runtime.Executor 256) :
+    IO (Option IO.Error) := do
+  try
+    LeanIn.Sched.Executor.stop executor
+    pure none
+  catch error => pure (some error)
+
+/-- Serve buffered HTTP/1 through one dedicated acceptor on the caller-owned loop and `n` queued
+pool workers on the caller's executor. Topology is `single`, placement is `queued`, handler
+contract is `buffered` over `SharedHandler Context`, and protocol is `h1`.
+
+The caller creates and owns `loop` and `executor` with `Runtime.withCarrierLoop` and calls this
+route on the loop's owning thread. The route checks the calling thread's loop ownership and the
+supplied loop's owner before binding, rejects `n = 0` and `n > Executor.workerCount executor` as
+outer `IO.userError`s before binding or starting anything, binds `address` on `loop` with
+`Runtime.Listener.bind`, announces the bound address and listener route once, and starts `n`
+carriers on workers `0..n-1` of `executor`. The acceptor is a route-owned single-worker executor
+whose worker `0` drives the accept program on the caller thread through `Runtime.runOn`; it is not
+one of the `n` pool workers. Each accepted connection's body is queued on `executor` through
+`Runtime.spawnShared` and `Conn.serveBody`, which publishes `executor`'s shared route on the
+connection before the body's first step and closes the connection on exit, so the buffered
+machine and the handler run on the `n` pool workers while the caller thread keeps servicing the
+loop and accepts.
+
+Request parsing, refusals, keep-alive reuse and response policy are `serveShared`'s buffered
+semantics, with at most one final response per exchange and no handover. `RequestLimits` applies
+to each request, `count?` bounds admissions, and `announce` reports the bound address and route
+once before serving. When `onAccepted?` is `some observe`, each accepted connection calls public
+`Conn.acceptedLoopId?` once on its pool body worker before serving and passes the result;
+`none` performs no observation call.
+
+A connection-scoped failure is contained to that connection: the connection closes, the exact
+error is reported once to the required `onBodyFailure`, and the route keeps serving with result
+`.ok ()`. A failure raised by `onBodyFailure` itself becomes that connection body task's error
+and is reported as the route's inner error; a body terminal error also stops accepting on an
+unbounded route. A refused launch closes the accepted connection best-effort and records the
+failure. The result precedence is: the first recorded accept, launch or body terminal failure
+primary; otherwise a drained body error; a listener-close failure is appended to a serving
+failure or is the error when serving otherwise succeeded. All attempted rollback/teardown
+cleanup failures are preserved in order as context to a serving failure or as the inner error
+when serving otherwise succeeded: the startup rollback preserves listener close, loop pump, and
+acceptor stop; the driver failure preserves listener close, loop pump, carrier stop/join, and
+acceptor stop; and the final teardown preserves carrier stop/join then acceptor stop. A
+bind-failure acceptor stop failure is appended as context to the bind error. The route closes its listener
+once, drains every admitted body
+before returning, stops and joins its pool carriers, stops its acceptor executor, and returns
+the stopped `Carriers cap` capability with the serving outcome. No `ServerContext` or caller
+client pool is exposed: the handler is the caller's generic `Context` and may run on any of the
+`n` pool workers. -/
+def serveSingleQueuedBuffered {cap : Nat} {Context : Type}
+    (loop : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
+    (handlerContext : Context) (n : Nat)
+    (address : Std.Net.SocketAddress) (handler : SharedHandler Context)
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit) := none) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
+  if n == 0 then
+    throw (IO.userError singleQueuedZeroWorkersMessage)
+  let workers := LeanIn.Sched.Executor.workerCount executor
+  if n > workers then
+    throw (IO.userError (singleQueuedExceedWorkersMessage n workers))
+  unless ← LeanIn.Runtime.Io.ownsCarrierLoop do
+    throw (IO.userError singleQueuedNoCarrierLoopMessage)
+  let here := (← IO.getTID).toNat
+  match ← loop.ownerTid? with
+  | some owner =>
+      if owner != here then
+        throw (IO.userError (singleQueuedLoopOwnerMessage owner here))
+  | none =>
+      throw (IO.userError singleQueuedLoopUnownedMessage)
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let acceptorExecutor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let listener ←
+    try
+      LeanIn.Runtime.Listener.bind address
+    catch bindError => do
+      try
+        LeanIn.Sched.Executor.stop acceptorExecutor
+      catch stopError =>
+        throw (.userError
+          s!"{bindError}; stopping the acceptor executor also failed: {stopError}")
+      throw bindError
+  let closeAttempt ← IO.mkRef (false : Bool)
+  let startup : Except IO.Error (LeanIn.Runtime.Carriers cap) ←
+    try
+      let boundAddress ← LeanIn.Runtime.Listener.sockName listener
+      let route ← LeanIn.Runtime.Listener.routeOf listener
+      announce boundAddress route
+      let carriers ← LeanIn.Runtime.startCarriersFrom executor 0 n
+      pure (.ok carriers)
+    catch startupError => pure (.error startupError)
+  match startup with
+  | .error startupError =>
+      let closeFailure? : Option IO.Error ←
+        try
+          closeSingleQueuedListenerOnce closeAttempt listener
+          pure none
+        catch closeError => pure (some closeError)
+      let pumpFailure? ← pumpSingleQueuedLoopTwice
+      let stopFailure? : Option IO.Error ←
+        try
+          LeanIn.Sched.Executor.stop acceptorExecutor
+          pure none
+        catch stopError => pure (some stopError)
+      match combineSingleQueuedErrors
+          [("listener close", closeFailure?), ("loop pump", pumpFailure?),
+            ("acceptor stop", stopFailure?)] with
+      | none => throw startupError
+      | some cleanupError =>
+          throw (.userError
+            s!"{startupError}; the post-bind listener rollback also failed: {cleanupError}")
+  | .ok carriers =>
+      let acceptorPush := LeanIn.Runtime.sharedPush acceptorExecutor
+      let push := LeanIn.Runtime.sharedPush executor
+      let state ← SingleQueuedServingState.new listener acceptorPush
+      let program := serveSingleQueuedProgram executor push hooks state closeAttempt
+        handlerContext handler requestLimits count? onBodyFailure onAccepted?
+      let servingResult : Except IO.Error (Except IO.Error Unit) ←
+        try
+          let outcome ← LeanIn.Runtime.runOn loop acceptorExecutor program
+          pure (.ok outcome)
+        catch driverError => pure (.error driverError)
+      match servingResult with
+      | .error driverError =>
+          let closeFailure? : Option IO.Error ←
+            try
+              closeSingleQueuedListenerOnce closeAttempt listener
+              pure none
+            catch closeError => pure (some closeError)
+          let pumpFailure? ← pumpSingleQueuedLoopTwice
+          let carrierFailure? ← stopAndJoinSingleQueuedCarriers carriers
+          let acceptorFailure? ← stopSingleQueuedAcceptor acceptorExecutor
+          match combineSingleQueuedErrors
+              [("listener close", closeFailure?), ("loop pump", pumpFailure?),
+                ("carrier stop/join", carrierFailure?), ("acceptor stop", acceptorFailure?)] with
+          | none => throw driverError
+          | some cleanupError =>
+              throw (.userError s!"{driverError}; the route teardown also failed: {cleanupError}")
+      | .ok outcome =>
+          let carrierFailure? ← stopAndJoinSingleQueuedCarriers carriers
+          let acceptorFailure? ← stopSingleQueuedAcceptor acceptorExecutor
+          let teardownFailure? : Option IO.Error :=
+            combineSingleQueuedErrors
+              [("carrier stop/join", carrierFailure?), ("acceptor stop", acceptorFailure?)]
+          let finalOutcome : Except IO.Error Unit :=
+            match outcome, teardownFailure? with
+            | .error servingError, some teardownError =>
+                .error (.userError
+                  s!"{servingError}; the route teardown also failed: {teardownError}")
+            | .error servingError, none => .error servingError
+            | .ok (), some teardownError => .error teardownError
+            | .ok (), none => .ok ()
+          pure (carriers, finalOutcome)
+
 /-! ## The carrier-group pinned buffered route
 
   `servePinnedBufferedGroup` serves buffered HTTP/1 on LeanIn's pinned group-carrier route: each

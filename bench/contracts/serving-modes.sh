@@ -8,16 +8,18 @@
 # and h2load's report bound to the announced port. Nothing inside the routes,
 # the runtime, or the harness is reached.
 # Outcome: for each mode invocation (including the `h1-shared-group`,
-# `h1-shared-group --workers 4`, `h1-pinned-buffered`, and
-# `h1-pinned-buffered --workers 4` rows, plus the `h2-serve --workers 4`,
+# `h1-shared-group --workers 4`, `h1-pinned-buffered`,
+# `h1-pinned-buffered --workers 4`, `h1-single-queued`, and
+# `h1-single-queued --workers 4` rows, plus the `h2-serve --workers 4`,
 # `h2-inline --workers 4`, `h2-shared`, and `h2-shared --workers 4` rows)
 # the executable prints one `PORT <n>` line, serves a small h2load run against
 # exactly the announced port (10 succeeded, 0 failed, 10 2xx, zero 3xx/4xx/5xx),
 # and exits 0 within a bounded wait after its stdin closes. After the route
 # returns it prints one `serve-carrier` row per carrier, in worker order, with
 # the exact keys and cadence literal; the `h1-shared-group`,
-# `h1-shared-group --workers 4`, `h1-pinned-buffered`, and
-# `h1-pinned-buffered --workers 4` rows also print sorted `serve-connection`
+# `h1-shared-group --workers 4`, `h1-pinned-buffered`,
+# `h1-pinned-buffered --workers 4`, `h1-single-queued`, and
+# `h1-single-queued --workers 4` rows also print sorted `serve-connection`
 # rows and one `serve-connection-total` row for the row's mode after the PORT
 # and carrier rows, with per-loop connections summing to the total, and the
 # metered `h2-serve --metered`
@@ -216,6 +218,8 @@ for row in \
   "h1-shared-group --workers 4" \
   h1-pinned-buffered \
   "h1-pinned-buffered --workers 4" \
+  h1-single-queued \
+  "h1-single-queued --workers 4" \
   h1-dispatched-1 \
   h1-dispatched-n \
   h1-dispatched-mailbox \
@@ -231,7 +235,7 @@ for row in \
   expected_n=1
   metered_flag=false
   case "$row" in
-  h1-dispatched-n | "h1-shared-group --workers 4" | "h1-pinned-buffered --workers 4" | "h2-serve --workers 4" | "h2-inline --workers 4" | "h2-shared --workers 4") expected_n=4 ;;
+  h1-dispatched-n | "h1-shared-group --workers 4" | "h1-pinned-buffered --workers 4" | "h1-single-queued --workers 4" | "h2-serve --workers 4" | "h2-inline --workers 4" | "h2-shared --workers 4") expected_n=4 ;;
   esac
   case "$row" in
   *--metered*) metered_flag=true ;;
@@ -308,7 +312,7 @@ for row in \
       printf 'PASS %s: port %s, h2load 10/0 2xx, clean exit\n' "$row" "$port"
       check_serve_carriers "$row" "$out_file" "$mode" "$expected_n" "$metered_flag"
       case "$row" in
-      h1-shared-group* | h1-pinned-buffered*) check_serve_connections "$row" "$out_file" "$mode" ;;
+      h1-shared-group* | h1-pinned-buffered* | h1-single-queued*) check_serve_connections "$row" "$out_file" "$mode" ;;
       esac
       if [ "$metered_flag" = true ]; then
         if ! grep -Eq '^serve-metrics mode=h2-serve ready=[0-9]+ parked=[0-9]+ carrier_count=[0-9]+ metered=true cadence=after-route-return-before-executor-stop$' "$out_file"; then

@@ -3508,12 +3508,13 @@ workstation development-loop baselines as the canonical client facade figures.
 
 ## Focused carrier-group scaling harness
 
-The focused scaling harness measures long-duration serving for the carrier-group serving shapes
-over fixed arms. The historical 20-arm short-run serving matrix rows earlier in this document are
-preserved as history and are not re-run or replaced by this harness. A corrected reference-instance
-baseline is recorded below, together with the driver's fixed construction, metadata, route naming,
-and commands. Raw scaling output is never asserted as a live invariant; the shape contract checks
-the recorded baseline rows below and the driver/run structure.
+The focused scaling harness measures long-duration serving for the carrier-group and
+single-topology serving shapes over fixed arms. The historical 20-arm short-run serving matrix
+rows earlier in this document are preserved as history and are not re-run or replaced by this
+harness. A corrected reference-instance baseline is recorded below, together with the driver's
+fixed construction, metadata, route naming, and commands. Raw scaling output is never asserted as
+a live invariant; the shape contract checks the recorded baseline rows below and the
+driver/run structure.
 
 ### Axes and route mapping
 
@@ -3526,21 +3527,26 @@ handler-contract axis, `streaming` means the handler runs with a live body curso
 means the complete request body is read before handler dispatch.
 
 For carrier-group shapes the count convention is `n` workers = `n` carriers = `n` acceptors,
-with one acceptor on each carrier/worker sharing one group-bound listener and port. For single
-shapes the count convention is one acceptor and one worker, with the acceptor on worker 0 on the
-caller-owned loop. The driver's `scaling-meta` output records this convention in its
-`count_convention` line and records each arm's effective `workers` and `acceptors` fields.
+with one acceptor on each carrier/worker sharing one group-bound listener and port. For the
+historical single shapes `serveShared` and `serveH2Shared` the count convention is one acceptor
+and one worker, with the acceptor on worker 0 on the caller-owned loop. For the
+`h1-single-queued-n` arms the count convention is 1 dedicated acceptor on the caller-owned loop
+plus `n` queued pool workers: the dedicated acceptor is not one of the `n` pool workers, and the
+route starts `n` pool carriers at worker indices `0..n-1` on the caller's executor. The driver's
+`scaling-meta` output records this convention in its `count_convention` line and records each
+arm's effective `workers` and `acceptors` fields.
 
-The driver runs only these twelve fixed arms in this declared order:
+The driver runs only these sixteen fixed arms in this declared order:
 
 ```text
-h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8
+h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8
 ```
 
 | Arm | bench-serving mode | Route | Topology | Placement | Handler contract | Protocol | Workers | Acceptors |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | `h1-shared-n` (`n` in `{1,2,4,8}`) | `--mode h1-shared-group --workers n` | `HttpServerLeanin.serveSharedGroup` | `carrier-group` | `queued` | `buffered` | `h1` | `n` | `n` |
 | `h1-pinned-buffered-n` (`n` in `{1,2,4,8}`) | `--mode h1-pinned-buffered --workers n` | `HttpServerLeanin.servePinnedBufferedGroup` | `carrier-group` | `pinned` | `buffered` | `h1` | `n` | `n` |
+| `h1-single-queued-n` (`n` in `{1,2,4,8}`) | `--mode h1-single-queued --workers n` | `HttpServerLeanin.serveSingleQueuedBuffered` | `single` | `queued` | `buffered` | `h1` | `n` | `1` |
 | `h2-shared-n` (`n` in `{1,2,4,8}`) | `--mode h2-shared --workers n` | `HttpServerLeanin.serveH2Inline` | `carrier-group` | `pinned` | `streaming` | `h2` | `n` | `n` |
 
 `HttpServerLeanin.serveSharedGroup` is the carrier-group/queued/buffered/h1 route: `p` carriers
@@ -3584,6 +3590,50 @@ one-worker = one-carrier = one-acceptor instance. Its behavior is pinned by
 `http-server-leanin-h1-pinned-buffered-group-contract` (178 PASS assertions across rows R1–R7,
 no measured values asserted).
 
+`HttpServerLeanin.serveSingleQueuedBuffered` is the single/queued/buffered/h1 route: topology is
+`single` with one dedicated acceptor on the caller-owned loop, not one of the `n` queued pool
+workers; placement is `queued`; handler contract is `buffered` over the generic
+`SharedHandler Context` alias; protocol is `h1`; and the count is `n` queued pool workers. The
+caller supplies the `CarrierLoop`, an `Executor cap` with at least `n` workers, its own generic
+handler `Context`, `n`, the address, a `SharedHandler Context` handler, optional `RequestLimits`,
+`count?`, `announce` and `onAccepted?`, the required `onBodyFailure : IO.Error → IO Unit`, and
+calls the route on the loop's owning thread inside `Runtime.withCarrierLoop`; it returns
+`IO (Carriers cap × Except IO.Error Unit)`. The acceptor is dedicated rather than one of the `n`
+pool workers because the caller-owned loop owner must keep driving the loop; running handler
+callbacks on the acceptor thread or parking the loop in a handler would stall it. The route binds
+`address` on that loop through `Listener.bind`, announces once, runs one accept loop on a
+route-owned single-worker acceptor executor through `Runtime.runOn`, and starts `n` pool carriers
+at worker indices `0..n-1` on the caller's executor through `Runtime.startCarriersFrom`. Each
+accepted connection is queued on the pool executor's shared inject with
+`Runtime.spawnShared executor` and `Conn.serveBody`, so `Conn.serveBody` publishes the pool
+executor's shared route on the connection before the body's first step and closes the connection
+on exit; the buffered
+request and response semantics are `serveShared`'s own
+`serveSharedConnectionMachine`/`handleConnectionBuffered` machine. Refusals match `serveShared`
+(`431` head/trailer, `400` malformed/duplicate framing, `413` fixed body over cap, `501`
+unsupported final coding), with keep-alive reuse, at most one final response, and an informational
+`101` refused before any response byte as a contained connection error reported once to
+`onBodyFailure` with the exact user error `the response status 101 is informational; this route writes one final response` and zero response bytes, with no handover. A per-connection failure is
+contained: the connection closes, the exact `IO.Error` is reported once to the required
+`onBodyFailure`, and the route keeps serving with result `.ok ()`; a failure raised by
+`onBodyFailure` becomes the route's exact error and stops accepting, and startup, accept or close
+failures surface in the route result. `onAccepted? := some observe` calls public
+`Conn.acceptedLoopId?` once per accepted connection on its pool body worker (`none` makes no call
+and changes no serving semantics); `count?` bounds admits; `announce` reports the bound address
+and listener route once; `n = 0`, `n` greater than the executor's worker count, an absent carrier
+loop, or a supplied loop owned by another thread are rejected with named `IO.userError`s before
+bind, announce or carrier start. The route stops and joins its pool carriers, stops the acceptor
+executor, drains every admitted body, closes its listener once, and returns the stopped
+`Carriers cap` capability with the serving outcome. No `ServerContext` or client pool is exposed:
+the handler uses the caller's generic `Context` and may run on any pool worker, so a blocking
+handler occupies one pool worker rather than the acceptor (`n = 1` serializes handlers on the one
+pool worker; `n >= 2` lets another pool worker proceed). Post-terminal raw throws are not
+separately claimed beyond the existing machine behavior. `h1-single-queued-n` for every `n`
+including `1` drives this route; `n = 1` is one dedicated acceptor plus one pool worker, and
+`n >= 2` distributes accepted connection bodies across the pool workers. Its behavior is pinned
+by `http-server-leanin-h1-single-queued-contract` (215 PASS assertions across rows R1–R7, no
+measured values asserted).
+
 `HttpServerLeanin.serveShared` is the single/pinned/buffered/h1 route: one caller-owned loop with
 1 acceptor and 1 worker, the acceptor being worker 0 on that loop, and the compiled connection
 body scheduled on worker 0's pinned lane. The existing `bench-serving --mode h1-shared` mode
@@ -3595,16 +3645,17 @@ scaling arm of this driver.
 inline dispatch, and an `H2Handler` that consumes the live `H2BodyReader` cursor.
 `HttpServerLeanin.serveH2Shared` is the single/pinned/streaming/h2 caller-owned route on one
 `CarrierLoop` with 1 acceptor on the caller loop and worker 0; it is not a scaling arm.
-`servePinnedBufferedGroup` is the driver's carrier-group/pinned/buffered/h1 arm; the single shapes
+`servePinnedBufferedGroup` is the driver's carrier-group/pinned/buffered/h1 arm, and
+`serveSingleQueuedBuffered` is the driver's single/queued/buffered/h1 arm; the single shapes
 `serveShared` (single/pinned/buffered/h1) and `serveH2Shared` (single/pinned/streaming/h2) remain
 out of scope of this driver and are not scaling arms.
 
 ### Default construction
 
 The driver defaults to `--rounds 5`, `--warmup-seconds 2`, `--measure-seconds 10`, `--clients 4`,
-`--h2-streams 8`, and `--out bench/results/shared-scaling`. Each round runs all twelve arms: odd
+`--h2-streams 8`, and `--out bench/results/shared-scaling`. Each round runs all sixteen arms: odd
 rounds (`1`, `3`, `5`) run the declared order and even rounds (`2`, `4`) run the exact reverse
-order, giving 60 measured runs for the default five rounds. Each arm and round starts one fresh
+order, giving 80 measured runs for the default five rounds. Each arm and round starts one fresh
 `bench-serving` process with FIFO-held stdin and waits for its announced `PORT` line. One
 `h2load` duration-mode invocation per arm and round runs a same-process discard warmup of 2
 seconds followed by a fixed 10-second measured window (`-D 10 --warm-up-time=2`, with no `-n`
@@ -3626,16 +3677,19 @@ The corrected reference baseline is the focused run of `2026-12-19T13:53:03Z` at
 connections mean n=8 cannot occupy all 8 acceptors simultaneously (each round's
 `scaling-connection` rows carry the accepted-loop distribution). All 40 measured runs completed
 with zero failed, errored, or timed-out requests. These baseline rows cover the historical
-eight-arm run; no baseline is claimed here for the added `h1-pinned-buffered-n` arms.
+eight-arm run; no baseline is claimed here for the added `h1-pinned-buffered-n` and
+`h1-single-queued-n` arms.
 
-The focused arm names `h1-shared-n`, `h1-pinned-buffered-n` and `h2-shared-n`, route identifiers
-`serveSharedGroup`, `servePinnedBufferedGroup`, `serveShared` and `serveH2Shared`, handler type
-`SharedHandler`, and driver/mode/script names containing `shared` are the interface's names;
-`h1-pinned-buffered-n` and `servePinnedBufferedGroup` name the pinned-buffered arm and route
-directly, while the `shared` names are legacy identifiers retained for interface compatibility. The
-matrix axes (`topology`, `placement`, `handler contract`, `protocol`, count) name their actual
-shapes. In this section, `queued`/`pinned` describe placement and `buffered`/`streaming` describe
-the handler contract; `shared` is not a placement term.
+The focused arm names `h1-shared-n`, `h1-pinned-buffered-n`, `h1-single-queued-n` and
+`h2-shared-n`, route identifiers `serveSharedGroup`, `servePinnedBufferedGroup`,
+`serveSingleQueuedBuffered`, `serveShared` and `serveH2Shared`, handler type `SharedHandler`, and
+driver/mode/script names containing `shared` are the interface's names; `h1-pinned-buffered-n`
+and `servePinnedBufferedGroup` name the pinned-buffered arm and route directly,
+`h1-single-queued-n` and `serveSingleQueuedBuffered` name the single-topology queued-buffered arm
+and route directly, while the `shared` names are legacy identifiers retained for interface
+compatibility. The matrix axes (`topology`, `placement`, `handler contract`, `protocol`, count)
+name their actual shapes. In this section, `queued`/`pinned` describe placement and
+`buffered`/`streaming` describe the handler contract; `shared` is not a placement term.
 
 | Arm | Median req/s (min-max) | Median p50 | Median p99 | Median server CPU | Median client CPU | vs n=1 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -3678,7 +3732,8 @@ single caller-loop route.
 The driver prints keyed `scaling-meta`, `scaling`, and `scaling-connection` lines and writes raw
 per-arm/round h2load files (`<arm>-r<round>.txt`) plus `metadata.txt` under the output directory.
 Each `scaling` line records the round, arm, route, mode, axes (`topology`, `placement`,
-`handler_contract`, `protocol`), `workers = n` and `acceptors = n`, announced `url_port`, actual
+`handler_contract`, `protocol`), `workers = n` and `acceptors = n` on carrier-group arms or
+`acceptors = 1` on `h1-single-queued-n` arms, announced `url_port`, actual
 measured-phase completed requests (`completed`), `req_s`, `p50`, `p99`, zero
 `failed`/`errored`/`timeout`, `wall_s`, `h2load_finished_s`, `warmup_s`, `measure_s`, server CPU
 seconds (`server_cpu_s`, from the server process's `/proc/<pid>/stat` utime+stime delta), client
@@ -3704,7 +3759,9 @@ relations are checked.
 
 Short-window local dry-runs accept `--rounds`, `--warmup-seconds`, `--measure-seconds`,
 `--clients`, `--h2-streams`, and `--out` (positive integers for the numeric options; `--out`
-names a directory); `--help` prints the usage and exits 0 without starting a server. Run from the
+names a directory); `--help` prints the usage and exits 0 without starting a server. A 2-round
+short-window run executes all sixteen arms twice, producing 32 scaling rows, 32 duration-mode
+`h2load` invocations, and 32 raw per-(arm, round) files plus `metadata.txt`. Run from the
 repository root through the dev shell:
 
 ```bash
@@ -3722,12 +3779,13 @@ nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
 nix develop "path:$PWD" -c bash bench/contracts/h2-serving-shape.sh
 ```
 
-`shared-scaling-shape.sh` checks the fixed twelve arms, their route/axis/count mapping, the
+`shared-scaling-shape.sh` checks the fixed sixteen arms, their route/axis/count mapping, the
 alternating order and per-arm/round h2load duration/warmup argv, metadata and connection-row
 shape, raw files, and a bounded short-window dry-run. `serving-modes.sh` now includes the
-`h1-shared-group`, `h1-shared-group --workers 4`, `h1-pinned-buffered` and
-`h1-pinned-buffered --workers 4` rows with their `serve-connection` rows, and
-`h2-serving-shape.sh` includes the `h1-pinned-buffered` and `h1-shared-group` usage tokens. The
+`h1-shared-group`, `h1-shared-group --workers 4`, `h1-pinned-buffered`,
+`h1-pinned-buffered --workers 4`, `h1-single-queued` and `h1-single-queued --workers 4` rows with
+their `serve-connection` rows, and `h2-serving-shape.sh` includes the `h1-pinned-buffered`,
+`h1-shared-group` and `h1-single-queued` usage tokens among the twelve supported mode tokens. The
 historical 20-arm matrix, its driver, contract, and recorded rows remain unchanged.
 
 The driver remains a development-loop instrument on a shared host with no CPU pinning, loopback
@@ -4503,17 +4561,20 @@ flake.
   nix develop "path:$PWD" -c bash bench/scripts/run-websocket-bench.sh --rounds 3 --messages 500 --upgrades 100 --warmup 20 --connections 4 --in-flight 4 --workers 4 --out bench/results/websocket-concurrent
   ```
 
-- Focused scaling harness (fixed carrier-group arms `h1-shared-1`, `h1-shared-2`, `h1-shared-4`,
+- Focused scaling harness (fixed arms `h1-shared-1`, `h1-shared-2`, `h1-shared-4`,
   `h1-shared-8`, `h1-pinned-buffered-1`, `h1-pinned-buffered-2`, `h1-pinned-buffered-4`,
-  `h1-pinned-buffered-8`, `h2-shared-1`, `h2-shared-2`, `h2-shared-4`, and `h2-shared-8`; default
+  `h1-pinned-buffered-8`, `h1-single-queued-1`, `h1-single-queued-2`, `h1-single-queued-4`,
+  `h1-single-queued-8`, `h2-shared-1`, `h2-shared-2`, `h2-shared-4`, and `h2-shared-8`; default
   5 alternating rounds with 2 s discard warmup and 10 s measured window; `h1-shared-n` drives
   `serveSharedGroup` through `bench-serving --mode h1-shared-group`, `h1-pinned-buffered-n` drives
-  `servePinnedBufferedGroup` through `bench-serving --mode h1-pinned-buffered`, and `h2-shared-n`
-  drives `serveH2Inline` through `bench-serving --mode h2-shared`, while existing
-  `h1-shared`/`serveShared` is preserved for the historical 20-arm matrix and the single shapes
-  `serveShared` and `serveH2Shared` are not scaling arms; the corrected reference-instance
-  baseline rows cover the historical eight-arm run and no baseline is claimed for
-  `h1-pinned-buffered-n`):
+  `servePinnedBufferedGroup` through `bench-serving --mode h1-pinned-buffered`,
+  `h1-single-queued-n` drives `serveSingleQueuedBuffered` through
+  `bench-serving --mode h1-single-queued --workers n` (one dedicated acceptor on the caller-owned
+  loop + `n` queued pool workers), and `h2-shared-n` drives `serveH2Inline` through
+  `bench-serving --mode h2-shared`, while existing `h1-shared`/`serveShared` is preserved for the
+  historical 20-arm matrix and the single shapes `serveShared` and `serveH2Shared` are not scaling
+  arms; the corrected reference-instance baseline rows cover the historical eight-arm run and no
+  baseline is claimed for the added `h1-pinned-buffered-n` and `h1-single-queued-n` arms):
 
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh

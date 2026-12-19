@@ -11,7 +11,9 @@
   (`pinned` or `queued`), handler contract (`streaming` or `buffered`), protocol (`h1` or `h2`),
   and worker/accept count `n` (`carrier-group`: `n` workers = `n` carriers = `n` acceptors, one
   acceptor per carrier/worker sharing the group-bound listener/port; `single`: one acceptor and
-  one worker, with worker 0 named). `h1-serve` drives `HttpServerLeanin.serve` on one carrier
+  either one worker with worker 0 named or, for `serveSingleQueuedBuffered`, one dedicated
+  acceptor on the caller-owned loop plus `n` queued pool workers). `h1-serve` drives
+  `HttpServerLeanin.serve` on one carrier
   (carrier-group / pinned / streaming / h1), `h1-shared` drives `serveShared` on the caller-owned
   loop with a `ServerContext` (single / pinned / buffered / h1; one acceptor and one worker, the
   acceptor is worker 0), `h1-shared-group` drives `serveSharedGroup` on N carriers (`N = 1` by
@@ -20,6 +22,10 @@
   `h1-pinned-buffered` drives `servePinnedBufferedGroup` on N carriers (`N = 1` by default,
   `--workers` overrides it; carrier-group / pinned / buffered / h1, with each accepted connection
   body pinned to its accepting carrier's loop and `N` workers = `N` carriers = `N` acceptors),
+  `h1-single-queued` drives `serveSingleQueuedBuffered` on the caller-owned loop with one
+  dedicated acceptor and `N` queued pool workers on the caller's executor (`N = 1` by default,
+  `--workers` overrides it; single / queued / buffered / h1, with each accepted connection body
+  queued on the pool's shared work pool and the dedicated acceptor not one of the `N` workers),
   `h1-dispatched-1` and `h1-dispatched-n` drive `serveDispatched`'s inline selection on one and N
   carriers (carrier-group / pinned / streaming / h1; `N = 4` by default, `--workers` overrides it),
   `h1-dispatched-mailbox` drives `serveDispatched`'s mailbox selection on one carrier through a
@@ -40,20 +46,22 @@
   inline response prefetch fast path (`inlineResponsePrefetch := true`) and measure that opt-in
   path, while `h2-serve`'s mailbox dispatch stays on the unchanged streaming response machine and
   default routes remain streaming unless they opt in. `serveSharedGroup` is the carrier-group /
-  queued-placement / buffered / h1 route and `servePinnedBufferedGroup` is the carrier-group /
-  pinned-placement / buffered / h1 route.
-  `h1-shared-group`, `h1-pinned-buffered`, and `h2-shared` install the optional
-  accepted-connection observer and, after the route returns and carrier snapshots are printed and
-  before executor stop, emit sorted `serve-connection` rows plus a `serve-connection-total` row;
-  other modes emit none.
+  queued-placement / buffered / h1 route, `servePinnedBufferedGroup` is the carrier-group /
+  pinned-placement / buffered / h1 route, and `serveSingleQueuedBuffered` is the single /
+  queued-placement / buffered / h1 route with one dedicated acceptor on the caller-owned loop
+  plus `n` queued pool workers.
+  `h1-shared-group`, `h1-pinned-buffered`, `h1-single-queued`, and `h2-shared` install the
+  optional accepted-connection observer and, after the route returns and carrier snapshots are
+  printed and before executor stop, emit sorted `serve-connection` rows plus a
+  `serve-connection-total` row; other modes emit none.
 
 
   Termination: the process serves until its standard input reaches EOF. A monitor thread reading
   stdin calls `LeanIn.Runtime.Io.stop` on EOF, which aborts the route's parked accept; the route
-  then returns through its normal result path (the group result, then its `shutdownAndWait` pool
-  teardown) and the process exits 0. `--count <n>` maps to the routes' `count?` so a run can bound
-  accepts without a client and without the stdin monitor. SIGTERM and SIGINT keep their default
-  dispositions as the backstop.
+  then returns through its normal result path (its own carrier/pool teardown on return, then the
+  registered executor stop) and the process exits 0. `--count <n>` maps to the routes' `count?`
+  so a run can bound accepts without a client and without the stdin monitor. SIGTERM and SIGINT
+  keep their default dispositions as the backstop.
 -/
 import Http.H1
 import Http.Server
@@ -258,6 +266,7 @@ inductive Mode where
   | h1Shared
   | h1SharedGroup
   | h1PinnedBuffered
+  | h1SingleQueued
   | h1Dispatched1
   | h1DispatchedN
   | h1DispatchedMailbox
@@ -272,6 +281,7 @@ def Mode.name : Mode → String
   | .h1Shared => "h1-shared"
   | .h1SharedGroup => "h1-shared-group"
   | .h1PinnedBuffered => "h1-pinned-buffered"
+  | .h1SingleQueued => "h1-single-queued"
   | .h1Dispatched1 => "h1-dispatched-1"
   | .h1DispatchedN => "h1-dispatched-n"
   | .h1DispatchedMailbox => "h1-dispatched-mailbox"
@@ -285,6 +295,7 @@ def parseMode? : String → Option Mode
   | "h1-shared" => some .h1Shared
   | "h1-shared-group" => some .h1SharedGroup
   | "h1-pinned-buffered" => some .h1PinnedBuffered
+  | "h1-single-queued" => some .h1SingleQueued
   | "h1-dispatched-1" => some .h1Dispatched1
   | "h1-dispatched-n" => some .h1DispatchedN
   | "h1-dispatched-mailbox" => some .h1DispatchedMailbox
@@ -314,7 +325,7 @@ def Options.workersOrDefault (options : Options) (default : Nat) : Nat :=
   options.workers.getD default
 
 def usage : String :=
-  "usage: bench-serving --mode <h1-serve|h1-shared|h1-shared-group|h1-pinned-buffered|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline|h2-shared|ws-serve> [--workers N] [--count N] [--metered]"
+  "usage: bench-serving --mode <h1-serve|h1-shared|h1-shared-group|h1-pinned-buffered|h1-single-queued|h1-dispatched-1|h1-dispatched-n|h1-dispatched-mailbox|h2-serve|h2-inline|h2-shared|ws-serve> [--workers N] [--count N] [--metered]"
 
 private def parseNatural (flag value : String) : IO Nat := do
   match value.toNat? with
@@ -589,6 +600,31 @@ def runH1PinnedBuffered (p : Nat) (options : Options) (context : HandlerContext)
   shutdown.stopExecutorOnce
   pure outcome
 
+/-- The single-acceptor queued buffered `serveSingleQueuedBuffered` route on the caller-owned
+loop with `n` queued pool workers: one dedicated acceptor on the caller's loop accepts
+connections and queues each accepted connection body on the pool executor's shared work pool;
+the acceptor is not one of the `n` pool workers, and the route stops and joins its pool carriers
+before returning. -/
+def runH1SingleQueued (n : Nat) (options : Options) (context : HandlerContext)
+    (shutdown : Shutdown) (watchStdin : Bool) : IO (Except IO.Error Unit) := do
+  let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 n
+  shutdown.registerExecutor executor.stop false
+  let counts ← ConnectionCounts.new
+  let outcome ← LeanIn.Runtime.withCarrierLoop fun loop => do
+    let (_carriers, outcome) ←
+      HttpServerLeanin.serveSingleQueuedBuffered loop executor context n
+        (LeanIn.Runtime.loopback 0) sharedGroupHandler
+        (count? := options.count?)
+        (announce := announcePort shutdown watchStdin)
+        (onBodyFailure := fun error =>
+          IO.eprintln s!"bench-serving serveSingleQueuedBuffered body failure: {error}")
+        (onAccepted? := some counts.observe)
+    pure outcome
+  printCarrierSnapshots options.mode options.metered executor
+  printConnectionCounts options.mode counts
+  shutdown.stopExecutorOnce
+  pure outcome
+
 /-- The pinned `serveDispatched` route with the inline selection on `p` carriers. -/
 def runH1Dispatched (p : Nat) (options : Options) (context : HandlerContext) (shutdown : Shutdown)
     (watchStdin : Bool) : IO (Except IO.Error Unit) := do
@@ -737,6 +773,8 @@ def runMode (options : Options) : IO UInt32 := do
         runH1SharedGroup (options.workersOrDefault 1) options context shutdown watchStdin
     | .h1PinnedBuffered =>
         runH1PinnedBuffered (options.workersOrDefault 1) options context shutdown watchStdin
+    | .h1SingleQueued =>
+        runH1SingleQueued (options.workersOrDefault 1) options context shutdown watchStdin
     | .h1Dispatched1 => runH1Dispatched 1 options context shutdown watchStdin
     | .h1DispatchedN =>
         runH1Dispatched (options.workersOrDefault defaultDispatchedWorkers) options context
