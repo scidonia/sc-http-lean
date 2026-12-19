@@ -40,6 +40,8 @@
 # Declared arms: lean-client-n1 lean-client-n2 lean-client-n4 lean-client-n8 lean-standalone
 #                lean-originpool std-standalone
 # Declared workloads: bodyless small upload streaming duplex subscription handshake
+#   handshake is client-only: the peer is started with `--workload bodyless` while the client
+#   receives `--workload handshake --handshake <cold|reuse>`.
 #   std-standalone supports bodyless, small, upload and handshake (h1 only).
 #   duplex and subscription require h2; duplex is refused on lean-client-n4/n8 for the known
 #   HTTP/2 duplex receive-cancellation race (#211); stable duplex arms are lean-standalone,
@@ -915,11 +917,15 @@ resolve_instrument_child() {
 start_peer() {
   local proto="$1" wl="$2" mval="$3" out="$4" err="$5"
   local fifo="$work_dir/server.fifo" i="" p=""
+  # `handshake` is a client-only workload: the client sends bodyless GETs and opens a fresh
+  # connection per operation for cold, or reuses one for reuse. The peer serves bodyless.
+  local server_wl="$wl"
+  if [ "$server_wl" = "handshake" ]; then server_wl="bodyless"; fi
   rm -f "$fifo"
   mkfifo "$fifo" || fail "mkfifo failed for peer"
   local -a cmd=()
   if [ -n "$server_cpus" ]; then cmd+=(taskset -c "$server_cpus"); fi
-  cmd+=("$anchor_bin" --role server --proto "$proto" --workload "$wl")
+  cmd+=("$anchor_bin" --role server --proto "$proto" --workload "$server_wl")
   if [ "$proto" = "h2" ]; then cmd+=(--max-streams "$mval"); fi
   "${cmd[@]}" <"$fifo" >"$out" 2>"$err" &
   server_pid=$!

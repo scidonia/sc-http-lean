@@ -718,14 +718,15 @@ validate_raw_against_timing() {
 
 check_timing_raw_files() {
   # $1 label, $2 out_dir, $3 out_abs, $4 arm, $5 proto, $6 workload, $7 rounds, $8 metered yes/no
-  # $9 meta_file, ${10} stdout_file, ${11} kind
+  # $9 meta_file, ${10} stdout_file, ${11} kind, ${12} handshake
   local label="$1" out_dir="$2" out_abs="$3" arm="$4" proto="$5" workload="$6"
   local rounds="$7" metered="$8" meta="$9" stdout="${10}" kind="${11}"
+  local handshake="${12:-none}"
   local round base out_file row_file meter_file err_file peer_out peer_err
   local row_line meter_line raw_line meta_file port_line
   local ok=1
   for ((round = 1; round <= rounds; round++)); do
-    base="$out_dir/round${round}-${arm}-${proto}-${workload}-none"
+    base="$out_dir/round${round}-${arm}-${proto}-${workload}-${handshake}"
     out_file="$base.out"
     row_file="$base.row"
     meter_file="$base.meter"
@@ -885,6 +886,23 @@ check_timing_raw_files() {
         fi
       done
       ;;
+    handshake_h1)
+      if [ "${TKV[workload]}" != handshake ] || [ "${TKV[handshake]}" != "$handshake" ]; then
+        log_fail "$label round $round: handshake row workload/handshake=${TKV[workload]}/${TKV[handshake]} expected handshake/$handshake"
+        ok=0
+      fi
+      if [ "${TKV[h2_open_total_ns]}" -ne 0 ] || [ "${TKV[h2_pull_total_ns]}" -ne 0 ] ||
+        [ "${TKV[h2_open_p50_ns]}" -ne 0 ] || [ "${TKV[h2_pull_p50_ns]}" -ne 0 ]; then
+        log_fail "$label round $round: h1 handshake has nonzero h2 stage timers"
+        ok=0
+      fi
+      for key in source_open_calls source_next_calls source_open_ns source_next_ns; do
+        if [ "${TKV[$key]}" -ne 0 ]; then
+          log_fail "$label round $round: handshake has nonzero $key=${TKV[$key]}"
+          ok=0
+        fi
+      done
+      ;;
     esac
   done
   # metadata.txt meta block must equal the stdout meta block.
@@ -900,10 +918,10 @@ check_timing_raw_files() {
 verify_timing_run() {
   # $1 label, $2 rc, $3 stdout, $4 stderr, $5 out_dir, $6 expected_exec, $7 arm, $8 proto,
   # $9 workload, ${10} warmup_s option, ${11} measure_s option, ${12} rounds, ${13} metered yes/no,
-  # ${14} kind
+  # ${14} kind, ${15} handshake
   local label="$1" rc="$2" stdout="$3" stderr="$4" out_dir="$5" expected_exec="$6"
   local arm="$7" proto="$8" workload="$9" warmup_s="${10}" measure_s="${11}"
-  local rounds="${12}" metered="${13}" kind="${14}"
+  local rounds="${12}" metered="${13}" kind="${14}" handshake="${15:-none}"
   local ok=1 out_abs meta total_lines expected_lines i offset expected_prefix
   if [ "$rc" -ne 0 ]; then
     log_fail "$label: exited $rc, expected 0"
@@ -968,7 +986,7 @@ verify_timing_run() {
     require_meta_eq "$label" "$meta" arm "$arm" || ok=0
     require_meta_eq "$label" "$meta" protocol "$proto" || ok=0
     require_meta_eq "$label" "$meta" workload "$workload" || ok=0
-    require_meta_eq "$label" "$meta" handshake none || ok=0
+    require_meta_eq "$label" "$meta" handshake "$handshake" || ok=0
     local expected_maxconn=default
     if [ "$arm" = std-standalone ]; then expected_maxconn=1; fi
     require_meta_eq "$label" "$meta" max_connections "$expected_maxconn" || ok=0
@@ -984,7 +1002,7 @@ verify_timing_run() {
     require_meta_eq "$label" "$meta" client_cpus "$RUN_CLIENT_CPUS" || ok=0
     require_meta_eq "$label" "$meta" pinning "$RUN_PINNING" || ok=0
     check_timing_raw_files "$label" "$out_dir" "$out_abs" "$arm" "$proto" "$workload" \
-      "$rounds" "$metered" "$meta" "$stdout" "$kind" || ok=0
+      "$rounds" "$metered" "$meta" "$stdout" "$kind" "$handshake" || ok=0
   fi
   return $((1 - ok))
 }
@@ -1870,7 +1888,18 @@ run_cinv timing-native-std 480 "" "$run_tmp4" timing --native "${native_std_buil
 verify_timing_run "timing-native-std" "$LAST_RC" "$LAST_STDOUT" "$LAST_STDERR" "$out_dir" \
   native std-standalone h1 bodyless 0.1 0.4 1 no std_h1 || true
 check_cleanup "timing-native-std" "$run_tmp4" || true
-phase_clean "$phase4_before" "phase-4: bounded interpreted/native timing dry-runs"
+
+timing5_out="$tmp_dir/out-timing-handshake"
+run_tmp5="$(make_run_tmp timing-handshake)"
+out_dir="$timing5_out"
+rm -rf "$out_dir"
+run_cinv timing-handshake 300 "" "$run_tmp5" timing "${interpreted_build_flags[@]}" \
+  --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+  --arm lean-standalone --protocol h1 --workload handshake --handshake reuse "${PIN_OPTS[@]}"
+verify_timing_run "timing-handshake" "$LAST_RC" "$LAST_STDOUT" "$LAST_STDERR" "$out_dir" \
+  interpreted lean-standalone h1 handshake 0.1 0.2 1 no handshake_h1 reuse || true
+check_cleanup "timing-handshake" "$run_tmp5" || true
+phase_clean "$phase4_before" "phase-4: bounded interpreted/native timing and handshake dry-runs"
 
 # ---------------------------------------------------------------------------
 # Phase 5: bounded gated profile flows with synthetic delegating wrappers.
