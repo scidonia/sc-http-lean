@@ -13,53 +13,73 @@
 
   Given: each exchange starts its own `serveH2Inline`, `serveH2` (`.inline` or default `.mailbox`),
   or `serveH2Shared` route on a fresh executor/connection with one request on stream 1 (or the
-  stated streams) and a check-owned scripted body source. The route's documented public inline
-  response buffer bound is 4096 octets; the check writes its own 200, 4096, 4097, and 5000 octet
-  literals directly.
+  stated streams) and a check-owned scripted body source. Inline response routes stream every
+  body source by default (`inlineResponsePrefetch := false`): `HEADERS` is written before the
+  source is opened or pulled, and the source is pulled to its terminal `.end`.
+  `inlineResponsePrefetch := true` opts the route into the bounded buffered inline response fast
+  path and is the caller's attestation that body sources on that route do not gate `openReader`
+  or the first `next`; `.mailbox` dispatch ignores the option and always keeps its streaming
+  machine. The route's documented public inline response buffer bound is 4096 octets; the check
+  writes its own 64, 100, 200, 4096, 4097, and 5000 octet literals directly.
 
   When: the check-owned loopback peer performs the standard h2c SETTINGS exchange, sends the
   request frames, reads response frames and parses the response head, ordered regular fields, and
-  body bytes, and records the source's exact open/pull log; gated rows hold a check-owned source
-  gate until the frame(s) that must precede the gate release have been observed.
+  body bytes, and records the source's exact open/pull log. Default-false and ineligible-fallback
+  gated rows hold a check-owned source gate until the frame(s) that must precede the gate release
+  have been observed and then release it; the opted-in gated known-small sub-row instead waits on
+  a check-owned source-entry signal, checks the gate is still held, releases the gate, and reads
+  the response to completion.
 
   Then:
-    H2FP1 `fast-wire-parity` (serveH2Inline) — an exact declared length of 200 (one or several
-      pieces), 4096 (at the bound), zero (0), an early end, and an overrun serve the same parsed
-      status, ordered regular fields, body bytes, and exact response frame sequence as their
-      unknown-length controls; an eligible positive exact-length source opens once and pulls only
-      its declared pieces with no terminal `.end` pull, while the zero-length, early-end, and
-      overrun controls pull `.end` by design.
-    H2FP2 `inline-entry-points` — `serveH2Inline`, `serveH2` (`.inline`), and `serveH2Shared`
-      share the exact-length source boundary and identical wire output, while the default
-      `serveH2` (`.mailbox`) route keeps the streaming machine and drains to `.end`.
-    H2FP3 `fallback-controls` — a declared 4097-octet source streams generically through `.end`;
-      an unknown-length source gated at `openReader` delivers HEADERS before the source is opened;
-      a `Trailer` header field (including case-varied spellings) keeps the streaming machine with
-      the header preserved on the wire and a terminal `.end` pull; an eligible 200-octet control
-      in the same row opens once and stops without `.end`.
-    H2FP4 `flow-control` — under a zero initial stream send window an eligible response writes
-      HEADERS only, a bodyless sibling completes, and a `WINDOW_UPDATE` releases the exact body
-      bytes with frame parity; a normal-window control carries the eligible source boundary.
-    H2FP5 `typed-failures` — a pre-response handler failure and invalid/informational status
-      policy failures stay stream-local `RST_STREAM(INTERNAL_ERROR)` with typed stream callback
-      details and a served follow-up; an eligible source whose `openReader` throws or whose first
-      `next` returns `.error`/throws writes HEADERS (no `END_STREAM`) then one GOAWAY with the
-      mapped code and active-stream plus connection callback rows; pull-then-error lookahead
-      withholds the held last piece with generic parity; an overrun fallback serves all bytes;
-      a paired fast success control carries the eligible source boundary.
-    H2FP6 `reset-stop` — a peer reset of an incomplete request stream retires it without handler
-      invocation or late response frames while a sibling completes on the same connection; a
-      pre-fired read-control stop prevents handler invocation and reports the typed read-stopped
-      connection failure with no response bytes and no partial frame bytes.
-    H2FP7 `bounded-buffering` — a small declared length whose actual single piece crosses the
-      bound falls back and streams HEADERS before the gate release with all bytes delivered; a
-      large gated source writes HEADERS and early DATA before a later blocked pull; a paired
-      eligible fast control carries the source boundary.
+    H2FP1 `fast-wire-parity` (serveH2Inline, route opted in) — an exact declared length of 200
+      (one or several pieces), 4096 (at the bound), zero (0), an early end, and an overrun serve
+      the same parsed status, ordered regular fields, body bytes, and exact response frame
+      sequence as their unknown-length controls; an eligible positive exact-length source opens
+      once and pulls only its declared pieces with no terminal `.end` pull, while the zero-length,
+      early-end, and overrun controls pull `.end` by design.
+    H2FP2 `inline-entry-points` — with `inlineResponsePrefetch := true`, `serveH2Inline`,
+      `serveH2` (`.inline`), and `serveH2Shared` share the exact-length source boundary and
+      identical wire output, while the `serveH2` (`.mailbox`) control with the option set `true`
+      keeps the streaming machine and drains to `.end`.
+    H2FP3 `fallback-controls` — under route opt-in, a declared 4097-octet source streams
+      generically through `.end`; an unknown-length source gated at `openReader` delivers HEADERS
+      before the source is opened; a `Trailer` header field (including case-varied spellings) keeps
+      the streaming machine with the header preserved on the wire and a terminal `.end` pull; an
+      eligible 200-octet control in the same row opens once and stops without `.end`. Default
+      `inlineResponsePrefetch := false` streams known-small exact-length 200- and 64-octet sources
+      with terminal `.end`, and known-small sources gated at `openReader` or at first pull deliver
+      HEADERS while the gate is held and then complete with terminal `.end`, each with an
+      opted-in fast control showing no-end wire parity; an opted-in gated known-small source
+      completes deterministically after the source-entry signal and gate release.
+    H2FP4 `flow-control` — under route opt-in, with a zero initial stream send window an eligible
+      response writes HEADERS only, a bodyless sibling completes, and a `WINDOW_UPDATE` releases
+      the exact body bytes with frame parity; a normal-window control carries the eligible source
+      boundary.
+    H2FP5 `typed-failures` — under route opt-in, a pre-response handler failure and
+      invalid/informational status policy failures stay stream-local
+      `RST_STREAM(INTERNAL_ERROR)` with typed stream callback details and a served follow-up; an
+      eligible source whose `openReader` throws or whose first `next` returns `.error`/throws
+      writes HEADERS (no `END_STREAM`) then one GOAWAY with the mapped code and active-stream plus
+      connection callback rows; pull-then-error lookahead withholds the held last piece with
+      generic parity; an overrun fallback serves all bytes; a paired fast success control carries
+      the eligible source boundary.
+    H2FP6 `reset-stop` — under route opt-in, a peer reset of an incomplete request stream retires
+      it without handler invocation or late response frames while a sibling completes on the same
+      connection; a pre-fired read-control stop prevents handler invocation and reports the typed
+      read-stopped connection failure with no response bytes and no partial frame bytes.
+    H2FP7 `bounded-buffering` — under route opt-in, a small declared length whose actual single
+      piece crosses the bound falls back and streams HEADERS before the gate release with all
+      bytes delivered; a large gated source writes HEADERS and early DATA before a later blocked
+      pull; a paired eligible fast control carries the source boundary.
 
-  Why: the inline HTTP/2 response routes buffer a bounded small exact-length response body in one
-  blocking-pool drain and stop pulling at the declared octet count, while every other shape keeps
-  the streaming machine. The check pins that observable source boundary together with wire, flow
-  control, failure, reset/stop, and fallback parity at the public route boundary.
+  Why: with the default `inlineResponsePrefetch := false`, every inline response body source keeps
+  the streaming machine (HEADERS before the source is opened or pulled, and a terminal `.end`
+  pull), and mailbox dispatch is unaffected by the option. Setting
+  `inlineResponsePrefetch := true` enables the bounded fast path, which buffers a small
+  exact-length response body in one blocking-pool drain and stops pulling at the declared octet
+  count, while every other shape and every opted-in route keeps streaming fallback. The check
+  pins that observable source boundary together with wire, flow control, failure, reset/stop,
+  default-streaming, and fallback parity at the public route boundary.
 
   Run from the repository root:
     nix develop "path:$PWD" -c bash -c 'cd packages/http-server-leanin && lake build http-server-leanin-h2-inline-fastpath-contract && timeout --kill-after=1s 40s lake exe http-server-leanin-h2-inline-fastpath-contract'
@@ -162,6 +182,24 @@ def SourceGate.wait (gate : SourceGate) : IO Unit := do
 def SourceGate.waitEntered (gate : SourceGate) : IO Unit :=
   gate.entered.atomicallyOnce gate.enteredCv (pred := do pure (← get)) (k := pure ())
 
+/-- Check-owned source-entry signal: the scripted source signals immediately before blocking on a
+gate, and a client that must let a gated source complete without waiting on a wire frame waits
+on this signal. -/
+structure SourceEntry where
+  state : Std.Mutex Bool
+  cv : Std.Condvar
+
+def SourceEntry.new : IO SourceEntry := do
+  pure { state := ← Std.Mutex.new false, cv := ← Std.Condvar.new }
+
+def SourceEntry.signal (entry : SourceEntry) : IO Unit := do
+  entry.state.atomically do
+    set true
+    entry.cv.notifyAll
+
+def SourceEntry.wait (entry : SourceEntry) : IO Unit := do
+  entry.state.atomicallyOnce entry.cv (pred := do pure (← get)) (k := pure ())
+
 /-- The real-time ceiling after which the watchdog releases a source gate. It exists only so a
 route that parks inside a source pull fails its ordering assertion instead of leaving the check
 to be killed by the outer timeout; the only real-time use in this check is that bounded release,
@@ -191,7 +229,8 @@ inductive BodyStep where
   | throw (detail : String)
   | wait (gate : SourceGate)
 
-def scriptedCursor (steps : List BodyStep) (log : IO.Ref (Array String)) :
+def scriptedCursor (steps : List BodyStep) (log : IO.Ref (Array String))
+    (entry? : Option SourceEntry := none) :
     IO Http.BodyReader := do
   let remaining ← IO.mkRef steps
   let rec pull (current : List BodyStep) : IO (Http.BodyRead × List BodyStep) := do
@@ -215,6 +254,9 @@ def scriptedCursor (steps : List BodyStep) (log : IO.Ref (Array String)) :
             throw (IO.userError detail)
         | .wait gate => do
             log.modify fun entries => entries.push "gate"
+            match entry? with
+            | some entry => entry.signal
+            | none => pure ()
             gate.wait
             pull rest
   pure { next := do
@@ -224,16 +266,20 @@ def scriptedCursor (steps : List BodyStep) (log : IO.Ref (Array String)) :
     pure result }
 
 def scriptedSource (length : Option Nat) (script : List BodyStep)
-    (openGate? : Option SourceGate) (log : IO.Ref (Array String)) : Http.BodySource :=
+    (openGate? : Option SourceGate) (log : IO.Ref (Array String))
+    (entry? : Option SourceEntry := none) : Http.BodySource :=
   { length := length
     openReader := do
       log.modify fun entries => entries.push "open"
       match openGate? with
       | some gate => do
           log.modify fun entries => entries.push "gate"
+          match entry? with
+          | some entry => entry.signal
+          | none => pure ()
           gate.wait
       | none => pure ()
-      scriptedCursor script log }
+      scriptedCursor script log entry? }
 
 def openThrowingSource (length : Option Nat) (detail : String)
     (log : IO.Ref (Array String)) : Http.BodySource :=
@@ -618,7 +664,9 @@ def runParityPair (label : String) (requestPath : String)
     (fastLength : Option Nat) (script : List BodyStep)
     (expectedBody : ByteArray)
     (expectedFastLog expectedGenericLog : Array String)
-    (expectedFrames : Array Frame) (fastPositive : Bool) : IO Bool := do
+    (expectedFrames : Array Frame) (fastPositive : Bool)
+    (fastOptions : H2InlineOptions := { inlineResponsePrefetch := true })
+    (genericOptions : H2InlineOptions := { inlineResponsePrefetch := true }) : IO Bool := do
   let fastLog ← IO.mkRef (#[] : Array String)
   let genericLog ← IO.mkRef (#[] : Array String)
   let fastSource := scriptedSource fastLength script none fastLog
@@ -629,7 +677,7 @@ def runParityPair (label : String) (requestPath : String)
     { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
       path := requestPath }
   let fastRun ← withInlineRoute 1 (responseHandler fastResponse) (fun _ => pure ())
-    ({} : H2InlineOptions) (fun port => exchangeClient request fastLog port)
+    fastOptions (fun port => exchangeClient request fastLog port)
   match fastRun.clientResult with
   | .error error => do
       reportFailure s!"{label}: the inline route and client complete" (describeErrorText error)
@@ -641,12 +689,12 @@ def runParityPair (label : String) (requestPath : String)
       ok := (← checkAnnouncedLoopback
         s!"{label} fast: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
         fastRun.announced?) && ok
-      ok := (← checkInlineHandshake s!"{label} fast" ({} : H2InlineOptions)
+      ok := (← checkInlineHandshake s!"{label} fast" fastOptions
         fastObserved.firstFrame fastObserved.secondFrame) && ok
       ok := (← checkExchange s!"{label} fast" pairs expectedBody expectedFrames
         expectedFastLog fastPositive fastObserved) && ok
       let genericRun ← withInlineRoute 1 (responseHandler genericResponse) (fun _ => pure ())
-        ({} : H2InlineOptions) (fun port => exchangeClient request genericLog port)
+        genericOptions (fun port => exchangeClient request genericLog port)
       match genericRun.clientResult with
       | .error error => do
           reportFailure s!"{label}: the generic control route and client complete"
@@ -658,7 +706,7 @@ def runParityPair (label : String) (requestPath : String)
           ok := (← checkAnnouncedLoopback
             s!"{label} generic: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
             genericRun.announced?) && ok
-          ok := (← checkInlineHandshake s!"{label} generic" ({} : H2InlineOptions)
+          ok := (← checkInlineHandshake s!"{label} generic" genericOptions
             genericObserved.firstFrame genericObserved.secondFrame) && ok
           ok := (← checkExchange s!"{label} generic" pairs expectedBody expectedFrames
             expectedGenericLog false genericObserved) && ok
@@ -764,12 +812,13 @@ def runInlineEntryPoints : IO Bool := do
     let mut serveSharedArm? : Option Exchange := none
     let mut mailboxArm? : Option Exchange := none
 
-    -- serveH2Inline with default H2InlineOptions
+    -- serveH2Inline with H2InlineOptions { inlineResponsePrefetch := true }
     do
       let log ← IO.mkRef (#[] : Array String)
       let response ← buildResponse log
+      let options : H2InlineOptions := { inlineResponsePrefetch := true }
       let run ← withInlineRoute 1 (responseHandler response) (fun _ => pure ())
-        ({} : H2InlineOptions) (fun port => exchangeClient request log port)
+        options (fun port => exchangeClient request log port)
       match run.clientResult with
       | .error error => do
           reportFailure s!"{label} serveH2Inline: the route and client complete"
@@ -781,7 +830,7 @@ def runInlineEntryPoints : IO Bool := do
           ok := (← checkAnnouncedLoopback
             s!"{label} serveH2Inline: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
             run.announced?) && ok
-          ok := (← checkInlineHandshake s!"{label} serveH2Inline" ({} : H2InlineOptions)
+          ok := (← checkInlineHandshake s!"{label} serveH2Inline" options
             observed.firstFrame observed.secondFrame) && ok
           ok := (← checkEntryExchange s!"{label} serveH2Inline" expectedBodyLog true
             pairs body200 expectedFrames observed) && ok
@@ -791,7 +840,7 @@ def runInlineEntryPoints : IO Bool := do
     do
       let log ← IO.mkRef (#[] : Array String)
       let response ← buildResponse log
-      let options : H2Options := { dispatch := .inline }
+      let options : H2Options := { dispatch := .inline, inlineResponsePrefetch := true }
       match ← withH2Route 1 (responseHandler response) options
           (fun port => exchangeClient request log port) with
       | .error error => do
@@ -811,7 +860,8 @@ def runInlineEntryPoints : IO Bool := do
       let log ← IO.mkRef (#[] : Array String)
       let response ← buildResponse log
       let failures ← Std.Mutex.new (#[] : Array FailureObservation)
-      let run ← withSharedRoute 1 (responseHandler response) failures ({} : H2InlineOptions)
+      let options : H2InlineOptions := { inlineResponsePrefetch := true }
+      let run ← withSharedRoute 1 (responseHandler response) failures options
         (fun port => exchangeClient request log port)
       match run.clientResult with
       | .error error => do
@@ -824,17 +874,17 @@ def runInlineEntryPoints : IO Bool := do
           ok := (← checkAnnouncedLoopback
             s!"{label} serveH2Shared: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
             run.announced?) && ok
-          ok := (← checkInlineHandshake s!"{label} serveH2Shared" ({} : H2InlineOptions)
+          ok := (← checkInlineHandshake s!"{label} serveH2Shared" options
             observed.firstFrame observed.secondFrame) && ok
           ok := (← checkEntryExchange s!"{label} serveH2Shared" expectedBodyLog true
             pairs body200 expectedFrames observed) && ok
           serveSharedArm? := some observed
 
-    -- serveH2 default mailbox control
+    -- serveH2 mailbox control with inlineResponsePrefetch := true ignored
     do
       let log ← IO.mkRef (#[] : Array String)
       let response ← buildResponse log
-      let options : H2Options := {}
+      let options : H2Options := { dispatch := .mailbox, inlineResponsePrefetch := true }
       match ← withH2Route 1 (responseHandler response) options
           (fun port => exchangeClient request log port) with
       | .error error => do
@@ -889,6 +939,215 @@ def gatedHeadClient (request : RequestSpec) (gate : SourceGate)
   pure { firstFrame := firstFrame, secondFrame := secondFrame, headFrame := headFrame,
          gateHeld := gateHeld, response := response, frames := frames, sourceLog := sourceLog }
 
+structure EntryGatedObservations where
+  firstFrame : Frame
+  secondFrame : Frame
+  gateHeld : Bool
+  response : WireResponse
+  frames : Array Frame
+  sourceLog : Array String
+
+def entryGatedClient (request : RequestSpec) (gate : SourceGate)
+    (entry : SourceEntry) (log : IO.Ref (Array String)) (port : Nat) :
+    LeanIn.Task.EAsync IO.Error EntryGatedObservations := do
+  let peer ← PeerClient.connect port
+  let (firstFrame, secondFrame) ← performHandshake peer Http.H2.clientSettings
+  peer.sendFrames #[request.frame true]
+  eio (entry.wait)
+  let released ← eio (gate.isReleased)
+  let gateHeld := !released
+  eio (SourceGate.release gate)
+  let response ← readResponse peer request.streamId
+  let frames ← eio peer.log.get
+  let sourceLog ← eio log.get
+  try PeerClient.close peer catch _error => pure ()
+  pure { firstFrame := firstFrame, secondFrame := secondFrame, gateHeld := gateHeld,
+         response := response, frames := frames, sourceLog := sourceLog }
+
+def runDefaultStreamingPair (label : String) (requestPath : String)
+    (pairs : Array (String × String))
+    (length : Nat) (script : List BodyStep)
+    (expectedBody : ByteArray)
+    (expectedStreamingLog expectedOptInLog : Array String)
+    (expectedFrames : Array Frame) : IO Bool := do
+  let streamingLog ← IO.mkRef (#[] : Array String)
+  let optInLog ← IO.mkRef (#[] : Array String)
+  let streamingResponse ← responseWithHeaders 200 pairs
+    (some (scriptedSource (some length) script none streamingLog))
+  let optInResponse ← responseWithHeaders 200 pairs
+    (some (scriptedSource (some length) script none optInLog))
+  let request : RequestSpec :=
+    { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
+      path := requestPath }
+  let defaultOptions : H2InlineOptions := {}
+  let optInOptions : H2InlineOptions := { inlineResponsePrefetch := true }
+  let streamingRun ← withInlineRoute 1 (responseHandler streamingResponse)
+    (fun _ => pure ()) defaultOptions
+    (fun port => exchangeClient request streamingLog port)
+  match streamingRun.clientResult with
+  | .error error => do
+      reportFailure s!"{label} default: the inline route and client complete"
+        (describeErrorText error)
+      pure false
+  | .ok streamingObserved => do
+      let mut ok := true
+      ok := (← checkRouteOutcomeOk s!"{label} default: the route returns .ok ()"
+        streamingRun.routeOutcome?) && ok
+      ok := (← checkAnnouncedLoopback
+        s!"{label} default: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+        streamingRun.announced?) && ok
+      ok := (← checkInlineHandshake s!"{label} default" defaultOptions
+        streamingObserved.firstFrame streamingObserved.secondFrame) && ok
+      ok := (← checkExchange s!"{label} default" pairs expectedBody expectedFrames
+        expectedStreamingLog false streamingObserved) && ok
+      let optInRun ← withInlineRoute 1 (responseHandler optInResponse)
+        (fun _ => pure ()) optInOptions
+        (fun port => exchangeClient request optInLog port)
+      match optInRun.clientResult with
+      | .error error => do
+          reportFailure s!"{label} opt-in: the inline route and client complete"
+            (describeErrorText error)
+          pure false
+      | .ok optInObserved => do
+          ok := (← checkRouteOutcomeOk s!"{label} opt-in: the route returns .ok ()"
+            optInRun.routeOutcome?) && ok
+          ok := (← checkAnnouncedLoopback
+            s!"{label} opt-in: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+            optInRun.announced?) && ok
+          ok := (← checkInlineHandshake s!"{label} opt-in" optInOptions
+            optInObserved.firstFrame optInObserved.secondFrame) && ok
+          ok := (← checkExchange s!"{label} opt-in" pairs expectedBody expectedFrames
+            expectedOptInLog true optInObserved) && ok
+          ok := (← checkFramesEq
+            s!"{label}: default and opt-in response frames are identical"
+            (responseFramesFor streamingObserved.frames 1)
+            (responseFramesFor optInObserved.frames 1)) && ok
+          ok := (← checkEq
+            s!"{label}: default and opt-in parsed statuses are identical"
+            streamingObserved.response.status optInObserved.response.status) && ok
+          ok := (← checkEq
+            s!"{label}: default and opt-in parsed regular fields are identical"
+            streamingObserved.response.fields optInObserved.response.fields) && ok
+          ok := (← checkEqBytes
+            s!"{label}: default and opt-in parsed bodies are identical"
+            streamingObserved.response.body optInObserved.response.body) && ok
+          pure ok
+
+def runDefaultGatedKnownSmall (label : String) (requestPath : String)
+    (pairs : Array (String × String)) (gateAtOpen : Bool) : IO Bool := do
+  try
+    let gate ← SourceGate.new
+    let _watchdog ← startWatchdog gate
+    let p64 := bytesOfSize 64 19
+    let script : List BodyStep :=
+      if gateAtOpen then [.piece p64, .end] else [.wait gate, .piece p64, .end]
+    let openGate? : Option SourceGate := if gateAtOpen then some gate else none
+    let log ← IO.mkRef (#[] : Array String)
+    let response ← responseWithHeaders 200 pairs
+      (some (scriptedSource (some 64) script openGate? log))
+    let head := expectedHeadFromResponse 1 response false
+    let request : RequestSpec :=
+      { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
+        path := requestPath }
+    let options : H2InlineOptions := {}
+    let run ← withInlineRoute 1 (responseHandler response) (fun _ => pure ())
+      options (fun port => gatedHeadClient request gate log port)
+    match run.clientResult with
+    | .error error => do
+        reportFailure s!"{label}: the inline route and client complete"
+          (describeErrorText error)
+        pure false
+    | .ok observed => do
+        let mut ok := true
+        ok := (← checkRouteOutcomeOk s!"{label}: the route returns .ok ()"
+          run.routeOutcome?) && ok
+        ok := (← checkAnnouncedLoopback
+          s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+          run.announced?) && ok
+        ok := (← checkInlineHandshake label options
+          observed.firstFrame observed.secondFrame) && ok
+        ok := (← checkFramesEq
+          s!"{label}: HEADERS is the first response frame observed while the source gate is held"
+          #[head] #[observed.headFrame]) && ok
+        ok := (← checkTrue
+          s!"{label}: the source gate was still held when HEADERS was observed"
+          observed.gateHeld) && ok
+        ok := (← checkStatus s!"{label}: status 200" 200 observed.response) && ok
+        ok := (← checkEq s!"{label}: regular fields match the fixture headers"
+          (expectedFields pairs) observed.response.fields) && ok
+        ok := (← checkEqBytes s!"{label}: parsed body equals the constructed fixture body"
+          p64 observed.response.body) && ok
+        ok := (← checkFramesEq s!"{label}: response frames equal the expected sequence"
+          #[head, dataFrame 1 p64 true] (responseFramesFor observed.frames 1)) && ok
+        ok := (← checkSourceLog label #["open", "gate", "piece:64", "end"]
+          observed.sourceLog) && ok
+        ok := (← checkEq s!"{label}: the source is opened exactly once"
+          1 (countEntries observed.sourceLog "open")) && ok
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the row completed without a setup or client failure"
+      (describeErrorText error)
+    pure false
+
+-- With `inlineResponsePrefetch := true`, the route prefetches an eligible source before stepping
+-- HEADERS, so HEADERS is not written while the source gate is held. The source gate holds the
+-- prefetched response until released; callers opting in must not supply gated sources. This row
+-- waits on the check-owned source-entry signal, checks the gate is still held, releases it, and
+-- then reads the response, rather than waiting on a wire frame or a clock. The wire-observable
+-- HEADERS-while-held assertion belongs to the default `false` rows.
+def runOptInGatedKnownSmall (label : String) (requestPath : String)
+    (pairs : Array (String × String)) (gateAtOpen : Bool) : IO Bool := do
+  try
+    let gate ← SourceGate.new
+    let entry ← SourceEntry.new
+    let p64 := bytesOfSize 64 19
+    let script : List BodyStep :=
+      if gateAtOpen then [.piece p64, .end] else [.wait gate, .piece p64, .end]
+    let openGate? : Option SourceGate := if gateAtOpen then some gate else none
+    let log ← IO.mkRef (#[] : Array String)
+    let response ← responseWithHeaders 200 pairs
+      (some (scriptedSource (some 64) script openGate? log (entry? := some entry)))
+    let head := expectedHeadFromResponse 1 response false
+    let request : RequestSpec :=
+      { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
+        path := requestPath }
+    let options : H2InlineOptions := { inlineResponsePrefetch := true }
+    let run ← withInlineRoute 1 (responseHandler response) (fun _ => pure ())
+      options (fun port => entryGatedClient request gate entry log port)
+    match run.clientResult with
+    | .error error => do
+        reportFailure s!"{label}: the inline route and client complete"
+          (describeErrorText error)
+        pure false
+    | .ok observed => do
+        let mut ok := true
+        ok := (← checkRouteOutcomeOk s!"{label}: the route returns .ok ()"
+          run.routeOutcome?) && ok
+        ok := (← checkAnnouncedLoopback
+          s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
+          run.announced?) && ok
+        ok := (← checkInlineHandshake label options
+          observed.firstFrame observed.secondFrame) && ok
+        ok := (← checkTrue
+          s!"{label}: the source gate was still held when the source entered it"
+          observed.gateHeld) && ok
+        ok := (← checkStatus s!"{label}: status 200" 200 observed.response) && ok
+        ok := (← checkEq s!"{label}: regular fields match the fixture headers"
+          (expectedFields pairs) observed.response.fields) && ok
+        ok := (← checkEqBytes s!"{label}: parsed body equals the constructed fixture body"
+          p64 observed.response.body) && ok
+        ok := (← checkFramesEq s!"{label}: response frames equal the expected sequence"
+          #[head, dataFrame 1 p64 true] (responseFramesFor observed.frames 1)) && ok
+        ok := (← checkEq s!"{label}: the source is opened exactly once"
+          1 (countEntries observed.sourceLog "open")) && ok
+        ok := (← checkSourceLog label #["open", "gate", "piece:64"]
+          observed.sourceLog) && ok
+        pure ok
+  catch error =>
+    reportFailure s!"{label}: the row completed without a setup or client failure"
+      (describeErrorText error)
+    pure false
+
 def runFallbackGated : IO Bool := do
   let label := "H2FP3 fallback-controls 3b"
   try
@@ -903,8 +1162,9 @@ def runFallbackGated : IO Bool := do
     let request : RequestSpec :=
       { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
         path := "/gated" }
+    let options : H2InlineOptions := { inlineResponsePrefetch := true }
     let run ← withInlineRoute 1 (responseHandler response) (fun _ => pure ())
-      ({} : H2InlineOptions) (fun port => gatedHeadClient request gate log port)
+      options (fun port => gatedHeadClient request gate log port)
     match run.clientResult with
     | .error error => do
         reportFailure s!"{label}: the inline route and client complete"
@@ -917,7 +1177,7 @@ def runFallbackGated : IO Bool := do
         ok := (← checkAnnouncedLoopback
           s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
           run.announced?) && ok
-        ok := (← checkInlineHandshake label ({} : H2InlineOptions)
+        ok := (← checkInlineHandshake label options
           observed.firstFrame observed.secondFrame) && ok
         ok := (← checkFramesEq
           s!"{label}: HEADERS is the first response frame observed while the source gate is held"
@@ -935,6 +1195,40 @@ def runFallbackGated : IO Bool := do
         ok := (← checkSourceLog label #["open", "gate", "piece:64", "end"]
           observed.sourceLog) && ok
         pure ok
+  catch error =>
+    reportFailure s!"{label}: the row completed without a setup or client failure"
+      (describeErrorText error)
+    pure false
+
+def runFallbackDefaultStreamingAndGated : IO Bool := do
+  let label := "H2FP3 fallback-controls 3e"
+  try
+    let body200 := bytesOfSize 200 11
+    let p64 := bytesOfSize 64 19
+    let pairs200 : Array (String × String) := #[("Content-Length", "200")]
+    let pairs64 : Array (String × String) := #[("Content-Length", "64")]
+    let head200 ← expectedHeadForPairs 1 200 pairs200 false
+    let head64 ← expectedHeadForPairs 1 200 pairs64 false
+    let default200 ← runDefaultStreamingPair s!"{label} 3e(i) default-streaming-200"
+      "/default-200" pairs200 200 [.piece body200] body200
+      #["open", "piece:200", "end"] #["open", "piece:200"]
+      #[head200, dataFrame 1 body200 true]
+    let default64 ← runDefaultStreamingPair s!"{label} 3e(i) default-streaming-64"
+      "/default-64" pairs64 64 [.piece p64] p64
+      #["open", "piece:64", "end"] #["open", "piece:64"]
+      #[head64, dataFrame 1 p64 true]
+    let pairsOpen : Array (String × String) := #[("X-Check", "small-gated-open")]
+    let pairsPull : Array (String × String) := #[("X-Check", "small-gated-pull")]
+    let gatedOpen ← runDefaultGatedKnownSmall s!"{label} 3e(ii) default-gated-open"
+      "/default-gated-open" pairsOpen true
+    let gatedPull ← runDefaultGatedKnownSmall s!"{label} 3e(iii) default-gated-pull"
+      "/default-gated-pull" pairsPull false
+    let optInGatedOpen ← runOptInGatedKnownSmall s!"{label} 3e(iv) opt-in-gated-open"
+      "/opt-in-gated-open" pairsOpen true
+    let optInGatedPull ← runOptInGatedKnownSmall s!"{label} 3e(iv) opt-in-gated-pull"
+      "/opt-in-gated-pull" pairsPull false
+    pure (default200 && default64 && gatedOpen && gatedPull && optInGatedOpen
+      && optInGatedPull)
   catch error =>
     reportFailure s!"{label}: the row completed without a setup or client failure"
       (describeErrorText error)
@@ -976,7 +1270,9 @@ def runFallbackControls : IO Bool := do
       pairs200 (some 200) [.piece body200] body200
       #["open", "piece:200"] #["open", "piece:200", "end"]
       #[head200, dataFrame 1 body200 true] true
-    pure (overLimit && gated && trailerT1 && trailerT2 && eligibleControl)
+    let defaultStreamingAndGated ← runFallbackDefaultStreamingAndGated
+    pure (overLimit && gated && trailerT1 && trailerT2 && eligibleControl
+      && defaultStreamingAndGated)
   catch error =>
     reportFailure s!"{label}: the row completed without a setup or client failure"
       (describeErrorText error)
@@ -1047,6 +1343,7 @@ def runFlowControl : IO Bool := do
     let head ← expectedHeadForPairs 1 200 pairs false
     let emptyHead ← expectedHeadForPairs 3 200 (#[] : Array (String × String)) true
     let expectedFrames : Array Frame := #[head, dataFrame 1 body200 true]
+    let options : H2InlineOptions := { inlineResponsePrefetch := true }
 
     -- 4a zero initial stream send window
     let logA ← IO.mkRef (#[] : Array String)
@@ -1058,7 +1355,7 @@ def runFlowControl : IO Bool := do
       if request.head.path == "/body" then pure bodyResponseA
       else if request.head.path == "/empty" then pure emptyResponse
       else throw (IO.userError s!"unexpected path {request.head.path}")
-    let runA ← withInlineRoute 1 handlerA (fun _ => pure ()) ({} : H2InlineOptions)
+    let runA ← withInlineRoute 1 handlerA (fun _ => pure ()) options
       (fun port => zeroWindowClient logA port)
     let mut ok := true
     let mut observedA? : Option FlowObservations := none
@@ -1073,7 +1370,7 @@ def runFlowControl : IO Bool := do
         ok := (← checkAnnouncedLoopback
           s!"{label} 4a: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
           runA.announced?) && ok
-        ok := (← checkInlineHandshake s!"{label} 4a" ({} : H2InlineOptions)
+        ok := (← checkInlineHandshake s!"{label} 4a" options
           observed.firstFrame observed.secondFrame) && ok
         ok := (← checkFramesEq
           s!"{label} 4a: before WINDOW_UPDATE stream 1 has only the response HEADERS frame"
@@ -1106,7 +1403,7 @@ def runFlowControl : IO Bool := do
     let bodyResponseB ← responseWithHeaders 200 pairs
       (some (scriptedSource (some 200) [.piece body200] none logB))
     let runB ← withInlineRoute 1 (responseHandler bodyResponseB) (fun _ => pure ())
-      ({} : H2InlineOptions) (fun port => normalWindowClient logB port)
+      options (fun port => normalWindowClient logB port)
     match runB.clientResult with
     | .error error => do
         reportFailure s!"{label} 4b: the inline route and client complete"
@@ -1118,7 +1415,7 @@ def runFlowControl : IO Bool := do
         ok := (← checkAnnouncedLoopback
           s!"{label} 4b: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
           runB.announced?) && ok
-        ok := (← checkInlineHandshake s!"{label} 4b" ({} : H2InlineOptions)
+        ok := (← checkInlineHandshake s!"{label} 4b" options
           observed.firstFrame observed.secondFrame) && ok
         ok := (← checkStatus s!"{label} 4b: status 200" 200 observed.response) && ok
         ok := (← checkEq
@@ -1237,7 +1534,8 @@ def runTypedFailurePreResponse : IO Bool := do
         pure fixedResponse
       else
         throw (IO.userError s!"unexpected path {request.head.path}")
-    let run ← withInlineRoute 1 handler (recordFailure failures) ({} : H2InlineOptions)
+    let options : H2InlineOptions := { inlineResponsePrefetch := true }
+    let run ← withInlineRoute 1 handler (recordFailure failures) options
       (fun port => preResponseClient fixedLog failures port)
     match run.clientResult with
     | .error error => do
@@ -1251,7 +1549,7 @@ def runTypedFailurePreResponse : IO Bool := do
         ok := (← checkAnnouncedLoopback
           s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
           run.announced?) && ok
-        ok := (← checkInlineHandshake label ({} : H2InlineOptions)
+        ok := (← checkInlineHandshake label options
           observed.firstFrame observed.secondFrame) && ok
         ok := (← checkFramesEq
           s!"{label}: failed stream 1 writes only RST_STREAM carrying INTERNAL_ERROR"
@@ -1361,7 +1659,8 @@ def runTypedFailurePolicy : IO Bool := do
         pure fixedResponse
       else
         throw (IO.userError s!"unexpected path {request.head.path}")
-    let run ← withInlineRoute 1 handler (recordFailure failures) ({} : H2InlineOptions)
+    let options : H2InlineOptions := { inlineResponsePrefetch := true }
+    let run ← withInlineRoute 1 handler (recordFailure failures) options
       (fun port => policyClient fixedLog failures port)
     match run.clientResult with
     | .error error => do
@@ -1375,7 +1674,7 @@ def runTypedFailurePolicy : IO Bool := do
         ok := (← checkAnnouncedLoopback
           s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
           run.announced?) && ok
-        ok := (← checkInlineHandshake label ({} : H2InlineOptions)
+        ok := (← checkInlineHandshake label options
           observed.firstFrame observed.secondFrame) && ok
         ok := (← checkFramesEq
           s!"{label}: invalid status stream 1 writes only RST_STREAM carrying INTERNAL_ERROR"
@@ -1477,8 +1776,9 @@ def runDrainCase (label : String) (pairs : Array (String × String))
   let request : RequestSpec :=
     { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
       path := "/drain" }
+  let options : H2InlineOptions := { inlineResponsePrefetch := true }
   let fastRun ← withInlineRoute 1 (responseHandler fastResponse) (recordFailure fastFailures)
-    ({} : H2InlineOptions) (fun port => drainClient request fastLog fastFailures port)
+    options (fun port => drainClient request fastLog fastFailures port)
   match fastRun.clientResult with
   | .error error => do
       reportFailure s!"{label}: the inline route and client complete"
@@ -1486,7 +1786,7 @@ def runDrainCase (label : String) (pairs : Array (String × String))
       pure false
   | .ok fastObserved => do
       let genericRun ← withInlineRoute 1 (responseHandler genericResponse)
-        (recordFailure genericFailures) ({} : H2InlineOptions)
+        (recordFailure genericFailures) options
         (fun port => drainClient request genericLog genericFailures port)
       match genericRun.clientResult with
       | .error error => do
@@ -1500,14 +1800,14 @@ def runDrainCase (label : String) (pairs : Array (String × String))
           ok := (← checkAnnouncedLoopback
             s!"{label} fast: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
             fastRun.announced?) && ok
-          ok := (← checkInlineHandshake s!"{label} fast" ({} : H2InlineOptions)
+          ok := (← checkInlineHandshake s!"{label} fast" options
             fastObserved.firstFrame fastObserved.secondFrame) && ok
           ok := (← checkRouteOutcomeOk s!"{label} generic: the route returns .ok ()"
             genericRun.routeOutcome?) && ok
           ok := (← checkAnnouncedLoopback
             s!"{label} generic: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
             genericRun.announced?) && ok
-          ok := (← checkInlineHandshake s!"{label} generic" ({} : H2InlineOptions)
+          ok := (← checkInlineHandshake s!"{label} generic" options
             genericObserved.firstFrame genericObserved.secondFrame) && ok
           let expectedFailures : Array FailureObservation := #[
             FailureObservation.stream 1 (reprStr expectedError),
@@ -1684,7 +1984,8 @@ def runResetStop : IO Bool := do
       let fastRequest : RequestSpec :=
         { streamId := 3, method := "GET", scheme := "http", authority := "h2.inline",
           path := "/fast" }
-      let run ← withInlineRoute 1 handler (fun _ => pure ()) ({} : H2InlineOptions)
+      let options : H2InlineOptions := { inlineResponsePrefetch := true }
+      let run ← withInlineRoute 1 handler (fun _ => pure ()) options
         (fun port => resetSiblingClient resetRequest fastRequest log port)
       match run.clientResult with
       | .error error => do
@@ -1697,7 +1998,7 @@ def runResetStop : IO Bool := do
           ok := (← checkAnnouncedLoopback
             s!"{label} 6a: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
             run.announced?) && ok
-          ok := (← checkInlineHandshake s!"{label} 6a" ({} : H2InlineOptions)
+          ok := (← checkInlineHandshake s!"{label} 6a" options
             observed.firstFrame observed.secondFrame) && ok
           ok := (← checkFramesEq
             s!"{label} 6a: the reset stream 1 has no response frames"
@@ -1736,7 +2037,7 @@ def runResetStop : IO Bool := do
       let stop ← newStop
       fireStop stop
       let options : H2InlineOptions :=
-        { readControls := { stop? := some stop } }
+        { readControls := { stop? := some stop }, inlineResponsePrefetch := true }
       let run ← withInlineRoute 1 handler (recordFailure failures) options
         (fun port => stopClient failures port)
       match run.clientResult with
@@ -1869,8 +2170,9 @@ def runGatedOversizeCase (label : String) (length : Option Nat) :
     let request : RequestSpec :=
       { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
         path := "/oversize" }
+    let options : H2InlineOptions := { inlineResponsePrefetch := true }
     let run ← withInlineRoute 1 (responseHandler response) (fun _ => pure ())
-      ({} : H2InlineOptions) (fun port => oversizeGatedClient request gate log port)
+      options (fun port => oversizeGatedClient request gate log port)
     match run.clientResult with
     | .error error => do
         reportFailure s!"{label}: the inline route and client complete"
@@ -1883,7 +2185,7 @@ def runGatedOversizeCase (label : String) (length : Option Nat) :
         ok := (← checkAnnouncedLoopback
           s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
           run.announced?) && ok
-        ok := (← checkInlineHandshake label ({} : H2InlineOptions)
+        ok := (← checkInlineHandshake label options
           observed.firstFrame observed.secondFrame) && ok
         if ok then pure (some (observed, head, big5000)) else pure none
   catch error =>
@@ -1934,8 +2236,9 @@ def runGatedLargeCase (label : String) (length : Option Nat) :
     let request : RequestSpec :=
       { streamId := 1, method := "GET", scheme := "http", authority := "h2.inline",
         path := "/large-gated" }
+    let options : H2InlineOptions := { inlineResponsePrefetch := true }
     let run ← withInlineRoute 1 (responseHandler response) (fun _ => pure ())
-      ({} : H2InlineOptions) (fun port => largeGatedClient request gate log port)
+      options (fun port => largeGatedClient request gate log port)
     match run.clientResult with
     | .error error => do
         reportFailure s!"{label}: the inline route and client complete"
@@ -1948,7 +2251,7 @@ def runGatedLargeCase (label : String) (length : Option Nat) :
         ok := (← checkAnnouncedLoopback
           s!"{label}: the announced address is IPv4 loopback 127.0.0.1 with a nonzero port"
           run.announced?) && ok
-        ok := (← checkInlineHandshake label ({} : H2InlineOptions)
+        ok := (← checkInlineHandshake label options
           observed.firstFrame observed.secondFrame) && ok
         if ok then pure (some (observed, head, p1, p2, p3)) else pure none
   catch error =>

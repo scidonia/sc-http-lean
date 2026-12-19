@@ -32,14 +32,18 @@
   `Dispatch.lean`, so the dispatch seam does not depend on how a handler is authored.
 
   Handler response sources run on `servePinned`'s blocking pool (`BlockingPool`) through the pool
-  the route's pinned entrypoint creates. On the common inline response path a body source whose
-  exact declared length is at most `h2InlineResponseBufferLimit` and whose response carries no
-  `Trailer` header field is drained in one blocking-pool action (opening the source and pulling
+  the route's pinned entrypoint creates. Inline response delivery streams by default: with
+  `inlineResponsePrefetch := false` (the default) every inline response body source takes the
+  generic streaming machine, writing HEADERS before opening or pulling the source and pulling to
+  its terminal `.end`. With `inlineResponsePrefetch := true` on an inline route, a body source
+  whose exact declared length is at most `h2InlineResponseBufferLimit` and whose response carries
+  no `Trailer` header field is drained in one blocking-pool action (opening the source and pulling
   its pieces up to the declared length) and its response head and pieces are stepped through the
   pure core as one action batch, so the contiguous HEADERS/CONTINUATION and DATA frames go out as
   one write batch where flow control allows; larger, unknown-length, trailer-bearing and
   head-only inline responses, and a source that overruns its declared length, keep the streaming
-  delivery machine. A handler or response-policy failure before any response
+  delivery machine. The option is ignored under the default `.mailbox` dispatch, whose response
+  machine is unchanged. A handler or response-policy failure before any response
   byte is stream-local: the route writes `RST_STREAM(INTERNAL_ERROR)` for that stream, writes no
   response byte, retires the stream with its withheld connection credit returned, and keeps
   serving the other streams. A peer reset or a connection-level failure closes the stream's
@@ -122,7 +126,8 @@ abbrev H2Handler (Context : Type) :=
 /-- The HTTP/2 route's options. `serverSettings` is what the server advertises in its initial
 SETTINGS frame and applies to inbound frames; `dispatch` selects how each request stream's handler
 computation is dispatched; `readControls` supplies the per-call controls for the connection
-reader's reads. -/
+reader's reads; `inlineResponsePrefetch` opts the route's inline response delivery into the bounded
+buffered fast path. -/
 structure H2Options where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
@@ -133,20 +138,39 @@ structure H2Options where
   stop arm. The default empty value preserves the route's read behavior: live clock, no deadline
   and no stop arm. -/
   readControls : PinnedReadControls := {}
+  /-- Opt in to the bounded buffered inline response fast path. Default `false` streams every
+  inline response body source through the unchanged generic inline branch, writing `HEADERS`
+  before opening or pulling the source and pulling to the source's terminal `.end`. When `true`,
+  a response body source with an exact declared length at most `h2InlineResponseBufferLimit` and
+  no `Trailer` header field is drained in one blocking-pool action and its head and body are
+  framed in one write batch where flow control allows; this is the caller's attestation that
+  response body sources on the route are safe to pre-read. Ignored under `.mailbox` dispatch,
+  whose streaming response machine is unchanged. -/
+  inlineResponsePrefetch : Bool := false
 
-/-- The non-dispatched HTTP/2 route's options: the server's advertised SETTINGS and the
-connection reader's per-call read controls. Handler dispatch is fixed `.inline`. -/
+/-- The non-dispatched HTTP/2 route's options: the server's advertised SETTINGS, the connection
+reader's per-call read controls, and the inline response fast-path opt-in. Handler dispatch is
+fixed `.inline`. -/
 structure H2InlineOptions where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
   /-- Per-call controls for the connection reader's reads. Default `{}`. -/
   readControls : PinnedReadControls := {}
+  /-- Opt in to the bounded buffered inline response fast path. Default `false` streams every
+  inline response body source through the unchanged generic inline branch, writing `HEADERS`
+  before opening or pulling the source and pulling to the source's terminal `.end`. When `true`,
+  a response body source with an exact declared length at most `h2InlineResponseBufferLimit` and
+  no `Trailer` header field is drained in one blocking-pool action and its head and body are
+  framed in one write batch where flow control allows; this is the caller's attestation that
+  response body sources on the route are safe to pre-read. -/
+  inlineResponsePrefetch : Bool := false
 
-/-- The most response-body octets the inline HTTP/2 routes buffer in their response fast path.
-An inline response body source with an exact declared length at most this bound and no `Trailer`
-header field is drained in one blocking-pool action and its head and body steps are performed as
-one write batch; larger, unknown-length, trailer-bearing, head-only and otherwise ineligible
-responses keep the streaming delivery machine. -/
+/-- The most response-body octets the inline HTTP/2 routes buffer in their opt-in response fast
+path. With `inlineResponsePrefetch := true`, an inline response body source with an exact declared
+length at most this bound and no `Trailer` header field is drained in one blocking-pool action and
+its head and body steps are performed as one write batch; larger, unknown-length, trailer-bearing,
+head-only and otherwise ineligible responses keep the streaming delivery machine, as does every
+response while `inlineResponsePrefetch` is its default `false`. -/
 def h2InlineResponseBufferLimit : Nat := 4096
 
 /-- One failure observation `serveH2` reports through its required `onFailure` callback. A
@@ -315,6 +339,7 @@ private structure ConnectionRuntime where
   pool : LeanIn.Runtime.BlockingPool
   hooks : LeanIn.Runtime.Hooks
   dispatch : H2Dispatch
+  inlineResponsePrefetch : Bool
   events : LeanIn.Task.Sync.Channel ServerEvent
   streamsRef : IO.Ref (Array StreamRuntime)
   inlineRef : IO.Ref InlineState
@@ -1920,7 +1945,9 @@ private def prefetchInlineResponseSource (source : Http.BodySource) (length : Na
 
 /-- The declared body length an inline response is eligible to prefetch, or `none` when the
 response keeps the streaming delivery machine: an unknown length, a length above
-`h2InlineResponseBufferLimit`, or a `Trailer` header field (matched ASCII-case-insensitively). -/
+`h2InlineResponseBufferLimit`, or a `Trailer` header field (matched ASCII-case-insensitively).
+The caller also requires the route's `inlineResponsePrefetch` option to be `true` before taking
+the fast path. -/
 private def inlineFastResponseLength? (response : Http.Server.Response)
     (source : Http.BodySource) : Option Nat :=
   match source.length with
@@ -2171,11 +2198,12 @@ private async def deliverInlineFastResponseMachine (pc : LeanIn.Runtime.PinnedCo
 /-- Deliver one inline handler's response on the owner lane with the route's response policy: the
 same status validation, HEAD/no-body/205 handling, bodyless head, response head then body source
 pumped on the blocking pool, and the same response head and chunk events stepped through the pure
-core as the mailbox path's delivery. A known-length body source at most
-`h2InlineResponseBufferLimit` octets long whose response carries no `Trailer` header field takes
-the bounded buffered fast path (one blocking-pool drain and one action batch); every other body
-source keeps the streaming pump. A pre-byte policy failure stays stream-local; a body-source
-failure after the head has started is connection-level. -/
+core as the mailbox path's delivery. Only when the route's `inlineResponsePrefetch` option is
+`true` does a known-length body source at most `h2InlineResponseBufferLimit` octets long whose
+response carries no `Trailer` header field take the bounded buffered fast path (one
+blocking-pool drain and one action batch); every other body source — including every source
+under the default `false` — keeps the streaming pump. A pre-byte policy failure stays
+stream-local; a body-source failure after the head has started is connection-level. -/
 private async def deliverInlineResponseMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (ticket : Nat)
     (state : Http.H2.Server.State) (streamId : UInt32) (method : Http.Method)
@@ -2222,7 +2250,11 @@ private async def deliverInlineResponseMachine (pc : LeanIn.Runtime.PinnedConn)
                       stageRecord connection.stage? ticket stageIndexWriteComplete
                       return (.done nextState)
               | Bool.false =>
-                  match inlineFastResponseLength? response source with
+                  let fastLength? : Option Nat :=
+                    match connection.inlineResponsePrefetch with
+                    | Bool.true => inlineFastResponseLength? response source
+                    | Bool.false => none
+                  match fastLength? with
                   | some expected =>
                       let fast : InlineProgress :=
                         await (deliverInlineFastResponseMachine.run pc connection ticket
@@ -2882,6 +2914,8 @@ private def serveConnection {cap : Nat} {Context : Type}
       pure ()
   let connection : ConnectionRuntime :=
     { handler := routeHandler, pool := pool, hooks := hooks, dispatch := options.dispatch
+      inlineResponsePrefetch :=
+        options.dispatch == .inline && options.inlineResponsePrefetch
       events := events, streamsRef := streamsRef, inlineRef := inlineRef
       stage? := stage?, onFailure := onFailure, clock := clock, readControls := readControls
       push := push, sharedPush := sharedPush, spawnWorker := spawnWorker }
@@ -2925,13 +2959,17 @@ mailbox is closed and drained (or its inline stream reset and cleared) with its 
 and closes the event channel. Every failure reaches the required `onFailure` callback: a
 stream-scoped `H2Failure.stream streamId detail` for
 a stream-local failure and for each active stream's `failAll` outcome, and one
-`H2Failure.connection detail` for the connection-level failure. An inline response body source
-with an exact declared length at most `h2InlineResponseBufferLimit` and no `Trailer` header field
-is drained in one blocking-pool action and its head and body are framed in one write batch where
-flow control allows; larger, unknown-length, trailer-bearing and head-only inline responses keep
-the streaming machine, and the mailbox response machine is unchanged. The route is h2c only, with no
-admission bound; `handlerContext` is the caller's own value, `count?`, `forceHandoff` and
-`announce` are the group startup controls `serve` exposes. When `onAccepted?` is `some observe`,
+`H2Failure.connection detail` for the connection-level failure. Inline response delivery streams
+by default: with `inlineResponsePrefetch := false` (the default) every inline response body source
+is streamed through the generic machine, writing HEADERS before opening or pulling the source and
+pulling to its terminal `.end`. With `inlineResponsePrefetch := true` under `.inline` or the
+inline routes, an inline response body source with an exact declared length at most
+`h2InlineResponseBufferLimit` and no `Trailer` header field is drained in one blocking-pool action
+and its head and body are framed in one write batch where flow control allows; larger,
+unknown-length, trailer-bearing and head-only inline responses keep the streaming machine. Under
+`.mailbox` dispatch the option is ignored and the mailbox response machine is unchanged. The route
+is h2c only, with no admission bound; `handlerContext` is the caller's own value, `count?`,
+`forceHandoff` and `announce` are the group startup controls `serve` exposes. When `onAccepted?` is `some observe`,
 each accepted connection calls public `PinnedConn.acceptedLoopId?` once on its owner lane and
 passes the result to `observe` before that connection is served; `none` performs no observation
 call. -/
@@ -2964,8 +3002,9 @@ dispatch is fixed `.inline`: no per-stream mailbox channel, worker computation, 
 item is created, the connection's owner lane buffers the request body and runs each stream's
 handler computation itself, and within one connection the next inline stream's handler starts only
 after the previous one returns. The route is `serveH2` with `dispatch := .inline`;
-`H2InlineOptions` carries only the advertised `serverSettings` and the connection reader's
-`readControls`, so a mailbox dispatch is unrepresentable. Connection machine, reader, writer, body
+`H2InlineOptions` carries only the advertised `serverSettings`, the connection reader's
+`readControls`, and the `inlineResponsePrefetch` fast-path opt-in (enabled by `true`, streaming
+when `false`), so a mailbox dispatch is unrepresentable. Connection machine, reader, writer, body
 cursors, failure policy, blocking-pool response sources, stage instrument, and the `count?`,
 `forceHandoff` and `announce` group startup controls are those of `serveH2` unchanged, and
 `onAccepted?` carries the same optional accepted-connection observation. -/
@@ -2981,7 +3020,8 @@ def serveH2Inline {cap : Nat} {Context : Type}
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
   serveH2 executor handlerContext p address handler onFailure
     { serverSettings := options.serverSettings, dispatch := .inline,
-      readControls := options.readControls }
+      readControls := options.readControls,
+      inlineResponsePrefetch := options.inlineResponsePrefetch }
     count? forceHandoff announce onAccepted?
 
 /-- The caller-owned HTTP/2 route's response-source blocking-pool width, matching the H1 pinned
@@ -2992,9 +3032,11 @@ private def serveH2SharedPoolWidth : Nat := 4
 `Runtime.servePinned`: one caller-owned `CarrierLoop` accept with `count?`, `announce`
 and close-once rollback in the runtime; every accepted `PinnedConn` gets a non-blocking
 `PinnedConn → Pinned Unit` body on the accepting worker's owner lane with pinned delivery
-installed. The connection core is `serveH2`'s unchanged with fixed `.inline` stream
-dispatch; the route owns and shuts down its response-source blocking pool and reads the
-diagnostic `H2_STAGE_INSTRUMENT` exactly as `serveH2` does. Returns the runtime's typed
+installed. The connection core is `serveH2`'s unchanged with fixed `.inline` stream dispatch,
+and `H2InlineOptions.inlineResponsePrefetch` enables the bounded buffered inline response fast
+path exactly as on `serveH2Inline`; the route owns and shuts down its response-source blocking
+pool and reads the diagnostic `H2_STAGE_INSTRUMENT` exactly as `serveH2` does. Returns the
+runtime's typed
 refusal/failure result unchanged. -/
 def serveH2Shared {cap : Nat} {Context : Type}
     (loop : LeanIn.Runtime.Io.CarrierLoop)
@@ -3013,7 +3055,8 @@ def serveH2Shared {cap : Nat} {Context : Type}
   let pool ← LeanIn.Runtime.BlockingPool.new serveH2SharedPoolWidth
   let internalOptions : H2Options :=
     { serverSettings := options.serverSettings, dispatch := .inline,
-      readControls := options.readControls }
+      readControls := options.readControls,
+      inlineResponsePrefetch := options.inlineResponsePrefetch }
   let result ←
     try
       let result ← LeanIn.Runtime.servePinned loop executor hooks address count? announce

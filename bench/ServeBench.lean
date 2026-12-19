@@ -33,7 +33,10 @@
   announces `PORT <n>` on stdout before serving, and answers every request with status 200, a fixed
   200-byte body, an explicit `Content-Length` naming that body, and the route's keep-alive reuse
   policy. `ws-serve` answers a validated upgrade with `101 Switching Protocols` and echoes client
-  data frames over the upgraded connection. `serveSharedGroup` is the carrier-group /
+  data frames over the upgraded connection. `h2-inline` and `h2-shared` opt into the bounded
+  inline response prefetch fast path (`inlineResponsePrefetch := true`) and measure that opt-in
+  path, while `h2-serve`'s mailbox dispatch stays on the unchanged streaming response machine and
+  default routes remain streaming unless they opt in. `serveSharedGroup` is the carrier-group /
   queued-placement / buffered / h1 route; an owner-pinned variant is not part of this mode.
   `h1-shared-group` and `h2-shared` install the optional accepted-connection observer and, after
   the route returns and carrier snapshots are printed and before executor stop, emit sorted
@@ -607,7 +610,9 @@ def runWsServe (options : Options) (context : HandlerContext) (shutdown : Shutdo
   pure outcome
 
 
-/-- The h2c `serveH2` route on `p` carriers with the given dispatch selection. -/
+/-- The h2c `serveH2` route on `p` carriers with the given dispatch selection. The inline
+dispatch opts into the bounded inline response prefetch fast path, while the mailbox dispatch
+leaves it off and stays on the unchanged streaming response machine. -/
 def runH2Serve (p : Nat) (dispatch : H2Dispatch) (options : Options) (context : HandlerContext)
     (shutdown : Shutdown) (watchStdin : Bool) : IO (Except IO.Error Unit) := do
   let executor ←
@@ -618,7 +623,9 @@ def runH2Serve (p : Nat) (dispatch : H2Dispatch) (options : Options) (context : 
   shutdown.registerExecutor executor.stop true
   let (carriers, outcome) ←
     HttpServerLeanin.serveH2 executor context p (LeanIn.Runtime.loopback 0) h2Handler
-      h2FailureLine (options := { dispatch := dispatch }) (count? := options.count?)
+      h2FailureLine
+      (options := { dispatch := dispatch, inlineResponsePrefetch := dispatch == .inline })
+      (count? := options.count?)
       (announce := announcePort shutdown watchStdin)
   if options.metered then
     let metrics ← LeanIn.Runtime.Carriers.metrics carriers
@@ -644,7 +651,8 @@ def runH2Serve (p : Nat) (dispatch : H2Dispatch) (options : Options) (context : 
   pure outcome
 
 /-- The h2c `serveH2Inline` route on `p` carriers: the carrier-group pinned inline streaming H2
-route with fixed inline dispatch on every accepted connection. -/
+route with fixed inline dispatch on every accepted connection, opting into the bounded inline
+response prefetch fast path. -/
 def runH2Shared (p : Nat) (options : Options) (context : HandlerContext)
     (shutdown : Shutdown) (watchStdin : Bool) : IO (Except IO.Error Unit) := do
   let executor ←
@@ -656,7 +664,7 @@ def runH2Shared (p : Nat) (options : Options) (context : HandlerContext)
   let counts ← ConnectionCounts.new
   let (carriers, outcome) ←
     HttpServerLeanin.serveH2Inline executor context p (LeanIn.Runtime.loopback 0) h2Handler
-      h2FailureLine (options := {}) (count? := options.count?)
+      h2FailureLine (options := { inlineResponsePrefetch := true }) (count? := options.count?)
       (announce := announcePort shutdown watchStdin)
       (onAccepted? := some counts.observe)
   if options.metered then
