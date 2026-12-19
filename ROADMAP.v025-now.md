@@ -95,6 +95,10 @@ implements those decisions.
  public `TransportStd.Client` standalone shape and `ClientStandaloneContract` inventory;
  those root docs are shared additively with later client/V1 entries and were granted at
  the F3T wiki stage.
+- H2B owns the minimal current-arm/carrier description correction in `docs/PERFORMANCE.md`
+ after the 20-arm matrix (granted during review, historical measurements preserved) plus
+ the bench mode/matrix/contract and AGENTS inventory changes; V1 remains owner of final
+ post-merge measured rows and new-section assertions.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
  (#150); the final verification item (#151) records the measured rows and updates the
  performance record after all code items land.
@@ -463,6 +467,36 @@ implements those decisions.
             "packages/transport-std/README.md",
             "README.md",
             "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 14,
+      "source": "#proposal",
+      "reason": "H2B's wiki/review required correcting stale current-arm/carrier descriptions in docs/PERFORMANCE.md after the 20-arm matrix; conductor granted the minimal correction preserving historical measurements.",
+      "changes": [
+        {
+          "item": "H2B",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "bench/ServeBench.lean",
+            "bench/scripts",
+            "bench/contracts/h2-serving-shape.sh",
+            "bench/contracts/serving-modes.sh",
+            "bench/contracts/serving-matrix-shape.sh",
+            "AGENTS.md"
+          ],
+          "to": [
+            "bench/ServeBench.lean",
+            "bench/scripts",
+            "bench/contracts/h2-serving-shape.sh",
+            "bench/contracts/serving-modes.sh",
+            "bench/contracts/serving-matrix-shape.sh",
+            "AGENTS.md",
+            "docs/PERFORMANCE.md"
           ],
           "basis": "boundary"
         }
@@ -933,11 +967,12 @@ implements those decisions.
       ],
       "ownedPaths": [
         "bench/ServeBench.lean",
-        "bench/scripts/",
+        "bench/scripts",
         "bench/contracts/h2-serving-shape.sh",
         "bench/contracts/serving-modes.sh",
         "bench/contracts/serving-matrix-shape.sh",
-        "AGENTS.md"
+        "AGENTS.md",
+        "docs/PERFORMANCE.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
