@@ -143,25 +143,6 @@ private def checkBodyBound? (limit : Nat) (size : Nat) :
     Option Http.Session.StreamRefusal :=
   if size > limit then some (.bodyTooLarge limit) else none
 
-private def observeBodySource (source : BodySource) (started : IO.Ref Bool) : BodySource :=
-  { source with
-    openReader := do
-      let reader ← source.openReader
-      pure { next := do
-        let observation ← reader.next
-        match observation with
-        | .piece bytes =>
-            if !bytes.isEmpty then
-              started.set true
-            pure (.piece bytes)
-        | .end => pure .end
-        | .error detail => pure (.error detail) } }
-
-private def observeRequestBody (request : Request) (started : IO.Ref Bool) : Request :=
-  match request.bodySource with
-  | some source => { request with bodySource := some (observeBodySource source started) }
-  | none => request
-
 /-! ## Raw backend operations -/
 
 private def rawStreamId? (binding : OwnerBinding) (backend : RawHandleBackend) :

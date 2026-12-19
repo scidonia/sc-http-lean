@@ -163,8 +163,16 @@ private def closeClientBackend (impl : ClientImpl) (cb : ClientBackend) :
   else
     Backend.close cb.binding cb.backend
 
+private inductive ClientAcquireStep where
+  | reject (error : Error)
+  | ready (backend : ClientBackend)
+  | wait (latch : Latch ClientBackend)
+  | create (latch : Latch ClientBackend)
+
 /-- Acquire (or lazily create single-flight) this client's per-worker backend for `origin` on
-the current owner lane. -/
+the current owner lane. A pending latch is always installed in the client entry table before
+anyone awaits it; a concurrent close can therefore only resolve it, never leave a local latch
+stranded. -/
 private def acquireBackend (impl : ClientImpl) (binding : OwnerBinding)
     (origin : Http.Client.Origin) :
     LeanIn.Task.Async (Except Error ClientBackend) := do
@@ -173,138 +181,94 @@ private def acquireBackend (impl : ClientImpl) (binding : OwnerBinding)
   | none =>
       let key := impl.config.connection.poolKey origin
       let endpoint := endpointFor impl.config origin
-      let decision ← LeanIn.Task.Async.ofIO (α :=
-          Sum Error (Option ClientBackend × Option (Latch ClientBackend) × Bool))
+      let step ← LeanIn.Task.Async.ofIO (α := ClientAcquireStep)
         (impl.state.atomically do
           let st ← get
           match st.phase with
-          | .closing => pure (Sum.inl Error.closing)
-          | .closed => pure (Sum.inl Error.closed)
+          | .closing => pure (.reject .closing)
+          | .closed => pure (.reject .closed)
           | .open =>
               match findClientEntryIndex st.entries binding.worker key with
               | some idx =>
                   match st.entries[idx]? with
                   | some entry =>
                       match entry.status with
-                      | .ready backend => pure (Sum.inr (some backend, none, false))
-                      | .pending latch => pure (Sum.inr (none, some latch, false))
-                  | none => pure (Sum.inl Error.closed)
+                      | .ready backend => pure (.ready backend)
+                      | .pending latch => pure (.wait latch)
+                  | none => pure (.reject .closed)
               | none =>
                   let latch ← Latch.new (α := ClientBackend)
-                  -- creation happens after this critical section; the latch represents pending.
-                  pure (Sum.inr (none, some latch, true)))
-      match decision with
-      | .inl error => pure (.error error)
-      | .inr (some backend, _, _) => pure (.ok backend)
-      | .inr (none, none, _) => pure (.error .closed)
-      | .inr (none, some latch, isNew) =>
-          if !isNew then
-            latch.await
-          else do
-            -- Re-check under the lock and install the pending latch before awaiting/creating.
-            let pendingInfo ← LeanIn.Task.Async.ofIO (α :=
-                Option (Nat × Latch ClientBackend))
-              (impl.state.atomically do
-                let st ← get
-                match st.phase with
-                | .closing => pure (some (0, latch))
-                | .closed => pure (some (0, latch))
-                | .open =>
+                  let entry : ClientEntry := {
+                    worker := binding.worker, key := key, status := .pending latch }
+                  set { st with entries := st.entries.push entry }
+                  pure (.create latch))
+      match step with
+      | .reject error => pure (.error error)
+      | .ready backend => pure (.ok backend)
+      | .wait latch => latch.await
+      | .create ownLatch =>
+          let created : Except Error ClientBackend ←
+            match impl.pool? with
+            | some pool => do
+                match ← Internal.OriginPool.acquire pool binding endpoint impl.controls with
+                | .error error => pure (.error error)
+                | .ok lease =>
+                    pure (.ok {
+                      backend := lease.backend
+                      binding := lease.binding
+                      endpoint := lease.endpoint
+                      controls := lease.controls
+                      pooled := true
+                      poolEntryId? := some lease.entryId })
+            | none =>
+                match impl.executor with
+                | ⟨_, e⟩ =>
+                    match ← Backend.create e binding endpoint impl.controls with
+                    | .error error => pure (.error error)
+                    | .ok backend =>
+                        pure (.ok {
+                          backend := backend
+                          binding := binding
+                          endpoint := endpoint
+                          controls := impl.controls
+                          pooled := false
+                          poolEntryId? := none })
+          match created with
+          | .error error => do
+              LeanIn.Task.Async.ofIO do
+                impl.state.atomically do
+                  let st ← get
+                  set { st with entries := st.entries.filter (fun e =>
+                    !(e.worker == binding.worker && e.key == key)) }
+              LeanIn.Task.Async.ofIO (Latch.resolve ownLatch impl.push (.error error))
+              pure (.error error)
+          | .ok cb => do
+              let installed ← LeanIn.Task.Async.ofIO (α := Bool)
+                (impl.state.atomically do
+                  let st ← get
+                  if st.phase != .open then
+                    pure false
+                  else
                     match findClientEntryIndex st.entries binding.worker key with
                     | some idx =>
-                        match st.entries[idx]? with
-                        | some entry =>
-                            match entry.status with
-                            | .pending existing => pure (some (0, existing))
-                            | .ready _ => pure (some (0, latch))
-                        | none => pure (some (0, latch))
-                    | none =>
-                        let idx := st.entries.size
-                        let entry : ClientEntry := {
-                          worker := binding.worker, key := key, status := .pending latch }
-                        set { st with entries := st.entries.push entry }
-                        pure (some (idx + 1, latch)))
-            match pendingInfo with
-            | none => pure (.error .closed)
-            | some (0, existing) =>
-                -- A concurrent creator installed a pending entry (or the client closed).
-                let usable ← LeanIn.Task.Async.ofIO (checkUsable impl)
-                match usable with
-                | some error => pure (.error error)
-                | none =>
-                    let maybeReady ← LeanIn.Task.Async.ofIO
-                      (impl.state.atomically do
-                        let st ← get
-                        match findClientEntryIndex st.entries binding.worker key with
-                        | some idx =>
-                            match st.entries[idx]? with
-                            | some entry =>
-                                match entry.status with
-                                | .ready backend => pure (some backend)
-                                | .pending _ => pure none
-                            | none => pure none
-                        | none => pure none)
-                    match maybeReady with
-                    | some backend => pure (.ok backend)
-                    | none => existing.await
-            | some (_, ownLatch) =>
-                let created : Except Error ClientBackend ←
-                  match impl.pool? with
-                  | some pool => do
-                      match ← Internal.OriginPool.acquire pool binding endpoint impl.controls with
-                      | .error error => pure (.error error)
-                      | .ok lease =>
-                          pure (.ok {
-                            backend := lease.backend
-                            binding := lease.binding
-                            endpoint := lease.endpoint
-                            controls := lease.controls
-                            pooled := true
-                            poolEntryId? := some lease.entryId })
-                  | none =>
-                      match impl.executor with
-                      | ⟨_, e⟩ =>
-                          match ← Backend.create e binding endpoint impl.controls with
-                          | .error error => pure (.error error)
-                          | .ok backend =>
-                              pure (.ok {
-                                backend := backend
-                                binding := binding
-                                endpoint := endpoint
-                                controls := impl.controls
-                                pooled := false
-                                poolEntryId? := none })
-                match created with
-                | .error error => do
-                    LeanIn.Task.Async.ofIO do
-                      impl.state.atomically do
-                        let st ← get
-                        set { st with entries := st.entries.filter (fun e =>
-                          !(e.worker == binding.worker && e.key == key)) }
-                    LeanIn.Task.Async.ofIO (Latch.resolve ownLatch impl.push (.error error))
-                    pure (.error error)
-                | .ok cb => do
-                    let installed ← LeanIn.Task.Async.ofIO (α := Bool)
-                      (impl.state.atomically do
-                        let st ← get
-                        if st.phase != .open then
-                          pure false
-                        else
-                          match findClientEntryIndex st.entries binding.worker key with
-                          | some idx =>
-                              set { st with entries := st.entries.modify idx (fun _ =>
-                                { worker := binding.worker, key := key,
-                                  status := .ready cb }) }
-                              pure true
-                          | none => pure false)
-                    if installed then do
-                      LeanIn.Task.Async.ofIO (Latch.resolve ownLatch impl.push (.ok cb))
-                      pure (.ok cb)
-                    else do
-                      -- The client began closing while the backend was being created.
-                      let _ ← closeClientBackend impl cb
-                      LeanIn.Task.Async.ofIO (Latch.resolve ownLatch impl.push (.error .closing))
-                      pure (.error .closing)
+                        set { st with entries := st.entries.modify idx (fun _ =>
+                          { worker := binding.worker, key := key,
+                            status := .ready cb }) }
+                        pure true
+                    | none => pure false)
+              if installed then do
+                LeanIn.Task.Async.ofIO (Latch.resolve ownLatch impl.push (.ok cb))
+                pure (.ok cb)
+              else do
+                let _ ← closeClientBackend impl cb
+                let closeError ← LeanIn.Task.Async.ofIO
+                  (impl.state.atomically do
+                    let st ← get
+                    match st.phase with
+                    | .closed => pure Error.closed
+                    | _ => pure Error.closing)
+                LeanIn.Task.Async.ofIO (Latch.resolve ownLatch impl.push (.error closeError))
+                pure (.error closeError)
 
 private def mapOwnerToStreamFailure : Error →
     Http.Session.StreamPolicyFailure Error

@@ -164,6 +164,12 @@
     `pooledCarrier`/`pooledPool`/`sharedPooledPool`, the Connection/Stream/Takeover/Exchange
     types and the H2 Connection/connect/Session/pool exports before printing
     `PASS CF17-preserve`; no peer, socket, process or sleep is used.
+  * CF15-retry-buffered buffered started-body retry/redirect control — five isolated h2c peer
+    phases with default retry: a started PUT body source that loses its connection returns typed
+    `connectionLost` without replay/reopen; a before-start loss retries once on replacement and
+    opens the source only for the successful attempt; a started body receiving 307 returns the
+    307 as-is without following; a started body receiving 303 follows a bodyless GET without
+    reopening the source; and `Client.run` shares the same started-body no-replay control.
 
   Every caller uses `TransportLeanin.Controls.withoutStop` with a `LeanIn.Runtime.HarnessClock`
   clock composed with the executor's wake; ordering is through in-process gates and join cells,
@@ -2174,6 +2180,7 @@ structure H2ConnCtx where
 structure H2Behavior where
   settings : Array Http.H2.Codec.Settings.Setting := #[]
   closeBeforeSettings : Bool := false
+  closeBeforeSettingsOn : Option (Nat → IO Bool) := none
   preSettingsGate : Option Gate := none
   h1ResponseBody : Option ByteArray := none
   onReady : Option (H2ConnCtx → LeanIn.Task.EAsync IO.Error Unit) := none
@@ -2548,7 +2555,14 @@ partial def h2ConnectionMain (shared : H2PeerShared) (behavior : H2Behavior)
   try
     let buf ← ioAsync (IO.mkRef (ByteArray.empty : ByteArray))
     let ctx : H2ConnCtx := { connId := connId, conn := conn, hooks := hooks, shared := shared, buf := buf }
-    if behavior.closeBeforeSettings then
+    let closeBefore ←
+      if behavior.closeBeforeSettings then
+        pure true
+      else
+      match behavior.closeBeforeSettingsOn with
+      | some check => ioAsync (check connId)
+      | none => pure false
+    if closeBefore then
       match behavior.onReady with
       | some hook => hook ctx
       | none => pure ()
@@ -7682,6 +7696,283 @@ def runCF15Retry : IO Bool := do
           | some detail => [s!"CF15-retry peer failure: {detail}"]
           | none => []))
 
+/-! ## Row CF15-retry-buffered - buffered started-body retry/redirect control -/
+
+def runCF15RetryBuffered : IO Bool := do
+  let e ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
+  let controls ← freshControlsIO e
+  let driverPush := pinnedPushTo e 0
+  let behaviorLoss : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match record.kind, record.path? with
+      | "HEADERS", some "/body-loss" => pure true
+      | "DATA", _ =>
+          if record.payload.size > 0 then pure false else pure true
+      | _, _ => pure true }
+  let behaviorBefore : H2Behavior := {
+    closeBeforeSettingsOn := some (fun connId => pure (connId == 0))
+    onFrame := fun ctx frame record => do
+      match record.kind, record.path? with
+      | "HEADERS", some "/body-before-start" => pure true
+      | "DATA", _ =>
+          if record.endStream then do
+            let _ ← ctx.sendResponse frame.streamId "before-start-ok".toUTF8
+            pure true
+          else pure true
+      | _, _ => pure true }
+  let behavior307 : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match record.kind, record.path? with
+      | "HEADERS", some "/body-307" => pure true
+      | "DATA", _ =>
+          if record.endStream then do
+            let _ ← ctx.sendHeaders frame.streamId
+              #[("location", "/body-307-target")] true "307"
+            pure true
+          else pure true
+      | "HEADERS", some "/body-307-target" => do
+          let _ ← ctx.sendResponse frame.streamId "target-should-not".toUTF8
+          pure true
+      | _, _ => pure true }
+  let behavior303 : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match record.kind, record.path? with
+      | "HEADERS", some "/body-303" => pure true
+      | "DATA", _ =>
+          if record.endStream then do
+            let _ ← ctx.sendHeaders frame.streamId
+              #[("location", "/body-303-final")] true "303"
+            pure true
+          else pure true
+      | "HEADERS", some "/body-303-final" => do
+          let _ ← ctx.sendResponse frame.streamId "303-final-ok".toUTF8
+          pure true
+      | _, _ => pure true }
+  let behaviorClientLoss : H2Behavior := {
+    onFrame := fun ctx frame record => do
+      match record.kind, record.path? with
+      | "HEADERS", some "/client-body-loss" => pure true
+      | "DATA", _ =>
+          if record.payload.size > 0 then pure false else pure true
+      | _, _ => pure true }
+  match ← startH2PeerList driverPush
+      [behaviorLoss, behaviorBefore, behavior307, behavior303, behaviorClientLoss] with
+  | .error detail => finishRow "CF15-retry-buffered" [s!"CF15-retry-buffered peer start failed: {detail}"]
+  | .ok peers =>
+      match peers with
+      | [peerLoss, peerBefore, peer307, peer303, peerClient] => do
+          let failRef ← Std.Mutex.new ([] : List String)
+          let driver : LeanIn.Task.Async Unit := do
+            -- Phase 1: started body loss blocks replay.
+            let cfgLoss ← LeanIn.Task.Async.ofIO
+              (makeStandalonePolicyConfig peerLoss.port (.http2) (pendingLimit := 16))
+            match ← TransportLeanin.Client.Standalone.new e cfgLoss controls with
+            | .error err => noteFailures failRef [s!"CF15-retry-buffered loss new failed: {reprStr err}"]
+            | .ok sLoss => do
+                let (sourceLoss, opensLossRef, pullsLossRef) ← LeanIn.Task.Async.ofIO
+                  (countingBodySource #["abc".toUTF8, "def".toUTF8])
+                let lossOut ← TransportLeanin.Client.Standalone.run sLoss
+                  (makeRequest .put peerLoss.port "/body-loss" #[] ByteArray.empty
+                    (some sourceLoss))
+                let _ ← noteFailures failRef
+                  (expectRunFailure "CF15-retry-buffered phase1 body loss"
+                    isConnectionLostFailure "Failure.transport (.connectionLost _)" lossOut)
+                let opensLoss ← LeanIn.Task.Async.ofIO opensLossRef.get
+                let pullsLoss ← LeanIn.Task.Async.ofIO pullsLossRef.get
+                let _ ← noteFailures failRef
+                  ((if opensLoss == 1 then []
+                    else [s!"CF15-retry-buffered phase1 source opens {opensLoss}, expected 1"])
+                   ++ (if pullsLoss >= 1 then []
+                       else ["CF15-retry-buffered phase1 source was never pulled"]))
+                let closeLoss ← TransportLeanin.Client.Standalone.close sLoss
+                let _ ← noteFailures failRef
+                  (match closeLoss with
+                   | .ok none => []
+                   | .ok (some err) => [s!"CF15-retry-buffered phase1 close some error {reprStr err}"]
+                   | .error err => [s!"CF15-retry-buffered phase1 close failed: {reprStr err}"])
+            -- Phase 2: before-start loss retries on a replacement connection.
+            let cfgBefore ← LeanIn.Task.Async.ofIO
+              (makeStandalonePolicyConfig peerBefore.port (.http2) (pendingLimit := 16))
+            match ← TransportLeanin.Client.Standalone.new e cfgBefore controls with
+            | .error err => noteFailures failRef [s!"CF15-retry-buffered before new failed: {reprStr err}"]
+            | .ok sBefore => do
+                let (sourceBefore, opensBeforeRef, pullsBeforeRef) ← LeanIn.Task.Async.ofIO
+                  (countingBodySource #["abc".toUTF8, "def".toUTF8])
+                let beforeOut ← TransportLeanin.Client.Standalone.run sBefore
+                  (makeRequest .put peerBefore.port "/body-before-start" #[] ByteArray.empty
+                    (some sourceBefore))
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF15-retry-buffered phase2 before-start" 200
+                    "before-start-ok" [] beforeOut)
+                let opensBefore ← LeanIn.Task.Async.ofIO opensBeforeRef.get
+                let pullsBefore ← LeanIn.Task.Async.ofIO pullsBeforeRef.get
+                let _ ← noteFailures failRef
+                  ((if opensBefore == 1 then []
+                    else [s!"CF15-retry-buffered phase2 source opens {opensBefore}, expected 1"])
+                   ++ (if pullsBefore >= 1 then []
+                       else ["CF15-retry-buffered phase2 source was never pulled"]))
+                let closeBefore ← TransportLeanin.Client.Standalone.close sBefore
+                let _ ← noteFailures failRef
+                  (match closeBefore with
+                   | .ok none => []
+                   | .ok (some err) => [s!"CF15-retry-buffered phase2 close some error {reprStr err}"]
+                   | .error err => [s!"CF15-retry-buffered phase2 close failed: {reprStr err}"])
+            -- Phase 3: 307 retaining the source is not followed.
+            let cfg307 ← LeanIn.Task.Async.ofIO
+              (makeStandalonePolicyConfig peer307.port (.http2) (pendingLimit := 16))
+            match ← TransportLeanin.Client.Standalone.new e cfg307 controls with
+            | .error err => noteFailures failRef [s!"CF15-retry-buffered 307 new failed: {reprStr err}"]
+            | .ok s307 => do
+                let (source307, opens307Ref, _) ← LeanIn.Task.Async.ofIO
+                  (countingBodySource #["abc".toUTF8, "def".toUTF8])
+                let out307 ← TransportLeanin.Client.Standalone.run s307
+                  (makeRequest .put peer307.port "/body-307" #[] ByteArray.empty
+                    (some source307))
+                let _ ← noteFailures failRef
+                  (match out307 with
+                   | .ok response =>
+                       (if response.version.major == 2 then []
+                        else [s!"CF15-retry-buffered phase3 response version {response.version.major}"])
+                       ++ (if response.status.code == 307 then []
+                           else [s!"CF15-retry-buffered phase3 expected status 307, got {response.status.code}"])
+                       ++ (if headerOf? response.headers "Location" == some "/body-307-target" then []
+                           else [s!"CF15-retry-buffered phase3 Location header {optText reprStr (headerOf? response.headers "Location")}"])
+                   | .error failure =>
+                       [s!"CF15-retry-buffered phase3 expected 307 response, got error {reprStr failure}"])
+                let opens307 ← LeanIn.Task.Async.ofIO opens307Ref.get
+                let _ ← noteFailures failRef
+                  (if opens307 == 1 then []
+                   else [s!"CF15-retry-buffered phase3 source opens {opens307}, expected 1"])
+                let close307 ← TransportLeanin.Client.Standalone.close s307
+                let _ ← noteFailures failRef
+                  (match close307 with
+                   | .ok none => []
+                   | .ok (some err) => [s!"CF15-retry-buffered phase3 close some error {reprStr err}"]
+                   | .error err => [s!"CF15-retry-buffered phase3 close failed: {reprStr err}"])
+            -- Phase 4: 303 drops the started source and follows with a bodyless GET.
+            let cfg303 ← LeanIn.Task.Async.ofIO
+              (makeStandalonePolicyConfig peer303.port (.http2) (pendingLimit := 16))
+            match ← TransportLeanin.Client.Standalone.new e cfg303 controls with
+            | .error err => noteFailures failRef [s!"CF15-retry-buffered 303 new failed: {reprStr err}"]
+            | .ok s303 => do
+                let (source303, opens303Ref, _) ← LeanIn.Task.Async.ofIO
+                  (countingBodySource #["abc".toUTF8, "def".toUTF8])
+                let out303 ← TransportLeanin.Client.Standalone.run s303
+                  (makeRequest .put peer303.port "/body-303" #[] ByteArray.empty
+                    (some source303))
+                let _ ← noteFailures failRef
+                  (expectH2Outcome "CF15-retry-buffered phase4 303 follow" 200
+                    "303-final-ok" [] out303)
+                let opens303 ← LeanIn.Task.Async.ofIO opens303Ref.get
+                let _ ← noteFailures failRef
+                  (if opens303 == 1 then []
+                   else [s!"CF15-retry-buffered phase4 source opens {opens303}, expected 1"])
+                let close303 ← TransportLeanin.Client.Standalone.close s303
+                let _ ← noteFailures failRef
+                  (match close303 with
+                   | .ok none => []
+                   | .ok (some err) => [s!"CF15-retry-buffered phase4 close some error {reprStr err}"]
+                   | .error err => [s!"CF15-retry-buffered phase4 close failed: {reprStr err}"])
+            -- Phase 5: Client.run shares the buffered started-body control.
+            let cfgClient := makeClientConfig (.http2) (pendingLimit := 16)
+            match ← LeanIn.Task.Async.ofIO
+                (TransportLeanin.Client.Client.new e cfgClient controls) with
+            | .error err => noteFailures failRef [s!"CF15-retry-buffered phase5 Client.new failed: {reprStr err}"]
+            | .ok client => do
+                let (sourceClient, opensClientRef, pullsClientRef) ← LeanIn.Task.Async.ofIO
+                  (countingBodySource #["abc".toUTF8, "def".toUTF8])
+                let clientOut ← TransportLeanin.Client.Client.run client
+                  (makeRequest .put peerClient.port "/client-body-loss" #[] ByteArray.empty
+                    (some sourceClient))
+                let _ ← noteFailures failRef
+                  (expectRunFailure "CF15-retry-buffered phase5 Client.run loss"
+                    isConnectionLostFailure "Failure.transport (.connectionLost _)" clientOut)
+                let opensClient ← LeanIn.Task.Async.ofIO opensClientRef.get
+                let pullsClient ← LeanIn.Task.Async.ofIO pullsClientRef.get
+                let _ ← noteFailures failRef
+                  ((if opensClient == 1 then []
+                    else [s!"CF15-retry-buffered phase5 source opens {opensClient}, expected 1"])
+                   ++ (if pullsClient >= 1 then []
+                       else ["CF15-retry-buffered phase5 source was never pulled"]))
+                let closeClient ← runUnpinnedIO driverPush
+                  (TransportLeanin.Client.Client.close client)
+                let _ ← noteFailures failRef
+                  (match closeClient with | none => [] | some err => [s!"CF15-retry-buffered phase5 close {reprStr err}"])
+          let _ ← LeanIn.Runtime.runCarriers e 1 driver
+          let driverFailures ← failRef.atomically do pure (← get)
+          let framesLoss ← peerLoss.framesSnapshot
+          let framesBefore ← peerBefore.framesSnapshot
+          let eventsBefore ← peerBefore.eventsSnapshot
+          let acceptsBefore ← peerBefore.acceptsCount
+          let frames307 ← peer307.framesSnapshot
+          let accepts307 ← peer307.acceptsCount
+          let frames303 ← peer303.framesSnapshot
+          let accepts303 ← peer303.acceptsCount
+          let framesClient ← peerClient.framesSnapshot
+          let acceptsClient ← peerClient.acceptsCount
+          let acceptsLoss ← peerLoss.acceptsCount
+          let clientFrames (frames : Array H2FrameRecord) :=
+            frames.toList.filter (fun frame => frame.direction == "client")
+          let headersOf (frames : Array H2FrameRecord) :=
+            (clientFrames frames).filter (fun frame => frame.kind == "HEADERS")
+          let countHeadersFor (frames : Array H2FrameRecord) (path : String) :=
+            (headersOf frames).filter (fun frame => frame.path? == some path) |>.length
+          let dataFramesOf (frames : Array H2FrameRecord) :=
+            (clientFrames frames).filter (fun frame => frame.kind == "DATA")
+          let lossFrames := clientFrames framesLoss
+          let lossHeaders := countHeadersFor framesLoss "/body-loss"
+          let lossNonemptyData := (dataFramesOf framesLoss).any (fun frame => frame.payload.size > 0)
+          let beforeHeaders0 := headersForConn framesBefore 0
+          let beforeHeaders1 := headersForConn framesBefore 1
+          let headers307 := countHeadersFor frames307 "/body-307"
+          let target307 := headersOf frames307 |>.filter (fun frame => frame.path? == some "/body-307-target") |>.length
+          let headers303Start := countHeadersFor frames303 "/body-303"
+          let finalHeaders303 := (headersOf frames303).filter (fun frame => frame.path? == some "/body-303-final")
+          let finalMethod303 :=
+            match finalHeaders303 with
+            | [frame] => h2HeaderValue? (h2RecordHeaderFields frame) ":method"
+            | _ => none
+          let finalEndStream303 :=
+            match finalHeaders303 with
+            | [frame] => frame.endStream
+            | _ => false
+          let finalId303 :=
+            match finalHeaders303 with
+            | [frame] => some frame.streamId
+            | _ => none
+          let finalData303 := (dataFramesOf frames303).filter fun frame =>
+            match finalId303 with
+            | some id => frame.streamId == id
+            | none => true
+          let headers303Final := countHeadersFor frames303 "/body-303-final"
+          let clientHeaders := countHeadersFor framesClient "/client-body-loss"
+          let checks :=
+            (if acceptsLoss == 1 && lossHeaders == 1 && lossNonemptyData then []
+             else [s!"CF15-retry-buffered phase1 peer mismatch: accepts {acceptsLoss}, headers {lossHeaders}, nonempty data {lossNonemptyData}, frames {reprStr (lossFrames.map h2RecordText)}"])
+            ++ (if acceptsBefore == 2 && h2CloseEventsOk eventsBefore 0 1
+                  && beforeHeaders0.isEmpty
+                  && beforeHeaders1.filterMap (·.path?) == ["/body-before-start"] then []
+                else [s!"CF15-retry-buffered phase2 peer mismatch: accepts {acceptsBefore}, events {reprStr eventsBefore.toList}, h0 {reprStr (beforeHeaders0.map h2RecordText)}, h1 {reprStr (beforeHeaders1.map h2RecordText)}"])
+            ++ (if accepts307 == 1 && headers307 == 1 && target307 == 0 then []
+                else [s!"CF15-retry-buffered phase3 peer mismatch: accepts {accepts307}, headers {headers307}, target {target307}"])
+            ++ (if accepts303 == 1 && headers303Start == 1 && headers303Final == 1
+                  && finalMethod303 == some "GET" && finalEndStream303 && finalData303.isEmpty then []
+                else [s!"CF15-retry-buffered phase4 peer mismatch: accepts {accepts303}, start {headers303Start}, final {headers303Final}, method {reprStr finalMethod303}, endStream {finalEndStream303}, finalData {reprStr (finalData303.map h2RecordText)}"])
+            ++ (if acceptsClient == 1 && clientHeaders == 1 then []
+                else [s!"CF15-retry-buffered phase5 peer mismatch: accepts {acceptsClient}, headers {clientHeaders}"])
+          let failuresPeer? ← (do
+            let parts ← [peerLoss, peerBefore, peer307, peer303, peerClient].mapM (fun peer => peer.failureText?)
+            pure (parts.findSome? id))
+          let stopFailures ← stopH2PeerList peers
+          finishRow "CF15-retry-buffered" (driverFailures ++ checks
+            ++ stopFailures.map (fun detail => s!"CF15-retry-buffered peer teardown failed: {detail}")
+            ++ (match failuresPeer? with
+                | some detail => [s!"CF15-retry-buffered peer failure: {detail}"]
+                | none => []))
+      | _ =>
+          let stopFailures ← stopH2PeerList peers
+          finishRow "CF15-retry-buffered" (["CF15-retry-buffered expected five peers"] ++ stopFailures)
+
 def cf17PooledCarrier : {cap : Nat} → (config : TransportLeanin.Config) →
     (executor : LeanIn.Runtime.Executor cap) →
     (lp : LeanIn.Runtime.Io.CarrierLoop) →
@@ -7791,6 +8082,7 @@ def run : IO UInt32 := do
   ok := (← runCF15Profile) && ok
   ok := (← runCF15Signer) && ok
   ok := (← runCF15Retry) && ok
+  ok := (← runCF15RetryBuffered) && ok
   ok := (← runCF16) && ok
   ok := (← runCF17) && ok
   pure (if ok then 0 else 1)
