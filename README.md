@@ -261,7 +261,15 @@ response carries no `Trailer` header field (matched ASCII-case-insensitively) is
 blocking-pool action and its `HEADERS`/`CONTINUATION` and `DATA` events are stepped through the
 pure core as one action batch, coalescing into one write batch where flow control permits; `true`
 is the caller's attestation that response body sources on the route are safe to pre-read (do not
-block `openReader` or the first `next`). Unknown-length, over-limit, `Trailer`-header, head-only
+block `openReader` or the first `next`). Under peer flow-control backpressure, such as a zero or
+small initial stream send window, an eligible opted-in response remains on the bounded fast path:
+it drains only its declared body of at most `4096` octets, buffers that bounded body in the pure
+core response body, writes `HEADERS`, and withholds `DATA` until a peer `WINDOW_UPDATE` supplies
+send credit, preserving header and body order with no loss; core flow control is never bypassed.
+Source-side gated or backpressured sources stay on the streaming machine under the default
+`inlineResponsePrefetch := false` and in ineligible-shape fallback, while `true` remains the
+caller's attestation that route sources are safe to pre-read; no send window is bypassed.
+Unknown-length, over-limit, `Trailer`-header, head-only
 and overrunning responses keep the existing streaming delivery machine under either option value,
 and `inlineResponsePrefetch` is ignored under `.mailbox`, whose streaming response machine is
 unchanged. `serveH2Inline` and `serveH2Shared` map `H2InlineOptions.inlineResponsePrefetch` into
@@ -375,7 +383,15 @@ every inline response body source streams through the unchanged streaming machin
 written before opening or pulling, terminal `.end`); with `true`, an eligible response whose known
 exact `source.length` is at most `HttpServerLeanin.h2InlineResponseBufferLimit` (`4096`) and whose
 response carries no `Trailer` header field is drained in one blocking-pool action and stepped as
-one write batch where flow control permits. `inlineResponsePrefetch` is ignored under `.mailbox`,
+one write batch where flow control permits. Under peer flow-control backpressure, such as a zero or
+small initial stream send window, an eligible opted-in response remains on the bounded fast path:
+it drains only its declared body of at most `4096` octets, buffers that bounded body in the pure
+core response body, writes `HEADERS`, and withholds `DATA` until a peer `WINDOW_UPDATE` supplies
+send credit, preserving header and body order with no loss; core flow control is never bypassed.
+Source-side gated or backpressured sources stay on the streaming machine under the default
+`inlineResponsePrefetch := false` and in ineligible-shape fallback, while `true` remains the
+caller's attestation that route sources are safe to pre-read; no send window is bypassed.
+`inlineResponsePrefetch` is ignored under `.mailbox`,
 whose streaming response machine is unchanged, and `true` is the caller's attestation that
 response body sources on the route are safe to pre-read. A stream-local handler or response-policy failure before any response byte
 resets only that stream (`RST_STREAM` INTERNAL_ERROR); a failure after the response head has
@@ -406,7 +422,15 @@ with `true`, the shared inline response fast path drains a known-length body sou
 header field in one blocking-pool action and steps its `HEADERS`/`CONTINUATION` and `DATA` frames
 into one write batch where flow control allows; unknown-length, over-limit, `Trailer`-header,
 head-only and overrunning responses stream as before, and `true` is the caller's attestation that
-response body sources on the route are safe to pre-read. `serveH2` keeps its existing behavior
+response body sources on the route are safe to pre-read. Under peer flow-control backpressure,
+such as a zero or small initial stream send window, an eligible opted-in response remains on the
+bounded fast path: it drains only its declared body of at most `4096` octets, buffers that bounded
+body in the pure core response body, writes `HEADERS`, and withholds `DATA` until a peer
+`WINDOW_UPDATE` supplies send credit, preserving header and body order with no loss; core flow
+control is never bypassed. Source-side gated or backpressured sources stay on the streaming
+machine under the default `inlineResponsePrefetch := false` and in ineligible-shape fallback,
+while `true` remains the caller's attestation that route sources are safe to pre-read; no send
+window is bypassed. `serveH2` keeps its existing behavior
 when `onAccepted?` is `none` (its optional trailing observer), and the public route signatures
 are unchanged except for the two additive option fields. On
 the five axes `serveH2Inline` is carrier-group/pinned/streaming/h2 with `n` workers = `n`

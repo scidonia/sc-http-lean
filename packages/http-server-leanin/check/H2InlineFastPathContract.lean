@@ -52,8 +52,9 @@
       opted-in fast control showing no-end wire parity; an opted-in gated known-small source
       completes deterministically after the source-entry signal and gate release.
     H2FP4 `flow-control` — under route opt-in, with a zero initial stream send window an eligible
-      response writes HEADERS only, a bodyless sibling completes, and a `WINDOW_UPDATE` releases
-      the exact body bytes with frame parity; a normal-window control carries the eligible source
+      response writes HEADERS only, its fast source log is exactly `open` then `piece:200` (one
+      open, no terminal `.end`), a bodyless sibling completes, and a `WINDOW_UPDATE` releases the
+      exact body bytes with frame parity; a normal-window control carries the same eligible source
       boundary.
     H2FP5 `typed-failures` — under route opt-in, a pre-response handler failure and
       invalid/informational status policy failures stay stream-local
@@ -1396,6 +1397,8 @@ def runFlowControl : IO Bool := do
         ok := (← checkEq
           s!"{label} 4a: the source pulls exactly the 200-byte piece and no extra bytes"
           (#["piece:200"] : Array String) pieceEntries) && ok
+        ok := (← checkFastSourceLog s!"{label} 4a" #["open", "piece:200"]
+          observed.sourceLog) && ok
         observedA? := some observed
 
     -- 4b normal-window fast control

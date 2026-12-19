@@ -3697,7 +3697,12 @@ inline response fast path in `HttpServerLeanin` (`h2InlineResponseBufferLimit`, 
 benchmark arms `h2-inline` and `h2-shared` set `inlineResponsePrefetch := true` in
 `bench/ServeBench.lean` to measure the opt-in bounded fast path; default routes
 (`inlineResponsePrefetch := false`) remain streaming, and `h2-serve`'s `.mailbox` dispatch is
-unchanged. The before tree is base commit `9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92` and the after
+unchanged. The fast path preserves core HTTP/2 flow control: under a zero or insufficient peer
+send window, an eligible opted-in response remains on the bounded fast path with its body of at
+most `4096` octets buffered in the core response body and `DATA` withheld until `WINDOW_UPDATE`;
+source-side gated or backpressured sources and ineligible shapes remain streaming under default
+routes, and no send window is bypassed. The before tree is base commit
+`9db65fbeae3cd8ba11a740fe27dfd3ff8bc34f92` and the after
 tree is production commit `a4e8d26863c92e55efda3ad1c5e6d0bd1988879f`; both pin LeanIn `v0.26.0` at
 commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8` and `sc_tls` `v0.7.0` at commit
 `bc212243774ad4bcb4fcc0b6ed8f3b85c75f2472`. Documentation edits were made only after the measured

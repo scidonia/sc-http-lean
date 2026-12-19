@@ -543,7 +543,15 @@ zero.
   for a positive length) and its `HEADERS`/`CONTINUATION` and `DATA` events are stepped through the
   pure core in one action batch so contiguous frames coalesce into one write batch where flow
   control permits; `true` is the caller's attestation that response body sources on the route are
-  safe to pre-read (do not block `openReader` or the first `next`). Unknown-length/streaming
+  safe to pre-read (do not block `openReader` or the first `next`). Under peer flow-control
+  backpressure, such as a zero or small initial stream send window, an eligible opted-in response
+  remains on the bounded fast path: it drains only its declared body of at most `4096` octets,
+  buffers that bounded body in the pure core response body, writes `HEADERS`, and withholds `DATA`
+  until a peer `WINDOW_UPDATE` supplies send credit, preserving header and body order with no
+  loss; core flow control is never bypassed. Source-side gated or backpressured sources stay on
+  the streaming machine under the default `inlineResponsePrefetch := false` and in
+  ineligible-shape fallback, while `true` remains the caller's attestation that route sources are
+  safe to pre-read; no send window is bypassed. Unknown-length/streaming
   sources, over-limit sources, responses carrying a `Trailer` header field, head-only/bodyless
   responses, and a source that overruns its declared length keep the existing streaming delivery
   machine under either option value; `HEADERS`/`DATA` framing, flow control, failure mapping,

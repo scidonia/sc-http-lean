@@ -3444,6 +3444,7 @@ require_h2fp_fact limits-loopback 'loopback `127.0.0.1` traffic only'
 require_h2fp_fact limits-body 'fixed 200-byte `bench-serving` response body'
 require_h2fp_fact limits-never-asserted 'Values are recorded and never asserted.'
 require_h2fp_fact cadence-statement 'Re-measure this section whenever the inline HTTP/2 response delivery path, the LeanIn pin, or `bench-serving` changes; a later run on the leased reference gcloud instance replaces these workstation development-loop baselines as the canonical figures.'
+require_h2fp_fact fastpath-flow-control 'The fast path preserves core HTTP/2 flow control: under a zero or insufficient peer send window, an eligible opted-in response remains on the bounded fast path with its body of at most `4096` octets buffered in the core response body and `DATA` withheld until `WINDOW_UPDATE`; source-side gated or backpressured sources and ineligible shapes remain streaming under default routes, and no send window is bypassed.'
 h2fp_require_prebuild() {
   local name="$1" text="$2" needle="$3" build_line needle_line
   build_line="$(printf '%s\n' "$text" | awk '/lake build bench-serving/ {print NR; exit}')"

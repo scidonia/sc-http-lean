@@ -925,6 +925,9 @@ require_prefetch_fact contract-default-gated 'known-small sources gated at `open
 require_prefetch_fact contract-mailbox 'the `serveH2` `.mailbox` control with `inlineResponsePrefetch := true` keeps the streaming machine and drains to `.end`'
 require_prefetch_fact doc-shape-opt-in 'its opt-in arm statement that `bench/ServeBench.lean`'"'"'s `h2-inline` and `h2-shared` arms set `inlineResponsePrefetch := true` while default routes remain streaming'
 require_prefetch_fact doc-shape-materialization 'per-tree `lake update` materialization, pinned checkout, rev-parse verification, and before/after build commands'
+require_prefetch_fact backpressure-bounded-fast-path 'Under peer flow-control backpressure, such as a zero or small initial stream send window, an eligible opted-in response remains on the bounded fast path: it drains only its declared body of at most `4096` octets, buffers that bounded body in the pure core response body, writes `HEADERS`, and withholds `DATA` until a peer `WINDOW_UPDATE` supplies send credit, preserving header and body order with no loss; core flow control is never bypassed.'
+require_prefetch_fact source-backpressure-streaming 'Source-side gated or backpressured sources stay on the streaming machine under the default `inlineResponsePrefetch := false` and in ineligible-shape fallback'
+require_prefetch_fact no-window-bypass 'no send window is bypassed'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS prefetch: H2 inline response prefetch option, default streaming, bench and contract facts present\n'
 fi
