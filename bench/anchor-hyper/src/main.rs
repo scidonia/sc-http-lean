@@ -794,7 +794,7 @@ async fn connect_stream(host: &str, port: u16) -> Result<TcpStream, String> {
         .await
         .map_err(|error| format!("connect {host}:{port}: {error}"))?;
     if let Err(error) = stream.set_nodelay(true) {
-        eprintln!("anchor-hyper client set_nodelay failed: {error}");
+        return Err(format!("set_nodelay {host}:{port}: {error}"));
     }
     Ok(stream)
 }
@@ -805,9 +805,9 @@ async fn open_pooled_conn(cfg: &ClientConfig) -> Result<PooledConn, String> {
     match cfg.proto {
         Proto::H1 => {
             let (sender, connection): (client_http1::SendRequest<ReqBody>, _) =
-                client_http1::handshake(io)
-                    .await
-                    .map_err(|error| format!("h1 handshake: {error}"))?;
+                client_http1::handshake(io).await.map_err(|error| {
+                    format!("h1 handshake {}:{}: {error}", cfg.host, cfg.port)
+                })?;
             tokio::spawn(async move {
                 let _ = connection.await;
             });
@@ -820,7 +820,9 @@ async fn open_pooled_conn(cfg: &ClientConfig) -> Result<PooledConn, String> {
             let (sender, connection): (client_http2::SendRequest<ReqBody>, _) =
                 client_http2::handshake(TokioExecutor::new(), io)
                     .await
-                    .map_err(|error| format!("h2 handshake: {error}"))?;
+                    .map_err(|error| {
+                        format!("h2 handshake {}:{}: {error}", cfg.host, cfg.port)
+                    })?;
             tokio::spawn(async move {
                 let _ = connection.await;
             });
@@ -879,9 +881,9 @@ async fn run_cold_operation(cfg: &ClientConfig, data: &WorkloadData) -> Result<(
     match cfg.proto {
         Proto::H1 => {
             let (mut sender, connection): (client_http1::SendRequest<ReqBody>, _) =
-                client_http1::handshake(io)
-                    .await
-                    .map_err(|error| format!("h1 handshake: {error}"))?;
+                client_http1::handshake(io).await.map_err(|error| {
+                    format!("h1 handshake {}:{}: {error}", cfg.host, cfg.port)
+                })?;
             let driver = tokio::spawn(async move {
                 let _ = connection.await;
             });
@@ -898,7 +900,9 @@ async fn run_cold_operation(cfg: &ClientConfig, data: &WorkloadData) -> Result<(
             let (mut sender, connection): (client_http2::SendRequest<ReqBody>, _) =
                 client_http2::handshake(TokioExecutor::new(), io)
                     .await
-                    .map_err(|error| format!("h2 handshake: {error}"))?;
+                    .map_err(|error| {
+                        format!("h2 handshake {}:{}: {error}", cfg.host, cfg.port)
+                    })?;
             let driver = tokio::spawn(async move {
                 let _ = connection.await;
             });
@@ -1052,7 +1056,8 @@ async fn client_main(cfg: ClientConfig) -> i32 {
         Some(value) => value.to_string(),
         None => "default".to_string(),
     };
-    println!(
+    let endpoint = format!("{}:{}", cfg.host, cfg.port);
+    let row = format!(
         "cperf-client client=hyper protocol={} workload={} runtime={} workers={} declared_workers={} connections={} max_connections={} m={} concurrency={} pending_limit={} handshake={} warmup_s={:.3} measure_s={:.3} wall_s={:.3} completed={} failed={} busy=0 req_s={:.3} p50_ns={} p99_ns={}",
         cfg.proto.as_str(),
         cfg.workload.as_str(),
@@ -1074,15 +1079,24 @@ async fn client_main(cfg: ClientConfig) -> i32 {
         p50,
         p99
     );
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    if let Err(error) = writeln!(handle, "{row}") {
+        eprintln!("anchor-hyper client row stdout write failed ({endpoint}): {error}");
+        return 1;
+    }
+    if let Err(error) = handle.flush() {
+        eprintln!("anchor-hyper client row stdout flush failed ({endpoint}): {error}");
+        return 1;
+    }
+    drop(handle);
     for error in errors.iter().take(5) {
         eprintln!("anchor-hyper client failure: {error}");
-    }
-    if let Err(error) = std::io::stdout().flush() {
-        eprintln!("anchor-hyper stdout flush failed: {error}");
     }
 
     // Hold the process open after printing the row until stdin reaches EOF so
     // the orchestrator can sample process CPU before the client exits.
+    let mut hold_failed = false;
     let mut stdin = tokio::io::stdin();
     let mut buf = [0u8; 4096];
     loop {
@@ -1090,12 +1104,13 @@ async fn client_main(cfg: ClientConfig) -> i32 {
             Ok(0) => break,
             Ok(_) => {}
             Err(error) => {
-                eprintln!("anchor-hyper client stdin read failed: {error}");
+                eprintln!("anchor-hyper client stdin read failed ({endpoint}): {error}");
+                hold_failed = true;
                 break;
             }
         }
     }
-    if failed > 0 {
+    if failed > 0 || hold_failed {
         1
     } else {
         0

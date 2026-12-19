@@ -17,9 +17,14 @@
 # exits 0 on stdin
 # EOF; each client run holds until stdin EOF, prints exactly one row in the
 # pinned key order with matching construction fields, completed > 0, failed = 0,
-# busy = 0, p50_ns <= p99_ns, and exits 0; synthetic row-parser controls reject
-# malformed rows; refused arguments exit nonzero with no row and `--help`
-# exits 0 with no row or process start. Measured values are never asserted.
+# busy = 0, p50_ns <= p99_ns, and exits 0 on stdin EOF; synthetic row-parser
+# controls reject malformed rows; refused arguments exit nonzero with no row and
+# `--help` exits 0 with no row or process start. A client stdout write/flush
+# failure (`/dev/full`) and an unreachable loopback endpoint each exit nonzero
+# within a bounded timeout with contextual stderr and no accepted row, while the
+# peer still exits 0 on stdin EOF; `set_nodelay` failure and stdin read errors
+# are not externally inducible at the process boundary and are recorded as
+# limits rather than asserted. Measured values are never asserted.
 # Run from the repository root inside one dev-shell invocation:
 #   nix develop "path:$PWD" -c bash bench/contracts/anchor-workloads.sh
 set -u
@@ -1334,5 +1339,110 @@ if start_server h2-max-streams "$BIN" --proto h2 --workload bodyless --max-strea
   run_client_case hyper-h2-max-streams hyper h2 bodyless single 1 1 default 8 8 none "$SERVER_PORT"
   stop_server h2-max-streams
 fi
+
+# --- Hyper client anchor failure paths -------------------------------------
+# Real loopback anchor-hyper processes at the process boundary only. Limits:
+# - `set_nodelay` failure is not inducible at the process boundary without
+#   fault injection (a healthy loopback socket accepts TCP_NODELAY), so it is
+#   not asserted here.
+# - A stdin read error (EIO) is not inducible through ordinary stdio
+#   redirection: EOF is the normal path and must still exit 0 (asserted below),
+#   and a directory redirect is rejected by the shell before the client runs.
+#   The hold/stdin-error path is therefore recorded as a limit, not claimed.
+if start_server h1-client-failure-paths "$BIN" --proto h1 --workload bodyless; then
+  # (a) Normal client row: stdin at EOF still prints one valid row and exits 0.
+  cf_normal_out="$WORKDIR/client-failure-normal.out"
+  cf_normal_err="$WORKDIR/client-failure-normal.err"
+  timeout 20s "$BIN" --role client --proto h1 --port "$SERVER_PORT" --runtime single \
+    --workload bodyless --warmup-ms 20 --duration-ms 150 \
+    </dev/null >"$cf_normal_out" 2>"$cf_normal_err"
+  cf_rc=$?
+  cf_row="$(grep -m1 '^cperf-client ' "$cf_normal_out" 2>/dev/null || true)"
+  cf_rows="$(grep -c '^cperf-client ' "$cf_normal_out" 2>/dev/null || true)"
+  cf_lines="$(wc -l <"$cf_normal_out" | tr -d '[:space:]')"
+  if [ "$cf_rc" -ne 0 ] || [ -z "$cf_row" ] || [ "$cf_rows" -ne 1 ] || [ "$cf_lines" -ne 1 ]; then
+    printf 'FAIL client-failure normal: exit %d rows=%s lines=%s\n' \
+      "$cf_rc" "$cf_rows" "$cf_lines" >&2
+    sed -n '1,5p' "$cf_normal_err" >&2
+    fail=1
+  elif ! check_row "$cf_row" hyper h1 bodyless single 1 1 default 8 1 none; then
+    printf 'FAIL client-failure normal: row validation failed\n  row: %s\n' "$cf_row" >&2
+    fail=1
+  else
+    printf 'PASS client-failure normal: exit 0 on stdin EOF with valid row %s\n' "$cf_row"
+  fi
+
+  # (b) Unwritable stdout: redirect stdout to /dev/full against a live peer.
+  # The client must fail within the bounded timeout with nonzero status, no
+  # accepted row, and stdout write/flush context on stderr; the peer stays up
+  # and exits 0 cleanly on stdin EOF below.
+  if [ -e /dev/full ] && [ -w /dev/full ]; then
+    cf_full_err="$WORKDIR/client-failure-stdout-full.err"
+    timeout 20s "$BIN" --role client --proto h1 --port "$SERVER_PORT" --runtime single \
+      --workload bodyless --warmup-ms 20 --duration-ms 150 \
+      </dev/null >/dev/full 2>"$cf_full_err"
+    cf_rc=$?
+    if [ "$cf_rc" -eq 124 ]; then
+      printf 'FAIL client-failure stdout-unwritable: timed out instead of failing on stdout error\n' >&2
+      fail=1
+    elif [ "$cf_rc" -eq 0 ]; then
+      printf 'FAIL client-failure stdout-unwritable: exited 0 after stdout write failure\n' >&2
+      sed -n '1,5p' "$cf_full_err" >&2
+      fail=1
+    elif grep -q '^cperf-client ' "$cf_full_err"; then
+      printf 'FAIL client-failure stdout-unwritable: emitted a cperf-client row\n' >&2
+      fail=1
+    elif ! grep -Eiq 'stdout.*(write|flush)' "$cf_full_err"; then
+      printf 'FAIL client-failure stdout-unwritable: stderr lacks stdout write/flush context\n' >&2
+      sed -n '1,5p' "$cf_full_err" >&2
+      fail=1
+    else
+      printf 'PASS client-failure stdout-unwritable: exit %d with stdout write/flush context and no accepted row\n' \
+        "$cf_rc"
+    fi
+  else
+    printf 'FAIL client-failure stdout-unwritable: /dev/full unavailable on this host\n' >&2
+    fail=1
+  fi
+
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    printf 'FAIL client-failure stdout-unwritable: peer exited before stdin EOF\n' >&2
+    fail=1
+  fi
+  cf_closed_port="$SERVER_PORT"
+  stop_server h1-client-failure-paths
+
+  # (c) Unreachable endpoint: the just-stopped loopback port is closed, so the
+  # client must fail nonzero within the bounded timeout with connect/endpoint
+  # context naming the endpoint and no cperf-client row.
+  cf_unreach_out="$WORKDIR/client-failure-unreachable.out"
+  cf_unreach_err="$WORKDIR/client-failure-unreachable.err"
+  timeout 20s "$BIN" --role client --proto h1 --port "$cf_closed_port" --runtime single \
+    --workload bodyless --warmup-ms 20 --duration-ms 150 \
+    </dev/null >"$cf_unreach_out" 2>"$cf_unreach_err"
+  cf_rc=$?
+  if [ "$cf_rc" -eq 124 ]; then
+    printf 'FAIL client-failure unreachable: timed out instead of failing on connect\n' >&2
+    fail=1
+  elif [ "$cf_rc" -eq 0 ]; then
+    printf 'FAIL client-failure unreachable: exited 0 against closed port %s\n' "$cf_closed_port" >&2
+    sed -n '1,5p' "$cf_unreach_err" >&2
+    fail=1
+  elif grep -q '^cperf-client ' "$cf_unreach_out"; then
+    printf 'FAIL client-failure unreachable: emitted a cperf-client row\n' >&2
+    fail=1
+  elif ! grep -Eiq 'connect|connection' "$cf_unreach_err" ||
+    ! grep -Fq "127.0.0.1:${cf_closed_port}" "$cf_unreach_err"; then
+    printf 'FAIL client-failure unreachable: stderr lacks connect/endpoint context for 127.0.0.1:%s\n' \
+      "$cf_closed_port" >&2
+    sed -n '1,5p' "$cf_unreach_err" >&2
+    fail=1
+  else
+    printf 'PASS client-failure unreachable: exit %d with connect/endpoint context for 127.0.0.1:%s and no row\n' \
+      "$cf_rc" "$cf_closed_port"
+  fi
+fi
+printf 'LIMIT client-failure set-nodelay: failure not inducible at the process boundary without fault injection; not asserted\n'
+printf 'LIMIT client-failure stdin-read-error: EIO not inducible via ordinary stdio redirection; not asserted\n'
 
 exit "$fail"

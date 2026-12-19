@@ -671,11 +671,14 @@ topology/pinning/load metadata, and derived `cperf-headroom` rows, with measured
 asserted. The historical client facade smoke benchmark `bench/contracts/client-facade-bench.sh`
 and its `cfbench` rows are preserved. The focused shape contract is
 `bench/contracts/client-perf-shape.sh` and the anchor workload contract is
-`bench/contracts/anchor-workloads.sh`; the prepared canonical pre-optimization baseline command is
+`bench/contracts/anchor-workloads.sh`. The full default matrix run is available as
 `nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh --rounds 3 --warmup-seconds 2 --measure-seconds 5 --out bench/results/client-perf-reference`
-(no reference-instance rows are recorded yet; the baseline run is bounded to all 13 arms for
+and is not required and has not been run or recorded here; no reference-instance rows are
+recorded yet. The bounded canonical pre-optimization baseline selection (all 13 arms for
 `bodyless`, `small`, `handshake`, and `backpressure` plus representative arms for `upload`,
-`streaming`, `duplex`, and `subscription`). Construction, workloads, limits, and commands are in
+`streaming`, `duplex`, and `subscription`, with 3 rounds, 2 s warmup, and 5 s measure) is owned
+outside this documentation change and will be finalized and recorded with its canonical rows in a
+later documentation commit. Construction, workloads, limits, and commands are in
 `docs/PERFORMANCE.md` under **Focused client performance harness**.
 
 The linked package READMEs describe their APIs and configuration; see [Further reading](#further-reading).
