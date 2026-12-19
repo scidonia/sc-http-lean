@@ -1026,8 +1026,9 @@ structure DirectCancelObs where
   lanes : Array LaneObs := #[]
 
 /-- Run one direct owner-lane `PinnedConn.recvWith?` step inside `route.run`: build the operation
-context from the connection route, record the owner lane and TID before and after the awaited
-call, and complete the route body from the operation's single continuation. -/
+context from the connection route, record the owner lane and TID before the step from the route
+context and after it from the callback-supplied context, and complete the route body from the
+operation's single continuation with that callback context. -/
 def directRecvWithRun (pc : LeanIn.Runtime.PinnedConn) (clock : LeanIn.Runtime.Clock)
     (controls : LeanIn.Runtime.PinnedRecvControls) (entered? : Option Gate)
     (countRef : IO.Ref Nat) (lanesRef : IO.Ref (Array LaneObs)) :
@@ -1041,14 +1042,14 @@ def directRecvWithRun (pc : LeanIn.Runtime.PinnedConn) (clock : LeanIn.Runtime.C
       let push := ownerPush pc'
       let opCtx := (LeanIn.Runtime.PinnedConn.route pc').opCtx token push
       (LeanIn.Runtime.PinnedConn.recvWith? pc' clock controls).step
-        (fun r (_ : LeanIn.Task.Ctx) => do
+        (fun r (ctx' : LeanIn.Task.Ctx) => do
           let afterTid ← tidNow
-          let afterLane := ctx.currentOwnerLane?
+          let afterLane := ctx'.currentOwnerLane?
           countRef.modify fun count => count + 1
           lanesRef.modify fun lanes => lanes.push
             { label := "recvWith?", beforeTid := beforeTid, afterTid := afterTid,
               beforeLane := beforeLane, afterLane := afterLane }
-          k (.ok r) ctx)
+          k (.ok r) ctx')
         opCtx
       match entered? with
       | some gate => gate.release
@@ -1074,8 +1075,10 @@ def directRecvWithBody (clock : LeanIn.Runtime.Clock)
           lanes := lanes }))
 
 /-- Run one direct owner-lane `PinnedConn.recvAsync` step inside `route.run`, recording its
-single callback outcome, count and owner-lane identity. The body returns immediately after the
-step arms; the caller stops the owner executor to drive the owner-close settlement. -/
+single callback outcome, count and owner-lane identity, with the after-lane read from the
+callback-supplied context and that context passed to the route continuation. The body returns
+immediately after the step arms; the caller stops the owner executor to drive the owner-close
+settlement. -/
 def directRecvAsyncStopBody (entered resultGate : Gate)
     (obsRef : IO.Ref DirectCancelObs) :
     LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
@@ -1087,16 +1090,16 @@ def directRecvAsyncStopBody (entered resultGate : Gate)
       let push := ownerPush pc'
       let opCtx := (LeanIn.Runtime.PinnedConn.route pc').opCtx token push
       (LeanIn.Runtime.PinnedConn.recvAsync pc' recvSize).step
-        (fun r (_ : LeanIn.Task.Ctx) => do
+        (fun r (ctx' : LeanIn.Task.Ctx) => do
           let afterTid ← tidNow
-          let afterLane := ctx.currentOwnerLane?
+          let afterLane := ctx'.currentOwnerLane?
           obsRef.modify fun obs =>
             { obs with outcomeClass := netRecvClass r, count := obs.count + 1,
                        lanes := obs.lanes.push
                          { label := "recvAsync", beforeTid := beforeTid, afterTid := afterTid,
                            beforeLane := beforeLane, afterLane := afterLane } }
           resultGate.release
-          k (.ok ()) ctx)
+          k (.ok ()) ctx')
         opCtx
       entered.release
       pure ()⟩)
@@ -1114,9 +1117,9 @@ def directCancelBody (opKind : Nat) (payload : ByteArray) (chunks : Array ByteAr
       let beforeLane := ctx.currentOwnerLane?
       let push := ownerPush pc'
       let opCtx := (LeanIn.Runtime.PinnedConn.route pc').opCtx token push
-      let recordOutcome (label outcomeClass : String) : IO Unit := do
+      let recordOutcome (ctx' : LeanIn.Task.Ctx) (label outcomeClass : String) : IO Unit := do
         let afterTid ← tidNow
-        let afterLane := ctx.currentOwnerLane?
+        let afterLane := ctx'.currentOwnerLane?
         obsRef.modify fun obs =>
           { obs with outcomeClass := outcomeClass, count := obs.count + 1,
                      lanes := obs.lanes.push
@@ -1124,21 +1127,21 @@ def directCancelBody (opKind : Nat) (payload : ByteArray) (chunks : Array ByteAr
                          beforeLane := beforeLane, afterLane := afterLane } }
       if opKind == 0 then
         (LeanIn.Runtime.PinnedConn.recvAsync pc' recvSize).step
-          (fun r (_ : LeanIn.Task.Ctx) => do
-            recordOutcome "recvAsync" (netRecvClass r)
-            k (.ok ()) ctx)
+          (fun r (ctx' : LeanIn.Task.Ctx) => do
+            recordOutcome ctx' "recvAsync" (netRecvClass r)
+            k (.ok ()) ctx')
           opCtx
       else if opKind == 1 then
         (LeanIn.Runtime.PinnedConn.sendAsync pc' payload).step
-          (fun r (_ : LeanIn.Task.Ctx) => do
-            recordOutcome "sendAsync" (netRecvClass r)
-            k (.ok ()) ctx)
+          (fun r (ctx' : LeanIn.Task.Ctx) => do
+            recordOutcome ctx' "sendAsync" (netRecvClass r)
+            k (.ok ()) ctx')
           opCtx
       else
         (LeanIn.Runtime.PinnedConn.sendAllAsync pc' chunks).step
-          (fun r (_ : LeanIn.Task.Ctx) => do
-            recordOutcome "sendAllAsync" (netRecvClass r)
-            k (.ok ()) ctx)
+          (fun r (ctx' : LeanIn.Task.Ctx) => do
+            recordOutcome ctx' "sendAllAsync" (netRecvClass r)
+            k (.ok ()) ctx')
           opCtx
       entered.release
       pure ()⟩)
@@ -1373,7 +1376,8 @@ def recordPendingRead (obsRef : IO.Ref PendingReadObs)
                    beforeLane := beforeLane, afterLane := afterLane } }
 
 /-- Arm a pending owner-lane `PinnedConn.recvAsync` in a direct step, complete the route body
-immediately, then close the live connection on the owner lane and park until the read settles. -/
+immediately, then close the live connection on the owner lane and park until the read settles.
+The pending read records its after-lane from the callback-supplied context. -/
 def directRecvAsyncCloseBody (slot : ResumeSlot) (obsRef : IO.Ref PendingReadObs) :
     LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
   let routeVal ← (LeanIn.Runtime.PinnedConn.route pc).run (fun pc' =>
@@ -1384,9 +1388,9 @@ def directRecvAsyncCloseBody (slot : ResumeSlot) (obsRef : IO.Ref PendingReadObs
       let push := ownerPush pc'
       let opCtx := (LeanIn.Runtime.PinnedConn.route pc').opCtx token push
       (LeanIn.Runtime.PinnedConn.recvAsync pc' recvSize).step
-        (fun r (_ : LeanIn.Task.Ctx) => do
+        (fun r (ctx' : LeanIn.Task.Ctx) => do
           let afterTid ← tidNow
-          let afterLane := ctx.currentOwnerLane?
+          let afterLane := ctx'.currentOwnerLane?
           recordPendingRead obsRef beforeTid afterTid beforeLane afterLane r
           slot.complete)
         opCtx
@@ -1402,7 +1406,8 @@ def directRecvAsyncCloseBody (slot : ResumeSlot) (obsRef : IO.Ref PendingReadObs
   | .abort error => throw error
 
 /-- Run one direct owner-lane pending `PinnedConn.recvAsync` control whose route body completes
-from the read continuation. -/
+from the read continuation, recording the after-lane and continuing the route body with the
+callback-supplied context. -/
 def directRecvAsyncReadBody (entered : Gate) (obsRef : IO.Ref PendingReadObs) :
     LeanIn.Runtime.PinnedConn → LeanIn.Runtime.Pinned Unit := fun pc => do
   let routeVal ← (LeanIn.Runtime.PinnedConn.route pc).run (fun pc' =>
@@ -1413,11 +1418,11 @@ def directRecvAsyncReadBody (entered : Gate) (obsRef : IO.Ref PendingReadObs) :
       let push := ownerPush pc'
       let opCtx := (LeanIn.Runtime.PinnedConn.route pc').opCtx token push
       (LeanIn.Runtime.PinnedConn.recvAsync pc' recvSize).step
-        (fun r (_ : LeanIn.Task.Ctx) => do
+        (fun r (ctx' : LeanIn.Task.Ctx) => do
           let afterTid ← tidNow
-          let afterLane := ctx.currentOwnerLane?
+          let afterLane := ctx'.currentOwnerLane?
           recordPendingRead obsRef beforeTid afterTid beforeLane afterLane r
-          k (.ok ()) ctx)
+          k (.ok ()) ctx')
         opCtx
       entered.release
       pure ()⟩)

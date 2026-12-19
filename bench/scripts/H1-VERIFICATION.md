@@ -5,10 +5,11 @@ old-shape request-throughput table for the serving arms (`h1-shared`, `h1-compat
 and a callgrind profile summary over 200 sequential keep-alive requests. Every figure below is a
 workstation development-loop baseline recorded from an executed run; the fixture behavior checks
 and drivers assert output shapes only and never assert measured values, while the document-shape
-phase asserts recorded documentation facts only. The current LeanIn pin is `v0.26.0` at commit
-`8e75510b78165c89c7d1f1207c4e1de42dc093f8`. The recorded baseline rows below are historical
+phase asserts recorded documentation facts only. The current LeanIn pin is `v0.26.1` at commit
+`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`. The recorded baseline rows below are historical
 workstation development-loop baselines from an earlier pin, recorded and never asserted; the
-final re-run at the current pin is recorded under
+historical LeanIn `v0.26.0` final re-run at commit
+`8e75510b78165c89c7d1f1207c4e1de42dc093f8` is recorded under
 **Recorded workstation development-loop final verification (LeanIn v0.26.0)**, while the earlier
 baselines remain as history.
 
