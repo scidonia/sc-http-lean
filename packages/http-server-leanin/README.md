@@ -43,7 +43,7 @@ require leanin from git "https://github.com/scidonia/leanin"@"v0.26.0"
 ```
 
 The manifest records LeanIn at revision `8e75510b78165c89c7d1f1207c4e1de42dc093f8` for the
-`v0.26.0` tag; the workspace's `sc_tls` entry stays at `v0.7.0`, inherited through
+`v0.26.0` tag; the workspace's `sc_tls` entry stays at `v0.8.0`, inherited through
 `transport-leanin`. The root `http` package has no dependencies and does not require this package,
 so the build runs from the package directory. The root dev shell provides the pinned toolchain,
 `libuv`, and OpenSSL the linked check executables need.

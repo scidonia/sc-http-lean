@@ -2143,7 +2143,7 @@ path, so their manifests inherit the adapters' resolved pins; the nested
 `http-server-leanin/check/contracts` package carries its own LeanIn requirement at the same
 `v0.26.0` tag.
 
-- `sc_tls` is pinned to the `v0.7.0` release tag (`bc21224`), so the delivered tree builds without
+- `sc_tls` is pinned to the `v0.8.0` release tag (`766d720`), so the delivered tree builds without
   a sibling checkout; it is the shared TLS session and its OpenSSL bridge, and the adapters keep
   the socket and feed the session. `v0.4.0` added an optional client certificate/key pair for mTLS
   and the typed `clientCertificate`/`clientKey`/`clientKeyCheck`/`clientIdentityRequired`
@@ -2171,6 +2171,9 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   from the effective trust file or those bundles is refused as `setup` before the handshake, and
   an allocation failure while probing the trust directories is `allocation`. An explicit `caFile`
   stands alone: with unusable store paths, a session that sets one verifies the peer.
+  `v0.8.0` adds record-free TLS 1.3 `Tls.Handshake` for future QUIC/h3 work, which this
+  repository does not adopt; `Tls.Session` behavior is unchanged, and the bridge requires
+  OpenSSL >=3.5.0 at compile time (the dev shell provides OpenSSL 3.5.8).
 
 - `transport-leanin`, `websocket-leanin`, and `http-server-leanin` pin LeanIn to the `v0.26.0`
   release tag (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`). It carries `cancelled` in
@@ -2179,7 +2182,7 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   keeps those two reasons distinct in the detail it
   reports, though both surface as `TransportLeanin.Error.connectFailed`. LeanIn supplies the
   concurrency runtime and the TCP carrier only: `v0.26.0` declares no `sc_tls` requirement and
-  ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.7.0`
+  ships no TLS module, so a route that needs TLS uses this repository's direct `sc_tls` `v0.8.0`
   requirement or the engine's own ownership. No tracked source imports a `LeanIn.Net.WebSocket`
   module; the WebSocket clients and handshake encode through the core
   `Http.WebSocket.Base64.encode`. The `leanin` package requirement remains for the TCP carrier and

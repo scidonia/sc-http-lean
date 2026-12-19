@@ -46,7 +46,9 @@ client facade benchmark and verification (LeanIn v0.26.0)**; the historical clie
 benchmark section is preserved as history. The current LeanIn pin is `v0.26.0` at
 commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8`; earlier recorded rows below are history and
 are not re-measured by this pin move, while the final H1 verification and final client facade
-sections below record the runs at this pin.
+sections below record the runs at this pin. The current `sc_tls` pin is `v0.8.0` at commit
+`766d720d0cc55416b634772b192f807265c2e6c2`; earlier recorded rows naming `v0.7.0`/`bc21224` are
+history and are not rewritten or re-measured.
 
 ## Construction
 
