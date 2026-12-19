@@ -2579,10 +2579,13 @@ incrementally on the connection's owner lane, not a buffered body read before di
 response body source streams through the route's owned width-4 blocking pool: `openReader` and
 each `next` pull run on the pool while the status and framing policy, head and body-piece sends,
 response write ordering and keep-alive decisions stay on the owner lane, as on `serve`'s
-`PinnedHandler` contract. Request head-byte and field-count caps, body caps, framing refusals
-(`400` malformed or duplicate framing, `501` unsupported final coding, `413` fixed body over cap
-before dispatch, `431` head or field count and chunked trailer over cap), keep-alive reuse and
-response policy are `serve`'s.
+`PinnedHandler` contract. Request limits and refusals follow `serve`: a request over the head-byte
+or field-count cap is refused with `431`, a declared fixed body over the configured body cap is
+refused with `413` before dispatch, malformed or duplicate framing is refused with `400`, and an
+unsupported final transfer coding is refused with `501`. A chunked body that crosses the
+configured body cap or a chunked trailer section that crosses the field-count cap after dispatch
+suppresses the handler's response and closes the connection without a numeric status, as on
+`serve`'s streaming path. Keep-alive reuse and response policy are `serve`'s.
 
 `requestLimits` applies the route's request bounds; `count?` bounds accepts on the runtime
 listener; `announce` receives the bound address and listener route once; `readControls` supplies
