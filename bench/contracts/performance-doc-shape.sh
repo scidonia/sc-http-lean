@@ -4513,9 +4513,12 @@ fi
 group_fail=0
 require_s3_fact provenance-build 'After each native build the script stores a deterministic provenance fingerprint (driver `Main.lean`/template, `lean-toolchain`, adapter `TransportLeanin`/`TransportStd` `.lean` files plus package `lakefile.lean`/`lake-manifest.json`, root `Http` `.lean` source, and dependency pins) at `bench/results/client-investigation/native-build/<pkg>/.lake/cinv-provenance`'
 require_s3_fact provenance-refusal 'the native `--no-build` path recomputes and compares it and refuses with a nonzero diagnostic before starting a peer or driver when the file is missing or stale.'
+require_s3_fact provenance-recipe 'The fingerprint also includes the generated scratch `lakefile.lean` and `lake-manifest.json` build configuration and a build-recipe marker'
+require_s3_fact provenance-clean-deps 'dependency validation requires both materialized and cached `leanin`/`sc_tls` worktrees to have clean tracked files at the manifest revision (`--untracked-files=no`)'
+require_s3_fact provenance-dirty-behavior 'where a dirty tracked source fails validation, a dirty cached copy is removed and re-copied from the clean source, and changed source or build configuration causes `--no-build` provenance refusal.'
 require_s3_fact provenance-meta '`cinv-meta` additionally records `native_provenance=` immediately after `execution=` (full 64-hex digest for native rows, `none` for interpreted rows).'
 if [ "$group_fail" -eq 0 ]; then
-  printf 'PASS s3-facts-provenance: native provenance file construction, refusal diagnostic, and native_provenance meta position facts present\n'
+  printf 'PASS s3-facts-provenance: native provenance construction, scratch build-config/recipe hashes, clean-tracked dep/dirty behavior, refusal diagnostic, and native_provenance meta position facts present\n'
 fi
 
 group_fail=0

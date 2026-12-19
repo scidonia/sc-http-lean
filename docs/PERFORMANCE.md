@@ -4670,7 +4670,13 @@ Host and toolchain metadata read from the raw run metadata and `metadata.txt` fi
   `lakefile.lean`/`lake-manifest.json`, root `Http` `.lean` source, and dependency pins) at
   `bench/results/client-investigation/native-build/<pkg>/.lake/cinv-provenance`; the native
   `--no-build` path recomputes and compares it and refuses with a nonzero diagnostic before
-  starting a peer or driver when the file is missing or stale. All metadata, rows, and
+  starting a peer or driver when the file is missing or stale. The fingerprint also includes
+  the generated scratch `lakefile.lean` and `lake-manifest.json` build configuration and a
+  build-recipe marker; dependency validation requires both materialized and cached
+  `leanin`/`sc_tls` worktrees to have clean tracked files at the manifest revision
+  (`--untracked-files=no`), where a dirty tracked source fails validation, a dirty cached copy
+  is removed and re-copied from the clean source, and changed source or build configuration
+  causes `--no-build` provenance refusal. All metadata, rows, and
   summaries record `execution=interpreted|native`; `cinv-meta` additionally records
   `native_provenance=` immediately after `execution=` (full 64-hex digest for native rows,
   `none` for interpreted rows).
