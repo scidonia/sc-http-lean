@@ -219,6 +219,151 @@ connect-placement, wake-key, owner-affinity, pinned-receive and outbound-mailbox
 stream policy contract `check/ClientStreamPolicyContract.lean`, described under
 Build and check.
 
+## Client facade
+
+`TransportLeanin.Client` is the direct-import facade for a multi-worker client, an opt-in shared
+origin pool, a worker-bound standalone client and owner-bound stream handles. Callers write
+`import TransportLeanin.Client`; the package root `TransportLeanin` does not re-export the module.
+The facade exposes `Error`, the configuration vocabulary (`ConnectionConfig`, `PoolKey`,
+`ConnectionConfig.poolKey`, `Config`, `Standalone.Config`), opaque `Client`, opaque `OriginPool`,
+opaque `Standalone` and the owner-bound `StreamHandle`; no `Subclient` declaration exists. The
+existing `Pool` and `H2` surfaces are unchanged.
+
+### Configuration and errors
+
+`ConnectionConfig` carries the connection-level settings for one destination: `protocol :
+Http.Protocol.Preference := .negotiate`, `tls : Http.Client.TlsConfig := {}`, `limits :
+Http.Wire.Limits := {}`, `recvChunkSize : UInt64 := 65536`, `connectTimeout :
+Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat 10000` and `resolver :
+LeanIn.Net.Resolver := default`.
+`ConnectionConfig.poolKey config origin` builds the `PoolKey` compatibility key: the canonical
+`origin` plus `protocol`, `tls`, `limits`, `recvChunkSize` and `connectTimeoutMs` (whole
+milliseconds, non-positive clamped to zero). Path, query and request headers never participate,
+and the function-valued `resolver` is excluded: two configurations differing only in resolver
+share an entry and use the resolver of the entry's opening owner. `PoolKey` derives `Repr`,
+`BEq` and `DecidableEq`; `ConnectionConfig` derives no `Repr` or `BEq` because `resolver` is
+function-valued.
+
+`Config` carries `connection : ConnectionConfig := {}`, `retry : Http.Policy.Retry.Policy Nat
+:= {}`, `redirectLimits : Http.Policy.Redirect.Limits := {}`, `maxBodyBytes : Nat :=
+Http.Wire.defaultMaxBodyBytes`, `maxConnections : Nat := 1`, `pendingLimit : Nat := 64`,
+`drainDeadlineMs : Nat := 5000`, `profile : Option Http.Client.Profile := none`, `signer :
+Option Http.Client.RequestSigner := none`, `now : IO Nat := pure 0` and `pool : Option
+OriginPool := none`. `maxConnections` bounds the HTTP/1.1 connections one worker opens per
+destination (the HTTP/2 connection is always one); `pendingLimit` bounds the per-worker pending
+queue; `drainDeadlineMs` is the finite drain deadline in milliseconds. `pool := none` keeps
+private per-worker state closed with the client; `pool := some pool` shares refcounted per-worker
+entries keyed by `PoolKey`.
+
+`Error` is an inductive refusal and lifecycle vocabulary whose constructors are kept distinct:
+`protocolRefused (Http.Protocol.Refusal)`, `unresolvedDestination (Url)`, `wrongDestination
+(expected actual : Http.Client.Origin)`, `unboundContext`, `wrongWorker (expected actual :
+Http.Session.OwnerToken)`, `wrongExecutor`, `busy (detail : String)`, `closing`, `closed`,
+`drainDeadline`, `connectionLost (detail : String)`, `goAwayUnprocessed (lastStreamId : UInt32)`,
+`transport (TransportLeanin.Error)` and `signer (Http.Client.SignerFailure)`. `Error.toString`
+and the `ToString Error` instance render one line naming the class and detail; a prose detail
+never stands in for a class.
+
+### Client
+
+`Client` is opaque with no public constructor, field or eliminator. `Client.new {cap : Nat}
+(e : LeanIn.Runtime.Executor cap) (config : Config) (controls : IO TransportLeanin.Controls) :
+IO (Except Error Client)` validates that a configured shared pool belongs to the same executor
+(`wrongExecutor`) and is not closed (`closed`), and allocates empty state without opening any
+socket.
+
+`Client.run (client : Client) (request : Request) : LeanIn.Task.Async (Except
+(Http.Session.Failure Error) Response)` and `Client.openStream (client : Client) (request :
+Request) (kind : Http.Session.StreamKind := .awaitOnly) (options : Http.Session.StreamOptions
+:= {}) : LeanIn.Task.Async (Except (Http.Session.StreamPolicyFailure Error) StreamHandle)` are
+`LeanIn.Task.Async` operations. Each call observes `Async.currentOwnerLane?` before any state
+access: an absent lane returns typed `unboundContext`, a foreign executor `wrongExecutor`, and a
+request is routed to that worker's private connection state keyed by `(worker, PoolKey)` and
+created lazily single-flight, or to the configured `OriginPool` entry. HTTP/2 uses strictly one
+connection per worker and destination with the server's `SETTINGS_MAX_CONCURRENT_STREAMS`
+admission and bounded FIFO pending queue; HTTP/1.1 uses the bounded per-worker pool with
+`maxConnections` (default 1) lazy growth, bounded FIFO queue and typed `busy` overflow before
+write. Profile defaults and request overrides, per-attempt/hop signing, retry, redirects and
+`maxBodyBytes` are applied by the shared policy: retry and replay follow the request's
+idempotence/replayability and signer `allowRetry`; a started request-body source is not replayed
+or followed across a replay-preserving redirect, while a body-dropping redirect is followed
+without reopening the source. On HTTP/2 a peer GOAWAY reports streams above `lastStreamId` as
+typed `goAwayUnprocessed`, drains streams at or below it without overlapping a replacement
+connection, and honours `drainDeadlineMs`; a transport loss fails active work with typed
+`connectionLost` without silent replay.
+
+`Client.close (client : Client) : IO (Option Error)` is an `IO` entry point callable from an
+unpinned task. It must not be called from one of the client executor's worker lanes: such a call
+returns `some (.busy ...)` without changing the client. Otherwise it marks the client closing
+first, so new and queued calls report typed `closing` (and `closed` after close), drains and
+closes every per-worker backend on its owner worker up to `drainDeadlineMs`, releases pooled
+references and closes entries whose last reference drops, marks the client closed, and returns
+the first typed close failure or `none` idempotently. Called on an already-stopped executor it
+marks the client closed and returns `none`. New operations on a stopping executor report typed
+`closed`; parked active actor work is bounded by the pinned actor and `PinnedEntry` settlement
+rather than an independent cancellation race. `Client.close` never requires the caller to run on
+every worker lane.
+
+### OriginPool
+
+`OriginPool` is opaque and opt-in through `Config.pool`. `OriginPool.new {cap : Nat} (e :
+LeanIn.Runtime.Executor cap) (controls : IO TransportLeanin.Controls) : IO OriginPool` creates
+an empty pool with no socket and no entry. Entries are keyed by `(worker, PoolKey)` and
+refcounted per referencing `Client`: clients on the same worker with the same key share one
+connection backend, and a differing key never shares. `Client.close` decrements the references it
+holds and closes an entry when its last reference drops. `OriginPool.close (pool : OriginPool) :
+IO Unit` refuses new retains and uses with typed `closed`, closes entries as their references
+drop, and is idempotent. `Standalone` never touches a pool.
+
+### Standalone
+
+`Standalone` is opaque and bound to the owner worker that constructs it.
+`Standalone.new {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Standalone.Config)
+(controls : IO TransportLeanin.Controls) : LeanIn.Task.Async (Except Error Standalone)` binds
+the current owner lane and plans the destination protocol through `Negotiation.plan` before any
+socket: cleartext `.negotiate` and `.http2` select one h2c prior-knowledge connection actor;
+`.http1` and `https` `.negotiate` select the bounded HTTP/1.1 pool; explicit `.http2` on
+`https`, `.http3` and unsupported schemes return typed `protocolRefused` (the adapter
+capabilities carry HTTP/1.1 over `http`/`https` and cleartext h2c prior knowledge only, with no
+HTTP/2 over TLS). The selection belongs
+to the instance only and never to a global cache; two standalones of one origin keep independent
+connections, and no registry or per-worker map is used.
+
+`Standalone.run` and `Standalone.openStream` have the same request and stream result types as
+`Client.run` and `Client.openStream` and apply the same shared policy. HTTP/1.1 serves
+await-only streams and refuses other kinds typed as `.refusal (.unsupportedKind kind)` before any
+pool work; HTTP/2 serves await-only, duplex and subscription streams. `Standalone.close :
+Standalone → LeanIn.Task.Async (Except Error (Option Error))` is owner-only, refuses queued work
+with `closing`, drains active work up to the deadline, closes its connection pool or connection
+and settles its pinned actor, and is idempotent. An absent lane returns typed `unboundContext`, a
+foreign executor `wrongExecutor` and another worker of the same executor `wrongWorker`; stream
+operations use the policy refusal vocabulary, so an absent lane is `.refusal .unboundContext`
+and another worker or executor is `.refusal .wrongWorker`.
+
+`Standalone.Config` carries `destination : Http.Client.DestinationConfig` (origin, protocol
+preference, TLS security, retry, redirect limits and body bound), `limits : Http.Wire.Limits :=
+{}`, `recvChunkSize : UInt64 := 65536`, `connectTimeout : Std.Time.Millisecond.Offset :=
+Std.Time.Millisecond.Offset.ofNat 10000`, `resolver : LeanIn.Net.Resolver := default`,
+`maxConnections : Nat := 1`,
+`pendingLimit : Nat := 64`, `drainDeadlineMs : Nat := 5000`, `profile : Option
+Http.Client.Profile := none`, `signer : Option Http.Client.RequestSigner := none` and `now :
+IO Nat := pure 0`.
+
+### StreamHandle
+
+`StreamHandle` is an opaque handle owned by the worker lane that opened it. Its operations
+`streamId?`, `next?`, `await`, `complete`, `cancel` and `deadline` all return `LeanIn.Task.Async
+(Except (Http.Session.StreamPolicyFailure Error) α)` and observe `Async.currentOwnerLane?`
+before touching the adapter: an absent lane returns `.refusal .unboundContext`; another worker
+or executor returns `.refusal .wrongWorker`; only the opening owner lane reaches the underlying
+session, stream or policy driver. Handles never migrate and delivered pieces stay on the owner
+lane. `streamId?` reports the stream identifier when the transport exposes one; `next?` pulls
+the next incremental event; `await` waits for the terminal response, draining the body under
+the handle's body bound (`options.maxBodyBytes` or the destination/client default); `complete`
+completes the client side; `cancel` and `deadline` deliver their per-stream signals. Because the
+handle's operations check the owner before touching the adapter, a refused call produces no
+adapter effect.
+
 ## Requirements
 
 The package depends on the root `http` package and two pinned runtime dependencies:
@@ -495,6 +640,44 @@ omitted, the check notes that those peer cases are skipped while setup/load refu
 All paths name artifact copies, never generated paths in the package tree.
 
 The package's checks stay here; the repository conformance suite does not collect them.
+
+The client facade behavior contract is `transport-leanin-client-facade-contract`. It runs from
+the package directory with its check-owned in-process loopback HTTP/1.1 and HTTP/2 peer on
+`127.0.0.1` ephemeral ports and a harness clock for drain deadlines; no external process, fixture
+file, public network, wall-clock sleep, elapsed-time assertion or model is used. It prints one
+`PASS <id>` or `FAIL <id>: detail` line per row and exits nonzero on any failure:
+
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake build transport-leanin-client-facade-contract &&
+  lake exe transport-leanin-client-facade-contract'
+```
+
+Its 24 rows cover the facade end to end: `CF1` multi-worker `Client` partition and owner
+resolution; `CF2` HTTP/2 single connection and stream-limit queue; `CF3` HTTP/1.1 default queue,
+typed `busy` and cancelled waiter; `CF4` HTTP/1.1 lazy growth and reuse; `CF5` HTTP/1.1
+backpressure, body bound and stream laziness; `CF6` per-standalone negotiation; `CF7` HTTP/2
+flow-control backpressure and consumer-gated `WINDOW_UPDATE`; `CF8` default-retry GOAWAY replay
+and no-replay controls; `CF9` GOAWAY drain deadline; `CF10` default-retry transport loss and
+failed-open controls; `CF11` HTTP/2 close lifecycle; `CF11-client` multi-worker `Client.close`
+and worker-stop outcomes; `CF12` `OriginPool` refcount, compatibility key and closing; `CF13`
+and `CF13-h2` standalone worker binding and no registry for HTTP/1.1 and HTTP/2; `CF14`,
+`CF14-client` and `CF14-h2` owner-bound stream handles, including `Client` handles and HTTP/2
+duplex and subscription kinds; `CF15-profile` defaults, redirects and body bound;
+`CF15-signer` signing per attempt and hop with destination binding, digest views and replay
+gating; `CF15-retry` retry policy semantics; `CF15-retry-buffered` buffered started-body
+retry/redirect control; `CF16` owner observation and pinned lifecycle; and `CF17-preserve` a
+compile-time preservation control that elaborates exact-signature bindings for the existing
+`TransportLeanin.pooledCarrier`/`pooledPool`/`sharedPooledPool`, `Connection`/`Stream`/`Takeover`/
+`Exchange` types and `H2`/`H2.Outbound` exports before printing its row.
+
+The existing `Pool` and `H2` surfaces and the root `Http` import closure are unchanged. The
+repository full gate is unchanged:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'lake build && for f in tests/*/Check.lean; do lake env lean --run "$f"; done && cd tests/suite && lake build && lake exe http-suite'
+```
 
 Three additional behavior contracts run from the package directory as their own executables:
 `transport-leanin-connect-race-contract` drives the public `TransportLeanin.connect` resolution
