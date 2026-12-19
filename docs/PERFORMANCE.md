@@ -4639,7 +4639,11 @@ Host and toolchain metadata read from the raw run metadata and `metadata.txt` fi
   `git_head=0d1287e1471fa8cfd2646b7e44b92cd062b85477`. Campaign 3 native timing and profile
   raw metadata records `git_head=5864fc1dd36f7a18afa47f950bb28c89820bdda5` with the working-tree
   script fixes for per-run driver directories and native dependency pin validation; client,
-  runtime, protocol and driver code are identical across the campaigns. Note: campaign1
+  runtime, protocol and driver code are identical across the campaigns. Campaign 4 native
+  profile raw metadata records `git_head=f6944ec05f3a287ebb046385cee2782111661bc3` and
+  `native_provenance=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6`
+  with client CPUs `25-28`; client, runtime, protocol and driver code are identical across the
+  campaigns. Note: campaign1
   profiles/timing ran before the handshake mapping correction commit, campaign2 handshake runs
   after; runtime code identical.
 - Every measurement command ran through
@@ -4651,7 +4655,9 @@ Host and toolchain metadata read from the raw run metadata and `metadata.txt` fi
 - Raw outputs are under untracked `bench/results/client-investigation/`: `campaign/`,
   `campaign2/`, `compare/`, and `timing/`, with combined raw logs `campaign-inner.log`,
   `campaign2-inner.log`, and `compare-inner.log`; `campaign3/` holds the additional native
-  timing and profile logs and their per-run directories. No raw artifacts are committed.
+  timing and profile logs and their per-run directories; `campaign4/` holds the 6 additional
+  native `lean-client-n2`/`n4`/`n8` h1/h2 `bodyless` profiles and their per-run directories,
+  logs, rows and metadata. No raw artifacts are committed.
 - The investigation script is `bench/scripts/run-client-investigation.sh` with `profile`,
   `timing`, and `compare` modes; `profile` gates a callgrind request window with
   `READY`/`GO`/`DONE` and `callgrind_control -i on/off` around exactly the requested number of
@@ -4717,10 +4723,12 @@ concurrency 1 (`60`/`10`), and `lean-standalone` h1/h2 and `std-standalone` h1 `
 h1 `streaming` (`60`/`10`), `lean-standalone` h1/h2 `handshake` `reuse` (`50`/`10`),
 `lean-client-n1` h1/h2 `upload` and `streaming` (`60`/`10`), `lean-client-n1` h1/h2 `handshake`
 `cold` (`25`/`10`) and `reuse` (`50`/`10`), `std-standalone` h1 `upload` (`60`/`10`), and
-`std-standalone` h1 `handshake` `reuse` (`50`/`10`); together the campaigns cover 25 native
-profiles (11 from campaigns 1-2 and 14 from campaign 3) plus 2 interpreted baselines, 27
-profiles in total. The two interpreted baselines used `lean-standalone` h1/h2 `bodyless`
-concurrency 1 with `3` requests and `1` warmup. All profile rows are pinned `server=24;client=25`.
+`std-standalone` h1 `handshake` `reuse` (`50`/`10`); campaign 4 adds `lean-client-n2`, `n4`
+and `n8` h1/h2 `bodyless` concurrency 8 (`80`/`20`); together the campaigns cover 31 native
+profiles (11 from campaigns 1-2, 14 from campaign 3, and 6 from campaign 4) plus 2 interpreted
+baselines, 33 profiles in total. The two interpreted baselines used `lean-standalone` h1/h2
+`bodyless` concurrency 1 with `3` requests and `1` warmup. Campaigns 1-3 profile rows are
+pinned `server=24;client=25`; campaign 4 profiles are pinned `server=24;client=25-28`.
 The compare rows ran selected arm/workload groups into `compare/h1-bodyless`,
 `compare/h2-bodyless`, `compare/handshake`, `compare/small`, `compare/streaming`, and
 `compare/subscription`, with server CPU `24` and client CPUs `25-28`.
@@ -5022,11 +5030,16 @@ h1 bodyless (`+1,282,138.7`), `lean-client-n1` h1 `streaming` is `2,091,589.4` I
 (`+2,530,668.9`); `h2_pull_p50` `812,338` ns versus `h2_open_p50` `85,873` ns on `n1` is `9.5x`,
 matching the standalone pull/open ratio (`9.2x`). The campaign 3 profiles use `20-60` requests
 per gated window and all show native symbol distributions rather than interpreted IR frames.
+Campaign 4 adds six 80-request native profiles (`lean-client-n2`, `n4`, `n8`, h1/h2
+`bodyless`, concurrency 8): their `Ir/req` ranges from `843,383.9` (`n2` h1) to `1,132,563.5`
+(`n8` h2), with `alloc calls/req` `9,392.3-10,629.4` and refcount calls/req
+`4,540.0-5,305.7`; `http-protocol` shares `2.9-8.5%` and `other` shares `1.9-8.0%` remain
+distinct per protocol/arm rather than interpreter-dominated.
 
 ### Native callgrind attribution across profiles
 
-The callgrind rows below are the 25 successful native compiled profiles (the two interpreted
-profiles are shown separately above, 27 successful profiles in total); each row is a
+The callgrind rows below are the 31 successful native compiled profiles (the two interpreted
+profiles are shown separately above, 33 successful profiles in total); each row is a
 request-window profile with warmup outside
 the `callgrind_control -i on/off` gate. `Ir` is the total instruction count printed by the
 summarizer; every category and bucket row is allocated exactly once by the summarizer's
@@ -5061,6 +5074,12 @@ Native profile summary:
 | `lean-client-n1` h2 `handshake` reuse native c1 (50) | 40,733,805 | 814,676.1 | 8,985.3 | 131,726.7 | 16.2% | 4.6% | 3.0% | 75.1% | 1.1% | `Ir/req = 40,733,805 / 50`; `alloc calls/req = 449,266 / 50`; `alloc Ir/req = 6,586,333 / 50`; share = category Ir / 40,733,805 * 100% |
 | `std-standalone` h1 `upload` native c1 (60) | 26,930,111 | 448,835.2 | 4,246.1 | 73,699.6 | 16.4% | 18.7% | 16.7% | 47.2% | 1.0% | `Ir/req = 26,930,111 / 60`; `alloc calls/req = 254,763 / 60`; `alloc Ir/req = 4,421,975 / 60`; share = category Ir / 26,930,111 * 100% |
 | `std-standalone` h1 `handshake` reuse native c1 (50) | 15,648,171 | 312,963.4 | 3,146.9 | 54,343.4 | 17.4% | 9.7% | 23.3% | 48.4% | 1.2% | `Ir/req = 15,648,171 / 50`; `alloc calls/req = 157,346 / 50`; `alloc Ir/req = 2,717,171 / 50`; share = category Ir / 15,648,171 * 100% |
+| `lean-client-n2` h1 `bodyless` native c8 (80) | 67,470,710 | 843,383.9 | 9,394.0 | 144,943.6 | 17.2% | 4.1% | 8.5% | 68.3% | 1.9% | `Ir/req = 67,470,710 / 80`; `alloc calls/req = 751,520 / 80`; `alloc Ir/req = 11,595,487 / 80`; share = category Ir / 67,470,710 * 100% |
+| `lean-client-n4` h1 `bodyless` native c8 (80) | 71,739,934 | 896,749.2 | 9,594.9 | 148,285.7 | 16.5% | 5.4% | 8.0% | 66.8% | 3.3% | `Ir/req = 71,739,934 / 80`; `alloc calls/req = 767,589 / 80`; `alloc Ir/req = 11,862,853 / 80`; share = category Ir / 71,739,934 * 100% |
+| `lean-client-n8` h1 `bodyless` native c8 (80) | 79,846,395 | 998,079.9 | 9,955.7 | 154,504.5 | 15.5% | 7.3% | 7.2% | 64.2% | 5.9% | `Ir/req = 79,846,395 / 80`; `alloc calls/req = 796,454 / 80`; `alloc Ir/req = 12,360,362 / 80`; share = category Ir / 79,846,395 * 100% |
+| `lean-client-n2` h2 `bodyless` native c8 (80) | 69,096,586 | 863,707.3 | 9,392.3 | 137,777.7 | 16.0% | 5.4% | 2.9% | 73.4% | 2.3% | `Ir/req = 69,096,586 / 80`; `alloc calls/req = 751,381 / 80`; `alloc Ir/req = 11,022,215 / 80`; share = category Ir / 69,096,586 * 100% |
+| `lean-client-n4` h2 `bodyless` native c8 (80) | 76,725,886 | 959,073.6 | 9,902.7 | 146,869.3 | 15.3% | 6.9% | 4.2% | 69.1% | 4.5% | `Ir/req = 76,725,886 / 80`; `alloc calls/req = 792,215 / 80`; `alloc Ir/req = 11,749,544 / 80`; share = category Ir / 76,725,886 * 100% |
+| `lean-client-n8` h2 `bodyless` native c8 (80) | 90,605,077 | 1,132,563.5 | 10,629.4 | 160,056.3 | 14.1% | 9.3% | 5.3% | 63.3% | 8.0% | `Ir/req = 90,605,077 / 80`; `alloc calls/req = 850,350 / 80`; `alloc Ir/req = 12,804,506 / 80`; share = category Ir / 90,605,077 * 100% |
 
 Native bucket Ir/request (all 14 buckets; each cell is `bucket Ir / requests`, in Ir per
 request):
@@ -5092,6 +5111,12 @@ request):
 | `lean-client-n1` h2 handshake reuse (50) | 8,888.0 | 12,041.7 | 11,522.6 | 208,289.6 | 131,726.7 | 0.0 | 16,664.4 | 22,496.0 | 164.0 | 1,871.3 | 24,374.6 | 330,117.9 | 37,346.1 | 9,173.3 | `bucket Ir/req = bucket Ir / 50`; `alloc Ir/req = 6,586,333 / 50` |
 | `std-standalone` h1 upload (60) | 579.0 | 0.0 | 2,294.7 | 62,835.1 | 73,699.6 | 1,594.0 | 977.0 | 0.0 | 1,335.0 | 4,069.6 | 74,993.5 | 138,142.3 | 83,783.1 | 4,532.4 | `bucket Ir/req = bucket Ir / 60`; `alloc Ir/req = 4,421,975 / 60` |
 | `std-standalone` h1 handshake reuse (50) | 579.0 | 0.0 | 779.5 | 44,159.6 | 54,343.4 | 0.0 | 339.4 | 0.0 | 477.7 | 852.2 | 72,958.0 | 104,411.8 | 30,419.7 | 3,643.2 | `bucket Ir/req = bucket Ir / 50`; `alloc Ir/req = 2,717,171 / 50` |
+| `lean-client-n2` h1 bodyless c8 (80) | 12,021.0 | 24,203.7 | 10,690.8 | 211,547.2 | 144,943.6 | 0.0 | 23,356.0 | 0.0 | 4,330.3 | 1,806.3 | 71,500.4 | 288,430.1 | 34,773.8 | 15,780.7 | `bucket Ir/req = bucket Ir / 80`; `alloc Ir/req = 11,595,487 / 80` |
+| `lean-client-n4` h1 bodyless c8 (80) | 12,021.0 | 24,310.6 | 11,241.4 | 218,997.9 | 148,285.7 | 0.0 | 24,591.8 | 0.0 | 4,348.9 | 2,984.9 | 71,500.4 | 300,903.0 | 48,177.3 | 29,386.3 | `bucket Ir/req = bucket Ir / 80`; `alloc Ir/req = 11,862,853 / 80` |
+| `lean-client-n8` h1 bodyless c8 (80) | 12,021.0 | 24,562.5 | 12,108.8 | 232,703.0 | 154,504.5 | 0.0 | 26,900.8 | 0.0 | 4,386.2 | 3,216.6 | 71,500.4 | 324,534.7 | 73,104.0 | 58,537.5 | `bucket Ir/req = bucket Ir / 80`; `alloc Ir/req = 12,360,362 / 80` |
+| `lean-client-n2` h2 bodyless c8 (80) | 8,979.1 | 12,118.3 | 11,947.5 | 215,891.6 | 137,777.7 | 0.0 | 16,696.3 | 22,502.1 | 164.0 | 1,685.1 | 25,380.2 | 344,017.0 | 46,265.7 | 20,282.7 | `bucket Ir/req = bucket Ir / 80`; `alloc Ir/req = 11,022,215 / 80` |
+| `lean-client-n4` h2 bodyless c8 (80) | 9,161.4 | 12,331.4 | 12,345.1 | 224,331.5 | 146,869.3 | 0.0 | 16,944.3 | 22,514.3 | 164.0 | 1,697.1 | 40,344.4 | 362,970.1 | 66,368.6 | 43,032.1 | `bucket Ir/req = bucket Ir / 80`; `alloc Ir/req = 11,749,544 / 80` |
+| `lean-client-n8` h2 bodyless c8 (80) | 9,525.9 | 12,770.2 | 12,748.9 | 243,080.2 | 160,056.3 | 0.0 | 17,253.2 | 22,538.8 | 164.0 | 1,692.6 | 60,385.4 | 396,922.4 | 105,046.0 | 90,379.5 | `bucket Ir/req = bucket Ir / 80`; `alloc Ir/req = 12,804,506 / 80` |
 
 Bucket shares for the native `lean-standalone` h1 `bodyless` row are: refcount-mark `25.6%`
 (`20,495,715 / 80,093,415`), alloc `17.4%` (`13,905,225 / 80,093,415`), runtime-other `34.3%`
@@ -5149,6 +5174,24 @@ Top self symbols per request (symbols are the summarizer's percent-decoded raw s
 | `std-standalone` h1 bodyless (100) | `lp_http___private_Init_While_0__repeatM_erased___at___00Http_Wire_splitCrlf_spec__0___redArg` | 3.0 | 9,552.0 | `calls/req = 300 / 100`; `Ir/req = 955,200 / 100` |
 | `std-standalone` h1 bodyless (100) | `l_List_reverseAux___redArg` | 56.1 | 7,201.4 | `calls/req = 5,606 / 100`; `Ir/req = 720,138 / 100` |
 | `std-standalone` h1 bodyless (100) | `lp_http___private_Init_While_0__repeatM_erased___at___00Http_Wire_hasBareLf_spec__0___redArg` | 3.0 | 6,579.0 | `calls/req = 300 / 100`; `Ir/req = 657,900 / 100` |
+| `lean-client-n2` h1 bodyless c8 (80) | `lean_dec_ref_cold` | 3,577.8 | 95,300.0 | `calls/req = 286,221 / 80`; `Ir/req = 7,623,998 / 80` |
+| `lean-client-n2` h1 bodyless c8 (80) | `lean_mark_mt` | 178.6 | 81,188.6 | `calls/req = 14,289 / 80`; `Ir/req = 6,495,090 / 80` |
+| `lean-client-n2` h1 bodyless c8 (80) | `mi_free` | 3,210.1 | 64,192.4 | `calls/req = 256,806 / 80`; `Ir/req = 5,135,389 / 80` |
+| `lean-client-n4` h1 bodyless c8 (80) | `lean_dec_ref_cold` | 3,725.9 | 99,256.4 | `calls/req = 298,073 / 80`; `Ir/req = 7,940,515 / 80` |
+| `lean-client-n4` h1 bodyless c8 (80) | `lean_mark_mt` | 187.0 | 84,592.6 | `calls/req = 14,961 / 80`; `Ir/req = 6,767,411 / 80` |
+| `lean-client-n4` h1 bodyless c8 (80) | `mi_free` | 3,287.3 | 65,725.9 | `calls/req = 262,987 / 80`; `Ir/req = 5,258,072 / 80` |
+| `lean-client-n8` h1 bodyless c8 (80) | `lean_dec_ref_cold` | 3,963.7 | 106,153.0 | `calls/req = 317,098 / 80`; `Ir/req = 8,492,242 / 80` |
+| `lean-client-n8` h1 bodyless c8 (80) | `lean_mark_mt` | 201.4 | 91,055.8 | `calls/req = 16,115 / 80`; `Ir/req = 7,284,463 / 80` |
+| `lean-client-n8` h1 bodyless c8 (80) | `mi_free` | 3,425.6 | 68,459.9 | `calls/req = 274,048 / 80`; `Ir/req = 5,476,796 / 80` |
+| `lean-client-n2` h2 bodyless c8 (80) | `lean_mark_mt` | 130.0 | 93,902.0 | `calls/req = 10,399 / 80`; `Ir/req = 7,512,160 / 80` |
+| `lean-client-n2` h2 bodyless c8 (80) | `lean_dec_ref_cold` | 3,886.2 | 82,969.1 | `calls/req = 310,900 / 80`; `Ir/req = 6,637,526 / 80` |
+| `lean-client-n2` h2 bodyless c8 (80) | `mi_free` | 2,998.0 | 59,947.6 | `calls/req = 239,842 / 80`; `Ir/req = 4,795,806 / 80` |
+| `lean-client-n4` h2 bodyless c8 (80) | `lean_mark_mt` | 132.7 | 96,125.4 | `calls/req = 10,613 / 80`; `Ir/req = 7,690,031 / 80` |
+| `lean-client-n4` h2 bodyless c8 (80) | `lean_dec_ref_cold` | 4,121.1 | 89,250.8 | `calls/req = 329,690 / 80`; `Ir/req = 7,140,065 / 80` |
+| `lean-client-n4` h2 bodyless c8 (80) | `mi_free` | 3,223.2 | 64,443.4 | `calls/req = 257,859 / 80`; `Ir/req = 5,155,474 / 80` |
+| `lean-client-n8` h2 bodyless c8 (80) | `lean_mark_mt` | 136.3 | 103,593.1 | `calls/req = 10,905 / 80`; `Ir/req = 8,287,445 / 80` |
+| `lean-client-n8` h2 bodyless c8 (80) | `lean_dec_ref_cold` | 4,486.1 | 99,943.9 | `calls/req = 358,892 / 80`; `Ir/req = 7,995,513 / 80` |
+| `lean-client-n8` h2 bodyless c8 (80) | `mi_free` | 3,539.1 | 70,725.4 | `calls/req = 283,129 / 80`; `Ir/req = 5,658,031 / 80` |
 | `lean-standalone` h2 upload (60) | `lean_mark_mt` | 517.5 | 319,629.2 | `calls/req = 31,048 / 60`; `Ir/req = 19,177,750 / 60` |
 | `lean-standalone` h2 upload (60) | `lean_dec_ref_cold` | 14,656.6 | 279,760.0 | `calls/req = 879,397 / 60`; `Ir/req = 16,785,598 / 60` |
 | `lean-standalone` h2 upload (60) | `mi_free` | 10,361.3 | 207,103.2 | `calls/req = 621,678 / 60`; `Ir/req = 12,426,191 / 60` |
@@ -5232,6 +5275,12 @@ attributed to each bucket by the summarizer's first-match classifier):
 | `lean-client-n1` h2 handshake reuse (50) | 121.0 | 236.4 | 414.6 | 4,367.5 | 8,985.3 | 0.0 | 511.4 | 326.0 | 2.0 | 53.2 | 219.0 | `bucket calls/req = bucket calls / 50` |
 | `std-standalone` h1 upload (60) | 4.0 | 0.0 | 102.8 | 1,136.0 | 4,246.1 | 4.0 | 51.0 | 0.0 | 35.9 | 81.3 | 979.0 | `bucket calls/req = bucket calls / 60` |
 | `std-standalone` h1 handshake reuse (50) | 4.0 | 0.0 | 35.2 | 708.7 | 3,146.9 | 0.0 | 17.9 | 0.0 | 12.8 | 10.4 | 959.0 | `bucket calls/req = bucket calls / 50` |
+| `lean-client-n2` h1 bodyless c8 (80) | 251.0 | 450.7 | 421.2 | 4,540.0 | 9,394.0 | 0.0 | 545.9 | 0.0 | 67.3 | 41.6 | 948.0 | `bucket calls/req = bucket calls / 80` |
+| `lean-client-n4` h1 bodyless c8 (80) | 251.0 | 452.6 | 448.1 | 4,700.5 | 9,594.9 | 0.0 | 568.7 | 0.0 | 67.6 | 48.5 | 948.0 | `bucket calls/req = bucket calls / 80` |
+| `lean-client-n8` h1 bodyless c8 (80) | 251.0 | 457.3 | 478.7 | 4,959.4 | 9,955.7 | 0.0 | 607.2 | 0.0 | 68.2 | 48.7 | 948.0 | `bucket calls/req = bucket calls / 80` |
+| `lean-client-n2` h2 bodyless c8 (80) | 122.2 | 237.6 | 463.8 | 4,639.7 | 9,392.3 | 0.0 | 512.4 | 326.1 | 2.0 | 42.5 | 223.8 | `bucket calls/req = bucket calls / 80` |
+| `lean-client-n4` h2 bodyless c8 (80) | 124.6 | 241.1 | 493.7 | 4,907.9 | 9,902.7 | 0.0 | 521.8 | 326.2 | 2.0 | 41.6 | 294.9 | `bucket calls/req = bucket calls / 80` |
+| `lean-client-n8` h2 bodyless c8 (80) | 129.5 | 248.3 | 518.2 | 5,305.7 | 10,629.4 | 0.0 | 532.0 | 326.4 | 2.0 | 37.9 | 389.8 | `bucket calls/req = bucket calls / 80` |
 
 Key syscall call counts per request (`calls/req = syscall calls / requests`; `-` means the raw
 summary emitted no row for that symbol):
@@ -5263,6 +5312,12 @@ summary emitted no row for that symbol):
 | `lean-client-n1` h2 handshake reuse (50) | 3.2 | 3.0 | 209.3 | 209.3 | 53.1 | 2.0 | 4.1 | 2.0 | 4.0 | 2.0 | - | `calls/req = syscall calls / 50`; read 158, write 151, uv_mutex_lock 10,464, uv_async_send 2,655, uv_timer_start 101, uv\_\_io_poll 101 |
 | `std-standalone` h1 upload (60) | 12.8 | 20.7 | 33.8 | 35.5 | 12.3 | - | - | 21.5 | 43.2 | 21.5 | 14.0 | `calls/req = syscall calls / 60`; read 769, write 1,242, uv_mutex_lock 2,030, uv_async_send 740, uv\_\_io_poll 1,291 |
 | `std-standalone` h1 handshake reuse (50) | 4.9 | 4.8 | 10.4 | 11.9 | 4.0 | - | - | 6.4 | 13.5 | 6.4 | 5.6 | `calls/req = syscall calls / 50`; read 247, write 240, uv_mutex_lock 519, uv_async_send 201, uv\_\_io_poll 319 |
+| `lean-client-n2` h1 bodyless c8 (80) | 3.1 | 3.0 | 186.2 | 186.2 | 64.5 | 2.0 | 4.0 | 2.0 | 4.0 | 2.0 | - | `calls/req = syscall calls / 80`; uv_mutex_lock 14,892, uv_mutex_unlock 14,892, uv_async_send 5,156, uv_timer_stop 324, uv\_\_hrtime 320, read 248, write 241, uv\_\_io_poll 160, uv_run 160, uv_timer_start 160 |
+| `lean-client-n4` h1 bodyless c8 (80) | 3.1 | 3.0 | 312.9 | 312.9 | 127.7 | 2.0 | 4.0 | 2.0 | 4.0 | 2.0 | - | `calls/req = syscall calls / 80`; uv_mutex_lock 25,032, uv_mutex_unlock 25,032, uv_async_send 10,216, uv_timer_stop 324, uv\_\_hrtime 320, read 248, write 241, uv\_\_io_poll 160, uv_run 160, uv_timer_start 160 |
+| `lean-client-n8` h1 bodyless c8 (80) | 3.1 | 3.0 | 571.8 | 571.8 | 256.9 | 2.0 | 4.1 | 2.0 | 4.0 | 2.0 | - | `calls/req = syscall calls / 80`; uv_mutex_lock 45,744, uv_mutex_unlock 45,744, uv_async_send 20,552, uv_timer_stop 330, uv\_\_hrtime 320, read 248, write 241, uv\_\_io_poll 160, uv_run 160, uv_timer_start 160 |
+| `lean-client-n2` h2 bodyless c8 (80) | 3.1 | 3.0 | 310.0 | 310.0 | 103.4 | 2.0 | 4.2 | 2.1 | 4.1 | 2.1 | - | `calls/req = syscall calls / 80`; uv_mutex_lock 24,802, uv_mutex_unlock 24,802, uv_async_send 8,269, uv_timer_stop 332, uv\_\_hrtime 328, read 250, write 243, uv\_\_io_poll 165, uv_run 165, uv_timer_start 164 |
+| `lean-client-n4` h2 bodyless c8 (80) | 4.4 | 4.3 | 514.4 | 514.4 | 204.6 | 3.4 | 7.0 | 3.5 | 6.8 | 3.5 | - | `calls/req = syscall calls / 80`; uv_mutex_lock 41,150, uv_mutex_unlock 41,150, uv_async_send 16,371, uv_timer_stop 559, uv\_\_hrtime 548, read 355, write 348, uv\_\_io_poll 277, uv_run 277, uv_timer_start 275 |
+| `lean-client-n8` h2 bodyless c8 (80) | 5.4 | 5.3 | 926.9 | 926.9 | 410.0 | 4.4 | 9.1 | 4.5 | 8.8 | 4.5 | - | `calls/req = syscall calls / 80`; uv_mutex_lock 74,152, uv_mutex_unlock 74,152, uv_async_send 32,799, uv_timer_stop 725, uv\_\_hrtime 706, read 430, write 423, uv\_\_io_poll 359, uv_run 359, uv_timer_start 352 |
 
 ### Blocking-pool attribution
 
@@ -5311,13 +5366,20 @@ the `body-source-reader` bucket. Values are the summarizer's `blocking-pool` agg
 | `lean-standalone` h2 `upload` c1 (60) | 191.5 | 10762.3 | 0.356% | `calls/req = 11,488 / 60`; `Ir/req = 645,736 / 60`; `share = blocking-pool Ir / total Ir * 100%` |
 | `std-standalone` h1 `handshake` reuse c1 (50) | 0.0 | 0.0 | 0.000% | `calls/req = 0 / 50`; `Ir/req = 0 / 50`; `share = blocking-pool Ir / total Ir * 100%` |
 | `std-standalone` h1 `upload` c1 (60) | 0.0 | 0.0 | 0.000% | `calls/req = 0 / 60`; `Ir/req = 0 / 60`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n2` h1 `bodyless` c8 (80) | 21.1 | 1,154.5 | 0.137% | `calls/req = 1,684 / 80`; `Ir/req = 92,364 / 80`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n4` h1 `bodyless` c8 (80) | 21.1 | 1,158.1 | 0.129% | `calls/req = 1,688 / 80`; `Ir/req = 92,648 / 80`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n8` h1 `bodyless` c8 (80) | 21.2 | 1,165.2 | 0.117% | `calls/req = 1,696 / 80`; `Ir/req = 93,216 / 80`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n2` h2 `bodyless` c8 (80) | 31.0 | 1,521.9 | 0.176% | `calls/req = 2,482 / 80`; `Ir/req = 121,754 / 80`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n4` h2 `bodyless` c8 (80) | 31.1 | 1,523.8 | 0.159% | `calls/req = 2,486 / 80`; `Ir/req = 121,902 / 80`; `share = blocking-pool Ir / total Ir * 100%` |
+| `lean-client-n8` h2 `bodyless` c8 (80) | 31.2 | 1,527.5 | 0.135% | `calls/req = 2,494 / 80`; `Ir/req = 122,198 / 80`; `share = blocking-pool Ir / total Ir * 100%` |
 
 ### Per-surface comparison
 
 Native timing and callgrind attribution for the client surfaces on the same peer; the callgrind
 column is the matching native profile row (the n1 bodyless profiles are concurrency 8, while
 timing rows are c1 unless noted; campaign 3 n1 upload/streaming/handshake profiles are c1 and
-their rows state the request count). `CPU/req = window_cpu_s * 1e6 / completed`.
+their rows state the request count; campaign 4 n2/n4/n8 bodyless profiles are concurrency 8
+matching their timing rows). `CPU/req = window_cpu_s * 1e6 / completed`.
 
 | Surface / arm | Protocol | Timing row | req/s | p50 (us) | CPU/req (us) | callgrind Ir/req | alloc calls/req | refcount calls/req | pinned calls/req | Unit and construction |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -5325,12 +5387,12 @@ their rows state the request count). `CPU/req = window_cpu_s * 1e6 / completed`.
 | `lean-standalone` | h2 | bodyless c1 mc1 m8 | 4,705.000 | 208.537 | 201.9 | 811,689.5 | 8,886.9 | 4,302.8 | 235.3 | timing: `CPU/req = 0.760 * 1e6 / 3,764`; callgrind: stand h2 bodyless 100 requests |
 | `lean-client-n1` | h1 | bodyless c1 mc1 | 6,908.750 | 126.110 | 132.1 | 806,770.6 | 9,061.6 | 4,339.2 | 449.2 | timing c1; callgrind is n1 h1 bodyless c8 profile (80 requests), `806,770.6 = 64,541,649 / 80` |
 | `lean-client-n1` | h2 | bodyless c1 mc1 m8 | 4,516.250 | 204.700 | 207.6 | 816,241.3 | 8,958.5 | 4,358.7 | 235.9 | timing c1; callgrind is n1 h2 bodyless c8 profile (80 requests), `816,241.3 = 65,299,308 / 80` |
-| `lean-client-n2` | h1 | bodyless c8 m1, CPUs 25-28 | 11,917.500 | 142.081 | 137.4 | not profiled | not profiled | not profiled | not profiled | timing campaign 2; `CPU/req = 1.310 * 1e6 / 9,534`; n2 was not in the callgrind selection |
-| `lean-client-n2` | h2 | bodyless c8 m8, CPUs 25-28 | 8,426.250 | 210.922 | 206.2 | not profiled | not profiled | not profiled | not profiled | timing campaign 2; `CPU/req = 1.390 * 1e6 / 6,741` |
-| `lean-client-n4` | h1 | bodyless c8 m1, CPUs 25-28 | 19,465.000 | 178.320 | 167.0 | not profiled | not profiled | not profiled | not profiled | timing campaign 2; `CPU/req = 2.600 * 1e6 / 15,572`; single-CPU campaign 1 row was 7,510.000 req/s |
-| `lean-client-n4` | h2 | bodyless c8 m8, CPUs 25-28 | 14,472.500 | 261.599 | 235.8 | not profiled | not profiled | not profiled | not profiled | timing campaign 2; `CPU/req = 2.730 * 1e6 / 11,578`; single-CPU campaign 1 row was 5,596.250 req/s |
-| `lean-client-n8` | h1 | bodyless c8 m1, CPUs 25-28 | 17,207.500 | 409.060 | 188.9 | not profiled | not profiled | not profiled | not profiled | timing campaign 2; `CPU/req = 2.600 * 1e6 / 13,766`; single-CPU campaign 1 row was 7,267.500 req/s |
-| `lean-client-n8` | h2 | bodyless c8 m8, CPUs 25-28 | 13,755.000 | 546.853 | 265.4 | not profiled | not profiled | not profiled | not profiled | timing campaign 2; `CPU/req = 2.920 * 1e6 / 11,004`; single-CPU campaign 1 row was 5,491.250 req/s |
+| `lean-client-n2` | h1 | bodyless c8 m1, CPUs 25-28 | 11,917.500 | 142.081 | 137.4 | 843,383.9 | 9,394.0 | 4,540.0 | 450.7 | timing: `CPU/req = 1.310 * 1e6 / 9,534`; callgrind campaign 4: `Ir/req = 67,470,710 / 80`; alloc calls/req = `751,520 / 80`; refcount calls/req = `363,200 / 80`; pinned calls/req = `36,053 / 80` |
+| `lean-client-n2` | h2 | bodyless c8 m8, CPUs 25-28 | 8,426.250 | 210.922 | 206.2 | 863,707.3 | 9,392.3 | 4,639.7 | 237.6 | timing: `CPU/req = 1.390 * 1e6 / 6,741`; callgrind campaign 4: `Ir/req = 69,096,586 / 80`; alloc calls/req = `751,381 / 80`; refcount calls/req = `371,177 / 80`; pinned calls/req = `19,010 / 80` |
+| `lean-client-n4` | h1 | bodyless c8 m1, CPUs 25-28 | 19,465.000 | 178.320 | 167.0 | 896,749.2 | 9,594.9 | 4,700.5 | 452.6 | timing: `CPU/req = 2.600 * 1e6 / 15,572`; callgrind campaign 4: `Ir/req = 71,739,934 / 80`; alloc calls/req = `767,589 / 80`; refcount calls/req = `376,041 / 80`; pinned calls/req = `36,209 / 80`; single-CPU campaign 1 row was 7,510.000 req/s |
+| `lean-client-n4` | h2 | bodyless c8 m8, CPUs 25-28 | 14,472.500 | 261.599 | 235.8 | 959,073.6 | 9,902.7 | 4,907.9 | 241.1 | timing: `CPU/req = 2.730 * 1e6 / 11,578`; callgrind campaign 4: `Ir/req = 76,725,886 / 80`; alloc calls/req = `792,215 / 80`; refcount calls/req = `392,631 / 80`; pinned calls/req = `19,288 / 80`; single-CPU campaign 1 row was 5,596.250 req/s |
+| `lean-client-n8` | h1 | bodyless c8 m1, CPUs 25-28 | 17,207.500 | 409.060 | 188.9 | 998,079.9 | 9,955.7 | 4,959.4 | 457.3 | timing: `CPU/req = 2.600 * 1e6 / 13,766`; callgrind campaign 4: `Ir/req = 79,846,395 / 80`; alloc calls/req = `796,454 / 80`; refcount calls/req = `396,755 / 80`; pinned calls/req = `36,584 / 80`; single-CPU campaign 1 row was 7,267.500 req/s |
+| `lean-client-n8` | h2 | bodyless c8 m8, CPUs 25-28 | 13,755.000 | 546.853 | 265.4 | 1,132,563.5 | 10,629.4 | 5,305.7 | 248.3 | timing: `CPU/req = 2.920 * 1e6 / 11,004`; callgrind campaign 4: `Ir/req = 90,605,077 / 80`; alloc calls/req = `850,350 / 80`; refcount calls/req = `424,453 / 80`; pinned calls/req = `19,865 / 80`; single-CPU campaign 1 row was 5,491.250 req/s |
 | `lean-originpool` | h1 | bodyless c8 mc1 | 8,130.000 | 964.396 | 116.9 | not profiled | not profiled | not profiled | not profiled | timing: `CPU/req = 0.760 * 1e6 / 6,504`; callgrind selection profiled originpool h2 only |
 | `lean-originpool` | h2 | bodyless c8 mc1 m8 | 5,210.000 | 1,382.532 | 172.7 | 812,226.7 | 8,947.9 | 4,365.1 | 235.6 | timing: `CPU/req = 0.720 * 1e6 / 4,168`; callgrind: origin h2 bodyless 60 requests, `Ir/req = 48,733,600 / 60` |
 | `std-standalone` | h1 | bodyless c1 mc1 | 4,871.250 | 202.786 | 195.0 | 309,749.2 | 3,138.5 | 707.9 | 0.0 | timing: `CPU/req = 0.760 * 1e6 / 3,897`; callgrind: std h1 bodyless 100 requests, `Ir/req = 30,974,921 / 100` |
@@ -5370,6 +5432,20 @@ us, CPU/req `306.4` versus `204.7` us; `955` versus `1,307.5` req/s h2, p50 `901
 its timing p50 `41,871.9` us over only `20` completed requests is an observed wall-time gap
 whose cause is not isolated by these rows and is recorded as a limitation. No production fix is
 claimed from these comparisons.
+
+Campaign 4 fills the `n2`/`n4`/`n8` instruction columns with 80-request native profiles at
+concurrency 8. `lean-client-n2` records `843,383.9` h1 / `863,707.3` h2 Ir/req; `n4` records
+`896,749.2` h1 / `959,073.6` h2; `n8` records `998,079.9` h1 / `1,132,563.5` h2. Relative to
+the concurrency-8 `n1` profiles, `n4` uses `896,749.2 / 806,770.6 = 1.11x` h1 and
+`959,073.6 / 816,241.3 = 1.18x` h2 Ir/req (and versus `lean-standalone` c1 bodyless
+`896,749.2 / 800,934.2 = 1.12x` h1 / `959,073.6 / 811,689.5 = 1.18x` h2), while its timing
+rows reach `19,465.000 / 6,908.750 = 2.8x` h1 and `14,472.500 / 4,516.250 = 3.2x` h2 the
+single-worker `n1` req/s under CPUs `25-28`; `n8` records `998,079.9 / 896,749.2 = 1.11x` h1
+and `1,132,563.5 / 959,073.6 = 1.18x` h2 the `n4` Ir/req while its timing throughput is
+`17,207.500 / 19,465.000 = 0.88x` h1 and `13,755.000 / 14,472.500 = 0.95x` h2 of `n4` under
+the 4-core quota. The higher `n4`/`n8` Ir/req appears in `runtime-other` (`300,903.0` /
+`362,970.1` Ir/req for `n4` h1/h2 versus `277,433.8` / `329,899.2` for `n1`), refcount-mark,
+and system shares; these are recorded measurements and no causal claim is made.
 
 ### Explanation of the per-request floor and concurrency behavior
 
@@ -5414,13 +5490,13 @@ implemented in this change.
 
 | Rank | Candidate | Expected impact | Risk | Evidence anchors |
 | --- | --- | --- | --- | --- |
-| 1 | Move client benchmark rows to native compiled drivers and separate in-window CPU from startup | Measurement validity: native is `19.6x`/`50.6x` fewer Ir/req on h1/h2 `bodyless`, `36.2x` faster on `upload`, and timing p50 drops from `1,129.8`/`1,922.6` us to `122.7`/`208.5` us; fixes baseline claims that otherwise attribute interpreter time to the client | Low | Execution-mode tables above; native `pre_window_cpu_s` `0.14-0.21` s vs interpreted `~1.9-2.3` s; compare `client_cpu_s` `2.8-6.1` s; `--native` drivers and `execution=interpreted\|native` metadata |
-| 2 | Cut per-request Lean allocations and refcounts in the client/Http path (records, closures, arrays, Join/latch cells; header parse/encode `isCrlfAt`/`repeat` loops) | `alloc` + `refcount-mark` are `17.4%` + `25.6%` = `~43%` of native h1 bodyless Ir (`8,991.6` alloc calls/req and `4,292.6` refcount calls/req); streaming reaches `36,311.9` alloc calls/req and `19,935.2` refcount calls/req; `http-protocol` is `72,061.5` Ir/req h1 (with `isCrlfAt` `15,922.0` Ir/req, `repeat` helpers `26,775.0` Ir/req in std); high impact on all workloads | Medium | Native summary/bucket tables; top-symbol table (`lean_dec_ref_cold`, `lean_mark_mt`, `mi_free`, `lean_alloc_small_object_core`, `isCrlfAt`, `repeat`); `Http/Wire.lean` parse/encode symbols |
-| 3 | Client direct/compiled raw-leaf/coalesced-write fast path mirroring serving fast paths, reducing awaited raw send/recv `PinnedEntry`/stop, `IO.Ref`/latch, machine-cell, and uv mutex/async/timer operations | The wait/control buckets sum to `~9.3%` of h1 bodyless Ir (`awaited 1.5% + pinned/stop 3.0% + io-ref 1.2% + machine-cell 2.8% + h1-pool 0.5% + driver 0.2%`, roughly `9-11%` with related wait accounting) and `~9.0%` of h2 bodyless Ir (with stream-dispatch `2.8%`); `123.1` h1 / `209.0` h2 mutex locks per req and `897.0` mutex locks plus `18.0` timer starts per req in streaming; moderate bodyless, high streaming/subscription impact; preserves flow control, ordering, cancel, and #211 semantics | Medium/High | `packages/transport-leanin/TransportLeanin/Client/Runtime.lean:384-414` (`PinnedEntry`), `packages/transport-leanin/TransportLeanin/Client/Runtime.lean:419-451` (`Latch`/`IO.Ref`/`Join.onReady`), `packages/transport-leanin/TransportLeanin/Client/Runtime.lean:494-495` (`newStopTask`); `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:300-331` (`runPinnedMachine`/`recvWithMachine`/`recvWith?`), `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:533-700` (`openReader`/`pullNext`/event actions); bucket/syscall tables above |
-| 4 | Streaming and subscription pull fast path (batch/coalesce response pulls, reduce per-pull allocation and dispatch) | 8 pulls per request dominate: `h2_pull_p50` `608.3` us vs `h2_open_p50` `66.4` us (`9.2x`); `Ir/req` `3,334,259.5` vs `811,689.5` bodyless (`+2,522,570.0`); `36,311.9` alloc calls/req; streaming/subscription `1,307.5`/`1,347.5` req/s; high impact on streaming, subscription, and duplex | Medium/High | Streaming stage/source timing and profile rows; `stream-dispatch` bucket `91,968.9` Ir/req / `1,416.0` calls/req; `body-source-reader` `6,632.0` Ir/req; `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:533-700` `openReader`/`pullNext` |
-| 5 | Connection setup cold path (reuse setup artifacts, avoid repeated connection/session bookkeeping, HPACK/header initialization) | Cold handshake adds `+665,800.3` h1, `+1,202,663.8` h2, and `+93,347.6` std Ir/req and `~167-190` us client CPU/req; throughput penalty `2.6x` h1, `2.1x` h2, `2.1x` std; high impact on handshake/cold workloads | Medium | Handshake cold/reuse timing and callgrind tables; `stand-h2-handshake-cold` top HPACK loop symbol; compare cold/reuse rows |
-| 6 | H1 pool/`maxConnections` tuning and multi-worker defaults | `h1-pool-queue` is only `0.5%` of h1 bodyless Ir, but `maxConnections=4` at c8 improves single-lane throughput `+35.6%` (`7,957.5` -> `10,793.75` req/s) and lowers p50 (`944.3` -> `754.6` us); `n4` lanes reach `19,465` h1 / `14,472.5` h2 under the 4-core quota; per-worker lanes are required for throughput and `n8` is quota-limited | Low/Medium | Native timing campaign 1/2 tables; compare h1 `default`/`1`/`4` rows; `packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:171-210` (lane queue/wake), `packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:243-304` (acquire/queue); caller/benchmark configuration guidance |
-| 7 | Smaller: reduce driver request construction and schedule-wait overhead in benchmark drivers | `driver-schedule-wait` is `0.2%` of h1 bodyless Ir (`154,196 / 80,093,415`); not a production lever, included only to keep driver overhead distinct from client work | Low | Native bucket table; `driver-schedule-wait` calls/req `36.6` h1 / `39.2` h2; benchmark driver templates under `bench/scripts/` |
+| 1 | Move client benchmark rows to native compiled drivers and separate in-window CPU from startup | Measurement validity: native is `15,668,281.7 / 800,934.2 = 19.6x` fewer Ir/req than interpreted on h1 `bodyless` (`41,114,127.0 / 811,689.5 = 50.6x` h2), `3,346.250 / 92.500 = 36.2x` faster on h1 `upload`, and timing p50 drops from `1,129.841` us (`1,129.841 / 122.674 = 9.2x` interpreted/native) to `122.674` us h1 and from `1,922.560` us (`1,922.560 / 208.537 = 9.2x`) to `208.537` us h2; fixes baseline claims that otherwise attribute interpreter time to the client | Low | Execution-mode tables above; native `pre_window_cpu_s` `0.14-0.21` s (campaign rows) vs interpreted `~1.88-2.09` s; compare `client_cpu_s` `2.8-6.1` s; `--native` drivers and `execution=interpreted\|native` metadata |
+| 2 | Cut per-request Lean allocations and refcounts in the client/Http path (records, closures, arrays, Join/latch cells; header parse/encode `isCrlfAt`/`repeat` loops) | `alloc` + `refcount-mark` are `17.4% + 25.6% = 43.0%` of native h1 `bodyless` Ir (`13,905,225 / 80,093,415 = 17.4%` alloc, `20,495,715 / 80,093,415 = 25.6%` refcount-mark), with `8,991.6 = 899,163 / 100` alloc calls/req and `4,292.6 = 429,255 / 100` refcount calls/req; streaming reaches `36,311.9 = 2,178,712 / 60` alloc calls/req and `19,935.2 = 1,196,110 / 60` refcount calls/req; `http-protocol` is `72,061.5 = 7,206,148 / 100` Ir/req h1, with `isCrlfAt` `15,922.0 = 1,592,200 / 100` Ir/req and `repeat` helpers `26,775.0 = (1,064,400 + 955,200 + 657,900) / 100` Ir/req in std; high impact on all workloads | Medium | Native summary/bucket tables; top-symbol table (`lean_dec_ref_cold`, `lean_mark_mt`, `mi_free`, `lean_alloc_small_object_core`, `isCrlfAt`, `repeat`); `Http/Wire.lean` parse/encode symbols |
+| 3 | Client direct/compiled raw-leaf/coalesced-write fast path mirroring serving fast paths, reducing awaited raw send/recv `PinnedEntry`/stop, `IO.Ref`/latch, machine-cell, and uv mutex/async/timer operations | The wait/control buckets sum to `7,444,737 / 80,093,415 = 9.3%` of h1 `bodyless` Ir (`awaited 1,202,100 / 80,093,415 = 1.50% + pinned/stop 2,408,352 / 80,093,415 = 3.01% + io-ref 996,230 / 80,093,415 = 1.24% + machine-cell 2,268,483 / 80,093,415 = 2.83% + h1-pool 415,376 / 80,093,415 = 0.52% + driver 154,196 / 80,093,415 = 0.19%`), and h2 wait/control is `5,032,338 / 81,168,953 = 6.20%` or `7,281,936 / 81,168,953 = 8.97%` with stream-dispatch `2,249,598 / 81,168,953 = 2.77%`; mutex locks are `123.1 = 12,310 / 100` h1 and `209.0 = 20,900 / 100` h2 per request, streaming `897.0 = 53,820 / 60` mutex locks and `18.0 = 1,080 / 60` timer starts per request; moderate bodyless, high streaming/subscription impact; preserves flow control, ordering, cancel, and #211 semantics | Medium/High | `packages/transport-leanin/TransportLeanin/Client/Runtime.lean:384-414` (`PinnedEntry`), `packages/transport-leanin/TransportLeanin/Client/Runtime.lean:419-451` (`Latch`/`IO.Ref`/`Join.onReady`), `packages/transport-leanin/TransportLeanin/Client/Runtime.lean:494-495` (`newStopTask`); `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:300-331` (`runPinnedMachine`/`recvWithMachine`/`recvWith?`), `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:533-700` (`openReader`/`pullNext`/event actions); bucket/syscall tables above |
+| 4 | Streaming and subscription pull fast path (batch/coalesce response pulls, reduce per-pull allocation and dispatch) | 8 pulls per request dominate: `h2_pull_p50` `608.3` us vs `h2_open_p50` `66.4` us (`608,278 / 66,366 = 9.2x`); `Ir/req` `3,334,259.5 = 200,055,570 / 60` vs `811,689.5 = 81,168,953 / 100` bodyless (difference `+2,522,570.0`); `36,311.9 = 2,178,712 / 60` alloc calls/req; streaming/subscription `1,307.5`/`1,347.5` req/s; high impact on streaming, subscription, and duplex | Medium/High | Streaming stage/source timing and profile rows; `stream-dispatch` bucket `91,968.9 = 5,518,134 / 60` Ir/req / `1,416.0 = 84,960 / 60` calls/req; `body-source-reader` `6,632.0 = 397,920 / 60` Ir/req; `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:533-700` `openReader`/`pullNext` |
+| 5 | Connection setup cold path (reuse setup artifacts, avoid repeated connection/session bookkeeping, HPACK/header initialization) | Cold handshake adds `1,466,734.5 - 800,934.2 = +665,800.3` h1, `2,014,353.3 - 811,689.5 = +1,202,663.8` h2, and `403,096.8 - 309,749.2 = +93,347.6` std Ir/req (campaign 3 n1 adds `1,472,795.6 - 808,970.2 = +663,825.4` h1 and `2,022,660.0 - 814,676.1 = +1,207,983.9` h2 versus reuse) and `178.6 = 299.2 - 120.6` h1, `167.2 = 363.9 - 196.7` h2, `189.6 = 377.6 - 188.0` std, `252.3 = 405.2 - 152.9` n1 h1, `298.9 = 516.2 - 217.3` n1 h2 us client CPU/req; throughput penalty `7,775.000 / 2,966.250 = 2.6x` h1, `4,830.000 / 2,301.250 = 2.1x` h2, `5,185.000 / 2,482.500 = 2.1x` std, `5,233.750 / 1,820.000 = 2.9x` n1 h1, `3,796.250 / 1,428.750 = 2.7x` n1 h2; high impact on handshake/cold workloads | Medium | Handshake cold/reuse timing and callgrind tables; `stand-h2-handshake-cold` top HPACK loop symbol; compare cold/reuse rows |
+| 6 | H1 pool/`maxConnections` tuning and multi-worker defaults | `h1-pool-queue` is only `415,376 / 80,093,415 = 0.5%` of h1 bodyless Ir, but `maxConnections=4` at c8 improves single-lane throughput `(10,793.750 - 7,957.500) / 7,957.500 = 35.6%` (`7,957.5` -> `10,793.75` req/s) and lowers p50 `944.3 - 754.6 = 189.7` us; `n4` lanes reach `19,465` h1 / `14,472.5` h2 under the 4-core quota (`19,465.000 / 6,908.750 = 2.8x` h1 and `14,472.500 / 4,516.250 = 3.2x` h2 vs `n1` c1 timing), with measured `n4` Ir/req `896,749.2` h1 / `959,073.6` h2 vs `n1` c8 `806,770.6` / `816,241.3` (`896,749.2 / 806,770.6 = 1.11x` / `959,073.6 / 816,241.3 = 1.18x`); `n8` is quota-limited (`17,207.500 / 19,465.000 = 0.88x` h1, `13,755.000 / 14,472.500 = 0.95x` h2 vs `n4`) | Low/Medium | Native timing campaign 1/2 tables; campaign 4 native profiles and per-surface rows; compare h1 `default`/`1`/`4` rows; `packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:171-210` (lane queue/wake), `packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:243-304` (acquire/queue); caller/benchmark configuration guidance |
+| 7 | Smaller: reduce driver request construction and schedule-wait overhead in benchmark drivers | `driver-schedule-wait` is `154,196 / 80,093,415 = 0.2%` of h1 bodyless Ir; not a production lever, included only to keep driver overhead distinct from client work | Low | Native bucket table; `driver-schedule-wait` calls/req `36.6 = 3,665 / 100` h1 / `39.2 = 3,917 / 100` h2; benchmark driver templates under `bench/scripts/` |
 
 ### LeanIn upstream asks coordinated with #261 A/B
 
@@ -5487,11 +5563,18 @@ change is included, and the coordinate anchor is LeanIn `v0.26.1` (`9d091e61...`
   are native (`execution=native`) and were
   collected with the working-tree script fixes for per-run driver directories and native
   dependency pin validation at `git_head=5864fc1dd36f7a18afa47f950bb28c89820bdda5`.
+  Campaign 4's six native profiles (`lean-client-n2`/`n4`/`n8`, h1/h2 `bodyless`, 80 requests,
+  20 warmup, concurrency 8, CPUs `25-28`) record `git_head=f6944ec05f3a287ebb046385cee2782111661bc3`
+  and `native_provenance=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6`;
+  their instruction counts are measured alongside their own timing rows, not a paired
+  single-CPU baseline.
 - No production client, server, runtime, protocol, or package source changed; no client
   optimization is delivered here. Raw outputs remain under untracked
   `bench/results/client-investigation/{campaign,campaign2,compare,timing}` with the combined
   inner logs; `campaign3/` holds the additional native timing and profile logs and their
-  per-run directories. Re-measure this section when the client facade, the LeanIn runtime or pin, the
+  per-run directories; `campaign4/` holds the 6 additional native `lean-client-n2`/`n4`/`n8`
+  h1/h2 `bodyless` profiles and their per-run directories, logs, rows and metadata. Re-measure
+  this section when the client facade, the LeanIn runtime or pin, the
   Http wire codec, the peer, the investigation scripts, or the benchmark construction changes;
   a later reference-instance run replaces the workstation rows only after the focused baseline
   and native investigation baseline are separately recorded.
