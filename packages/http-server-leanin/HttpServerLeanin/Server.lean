@@ -914,8 +914,8 @@ private def exchangeRespond (slot : ExchangeSlot)
 from its outcome: a handler failure or response preparation error settles the cell error; a
 response settles the cell with the prepared response and the request's rest bytes. Raw throws in
 the step and in its completion arbitrate on the request's slot through `failExchange`. -/
-private def invokeBufferedHandler {cap : Nat} (context : ServerContext cap)
-    (handler : SharedHandler (ServerContext cap)) (state : ConnectionState)
+private def invokeBufferedHandler {Context : Type} (context : Context)
+    (handler : SharedHandler Context) (state : ConnectionState)
     (slot : ExchangeSlot)
     (head : Http.H1.RequestHead) (reader : Http.BodyReader) (rest : ByteArray)
     (requestScan : RequestHeadScan) : IO Unit := do
@@ -940,8 +940,8 @@ private def invokeBufferedHandler {cap : Nat} (context : ServerContext cap)
 refusal, over-cap fixed body or trailer limit prepares the route's refusal without invoking the
 handler; a request head reaches the bodyless or body-bearing handler path. Typed outcomes settle
 the slot through `settleExchange`; raw throws use `failExchange`. -/
-private def handleHeadResult {cap : Nat} (conn : LeanIn.Runtime.Conn)
-    (context : ServerContext cap) (handler : SharedHandler (ServerContext cap))
+private def handleHeadResult {Context : Type} (conn : LeanIn.Runtime.Conn)
+    (context : Context) (handler : SharedHandler Context)
     (requestLimits : RequestLimits) (state : ConnectionState)
     (slot : ExchangeSlot)
     (headResult : Except IO.Error HeadRead) : IO Unit := do
@@ -992,8 +992,8 @@ private def handleHeadResult {cap : Nat} (conn : LeanIn.Runtime.Conn)
 /-- Start one request exchange into `cell`: create the per-request pending slot, read the head
 from `pending`, and route all typed outcomes through `settleExchange` and raw throws through
 `failExchange`. -/
-private def startExchange {cap : Nat} (conn : LeanIn.Runtime.Conn)
-    (context : ServerContext cap) (handler : SharedHandler (ServerContext cap))
+private def startExchange {Context : Type} (conn : LeanIn.Runtime.Conn)
+    (context : Context) (handler : SharedHandler Context)
     (requestLimits : RequestLimits) (state : ConnectionState)
     (cell : LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome))
     (pending : ByteArray) : IO Unit := do
@@ -1017,9 +1017,9 @@ beyond the completed body, which are the next request's head. The loop is a comp
 connection is the constant step parameter, `pending` is the threaded loop state, each request runs
 through one raw completion cell and its own pending exchange slot, and the response is written as
 one raw send leaf before a reusable exchange rebinds `pending` and recurses. -/
-private async def handleConnectionBuffered (conn : LeanIn.Runtime.Conn) (cap : Nat)
-    (context : ServerContext cap)
-    (handler : SharedHandler (ServerContext cap)) (requestLimits : RequestLimits)
+private async def handleConnectionBuffered (conn : LeanIn.Runtime.Conn) (Context : Type)
+    (context : Context)
+    (handler : SharedHandler Context) (requestLimits : RequestLimits)
     (state : ConnectionState) (pending : ByteArray) : Unit := do
   let cell : LeanIn.Runtime.RawCell (Except IO.Error ExchangeOutcome) :=
     await (LeanIn.Runtime.RawCell.new)
@@ -1857,15 +1857,15 @@ raw setup cell, runs the compiled buffered connection loop machine, contains a l
 reporting it once to `onBodyFailure` through `liftIOCell`, and lets a failure raised by the
 callback itself propagate to the enclosing fail channel. -/
 private async def serveSharedConnectionMachine
-    (client : LeanIn.Runtime.Conn) (cap : Nat) (context : ServerContext cap)
-    (handler : SharedHandler (ServerContext cap))
+    (client : LeanIn.Runtime.Conn) (Context : Type) (context : Context)
+    (handler : SharedHandler Context)
     (requestLimits : RequestLimits) (onBodyFailure : IO.Error → IO Unit)
     (push : LeanIn.Task.Item → BaseIO Unit) : Unit := do
   let state : ConnectionState :=
     await (liftIOCell.run () ConnectionState (newConnectionState push))
   try
     let _completed : Unit :=
-      await (handleConnectionBuffered.run client cap context handler requestLimits
+      await (handleConnectionBuffered.run client Context context handler requestLimits
         state ByteArray.empty)
     return ()
   catch error =>
@@ -1953,7 +1953,8 @@ def serveShared {cap : Nat} (context : ServerContext cap)
         ⟨fun k ctx => do
           let delivered ← IO.mkRef (false : Bool)
           let machine :=
-            serveSharedConnectionMachine client cap context handler requestLimits onBodyFailure push
+            serveSharedConnectionMachine client (ServerContext cap) context handler requestLimits
+              onBodyFailure push
           let finish (outcome : Except IO.Error Unit) (ctx' : LeanIn.Task.Ctx) : IO Unit := do
             delivered.set true
             match outcome with
@@ -1972,6 +1973,68 @@ def serveShared {cap : Nat} (context : ServerContext cap)
       let _ ← LeanIn.Runtime.Spawn.spawnCallerLane context.executor running
       pure ()
   LeanIn.Runtime.serveSingleOwner context.loop context.executor hooks address count? announce body
+
+/-- Observe the accepting loop of one accepted connection: read public `Conn.acceptedLoopId?`
+once and hand its result to the caller's observer. A failure of either action travels as the
+connection body's error. -/
+private async def observeAcceptedConnection (client : LeanIn.Runtime.Conn)
+    (observe : Option Nat → IO Unit) : Unit := do
+  let loop? : Option Nat :=
+    await (liftIOCell.run () (Option Nat) (LeanIn.Runtime.Conn.acceptedLoopId? client))
+  let _observed : Unit :=
+    await (liftIOCell.run () Unit (observe loop?))
+  return ()
+
+/-- Serve buffered HTTP/1 on LeanIn's carrier-group route with queued connection placement.
+Protocol is `h1`, topology is `carrier-group` with `p` workers = `p` carriers = `p` acceptors:
+one acceptor runs on each worker/carrier, and the acceptors share one group-bound listener and
+port. Placement is `queued`: each accepted connection's body is queued on LeanIn's shared-inject
+work pool, with no per-connection pinned delivery route installed. The handler contract is
+`buffered` over `SharedHandler Context`: the complete request body is read before dispatch, and
+the response body is drained before the head declares its size. `handlerContext` is the caller's
+own value for the handler. The route applies `serveShared`'s buffered request and response
+semantics: refusals are framed as `serveShared` frames them, keep-alive reuses a connection when
+its policy allows, and each exchange produces at most one final response. `requestLimits`,
+`count?`, `forceHandoff` and `announce` carry their `serveShared` and LeanIn group-route meanings.
+
+A failure while serving one admitted connection is contained to that connection: the connection
+closes, `onBodyFailure` receives the error once, and the route keeps serving while its result stays
+`.ok ()`. A failure raised by `onBodyFailure` itself fails that connection's body and propagates as
+the route's result error; startup, accept and close failures surface in the route result as well.
+When `onAccepted?` is `some observe`, each accepted connection calls public `Conn.acceptedLoopId?`
+once and passes the result to `observe`; `none` performs no observation call. `p = 1` is one
+worker = one carrier = one acceptor, the same route's single-acceptor instance. -/
+def serveSharedGroup {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress) (handler : SharedHandler Context)
+    (requestLimits : RequestLimits := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onBodyFailure : IO.Error → IO Unit)
+    (onAccepted? : Option (Option Nat → IO Unit) := none) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) := do
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let push := LeanIn.Runtime.sharedPush executor
+  let serveConnection (client : LeanIn.Runtime.Conn) :
+      LeanIn.Runtime.Shared (Except IO.Error Unit) :=
+    LeanIn.Runtime.Shared.ofEAsync
+      (serveSharedConnectionMachine client Context handlerContext handler requestLimits
+        onBodyFailure push)
+  let body : LeanIn.Runtime.Conn → LeanIn.Runtime.Shared (Except IO.Error Unit) :=
+    fun client =>
+      match onAccepted? with
+      | none => serveConnection client
+      | some observe =>
+          let withObservation :
+              LeanIn.Runtime.Shared (Except IO.Error Unit) := do
+            let observed ← LeanIn.Runtime.Shared.ofEAsync
+              (observeAcceptedConnection client observe)
+            match observed with
+            | .error error => pure (.error error)
+            | .ok () => serveConnection client
+          withObservation
+  LeanIn.Runtime.serveGroupCarriersShared executor hooks p address count? forceHandoff announce body
 
 
 /-- The admission counter of one dispatched route: the bound and the occupancy of connections
