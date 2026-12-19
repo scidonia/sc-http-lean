@@ -287,7 +287,8 @@ Command `nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh` (exi
 | node-h1 | churn | 32 | 82813 | 5001.0 | 16559.36 |
 
 Caveat: single workstation run on a shared host with separate pinned cores; the rows are a
-development-loop reference, not a headline, and are never asserted by the fixture or contract.
+development-loop reference, not a headline, and the fixture behavior checks and drivers never
+assert measured values, while the document-shape phase asserts recorded documentation facts only.
 
 ### Callgrind baseline: h1-shared
 
@@ -635,8 +636,9 @@ would be recorded in `THIRD_PARTY.md` first.
 
 ## Limits
 
-- The figures are workstation development-loop baselines recorded on one host in one run;
-  they are never asserted by the fixture or its contract.
+- The figures are workstation development-loop baselines recorded on one host; the fixture
+  behavior checks and drivers never assert measured values, while the document-shape phase
+  asserts recorded documentation facts only.
 - `valgrind`, `callgrind_control`, and `taskset` are host-gated tools not supplied by the flake
   dev shell; the callgrind driver refuses with exit 2 when any required tool is missing.
 - Every server and client binds or connects only to loopback `127.0.0.1`; no public network is

@@ -44,8 +44,9 @@ benchmark and verification run at LeanIn `v0.26.0`, covering the final client fa
 re-run and the final verification contracts, is recorded under **Final workstation development-loop
 client facade benchmark and verification (LeanIn v0.26.0)**; the historical client facade
 benchmark section is preserved as history. The current LeanIn pin is `v0.26.0` at
-commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8`; the recorded rows below are historical and are
-not re-measured by this pin move.
+commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8`; earlier recorded rows below are history and
+are not re-measured by this pin move, while the final H1 verification and final client facade
+sections below record the runs at this pin.
 
 ## Construction
 
@@ -244,7 +245,8 @@ What is measured, and what every row carries in common:
   `maxConnections` sizing; every row is printed raw with its keyed `cfbench` label and
   construction fields, and measured values are never asserted. Full construction, host metadata,
   raw rows, limits and re-measure cadence are in **Recorded workstation development-loop client
-  facade benchmark (LeanIn v0.26.0)**.
+  facade benchmark (LeanIn v0.26.0)** for the historical run and **Final workstation
+  development-loop client facade benchmark and verification (LeanIn v0.26.0)** for the final run.
 - **WebSocket echo and throughput rows (msgs/s and p50/p99 latency).** The server peer is
   `bench-serving --mode ws-serve` over `HttpServerLeanin.serveUpgrade` (1 pinned carrier, RFC 6455
   handshake validated by `validateServerRequest` and echo continuation over `UpgradeChannel`).
