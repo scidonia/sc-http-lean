@@ -224,8 +224,7 @@ zero.
   `Exchange` through `Exchange.close` before the error returns, preserving the original typed
   failure (including `bodyTooLarge`) on a clean close and surfacing the typed cleanup error on a
   non-clean close.
-- The LeanIn client facade is `TransportLeanin.Client`, imported directly as `import
-  TransportLeanin.Client` because the package root `TransportLeanin` does not re-export it. The
+- The LeanIn client facade is `TransportLeanin.Client`, imported directly as `import TransportLeanin.Client` because the package root `TransportLeanin` does not re-export it. The
   facade exposes `Error` (typed classes `protocolRefused`, `unresolvedDestination`,
   `wrongDestination`, `unboundContext`, `wrongWorker`, `wrongExecutor`, `busy`, `closing`,
   `closed`, `drainDeadline`, `connectionLost`, `goAwayUnprocessed`, `transport` and `signer`,
@@ -285,7 +284,13 @@ zero.
   `await` drains the body under `options.maxBodyBytes` or the destination/client default. The
   existing `TransportLeanin.Pool` (`pooledCarrier`/`pooledPool`/`sharedPooledPool`), `H2` exports
   and root `Http` import closure remain unchanged, and root `Http` still imports neither `LeanIn`
-  nor `Std.Async`.
+  nor `Std.Async`. Honest limitations of the HTTP/2 and HTTP/1.1 facade behavior are recorded
+  with the verification suites: HTTP/2 `maxBodyBytes` is enforced after await/completion rather
+  than incrementally per DATA piece; after the first GOAWAY a repeated GOAWAY with a lower
+  `lastStreamId` is ignored while draining; HTTP/1.1 cancel/deadline terminal await returns a
+  synthetic head response (`ok status 200 body ""`) rather than a typed terminal failure; HTTP/2
+  `ConnectionConfig` `limits` and `recvChunkSize` are part of `PoolKey` but not applied by the
+  HTTP/2 connection; and no HTTP/2 idle TTL, eviction, or background reconnect exists by design.
 - The `http-contract` executable declared in the root `lakefile.lean` (root module `Main`,
   `srcDir := "tests/suite"`) is not the suite entry point: the root package does not depend on
   the adapter packages, so that target cannot link them. The suite is the `http-suite` executable
@@ -1072,6 +1077,41 @@ Run every command through the flake from the repository root.
   nix develop "path:$PWD" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneContract.lean'
   ```
 
+- `transport-std` standalone client verification contract. The independent verification contract
+  `packages/transport-std/check/ClientStandaloneVerification.lean` has no `lake_exe` target and
+  imports `TransportStd.Client` and the pure `Http.Client` values, so it runs through the package
+  Lake environment after the root and package builds with no LeanIn dynamic libraries. It drives
+  the public `TransportStd.Client` `capabilities`, `plan`, `Client.new`, `Client.newPerWorker`,
+  `Client.run` and `Client.close` entry points against check-owned `Std.Async.TCP.Socket.Server`
+  loopback listeners bound to `127.0.0.1` ephemeral ports, recording accepts, request heads,
+  headers, bodies and closes with post-run control connections; no wall-clock read, sleep, timer,
+  TLS peer, C peer or public network is used. Each row prints `PASS <id>: summary` or
+  `FAIL <id>: detail` and any failed assertion exits nonzero; `GAP` is never used as a pass. Its 5
+  rows are `SV1` pure plans and typed refusals (`.http2`/`.http3` constructions return typed
+  `protocolRefused` before any socket with the same listener serving an `.http1` control request,
+  `newPerWorker` returns typed `.perWorkerUnsupported` with no socket, and the standalone public
+  surface elaborates); `SV2` lazy single connection opening, concurrent runs bound to distinct
+  per-path response bodies with nonblocking no-pending-second-request observation, idempotent
+  close, post-close typed `closed` refusal with no further client connection, and clean
+  connection disposition with peer-observed close and fresh later connection; `SV3` defaults merge
+  (request line, `Host`, profile default/auth/override and single auth header), same-origin
+  redirect with per-hop signer contexts, cross-origin redirect typed refusal before foreign
+  connect/write, hop cap and body bound (`bodyTooLarge 4` beside a successful bound-5 control);
+  `SV4` signer destination binding (bound signer foreign, unresolved initial and unresolved
+  redirect-hop destinations; any-destination signer unresolved/foreign initial refusals),
+  whole-body/empty-body signer acceptance and refusal before request bytes, preflight refusals and
+  `allowRetry`-gated retry; and `SV5` standalone public surface and two independent single-context
+  clients. Existing standalone contract rows `CL1`-`CL11` are preserved by running
+  `check/ClientStandaloneContract.lean` separately. `TransportStd.Client` exposes no source-body
+  route (`sendSource? := none`), so streaming source-body digest views are neither probed nor
+  claimed; live TLS ALPN handshake is not re-run here and remains covered by the package's
+  existing TLS contract; a non-clean carrier close note is not deterministically inducible over
+  plaintext loopback and remains an inspection limitation.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'lake build && cd packages/transport-std && lake build && lake env lean --run check/ClientStandaloneVerification.lean'
+  ```
+
 - `transport-leanin` check. Peer binaries and copies of tracked server certificate fixtures live
   in a temporary artifact directory. The peers bind only `127.0.0.1`; the check runtime uses loopback
   only. `lake` may materialize pinned dependencies on first use, so the whole command is not
@@ -1149,6 +1189,87 @@ Run every command through the flake from the repository root.
 
   ```bash
   nix develop "path:$PWD" -c lake env lean --run tests/h2/ImportClosureCheck.lean
+  ```
+
+- `transport-leanin` client facade verification contract. The independent verification contract
+  `packages/transport-leanin/check/ClientVerificationContract.lean` is ordinary non-`module` Lean
+  with no `lake_exe` target and runs from the `packages/transport-leanin` package Lake environment
+  after `lake build TransportLeanin` with the five LeanIn `--load-dynlib` flags. It drives the
+  public `TransportLeanin.Client` facade (`Client`, `Standalone`, `OriginPool`, `StreamHandle`,
+  config values, `Negotiation.plan` and `Http.Protocol.decide`) through check-owned in-process
+  loopback HTTP/1.1 and h2c peers bound to `127.0.0.1` ephemeral ports, observing accepts/closes,
+  request heads/headers/paths/bodies, HTTP/2 frames and stream ids, and source pull counts, with
+  `HarnessClock` for drain deadlines; no external process, fixture file, C peer, TLS peer, public
+  network, wall-clock sleep or private adapter state is used. Each row prints `PASS <id>`,
+  `FAIL <id>: detail`, or `GAP <id>: detail`; the executable exits nonzero on any `FAIL`, and a
+  `GAP` never counts as a `PASS`. Its 12 rows are `CV1` connection counts and lazy single-flight
+  open (construction opens no socket, concurrent first requests share one accepted h2 connection,
+  per-worker and per-origin separation, idle retention with no background reconnect, h1.1 default
+  connection, lazy `maxConnections := 2` growth, `Standalone` single connection and independent
+  standalones); `CV2` `OriginPool` refcount and compatibility key (origin, protocol, TLS/mTLS/
+  verification, limits, `recvChunkSize`, `connectTimeout`, path/query/resolver exclusion, shared
+  pooled accept counts, closing one and closing the last, typed `OriginPool.close` refusal and
+  idempotence, foreign-executor refusal, standalone not pooled); `CV3` owner/wrong-worker
+  refusals and owner-pinned stream handles (all six handle operations refuse worker 1, unbound
+  and foreign-executor contexts typed before peer frames or closes, owner operations return the
+  handle's own stream id/pieces/body, sibling stream unaffected); `CV4` bounded queue/typed busy
+  and flow-control backpressure (h1.1 pending queue bound, no queued request bytes, typed `busy`
+  overflow, FIFO admission, cancelled waiter slot removal; h2 `MAX_CONCURRENT_STREAMS=1` pending
+  queue; zero-window upload HEADERS only, one source piece pulled, control frames, credit-bounded
+  DATA in source order/END_STREAM after `WINDOW_UPDATE`, consumer-gated response `WINDOW_UPDATE`);
+  `CV5` GOAWAY no-overlap drain, `lastStreamId` retry and drain deadline (stream 1 drains while
+  stream 3 retries on a replacement accepted only after close 0; POST above `lastStreamId` typed
+  `goAwayUnprocessed 1` with no replay; `maxAttempts := 1` control; draining pending overflow
+  typed `busy`; repeated lower `lastStreamId` GOAWAY observed with drain/no-overlap invariants;
+  `HarnessClock` `drainDeadlineMs` expiry typed `drainDeadline` and deferred request lazily
+  opening a replacement); `CV6` transport loss vs clean close (abrupt h1/h2 loss fails active work
+  typed transport failure with h2 `connectionLost` and h1 typed adapter transport failure, no
+  silent replay, started sources not reopened, allowed retry on a replacement, queued work follows
+  replacement; clean h1 `Connection: close` and h2 end/close preserve the response outcome and a
+  later request opens a fresh connection); `CV7` `Client.close` and worker stop (two-worker close
+  and queued refusals, active drain, worker-lane busy close, idempotence, post-close closed,
+  stopped-executor mapping, `drainDeadline` expiry, and worker stop settling active/queued work
+  held across it typed `laneStopped` with no hang); `CV8` per-worker protocol negotiation (pure
+  `Negotiation.plan`/`Http.Protocol.decide` ALPN/h2c/h1/http3 evidence, cleartext live h2c and h1
+  peers, Standalone/Client refusals for explicit `.http2` over https and `.http3` before any
+  socket with same-peer `.http1` control, cross-worker divergence, independent per-worker Client
+  connections, replacement re-negotiation); `CV9` defaults merge and cross-origin redirect
+  stripping (profile defaults/auth/overrides and case-insensitive overrides on Client and
+  Standalone, same-origin redirect keeps credentials with a signer observing them, cross-origin
+  stripping removes `Authorization`/`Cookie`/`Proxy-Authorization` including defaults and keeps
+  non-credential defaults with a signer observing the stripped state, bound-origin signer and
+  foreign standalone refusal before foreign connect/write, hop cap and unsupported `Location`);
+  `CV10` signer per attempt/hop, destination binding and streaming digest (bound destination
+  refusal before source open or sign callback with source open/pull counts, any-destination signer
+  observing credential state after stripping with same-origin control, fresh `SignerContext` per
+  attempt/hop with no accumulation, profile signer ordering and failure before any request byte,
+  precomputed digest, left-to-right streaming fold with end and source read error, `.wholeBytes`
+  streaming refusal before source open, `.wholeOrDigest` without digest refusal, hook refusal,
+  `allowRetry`/profile-only/no-signer replay gates over GOAWAY); `CV11` honest gaps and limitations
+  (h2 `maxBodyBytes` typed outcome enforced after await, repeated lower-`lastStreamId` GOAWAY
+  observed in `CV5`, h1 cancel/deadline terminal await synthetic head response known limitation,
+  H2 config `limits`/`recvChunkSize` application as an inspection limitation, idle retention/no
+  reconnection observed in `CV1`); and `CV12` preservation/no production changes (compile-time
+  public export/type bindings for `TransportLeanin.Client` and existing `Pool`/`H2` surfaces,
+  `Subclient` absence recorded as an inspection note, root `Http` import closure and existing
+  contracts checked separately). Known limitations are not masked: `GAP CV11` is emitted only when
+  the observed h1 cancel/deadline terminal awaits match the synthetic `ok status 200 body ""`
+  shape (otherwise the row fails) and states the known h1 stream-policy limitation; h2
+  `maxBodyBytes` is enforced after await/completion with the typed `bodyTooLarge 4` outcome (known
+  HTTP/2 body-bound limitation); repeated lower-`lastStreamId` GOAWAY while draining is observed in
+  `CV5` (the draining connection ignores it, both streams complete on the old connection and no
+  replacement is accepted, with drain/no-overlap invariants holding); H2 `ConnectionConfig`
+  `limits`/`recvChunkSize` application is an inspection limitation (`CV2` verifies only that they
+  are part of `PoolKey`); no h2 idle TTL, eviction or background reconnect exists by design and
+  `CV1` observes idle retention/no reconnect with peer accept counts; live TLS ALPN handshake is
+  not re-run here because `lake env lean --run` loads LeanIn dynlibs but does not link sc_tls's
+  `extern_lib openssl` and the suite owns no `lake_exe`/lakefile target, while live TLS ALPN
+  selection/refusal remains covered by existing `transport-leanin-check` tls-alpn rows; `Client`
+  has no `openExchange` method and `CV8` uses `Client.run`/`Client.openStream` for before-socket
+  negotiation refusals.
+
+  ```bash
+  nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build TransportLeanin && timeout --kill-after=1s 180s lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so --run check/ClientVerificationContract.lean'
   ```
 
 - `transport-leanin` pinned-receive contract. Runs from the package directory through
@@ -1869,6 +1990,24 @@ Dispatch mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.
   mode:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/websocket-shape.sh
+  ```
+- Client facade benchmark: asserts `bench/contracts/client-facade-bench.sh` runs from the
+  repository root inside one dev-shell invocation (`nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh`, never calling nested `nix develop`), builds
+  `bench-serving` once with `(cd bench && lake build bench-serving)` and runs
+  `bench/.lake/build/bin/bench-serving` directly, builds
+  `TransportLeanin` once, starts one fresh server per arm (`--mode h2-serve` or
+  `--mode h1-shared`, `--workers 1`, FIFO-held stdin), generates a temporary Lean driver under
+  `packages/transport-leanin/.lake/build/client-facade-bench/` that is removed on exit, and
+  validates the keyed `cfbench-meta` lines (15 fixed keys once each in order) and the 11 `cfbench`
+  rows in declared arm order for groups (a) per-worker h2 connection/handshake overhead, (b) h2
+  stream concurrency and h1.1 backpressure throughput/latency, and (c) h1.1 `maxConnections`
+  sizing, asserting construction and shape relations only with same-run affirmative and negative
+  parser controls and never asserting measured values; the recorded run, host metadata and raw
+  rows are in `docs/PERFORMANCE.md` under **Recorded workstation development-loop client facade
+  benchmark (LeanIn v0.26.0)**. This is an advisory, non-gating benchmark entry consistent with
+  the benchmark surface statement above:
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/client-facade-bench.sh
   ```
 - Performance doc shape: asserts `docs/PERFORMANCE.md` carries its construction, fairness,
   cadence, and reproduction sections with the recorded facts and no process vocabulary:
