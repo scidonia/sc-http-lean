@@ -93,6 +93,9 @@ guard_scratch_path() {
 guard_escape_artifacts() {
   grep -qF -e '\u2014' -e '\u2192' "$1"
 }
+guard_callgrind_separator_row() {
+  printf '%s\n' "$1" | grep -qE '^\|[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*){8}\|$'
+}
 
 check_absence_control() {
   local name="$1" detector="$2" dirty="$3" clean="$4" ok=1
@@ -149,6 +152,26 @@ check_absence_control escape-artifact-u2014 guard_escape_artifacts "$control_tmp
 cp -- "$control_clean" "$control_tmp/dirty-escape-u2192.md"
 printf '%s\n' '\u2192' >>"$control_tmp/dirty-escape-u2192.md"
 check_absence_control escape-artifact-u2192 guard_escape_artifacts "$control_tmp/dirty-escape-u2192.md" "$control_clean"
+
+callgrind_sep_ok=1
+if ! guard_callgrind_separator_row '| --- | --- | --- | --- | --- | --- | --- | --- | --- |'; then
+  printf 'FAIL self-control: callgrind-separator detector rejected nine-cell delimiter\n' >&2
+  callgrind_sep_ok=0
+fi
+if guard_callgrind_separator_row '| --- | --- | --- | --- | --- | --- | --- | --- |'; then
+  printf 'FAIL self-control: callgrind-separator detector accepted eight-cell delimiter\n' >&2
+  callgrind_sep_ok=0
+fi
+if guard_callgrind_separator_row '| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | unit | unit |'; then
+  printf 'FAIL self-control: callgrind-separator detector accepted non-delimiter pipe row\n' >&2
+  callgrind_sep_ok=0
+fi
+if [ "$callgrind_sep_ok" -eq 1 ]; then
+  printf 'PASS self-control: callgrind-separator detector accepts nine-cell delimiter and rejects malformed rows\n'
+else
+  printf 'FAIL self-control: callgrind-separator detector accepts nine-cell delimiter and rejects malformed rows\n' >&2
+  control_fail=1
+fi
 
 if [ "$control_fail" -ne 0 ]; then
   printf 'FAIL self-control: absence detector control failed\n' >&2
@@ -1909,6 +1932,11 @@ validate_final_h1_callgrind_summary() {
     fail=1
     group_fail=1
     return 1
+  fi
+  if ! guard_callgrind_separator_row "${rows[0]}"; then
+    printf 'FAIL %s: malformed callgrind summary table separator row: %s\n' "$group" "${rows[0]}" >&2
+    fail=1
+    group_fail=1
   fi
   local data_count=$((${#rows[@]} - 1))
   if [ "$data_count" -ne 4 ]; then

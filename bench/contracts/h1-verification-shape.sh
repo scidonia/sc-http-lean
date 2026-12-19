@@ -79,6 +79,9 @@ else
   guard_doc_escape_artifacts() {
     grep -qF -e '\u2014' -e '\u2192' "$1"
   }
+  guard_doc_callgrind_separator_row() {
+    printf '%s\n' "$1" | grep -qE '^\|[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*){8}\|$'
+  }
   check_doc_absence_control() {
     local name="$1" detector="$2" dirty="$3" clean="$4" ok=1
     if ! "$detector" "$dirty"; then
@@ -119,6 +122,26 @@ else
   cp -- "$doc_clean" "$tmp_dir/h1-doc-dirty-u2192.md"
   printf '%s\n' '\u2192' >>"$tmp_dir/h1-doc-dirty-u2192.md"
   check_doc_absence_control escape-artifact-u2192 guard_doc_escape_artifacts "$tmp_dir/h1-doc-dirty-u2192.md" "$doc_clean"
+
+  callgrind_sep_ok=1
+  if ! guard_doc_callgrind_separator_row '| --- | --- | --- | --- | --- | --- | --- | --- | --- |'; then
+    printf 'FAIL doc-self-control: callgrind-separator detector rejected nine-cell delimiter\n' >&2
+    callgrind_sep_ok=0
+  fi
+  if guard_doc_callgrind_separator_row '| --- | --- | --- | --- | --- | --- | --- | --- |'; then
+    printf 'FAIL doc-self-control: callgrind-separator detector accepted eight-cell delimiter\n' >&2
+    callgrind_sep_ok=0
+  fi
+  if guard_doc_callgrind_separator_row '| arm | side | Ir total | Ir/req | alloc calls | alloc Ir | alloc Ir/req | unit | unit |'; then
+    printf 'FAIL doc-self-control: callgrind-separator detector accepted non-delimiter pipe row\n' >&2
+    callgrind_sep_ok=0
+  fi
+  if [ "$callgrind_sep_ok" -eq 1 ]; then
+    printf 'PASS doc-self-control: callgrind-separator detector accepts nine-cell delimiter and rejects malformed rows\n'
+  else
+    printf 'FAIL doc-self-control: callgrind-separator detector accepts nine-cell delimiter and rejects malformed rows\n' >&2
+    fail=$((fail + 1))
+  fi
 
   doc_group_fail=0
   doc_headings=(
@@ -645,6 +668,11 @@ OLD_ROWS
       fail=$((fail + 1))
       doc_group_fail=1
       return 1
+    fi
+    if ! guard_doc_callgrind_separator_row "${rows[0]}"; then
+      printf 'FAIL %s: malformed callgrind summary table separator row: %s\n' "$group" "${rows[0]}" >&2
+      fail=$((fail + 1))
+      doc_group_fail=1
     fi
     local data_count=$((${#rows[@]} - 1))
     if [ "$data_count" -ne 4 ]; then
