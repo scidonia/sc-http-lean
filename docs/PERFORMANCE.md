@@ -3620,9 +3620,9 @@ eight-arm run; no baseline is claimed here for the added `h1-pinned-buffered-n` 
 
 The focused arm names `h1-shared-n`, `h1-pinned-buffered-n` and `h2-shared-n`, route identifiers
 `serveSharedGroup`, `servePinnedBufferedGroup`, `serveShared` and `serveH2Shared`, handler type
-`SharedHandler`, and driver/mode/script names containing `shared` are existing identifiers
-retained for interface compatibility; `h1-pinned-buffered-n` and `servePinnedBufferedGroup` name
-the pinned-buffered arm and route directly, while the `shared` names are legacy identifiers. The
+`SharedHandler`, and driver/mode/script names containing `shared` are the interface's names;
+`h1-pinned-buffered-n` and `servePinnedBufferedGroup` name the pinned-buffered arm and route
+directly, while the `shared` names are legacy identifiers retained for interface compatibility. The
 matrix axes (`topology`, `placement`, `handler contract`, `protocol`, count) name their actual
 shapes. In this section, `queued`/`pinned` describe placement and `buffered`/`streaming` describe
 the handler contract; `shared` is not a placement term.
