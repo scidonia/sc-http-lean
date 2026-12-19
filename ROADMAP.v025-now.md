@@ -113,6 +113,10 @@ implements those decisions.
  the three READMEs (`README.md`, `packages/transport-leanin/README.md`,
  `packages/transport-std/README.md`) for verification suite/benchmark inventory, all granted
  and recorded in this revision.
+- V1 owns `docs/PERFORMANCE.md`, `AGENTS.md`, `bench/contracts/performance-doc-shape.sh`,
+ and (granted before dispatch) `bench/scripts/H1-VERIFICATION.md` plus
+ `bench/contracts/h1-verification-shape.sh` so it can record the final measured H1 rows
+ deferred by S2/U25/B1 and the client/client-facade verification rows after all items land.
 - Gate and verification use the repository's full gate plus the old-shape/callgrind fixture
  (#150); the final verification item (#151) records the measured rows and updates the
  performance record after all code items land.
@@ -605,6 +609,31 @@ implements those decisions.
             "packages/transport-leanin/README.md",
             "packages/transport-std/README.md",
             "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 17,
+      "source": "#proposal",
+      "reason": "V1 final verification item records the final measured H1/h1-shared/H1-compat/client rows deferred to it by S2/B1/U25/H2B/F3V, requiring ownership of bench/scripts/H1-VERIFICATION.md and its fixture doc-shape contract bench/contracts/h1-verification-shape.sh alongside docs/PERFORMANCE.md and AGENTS.md.",
+      "changes": [
+        {
+          "item": "V1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "bench/contracts/performance-doc-shape.sh"
+          ],
+          "to": [
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "bench/contracts/performance-doc-shape.sh",
+            "bench/scripts/H1-VERIFICATION.md",
+            "bench/contracts/h1-verification-shape.sh"
           ],
           "basis": "boundary"
         }
@@ -1195,7 +1224,9 @@ implements those decisions.
       "ownedPaths": [
         "docs/PERFORMANCE.md",
         "AGENTS.md",
-        "bench/contracts/performance-doc-shape.sh"
+        "bench/contracts/performance-doc-shape.sh",
+        "bench/scripts/H1-VERIFICATION.md",
+        "bench/contracts/h1-verification-shape.sh"
       ],
       "profile": "Standard",
       "workflow": "build-first",
