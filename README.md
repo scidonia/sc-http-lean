@@ -326,15 +326,18 @@ connection's owner lane with no per-stream mailbox channel, worker computation o
 item, and handler execution is serialized per connection. The connection machine, reader, writer,
 body cursors, failure policy, blocking-pool response sources, stage instrument and startup
 controls are `serveH2`'s unchanged; `serveH2` and `H2Options` keep their existing behavior. A
-caller-owned HTTP/2 route is not exposed: with the pinned LeanIn `v0.23.0` release at commit
-`60324d8bd10a4fc0bfa0fd84263dd098b84b6a16`, `Runtime.serveShared` runs each body through
-`Conn.serveBody`, whose first step publishes the shared delivery route, so `Conn.servePinned`
-refuses the already-served connection through its one-shot `Conn.setDelivery`;
-`Runtime.servePinnedJoin` is fixed-count batch join only, and the pinned launch, stop-safe
-served-body drain, owner-poll cleanup and accept-loop stop handling are private. A public
-caller-owned pinned serve entry is therefore a runtime prerequisite for a `serveShared`-shaped
-caller-owned HTTP/2 route; the package's `http-server-leanin-h2-shared-serve-contract` pins the
-public refusal beside an ordinary caller-lane control.
+caller-owned HTTP/2 route is not exposed. With the pinned LeanIn `v0.26.0` release at commit
+`8e75510b78165c89c7d1f1207c4e1de42dc093f8`, public `Runtime.servePinned` exists for
+`PinnedConn → Pinned Unit` bodies on a caller-owned `CarrierLoop`, with `count?`/announce/close-once
+rollback, non-blocking per-connection launch on the accepting worker's owner lane with pinned
+delivery installed, typed `PinnedServeRefusal`/`PinnedServeFailure`, and stop-safe drain. The
+package still exposes no caller-owned HTTP/2 route; consuming `Runtime.servePinned` for one
+remains outside the package's exposed routes. `Runtime.serveShared` still publishes its delivery
+route before the body runs (the direct-view branch installs it before the handler; the fallback
+`Conn.serveBody` publishes it in its first step), and `Conn.servePinned` still refuses an
+already-served connection through its one-shot `Conn.setDelivery` with the already-served message,
+and `Runtime.servePinnedJoin` remains fixed-count batch join only, so the package's
+`http-server-leanin-h2-shared-serve-contract` runtime-prerequisite row remains valid.
 
 `RequestLimits` bounds request-head bytes and fields, chunked-trailer fields, and, optionally,
 decoded request-body octets. An over-limit request head receives `431` before the handler runs;
@@ -544,7 +547,7 @@ suite trace contracts, the package seam contracts, and the `websocket-leanin` ch
 
 The root package has no dependencies. The client adapters pin the shared TLS session `sc_tls` at
 `v0.7.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin` and
-`http-server-leanin` pin LeanIn at `v0.25.0` (`b79cb0d482c651a50b30d4999c8f9fa90b429cb0`). The
+`http-server-leanin` pin LeanIn at `v0.26.0` (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`). The
 server package's `http-server-leanin-h1-fastpath-adoption-contract` pins the public
 `Pinned.start`/`startOn`/`PinnedEntry` entry, the worker/owner-lane observations and the qualifying
 `serveShared` direct-op counts. No tracked source imports a

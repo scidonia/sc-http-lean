@@ -32,7 +32,9 @@ LeanIn `v0.23.0`, with the dispatch mailbox pool unchanged, is recorded under **
 run: outbound CommandMailbox LaneHandoff wake path (LeanIn v0.23.0)**. A recorded workstation
 development-loop H1 fast-path adoption run at LeanIn `v0.25.0`, comparing the H1 shared and
 compatibility routes against the base pin, is recorded under **Recorded workstation
-development-loop H1 fast-path adoption (LeanIn v0.25.0)**.
+development-loop H1 fast-path adoption (LeanIn v0.25.0)**. The current LeanIn pin is `v0.26.0` at
+commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8`; the recorded rows below are historical and are
+not re-measured by this pin move.
 
 ## Construction
 
