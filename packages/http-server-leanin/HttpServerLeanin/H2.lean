@@ -600,13 +600,17 @@ private def ownerIO {α : Type} (pc : LeanIn.Runtime.PinnedConn) (action : IO α
   | .error error => throw error
   | .abort error => throw error
 
-/-- Lift an `IO` action into the failing task effect, carrying an exception as the effect's error
-value instead of letting it escape the machine step. -/
-private def liftedIO {α : Type} (action : IO α) : LeanIn.Task.EAsync IO.Error α :=
-  ⟨fun k ctx => do
+/-- Run one synchronous `IO` action directly in the current compiled-machine step: the action runs
+inline on the owner lane, and an `IO.Error` it raises is delivered to the machine's failure channel
+instead of escaping the step. The connection's owner-lane bookkeeping awaits its synchronous work
+through this in-step form, with no stop registration, machine crossing, or carrier wake. -/
+private instance {α : Type} : LeanIn.Async.Machine.Awaitable Unit (IO α) α where
+  await := fun _ action resume fail => do
     let outcome : Except IO.Error α ←
       try pure (.ok (← action)) catch error => pure (.error error)
-    k outcome ctx⟩
+    match outcome with
+    | .ok value => resume value
+    | .error error => fail error
 
 /-- Run one blocking-pool action as a machine-awaitable operation whose result is the action's
 outcome as a value; a pool submission failure becomes the value's error. -/
@@ -1706,13 +1710,14 @@ private def publishStreamIO (connection : ConnectionRuntime) (streamId : UInt32)
 
 /-- Apply one core action list's effects and writes: contiguous `.writeFrame` actions coalesce into
 one write batch submitted with `PinnedConn.sendAsync` (one chunk) or `PinnedConn.sendAllAsync`
-(several chunks), and the delivery actions run on the owner lane. Returns the failure that ends
-the connection, or `none` when the whole list completed. -/
-private async def performActionsMachine (pc : LeanIn.Runtime.PinnedConn)
+(several chunks), and the delivery actions run in step on the owner lane. Returns the failure that
+ends the connection, or `none` when the whole list completed. -/
+private async def performActionsMachine (u : Unit)
+    (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (state : Http.H2.Server.State)
     (actions : List Http.H2.Server.Action) :
     Option Http.H2.Server.ServerError := do
-  let _unused := pc
+  let _unused := u
   match actions with
   | [] => return none
   | action :: rest =>
@@ -1738,54 +1743,54 @@ private async def performActionsMachine (pc : LeanIn.Runtime.PinnedConn)
                   | .error error =>
                       return (some (.transport (.writeFailed (toString error))))
                   | .ok () => return (some error)
-      | .deliverHead streamId head endStream =>
-          let outcome : Except IO.Error Unit :=
-            await (LeanIn.Async.awaitOp connection.push
-              (liftedIO (dispatchHeadIO connection streamId head endStream)))
-          match outcome with
-          | .ok () =>
-              let actions := rest
-              recurse
-          | .error error =>
-              return (some (.invalidEvent
-                s!"could not dispatch stream {streamId}: {toString error}"))
-      | .deliverBody streamId offset bytes endStream =>
-          let outcome : Except IO.Error Unit :=
-            await (LeanIn.Async.awaitOp connection.push
-              (liftedIO (dispatchBodyIO connection streamId offset bytes endStream)))
-          match outcome with
-          | .ok () =>
-              let actions := rest
-              recurse
-          | .error error =>
-              return (some (.invalidEvent
-                s!"could not deliver body octets for stream {streamId}: {toString error}"))
-      | .deliverTrailers streamId trailers =>
-          let outcome : Except IO.Error Unit :=
-            await (LeanIn.Async.awaitOp connection.push
-              (liftedIO (dispatchTrailersIO connection streamId trailers)))
-          match outcome with
-          | .ok () =>
-              let actions := rest
-              recurse
-          | .error error =>
-              return (some (.invalidEvent
-                s!"could not deliver trailers for stream {streamId}: {toString error}"))
-      | .publish streamId outcome =>
+      | .deliverHead streamId0 head endStream =>
+          let streamId : UInt32 := streamId0
+          try
+            let _dispatched : Unit :=
+              await (LeanIn.Async.Machine.awaitOp ()
+                (dispatchHeadIO connection streamId head endStream))
+            let actions := rest
+            recurse
+          catch error =>
+            return (some (.invalidEvent
+              s!"could not dispatch stream {streamId}: {toString error}"))
+      | .deliverBody streamId0 offset bytes endStream =>
+          let streamId : UInt32 := streamId0
+          try
+            let _delivered : Unit :=
+              await (LeanIn.Async.Machine.awaitOp ()
+                (dispatchBodyIO connection streamId offset bytes endStream))
+            let actions := rest
+            recurse
+          catch error =>
+            return (some (.invalidEvent
+              s!"could not deliver body octets for stream {streamId}: {toString error}"))
+      | .deliverTrailers streamId0 trailers =>
+          let streamId : UInt32 := streamId0
+          try
+            let _delivered : Unit :=
+              await (LeanIn.Async.Machine.awaitOp ()
+                (dispatchTrailersIO connection streamId trailers))
+            let actions := rest
+            recurse
+          catch error =>
+            return (some (.invalidEvent
+              s!"could not deliver trailers for stream {streamId}: {toString error}"))
+      | .publish streamId0 outcome =>
+          let streamId : UInt32 := streamId0
           let isReset :=
             match outcome with
             | .error _ => true
             | .ok () => false
-          let result : Except IO.Error Unit :=
-            await (LeanIn.Async.awaitOp connection.push
-              (liftedIO (publishStreamIO connection streamId isReset)))
-          match result with
-          | .ok () =>
-              let actions := rest
-              recurse
-          | .error error =>
-              return (some (.invalidEvent
-                s!"could not retire stream {streamId}: {toString error}"))
+          try
+            let _published : Unit :=
+              await (LeanIn.Async.Machine.awaitOp ()
+                (publishStreamIO connection streamId isReset))
+            let actions := rest
+            recurse
+          catch error =>
+            return (some (.invalidEvent
+              s!"could not retire stream {streamId}: {toString error}"))
 
 /-- What handling one stream-local failure did: the stream was reset and retired (with its next
 core state), the reset must wait for an open header block to finish, or the attempt failed at the
@@ -1802,17 +1807,16 @@ closing its mailbox with the reset flag set), and report `H2Failure.stream strea
 caller's `onFailure` callback. The connection keeps serving its other streams. A reset raised
 while a fragmented header block is open is deferred until that block completes, because RFC 9113
 §6.2 forbids interleaving another frame between HEADERS and CONTINUATION. -/
-private async def handleStreamFailureMachine (pc : LeanIn.Runtime.PinnedConn)
+private async def handleStreamFailureMachine (u : Unit)
+    (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (state : Http.H2.Server.State)
     (streamId : UInt32) (detail : String) : StreamFailureOutcome := do
-  let _unused := pc
+  let _unused := u
   if !Http.H2.Server.State.streamActive state streamId then
-    let reported : Except IO.Error Unit :=
-      await (LeanIn.Async.awaitOp connection.push
-        (liftedIO (connection.onFailure (.stream streamId detail))))
-    match reported with
-    | .ok () => return (.handled state)
-    | .error error => throw error
+    let _reported : Unit :=
+      await (LeanIn.Async.Machine.awaitOp ()
+        (connection.onFailure (.stream streamId detail)))
+    return (.handled state)
   else
     let rst := streamResetFrame streamId internalErrorCode
     match Http.H2.Server.step state (.frame rst) with
@@ -1822,17 +1826,15 @@ private async def handleStreamFailureMachine (pc : LeanIn.Runtime.PinnedConn)
         let nextState : Http.H2.Server.State := stepped.1
         let actions : Array Http.H2.Server.Action := stepped.2
         let failure? : Option Http.H2.Server.ServerError :=
-          await (performActionsMachine.run pc connection nextState
+          await (performActionsMachine.run () pc connection nextState
             (.writeFrame rst :: actions.toList))
         match failure? with
         | some error => return (.failed error)
         | .none =>
-            let reported : Except IO.Error Unit :=
-              await (LeanIn.Async.awaitOp connection.push
-                (liftedIO (connection.onFailure (.stream streamId detail))))
-            match reported with
-            | .ok () => return (.handled nextState)
-            | .error error => throw error
+            let _reported : Unit :=
+              await (LeanIn.Async.Machine.awaitOp ()
+                (connection.onFailure (.stream streamId detail)))
+            return (.handled nextState)
 
 /-- What retrying the deferred stream failures produced: the core state and still-queued
 deferred entries, or the connection-level failure with the entries queued at that point. -/
@@ -1853,7 +1855,7 @@ private async def flushDeferredFailuresMachine (pc : LeanIn.Runtime.PinnedConn)
       let detail : String := entry.2
       let rest : Array (UInt32 × String) := deferred.extract 1 deferred.size
       let outcome : StreamFailureOutcome :=
-        await (handleStreamFailureMachine.run pc connection state streamId detail)
+        await (handleStreamFailureMachine.run () pc connection state streamId detail)
       match outcome with
       | .deferred => return (.ok state deferred)
       | .failed error => return (.failed error deferred)
@@ -1998,7 +2000,7 @@ private async def performInlineEventBatchMachine (pc : LeanIn.Runtime.PinnedConn
   let actions : List Http.H2.Server.Action := batch.actions
   let stepError? : Option Http.H2.Server.ServerError := batch.error?
   let failure? : Option Http.H2.Server.ServerError :=
-    await (performActionsMachine.run pc connection nextState actions)
+    await (performActionsMachine.run () pc connection nextState actions)
   match failure? with
   | some error => return (nextState, some error)
   | .none =>
@@ -2069,7 +2071,7 @@ private async def stepInlineServerEventMachine (pc : LeanIn.Runtime.PinnedConn)
       let nextState : Http.H2.Server.State := stepped.1
       let actions : Array Http.H2.Server.Action := stepped.2
       let failure? : Option Http.H2.Server.ServerError :=
-        await (performActionsMachine.run pc connection nextState actions.toList)
+        await (performActionsMachine.run () pc connection nextState actions.toList)
       match failure? with
       | some error => return (nextState, some error)
       | .none => return (nextState, none)
@@ -2357,63 +2359,60 @@ private inductive InlineDrainOutcome where
 /-- Apply the inline stream bookkeeping for the owner lane: report buffered request-body octets
 as consumed to the pure core, then run every ready inline stream's handler on the owner lane in
 arrival order, each waiting for the previous handler to return before starting. -/
-private async def drainInlineMachine (pc : LeanIn.Runtime.PinnedConn)
+private async def drainInlineMachine (u : Unit)
+    (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (state : Http.H2.Server.State)
     (deferred : Array (UInt32 × String)) : InlineDrainOutcome := do
-  let _unused := pc
-  let workResult : Except IO.Error InlineWork :=
-    await (LeanIn.Async.awaitOp connection.push
-      (liftedIO (takeInlineWorkIO connection.inlineRef connection.sharedPush
-        connection.stage?)))
-  match workResult with
-  | .error error => throw error
-  | .ok work =>
-      match work with
-      | .credit creditStreamId creditOctets =>
-          let streamId : UInt32 := creditStreamId
-          let octets : Nat := creditOctets
-          match Http.H2.Server.step state (.bodyConsumed streamId octets) with
-          | .error error => return (.failed state deferred error)
-          | .ok stepped =>
-              let nextState : Http.H2.Server.State := stepped.1
-              let actions : Array Http.H2.Server.Action := stepped.2
-              let failure? : Option Http.H2.Server.ServerError :=
-                await (performActionsMachine.run pc connection nextState actions.toList)
-              match failure? with
-              | some error => return (.failed nextState deferred error)
-              | .none =>
-                  let state := nextState
-                  recurse
-      | .ready readyStreamId readyHead readyCursor =>
-          let streamId : UInt32 := readyStreamId
-          let head : Http.H2.Server.RequestHead := readyHead
-          let cursor : InlineBodyCursor := readyCursor
-          let runResult : InlineRunResult :=
-            await (runReadyInlineHandlerMachine.run pc connection state streamId head cursor)
-          match runResult with
-          | .done nextState =>
+  let _unused := u
+  let work : InlineWork :=
+    await (LeanIn.Async.Machine.awaitOp ()
+      (takeInlineWorkIO connection.inlineRef connection.sharedPush connection.stage?))
+  match work with
+  | .credit creditStreamId creditOctets =>
+      let streamId : UInt32 := creditStreamId
+      let octets : Nat := creditOctets
+      match Http.H2.Server.step state (.bodyConsumed streamId octets) with
+      | .error error => return (.failed state deferred error)
+      | .ok stepped =>
+          let nextState : Http.H2.Server.State := stepped.1
+          let actions : Array Http.H2.Server.Action := stepped.2
+          let failure? : Option Http.H2.Server.ServerError :=
+            await (performActionsMachine.run () pc connection nextState actions.toList)
+          match failure? with
+          | some error => return (.failed nextState deferred error)
+          | .none =>
               let state := nextState
               recurse
-          | .failed failedState error =>
+  | .ready readyStreamId readyHead readyCursor =>
+      let streamId : UInt32 := readyStreamId
+      let head : Http.H2.Server.RequestHead := readyHead
+      let cursor : InlineBodyCursor := readyCursor
+      let runResult : InlineRunResult :=
+        await (runReadyInlineHandlerMachine.run pc connection state streamId head cursor)
+      match runResult with
+      | .done nextState =>
+          let state := nextState
+          recurse
+      | .failed failedState error =>
+          return (.failed failedState deferred error)
+      | .streamFailure failedStreamId failedDetail failureState =>
+          let streamId : UInt32 := failedStreamId
+          let detail : String := failedDetail
+          let failedState : Http.H2.Server.State := failureState
+          let handled : StreamFailureOutcome :=
+            await (handleStreamFailureMachine.run () pc connection failedState streamId detail)
+          match handled with
+          | .deferred =>
+              retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
+              let deferred := deferred.push (streamId, detail)
+              recurse
+          | .failed error =>
               return (.failed failedState deferred error)
-          | .streamFailure failedStreamId failedDetail failureState =>
-              let streamId : UInt32 := failedStreamId
-              let detail : String := failedDetail
-              let failedState : Http.H2.Server.State := failureState
-              let handled : StreamFailureOutcome :=
-                await (handleStreamFailureMachine.run pc connection failedState streamId detail)
-              match handled with
-              | .deferred =>
-                  retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
-                  let deferred := deferred.push (streamId, detail)
-                  recurse
-              | .failed error =>
-                  return (.failed failedState deferred error)
-              | .handled nextState =>
-                  retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
-                  let state := nextState
-                  recurse
-      | .none => return (.done state deferred)
+          | .handled nextState =>
+              retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
+              let state := nextState
+              recurse
+  | .none => return (.done state deferred)
 
 /-! ## Handshake and frame loop -/
 
@@ -2569,7 +2568,7 @@ private async def processFramesMachine (pc : LeanIn.Runtime.PinnedConn)
           let nextState : Http.H2.Server.State := stepped.1
           let actions : Array Http.H2.Server.Action := stepped.2
           let failure? : Option Http.H2.Server.ServerError :=
-            await (performActionsMachine.run pc connection nextState actions.toList)
+            await (performActionsMachine.run () pc connection nextState actions.toList)
           match failure? with
           | some error => return (.failed nextState error)
           | .none =>
@@ -2634,11 +2633,12 @@ through the required `onFailure` callback: one `H2Failure.stream` per active str
 outcome (carrying a deferred stream failure's own detail when that stream already failed locally)
 and one `H2Failure.connection` for the connection-level failure. No frame is written after the
 GOAWAY. -/
-private async def finishFailureMachine (pc : LeanIn.Runtime.PinnedConn)
+private async def finishFailureMachine (u : Unit)
+    (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (state : Http.H2.Server.State)
     (error : Http.H2.Server.ServerError)
     (deferred : Array (UInt32 × String)) : Unit := do
-  let _unused := pc
+  let _unused := u
   let _goAway : Unit :=
     await (writeGoAwayBestEffortMachine.run pc connection state error)
   let failedResult :
@@ -2646,18 +2646,13 @@ private async def finishFailureMachine (pc : LeanIn.Runtime.PinnedConn)
     Http.H2.Server.failAll state error
   let outcomes : Array (UInt32 × Except Http.H2.Server.ServerError Unit) :=
     failedResult.2
-  let bookkeeping : Except IO.Error Unit :=
-    await (LeanIn.Async.awaitOp connection.push
-      (liftedIO (finishFailureBookkeepingIO connection)))
-  match bookkeeping with
-  | .ok () => pure ()
-  | .error error => throw error
-  let callbacks : Except IO.Error Unit :=
-    await (LeanIn.Async.awaitOp connection.push
-      (liftedIO (finishFailureCallbacksIO connection outcomes deferred error)))
-  match callbacks with
-  | .ok () => return ()
-  | .error error => throw error
+  let _bookkeeping : Unit :=
+    await (LeanIn.Async.Machine.awaitOp ()
+      (finishFailureBookkeepingIO connection))
+  let _callbacks : Unit :=
+    await (LeanIn.Async.Machine.awaitOp ()
+      (finishFailureCallbacksIO connection outcomes deferred error))
+  return ()
 
 /-- Record the owner-lane channel receive for one request event and the write-completion instant
 for one response event that the owner has just written. -/
@@ -2718,7 +2713,7 @@ private async def connectionEventMachine (pc : LeanIn.Runtime.PinnedConn)
     await (recvEventMachine.run pc connection.push connection.events connection.stage?)
   match event? with
   | .none =>
-      await (finishFailureMachine.run pc connection state (.transport .closed) deferred)
+      await (finishFailureMachine.run () pc connection state (.transport .closed) deferred)
       return .finish
   | some (.bytes chunk) =>
       return (.continue state (remaining ++ chunk) deferred)
@@ -2728,7 +2723,7 @@ private async def connectionEventMachine (pc : LeanIn.Runtime.PinnedConn)
         .transport (match detail with
           | .none => .closed
           | some text => .readFailed text)
-      await (finishFailureMachine.run pc connection state error deferred)
+      await (finishFailureMachine.run () pc connection state error deferred)
       return .finish
   | some eventValue =>
       let event : ServerEvent := eventValue
@@ -2737,13 +2732,13 @@ private async def connectionEventMachine (pc : LeanIn.Runtime.PinnedConn)
           let streamId : UInt32 := failedStreamId
           let detail : String := failedDetail
           let handled : StreamFailureOutcome :=
-            await (handleStreamFailureMachine.run pc connection state streamId detail)
+            await (handleStreamFailureMachine.run () pc connection state streamId detail)
           match handled with
           | .deferred =>
               retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
               return (.continue state remaining (deferred.push (streamId, detail)))
           | .failed error =>
-              await (finishFailureMachine.run pc connection state error deferred)
+              await (finishFailureMachine.run () pc connection state error deferred)
               return .finish
           | .handled nextState =>
               retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
@@ -2764,21 +2759,21 @@ private async def connectionEventMachine (pc : LeanIn.Runtime.PinnedConn)
                 "the pre-byte failure event reached the handler dispatch")
           match decoded with
           | .error error =>
-              await (finishFailureMachine.run pc connection state error deferred)
+              await (finishFailureMachine.run () pc connection state error deferred)
               return .finish
           | .ok serverEvent =>
               match Http.H2.Server.step state serverEvent with
               | .error error =>
-                  await (finishFailureMachine.run pc connection state error deferred)
+                  await (finishFailureMachine.run () pc connection state error deferred)
                   return .finish
               | .ok stepped =>
                   let nextState : Http.H2.Server.State := stepped.1
                   let actions : Array Http.H2.Server.Action := stepped.2
                   let failure? : Option Http.H2.Server.ServerError :=
-                    await (performActionsMachine.run pc connection nextState actions.toList)
+                    await (performActionsMachine.run () pc connection nextState actions.toList)
                   match failure? with
                   | some error =>
-                      await (finishFailureMachine.run pc connection nextState error deferred)
+                      await (finishFailureMachine.run () pc connection nextState error deferred)
                       return .finish
                   | .none =>
                       retryPendingIO connection.sharedPush connection.streamsRef connection.stage?
@@ -2798,7 +2793,7 @@ private async def connectionLoopMachine (pc : LeanIn.Runtime.PinnedConn)
   | .failed failureStateValue failureErrorValue =>
       let failedState : Http.H2.Server.State := failureStateValue
       let failureError : Http.H2.Server.ServerError := failureErrorValue
-      await (finishFailureMachine.run pc connection failedState failureError deferred)
+      await (finishFailureMachine.run () pc connection failedState failureError deferred)
       return ()
   | .needMore currentStateValue remainingValue =>
       let currentState : Http.H2.Server.State := currentStateValue
@@ -2809,20 +2804,20 @@ private async def connectionLoopMachine (pc : LeanIn.Runtime.PinnedConn)
       | .failed flushErrorValue flushDeferredValue =>
           let flushError : Http.H2.Server.ServerError := flushErrorValue
           let flushDeferred : Array (UInt32 × String) := flushDeferredValue
-          await (finishFailureMachine.run pc connection currentState flushError flushDeferred)
+          await (finishFailureMachine.run () pc connection currentState flushError flushDeferred)
           return ()
       | .ok flushedStateValue flushedDeferredValue =>
           let flushedState : Http.H2.Server.State := flushedStateValue
           let flushedDeferred : Array (UInt32 × String) := flushedDeferredValue
           if connection.dispatch == .inline then
             let drained : InlineDrainOutcome :=
-              await (drainInlineMachine.run pc connection flushedState flushedDeferred)
+              await (drainInlineMachine.run () pc connection flushedState flushedDeferred)
             match drained with
             | .failed drainedFailureState drainedFailureDeferred drainedFailureError =>
                 let failedState : Http.H2.Server.State := drainedFailureState
                 let failedDeferred : Array (UInt32 × String) := drainedFailureDeferred
                 let failureError : Http.H2.Server.ServerError := drainedFailureError
-                await (finishFailureMachine.run pc connection failedState failureError
+                await (finishFailureMachine.run () pc connection failedState failureError
                   failedDeferred)
                 return ()
             | .done drainedStateValue drainedDeferredValue =>
@@ -2865,7 +2860,7 @@ private async def connectionMachine (pc : LeanIn.Runtime.PinnedConn)
   | .error error =>
       let state : Http.H2.Server.State :=
         Http.H2.Server.initialState serverSettings {}
-      await (finishFailureMachine.run pc connection state error #[])
+      await (finishFailureMachine.run () pc connection state error #[])
       return ()
   | .ok accepted =>
       let client : Http.H2.Server.ClientSettings := accepted.1
