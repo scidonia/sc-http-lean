@@ -2684,4 +2684,48 @@ def serveH2Inline {cap : Nat} {Context : Type}
       readControls := options.readControls }
     count? forceHandoff announce
 
+/-- The caller-owned HTTP/2 route's response-source blocking-pool width, matching the H1 pinned
+routes' `streamingPoolWidth`. -/
+private def serveH2SharedPoolWidth : Nat := 4
+
+/-- Serve h2c HTTP/2 on the caller's own carrier loop through LeanIn's public
+`Runtime.servePinned`: one caller-owned `CarrierLoop` accept with `count?`, `announce`
+and close-once rollback in the runtime; every accepted `PinnedConn` gets a non-blocking
+`PinnedConn → Pinned Unit` body on the accepting worker's owner lane with pinned delivery
+installed. The connection core is `serveH2`'s unchanged with fixed `.inline` stream
+dispatch; the route owns and shuts down its response-source blocking pool and reads the
+diagnostic `H2_STAGE_INSTRUMENT` exactly as `serveH2` does. Returns the runtime's typed
+refusal/failure result unchanged. -/
+def serveH2Shared {cap : Nat} {Context : Type}
+    (loop : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
+    (handlerContext : Context)
+    (address : Std.Net.SocketAddress)
+    (handler : H2Handler Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2InlineOptions := {})
+    (count? : Option Nat := none)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ()) :
+    IO (Except LeanIn.Runtime.PinnedServeFailure Unit) := do
+  let instrument ← H2Internal.StageInstrument.start
+  let hooks ← LeanIn.Runtime.Hooks.new
+  let pool ← LeanIn.Runtime.BlockingPool.new serveH2SharedPoolWidth
+  let internalOptions : H2Options :=
+    { serverSettings := options.serverSettings, dispatch := .inline,
+      readControls := options.readControls }
+  let result ←
+    try
+      let result ← LeanIn.Runtime.servePinned loop executor hooks address count? announce
+        (fun pc => H2Internal.serveConnection executor pool handlerContext handler onFailure
+          internalOptions instrument pc)
+      pool.shutdownAndWait
+      pure result
+    catch error => do
+      pool.shutdownAndWait
+      H2Internal.StageInstrument.dump instrument
+      throw error
+  H2Internal.StageInstrument.dump instrument
+  pure result
+
 end HttpServerLeanin
