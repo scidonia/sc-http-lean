@@ -320,7 +320,9 @@ zero.
   `servePinnedBufferedGroup` they govern the request-head read and buffered body reads;
   `UpgradeChannel.recvWith?` takes caller-supplied per-call `LeanIn.Runtime.PinnedRecvControls` on
   the channel's route clock and returns the typed receive outcome unchanged. On `serveH2`,
-  `serveH2Inline` and `serveH2Shared` they govern the connection reader (`readerLoopMachine`).
+  `serveH2Inline` and `serveH2Shared` they govern the connection reader: under `.inline` the
+  connection machine's direct `PinnedConn.recvWith?` reads, and under `.mailbox` the compiled
+  `readerLoopMachine` child.
   Connection teardown stays on that owner lane: the routes issue no foreign close or cancel and no
   per-write abort, and each Pinned connection closes on its own owner when its body or handover
   returns. On `serve` and `serveUpgrade`, LeanIn stops accepting after the first handler error and
@@ -598,7 +600,7 @@ zero.
   restart-free handler probe exists at that pin. Paired workstation measurement at LeanIn
   `v0.26.1` under `MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%` (`nproc=4`) recorded
   median `h2-shared-n` req/s changes of +40.36% (n=1), +81.52% (n=2), +139.72% (n=4), and
-  +89.92% (n=8), with n=8 still CPU-bound near the 4-core cap (4 connections on 4 carriers,
+  +89.93% (n=8), with n=8 still CPU-bound near the 4-core cap (4 connections on 4 carriers,
   server CPU near 3.9 cores); callgrind total Ir fell 24.16% (`h2-shared`) and 24.30%
   (`h2-inline`), and inline stage `spawns` fell from 1 to 0. Values are recorded, never
   asserted; raw rows, construction, limits, and cadence are in `docs/PERFORMANCE.md` under
@@ -2581,8 +2583,9 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   package's HTTP/2 route now runs one long-lived compiled connection machine per connection
   (handshake and frame/event loop in one machine, launched once through the connection route's
   `route.run` from the single `runPinnedMachine` site in `serveConnection`, with compiled
-  event-loop children called recursively and the reader spawned as a compiled child), and awaits
-  each coalesced write batch from that compiled machine through `PinnedConn.sendAsync` (one
+  event-loop children called recursively and, under `.mailbox`, the reader spawned as a compiled
+  child; under `.inline` the connection machine reads directly with `PinnedConn.recvWith?`), and
+  awaits each coalesced write batch from that compiled machine through `PinnedConn.sendAsync` (one
   chunk) or `PinnedConn.sendAllAsync` (several chunks) on the owner lane's machine-await, so no
   owner-lane writer child or write channel remains; the per-event route-event awaits and the
   interim CPS retention comment and its flip condition are retired. The compiled-machine/finalizer
@@ -2599,12 +2602,14 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   `Task.Async Unit` mailbox seam; and Exchange `wakeOn` and `startStopWatcher` are compiled
   machine children started through `Task.Async.spawn`, with `spawnSendStep` a compiled machine
   whose top-level `finally do` finalizer closes the exactly-once admission announcement. The
-  remaining retained sites name their real remaining prerequisites: H2 `readerLoopMachine` runs
-  as a compiled pinned-body child spawned from the connection's long-lived compiled machine
-  through the connection route's owner-lane machine-await using `PinnedConn.recvWith?` with the
-  route's clock and per-call controls, feeding the event channel, and `serveConnection` starts no
-  writer child (`Pinned.spawn` no longer starts any writer child at `serveH2`, because the
-  compiled connection machine awaits `PinnedConn.sendAsync`/`sendAllAsync` directly); Exchange
+  remaining retained sites name their real remaining prerequisites: under `.mailbox`, H2
+  `readerLoopMachine` runs as a compiled pinned-body child spawned from the connection's
+  long-lived compiled machine through the connection route's owner-lane machine-await using
+  `PinnedConn.recvWith?` with the route's clock and per-call controls, feeding the event channel
+  (under `.inline` the connection machine reads directly with no reader child or event-channel
+  crossing), and `serveConnection` starts no writer child (`Pinned.spawn` no longer starts any
+  writer child at `serveH2`, because the compiled connection machine awaits
+  `PinnedConn.sendAsync`/`sendAllAsync` directly); Exchange
   `settleAsData` keeps its item guard because raw IO step throws remain outside compiled
   finalizers and caller-supplied resolver children can throw, so its prerequisite is a compiled
   item-guard/finalizer covering raw step throws or a changed caller-child contract; and
@@ -2616,10 +2621,12 @@ path, so their manifests inherit the adapters' resolved pins; the nested
   `ReceiveControls` — outer `none` for a caller stop, `some none` for end of stream,
   `some (some bytes)` for data, and the typed `StreamError.deadline` on expiry — pinned by
   `check/SocketStreamRecvContract.lean`. `PinnedConn.recvWith?` itself (#209) is now adopted at
-  the remaining pinned-conn read sites: H2 `readerLoopMachine` via the owner-route machine-await,
-  spawned as a compiled child of the connection's long-lived compiled machine (`Pinned.spawn`
-  starts no writer child at `serveH2`; the compiled connection machine awaits writes through
-  `PinnedConn.sendAsync`/`sendAllAsync`), the server pinned route read sites
+  the remaining pinned-conn read sites: under `.mailbox` H2 `readerLoopMachine` via the
+  owner-route machine-await, spawned as a compiled child of the connection's long-lived compiled
+  machine, and under `.inline` the connection machine's direct `PinnedConn.recvWith?` read through
+  the same owner-route machine-await (`Pinned.spawn` starts no writer child at `serveH2`; the
+  compiled connection machine awaits writes through `PinnedConn.sendAsync`/`sendAllAsync`), the
+  server pinned route read sites
   (`readHeadPinned`, `PinnedBodyCursor.next`) and
   `UpgradeChannel` (`recv` through `recvWith?`; additive `UpgradeChannel.recvWith?` with the typed
   receive outcome), with the additive route `PinnedReadControls` (`clock?`, `stop?`,

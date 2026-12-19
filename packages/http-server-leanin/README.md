@@ -431,7 +431,7 @@ awaits with LeanIn `v0.26.1`'s foreign `commitStop` stop registration and carrie
 owner-origin await or restart-free handler probe exists at that pin. Paired workstation
 measurement at LeanIn `v0.26.1` under `MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%`
 (`nproc=4`) recorded median `h2-shared-n` req/s changes of +40.36% (n=1), +81.52% (n=2),
-+139.72% (n=4), and +89.92% (n=8), with n=8 still CPU-bound near the 4-core cap (4 connections
++139.72% (n=4), and +89.93% (n=8), with n=8 still CPU-bound near the 4-core cap (4 connections
 on 4 carriers, server CPU near 3.9 cores); callgrind total Ir fell 24.16% (`h2-shared`) and
 24.30% (`h2-inline`), and inline stage `spawns` fell from 1 to 0. Values are recorded, never
 asserted; raw rows, construction, limits, and cadence are in `docs/PERFORMANCE.md` under

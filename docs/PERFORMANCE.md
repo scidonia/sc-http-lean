@@ -4487,7 +4487,7 @@ Category rows (Ir and share):
 | Arm | Side | http Ir (share) | runtime Ir (share) | alloc Ir (share) | system Ir (share) | other Ir (share) | Unit and construction |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `h2-shared` | before | 14201315 (16.5%) | 47786449 (55.4%) | 15158400 (17.6%) | 4078792 (4.7%) | 5025271 (5.8%) | category Ir and share = category Ir / total Ir of the same run |
-| `h2-shared` | after | 14049657 (21.5%) | 32417198 (49.6%) | 11822799 (18.1%) | 3230891 (4.89%) | 3890038 (5.9%) | category Ir and share = category Ir / total Ir of the same run |
+| `h2-shared` | after | 14049657 (21.5%) | 32417198 (49.6%) | 11822799 (18.1%) | 3230891 (4.9%) | 3890038 (5.9%) | category Ir and share = category Ir / total Ir of the same run |
 | `h2-inline` | before | 14208449 (16.5%) | 47786542 (55.4%) | 15159203 (17.6%) | 4074743 (4.7%) | 5027321 (5.8%) | category Ir and share = category Ir / total Ir of the same run |
 | `h2-inline` | after | 14046144 (21.5%) | 32361164 (49.6%) | 11800950 (18.1%) | 3209827 (4.9%) | 3876387 (5.9%) | category Ir and share = category Ir / total Ir of the same run |
 
@@ -4581,9 +4581,11 @@ given on odd rounds and the exact reverse on even rounds. `scaling-meta` timesta
 `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`, arms, side alternation
 (`odd rounds run server A then server B; even rounds run server B then server A`), mode `h2-shared`
 (`serveH2Inline`, carrier-group/pinned/streaming/h2, 4 connections, m=8), 3 rounds, warmup 2s,
-measure 5s, arm order declared odd / reverse even. Every row completed with `failed=0 errored=0 timeout=0`, `server_connections=4`, and `client_connections=4`. Raw rows and connection rows are
-in `bench/results/h2c-shared-scaling-paired/h2-shared-{1,2,4,8}-{A,B}-r{1,2,3}.txt` and
-`bench/results/h2c-shared-scaling-paired/metadata.txt`.
+measure 5s, arm order declared odd / reverse even. Every row completed with `failed=0 errored=0 timeout=0`, `server_connections=4`, and `client_connections=4`. The driver's printed
+`scaling-pair` and `scaling-connection` rows are captured in
+`bench/results/h2c-shared-scaling-paired/scaling.log`; raw per-run h2load outputs are in
+`bench/results/h2c-shared-scaling-paired/h2-shared-{1,2,4,8}-{A,B}-r{1,2,3}.txt`, and run metadata
+in `bench/results/h2c-shared-scaling-paired/metadata.txt`.
 
 Raw `scaling-pair` rows (24 rows in 3 rounds x 4 arms x 2 sides):
 
@@ -4625,14 +4627,12 @@ Per-(arm, side) medians and min-max (3 rounds; median = middle sorted value):
 | `h2-shared-4` | A before | 11961.60 (11139.80-14030.00) | 2.66 (2.14-2.79) | 6.07 (4.89-6.48) | 21.100 (20.860-21.730) | - | 3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100% |
 | `h2-shared-4` | B after | 28674.60 (22291.00-29318.80) | 1.04 (0.996-1.52) | 2.22 (2.07-2.77) | 23.800 (21.260-24.080) | +139.72% | 3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100% |
 | `h2-shared-8` | A before | 7036.40 (7006.80-7889.80) | 3.25 (3.16-3.28) | 27.20 (25.15-28.60) | 27.440 (27.420-27.550) | - | 3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100% |
-| `h2-shared-8` | B after | 13364.00 (12213.00-15424.40) | 1.56 (1.52-1.73) | 27.69 (26.04-28.30) | 27.100 (26.960-27.150) | +89.92% | 3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100% |
+| `h2-shared-8` | B after | 13364.00 (12213.00-15424.40) | 1.56 (1.52-1.73) | 27.69 (26.04-28.30) | 27.100 (26.960-27.150) | +89.93% | 3-round median of the raw rows above; req/s = h2load printed `req_s`; p50/p99 in ms; server CPU = utime+stime seconds; Delta = (after median - before median) / before median * 100% |
 
-Connection distribution observed per run is in the raw `scaling-connection` rows (also in
-`bench/results/h2c-shared-scaling-paired/metadata.txt` and the raw
-`bench/results/h2c-shared-scaling-paired/h2-shared-{1,2,4,8}-{A,B}-r{1,2,3}.txt` files):
-`h2-shared-1` has 4 connections on 1 loop every run; `h2-shared-2` has 2 loops (3+1 or 2+2) every
-run; `h2-shared-4` has 2-3 loops (3+1 or 1+1+2) every run; `h2-shared-8` has 3-4 loops (four 1s
-or 2+1+1) every run.
+Connection distribution observed per run is in the raw `scaling-connection` rows captured in
+`bench/results/h2c-shared-scaling-paired/scaling.log`: `h2-shared-1` has 4 connections on 1 loop
+every run; `h2-shared-2` has 2 loops (3+1 or 2+2) every run; `h2-shared-4` has 2-3 loops (3+1 or
+1+1+2) every run; `h2-shared-8` has 3-4 loops (four 1s or 2+1+1) every run.
 
 ### Analysis, limits, and cadence
 
@@ -4653,8 +4653,8 @@ or 2+1+1) every run.
   halved for both inline arms; the response stage (response-encode->write-complete, ~48-51us p50)
   remains ~73-78% of route span, dominated by the retained blocking-pool response prefetch hop and
   coalesced write completion.
-- Paired scaling medians: n=1 +40.36%, n=2 +81.52%, n=4 +139.72%, n=8 +89.92% (after vs before
-  median req/s). The before arm declines n=1 16587.20 -> n=8 7036.40 (-57.59%); the after arm
+- Paired scaling medians: n=1 +40.36%, n=2 +81.52%, n=4 +139.72%, n=8 +89.93% (after vs before
+  median req/s). The before arm declines n=1 16587.20 -> n=8 7036.40 (-57.58%); the after arm
   rises n=1 23281.40 -> n=2 29439.60 (+26.45%), is roughly flat n=2 29439.60 -> n=4 28674.60
   (-2.60%), and declines n=4 28674.60 -> n=8 13364.00 (-53.39%) under the 4-core CPUQuota cap
   with 4 connections on 4 carriers and server CPU near 3.9 cores; across the full range the after
