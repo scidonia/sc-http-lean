@@ -129,9 +129,11 @@ nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh \
 The driver options also allow short runs, for example
 `bash bench/scripts/run-h1-old-shape.sh --arms h1-compat --workloads d1 --connections 1 --duration-ms 250 --no-build`.
 
-The repository's full gate is unchanged by this fixture. Final measured rows and the
-`docs/PERFORMANCE.md`/`AGENTS.md` entries belong to the overall measurement pass; this file
-records the fixture construction, commands, grammar, and development-loop baselines.
+The repository's full gate is unchanged by this fixture. The final measured rows and the
+`docs/PERFORMANCE.md`/`AGENTS.md` entries are recorded under **Recorded workstation
+development-loop final verification (LeanIn v0.26.0)** below and in `docs/PERFORMANCE.md`; the
+historical development-loop baselines, fixture construction, commands, and grammar remain recorded
+here.
 
 ## Output grammar
 
