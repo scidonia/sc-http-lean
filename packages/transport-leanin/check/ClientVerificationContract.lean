@@ -938,6 +938,7 @@ structure H2Behavior where
   closeBeforeSettingsOn : Option (Nat → IO Bool) := none
   preSettingsGate : Option Gate := none
   h1ResponseBody : Option ByteArray := none
+  onAccept : Option (H2PeerShared → Nat → IO Unit) := none
   onReady : Option (H2ConnCtx → LeanIn.Task.EAsync IO.Error Unit) := none
   onFrame :
     H2ConnCtx → Http.H2.Codec.Frame → H2FrameRecord →
@@ -1400,6 +1401,9 @@ partial def h2AcceptLoop (shared : H2PeerShared) (behavior : H2Behavior)
   | some conn => do
       let connId ← ioAsync (shared.nextConnId)
       ioAsync (shared.appendEvent s!"accept {connId}")
+      match behavior.onAccept with
+      | some hook => ioAsync (hook shared connId)
+      | none => pure ()
       let _ ← LeanIn.Task.MonadAsync.spawn
         (h2ConnectionMain shared behavior connId conn hooks)
       h2AcceptLoop shared behavior listener hooks
@@ -1802,6 +1806,52 @@ def singleHeaderPath? (frames : Array H2FrameRecord) (connId : Nat) :
   | [only] => only.path?
   | _ => none
 
+def gatedPairFrameFailures (frames : Array H2FrameRecord) (connId : Nat)
+    (paths : List String) (label : String) : List String :=
+  let headers := headersForConn frames connId
+  let pathsSeen := headers.filterMap (·.path?)
+  let headerFailures :=
+    if paths.all (fun path => pathsSeen.contains path)
+        && pathsSeen.length == paths.length then []
+    else [s!"{label}: expected HEADERS {reprStr paths} on connection {connId}, got {reprStr pathsSeen}"]
+  let sidFor (path : String) : Option UInt32 :=
+    headers.findSome? fun frame =>
+      if frame.path? == some path then some frame.streamId else none
+  let sids := paths.filterMap sidFor
+  let distinctFailures :=
+    if sids.length == paths.length
+        && sids.all (fun sid => (sids.filter (fun other => other == sid)).length == 1) then []
+    else [s!"{label}: expected distinct stream ids for {reprStr paths} on connection {connId}, got {reprStr sids}"]
+  let bindingFailures :=
+    paths.foldl (fun acc path =>
+      match sidFor path with
+      | none => acc ++ [s!"{label}: no client HEADERS stream id for {path} on connection {connId}"]
+      | some sid =>
+          let responses := frames.toList.filter fun frame =>
+            frame.direction == "server" && frame.connId == connId
+              && frame.streamId == sid
+          let hasHeaders := responses.any (fun frame => frame.kind == "HEADERS")
+          let hasData := responses.any (fun frame =>
+            frame.kind == "DATA" && frame.endStream)
+          if hasHeaders && hasData then acc
+          else acc ++ [s!"{label}: stream {sid} for {path} on connection {connId} missing server HEADERS/DATA response"]) []
+  let orderFailures :=
+    let list := frames.toList
+    let firstServerResponse? := list.findIdx? fun frame =>
+      frame.direction == "server" && frame.connId == connId
+        && frame.kind == "HEADERS" && sids.contains frame.streamId
+    paths.foldl (fun acc path =>
+      match list.findIdx? (fun frame =>
+              frame.direction == "client" && frame.kind == "HEADERS"
+                && frame.connId == connId && frame.path? == some path),
+            firstServerResponse? with
+      | some clientIdx, some serverIdx =>
+          if clientIdx < serverIdx then acc
+          else acc ++ [s!"{label}: client HEADERS {path} at {clientIdx} not before server response at {serverIdx}"]
+      | none, _ => acc ++ [s!"{label}: missing client HEADERS for {path} on connection {connId}"]
+      | _, none => acc ++ [s!"{label}: no server response HEADERS on connection {connId}"]) []
+  headerFailures ++ distinctFailures ++ bindingFailures ++ orderFailures
+
 def singleErrorCode? (frames : List H2FrameRecord) : Option UInt32 :=
   match frames with
   | [only] => only.errorCode?
@@ -2188,6 +2238,93 @@ def noteFailures' (ref : Std.Mutex (List String)) (failures : List String) : IO 
       let current ← get
       set (current ++ failures)
 
+structure H2PairPending where
+  connId : Nat
+  path : String
+  streamId : UInt32
+
+structure H2PairGateState where
+  pending : List H2PairPending := []
+  bothSeen : Bool := false
+  abort : Bool := false
+
+structure H2PairGate where
+  paths : List String
+  gate : Gate
+  state : Std.Mutex H2PairGateState
+  expected : Std.Mutex (Option Nat)
+
+def H2PairGate.new (paths : List String) : IO H2PairGate := do
+  let gate ← Gate.new
+  let state ← Std.Mutex.new ({} : H2PairGateState)
+  let expected ← Std.Mutex.new (none : Option Nat)
+  pure { paths := paths, gate := gate, state := state, expected := expected }
+
+def H2PairGate.arm (pair : H2PairGate) (expectedConnId : Nat) : IO Unit :=
+  pair.expected.atomically do
+    set (some expectedConnId)
+
+def H2PairGate.disarm (pair : H2PairGate) : IO Unit :=
+  pair.expected.atomically do
+    set (none : Option Nat)
+
+def H2PairGate.abortIfExtra (pair : H2PairGate) (shared : H2PeerShared)
+    (connId : Nat) : IO Unit := do
+  let extra : Bool ← pair.expected.atomically do
+    match ← get with
+    | some expected => pure (connId > expected)
+    | none => pure false
+  if extra then do
+    pair.state.atomically do
+      let state ← get
+      set { state with abort := true }
+    let push ← shared.push
+    Gate.resolve pair.gate push
+
+def H2PairGate.snapshot (pair : H2PairGate) : IO H2PairGateState :=
+  pair.state.atomically do pure (← get)
+
+def H2PairGate.onHeaders (pair : H2PairGate) (ctx : H2ConnCtx)
+    (path : String) (streamId : UInt32) :
+    LeanIn.Task.EAsync IO.Error Unit := do
+  let decision ← ioAsync (pair.state.atomically do
+    let state ← get
+    if state.abort then
+      pure (some (#[] : Array (String × UInt32)))
+    else
+      let pending := state.pending ++
+        [{ connId := ctx.connId, path := path, streamId := streamId }]
+      let onThisConn := pending.filter fun entry => entry.connId == ctx.connId
+      let pathsHere := onThisConn.map fun entry => entry.path
+      if pair.paths.all (fun expected => pathsHere.contains expected) then
+        set { state with pending := pending, bothSeen := true }
+        pure (some (onThisConn.toArray.map fun entry => (entry.path, entry.streamId)))
+      else do
+        set { state with pending := pending }
+        pure none)
+  match decision with
+  | some entries => do
+      let push ← ioAsync ctx.shared.push
+      let _ ← ioAsync (Gate.resolve pair.gate push)
+      if entries.isEmpty then do
+        let _ ← ctx.sendResponse streamId path.toUTF8
+        pure ()
+      else do
+        for (entryPath, entryStreamId) in entries do
+          let _ ← ctx.sendResponse entryStreamId entryPath.toUTF8
+          pure ()
+  | none => do
+      let _ ← LeanIn.Task.MonadAsync.spawn (do
+        let _ ← LeanIn.Task.EAsync.ofAsync (Gate.await pair.gate)
+        let aborted ← ioAsync (pair.state.atomically do
+          let state ← get
+          pure state.abort)
+        if aborted then do
+          let _ ← ctx.sendResponse streamId path.toUTF8
+          pure ()
+        else pure ())
+      pure ()
+
 /-! ## Row CV1 - connection counts and lazy single-flight open -/
 
 def runCV1 : IO Bool := do
@@ -2200,12 +2337,25 @@ def runCV1 : IO Bool := do
   let seenG1 ← Signal.new
   let gateG2 ← Gate.new
   let seenG2 ← Signal.new
+  let racePair ← H2PairGate.new ["/race1", "/race2"]
+  let standPair ← H2PairGate.new ["/s1", "/s2"]
+  let standConnRef ← IO.mkRef (none : Option Nat)
   let behaviorA : H2Behavior := {
+    onAccept := some fun shared connId => do
+      racePair.abortIfExtra shared connId
+      standPair.abortIfExtra shared connId
     onFrame := fun ctx frame record => do
       match record.kind, record.path? with
-      | "HEADERS", some path => do
-          let _ ← ctx.sendResponse frame.streamId path.toUTF8
-          pure true
+      | "HEADERS", some path =>
+          if racePair.paths.contains path then do
+            let _ ← racePair.onHeaders ctx path frame.streamId
+            pure true
+          else if standPair.paths.contains path then do
+            let _ ← standPair.onHeaders ctx path frame.streamId
+            pure true
+          else do
+            let _ ← ctx.sendResponse frame.streamId path.toUTF8
+            pure true
       | _, _ => pure true }
   let behaviorB : H2Behavior := {
     onFrame := fun ctx frame record => do
@@ -2258,20 +2408,26 @@ def runCV1 : IO Bool := do
                     else [s!"CV1 construction opened sockets: A={acceptsStartA} B={acceptsStartB} H1={acceptsStartH1}"]))
                 let worker1Carriers ← LeanIn.Runtime.startCarriersFrom e 1 1
                 let driver : LeanIn.Task.Async Unit := do
-                  -- (a) both first requests are spawned before any peer-established signal and
-                  -- race the initial lazy open on one worker.
-                  let raceStarted1 ← Signal.new
-                  let raceStarted2 ← Signal.new
+                  -- (a) both first requests are spawned behind a barrier before either is
+                  -- awaited; the peer holds both responses until both distinct HEADERS arrive
+                  -- on the one accepted connection.
+                  let raceReady1 ← Signal.new
+                  let raceReady2 ← Signal.new
+                  let raceGo ← Gate.new
+                  LeanIn.Task.Async.ofIO (racePair.arm acceptsStartA)
                   let t1 ← LeanIn.Task.Async.spawn (do
-                    let _ ← LeanIn.Task.Async.ofIO (Signal.resolve raceStarted1 driverPush)
+                    let _ ← LeanIn.Task.Async.ofIO (Signal.resolve raceReady1 driverPush)
+                    let _ ← Gate.await raceGo
                     callOnWorker e 0 (pinnedAsync
                       (TransportLeanin.Client.Client.run client (getRequest portA "/race1"))))
                   let t2 ← LeanIn.Task.Async.spawn (do
-                    let _ ← LeanIn.Task.Async.ofIO (Signal.resolve raceStarted2 driverPush)
+                    let _ ← LeanIn.Task.Async.ofIO (Signal.resolve raceReady2 driverPush)
+                    let _ ← Gate.await raceGo
                     callOnWorker e 0 (pinnedAsync
                       (TransportLeanin.Client.Client.run client (getRequest portA "/race2"))))
-                  let _ ← Signal.await raceStarted1
-                  let _ ← Signal.await raceStarted2
+                  let _ ← Signal.await raceReady1
+                  let _ ← Signal.await raceReady2
+                  LeanIn.Task.Async.ofIO (Gate.resolve raceGo driverPush)
                   let r1 ← LeanIn.Task.Async.await t1
                   let _ ← checkCall failRef "CV1 first race request" r1
                     (fun o => expectH2Outcome "CV1 /race1" 200 "/race1" [] o)
@@ -2282,6 +2438,7 @@ def runCV1 : IO Bool := do
                   let _ ← noteFailures failRef
                     (if acceptsRace == 1 then []
                      else [s!"CV1 concurrent first requests expected one connection, got {acceptsRace}"])
+                  LeanIn.Task.Async.ofIO (racePair.disarm)
                   -- (b) second worker opens its own connection.
                   let w1 ← callOnWorker e 1 (pinnedAsync
                     (TransportLeanin.Client.Client.run client (getRequest portA "/w1")))
@@ -2323,12 +2480,24 @@ def runCV1 : IO Bool := do
                   | .ok (.error err) => noteFailures failRef [s!"CV1 standalone new error {reprStr err}"]
                   | .ok (.ok s1) => do
                       let acceptsBeforeS ← LeanIn.Task.Async.ofIO (peerA.acceptsCount)
-                      let st1 ← LeanIn.Task.Async.spawn
-                        (callOnWorker e 0 (pinnedAsync
+                      LeanIn.Task.Async.ofIO (standConnRef.set (some acceptsBeforeS))
+                      LeanIn.Task.Async.ofIO (standPair.arm acceptsBeforeS)
+                      let standReady1 ← Signal.new
+                      let standReady2 ← Signal.new
+                      let standGo ← Gate.new
+                      let st1 ← LeanIn.Task.Async.spawn (do
+                        let _ ← LeanIn.Task.Async.ofIO (Signal.resolve standReady1 driverPush)
+                        let _ ← Gate.await standGo
+                        callOnWorker e 0 (pinnedAsync
                           (TransportLeanin.Client.Standalone.run s1 (getRequest portA "/s1"))))
-                      let st2 ← LeanIn.Task.Async.spawn
-                        (callOnWorker e 0 (pinnedAsync
+                      let st2 ← LeanIn.Task.Async.spawn (do
+                        let _ ← LeanIn.Task.Async.ofIO (Signal.resolve standReady2 driverPush)
+                        let _ ← Gate.await standGo
+                        callOnWorker e 0 (pinnedAsync
                           (TransportLeanin.Client.Standalone.run s1 (getRequest portA "/s2"))))
+                      let _ ← Signal.await standReady1
+                      let _ ← Signal.await standReady2
+                      LeanIn.Task.Async.ofIO (Gate.resolve standGo driverPush)
                       let sr1 ← LeanIn.Task.Async.await st1
                       let sr2 ← LeanIn.Task.Async.await st2
                       let _ ← checkCall failRef "CV1 standalone s1" sr1
@@ -2339,6 +2508,7 @@ def runCV1 : IO Bool := do
                       let _ ← noteFailures failRef
                         (if acceptsAfterS == acceptsBeforeS + 1 then []
                          else [s!"CV1 standalone concurrent h2 expected one new connection, delta {acceptsAfterS - acceptsBeforeS}"])
+                      LeanIn.Task.Async.ofIO (standPair.disarm)
                       -- two standalones on the same worker/origin are independent (no registry)
                       match ← callOnWorker e 0
                           (pinnedAsync (TransportLeanin.Client.Standalone.new e sCfg controls)) with
@@ -2480,6 +2650,16 @@ def runCV1 : IO Bool := do
                 let headersA0 := (headersForConn framesA 0).filterMap (·.path?)
                 let headersA1 := (headersForConn framesA 1).filterMap (·.path?)
                 let h1Paths := pathsOf reqsH1
+                let raceState ← racePair.snapshot
+                let standState ← standPair.snapshot
+                let standConn? ← standConnRef.get
+                let racePairFailures :=
+                  gatedPairFrameFailures framesA 0 ["/race1", "/race2"] "CV1 race"
+                let standPairFailures :=
+                  match standConn? with
+                  | none => ["CV1 standalone expected new connection was not recorded"]
+                  | some expectedConn =>
+                      gatedPairFrameFailures framesA expectedConn ["/s1", "/s2"] "CV1 standalone"
                 let allFailures := failures
                   ++ (if acceptsA == 4 then []
                       else [s!"CV1 peerA expected 4 accepts (client w0, w1, standalone s1, s2), got {acceptsA}"])
@@ -2490,6 +2670,12 @@ def runCV1 : IO Bool := do
                   ++ (if ["/race1", "/race2"].all (fun p => headersA0.contains p)
                         && headersA0.length == 2 then []
                       else [s!"CV1 worker0 race HEADERS mismatch: {reprStr headersA0}"])
+                  ++ racePairFailures
+                  ++ (if raceState.bothSeen && !raceState.abort then []
+                      else [s!"CV1 race gate state mismatch: bothSeen={raceState.bothSeen} abort={raceState.abort}"])
+                  ++ standPairFailures
+                  ++ (if standState.bothSeen && !standState.abort then []
+                      else [s!"CV1 standalone gate state mismatch: bothSeen={standState.bothSeen} abort={standState.abort}"])
                   ++ (if headersA1.contains "/w1" then []
                       else [s!"CV1 worker1 HEADERS missing /w1: {reprStr headersA1}"])
                   ++ (if singleHeaderPath? framesB 0 == some "/other-origin" then []
