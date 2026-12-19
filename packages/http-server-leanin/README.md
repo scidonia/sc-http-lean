@@ -40,17 +40,22 @@ continuation.
 ## Requirements
 
 The package is its own Lake workspace. It requires the root `http` package, the existing LeanIn
-client adapter for its pool and carrier types, and LeanIn directly at the `v0.26.0` release tag:
+client adapter for its pool and carrier types, and LeanIn directly at the `v0.26.1` release tag:
 
 ```lean
 require http from "../.."
 require «transport-leanin» from "../transport-leanin"
-require leanin from git "https://github.com/scidonia/leanin"@"v0.26.0"
+require leanin from git "https://github.com/scidonia/leanin"@"v0.26.1"
 ```
 
-The manifest records LeanIn at revision `8e75510b78165c89c7d1f1207c4e1de42dc093f8` for the
-`v0.26.0` tag; the workspace's `sc_tls` entry stays at `v0.8.0`, inherited through
-`transport-leanin`. The root `http` package has no dependencies and does not require this package,
+The manifest records LeanIn at revision `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87` for the
+`v0.26.1` tag; the workspace's `sc_tls` entry stays at `v0.8.0`, inherited through
+`transport-leanin`. The `v0.26.1` patch carries #261 slice A (the raw registry overflow fast-out
+and settled withdrawal skip) with no public API, contract or semantic change; the package's
+`http-server-leanin-h2-pinned-raw-op-contract` check covers the public `PinnedConn` awaited
+send/receive operations, their per-call controls, cancellation and close races, and the
+caller-owned `Runtime.servePinned` owner-lane and stop-drain behavior at this pin. The root
+`http` package has no dependencies and does not require this package,
 so the build runs from the package directory. The root dev shell provides the pinned toolchain,
 `libuv`, and OpenSSL the linked check executables need.
 
@@ -498,7 +503,7 @@ acceptors, one per carrier/worker. It is the route the focused `h2-shared-n` arm
 `PinnedConn.acceptedLoopId?` on each connection's owner lane, with `none` performing no
 observation call.
 
-`serveH2Shared` is the caller-owned h2c route on LeanIn `v0.26.0`'s public `Runtime.servePinned`.
+`serveH2Shared` is the caller-owned h2c route on LeanIn `v0.26.1`'s public `Runtime.servePinned`.
 It takes the caller's `CarrierLoop`, executor, handler context, address, `H2Handler Context`,
 required `onFailure : H2Failure → IO Unit`, `H2InlineOptions` (default `{}`: `serverSettings`,
 `readControls`, and `inlineResponsePrefetch : Bool := false`), optional `count? : Option Nat` and
@@ -710,7 +715,8 @@ every check module, the block below builds every check target before it, includi
 `http-server-leanin-h1-pinned-buffered-group-contract`,
 `http-server-leanin-h1-fastpath-adoption-contract`, `http-server-leanin-h2-inline-fastpath-contract`,
 `http-server-leanin-h2-shared-serve-contract`,
-`http-server-leanin-h2-caller-owned-serve-contract`, and `http-server-leanin-c12-check`. No external
+`http-server-leanin-h2-caller-owned-serve-contract`,
+`http-server-leanin-h2-pinned-raw-op-contract`, and `http-server-leanin-c12-check`. No external
 network,
 external peer process, or fixture file is involved; `lake` may fetch the pinned LeanIn and
 `sc_tls` dependencies on first use, so the build is not necessarily offline.
@@ -750,6 +756,7 @@ nix develop "path:$PWD" -c bash -c '
   lake build http-server-leanin-h2-inline-fastpath-contract &&
   lake build http-server-leanin-h2-shared-serve-contract &&
   lake build http-server-leanin-h2-caller-owned-serve-contract &&
+  lake build http-server-leanin-h2-pinned-raw-op-contract &&
   lake build http-server-leanin-import-closure-check &&
   lake exe http-server-leanin-import-closure-check'
 ```
@@ -767,7 +774,8 @@ nix develop "path:$PWD" -c bash -c '
 
 The HTTP/2 contract targets run from the package directory as outer-package executables; the
 gated credit and reset-drain contracts, the HTTP/2 dispatch and inline fast-path contracts, and
-the failure, seam, shared-serve and caller-owned serve contracts run under an outer `timeout`.
+the failure, seam, shared-serve, caller-owned serve and pinned raw-op contracts run under an
+outer `timeout`.
 
 ```bash
 nix develop "path:$PWD" -c bash -c '
@@ -795,7 +803,9 @@ nix develop "path:$PWD" -c bash -c '
   lake build http-server-leanin-h2-shared-serve-contract &&
   timeout --kill-after=1s 40s lake exe http-server-leanin-h2-shared-serve-contract &&
   lake build http-server-leanin-h2-caller-owned-serve-contract &&
-  timeout --kill-after=1s 40s lake exe http-server-leanin-h2-caller-owned-serve-contract'
+  timeout --kill-after=1s 40s lake exe http-server-leanin-h2-caller-owned-serve-contract &&
+  lake build http-server-leanin-h2-pinned-raw-op-contract &&
+  timeout --kill-after=1s 40s lake exe http-server-leanin-h2-pinned-raw-op-contract'
 ```
 
 | Target | What it checks |
@@ -835,6 +845,7 @@ nix develop "path:$PWD" -c bash -c '
 | `http-server-leanin-h2-outbound-seam-contract` | Check-owned loopback contract pairing the dispatched client `TransportLeanin.H2.Outbound` with `serveH2` over one connection: an outstanding parked client-side handle await — parked because that stream's server-side scripted response is held by an in-process gate — does not occupy the connection lane; the sibling's own handle returns its scripted status, headers, body octets and version major 2 while the gate is still closed and the parked await is still unresolved, and after release the parked handle returns its own scripted response; the handler register records both paths as started and completed with distinct stream identifiers 1 and 3, and `Session.close` returns none. A second scenario opens `GET /held` whose server-side handler is held by a second gate, pins `StreamHandle.cancel` returning `.ok`, and pins the parked non-owner consumer's recorded outcome as the typed `StreamFailure.cancelled`. |
 | `http-server-leanin-h2-shared-serve-contract` | Check-owned loopback raw-HTTP/2 contract for `serveH2Inline`'s h2-shared route: with `p = 2` carriers both carriers and workers start and each accepted connection is served on its accepting carrier's owner lane; the server SETTINGS frame carries the configured `H2InlineOptions.serverSettings`, both connections return the constructed fixed 200-byte response, and two streams on one connection serialize their inline handlers in owner-lane order with constant handler entry TIDs within each connection; a pre-response handler failure writes only `RST_STREAM(INTERNAL_ERROR)` for its stream, reports one stream-scoped failure, and leaves a follow-up stream on the same connection served; a pre-fired `readControls.stop?` prevents handler invocation and reports the typed read-stopped connection failure with a default-control part on the same register serving the fixed response; and the runtime-prerequisite row observes the public `Runtime.serveShared` body calling `Conn.servePinned` on an already-served connection refused with the exact typed already-served message and an empty peer wire, beside an ordinary caller-lane `Listener.accept` + `Conn.servePinned` control that records its accepting loop and writes the fixed reply. |
 | `http-server-leanin-h2-caller-owned-serve-contract` | Check-owned loopback contract for `serveH2Shared` on a caller-owned `CarrierLoop` with a check-owned raw HTTP/2 client and four rows: `caller-owned-route` serves the fixed 200-byte response with configured SETTINGS, an `.exclusive` announce route, stream-1 response HEADERS/DATA frames and one clean-close connection callback; `refusal-control` pairs `.refused .stoppedLane`, `.nonOwner` and `.unregisteredThread` probes (no announce, no handler invocation) with a same-run valid serve returning `.ok ()` and invoking the handler once; `stop-drain` asserts executor stop during a parked accepted body leaves the route in flight until the gate releases, returns `.error (.failed (.userError LeanIn.Runtime.pinnedClosedMessage))`, writes no response and leaves the failure register empty; `owner-lane` asserts a parked first connection does not block a second connection's exchange and both inline handler entries carry the route-call worker-0 owner-lane TID in started-then-completed order. Its stream-local failure callback rows, blocking-pool shutdown and stage-instrument dump are covered by source inspection and the existing shared-serve/failure contracts rather than this check. |
+| `http-server-leanin-h2-pinned-raw-op-contract` | Check-owned loopback contract for the public `PinnedConn` awaited raw operations and `Runtime.servePinned` with three rows: `pinned-await-exchange` pins `send`/`sendAll`/`sendAsync`/`sendAllAsync` program-order bytes, `recvAsync`/`recvWith?`/`recv?`/`recv` scripted bytes and clean EOF, zero-size/empty async sends as `.ok ()` with no wire bytes beside a one-byte control, owner-lane identity of every awaited op against the route-call lane, and `.ok ()`; `pinned-await-stop-cancel-close-race` pins a fired stop's `.error .cancelled` once beside a valid control, a wrapped non-swept `HarnessClock` deadline's `.ok none` beside a data control, owner executor stop's `.error .closed` once and connection close for a pending `recvAsync`, an explicit live-owner close during a pending `recvAsync` yielding `.error (.io detail)` once with non-empty detail, never `.error .closed`, connection close with no extra bytes and a same-row data-returning read control, operation-context cancellation's `.error .cancelled` once for `recvAsync`/`sendAsync`/`sendAllAsync`, and explicit live-owner close followed by non-empty sends as `.error (.io detail)` with no extra bytes; `serve-pinned-owner-lane-stop-drain` pins unbound-loop and another-thread `.error (.refused .nonOwner)` refusals with no announce/body, a two-connection worker-0 owner-lane run with the second connection served while the first is parked, lossless echo, `.ok ()`, executor-stop `.error (.failed)` closed-await detail with no wire bytes after gate release, and a no-stop `.ok ()` control. |
 | `http-server-leanin-sse-websocket-interleaving-contract` | Check-owned integration contract for the W2 SSE/REST/WebSocket interleaving assertions. |
 
 The contracts under `check/contracts/` are a nested Lake package; each contract is its own

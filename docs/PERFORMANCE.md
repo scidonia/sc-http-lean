@@ -47,12 +47,16 @@ benchmark section is preserved as history. A recorded workstation development-lo
 response fast-path measurement at LeanIn `v0.26.0`, covering paired `h2-shared` and `h2-inline`
 throughput tables and same-session before/after callgrind profiles, is recorded under **Recorded
 workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**.
-The current LeanIn pin is `v0.26.0` at
-commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8`; earlier recorded rows below are history and
-are not re-measured by this pin move, while the final H1 verification, final client facade, and
-HTTP/2 inline response fast-path sections below record the runs at this pin. The current
-`sc_tls` pin is `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`; earlier recorded
-rows naming `v0.7.0`/`bc21224` are history and are not rewritten or re-measured.
+The current LeanIn pin is `v0.26.1` at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`; the
+earlier `v0.26.0` pin at commit `8e75510b78165c89c7d1f1207c4e1de42dc093f8` is preserved as history,
+and the final H1 verification, final client facade benchmark and verification, and HTTP/2 inline
+response fast-path sections below record their runs at that earlier `v0.26.0` pin. A recorded
+workstation development-loop raw-op pin adoption run at LeanIn `v0.26.1`, comparing the raw-op
+pin adoption against the `v0.26.0` base pin, is recorded under **Recorded workstation
+development-loop raw-op pin adoption (LeanIn v0.26.1)**; earlier recorded rows below are history
+and are not re-measured by this pin move. The current `sc_tls` pin is `v0.8.0` at commit
+`766d720d0cc55416b634772b192f807265c2e6c2`; earlier recorded rows naming `v0.7.0`/`bc21224` are
+history and are not rewritten or re-measured.
 
 ## Construction
 
@@ -3979,6 +3983,283 @@ timing or causal attribution beyond the recorded counts. Values are recorded and
 Re-measure this section whenever the inline HTTP/2 response delivery path, the LeanIn pin, or
 `bench-serving` changes; a later run on the leased reference gcloud instance replaces these
 workstation development-loop baselines as the canonical figures.
+
+## Recorded workstation development-loop raw-op pin adoption (LeanIn v0.26.1)
+
+This section records the workstation development-loop raw-op pin adoption measurements at LeanIn
+`v0.26.1`. The historical sections above, including the `v0.26.0` baseline, H1 verification, and
+client facade rows, remain preserved as history and are unchanged.
+
+### Measured code state
+
+- Base tree (before): exported with
+  `git archive b80e4512cf383f37e5f4ea2b47c40b9726ac28d7` from commit
+  `b80e4512cf383f37e5f4ea2b47c40b9726ac28d7`, with LeanIn `v0.26.0` at commit
+  `8e75510b78165c89c7d1f1207c4e1de42dc093f8` and `sc_tls` `v0.8.0` at commit
+  `766d720d0cc55416b634772b192f807265c2e6c2`.
+- After tree: worktree at commit `fc41071acd10795aa6d59918845390f493a6ba0f`, with LeanIn
+  `v0.26.1` at commit `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87` and `sc_tls` `v0.8.0` at
+  commit `766d720d0cc55416b634772b192f807265c2e6c2`.
+- The before tree's `bench/.lake/packages/leanin` and `bench/.lake/packages/sc_tls` were seeded
+  from a materialized bench workspace, copied into the exported tree, and detached to LeanIn
+  `v0.26.0` (`8e75510...`) and `sc_tls` `v0.8.0` (`766d720...`). A minimal `.git` metadata
+  directory at the before tree root holds `HEAD` set to the base commit and
+  `objects/info/alternates` pointing at the repository object database (no commit and no identity
+  written), so `run-shared-scaling.sh` reports `git_head=b80e451`. The after tree was built in
+  place at `fc41071`.
+
+### Host and construction
+
+Host metadata reported by the runs: timestamps `2026-12-19T16:00:54Z` (callgrind before),
+`2026-12-19T16:01:11Z` (callgrind after), `2026-12-19T16:01:41Z` (paired `h2-serve-4`),
+`2026-12-19T16:02:22Z` (scaling before), and `2026-12-19T16:07:34Z` (scaling after); host
+`guanyin`, `uname` `Linux 6.18.68`, `nproc` 32, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`,
+governor `performance`, Lean `4.35.0` commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`,
+`valgrind-3.27.1`, and `h2load nghttp2/1.70.0`. Callgrind pinned `taskset -c 2` on the server and
+`taskset -c 3` on the client (disjoint); the paired `h2-serve-4` and scaling runs used no CPU
+pinning (`pinning=none`; scaling `cpus_allowed_list=0-31`, `OMP_NUM_THREADS=unset`,
+`LEAN_NUM_THREADS=unset`). All traffic was loopback `127.0.0.1` against the fixed 200-byte
+`bench-serving` response body.
+
+### Reproducible commands
+
+Run from the repository root through the flake. The starting tree is built first so
+`bench/.lake/packages` exists for copying; the before tree is built outside the repository; raw
+output directories under `bench/results/` are ignored, uncommitted run state.
+
+After-tree build:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving'
+```
+
+Before-tree setup and build:
+
+```bash
+TREE_BEFORE=$(mktemp -d)
+git archive b80e4512cf383f37e5f4ea2b47c40b9726ac28d7 | tar -x -C "$TREE_BEFORE"
+mkdir -p "$TREE_BEFORE/bench/.lake/packages"
+cp -a bench/.lake/packages/leanin bench/.lake/packages/sc_tls "$TREE_BEFORE/bench/.lake/packages/"
+git -C "$TREE_BEFORE/bench/.lake/packages/leanin" checkout --detach 8e75510b78165c89c7d1f1207c4e1de42dc093f8
+git -C "$TREE_BEFORE/bench/.lake/packages/sc_tls" checkout --detach 766d720d0cc55416b634772b192f807265c2e6c2
+mkdir -p "$TREE_BEFORE/.git/objects/info" "$TREE_BEFORE/.git/refs"
+printf '%s\n' b80e4512cf383f37e5f4ea2b47c40b9726ac28d7 > "$TREE_BEFORE/.git/HEAD"
+printf '%s\n' "$(cd "$(git rev-parse --git-common-dir)" && pwd)/objects" > "$TREE_BEFORE/.git/objects/info/alternates"
+nix develop "path:$TREE_BEFORE" -c bash -c 'cd bench && lake build bench-serving'
+```
+
+Callgrind, same-session before then after, over `bench-serving --mode h2-serve --workers 1` with
+FIFO-held stdin:
+
+```bash
+run_callgrind_pin() {
+  local label="$1" server_bin="$2" out="bench/results/raw-op-callgrind"
+  local capture="$out/callgrind.$label.server.txt"
+  local profile="$out/callgrind.$label.out"
+  local fifo; fifo="$(mktemp -u)"
+  mkdir -p "$out"
+  mkfifo "$fifo"
+  taskset -c 2 valgrind --tool=callgrind --instr-atstart=no \
+    --callgrind-out-file="$profile" "$server_bin" --mode h2-serve --workers 1 \
+    <"$fifo" >"$capture" 2>"$out/callgrind.$label.valgrind.txt" &
+  local server_pid=$!
+  exec 3>"$fifo"
+  local port=""
+  while [ -z "$port" ]; do
+    port="$(sed -n 's/^PORT \([0-9][0-9]*\)$/\1/p' "$capture" | head -n 1)"
+    [ -n "$port" ] || sleep 0.05
+  done
+  callgrind_control -i on "$server_pid" >>"$out/callgrind.$label.control.txt" 2>&1
+  taskset -c 3 h2load -n 200 -p h2c -m 1 -c 1 "http://127.0.0.1:$port/bench" \
+    >"$out/callgrind.$label.h2load.txt" 2>&1
+  callgrind_control -i off "$server_pid" >>"$out/callgrind.$label.control.txt" 2>&1
+  exec 3>&-
+  wait "$server_pid"
+  rm -f "$fifo"
+  python3 bench/scripts/h1-callgrind-summarize.py \
+    --profile "$profile" --requests 200 >"$out/callgrind.$label.summary.txt"
+  callgrind_annotate --inclusive=no --auto=no "$profile" \
+    >"$out/callgrind.$label.annotate.txt"
+}
+run_callgrind_pin before-v0.26.0 "$TREE_BEFORE/bench/.lake/build/bin/bench-serving"
+run_callgrind_pin after-v0.26.1 "$PWD/bench/.lake/build/bin/bench-serving"
+```
+
+Paired `h2-serve-4` run (three rounds alternating A then B, one discard `1000`-request warmup per
+arm, `h2load -n 4000 -p h2c -m 8 -c 4`, fresh server per run, no CPU pinning):
+
+```bash
+nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serve-4.sh \
+  --server-a "$TREE_BEFORE/bench/.lake/build/bin/bench-serving" \
+  --server-b "$PWD/bench/.lake/build/bin/bench-serving" \
+  --git-head-a b80e4512cf383f37e5f4ea2b47c40b9726ac28d7 \
+  --git-head-b fc41071acd10795aa6d59918845390f493a6ba0f \
+  --leanin-a 8e75510b78165c89c7d1f1207c4e1de42dc093f8 \
+  --leanin-b 9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87 \
+  --rounds 3 --nrequests 4000 --warmup 1000 \
+  --out bench/results/paired-h2-serve-4-raw-op
+```
+
+Focused shared-route scaling, before then after, with the driver defaults (`--warmup-seconds 2`,
+`--measure-seconds 10`, `--clients 4`, `--h2-streams 8`) and `--rounds 3`:
+
+```bash
+(cd "$TREE_BEFORE" && nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh \
+  --rounds 3 --out bench/results/shared-scaling-raw-op-before)
+nix develop "path:$PWD" -c bash bench/scripts/run-shared-scaling.sh \
+  --rounds 3 --out bench/results/shared-scaling-raw-op-after
+```
+
+### Callgrind instruction attribution
+
+Callgrind ran `bench-serving --mode h2-serve --workers 1` under
+`valgrind --tool=callgrind --instr-atstart=no --callgrind-out-file=<profile>` with FIFO-held
+stdin, waited for the server `PORT` line, enabled `callgrind_control -i on <pid>` after `PORT`
+and before `h2load`, ran
+`taskset -c 3 h2load -n 200 -p h2c -m 1 -c 1 http://127.0.0.1:<port>/bench`, and ran
+`callgrind_control -i off <pid>` immediately after `h2load` returned while the server was still
+running. The instrumented window includes the HTTP/2 handshake and 200 requests on one
+connection and excludes server startup and shutdown. Both runs recorded 200 succeeded, 0 failed,
+0 errored, 0 timeout and identical traffic of 45030 bytes (1400 headers + 40000 data);
+`h2load_exit=0` and `server_exit=0`. Recorded `/proc/loadavg` first-field loads were
+`16.37 15.29 13.46` before / `15.01 15.03 13.39` after for the `v0.26.0` run and
+`14.24 14.87 13.36` before / `13.58 14.72 13.32` after for the `v0.26.1` run.
+
+Summary rows (values copied from `bench/scripts/h1-callgrind-summarize.py` and
+`callgrind_annotate --inclusive=no --auto=no`; deltas are after minus before):
+
+| Metric | Before (v0.26.0) | After (v0.26.1) | Delta | Unit and construction |
+| --- | --- | --- | --- | --- |
+| Total Ir | 153760755 | 135699558 | -18061197 (-11.75%) | Ir instructions counted over the instrumented window; one connection, HTTP/2 handshake and 200 requests, server startup/shutdown excluded |
+| Ir/request | 768803.8 | 678497.8 | -90306.0 (-11.75%) | Ir/request = Ir total / 200 requests, reported to one decimal place by `bench/scripts/h1-callgrind-summarize.py` |
+| Alloc calls | 1544964 | 1539091 | -5873 (-0.38%) | allocator call records counted by the callgrind summarizer over the instrumented window |
+| Alloc Ir | 25399875 | 25311755 | -88120 (-0.35%) | self Ir attributed to allocator symbols by `bench/scripts/h1-callgrind-summarize.py` |
+| Alloc Ir/request | 126999.4 | 126558.8 | -440.6 (-0.35%) | alloc Ir/request = alloc Ir / 200 requests, reported to one decimal place by the summarizer |
+| `np_ctx_raw_take_t` self Ir | 17466955 (11.36% share) | 69575 (0.05% share) | -17397380 (-99.60%) | `callgrind_annotate --inclusive=no --auto=no` self Ir of `np_ctx_raw_take_t`; share = self Ir / total Ir of the same run |
+| `np_ctx_raw_take_t` incoming calls | 1210 | 605 | -605 (-50.00%) | call records targeting `np_ctx_raw_take_t` in the raw callgrind profile (`calls=` on caller edges `cfn=(1196)`): before 605 + 202 + 1 + 402, after 202 + 1 + 402 |
+| `withdrawRawCtx` self Ir | 38855 (20100 boxed + 18755 unboxed) | absent (0) | -38855 (-100.00%) | `callgrind_annotate --inclusive=no --auto=no` self Ir of the boxed and unboxed `LeanIn.Runtime.Io.withdrawRawCtx` symbols; absent from the after annotate output |
+
+### Paired h2-serve-4 rows
+
+The paired run used `bench/scripts/run-paired-h2-serve-4.sh` with
+`bench-serving --mode h2-serve --workers 4`, `h2load -n 4000 -p h2c -m 8 -c 4`, one discard
+1000-request warmup per arm, three rounds alternating A then B, a fresh server per run, no CPU
+pinning (`pinning=none`), `clients=4`, and `h2_max_concurrent_streams=8`. Arm A is the before
+tree at `b80e4512cf383f37e5f4ea2b47c40b9726ac28d7` / LeanIn
+`8e75510b78165c89c7d1f1207c4e1de42dc093f8`; arm B is the after tree at
+`fc41071acd10795aa6d59918845390f493a6ba0f` / LeanIn
+`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`. Every run recorded 4000 succeeded and 0 failed,
+0 errored, 0 timeout.
+
+| Round | Arm | req_s | p50 | p99 | completed | failed/errored/timeout | Load before | Load after | Unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | A | 9456.22 | 2.57ms | 6.01ms | 4000 | 0/0/0 | 12.53 | 12.53 | req/s = h2load reported requests/second; p50/p99 = h2load request latency; completed/failed/errored/timeout = h2load request counts; load = `/proc/loadavg` first field before/after the run |
+| 1 | B | 11792.14 | 1.95ms | 5.29ms | 4000 | 0/0/0 | 12.53 | 12.53 | req/s = h2load reported requests/second; p50/p99 = h2load request latency; completed/failed/errored/timeout = h2load request counts; load = `/proc/loadavg` first field before/after the run |
+| 2 | A | 8084.48 | 3.31ms | 6.79ms | 4000 | 0/0/0 | 12.53 | 12.53 | req/s = h2load reported requests/second; p50/p99 = h2load request latency; completed/failed/errored/timeout = h2load request counts; load = `/proc/loadavg` first field before/after the run |
+| 2 | B | 9652.42 | 2.49ms | 5.78ms | 4000 | 0/0/0 | 12.53 | 12.24 | req/s = h2load reported requests/second; p50/p99 = h2load request latency; completed/failed/errored/timeout = h2load request counts; load = `/proc/loadavg` first field before/after the run |
+| 3 | A | 10087.51 | 2.62ms | 5.94ms | 4000 | 0/0/0 | 12.24 | 12.24 | req/s = h2load reported requests/second; p50/p99 = h2load request latency; completed/failed/errored/timeout = h2load request counts; load = `/proc/loadavg` first field before/after the run |
+| 3 | B | 3555.35 | 6.16ms | 21.24ms | 4000 | 0/0/0 | 12.24 | 12.24 | req/s = h2load reported requests/second; p50/p99 = h2load request latency; completed/failed/errored/timeout = h2load request counts; load = `/proc/loadavg` first field before/after the run |
+
+Three-round summary (the median of three values is the middle sorted value; raw rows above
+remain authoritative and are never averaged):
+
+| Arm | req/s median (min-max) | p50 median | p99 median | Unit and construction |
+| --- | --- | --- | --- | --- |
+| A (v0.26.0) | 9456.22 (8084.48-10087.51) | 2.62ms | 6.01ms | 3-round median of the per-round h2load reported req/s, p50, and p99 rows above |
+| B (v0.26.1) | 9652.42 (3555.35-11792.14) | 2.49ms | 5.78ms | 3-round median of the per-round h2load reported req/s, p50, and p99 rows above |
+
+Round 3 arm B (`req_s=3555.35`, `p50=6.16ms`, `p99=21.24ms`) is a shared-host outlier; it is
+recorded raw and no causal or timing claim is made from it.
+
+### Focused h2-shared scaling rows
+
+The focused scaling run used `bench/scripts/run-shared-scaling.sh --rounds 3 --out ...` with the
+driver defaults (`--warmup-seconds 2`, `--measure-seconds 10`, `--clients 4`, `--h2-streams 8`).
+The `h2-shared-1/2/4/8` arms target `HttpServerLeanin.serveH2Inline` on 1/2/4/8
+workers/carriers/acceptors with one fresh `bench-serving` process per arm and round (FIFO-held
+stdin), `h2load` duration mode `-D 10 --warm-up-time=2 -p h2c -m 8 -c 4` over loopback
+`127.0.0.1` and the fixed 200-byte response body. Before-run metadata: timestamp
+`2026-12-19T16:02:22Z`, `git_head=b80e451`; after-run metadata: timestamp
+`2026-12-19T16:07:34Z`, `git_head=fc41071`. `scaling-meta` recorded `nproc=32`, `nproc_all=32`,
+architecture `x86_64`, 32 CPUs with online mask `0-31`, 2 threads per core, 16 cores per socket,
+1 socket, 1 NUMA node, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`, `lscpu_cpu_max_mhz=5763.3560`,
+`cpus_allowed_list=0-31`, `OMP_NUM_THREADS=unset`, `LEAN_NUM_THREADS=unset`. Every row recorded
+`failed=0 errored=0 timeout=0`. The `h1-shared-1/2/4/8` arms also ran in both runs and their raw
+outputs exist in the run output directories; this section's focus is the `h2-shared` arms, so no
+`h1-shared` values are tabulated or claimed here.
+
+Before raw rows (`v0.26.0`):
+
+| Arm | Round | req_s | p50 | p99 | completed | server_cpu_s | client_cpu_s | load_before | load_after | Unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `h2-shared-1` | 1 | 9545.30 | 3.17ms | 5.38ms | 95453 | 14.580 | 1.943 | 20.68 | 20.15 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-1` | 2 | 9194.40 | 3.33ms | 5.73ms | 91944 | 14.670 | 1.889 | 15.53 | 15.32 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-1` | 3 | 9987.20 | 2.79ms | 11.08ms | 99872 | 13.450 | 1.650 | 16.50 | 15.99 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-2` | 1 | 9689.00 | 3.17ms | 6.88ms | 96890 | 23.810 | 1.974 | 20.15 | 18.51 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-2` | 2 | 8193.00 | 3.45ms | 9.41ms | 81930 | 22.870 | 2.094 | 14.17 | 15.53 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-2` | 3 | 9157.30 | 3.33ms | 8.69ms | 91573 | 23.700 | 2.144 | 15.99 | 15.77 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-4` | 1 | 11542.00 | 2.24ms | 6.65ms | 115420 | 40.440 | 2.420 | 18.51 | 16.03 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-4` | 2 | 8552.10 | 3.52ms | 7.59ms | 85521 | 38.940 | 2.046 | 14.98 | 14.17 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-4` | 3 | 8827.70 | 3.43ms | 8.49ms | 88277 | 38.780 | 2.126 | 15.77 | 19.05 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-8` | 1 | 5879.20 | 5.49ms | 7.07ms | 58792 | 60.320 | 1.539 | 16.03 | 15.26 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-8` | 2 | 5913.00 | 5.41ms | 8.22ms | 59130 | 60.270 | 1.589 | 15.26 | 14.98 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-8` | 3 | 4064.60 | 7.89ms | 15.15ms | 40646 | 53.270 | 1.072 | 19.05 | 19.48 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+
+After raw rows (`v0.26.1`):
+
+| Arm | Round | req_s | p50 | p99 | completed | server_cpu_s | client_cpu_s | load_before | load_after | Unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `h2-shared-1` | 1 | 10197.50 | 3.08ms | 4.69ms | 101975 | 14.880 | 1.856 | 13.23 | 12.65 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-1` | 2 | 9607.40 | 3.20ms | 5.75ms | 96074 | 14.870 | 1.935 | 25.81 | 26.22 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-1` | 3 | 12226.80 | 2.54ms | 3.69ms | 122268 | 14.400 | 1.814 | 16.03 | 14.56 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-2` | 1 | 9197.60 | 2.97ms | 6.28ms | 91976 | 23.740 | 2.097 | 12.65 | 13.23 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-2` | 2 | 7549.20 | 3.74ms | 9.28ms | 75492 | 21.410 | 1.891 | 22.79 | 25.81 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-2` | 3 | 12387.70 | 2.41ms | 5.00ms | 123877 | 23.910 | 2.257 | 14.56 | 13.57 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-4` | 1 | 10124.50 | 3.11ms | 6.86ms | 101245 | 39.240 | 2.183 | 13.23 | 13.04 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-4` | 2 | 7106.10 | 4.05ms | 12.51ms | 71061 | 31.800 | 1.908 | 22.12 | 22.79 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-4` | 3 | 8503.20 | 3.85ms | 7.93ms | 85032 | 37.320 | 1.705 | 13.57 | 12.86 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-8` | 1 | 3639.90 | 8.31ms | 18.40ms | 36399 | 35.460 | 1.235 | 13.04 | 21.42 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-8` | 2 | 4333.00 | 6.30ms | 14.58ms | 43330 | 54.000 | 1.344 | 21.42 | 22.12 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+| `h2-shared-8` | 3 | 6018.70 | 5.33ms | 7.31ms | 60187 | 60.410 | 1.583 | 12.86 | 12.39 | req_s = h2load req/s; p50/p99 = h2load request latency; completed = measured requests; cpu_s = utime+stime seconds; load = `/proc/loadavg` first field before/after |
+
+Per-arm medians (3-round median of the raw rows above; the median of three values is the middle
+sorted value; raw rows remain authoritative and are never averaged):
+
+| Side | Arm | Median req_s (min-max) | Median p50 | Median p99 | Median server CPU | Median client CPU | Unit and construction |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Before | `h2-shared-1` | 9545.30 (9194.40-9987.20) | 3.17ms | 5.73ms | 14.580 s | 1.889 s | 3-round median of the per-round rows above; req/s median with min-max across rounds; p50/p99 in ms; CPU seconds from utime+stime |
+| Before | `h2-shared-2` | 9157.30 (8193.00-9689.00) | 3.33ms | 8.69ms | 23.700 s | 2.094 s | 3-round median of the per-round rows above; req/s median with min-max across rounds; p50/p99 in ms; CPU seconds from utime+stime |
+| Before | `h2-shared-4` | 8827.70 (8552.10-11542.00) | 3.43ms | 7.59ms | 38.940 s | 2.126 s | 3-round median of the per-round rows above; req/s median with min-max across rounds; p50/p99 in ms; CPU seconds from utime+stime |
+| Before | `h2-shared-8` | 5879.20 (4064.60-5913.00) | 5.49ms | 8.22ms | 60.270 s | 1.539 s | 3-round median of the per-round rows above; req/s median with min-max across rounds; p50/p99 in ms; CPU seconds from utime+stime |
+| After | `h2-shared-1` | 10197.50 (9607.40-12226.80) | 3.08ms | 4.69ms | 14.870 s | 1.856 s | 3-round median of the per-round rows above; req/s median with min-max across rounds; p50/p99 in ms; CPU seconds from utime+stime |
+| After | `h2-shared-2` | 9197.60 (7549.20-12387.70) | 2.97ms | 6.28ms | 23.740 s | 2.097 s | 3-round median of the per-round rows above; req/s median with min-max across rounds; p50/p99 in ms; CPU seconds from utime+stime |
+| After | `h2-shared-4` | 8503.20 (7106.10-10124.50) | 3.85ms | 7.93ms | 37.320 s | 1.908 s | 3-round median of the per-round rows above; req/s median with min-max across rounds; p50/p99 in ms; CPU seconds from utime+stime |
+| After | `h2-shared-8` | 4333.00 (3639.90-6018.70) | 6.30ms | 14.58ms | 54.000 s | 1.344 s | 3-round median of the per-round rows above; req/s median with min-max across rounds; p50/p99 in ms; CPU seconds from utime+stime |
+
+### Decision, limits, and cadence
+
+The deterministic callgrind instruction attribution shows the expected raw-take reduction: total
+Ir fell by 18061197 (-11.75%), `np_ctx_raw_take_t` self Ir fell by 17397380 (-99.60%, share
+11.36% to 0.05%), its incoming call count halved from 1210 to 605 (-50.00%), and the boxed plus
+unboxed `withdrawRawCtx` self Ir of 38855 is absent in the after profile. Allocator calls fell
+by 5873 (-0.38%) and allocator Ir by 88120 (-0.35%). The deterministic instruction counts are
+the evidenced effect of the raw-op pin adoption.
+
+The throughput rows are workstation development-loop baselines on a shared host with recorded
+`/proc/loadavg` first-field loads roughly 12 to 26 across the runs and three rounds per arm;
+they are noisy, are recorded raw, and are never asserted. No stable throughput claim, timing
+claim, or causal throughput attribution is made from them. The callgrind instrumentation window
+includes the HTTP/2 handshake and 200 requests on one connection and excludes server startup and
+shutdown. The upstream residual race window between the C raw take and the Lean callback remains
+(it is safe under exact-ticket validation and fast-out) and is not eliminated by this pin
+adoption. Canonical rows belong to the leased reference gcloud instance; these are workstation
+development-loop rows only.
+
+Re-measure this section when the LeanIn raw-op behavior or pin changes, or when the bench path
+changes. Raw output directories (`bench/results/raw-op-callgrind/`,
+`bench/results/paired-h2-serve-4-raw-op/`, and the before/after
+`bench/results/shared-scaling-raw-op-*` output directories) are ignored and uncommitted run
+state; the recorded values live in this document.
 
 ## Reproducing
 

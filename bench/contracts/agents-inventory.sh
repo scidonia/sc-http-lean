@@ -918,7 +918,7 @@ require_route_contract_fact inline-limit '`h2InlineResponseBufferLimit`, 4096'
 require_route_contract_fact h2fp1 'H2FP1'
 require_route_contract_fact h2fp7 'H2FP7'
 require_route_contract_fact route-intro 'the HTTP/2 inline fast-path, shared-serve and caller-owned serve contracts'
-require_route_contract_fact outer-timeout 'credit, reset-drain, dispatch, inline fast-path, failure, shared-serve and caller-owned serve commands run under the outer `timeout`'
+require_route_contract_fact outer-timeout 'credit, reset-drain, dispatch, inline fast-path, failure, shared-serve, caller-owned serve and pinned raw-op commands run under the outer `timeout`'
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS route-contract: HTTP/2 inline fast-path route-contract inventory, commands, counts, and description facts present\n'
 fi

@@ -483,7 +483,7 @@ arms drive (`bench-serving --mode h2-shared --workers n`). Its optional trailing
 `PinnedConn.acceptedLoopId?` on each connection's owner lane; `none` performs no observation
 call.
 
-`serveH2Shared` is the caller-owned h2c route on LeanIn `v0.26.0`'s public `Runtime.servePinned`.
+`serveH2Shared` is the caller-owned h2c route on LeanIn `v0.26.1`'s public `Runtime.servePinned`.
 The caller supplies its own `CarrierLoop`, executor, handler context, address, `H2Handler Context`
 and required `onFailure`, with `H2InlineOptions` (`serverSettings`, `readControls`, fixed
 `.inline` dispatch, and `inlineResponsePrefetch : Bool := false`), `count?` and `announce`, and
@@ -789,7 +789,7 @@ suite trace contracts, the package seam contracts, and the `websocket-leanin` ch
 
 The root package has no dependencies. The client adapters pin the shared TLS session `sc_tls` at
 `v0.8.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin` and
-`http-server-leanin` pin LeanIn at `v0.26.0` (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`). The
+`http-server-leanin` pin LeanIn at `v0.26.1` (`9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`). The
 server package's `http-server-leanin-h1-fastpath-adoption-contract` pins the public
 `Pinned.start`/`startOn`/`PinnedEntry` entry, the worker/owner-lane observations and the qualifying
 `serveShared` direct-op counts. No tracked source imports a
