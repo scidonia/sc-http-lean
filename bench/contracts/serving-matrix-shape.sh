@@ -5,9 +5,11 @@
 # Actor: a caller running the matrix driver from the repository root with small
 # honest parameters; the driver itself starts bench-serving, the anchor servers,
 # and h2load.
-# Boundary: the driver's stdout (meta and matrix lines), its exit status, and
-# the raw per-(arm, round) files it writes. Nothing inside the routes, the
-# anchors, the runtime, or the harness is reached.
+# Boundary: the driver's stdout (meta and matrix lines), its exit status, the
+# raw per-(arm, round) files it writes, and the argv of each h2load process the
+# driver spawns (observed through a transparent PATH-prepended wrapper that execs
+# the real h2load). Nothing inside the routes, the anchors, the runtime, or the
+# harness is reached.
 # Outcome: the driver exits 0 within a bounded wait and prints the keyed meta
 # lines (timestamp, h2load_version, git_head, uname, caveat, matched_concurrency,
 # arms, and the five anchor-toolchain versions) plus exactly one summary line
@@ -19,8 +21,14 @@
 # and a non-empty raw file per (arm, round). Each measured Lean arm's matrix
 # line is immediately followed by its `matrix-carrier` rows with round, arm,
 # mode (including `h2-shared`), worker-order carrier binding, and cadence
-# literal; anchor arms and the warmup emit none. Figure and snapshot values are
-# deliberately never asserted.
+# literal; anchor arms and the warmup emit none. The same single driver run
+# records exactly 41 non-`--version` h2load invocations in driver order (one
+# warmup `-n 1000 --h1 -c 4 http://127.0.0.1:<digits>/`, then rounds 1-2 over
+# the twenty declared arms with `-n 200`, exact per-arm protocol/concurrency
+# flags, and target URL bound to each matrix line's `url_port`), observed
+# through a transparent wrapper that execs the real h2load; `h2load --version`
+# passes through uncaptured. Figure and snapshot values are deliberately never
+# asserted.
 # Run from the repository root.
 set -u
 
@@ -29,7 +37,31 @@ rounds=2
 nrequests=200
 out_dir="$(mktemp -d "${TMPDIR:-/tmp}/bench-matrix-out.XXXXXX")"
 driver_log="$(mktemp "${TMPDIR:-/tmp}/bench-matrix-log.XXXXXX")"
-trap 'rm -rf "$out_dir" "$driver_log"' EXIT
+shim_dir="$(mktemp -d "${TMPDIR:-/tmp}/bench-matrix-shim.XXXXXX")"
+argv_log="$(mktemp "${TMPDIR:-/tmp}/bench-matrix-argv.XXXXXX")"
+trap 'rm -rf "$out_dir" "$driver_log" "$shim_dir" "$argv_log"' EXIT
+
+# Transparent h2load wrapper: records each non-`--version` invocation's exact
+# argv for the argv phase, then execs the real h2load unchanged.
+real_h2load="$(nix develop "path:$PWD" -c bash -c 'command -v h2load' 2>/dev/null | tail -n 1)" || real_h2load=""
+if [ -z "$real_h2load" ] || [ ! -x "$real_h2load" ]; then
+  printf 'FAIL setup: could not resolve an executable h2load inside the dev shell\n' >&2
+  exit 1
+fi
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'set -u\n'
+  printf 'real_h2load=%q\n' "$real_h2load"
+  printf 'argv_log=%q\n' "$argv_log"
+  printf 'if [ "${1:-}" = "--version" ]; then\n'
+  printf '  exec "$real_h2load" "$@"\n'
+  printf 'fi\n'
+  printf 'line="argc=$#"\n'
+  printf 'for arg in "$@"; do line="$line $arg"; done\n'
+  printf 'printf "%%s\\n" "$line" >>"$argv_log"\n'
+  printf 'exec "$real_h2load" "$@"\n'
+} >"$shim_dir/h2load"
+chmod +x "$shim_dir/h2load"
 
 is_number() {
   [[ $1 =~ ^[0-9]+(\.[0-9]+)?$ ]]
@@ -52,8 +84,9 @@ carrier_line_re='^matrix-carrier round=([1-9][0-9]*) arm=(h1-serve|h1-shared|h1-
 
 rc=0
 timeout --kill-after=10s 180s \
-  nix develop "path:$PWD" -c bash bench/scripts/run-serving-matrix.sh \
-  --rounds "$rounds" --nrequests "$nrequests" --out "$out_dir" \
+  nix develop "path:$PWD" -c bash -c \
+  'PATH="$1:$PATH"; shift; exec bash bench/scripts/run-serving-matrix.sh "$@"' \
+  _ "$shim_dir" --rounds "$rounds" --nrequests "$nrequests" --out "$out_dir" \
   >"$driver_log" || rc=$?
 if [ "$rc" -ne 0 ]; then
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
@@ -145,6 +178,174 @@ for rnd in 1 2; do
 done
 if [ "$fail" -eq 0 ]; then
   printf 'PASS matrix: 40 lines, declared order both rounds, shapes bound\n'
+fi
+
+# Phase: h2load argv — every driver->h2load invocation recorded by the
+# transparent wrapper, in driver order, with exact per-arm flags, request
+# counts, and target URL port bound to its (round, arm) matrix line.
+declare -A argv_cell_port=()
+while IFS= read -r line; do
+  if [[ $line =~ ${matrix_line_re} ]]; then
+    argv_cell_port["${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"]="${BASH_REMATCH[3]}"
+  fi
+done <"$driver_log"
+
+argv_lines=()
+mapfile -t argv_lines <"$argv_log"
+argv_count="${#argv_lines[@]}"
+argv_ok=1
+argv_diverged=0
+warmup_matched=0
+h1_matched=0
+h2_m8_matched=0
+h2_m1_matched=0
+
+if [ "$argv_count" -ne 41 ]; then
+  printf 'FAIL argv: %d h2load invocation lines, expected exactly 41 (1 warmup + 2 rounds x 20 arms)\n' \
+    "$argv_count" >&2
+  argv_ok=0
+  fail=1
+fi
+
+compare_argv_record() {
+  local pos="$1" label="$2"
+  shift 2
+  local -a want=("$@")
+  local line="${argv_lines[$((pos - 1))]:-}"
+  local -a fields=()
+  read -r -a fields <<<"$line"
+  local argc_token="${fields[0]:-}"
+  local declared_argc
+  if [[ $argc_token =~ ^argc=([0-9]+)$ ]]; then
+    declared_argc="${BASH_REMATCH[1]}"
+  else
+    printf 'FAIL argv: invocation %d (%s) expected argc=%d [%s], observed malformed record [%s]\n' \
+      "$pos" "$label" "${#want[@]}" "${want[*]}" "${line:-<missing>}" >&2
+    return 1
+  fi
+  local got_argc=$(( ${#fields[@]} - 1 ))
+  if [ "$declared_argc" -ne "$got_argc" ]; then
+    printf 'FAIL argv: invocation %d (%s) record declares argc=%s but carries %d fields [%s]\n' \
+      "$pos" "$label" "$declared_argc" "$got_argc" "${fields[*]:1}" >&2
+    return 1
+  fi
+  local want_argc="${#want[@]}"
+  if [ "$got_argc" -ne "$want_argc" ]; then
+    printf 'FAIL argv: invocation %d (%s) expected argc=%d [%s], observed argc=%d [%s]\n' \
+      "$pos" "$label" "$want_argc" "${want[*]}" "$got_argc" "${fields[*]:1}" >&2
+    return 1
+  fi
+  local i
+  for ((i = 0; i < want_argc; i++)); do
+    if [ "${fields[$((i + 1))]}" != "${want[$i]}" ]; then
+      printf 'FAIL argv: invocation %d (%s) expected argc=%d [%s], observed argc=%d [%s]\n' \
+        "$pos" "$label" "$want_argc" "${want[*]}" "$got_argc" "${fields[*]:1}" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
+compare_upto="$argv_count"
+if [ "$compare_upto" -gt 41 ]; then
+  compare_upto=41
+fi
+
+pos=1
+if [ "$compare_upto" -ge 1 ]; then
+  warmup_line="${argv_lines[0]}"
+  warmup_fields=()
+  read -r -a warmup_fields <<<"$warmup_line"
+  warmup_record_ok=1
+  if [[ ${warmup_fields[0]:-} =~ ^argc=([0-9]+)$ ]]; then
+    warmup_declared="${BASH_REMATCH[1]}"
+    warmup_got=$(( ${#warmup_fields[@]} - 1 ))
+    if [ "$warmup_declared" -ne "$warmup_got" ] || [ "$warmup_got" -ne 6 ]; then
+      warmup_record_ok=0
+    fi
+  else
+    warmup_record_ok=0
+  fi
+  if [ "$warmup_record_ok" -eq 1 ]; then
+    if [ "${warmup_fields[1]:-}" != "-n" ] || [ "${warmup_fields[2]:-}" != "1000" ] ||
+      [ "${warmup_fields[3]:-}" != "--h1" ] || [ "${warmup_fields[4]:-}" != "-c" ] ||
+      [ "${warmup_fields[5]:-}" != "4" ] ||
+      [[ ! ${warmup_fields[6]:-} =~ ^http://127\.0\.0\.1:[0-9]{1,5}/$ ]]; then
+      warmup_record_ok=0
+    fi
+  fi
+  if [ "$warmup_record_ok" -eq 1 ]; then
+    warmup_matched=1
+  else
+    printf 'FAIL argv: invocation 1 (warmup h1-serve) expected argc=6 [-n 1000 --h1 -c 4 http://127.0.0.1:<digits>/], observed [%s]\n' \
+      "${warmup_line:-<missing>}" >&2
+    argv_ok=0
+    argv_diverged=1
+    fail=1
+  fi
+  pos=2
+fi
+
+if [ "$argv_diverged" -eq 0 ]; then
+  for rnd in 1 2; do
+    for arm in $expected_arms; do
+      if [ "$argv_diverged" -eq 1 ] || [ "$pos" -gt "$compare_upto" ]; then
+        break 2
+      fi
+      want_url_port="${argv_cell_port["$rnd:$arm"]:-}"
+      if [ -n "$want_url_port" ]; then
+        want_url="http://127.0.0.1:$want_url_port/"
+      else
+        want_url="http://127.0.0.1:<no-matrix-url_port>/"
+      fi
+      case "$arm" in
+      h1-serve | node-h1 | h1-shared | hyper-h1 | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox)
+        want=(-n 200 --h1 -c 4 "$want_url")
+        class=h1
+        ;;
+      h2-serve | h2-serve-4 | h2-inline | h2-inline-4 | h2-shared | h2-shared-4 | node-h2 | hyper-h2)
+        want=(-n 200 -p h2c -m 8 -c 4 "$want_url")
+        class=h2_m8
+        ;;
+      h2-serve-m1 | h2-inline-m1 | h2-shared-m1 | node-h2-m1 | hyper-h2-m1)
+        want=(-n 200 -p h2c -m 1 -c 4 "$want_url")
+        class=h2_m1
+        ;;
+      *)
+        printf 'FAIL argv: declared arm %s has no expected h2load flag class\n' "$arm" >&2
+        argv_ok=0
+        argv_diverged=1
+        fail=1
+        break 2
+        ;;
+      esac
+      if compare_argv_record "$pos" "round $rnd $arm" "${want[@]}"; then
+        case "$class" in
+        h1) h1_matched=1 ;;
+        h2_m8) h2_m8_matched=1 ;;
+        h2_m1) h2_m1_matched=1 ;;
+        esac
+      else
+        argv_ok=0
+        argv_diverged=1
+        fail=1
+        break 2
+      fi
+      pos=$((pos + 1))
+    done
+  done
+fi
+
+if [ "$argv_ok" -eq 0 ]; then
+  printf 'PASS argv control: warmup=%s h1=%s h2_m8=%s h2_m1=%s (exact-argv detector matched before divergence)\n' \
+    "$([ "$warmup_matched" -eq 1 ] && printf matched || printf 'not matched')" \
+    "$([ "$h1_matched" -eq 1 ] && printf matched || printf 'not matched')" \
+    "$([ "$h2_m8_matched" -eq 1 ] && printf matched || printf 'not matched')" \
+    "$([ "$h2_m1_matched" -eq 1 ] && printf matched || printf 'not matched')" >&2
+fi
+
+if [ "$argv_ok" -eq 1 ]; then
+  printf 'PASS argv: 41 h2load invocations in declared order bound to per-arm flags, request counts, and matrix url_port; real h2load executed\n'
 fi
 
 # Phase: carrier rows — grouping, binding, count, mode, and absence.
