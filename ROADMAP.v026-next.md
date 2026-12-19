@@ -5,7 +5,7 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
 ## Decisions
 
 - **H2 performance is the headline:** buffered inline response fast path (#200, highest measured leverage from the spike: one drain + coalesced HEADERS/DATA write gave +60-75% m8 and -27% Ir in scratch measurements), then inline connection/per-request overhead and multi-carrier scaling (#202) after the response path and upstream LeanIn #261 slice A adoption (#201).
-- **LeanIn #261 slice A is an externally blocked item:** upstream dispatched it on a patch branch from v0.26.0 for a small v0.26.1 patch (and 0.27). U261 waits for that tag/release before pinning/adopting; no private patch. The item uses the `blocked` label until the tag ping.
+- **LeanIn #261 slice A is an externally blocked item:** upstream dispatched it on a patch branch from v0.26.0 for a small v0.26.1 patch (and 0.27). U261 waits for that tag/release before pinning/adopting; no private patch. The item uses the `blocked` label until the tag ping. U261 is conductor-granted `THIRD_PARTY.md`, `bench/scripts/H1-VERIFICATION.md`, and `bench/contracts/h1-verification-shape.sh` for current-pin v0.26.1 statements and minimal shape assertions, plus `packages/websocket-leanin/README.md`, `TransportLeanin/Exchange.lean`, `TransportLeanin/Pool.lean`, and `WebSocketLeanin/Socket.lean` for doc/comment-only v0.26.1 current-pin labels; historical rows/references preserved.
 - **Client performance package:** #196 focused harness/Node-hyper anchors/pre-optimization baseline; #197 investigation; #198 fast paths; #199 multi-worker scaling/anchors. C2/C3/C4 depend on the earlier baseline/investigation; C3/C4 can proceed in parallel and reconcile shared bench/docs surfaces advisory at acceptance.
 - **Remaining H1 shapes:** #192 carrier-group pinned buffered (shape 1), #193 single-acceptor queued buffered, #194 single-acceptor pinned streaming, chained so shared `Server.lean`/bench/docs edits serialize.
 - **Rename (#195)** runs after the route-shape and H2 fast-path items so it incorporates the final route/benchmark names; legacy `shared` identifiers remain readable until then and are defined through the topology/placement/handler-contract/protocol/count axes.
@@ -90,6 +90,64 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "U261 conductor-granted paths: THIRD_PARTY.md, bench/scripts/H1-VERIFICATION.md and bench/contracts/h1-verification-shape.sh for current-pin v0.26.1 statements/minimal shape assertions; and websocket README, TransportLeanin Exchange/Pool, WebSocketLeanin Socket comments for doc-only v0.26.1 current-pin labels.",
+      "changes": [
+        {
+          "item": "U261",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "bench/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "tests/suite/lakefile.lean",
+            "tests/suite/lake-manifest.json",
+            "packages/http-server-leanin/check/H2PinnedRawOpContract.lean",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/http-server-leanin/README.md",
+            "packages/transport-leanin/README.md"
+          ],
+          "to": [
+            "bench/lake-manifest.json",
+            "packages/http-server-leanin/check/contracts/lakefile.lean",
+            "packages/http-server-leanin/check/contracts/lake-manifest.json",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/lake-manifest.json",
+            "packages/transport-leanin/lakefile.lean",
+            "packages/transport-leanin/lake-manifest.json",
+            "packages/websocket-leanin/lakefile.lean",
+            "packages/websocket-leanin/lake-manifest.json",
+            "tests/suite/lakefile.lean",
+            "tests/suite/lake-manifest.json",
+            "packages/http-server-leanin/check/H2PinnedRawOpContract.lean",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "AGENTS.md",
+            "packages/http-server-leanin/README.md",
+            "packages/transport-leanin/README.md",
+            "THIRD_PARTY.md",
+            "bench/scripts/H1-VERIFICATION.md",
+            "bench/contracts/h1-verification-shape.sh",
+            "packages/websocket-leanin/README.md",
+            "packages/transport-leanin/TransportLeanin/Exchange.lean",
+            "packages/transport-leanin/TransportLeanin/Pool.lean",
+            "packages/websocket-leanin/WebSocketLeanin/Socket.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/v026-next",
@@ -150,7 +208,14 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
         "README.md",
         "AGENTS.md",
         "packages/http-server-leanin/README.md",
-        "packages/transport-leanin/README.md"
+        "packages/transport-leanin/README.md",
+        "THIRD_PARTY.md",
+        "bench/scripts/H1-VERIFICATION.md",
+        "bench/contracts/h1-verification-shape.sh",
+        "packages/websocket-leanin/README.md",
+        "packages/transport-leanin/TransportLeanin/Exchange.lean",
+        "packages/transport-leanin/TransportLeanin/Pool.lean",
+        "packages/websocket-leanin/WebSocketLeanin/Socket.lean"
       ],
       "profile": "Standard",
       "workflow": "build-first",
