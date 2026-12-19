@@ -5,7 +5,7 @@ open Lake DSL
 The `http-server-leanin` package. `HttpServerLeanin` is the library and the default target.
 
 The package requires the root `http` package, the `transport-leanin` path dependency, and LeanIn
-directly at the v0.26.0 release tag. The path dependency's workspace and pin are not edited here.
+directly at the v0.26.1 release tag. The path dependency's workspace and pin are not edited here.
 -/
 
 package «http-server-leanin» where
@@ -21,8 +21,8 @@ require http from "../.."
 /-- The existing LeanIn HTTP adapter. -/
 require «transport-leanin» from "../transport-leanin"
 
-/-- LeanIn, pinned to the v0.26.0 release tag. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.26.0"
+/-- LeanIn, pinned to the v0.26.1 release tag. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.26.1"
 
 /-- The library. The root module is `HttpServerLeanin`, and the submodule glob adds every module
 under `HttpServerLeanin/`. `precompileModules := true` builds and loads the module precompilation
@@ -306,6 +306,16 @@ typed refusals with a same-run valid control, stop-safe drain, and owner-lane in
 is not a default target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-h2-caller-owned-serve-contract» where
   root := `H2CallerOwnedServeContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 pinned raw-op contract: a check-owned loopback client drives a pinned connection
+body accepted by the public `Runtime.servePinned` route through the awaited `PinnedConn` send and
+receive operations, the per-call receive controls and close/cancel races, and the caller-owned
+serve route's owner-lane, non-blocking launch and stop-safe drain outcomes. It is not a default
+target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-pinned-raw-op-contract» where
+  root := `H2PinnedRawOpContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
