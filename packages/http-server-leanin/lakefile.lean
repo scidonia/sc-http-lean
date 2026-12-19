@@ -355,3 +355,14 @@ lean_exe «http-server-leanin-h1-single-queued-contract» where
   root := `H1SingleQueuedContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 single-acceptor pinned streaming route check: loopback scenarios through the public
+`HttpServerLeanin.serveSinglePinnedStreaming` route observe the single acceptor and owner-lane
+affinity on the caller-owned loop, live incremental request bodies, streamed response sources,
+request limits and refusals, failure containment and callback-error precedence, typed refusals,
+and stop-safe drain. It is not a default target and links with the same native arguments as the
+route checks. -/
+lean_exe «http-server-leanin-h1-single-pinned-streaming-contract» where
+  root := `H1SinglePinnedStreamingContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
