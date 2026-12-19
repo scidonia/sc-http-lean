@@ -2145,7 +2145,11 @@ under **Recorded workstation development-loop final verification (LeanIn v0.26.0
   (`Http.H2.Multiplexer.maxFramesPerStreamResponse = 1024`). It documents the LeanIn H2
   backpressure validated 96 KiB prefix plus cancel finding and the pending canonical
   pre-optimization reference baseline in `docs/PERFORMANCE.md` under **Focused client performance
-  harness**. The historical `bench/contracts/client-facade-bench.sh` remains preserved as
+  harness**. Its bounded duplex selections exercise the stable Lean arms `lean-client-n1`,
+  `lean-client-n2`, `lean-standalone`, and `lean-originpool` and exempt exactly `lean-client-n4`
+  and `lean-client-n8` H2 duplex under the issue #211 production receive-cancellation finding,
+  while the full 13-arm/8-workload harness keeps those rows selectable. The historical
+  `bench/contracts/client-facade-bench.sh` remains preserved as
   workstation development-loop smoke and history:
   ```bash
   nix develop "path:$PWD" -c bash bench/scripts/run-client-perf.sh \

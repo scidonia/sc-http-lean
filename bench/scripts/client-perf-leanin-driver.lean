@@ -40,10 +40,12 @@
   and validates exactly 98304 bytes (96 KiB: past the window, below the frame cap) against
   the byte-k%251 pattern, then cleanly cancels the stream; its row ends with
   `backpressure_prefix_bytes=98304 backpressure_cancel=true` so it is not read as full-body
-  completion. Each H2 backpressure prefix operation uses a fresh worker-bound `Standalone`
-  connection on its lane and closes it, because a cancelled response leaves in-flight frames
-  that fragment the next stream's frames on a reused connection. H1 LeanIn backpressure keeps
-  full 256 KiB body consumption.
+  completion. Each H2 backpressure prefix operation uses a fresh arm-specific client instance
+  for its worker lane (`Standalone` for `lean-standalone`, `Client` for `lean-client-n*`, and
+  `OriginPool` with its two `Client` handles for `lean-originpool`, recorded as
+  `handshake=cold`) and closes it, because a cancelled response leaves in-flight frames that
+  fragment the next stream's frames on a reused connection. H1 LeanIn backpressure keeps full
+  256 KiB body consumption.
 
   Output: exactly one keyed `cperf-client` row on stdout after the measured window, then the
   process waits for stdin EOF before exiting (so the orchestrator can sample process CPU).

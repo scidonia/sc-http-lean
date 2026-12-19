@@ -3786,15 +3786,15 @@ H1 configurable arms (`lean-client-n*`, `lean-standalone`, `lean-originpool`, `n
 `hyper-h1-single`, `hyper-h1-multi`) run `bodyless` with the `maxConnections` sweep
 `default`/`1`/`2`/`4` at offered concurrency 8; `small`, `upload`, and `streaming` at concurrency
 8; `handshake` cold and reuse at concurrency equal to the arm's workers; and `backpressure` at
-`max_connections=1` and concurrency 8. `std-standalone` runs H1 `bodyless` at
-`max_connections=1`, `small`, `upload`, `handshake` cold/reuse at concurrency 1, and
-`backpressure` at concurrency 8; `streaming`, `duplex`, and `subscription` are not applicable to
-that surface and produce no row. H2 arms (`lean-client-n*`, `lean-standalone`, `lean-originpool`,
+`max_connections=1` and concurrency 8. `std-standalone` runs H1 rows at `max_connections=1`:
+`bodyless`, `small`, `upload`, and `backpressure` at concurrency 8 and `handshake` cold/reuse at
+concurrency 1; `streaming`, `duplex`, and `subscription` are not applicable to that surface and
+produce no row. H2 arms (`lean-client-n*`, `lean-standalone`, `lean-originpool`,
 `node-h2`, `hyper-h2-single`, `hyper-h2-multi`) run `m=8` rows with the `bodyless` concurrency
 sweep `1`/`8`/`32`/`64`; `small` and `upload` at concurrency 8; `streaming` at concurrency 1;
 `duplex` and `subscription` at concurrency 2; `handshake` cold and reuse at concurrency equal to
 the arm's workers; and `backpressure` at concurrency 1. Lean arms record `pending_limit=64`
-(above every offered concurrency, so smoke has `busy=0`); Node and hyper anchors record
+(at or above every offered concurrency, so smoke has `busy=0`); Node and hyper anchors record
 `pending_limit` equal to the offered concurrency. `handshake=cold` constructs a fresh
 connection/session per operation (LeanIn a fresh `Standalone` per operation, TransportStd a fresh
 `Client` per operation, Node a fresh agent/session per request, hyper a fresh connection per
@@ -3816,8 +3816,9 @@ The peer serves the same workload semantics through `anchor-hyper --role server 
 - `upload`: POST `/` with a fixed 4096-byte request body whose byte `k` is `k % 251`; the peer
   validates the body and returns status 200 with the fixed 200-byte body.
 - `streaming`: GET `/`, status 200 streamed as eight 512-byte chunks (chunk `i` is 512 copies of
-  `0x41 + i`); LeanIn uses `openStream` with `.awaitOnly` and incremental `next?` pulls, Node
-  and hyper read chunks incrementally, and `std-standalone` has no streaming route.
+  `0x41 + i`); LeanIn HTTP/2 uses `openStream` with `.duplex` and incremental `next?` pulls,
+  LeanIn HTTP/1.1 reads the whole buffered response, Node and hyper read chunks incrementally,
+  and `std-standalone` has no streaming route.
 - `duplex` (H2 only): POST `/` with a request body source of eight 512-byte pieces (piece `i` is
   512 copies of `0x31 + i`) and a response of eight 512-byte chunks (chunk `i` is 512 copies of
   `0x71 + i`); both sides stream and validate interleaved delivery. H1 and `std-standalone` do not
@@ -3839,9 +3840,11 @@ The peer serves the same workload semantics through `anchor-hyper --role server 
   also leaves in-flight frames that fragment the next stream's frames on a reused connection.
   LeanIn H2 backpressure therefore consumes and validates a fixed 98,304-byte (96 KiB) prefix,
   which crosses the 64 KiB window and stays below the frame cap, then cancels the stream; each
-  operation uses a fresh worker-bound `Standalone` connection on its lane (`handshake=cold`), and
-  the row appends `backpressure_prefix_bytes=98304 backpressure_cancel=true`. This is a
-  pre-optimization finding and limit, not harness success for a full-body response.
+  operation uses a fresh arm-specific client instance for its worker lane (`Standalone` for
+  `lean-standalone`, `Client` for `lean-client-n*`, and `OriginPool` with its two `Client`
+  handles for `lean-originpool`, recorded as `handshake=cold`), and the row appends
+  `backpressure_prefix_bytes=98304 backpressure_cancel=true`. This is a pre-optimization finding
+  and limit, not harness success for a full-body response.
 
 ### LeanIn H2 duplex receive-cancellation finding
 
