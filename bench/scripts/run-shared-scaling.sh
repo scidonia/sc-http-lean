@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Focused scaling driver for the carrier-group H1 and H2 serving arms.
+# Focused scaling driver for the H1 and H2 serving arms (carrier-group and single-topology).
 #
 # Actor: a caller running this driver from the repository root through the dev shell. The
 # driver builds bench-serving once and launches the built binary directly for one fresh
@@ -8,25 +8,29 @@
 # h2load's raw output and exit status, the raw h2load files and metadata written under --out,
 # and this driver's stdout and exit status. Nothing inside the routes or runtime is reached.
 #
-# Fixed arms (declared order):
+# Fixed arms (declared order, 16 total):
 #   h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8
 #   h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8
+#   h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8
 #   h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8
-# Arm mapping (all declared arms are carrier-group: n workers = n carriers = n acceptors, one per
-# carrier/worker):
+# Arm mapping (carrier-group arms: n workers = n carriers = n acceptors, one per carrier/worker;
+# h1-single-queued-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers):
 #   h1-shared-n -> bench-serving --mode h1-shared-group --workers n -> route serveSharedGroup
 #                  topology=carrier-group placement=queued handler_contract=buffered protocol=h1
 #   h1-pinned-buffered-n -> bench-serving --mode h1-pinned-buffered --workers n
 #                           -> route servePinnedBufferedGroup
 #                  topology=carrier-group placement=pinned handler_contract=buffered protocol=h1
+#   h1-single-queued-n -> bench-serving --mode h1-single-queued --workers n
+#                         -> route serveSingleQueuedBuffered
+#                  topology=single placement=queued handler_contract=buffered protocol=h1
 #   h2-shared-n -> bench-serving --mode h2-shared --workers n -> route serveH2Inline
 #                  topology=carrier-group placement=pinned handler_contract=streaming protocol=h2
 #
-# The driver measures only these carrier-group shapes; the single shapes (`serveShared`:
-# single / pinned / buffered / h1, `serveH2Shared`: single / pinned / streaming / h2) are not
-# arms of this driver.
+# The driver measures these carrier-group and single-topology shapes; the historical single
+# shapes (`serveShared`: single / pinned / buffered / h1, `serveH2Shared`: single / pinned /
+# streaming / h2) are not arms of this driver.
 #
-# Each round runs all twelve arms; odd rounds run the declared order, even rounds the exact
+# Each round runs all sixteen arms; odd rounds run the declared order, even rounds the exact
 # reverse order. Every run uses one h2load duration-mode invocation with a same-process
 # discard warmup (--warm-up-time) and fixed measured window (-D): h1 arms use
 # `--h1 -c <clients> -D <measure> --warm-up-time=<warmup>`, h2 arms use
@@ -49,7 +53,7 @@
 #     --rounds 2 --warmup-seconds 2 --measure-seconds 1 --out /tmp/shared-scaling-dry
 set -u
 
-declared_arms=(h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8)
+declared_arms=(h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8)
 rounds=5
 warmup_seconds=2
 measure_seconds=10
@@ -72,27 +76,31 @@ usage() {
   cat <<'EOF'
 usage: bash bench/scripts/run-shared-scaling.sh [OPTIONS]
 
-Focused scaling driver for the carrier-group H1 and H2 arms. Run from the repository root
-through the dev shell. The driver builds bench-serving once and launches the built binary
-directly.
+Focused scaling driver for the H1 and H2 arms (carrier-group and single-topology). Run from the
+repository root through the dev shell. The driver builds bench-serving once and launches the
+built binary directly.
 
-Fixed arms (declared order):
+Fixed arms (declared order, 16 total):
   h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8
   h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8
+  h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8
   h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8
 
-Arm mapping (all declared arms are carrier-group: n workers = n carriers = n acceptors, one per
-carrier/worker):
+Arm mapping (carrier-group arms: n workers = n carriers = n acceptors, one per carrier/worker;
+h1-single-queued-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers):
   h1-shared-n  -> bench-serving --mode h1-shared-group --workers n -> route=serveSharedGroup
                   topology=carrier-group placement=queued handler_contract=buffered protocol=h1
   h1-pinned-buffered-n -> bench-serving --mode h1-pinned-buffered --workers n
                   -> route=servePinnedBufferedGroup
                   topology=carrier-group placement=pinned handler_contract=buffered protocol=h1
+  h1-single-queued-n -> bench-serving --mode h1-single-queued --workers n
+                  -> route=serveSingleQueuedBuffered
+                  topology=single placement=queued handler_contract=buffered protocol=h1
   h2-shared-n  -> bench-serving --mode h2-shared --workers n -> route=serveH2Inline
                   topology=carrier-group placement=pinned handler_contract=streaming protocol=h2
 
-Only these carrier-group shapes are measured; the single shapes (serveShared, serveH2Shared) are
-not arms of this driver.
+Only these carrier-group and single-topology shapes are measured; the historical single shapes
+(serveShared, serveH2Shared) are not arms of this driver.
 
 Alternation: odd rounds run the declared arm order; even rounds run the exact reverse order.
 
@@ -389,6 +397,7 @@ arm_mode() {
   case "$1" in
   h1-shared-*) printf 'h1-shared-group\n' ;;
   h1-pinned-buffered-*) printf 'h1-pinned-buffered\n' ;;
+  h1-single-queued-*) printf 'h1-single-queued\n' ;;
   h2-shared-*) printf 'h2-shared\n' ;;
   *) return 1 ;;
   esac
@@ -398,6 +407,7 @@ arm_route() {
   case "$1" in
   h1-shared-*) printf 'serveSharedGroup\n' ;;
   h1-pinned-buffered-*) printf 'servePinnedBufferedGroup\n' ;;
+  h1-single-queued-*) printf 'serveSingleQueuedBuffered\n' ;;
   h2-shared-*) printf 'serveH2Inline\n' ;;
   *) return 1 ;;
   esac
@@ -411,6 +421,7 @@ arm_protocol() {
   case "$1" in
   h1-shared-*) printf 'h1\n' ;;
   h1-pinned-buffered-*) printf 'h1\n' ;;
+  h1-single-queued-*) printf 'h1\n' ;;
   h2-shared-*) printf 'h2\n' ;;
   *) return 1 ;;
   esac
@@ -420,6 +431,7 @@ arm_placement() {
   case "$1" in
   h1-shared-*) printf 'queued\n' ;;
   h1-pinned-buffered-*) printf 'pinned\n' ;;
+  h1-single-queued-*) printf 'queued\n' ;;
   h2-shared-*) printf 'pinned\n' ;;
   *) return 1 ;;
   esac
@@ -429,7 +441,24 @@ arm_handler_contract() {
   case "$1" in
   h1-shared-*) printf 'buffered\n' ;;
   h1-pinned-buffered-*) printf 'buffered\n' ;;
+  h1-single-queued-*) printf 'buffered\n' ;;
   h2-shared-*) printf 'streaming\n' ;;
+  *) return 1 ;;
+  esac
+}
+
+arm_topology() {
+  case "$1" in
+  h1-shared-* | h1-pinned-buffered-* | h2-shared-*) printf 'carrier-group\n' ;;
+  h1-single-queued-*) printf 'single\n' ;;
+  *) return 1 ;;
+  esac
+}
+
+arm_acceptors() {
+  case "$1" in
+  h1-shared-* | h1-pinned-buffered-* | h2-shared-*) printf '%s\n' "${1##*-}" ;;
+  h1-single-queued-*) printf '1\n' ;;
   *) return 1 ;;
   esac
 }
@@ -445,12 +474,14 @@ for arm in "${declared_arms[@]}"; do
   placement="$(arm_placement "$arm")"
   handler_contract="$(arm_handler_contract "$arm")"
   protocol="$(arm_protocol "$arm")"
-  mode_entry="$arm=mode:$mode,topology:carrier-group,placement:$placement,handler_contract:$handler_contract,protocol:$protocol,workers:$workers,acceptors:$workers"
-  route_entry="$arm=route:$route,topology:carrier-group,placement:$placement,handler_contract:$handler_contract,protocol:$protocol,workers:$workers,acceptors:$workers"
+  topology="$(arm_topology "$arm")"
+  acceptors="$(arm_acceptors "$arm")"
+  mode_entry="$arm=mode:$mode,topology:$topology,placement:$placement,handler_contract:$handler_contract,protocol:$protocol,workers:$workers,acceptors:$acceptors"
+  route_entry="$arm=route:$route,topology:$topology,placement:$placement,handler_contract:$handler_contract,protocol:$protocol,workers:$workers,acceptors:$acceptors"
   mode_mapping_entries="${mode_mapping_entries:+$mode_mapping_entries }$mode_entry"
   route_mapping_entries="${route_mapping_entries:+$route_mapping_entries }$route_entry"
   workers_entries="${workers_entries:+$workers_entries,}$arm:$workers"
-  acceptors_entries="${acceptors_entries:+$acceptors_entries,}$arm:$workers"
+  acceptors_entries="${acceptors_entries:+$acceptors_entries,}$arm:$acceptors"
 done
 
 printf 'scaling-meta timestamp=%s\n' "$timestamp"
@@ -468,7 +499,7 @@ printf 'scaling-meta h2_streams=%s\n' "$h2_streams"
 printf 'scaling-meta alternation=%s\n' "odd rounds run the declared arm order; even rounds run the exact reverse order"
 printf 'scaling-meta mode_mapping=%s\n' "$mode_mapping_entries"
 printf 'scaling-meta route_mapping=%s\n' "$route_mapping_entries"
-printf 'scaling-meta count_convention=%s\n' "all declared arms are carrier-group: n workers = n carriers = n acceptors, one per carrier (one acceptor per carrier/worker); single shapes (serveShared, serveH2Shared) use 1 acceptor with worker 0 named and are not arms of this driver"
+printf 'scaling-meta count_convention=%s\n' "carrier-group arms: n workers = n carriers = n acceptors, one per carrier (one acceptor per carrier/worker); h1-single-queued-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers; historical single shapes (serveShared, serveH2Shared) are not arms of this driver"
 printf 'scaling-meta workers=%s\n' "$workers_entries"
 printf 'scaling-meta acceptors=%s\n' "$acceptors_entries"
 printf 'scaling-meta nproc=%s\n' "$nproc_value"
@@ -655,8 +686,8 @@ run_measurement() {
   handler_contract="$(arm_handler_contract "$arm")"
   protocol="$(arm_protocol "$arm")"
   workers="$(arm_workers "$arm")"
-  acceptors="$workers"
-  topology="carrier-group"
+  topology="$(arm_topology "$arm")"
+  acceptors="$(arm_acceptors "$arm")"
 
   raw_out="$out_dir/$arm-r$round.txt"
   capture="$(mktemp "${TMPDIR:-/tmp}/shared-scaling-server.XXXXXX")" ||
