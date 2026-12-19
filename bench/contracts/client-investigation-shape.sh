@@ -3108,6 +3108,86 @@ if [ -x "$std_native_bin" ]; then
             fi
           fi
         fi
+
+        # Root-config input-change refusal: repository-root lakefile.lean is part
+        # of the provenance fingerprint; modify it, assert refusal, restore exact
+        # bytes (trap-safe via restore_dirty_guard), then assert the matching path.
+        if [ "$prov_ok" -eq 1 ]; then
+          root_lakefile="lakefile.lean"
+          if [ ! -f "$root_lakefile" ]; then
+            log_fail "native-provenance-root-config: root lakefile missing: $root_lakefile"
+            prov_ok=0
+          else
+            root_sha_before="$(sha256sum "$root_lakefile" | awk '{print $1}')"
+            dirty_guard_file="$root_lakefile"
+            dirty_guard_backup="$tmp_dir/root-lakefile-backup"
+            dirty_guard_marker="# cinv-contract-dirty-root-lakefile-marker"
+            dirty_guard_active=1
+            if ! cp -a -- "$root_lakefile" "$dirty_guard_backup"; then
+              log_fail "native-provenance-root-config: could not back up root lakefile.lean"
+              restore_dirty_guard
+              prov_ok=0
+            elif ! printf '\n%s\n' "$dirty_guard_marker" >>"$root_lakefile"; then
+              log_fail "native-provenance-root-config: could not append marker to root lakefile.lean"
+              restore_dirty_guard
+              prov_ok=0
+            else
+              root_sha_mutated="$(sha256sum "$root_lakefile" | awk '{print $1}')"
+              if [ "$root_sha_mutated" = "$root_sha_before" ]; then
+                log_fail "native-provenance-root-config: root lakefile hash did not change after marker append"
+                prov_ok=0
+              fi
+              root_tmp="$(make_run_tmp timing-native-prov-root-config)"
+              out_dir="$tmp_dir/out-timing-native-prov-root-config"
+              rm -rf "$out_dir"
+              run_cinv timing-native-prov-root-config 120 "" "$root_tmp" timing --native --no-build \
+                --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+                --arm std-standalone --protocol h1 --workload bodyless "${PIN_OPTS[@]}"
+              check_provenance_refusal "timing-native-prov-root-config" "$LAST_RC" \
+                "$LAST_STDOUT" "$LAST_STDERR" "$out_dir" || prov_ok=0
+              check_run_tmp_empty "timing-native-prov-root-config" "$root_tmp" || prov_ok=0
+              check_cleanup "timing-native-prov-root-config" "" || prov_ok=0
+              restore_dirty_guard
+              if [ -e "$tmp_dir/root-lakefile-backup" ]; then
+                log_fail "native-provenance-root-config: root lakefile backup was not removed"
+                prov_ok=0
+              fi
+              root_sha_after="$(sha256sum "$root_lakefile" 2>/dev/null | awk '{print $1}')"
+              if [ "$root_sha_after" != "$root_sha_before" ]; then
+                log_fail "native-provenance-root-config: root lakefile sha256 not restored: $root_sha_after vs $root_sha_before"
+                prov_ok=0
+              fi
+              if ! git diff --quiet -- "$root_lakefile"; then
+                log_fail "native-provenance-root-config: root lakefile has unstaged diff after restore"
+                prov_ok=0
+              fi
+              if [ "$prov_ok" -eq 1 ]; then
+                printf 'PASS native-provenance-root-config-refusal: modified repository-root lakefile refused by --no-build provenance check and exact backup restored\n'
+                root_tmp2="$(make_run_tmp timing-native-prov-root-restored)"
+                out_dir="$tmp_dir/out-timing-native-prov-root-restored"
+                rm -rf "$out_dir"
+                run_cinv timing-native-prov-root-restored 300 "" "$root_tmp2" timing --native --no-build \
+                  --out "$out_dir" --warmup-seconds 0.1 --measure-seconds 0.2 --rounds 1 \
+                  --arm std-standalone --protocol h1 --workload bodyless "${PIN_OPTS[@]}"
+                fail_before=$fail
+                verify_timing_run "timing-native-prov-root-restored" "$LAST_RC" "$LAST_STDOUT" "$LAST_STDERR" \
+                  "$out_dir" native std-standalone h1 bodyless 0.1 0.2 1 no std_h1 || true
+                if [ "$fail" -ne "$fail_before" ]; then prov_ok=0; fi
+                prov_meta="$(meta_val "$tmp_dir/timing-native-prov-root-restored.meta" native_provenance)"
+                prov_file_after="$(tr -d '[:space:]' <"$std_prov_file" 2>/dev/null || true)"
+                if [ "$LAST_RC" -ne 0 ] || [ "$prov_meta" != "$stored_prov" ] ||
+                  [ "$prov_file_after" != "$stored_prov" ]; then
+                  log_fail "native-provenance-root-restored: rc=$LAST_RC meta='$prov_meta' file='$prov_file_after' expected '$stored_prov'"
+                  prov_ok=0
+                else
+                  printf 'PASS native-provenance-root-restored: --no-build timing row exits 0 after exact root lakefile restore with matching provenance meta\n'
+                fi
+                check_run_tmp_empty "timing-native-prov-root-restored" "$root_tmp2" || prov_ok=0
+                check_cleanup "timing-native-prov-root-restored" "" || prov_ok=0
+              fi
+            fi
+          fi
+        fi
       fi
     fi
   fi

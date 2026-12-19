@@ -1294,20 +1294,28 @@ native_provenance_fingerprint() {
   [ -f "$pkg_dir/lakefile.lean" ] || fail "native provenance input missing: $pkg_dir/lakefile.lean"
   [ -f "$pkg_manifest" ] || fail "native provenance input missing: $pkg_manifest"
   [ -d Http ] || fail "native provenance input missing: Http"
+  [ -f lakefile.lean ] || fail "native provenance input missing: lakefile.lean"
+  [ -f lake-manifest.json ] || fail "native provenance input missing: lake-manifest.json"
   [ -f lean-toolchain ] || fail "native provenance input missing: lean-toolchain"
   [ -f "$native_dir/Main.lean" ] || fail "native provenance input missing: $native_dir/Main.lean"
   [ -f "$native_dir/lakefile.lean" ] || fail "native provenance input missing: $native_dir/lakefile.lean"
   [ -f "$native_dir/lake-manifest.json" ] || fail "native provenance input missing: $native_dir/lake-manifest.json"
   cmp -s "$template" "$native_dir/Main.lean" ||
     fail "native scratch Main.lean does not match $template"
+  # v3 provenance covers every configuration/source input consumed by the scratch build:
+  # root Lake config (http path dependency target), generated scratch config, toolchain,
+  # driver Main/template, adapter and Http .lean sources, and dependency pins.
   {
-    printf 'schema=cinv-native-provenance-v2\n'
+    printf 'schema=cinv-native-provenance-v3\n'
     printf 'build_recipe=cinv-native-lake-build-v1\n'
     printf 'kind=%s\n' "$pkg"
     printf 'adapter=%s\n' "$adapter_name"
     printf 'template_sha256=%s\n' "$(sha256sum "$template" | awk '{print $1}')"
     printf 'main_sha256=%s\n' "$(sha256sum "$native_dir/Main.lean" | awk '{print $1}')"
     printf 'lean_toolchain_sha256=%s\n' "$(sha256sum lean-toolchain | awk '{print $1}')"
+    printf 'root_lakefile_sha256=%s\n' "$(sha256sum lakefile.lean | awk '{print $1}')"
+    printf 'root_manifest_sha256=%s\n' "$(sha256sum lake-manifest.json | awk '{print $1}')"
+    printf 'root_lean_toolchain_sha256=%s\n' "$(sha256sum lean-toolchain | awk '{print $1}')"
     printf 'scratch_lakefile_sha256=%s\n' "$(sha256sum "$native_dir/lakefile.lean" | awk '{print $1}')"
     printf 'scratch_manifest_sha256=%s\n' "$(sha256sum "$native_dir/lake-manifest.json" | awk '{print $1}')"
     printf 'pin:sc_tls:rev=%s\n' "$sc_tls_rev"
