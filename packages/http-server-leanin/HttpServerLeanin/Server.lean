@@ -2385,8 +2385,11 @@ and is reported as the route's inner error; a body terminal error also stops acc
 unbounded route. A refused launch closes the accepted connection best-effort and records the
 failure. The result precedence is: the first recorded accept, launch or body terminal failure
 primary; otherwise a drained body error; a listener-close failure is appended to a serving
-failure or is the error when serving otherwise succeeded; teardown failures are the inner error
-only when serving succeeded. The route closes its listener once, drains every admitted body
+failure or is the error when serving otherwise succeeded; teardown failures (pool carrier
+stop/join then acceptor stop, combined in that order when both fail) are appended as context to
+a serving failure or are the inner error when serving otherwise succeeded. A bind-failure
+acceptor stop failure is appended as context to the bind error. The route closes its listener
+once, drains every admitted body
 before returning, stops and joins its pool carriers, stops its acceptor executor, and returns
 the stopped `Carriers cap` capability with the serving outcome. No `ServerContext` or caller
 client pool is exposed: the handler is the caller's generic `Context` and may run on any of the
@@ -2425,7 +2428,9 @@ def serveSingleQueuedBuffered {cap : Nat} {Context : Type}
     catch bindError => do
       try
         LeanIn.Sched.Executor.stop acceptorExecutor
-      catch _ => pure ()
+      catch stopError =>
+        throw (.userError
+          s!"{bindError}; stopping the acceptor executor also failed: {stopError}")
       throw bindError
   let closeAttempt ← IO.mkRef (false : Bool)
   let startup : Except IO.Error (LeanIn.Runtime.Carriers cap) ←
@@ -2482,10 +2487,20 @@ def serveSingleQueuedBuffered {cap : Nat} {Context : Type}
       | .ok outcome =>
           let carrierFailure? ← stopAndJoinSingleQueuedCarriers carriers
           let acceptorFailure? ← stopSingleQueuedAcceptor acceptorExecutor
-          let teardownFailure? := firstSingleQueuedError [carrierFailure?, acceptorFailure?]
+          let teardownFailure? : Option IO.Error :=
+            match carrierFailure?, acceptorFailure? with
+            | some carrierError, some acceptorError =>
+                some (.userError
+                  s!"{carrierError}; stopping the acceptor executor also failed: {acceptorError}")
+            | some carrierError, none => some carrierError
+            | none, some acceptorError => some acceptorError
+            | none, none => none
           let finalOutcome : Except IO.Error Unit :=
             match outcome, teardownFailure? with
-            | .error servingError, _ => .error servingError
+            | .error servingError, some teardownError =>
+                .error (.userError
+                  s!"{servingError}; the route teardown also failed: {teardownError}")
+            | .error servingError, none => .error servingError
             | .ok (), some teardownError => .error teardownError
             | .ok (), none => .ok ()
           pure (carriers, finalOutcome)
