@@ -56,6 +56,37 @@
 # pre-optimization finding/limit, stable-arm bounded-contract scope and exact
 # n4/n8 H2 duplex exemptions, full harness/matrix selectability, pending
 # canonical baseline stable-arm choice/limitation, and revisit-after-fix facts.
+# It also carries the Client facade per-request performance investigation section
+# heading ordered after the focused client performance harness and before
+# Reproducing, its opening pointer sentence and Reproducing advisory bullet with
+# the timing/profile/compare and shape contract commands, and its
+# section-scoped construction, host, toolchain, execution-mode finding,
+# interpreted and native callgrind/throughput rows, native timing and
+# concurrency rows, Node/hyper comparison rows, handshake/upload/streaming/
+# subscription/metered observations, #211 duplex and H2 upload concurrency-8
+# limitations, callgrind attribution buckets/top symbols/syscall counts,
+# per-surface comparison, ranked fix candidates, LeanIn upstream asks,
+# limits/cadence facts, table row-local unit and construction cells with
+# consistent table shape, and section-scoped process-vocabulary, local-path,
+# and escape-artifact guards. It also carries the campaign 3 correction facts:
+# 14 additional campaign3 native profiles and the final all-campaign counts
+# (31 native profiles / 33 total, including campaign 4 below), the campaign3
+# raw path, the per-run driver directory and native dependency pin-validation
+# construction, the qualified http-protocol share (`1.0-16.7%` across thirteen
+# of the fourteen profiles and `23.3%` on std-standalone h1 handshake reuse),
+# the interpreted pre_window_cpu_s values, and `25-60` request windows, plus
+# the added lean-client-n1 / std-standalone upload, streaming, and handshake
+# rows and observations. It also carries the Blocking-pool attribution subsection
+# heading/order/table/facts (cross-cutting runtime-other sub-attribution,
+# interpreted/native/std values, helper cluster, absence of separate
+# BlockingPool.submit/take/spawnBlocking body self-symbols, body-source
+# wrapper separation) and the native provenance construction/refusal/
+# native_provenance meta facts. It also carries the campaign 4 facts: 31
+# native / 33 total profiles, the campaign4 raw path and metadata
+# (git_head/native_provenance/client CPUs), the six n2/n4/n8 h1/h2 profiles,
+# their summary/blocking/per-surface instruction-attribution rows, and exact
+# full ranked-candidate row bindings covering title, expected-impact cell
+# ratio operands/constructions, risk cell, and evidence-anchor cell.
 # Run from the repository root.
 set -u
 
@@ -3998,6 +4029,702 @@ if h2fp_guard_bare_before_build "$doc"; then
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-h2fp-cwd: before-tree build uses TREE_BEFORE cwd in inline fast-path section and Reproducing bullet\n'
+fi
+
+# --- Client facade per-request performance investigation (LeanIn v0.26.1) ---
+s3_heading='## Client facade per-request performance investigation (LeanIn v0.26.1)'
+s3_guard_section_process_vocab() {
+  local path="$1"
+  awk -v h="$s3_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal|slice|reconstruction|ownership)\b'
+}
+s3_guard_section_local_path() {
+  local path="$1"
+  awk -v h="$s3_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qE '(/home/|/tmp/)'
+}
+s3_guard_section_escape() {
+  local path="$1"
+  awk -v h="$s3_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path" |
+    grep -qF -e '\u2014' -e '\u2192'
+}
+s3_guard_ratio_cells() {
+  local path="$1" section
+  section="$(awk -v h="$s3_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$path")"
+  if [ -z "$section" ]; then
+    return 1
+  fi
+  ! printf '%s\n' "$section" | awk '
+    function pipes(s,   t, n) { t=s; gsub(/\\\|/, "", t); n=gsub(/\|/, "|", t); return n }
+    function trim(s) { gsub(/^[[:space:]]+|[[:space:]]+$/, "", s); return s }
+    /^\|/ {
+      if (!intable) {
+        intable=1; hdr=$0; hc=pipes(hdr); sep=0
+        ranked=(hdr ~ /^\| Rank \| Candidate \| Expected impact \| Risk \| Evidence anchors \|$/)
+        next
+      }
+      if (!sep && $0 ~ /^\|[[:space:]]*:?-+:?[[:space:]]*(\|[[:space:]]*:?-+:?[[:space:]]*)*\|$/) {
+        sep=1
+        if (pipes($0) != hc) { bad=1 }
+        if (ranked) { rcount++ } else { if (hdr !~ /\| Unit and construction \|$/) { bad=1 } else { ucount++ } }
+        next
+      }
+      if (pipes($0) != hc) { bad=1 }
+      if (!ranked) {
+        last=$0
+        sub(/\|[[:space:]]*$/, "", last)
+        sub(/^.*\|/, "", last)
+        last=trim(last)
+        if (last == "" || last == "-" || last == "`-`") { bad=1 }
+      }
+      next
+    }
+    { intable=0; hdr=""; hc=0; sep=0; ranked=0 }
+    END {
+      if (ucount < 1) { bad=1 }
+      if (rcount < 1) { bad=1 }
+      if (bad) { exit 1 }
+    }
+  '
+}
+
+# Same-run affirmative controls for the new section detectors (synthetic
+# fixtures so the controls stay valid when the section is absent).
+s3_control_tmp="$(mktemp -d)"
+s3_control_clean="$s3_control_tmp/clean.md"
+printf '%s\n' \
+  "$s3_heading" \
+  '' \
+  '| Profile | Requests | Ir/req | Unit and construction |' \
+  '| --- | --- | --- | --- |' \
+  '| `lean-standalone` h1 | 100 | 800,934.2 | `Ir/req = 800,934.2 / 100` |' \
+  '' \
+  '| Rank | Candidate | Expected impact | Risk | Evidence anchors |' \
+  '| --- | --- | --- | --- | --- |' \
+  '| 1 | Candidate | impact | low | anchor |' >"$s3_control_clean"
+awk -v h="$s3_heading" '$0 == h {print; print ""; print "planner"; next} {print}' \
+  "$s3_control_clean" >"$s3_control_tmp/dirty-vocab.md"
+check_absence_control s3-section-process-vocabulary s3_guard_section_process_vocab \
+  "$s3_control_tmp/dirty-vocab.md" "$s3_control_clean"
+awk -v h="$s3_heading" '$0 == h {print; print ""; print "/tmp/example"; next} {print}' \
+  "$s3_control_clean" >"$s3_control_tmp/dirty-path.md"
+check_absence_control s3-section-local-path s3_guard_section_local_path \
+  "$s3_control_tmp/dirty-path.md" "$s3_control_clean"
+awk -v h="$s3_heading" '$0 == h {print; print ""; print "\\u2014"; next} {print}' \
+  "$s3_control_clean" >"$s3_control_tmp/dirty-escape.md"
+check_absence_control s3-section-escape-artifact s3_guard_section_escape \
+  "$s3_control_tmp/dirty-escape.md" "$s3_control_clean"
+awk -v h="$s3_heading" '
+  $0 == h { on=1 }
+  on && !done && /\| Unit and construction \|$/ { sub(/\| Unit and construction \|$/, "| Notes |"); done=1 }
+  { print }
+' "$s3_control_clean" >"$s3_control_tmp/dirty-ratio-cells.md"
+check_absence_control s3-section-ratio-cells s3_guard_ratio_cells \
+  "$s3_control_tmp/dirty-ratio-cells.md" "$s3_control_clean"
+rm -rf -- "$s3_control_tmp"
+if [ "$control_fail" -ne 0 ]; then
+  printf 'FAIL self-control: client investigation section detector control failed\n' >&2
+  exit 1
+fi
+
+group_fail=0
+s3_heading_count="$(grep -cxF -- "$s3_heading" "$doc" || true)"
+if [ "${s3_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-s3: client investigation heading appears %s times, expected exactly 1\n' "${s3_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+s3_focused_line="$(awk -v h='## Focused client performance harness' '$0 == h {print NR; exit}' "$doc")"
+s3_line="$(awk -v h="$s3_heading" '$0 == h {print NR; exit}' "$doc")"
+s3_repro_line="$(awk -v h='## Reproducing' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$s3_focused_line" ] || [ -z "$s3_line" ] || [ -z "$s3_repro_line" ]; then
+  printf 'FAIL headings-s3: required headings missing for line order (focused client harness, client investigation, Reproducing)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$s3_focused_line" -lt "$s3_line" ] && [ "$s3_line" -lt "$s3_repro_line" ]; }; then
+  printf 'FAIL headings-s3: heading line order invalid (focused client harness %s, client investigation %s, Reproducing %s)\n' \
+    "$s3_focused_line" "$s3_line" "$s3_repro_line" >&2
+  fail=1
+  group_fail=1
+fi
+if ! printf '%s' "$opening_flat" | grep -qF -- 'A measured client facade per-request performance investigation at LeanIn `v0.26.1`, covering native compiled client execution beside interpreted `lake env lean --run` comparison rows, callgrind attribution, and Node/hyper comparisons, is recorded under **Client facade per-request performance investigation (LeanIn v0.26.1)**; native compiled clients are measured separately from interpreted `lake env lean --run` rows.'; then
+  printf 'FAIL headings-s3: opening intro pointer sentence missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s3: client investigation heading present once in required line order with opening pointer\n'
+fi
+
+group_fail=0
+s3_section="$(awk -v h="$s3_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$doc")"
+s3_flat="$(printf '%s\n' "$s3_section" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+if [ -z "$s3_section" ]; then
+  printf 'FAIL s3-facts: client investigation section is empty or missing\n' >&2
+  fail=1
+  group_fail=1
+fi
+for subheading in \
+  '### Host, toolchain, and command construction' \
+  '### Execution mode: interpreted Lean IR versus native compiled clients' \
+  '### Native timing: throughput, latency, and concurrency' \
+  '### Node, hyper, interpreted LeanIn, and TransportStd comparison' \
+  '### Handshake, upload, streaming, subscription, and metered observations' \
+  '### Native callgrind attribution across profiles' \
+  '### Top symbols and per-request call/syscall counts' \
+  '### Blocking-pool attribution' \
+  '### Per-surface comparison' \
+  '### Explanation of the per-request floor and concurrency behavior' \
+  '### Ranked fix candidates' \
+  '### LeanIn upstream asks coordinated with #261 A/B' \
+  '### Limits, residual uncertainty, and cadence'; do
+  n="$(printf '%s\n' "$s3_section" | grep -cxF -- "$subheading" || true)"
+  if [ "${n:-0}" -ne 1 ]; then
+    printf 'FAIL headings-s3: subheading %s appears %s times in section, expected exactly 1\n' "$subheading" "${n:-0}" >&2
+    fail=1
+    group_fail=1
+  fi
+done
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s3-sub: all client investigation subheadings present once\n'
+fi
+
+group_fail=0
+s3_blocking_heading='### Blocking-pool attribution'
+s3_blocking_heading_count="$(printf '%s\n' "$s3_section" | grep -cxF -- "$s3_blocking_heading" || true)"
+if [ "${s3_blocking_heading_count:-0}" -ne 1 ]; then
+  printf 'FAIL headings-s3-blocking: Blocking-pool attribution heading appears %s times in section, expected exactly 1\n' "${s3_blocking_heading_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+s3_top_symbols_line="$(awk -v h='### Top symbols and per-request call/syscall counts' '$0 == h {print NR; exit}' "$doc")"
+s3_blocking_line="$(awk -v h="$s3_blocking_heading" '$0 == h {print NR; exit}' "$doc")"
+s3_surface_line="$(awk -v h='### Per-surface comparison' '$0 == h {print NR; exit}' "$doc")"
+if [ -z "$s3_top_symbols_line" ] || [ -z "$s3_blocking_line" ] || [ -z "$s3_surface_line" ]; then
+  printf 'FAIL headings-s3-blocking: required headings missing for line order (Top symbols, Blocking-pool attribution, Per-surface comparison)\n' >&2
+  fail=1
+  group_fail=1
+elif ! { [ "$s3_top_symbols_line" -lt "$s3_blocking_line" ] && [ "$s3_blocking_line" -lt "$s3_surface_line" ]; }; then
+  printf 'FAIL headings-s3-blocking: heading line order invalid (Top symbols %s, Blocking-pool attribution %s, Per-surface %s)\n' \
+    "$s3_top_symbols_line" "$s3_blocking_line" "$s3_surface_line" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s3-blocking: Blocking-pool attribution heading present once between Top symbols and Per-surface comparison\n'
+fi
+
+require_s3_fact() {
+  if ! printf '%s' "$s3_flat" | grep -qF -- "$2"; then
+    printf 'FAIL s3-facts: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_s3_line() {
+  if ! printf '%s\n' "$s3_section" | grep -Fqx -- "$2"; then
+    printf 'FAIL s3-tables: missing exact line %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+
+group_fail=0
+require_s3_fact host-host 'Host `guanyin`, kernel `6.18.68`, `x86_64`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor`'
+require_s3_fact host-governor 'governor `performance`'
+require_s3_fact host-online '`32` online CPUs (`0-31`)'
+require_s3_fact toolchain-lean 'Lean `4.35.0` at commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`'
+require_s3_fact toolchain-leanin 'LeanIn `v0.26.1` at revision `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`'
+require_s3_fact toolchain-sctls 'sc_tls `v0.8.0` at revision `766d720d0cc55416b634772b192f807265c2e6c2`'
+require_s3_fact toolchain-rest 'Node `v24.21.0`, cargo `1.98.0`, rustc `1.98.1`, and valgrind `3.27.1`'
+require_s3_fact code-base 'base revision `25194973f851c24cdd6f4aa3c6055d0f6ad9abb1`'
+require_s3_fact code-commit-1 '`ddb5568e03d943142e6a34953e6ae8e249051213`'
+require_s3_fact code-commit-2 '`0d1287e1471fa8cfd2646b7e44b92cd062b85477`'
+require_s3_fact command-scope 'systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400%'
+require_s3_fact command-pinning 'Server CPU is pinned to CPU `24`; the client is pinned to CPU `25`'
+require_s3_fact raw-config '`bench/results/client-investigation/{campaign,campaign2,compare,timing}`'
+require_s3_fact script-modes '`bench/scripts/run-client-investigation.sh` with `profile`, `timing`, and `compare` modes'
+require_s3_fact script-gate '`READY`/`GO`/`DONE` and `callgrind_control -i on/off`'
+require_s3_fact script-execution 'The default execution is interpreted `lake env lean --run`; `--native` builds and runs a scratch native Lake executable'
+require_s3_fact script-metadata '`execution=interpreted|native`'
+require_s3_fact timing-window '`--warmup-seconds 0.2 --measure-seconds 0.8`'
+require_s3_fact timing-window-cpu '`window_cpu_s` is the client process-tree CPU delta inside the measured window'
+require_s3_fact timing-pre-window '`pre_window_cpu_s` is the startup/driver elaboration CPU before the window; `total_cpu_s` is their sum'
+require_s3_fact timing-client-cpu "The focused client harness's \`client_cpu_s\` instead spans the whole invocation, including startup elaboration"
+require_s3_fact controls-without-stop '`Controls.withoutStop`'
+require_s3_fact command-timing 'run-client-investigation.sh timing'
+require_s3_fact command-profile 'run-client-investigation.sh profile'
+require_s3_fact command-compare 'run-client-investigation.sh compare'
+require_s3_fact command-shape 'bench/contracts/client-investigation-shape.sh'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-construction: host, toolchain, code state, command, timing, and execution construction facts present\n'
+fi
+
+group_fail=0
+require_s3_fact execution-finding 'The crucial execution-mode finding is that `lake env lean --run Driver.lean` executes Lean client code in the Lean IR interpreter, while `--native` compiles the driver into a native executable.'
+require_s3_fact execution-ir-interpreted '15,668,281.7'
+require_s3_fact execution-ir-interpreted-h2 '41,114,127.0'
+require_s3_fact execution-ir-native '800,934.2'
+require_s3_fact execution-ir-native-h2 '811,689.5'
+require_s3_fact execution-ratio-h1 '`15,668,281.7 / 800,934.2 = 19.6`'
+require_s3_fact execution-ratio-h2 '`41,114,127.0 / 811,689.5 = 50.6`'
+require_s3_fact execution-symbol-body '`lean::ir::interpreter::eval_body`'
+require_s3_fact execution-symbol-call '`lean::ir::interpreter::call`'
+require_s3_fact execution-symbol-expr '`lean::ir::interpreter::eval_expr`'
+require_s3_fact throughput-native-h1 '| `lean-standalone` h1 `bodyless` c1 | native | 5,644 | 7,055.000 | 122.674 | 193.548 |'
+require_s3_fact throughput-interpreted-h1 '| `lean-standalone` h1 `bodyless` c1 | interpreted | 677 | 846.250 | 1,129.841 | 2,002.533 |'
+require_s3_fact throughput-native-h2 '| `lean-standalone` h2 `bodyless` c1 | native | 3,764 | 4,705.000 | 208.537 | 269.313 |'
+require_s3_fact throughput-interpreted-h2 '| `lean-standalone` h2 `bodyless` c1 | interpreted | 395 | 493.750 | 1,922.560 | 3,929.352 |'
+require_s3_fact throughput-ratio-h1 '`8.3x` h1 `bodyless`'
+require_s3_fact throughput-ratio-h2 '`9.5x` h2 `bodyless`'
+require_s3_fact throughput-ratio-upload '`36.2x` h1 `upload`'
+require_s3_fact throughput-ratio-streaming '`7.5x` h2 `streaming`'
+require_s3_fact startup-caveat 'That `client_cpu_s` includes Lean driver elaboration startup and must not be divided by completed requests as per-request CPU.'
+require_s3_fact startup-latency '`122.7` us p50 h1 and `208.5` us p50 h2'
+require_s3_fact interpreted-pre-window 'The interpreted rows in the table above record `pre_window_cpu_s` of `2.010`, `1.880`, `2.070`, and `2.040` s versus `0.140-0.210` s for the single-worker native rows'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-execution: execution-mode finding, interpreted/native Ir/req and throughput rows, interpreted pre_window_cpu_s values, and startup CPU separation facts present\n'
+fi
+
+group_fail=0
+require_s3_fact timing-row-concurrency '| `lean-standalone` h1 bodyless c8 mc4 m1 | 8,635 | 10,793.750 |'
+require_s3_fact timing-row-multicore-h1 '| `lean-client-n4` h1 c8 m1 | 15,572 | 19,465.000 |'
+require_s3_fact timing-row-multicore-h2 '| `lean-client-n4` h2 c8 m8 | 11,578 | 14,472.500 |'
+require_s3_fact timing-row-single-h2 '| `lean-standalone` h2 bodyless c1 mc1 m8 | 3,764 | 4,705.000 |'
+require_s3_fact timing-maxconn '`+35.6%` over `mc1`'
+require_s3_fact timing-concurrency-h2 'for h2 `lean-standalone` c1 -> c8 -> c32 throughput is `4,705` -> `5,540` -> `5,240` req/s'
+require_s3_fact timing-streams-flat '`m=8` streams do not add throughput on one worker'
+require_s3_fact compare-node-h1 '| `h1-bodyless` `node-h1` | h1 | default / 8 | 21,904 | 21,904.000 |'
+require_s3_fact compare-hyper-h1 '| `h1-bodyless` `hyper-h1-single` | h1 | default / 8 | 54,263 | 54,263.000 |'
+require_s3_fact compare-node-h2 '| `h2-bodyless` `node-h2` | h2 | default / 32 | 64,166 | 64,166.000 |'
+require_s3_fact compare-hyper-h2 '| `h2-bodyless` `hyper-h2-single` | h2 | default / 32 | 148,217 | 148,217.000 |'
+require_s3_fact compare-interpreted-gap 'Interpreted LeanIn rows are about `8.4x` slower than native single-worker h1/h2 rows in throughput'
+require_s3_fact compare-server-cpu 'server_cpu_s` is `0.00-0.02` s on LeanIn rows and `0.17-0.95` s on Node/hyper'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-timing: native timing/concurrency rows and Node/hyper comparison rows present\n'
+fi
+
+group_fail=0
+require_s3_fact handshake-row-h1 '| native `lean-standalone` h1 `handshake` cold c1 | 25 | 1,466,734.5 |'
+require_s3_fact handshake-row-h2 '| native `lean-standalone` h2 `handshake` cold c1 | 25 | 2,014,353.3 |'
+require_s3_fact handshake-row-std '| native `std-standalone` h1 `handshake` cold c1 | 25 | 403,096.8 |'
+require_s3_fact handshake-delta-h1 '+665,800.3'
+require_s3_fact handshake-delta-h2 '+1,202,663.8'
+require_s3_fact handshake-delta-std '+93,347.6'
+require_s3_fact handshake-cpu-setup 'Connection setup adds `~167-190` us client window CPU per request'
+require_s3_fact handshake-penalty-h1 '2.6x` h1'
+require_s3_fact handshake-penalty-h2 '`2.1x` h2'
+require_s3_fact upload-row '| `lean-standalone` h1 `upload` c1 | 2,677 | 3,346.250 |'
+require_s3_fact upload-h2-row '| `lean-standalone` h2 `upload` c1 | 1,133 | 1,416.250 |'
+require_s3_fact streaming-row '| `lean-standalone` h2 `streaming` c1 | 1,046 | 1,307.500 |'
+require_s3_fact subscription-row '| `lean-client-n1` h2 `subscription` c1 | 1,078 | 1,347.500 |'
+require_s3_fact upload-source-calls 'source_open_calls=2,677'
+require_s3_fact upload-source-next 'source_next_calls=24,093'
+require_s3_fact streaming-open-p50 'h2_open_p50=66,366'
+require_s3_fact streaming-pull-p50 'h2_pull_p50=608,278'
+require_s3_fact streaming-pull-ratio 'pull is `9.2x` open p50'
+require_s3_fact metered-row '| `lean-standalone` h1 `bodyless` c1 `--metered` diagnostic | 5,851 | 7,313.750 |'
+require_s3_fact metered-tag '`cinv-meter`'
+require_s3_fact metered-diagnostic 'diagnostic only, never headline'
+require_s3_fact duplex-race 'completed=605 failed=1'
+require_s3_fact duplex-unexpected 'unexpectedFrame'
+require_s3_fact duplex-no-retry 'no retry-as-pass is used'
+require_s3_fact duplex-anchor 'unexpectedFrame(data 121)'
+require_s3_fact upload-c8-limit 'H2 `upload` at concurrency 8 produced no driver row in the timed attempt (empty stdout and stderr) and remains an unverified limitation, not a pass.'
+require_s3_fact backpressure-refused 'H2 `backpressure` is refused by the investigation drivers and remains covered by the focused client harness'"'"'s validated-prefix rows.'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-handshake: handshake, upload, streaming, subscription, metered, #211 duplex, and H2 upload c8 limitation facts present\n'
+fi
+
+group_fail=0
+require_s3_fact callgrind-bucket-invariant "every category and bucket row is allocated exactly once by the summarizer's first-match symbol rule table, and the bucket totals plus \`other\` equal \`Ir total\`."
+require_s3_fact callgrind-profile-count '31 successful native compiled profiles'
+require_s3_fact callgrind-profile-total '33 successful profiles in total'
+require_s3_fact callgrind-summary-h1 '| `lean-standalone` h1 `bodyless` native c1 (100) | 80,093,415 | 800,934.2 |'
+require_s3_fact callgrind-summary-std '| `std-standalone` h1 `bodyless` native c1 (100) | 30,974,921 | 309,749.2 |'
+require_s3_fact callgrind-summary-streaming '| `lean-standalone` h2 `streaming` native c1 (60) | 200,055,570 | 3,334,259.5 |'
+require_s3_fact callgrind-bucket-row '| `lean-standalone` h1 bodyless (100) | 12,021.0 | 24,083.5 | 9,962.3 | 204,957.1 |'
+require_s3_fact callgrind-bucket-streaming '| `lean-standalone` h2 streaming (60) | 17,007.0 |'
+require_s3_fact callgrind-symbol-dec '| `lean-standalone` h1 bodyless (100) | `lean_dec_ref_cold` | 3,370.4 | 91,416.1 |'
+require_s3_fact callgrind-symbol-mark '| `lean-standalone` h1 bodyless (100) | `lean_mark_mt` | 176.2 | 80,250.1 |'
+require_s3_fact callgrind-symbol-streaming '| `lean-standalone` h2 streaming (60) | `lean_mark_mt` | 604.2 | 363,124.0 |'
+require_s3_fact callgrind-top-symbols 'mi_free'
+require_s3_fact callgrind-top-symbol-alloc 'lean_alloc_small_object_core'
+require_s3_fact callgrind-top-symbol-crlf 'lp_http_Http_Wire_isCrlfAt'
+require_s3_fact callgrind-top-symbol-mutex 'pthread_mutex_lock@@GLIBC_2.2.5'
+require_s3_fact callgrind-bucket-calls '| `lean-standalone` h1 bodyless (100) | 251.0 | 448.4 | 375.0 | 4,292.6 | 8,991.6 | 0.0 | 534.8 | 0.0 | 65.1 | 36.6 | 951.0 |'
+require_s3_fact callgrind-syscall-row '| `lean-standalone` h1 bodyless (100) | 3.1 | 3.0 | 123.1 | 123.1 | 33.0 | 2.0 | 4.0 | 2.0 | 4.0 | 2.0 | - |'
+require_s3_fact callgrind-syscall-names 'uv_mutex_lock'
+require_s3_fact callgrind-syscall-async 'uv_async_send'
+require_s3_fact callgrind-syscall-timer 'uv_timer_start'
+require_s3_fact callgrind-share-alloc '17.4%'
+require_s3_fact callgrind-share-refcount '25.6%'
+require_s3_fact callgrind-share-runtime '34.3%'
+require_s3_fact callgrind-share-http '9.0%'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-callgrind: callgrind attribution, bucket, top-symbol, call-count, and syscall-count facts present\n'
+fi
+
+group_fail=0
+require_s3_fact surface-stand-h1 '| `lean-standalone` | h1 | bodyless c1 mc1 | 7,055.000 | 122.674 | 124.0 | 800,934.2 |'
+require_s3_fact surface-n1-h1 '| `lean-client-n1` | h1 | bodyless c1 mc1 | 6,908.750 | 126.110 | 132.1 | 806,770.6 |'
+require_s3_fact surface-n1-h2 '| `lean-client-n1` | h2 | bodyless c1 mc1 m8 | 4,516.250 | 204.700 | 207.6 | 816,241.3 |'
+require_s3_fact surface-originpool '| `lean-originpool` | h2 | bodyless c8 mc1 m8 | 5,210.000 | 1,382.532 | 172.7 | 812,226.7 |'
+require_s3_fact surface-std-h1 '| `std-standalone` | h1 | bodyless c1 mc1 | 4,871.250 | 202.786 | 195.0 | 309,749.2 |'
+require_s3_fact surface-std-c8 '| `std-standalone` | h1 | bodyless c8 mc1 | 4,430.000 | 1,593.223 | 206.0 | 309,749.2 |'
+require_s3_fact surface-std-ratio 'TransportStd` executes `2.6x` fewer instructions per request than LeanIn h1 `bodyless`'
+require_s3_fact surface-std-ir '309,749.2'
+require_s3_fact explanation-floor '`~1.0-1.5` ms per-request floor'
+require_s3_fact explanation-runtime-other '`runtime-other`'
+require_s3_fact explanation-node-ratio '`3.1x` slower than Node h1 default'
+require_s3_fact explanation-hyper-ratio '`10.2x` below `hyper-h2-single` c32'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-surface: per-surface comparison and explanation facts present\n'
+fi
+
+group_fail=0
+require_s3_fact rank-row-1 '| 1 | Move client benchmark rows to native compiled drivers and separate in-window CPU from startup |'
+require_s3_fact rank-row-2 '| 2 | Cut per-request Lean allocations and refcounts in the client/Http path'
+require_s3_fact rank-row-3 '| 3 | Client direct/compiled raw-leaf/coalesced-write fast path mirroring serving fast paths'
+require_s3_fact rank-row-4 '| 4 | Streaming and subscription pull fast path'
+require_s3_fact rank-row-5 '| 5 | Connection setup cold path'
+require_s3_fact rank-row-6 '| 6 | H1 pool/`maxConnections` tuning and multi-worker defaults'
+require_s3_fact rank-row-7 '| 7 | Smaller: reduce driver request construction and schedule-wait overhead in benchmark drivers'
+require_rank_row() {
+  if ! printf '%s\n' "$s3_section" | grep -Fqx -- "$2"; then
+    printf 'FAIL ranked-candidates: missing exact row binding %s (title/impact-with-operands/risk/evidence cells)\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_rank_row rank-row-1-full '| 1 | Move client benchmark rows to native compiled drivers and separate in-window CPU from startup | Measurement validity: native `lean-standalone` c1 is `15,668,281.7` interpreted h1 `bodyless` Ir/req / `800,934.2` native h1 `bodyless` Ir/req = `19.6x` fewer Ir/req (`41,114,127.0` interpreted h2 `bodyless` Ir/req / `811,689.5` native h2 `bodyless` Ir/req = `50.6x` h2), `3,346.250` native h1 `upload` c1 req/s / `92.500` interpreted h1 `upload` c1 req/s = `36.2x` faster throughput, and timing p50 drops from `1,129.841` us interpreted h1 `bodyless` c1 (`1,129.841` interpreted us / `122.674` native us = `9.2x`) to `122.674` us native h1 and from `1,922.560` us interpreted h2 `bodyless` c1 (`1,922.560` interpreted us / `208.537` native us = `9.2x`) to `208.537` us native h2; fixes baseline claims that otherwise attribute interpreter time to the client | Low | Execution-mode tables above; native `pre_window_cpu_s` `0.14-0.21` s (campaign rows) vs interpreted `~1.88-2.09` s; compare `client_cpu_s` `2.8-6.1` s; `--native` drivers and `execution=interpreted\|native` metadata |'
+require_rank_row rank-row-2-full '| 2 | Cut per-request Lean allocations and refcounts in the client/Http path (records, closures, arrays, Join/latch cells; header parse/encode `isCrlfAt`/`repeat` loops) | `alloc` + `refcount-mark` are `17.4% + 25.6% = 43.0%` of native h1 `bodyless` Ir (`13,905,225 / 80,093,415 = 17.4%` alloc, `20,495,715 / 80,093,415 = 25.6%` refcount-mark), with `8,991.6 = 899,163 / 100` alloc calls/req and `4,292.6 = 429,255 / 100` refcount calls/req; streaming reaches `36,311.9 = 2,178,712 / 60` alloc calls/req and `19,935.2 = 1,196,110 / 60` refcount calls/req; `http-protocol` is `72,061.5 = 7,206,148 / 100` Ir/req h1, with `isCrlfAt` `15,922.0 = 1,592,200 / 100` Ir/req and `repeat` helpers `26,775.0 = (1,064,400 + 955,200 + 657,900) / 100` Ir/req in std; high impact on all workloads | Medium | Native summary/bucket tables; top-symbol table (`lean_dec_ref_cold`, `lean_mark_mt`, `mi_free`, `lean_alloc_small_object_core`, `isCrlfAt`, `repeat`); `Http/Wire.lean` parse/encode symbols |'
+require_rank_row rank-row-3-full '| 3 | Client direct/compiled raw-leaf/coalesced-write fast path mirroring serving fast paths, reducing awaited raw send/recv `PinnedEntry`/stop, `IO.Ref`/latch, machine-cell, and uv mutex/async/timer operations | The wait/control buckets sum to `7,444,737 / 80,093,415 = 9.3%` of h1 `bodyless` Ir (`awaited 1,202,100 / 80,093,415 = 1.50% + pinned/stop 2,408,352 / 80,093,415 = 3.01% + io-ref 996,230 / 80,093,415 = 1.24% + machine-cell 2,268,483 / 80,093,415 = 2.83% + h1-pool 415,376 / 80,093,415 = 0.52% + driver 154,196 / 80,093,415 = 0.19%`), and h2 wait/control is `5,032,338 / 81,168,953 = 6.20%` or `7,281,936 / 81,168,953 = 8.97%` with stream-dispatch `2,249,598 / 81,168,953 = 2.77%`; mutex locks are `123.1 = 12,310 / 100` h1 and `209.0 = 20,900 / 100` h2 per request, streaming `897.0 = 53,820 / 60` mutex locks and `18.0 = 1,080 / 60` timer starts per request; moderate bodyless, high streaming/subscription impact; preserves flow control, ordering, cancel, and #211 semantics | Medium/High | `packages/transport-leanin/TransportLeanin/Client/Runtime.lean:384-414` (`PinnedEntry`), `packages/transport-leanin/TransportLeanin/Client/Runtime.lean:419-451` (`Latch`/`IO.Ref`/`Join.onReady`), `packages/transport-leanin/TransportLeanin/Client/Runtime.lean:494-495` (`newStopTask`); `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:300-331` (`runPinnedMachine`/`recvWithMachine`/`recvWith?`), `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:533-700` (`openReader`/`pullNext`/event actions); bucket/syscall tables above |'
+require_rank_row rank-row-4-full '| 4 | Streaming and subscription pull fast path (batch/coalesce response pulls, reduce per-pull allocation and dispatch) | 8 pulls per request dominate: `h2_pull_p50` `608.3` us vs `h2_open_p50` `66.4` us (`608,278 / 66,366 = 9.2x`); `Ir/req` `3,334,259.5 = 200,055,570 / 60` vs `811,689.5 = 81,168,953 / 100` bodyless (difference `+2,522,570.0`); `36,311.9 = 2,178,712 / 60` alloc calls/req; streaming/subscription `1,307.5`/`1,347.5` req/s; high impact on streaming, subscription, and duplex | Medium/High | Streaming stage/source timing and profile rows; `stream-dispatch` bucket `91,968.9 = 5,518,134 / 60` Ir/req / `1,416.0 = 84,960 / 60` calls/req; `body-source-reader` `6,632.0 = 397,920 / 60` Ir/req; `packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:533-700` `openReader`/`pullNext` |'
+require_rank_row rank-row-5-full '| 5 | Connection setup cold path (reuse setup artifacts, avoid repeated connection/session bookkeeping, HPACK/header initialization) | Cold `handshake` adds `1,466,734.5` h1 `handshake` cold Ir/req - `800,934.2` h1 `bodyless` Ir/req = `+665,800.3` h1 Ir/req, `2,014,353.3` h2 `handshake` cold Ir/req - `811,689.5` h2 `bodyless` Ir/req = `+1,202,663.8` h2 Ir/req, and `403,096.8` std h1 `handshake` cold Ir/req - `309,749.2` std h1 `bodyless` Ir/req = `+93,347.6` std Ir/req (campaign 3 `lean-client-n1` adds `1,472,795.6` h1 `handshake` cold Ir/req - `808,970.2` h1 `handshake` reuse Ir/req = `+663,825.4` n1 h1 Ir/req and `2,022,660.0` h2 `handshake` cold Ir/req - `814,676.1` h2 `handshake` reuse Ir/req = `+1,207,983.9` n1 h2 Ir/req), and `299.2` h1 cold us/req - `120.6` h1 reuse us/req = `178.6` h1 us/req, `363.9` h2 cold us/req - `196.7` h2 reuse us/req = `167.2` h2 us/req, `377.6` std h1 cold us/req - `188.0` std h1 reuse us/req = `189.6` std us/req, `405.2` n1 h1 cold us/req - `152.9` n1 h1 reuse us/req = `252.3` n1 h1 us/req, `516.2` n1 h2 cold us/req - `217.3` n1 h2 reuse us/req = `298.9` n1 h2 us/req client CPU; throughput penalty `7,775.000` h1 `handshake` reuse req/s / `2,966.250` h1 `handshake` cold req/s = `2.6x` (`lean-standalone` c1), `4,830.000` h2 `handshake` reuse req/s / `2,301.250` h2 `handshake` cold req/s = `2.1x` (`lean-standalone` c1), `5,185.000` std h1 `handshake` reuse req/s / `2,482.500` std h1 `handshake` cold req/s = `2.1x`, `5,233.750` `lean-client-n1` h1 `handshake` reuse req/s / `1,820.000` `lean-client-n1` h1 `handshake` cold req/s = `2.9x`, `3,796.250` `lean-client-n1` h2 `handshake` reuse req/s / `1,428.750` `lean-client-n1` h2 `handshake` cold req/s = `2.7x`; high impact on handshake/cold workloads | Medium | Handshake cold/reuse timing and callgrind tables; `stand-h2-handshake-cold` top HPACK loop symbol; compare cold/reuse rows |'
+require_rank_row rank-row-6-full '| 6 | H1 pool/`maxConnections` tuning and multi-worker defaults | `h1-pool-queue` is only `415,376` h1 `bodyless` Ir / `80,093,415` total h1 `bodyless` Ir = `0.5%` of h1 `bodyless` Ir, but `maxConnections=4` at c8 improves single-lane throughput `(10,793.750` h1 `bodyless` c8 `maxConnections=4` req/s - `7,957.500` h1 `bodyless` c8 `maxConnections=1` req/s) / `7,957.500` h1 `bodyless` c8 `maxConnections=1` req/s = `35.6%` (`7,957.5` -> `10,793.75` req/s) and lowers p50 `944.3` h1 `bodyless` c8 `maxConnections=1` us - `754.6` h1 `bodyless` c8 `maxConnections=4` us = `189.7` us; `n4` lanes reach `19,465` h1 / `14,472.5` h2 under the 4-core quota (`19,465.000` `lean-client-n4` h1 `bodyless` c8 timing req/s / `6,908.750` `lean-client-n1` h1 `bodyless` c1 timing req/s = `2.8x` h1, and `14,472.500` `lean-client-n4` h2 `bodyless` c8 timing req/s / `4,516.250` `lean-client-n1` h2 `bodyless` c1 timing req/s = `3.2x` h2), with measured `n4` Ir/req `896,749.2` h1 / `959,073.6` h2 vs `n1` c8 `806,770.6` / `816,241.3` (`896,749.2` `lean-client-n4` h1 `bodyless` c8 Ir/req / `806,770.6` `lean-client-n1` h1 `bodyless` c8 Ir/req = `1.11x` h1; `959,073.6` `lean-client-n4` h2 `bodyless` c8 Ir/req / `816,241.3` `lean-client-n1` h2 `bodyless` c8 Ir/req = `1.18x` h2); `n8` is quota-limited (`17,207.500` `lean-client-n8` h1 `bodyless` c8 timing req/s / `19,465.000` `lean-client-n4` h1 `bodyless` c8 timing req/s = `0.88x` h1; `13,755.000` `lean-client-n8` h2 `bodyless` c8 timing req/s / `14,472.500` `lean-client-n4` h2 `bodyless` c8 timing req/s = `0.95x` h2) | Low/Medium | Native timing campaign 1/2 tables; campaign 4 native profiles and per-surface rows; compare h1 `default`/`1`/`4` rows; `packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:171-210` (lane queue/wake), `packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:243-304` (acquire/queue); caller/benchmark configuration guidance |'
+require_rank_row rank-row-7-full '| 7 | Smaller: reduce driver request construction and schedule-wait overhead in benchmark drivers | `driver-schedule-wait` is `154,196 / 80,093,415 = 0.2%` of h1 bodyless Ir; not a production lever, included only to keep driver overhead distinct from client work | Low | Native bucket table; `driver-schedule-wait` calls/req `36.6 = 3,665 / 100` h1 / `39.2 = 3,917 / 100` h2; benchmark driver templates under `bench/scripts/` |'
+require_s3_fact rank-anchor-wire 'Http/Wire.lean'
+require_s3_fact rank-anchor-h2conn 'packages/transport-leanin/TransportLeanin/Client/H2Connection.lean:533-700'
+require_s3_fact rank-anchor-h1pool-1 'packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:171-210'
+require_s3_fact rank-anchor-h1pool-2 'packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:243-304'
+require_s3_fact upstream-261a '#261 A was adopted in `v0.26.1`'
+require_s3_fact upstream-261b 'the deferred #261 B remains open'
+require_s3_fact upstream-issues '#217, #224, #233, #254'
+require_s3_fact upstream-211 'Fix the known #211 HTTP/2 duplex receive-cancellation race before any duplex performance work'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-candidates: ranked fix candidates table and LeanIn upstream asks (#261 A/B, #211) present\n'
+fi
+
+group_fail=0
+require_s3_fact limits-never-asserted 'Values are recorded, never asserted.'
+require_s3_fact limits-no-reference 'No reference-instance rows are recorded here'
+require_s3_fact limits-callgrind-not-wall 'Callgrind `Ir` is instruction attribution, not wall-clock timing; valgrind perturbs execution.'
+require_s3_fact limits-classifier 'fixed first-match symbol classifier'
+require_s3_fact limits-transportstd '`TransportStd` exposes no streaming, duplex, subscription, or per-worker route'
+require_s3_fact limits-h1-body 'H1 body-read cost inside `run` is not publicly separable'
+require_s3_fact limits-metered 'Metered executor rows add per-item clock/lock overhead and are diagnostic only, never headline throughput.'
+require_s3_fact limits-211 'The issue #211 production race is untouched.'
+require_s3_fact limits-no-production 'No production client, server, runtime, protocol, or package source changed; no client optimization is delivered here.'
+require_s3_fact cadence-remeasure 'Re-measure this section when the client facade, the LeanIn runtime or pin, the Http wire codec, the peer, the investigation scripts, or the benchmark construction changes'
+require_s3_fact ratio-ir-per-req 'Ir/req = Ir total / 3'
+require_s3_fact ratio-ir-per-req-100 'Ir/req = Ir total / 100'
+require_s3_fact ratio-runtime-share 'runtime-other share = runtime-other Ir / Ir total * 100%'
+require_s3_fact ratio-alloc-calls 'alloc calls/req = 418,163 / 25'
+require_s3_fact ratio-throughput-native 'native req/s / interpreted req/s'
+require_s3_fact ratio-cpu-per-req 'CPU/req = window_cpu_s * 1e6 / completed'
+require_s3_fact ratio-cpu-wall 'CPU/wall = window_cpu_s / wall_s'
+require_s3_fact ratio-p50-us 'p50 (us) = p50_ns / 1000'
+require_s3_fact ratio-calls-per-req 'calls/req = calls / requests'
+require_s3_fact ratio-ir 'Ir/req = Ir / requests'
+require_s3_fact ratio-syscall-calls 'calls/req = syscall calls / requests'
+require_s3_fact ratio-bucket-ir 'bucket Ir/req = bucket Ir / 100'
+require_s3_fact ratio-bucket-calls 'bucket calls/req = bucket calls / 100'
+require_s3_fact ratio-pull-open 'h2_pull_p50 / h2_open_p50 = 608,278 / 66,366'
+require_s3_fact ratio-alloc-ir 'alloc Ir/req = 13,905,225 / 100'
+require_s3_fact ratio-surface-cpu 'CPU/req = 0.700 * 1e6 / 5,644'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-limits: limits, residual uncertainty, cadence, and ratio definition facts present\n'
+fi
+
+group_fail=0
+require_s3_fact campaign3-raw 'campaign3/` holds the additional native timing and profile logs and their per-run directories'
+require_s3_fact campaign3-git-head '`git_head=5864fc1dd36f7a18afa47f950bb28c89820bdda5`'
+require_s3_fact campaign3-count-sentence 'together the campaigns cover 31 native profiles (11 from campaigns 1-2, 14 from campaign 3, and 6 from campaign 4) plus 2 interpreted baselines, 33 profiles in total'
+require_s3_fact campaign3-total-sentence 'the 31 successful native compiled profiles (the two interpreted profiles are shown separately above, 33 successful profiles in total)'
+require_s3_fact campaign3-per-run-dir '`.lake/build/client-investigation/run.XXXXXX/Driver.lean`'
+require_s3_fact campaign3-parent-cleanup 'removes only that directory (and the parent when it created it and it is empty)'
+require_s3_fact campaign3-cache-validation 'validates the materialized and cached `leanin`/`sc_tls` git HEADs against the adapter manifest revisions and refreshes any stale cached dependency'
+require_s3_fact campaign3-selection-h2-upload 'campaign 3 adds `lean-standalone` h2 `upload` (`60`/`10`)'
+require_s3_fact campaign3-selection-n1 '`lean-client-n1` h1/h2 `upload` and `streaming` (`60`/`10`)'
+require_s3_fact campaign3-selection-n1-handshake '`lean-client-n1` h1/h2 `handshake` `cold` (`25`/`10`) and `reuse` (`50`/`10`)'
+require_s3_fact campaign3-selection-std-upload '`std-standalone` h1 `upload` (`60`/`10`)'
+require_s3_fact campaign3-selection-std-handshake '`std-standalone` h1 `handshake` `reuse` (`50`/`10`)'
+require_s3_fact campaign3-summary-profiles "Campaign 3's 14 additional native profiles"
+require_s3_fact campaign3-summary-http 'http-protocol` share is `1.0-16.7%` across thirteen of the fourteen profiles and `23.3%` on `std-standalone` h1 `handshake` reuse'
+require_s3_fact campaign3-summary-http-exception '`23.3%` on `std-standalone` h1 `handshake` reuse'
+require_s3_fact campaign3-summary-body 'body-source-reader` is nonzero on upload profiles (`771.0` Ir/req h2 LeanIn, `1,594.0` Ir/req std h1)'
+require_s3_fact campaign3-summary-dispatch 'stream dispatch is `105,507.1` Ir/req on h2 upload'
+require_s3_fact campaign3-timing-n1-h1-upload '| `lean-client-n1` h1 upload c1 mc1 m1 | 2,702 | 3,377.500 | 253.153 | 1,030.593 |'
+require_s3_fact campaign3-timing-n1-h2-upload '| `lean-client-n1` h2 upload c1 mc1 m8 | 970 | 1,212.500 | 751.091 | 2,988.252 |'
+require_s3_fact campaign3-timing-n1-h1-streaming '| `lean-client-n1` h1 streaming c1 mc1 m1 | 1,338 | 1,672.500 | 389.743 | 1,997.344 |'
+require_s3_fact campaign3-timing-n1-h2-streaming '| `lean-client-n1` h2 streaming c1 mc1 m8 | 764 | 955.000 | 901.066 | 3,526.277 |'
+require_s3_fact campaign3-timing-n1-h1-cold '| `lean-client-n1` h1 handshake cold c1 mc1 m1 | 1,456 | 1,820.000 | 447.101 | 3,166.842 |'
+require_s3_fact campaign3-timing-n1-h1-reuse '| `lean-client-n1` h1 handshake reuse c1 mc1 m1 | 4,187 | 5,233.750 | 154.233 | 1,036.735 |'
+require_s3_fact campaign3-timing-n1-h2-cold '| `lean-client-n1` h2 handshake cold c1 mc1 m8 | 1,143 | 1,428.750 | 572.871 | 3,500.538 |'
+require_s3_fact campaign3-timing-n1-h2-reuse '| `lean-client-n1` h2 handshake reuse c1 mc1 m8 | 3,037 | 3,796.250 | 225.520 | 1,492.814 |'
+require_s3_fact campaign3-timing-std-upload '| `std-standalone` h1 upload c1 mc1 m1 | 20 | 25.000 | 41,871.877 | 44,096.194 |'
+require_s3_fact campaign3-timing-stand-h1-streaming '| `lean-standalone` h1 streaming c1 mc1 m1 | 3,664 | 4,580.000 | 200.171 | 417.515 |'
+require_s3_fact campaign3-timing-std-limit '`std-standalone` h1 `upload` recorded only `20` requests at `25.000` req/s with p50 `41,871.9` us'
+require_s3_fact campaign3-timing-std-limit-cause 'while its driver source calls remain cheap (`source_open_ns` `6,675`, `source_next_ns` `41,762` over `20`/`180` calls)'
+require_s3_fact campaign3-timing-std-limit-observed 'the cause of that wall-time gap is not isolated by these rows and is recorded as an observed limitation'
+require_s3_fact campaign3-handshake-n1-cold '`lean-client-n1` h1 `handshake` cold is `1,820` req/s (p50 `447.1` us, CPU/req `405.2` us) versus reuse `5,233.75` req/s'
+require_s3_fact campaign3-handshake-penalty '`2.9x` throughput penalty'
+require_s3_fact campaign3-handshake-reuse-row '| native `lean-standalone` h1 `handshake` reuse c1 | 50 | 802,904.7 | +1,970.5 |'
+require_s3_fact campaign3-handshake-n1-cold-row '| native `lean-client-n1` h1 `handshake` cold c1 | 25 | 1,472,795.6 | +666,025.0 |'
+require_s3_fact campaign3-handshake-n1-reuse-row '| native `lean-client-n1` h1 `handshake` reuse c1 | 50 | 808,970.2 | +2,199.6 |'
+require_s3_fact campaign3-handshake-n1-h2-cold-row '| native `lean-client-n1` h2 `handshake` cold c1 | 25 | 2,022,660.0 | +1,206,418.7 |'
+require_s3_fact campaign3-handshake-n1-h2-reuse-row '| native `lean-client-n1` h2 `handshake` reuse c1 | 50 | 814,676.1 | -1,565.2 |'
+require_s3_fact campaign3-handshake-std-reuse-row '| native `std-standalone` h1 `handshake` reuse c1 | 50 | 312,963.4 | +3,214.2 |'
+require_s3_fact campaign3-handshake-delta-prose 'cold adds `+666,025.0` Ir/req h1 and `+1,206,418.7` Ir/req h2'
+require_s3_fact campaign3-handshake-std-prose '`std-standalone` h1 reuse drops from `403,096.8` cold to `312,963.4` Ir/req'
+require_s3_fact campaign3-workload-n1-h1-upload '| `lean-client-n1` h1 `upload` c1 | 2,702 | 3,377.500 | 253.153 | 1,030.593 |'
+require_s3_fact campaign3-workload-n1-h2-upload '| `lean-client-n1` h2 `upload` c1 | 970 | 1,212.500 | 751.091 | 2,988.252 |'
+require_s3_fact campaign3-workload-std-upload '| `std-standalone` h1 `upload` c1 | 20 | 25.000 | 41,871.877 | 44,096.194 |'
+require_s3_fact campaign3-workload-stand-h1-streaming '| `lean-standalone` h1 `streaming` c1 | 3,664 | 4,580.000 | 200.171 | 417.515 |'
+require_s3_fact campaign3-workload-n1-h1-streaming '| `lean-client-n1` h1 `streaming` c1 | 1,338 | 1,672.500 | 389.743 | 1,997.344 |'
+require_s3_fact campaign3-workload-n1-h2-streaming '| `lean-client-n1` h2 `streaming` c1 | 764 | 955.000 | 901.066 | 3,526.277 |'
+require_s3_fact campaign3-workload-source-open-n1 'source_open_calls=2,702'
+require_s3_fact campaign3-workload-source-next-n1 'source_next_calls=24,318'
+require_s3_fact campaign3-workload-source-open-h2 'source_open_calls=970'
+require_s3_fact campaign3-workload-source-open-std 'source_open_calls=20'
+require_s3_fact campaign3-workload-source-next-std 'source_next_calls=180'
+require_s3_fact campaign3-streaming-open-p50 'h2_open_p50=85,873'
+require_s3_fact campaign3-streaming-pull-p50 'h2_pull_p50=812,338'
+require_s3_fact campaign3-streaming-pull-ratio 'pull is `9.5x` open p50'
+require_s3_fact campaign3-streaming-pull-formula 'h2_pull_p50 / h2_open_p50 = 812,338 / 85,873'
+require_s3_fact campaign3-workload-wall-gap 'wall gap not isolated'
+require_s3_fact campaign3-workload-prose-upload '`lean-standalone` h2 `upload` is `3,023,905.1` Ir/req (`181,434,305 / 60`)'
+require_s3_fact campaign3-workload-prose-std '`std-standalone` h1 `upload` is `448,835.2` Ir/req'
+require_s3_fact campaign3-workload-prose-body '`body-source-reader` `1,594.0` Ir/req'
+require_s3_fact campaign3-workload-prose-dispatch '`stream-dispatch` `105,470.5-105,507.1` Ir/req'
+require_s3_fact campaign3-workload-window '`25-60` requests per gated window'
+require_s3_fact campaign3-summary-h2-upload '| `lean-standalone` h2 `upload` native c1 (60) | 181,434,305 | 3,023,905.1 |'
+require_s3_fact campaign3-summary-h1-streaming '| `lean-standalone` h1 `streaming` native c1 (60) | 124,984,373 | 2,083,072.9 |'
+require_s3_fact campaign3-summary-stand-reuse '| `lean-standalone` h1 `handshake` reuse native c1 (50) | 40,145,233 | 802,904.7 |'
+require_s3_fact campaign3-summary-n1-h1-upload '| `lean-client-n1` h1 `upload` native c1 (60) | 76,033,041 | 1,267,217.4 |'
+require_s3_fact campaign3-summary-n1-h2-upload '| `lean-client-n1` h2 `upload` native c1 (60) | 182,030,539 | 3,033,842.3 |'
+require_s3_fact campaign3-summary-n1-h2-streaming '| `lean-client-n1` h2 `streaming` native c1 (60) | 200,814,614 | 3,346,910.2 |'
+require_s3_fact campaign3-summary-std-upload '| `std-standalone` h1 `upload` native c1 (60) | 26,930,111 | 448,835.2 |'
+require_s3_fact campaign3-summary-std-reuse '| `std-standalone` h1 `handshake` reuse native c1 (50) | 15,648,171 | 312,963.4 |'
+require_s3_fact campaign3-summary-n1-cold '| `lean-client-n1` h1 `handshake` cold native c1 (25) | 36,819,891 | 1,472,795.6 |'
+require_s3_fact campaign3-bucket-h2-upload '| `lean-standalone` h2 upload (60) | 23,866.8 | 47,609.1 | 49,607.6 | 730,686.3 |'
+require_s3_fact campaign3-bucket-h1-streaming '| `lean-standalone` h1 streaming (60) | 13,023.0 | 25,422.2 | 10,390.9 | 272,481.3 |'
+require_s3_fact campaign3-bucket-n1-h2-upload '| `lean-client-n1` h2 upload (60) | 23,303.9 | 47,217.3 | 49,620.2 | 734,209.9 |'
+require_s3_fact campaign3-bucket-n1-h1-streaming '| `lean-client-n1` h1 streaming (60) | 13,023.0 | 25,475.9 | 10,653.8 | 274,627.7 |'
+require_s3_fact campaign3-bucket-std-upload '| `std-standalone` h1 upload (60) | 579.0 | 0.0 | 2,294.7 | 62,835.1 | 73,699.6 | 1,594.0 | 977.0 | 0.0 | 1,335.0 |'
+require_s3_fact campaign3-bucket-std-reuse '| `std-standalone` h1 handshake reuse (50) | 579.0 | 0.0 | 779.5 | 44,159.6 |'
+require_s3_fact campaign3-symbol-h2-upload '| `lean-standalone` h2 upload (60) | `lean_mark_mt` | 517.5 | 319,629.2 |'
+require_s3_fact campaign3-symbol-h1-streaming '| `lean-standalone` h1 streaming (60) | `mi_free` | 11,704.1 | 234,120.0 |'
+require_s3_fact campaign3-symbol-n1-h1-upload '| `lean-client-n1` h1 upload (60) | `lean_dec_ref_cold` | 6,129.5 | 140,119.1 |'
+require_s3_fact campaign3-symbol-n1-h2-reuse '| `lean-client-n1` h2 handshake reuse (50) | `lean_mark_mt` | 129.5 | 92,626.9 |'
+require_s3_fact campaign3-symbol-std-upload '| `std-standalone` h1 upload (60) | `lean_dec_ref_cold` | 660.9 | 36,283.8 |'
+require_s3_fact campaign3-bucket-calls-h2-upload '| `lean-standalone` h2 upload (60) | 360.6 | 894.8 | 1,757.0 | 17,403.4 |'
+require_s3_fact campaign3-bucket-calls-n1-h2-upload '| `lean-client-n1` h2 upload (60) | 353.1 | 888.8 | 1,755.8 | 17,471.2 |'
+require_s3_fact campaign3-bucket-calls-std-upload '| `std-standalone` h1 upload (60) | 4.0 | 0.0 | 102.8 | 1,136.0 |'
+require_s3_fact campaign3-syscall-h2-upload '| `lean-standalone` h2 upload (60) | 15.6 | 26.4 | 805.3 | 805.3 | 198.4 |'
+require_s3_fact campaign3-syscall-n1-h2-streaming '| `lean-client-n1` h2 streaming (60) | 19.1 | 35.0 | 897.2 |'
+require_s3_fact campaign3-syscall-std-upload '| `std-standalone` h1 upload (60) | 12.8 | 20.7 | 33.8 | 35.5 | 12.3 |'
+require_s3_fact campaign3-surface-n1-h1-upload '| `lean-client-n1` | h1 | h1 `upload` c1 mc1 | 3,377.500 | 253.153 | 236.9 | 1,267,217.4 |'
+require_s3_fact campaign3-surface-n1-h2-upload '| `lean-client-n1` | h2 | h2 `upload` c1 mc1 m8 | 1,212.500 | 751.091 | 721.6 | 3,033,842.3 |'
+require_s3_fact campaign3-surface-n1-h1-streaming '| `lean-client-n1` | h1 | h1 `streaming` c1 mc1 | 1,672.500 | 389.743 | 306.4 | 2,091,589.4 |'
+require_s3_fact campaign3-surface-n1-h2-streaming '| `lean-client-n1` | h2 | h2 `streaming` c1 mc1 m8 | 955.000 | 901.066 | 811.5 | 3,346,910.2 |'
+require_s3_fact campaign3-surface-n1-h1-cold '| `lean-client-n1` | h1 | h1 `handshake` cold c1 mc1 | 1,820.000 | 447.101 | 405.2 | 1,472,795.6 |'
+require_s3_fact campaign3-surface-n1-h1-reuse '| `lean-client-n1` | h1 | h1 `handshake` reuse c1 mc1 | 5,233.750 | 154.233 | 152.9 | 808,970.2 |'
+require_s3_fact campaign3-surface-n1-h2-cold '| `lean-client-n1` | h2 | h2 `handshake` cold c1 mc1 m8 | 1,428.750 | 572.871 | 516.2 | 2,022,660.0 |'
+require_s3_fact campaign3-surface-n1-h2-reuse '| `lean-client-n1` | h2 | h2 `handshake` reuse c1 mc1 m8 | 3,796.250 | 225.520 | 217.3 | 814,676.1 |'
+require_s3_fact campaign3-surface-std-upload '| `std-standalone` | h1 | h1 `upload` c1 mc1 | 25.000 | 41,871.877 | 1000.0 | 448,835.2 |'
+require_s3_fact campaign3-surface-stand-streaming '| `lean-standalone` | h1 | h1 `streaming` c1 mc1 | 4,580.000 | 200.171 | 204.7 | 2,083,072.9 |'
+require_s3_fact campaign3-surface-prose 'Campaign 3 adds the non-bodyless surface comparisons.'
+require_s3_fact campaign3-surface-prose-std '`std-standalone` h1 `upload` is `448,835.2` Ir/req (`1.45x` its `309,749.2` bodyless row)'
+require_s3_fact campaign3-surface-prose-limitation 'observed wall-time gap whose cause is not isolated by these rows and is recorded as a limitation'
+require_s3_fact campaign3-limits-fill 'Campaign 3'"'"'s 14 native profiles and 10 timing rows fill the `upload`, `streaming`, and `handshake` coverage for `lean-standalone`, `lean-client-n1`, and `std-standalone`'
+require_s3_fact campaign3-limits-gap 'the `std-standalone` h1 `upload` timing gap (`20` requests, p50 `41,871.9` us) is recorded as an observed limitation, not explained by instruction count'
+require_s3_fact campaign3-limits-window 'The campaign 3 native profiles use `25-60` requests per gated window (the `handshake` cold rows `25` requests over `10` warmup; the other campaign 3 profiles `50` or `60` requests over `10` warmup)'
+require_s3_fact campaign3-limits-native 'All campaign 3 rows are native (`execution=native`) and were collected with the working-tree script fixes for per-run driver directories and native dependency pin validation at `git_head=5864fc1dd36f7a18afa47f950bb28c89820bdda5`'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-campaign3: campaign3 profile counts, selection, raw path, script-fix construction, and added native rows/facts present\n'
+fi
+
+group_fail=0
+require_s3_fact campaign4-raw '`campaign4/` holds the 6 additional native `lean-client-n2`/`n4`/`n8` h1/h2 `bodyless` profiles and their per-run directories, logs, rows and metadata.'
+require_s3_fact campaign4-git-head 'Campaign 4 native profile raw metadata records `git_head=f6944ec05f3a287ebb046385cee2782111661bc3` and `native_provenance=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6`'
+require_s3_fact campaign4-cpus 'with client CPUs `25-28`'
+require_s3_fact campaign4-selection 'campaign 4 adds `lean-client-n2`, `n4` and `n8` h1/h2 `bodyless` concurrency 8 (`80`/`20`)'
+require_s3_fact campaign4-pinning 'campaign 4 profiles are pinned `server=24;client=25-28`'
+require_s3_fact campaign4-count-sentence 'together the campaigns cover 31 native profiles (11 from campaigns 1-2, 14 from campaign 3, and 6 from campaign 4) plus 2 interpreted baselines, 33 profiles in total'
+require_s3_fact campaign4-total-sentence 'the 31 successful native compiled profiles (the two interpreted profiles are shown separately above, 33 successful profiles in total)'
+require_s3_fact campaign4-prose 'Campaign 4 adds six 80-request native profiles (`lean-client-n2`, `n4`, `n8`, h1/h2 `bodyless`, concurrency 8): their `Ir/req` ranges from `843,383.9` (`n2` h1) to `1,132,563.5` (`n8` h2), with `alloc calls/req` `9,392.3-10,629.4` and refcount calls/req `4,540.0-5,305.7`'
+require_s3_fact campaign4-prose-shares '`http-protocol` shares `2.9-8.5%` and `other` shares `1.9-8.0%`'
+require_s3_fact campaign4-summary-n2-h1 '| `lean-client-n2` h1 `bodyless` native c8 (80) | 67,470,710 | 843,383.9 |'
+require_s3_fact campaign4-summary-n4-h1 '| `lean-client-n4` h1 `bodyless` native c8 (80) | 71,739,934 | 896,749.2 |'
+require_s3_fact campaign4-summary-n8-h1 '| `lean-client-n8` h1 `bodyless` native c8 (80) | 79,846,395 | 998,079.9 |'
+require_s3_fact campaign4-summary-n2-h2 '| `lean-client-n2` h2 `bodyless` native c8 (80) | 69,096,586 | 863,707.3 |'
+require_s3_fact campaign4-summary-n4-h2 '| `lean-client-n4` h2 `bodyless` native c8 (80) | 76,725,886 | 959,073.6 |'
+require_s3_fact campaign4-summary-n8-h2 '| `lean-client-n8` h2 `bodyless` native c8 (80) | 90,605,077 | 1,132,563.5 |'
+require_s3_fact campaign4-surface-n2-h1 '| `lean-client-n2` | h1 | bodyless c8 m1, CPUs 25-28 | 11,917.500 | 142.081 | 137.4 | 843,383.9 | 9,394.0 | 4,540.0 | 450.7 |'
+require_s3_fact campaign4-surface-n2-h2 '| `lean-client-n2` | h2 | bodyless c8 m8, CPUs 25-28 | 8,426.250 | 210.922 | 206.2 | 863,707.3 | 9,392.3 | 4,639.7 | 237.6 |'
+require_s3_fact campaign4-surface-n4-h1 '| `lean-client-n4` | h1 | bodyless c8 m1, CPUs 25-28 | 19,465.000 | 178.320 | 167.0 | 896,749.2 | 9,594.9 | 4,700.5 | 452.6 |'
+require_s3_fact campaign4-surface-n4-h2 '| `lean-client-n4` | h2 | bodyless c8 m8, CPUs 25-28 | 14,472.500 | 261.599 | 235.8 | 959,073.6 | 9,902.7 | 4,907.9 | 241.1 |'
+require_s3_fact campaign4-surface-n8-h1 '| `lean-client-n8` | h1 | bodyless c8 m1, CPUs 25-28 | 17,207.500 | 409.060 | 188.9 | 998,079.9 | 9,955.7 | 4,959.4 | 457.3 |'
+require_s3_fact campaign4-surface-n8-h2 '| `lean-client-n8` | h2 | bodyless c8 m8, CPUs 25-28 | 13,755.000 | 546.853 | 265.4 | 1,132,563.5 | 10,629.4 | 5,305.7 | 248.3 |'
+require_s3_fact campaign4-surface-prose 'Campaign 4 fills the `n2`/`n4`/`n8` instruction columns with 80-request native profiles at concurrency 8.'
+require_s3_fact campaign4-surface-n2-irs '`lean-client-n2` records `843,383.9` h1 / `863,707.3` h2 Ir/req; `n4` records `896,749.2` h1 / `959,073.6` h2; `n8` records `998,079.9` h1 / `1,132,563.5` h2.'
+require_s3_fact campaign4-surface-n4-ratio '`n4` uses `896,749.2 / 806,770.6 = 1.11x` h1 and `959,073.6 / 816,241.3 = 1.18x` h2 Ir/req'
+require_s3_fact campaign4-surface-stand-ratio '(and versus `lean-standalone` c1 bodyless `896,749.2 / 800,934.2 = 1.12x` h1 / `959,073.6 / 811,689.5 = 1.18x` h2)'
+require_s3_fact campaign4-surface-timing-ratio 'rows reach `19,465.000 / 6,908.750 = 2.8x` h1 and `14,472.500 / 4,516.250 = 3.2x` h2 the single-worker `n1` req/s under CPUs `25-28`'
+require_s3_fact campaign4-surface-n8-ratio '`n8` records `998,079.9 / 896,749.2 = 1.11x` h1 and `1,132,563.5 / 959,073.6 = 1.18x` h2 the `n4` Ir/req'
+require_s3_fact campaign4-surface-quota '`17,207.500 / 19,465.000 = 0.88x` h1 and `13,755.000 / 14,472.500 = 0.95x` h2 of `n4` under the 4-core quota'
+require_s3_fact campaign4-limits 'Campaign 4'"'"'s six native profiles (`lean-client-n2`/`n4`/`n8`, h1/h2 `bodyless`, 80 requests, 20 warmup, concurrency 8, CPUs `25-28`) record `git_head=f6944ec05f3a287ebb046385cee2782111661bc3` and `native_provenance=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6`'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-campaign4: campaign4 raw path/metadata, selection/counts, six profile summary rows, per-surface n2/n4/n8 instruction cells and ratio constructions present\n'
+fi
+
+group_fail=0
+require_s3_fact provenance-build 'After each native build the script stores a deterministic provenance fingerprint (driver `Main.lean`/template, `lean-toolchain`, adapter `TransportLeanin`/`TransportStd` `.lean` files plus package `lakefile.lean`/`lake-manifest.json`, root `Http` `.lean` source, and dependency pins) at `bench/results/client-investigation/native-build/<pkg>/.lake/cinv-provenance`'
+require_s3_fact provenance-refusal 'the native `--no-build` path recomputes and compares it and refuses with a nonzero diagnostic before starting a peer or driver when the file is missing or stale.'
+require_s3_fact provenance-recipe 'The fingerprint also includes the generated scratch `lakefile.lean` and `lake-manifest.json` build configuration and a build-recipe marker'
+require_s3_fact provenance-clean-deps 'dependency validation requires both materialized and cached `leanin`/`sc_tls` worktrees to have clean tracked files at the manifest revision (`--untracked-files=no`)'
+require_s3_fact provenance-dirty-behavior 'where a dirty tracked source fails validation, a dirty cached copy is removed and re-copied from the clean source, and changed source or build configuration causes `--no-build` provenance refusal.'
+require_s3_fact provenance-root-config 'It also hashes repository-root `lakefile.lean`, `lake-manifest.json`, and `lean-toolchain`, which the scratch build'"'"'s `http` path dependency consumes, so changed root/config source causes `--no-build` provenance refusal.'
+require_s3_fact provenance-meta '`cinv-meta` additionally records `native_provenance=` immediately after `execution=` (full 64-hex digest for native rows, `none` for interpreted rows).'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-provenance: native provenance construction, scratch build-config/recipe hashes, clean-tracked dep/dirty behavior, root-config hashes/refusal, refusal diagnostic, and native_provenance meta position facts present\n'
+fi
+
+group_fail=0
+require_s3_fact blocking-subattr '`blocking-pool` is a cross-cutting sub-attribution independent of the 14-bucket partition; matching symbols keep their own bucket classification (the real `Std_Mutex.atomically` helpers match the earlier `std_mutex` rule and classify in `io-ref-latch`, while other matching `BlockingPool`/`spawnBlocking` symbols fall in `runtime-other`); the 14-bucket partition and sums are unchanged.'
+require_s3_fact blocking-helper-only 'Only `Std_Mutex.atomically` helpers specialized at the `LeanIn.Runtime.BlockingPool.take` spec appear'
+require_s3_fact blocking-helper-cluster 'Std_Mutex.atomicallyOnce`/`Std_Condvar.waitUntil` in the same helper cluster on the two h2 `upload` profiles'
+require_s3_fact blocking-native-range 'native profiles show `17.0-195.3` calls/req and `0.045-0.362%` Ir'
+require_s3_fact blocking-std-zero 'all `std-standalone` profiles are `0.0` calls/req and `0.000%` Ir'
+require_s3_fact blocking-interp-range 'interpreted baselines are `27.3-36.0` calls/req and `0.003-0.007%` Ir'
+require_s3_fact blocking-no-separate-symbols 'No separate `BlockingPool.submit`, `BlockingPool.take`, or `spawnBlocking` body self-symbols appear in the client instrumented window'
+require_s3_fact blocking-body-source-separation 'body-source `openReader`/`next` work is separately measured by the driver wrapper and the `body-source-reader` bucket'
+require_s3_fact blocking-summarizer-source 'Values are the summarizer'"'"'s `blocking-pool` aggregate and `blocking-pool-symbol` rows over the same raw profiles, verified against every raw profile.'
+require_s3_fact blocking-table-header '| Profile (execution, requests) | blocking-pool calls/req | blocking-pool Ir/req | blocking-pool share | Unit and construction |'
+require_s3_fact blocking-row-interp-h1 '| interpreted `lean-standalone` h1 `bodyless` c1 (3) | 27.3 | 1060.3 | 0.007% |'
+require_s3_fact blocking-row-interp-h2 '| interpreted `lean-standalone` h2 `bodyless` c1 (3) | 36.0 | 1404.0 | 0.003% |'
+require_s3_fact blocking-row-stand-bodyless '| `lean-standalone` h1 `bodyless` c1 (100) | 17.0 | 936.4 | 0.117% |'
+require_s3_fact blocking-row-stand-streaming '| `lean-standalone` h1 `streaming` c1 (60) | 17.0 | 937.4 | 0.045% |'
+require_s3_fact blocking-row-n1-h2-upload '| `lean-client-n1` h2 `upload` c1 (60) | 195.3 | 10977.4 | 0.362% |'
+require_s3_fact blocking-row-stand-h2-upload '| `lean-standalone` h2 `upload` c1 (60) | 191.5 | 10762.3 | 0.356% |'
+require_s3_fact blocking-row-std-bodyless '| `std-standalone` h1 `bodyless` c1 (100) | 0.0 | 0.0 | 0.000% |'
+require_s3_fact blocking-row-std-upload '| `std-standalone` h1 `upload` c1 (60) | 0.0 | 0.0 | 0.000% |'
+require_s3_fact blocking-row-n2-h1 '| `lean-client-n2` h1 `bodyless` c8 (80) | 21.1 | 1,154.5 | 0.137% |'
+require_s3_fact blocking-row-n4-h1 '| `lean-client-n4` h1 `bodyless` c8 (80) | 21.1 | 1,158.1 | 0.129% |'
+require_s3_fact blocking-row-n8-h1 '| `lean-client-n8` h1 `bodyless` c8 (80) | 21.2 | 1,165.2 | 0.117% |'
+require_s3_fact blocking-row-n2-h2 '| `lean-client-n2` h2 `bodyless` c8 (80) | 31.0 | 1,521.9 | 0.176% |'
+require_s3_fact blocking-row-n4-h2 '| `lean-client-n4` h2 `bodyless` c8 (80) | 31.1 | 1,523.8 | 0.159% |'
+require_s3_fact blocking-row-n8-h2 '| `lean-client-n8` h2 `bodyless` c8 (80) | 31.2 | 1,527.5 | 0.135% |'
+require_s3_fact blocking-unit-calls 'calls/req = 82 / 3'
+require_s3_fact blocking-unit-ir 'Ir/req = 3,181 / 3'
+require_s3_fact blocking-unit-share 'share = blocking-pool Ir / total Ir * 100%'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-facts-blocking: Blocking-pool attribution subsection facts, table header/rows including campaign4 n2/n4/n8 rows, and row-local unit constructions present\n'
+fi
+
+group_fail=0
+require_s3_line profile-mode-header '| Profile | Requests | Ir total | Ir/req | runtime-other share | http-protocol / h1-pool-queue / stream-dispatch / body-source-reader Ir/req | Unit and construction |'
+require_s3_line execution-timing-header '| Row | Execution | Requests | req/s | p50 (us) | p99 (us) | pre-window CPU (s) | window CPU (s) | Unit and construction |'
+require_s3_line native-timing-header '| Row (arm, protocol, workload, concurrency, maxConnections, m) | Requests | req/s | p50 (us) | p99 (us) | wall (s) | window CPU (s) | pre-window CPU (s) | server CPU (s) | CPU/req (us) | CPU/wall | load before -> after | Unit and construction |'
+require_s3_line multicore-timing-header '| Row (arm, protocol, bodyless, concurrency, m) | Requests | req/s | p50 (us) | p99 (us) | wall (s) | window CPU (s) | pre-window CPU (s) | server CPU (s) | CPU/req (us) | CPU/wall | load before -> after | Unit and construction |'
+require_s3_line compare-header '| Group / arm | protocol | maxConnections / concurrency (m) | completed | req/s | p50 (us) | client CPU (s) | server CPU (s) | Unit and construction |'
+require_s3_line handshake-profile-header '| Profile | Requests | Ir/req | Ir/req delta vs bodyless | alloc calls/req | pinned/stop Ir/req | refcount Ir/req | http Ir/req | Unit and construction |'
+require_s3_line workload-header '| Workload / row | Requests | req/s | p50 (us) | p99 (us) | window CPU (s) | CPU/req (us) | stage or source detail | Unit and construction |'
+require_s3_line callgrind-summary-header '| Profile (arm, protocol, workload, execution, requests) | Ir total | Ir/req | alloc calls/req | alloc Ir/req | alloc share | system share | http share | runtime share | other share | Unit and construction |'
+require_s3_line bucket-ir-header '| Profile (requests) | awaited-send-recv | pinned-entry-stop-item | io-ref-latch | refcount-mark | alloc | body-source-reader | machine-cell-join | stream-dispatch | h1-pool-queue | driver-schedule-wait | http-protocol | runtime-other | system | other | Unit and construction |'
+require_s3_line top-symbols-header '| Profile (requests) | Symbol | calls/req | Ir/req | Unit and construction |'
+require_s3_line blocking-table-header '| Profile (execution, requests) | blocking-pool calls/req | blocking-pool Ir/req | blocking-pool share | Unit and construction |'
+require_s3_line bucket-calls-header '| Profile (requests) | awaited-send-recv | pinned-entry-stop-item | io-ref-latch | refcount-mark | alloc | body-source-reader | machine-cell-join | stream-dispatch | h1-pool-queue | driver-schedule-wait | http-protocol | Unit and construction |'
+require_s3_line syscall-header '| Profile (requests) | read | write | uv_mutex_lock | uv_mutex_unlock | uv_async_send | uv_timer_start | uv_timer_stop | uv\_\_io_poll | uv\_\_hrtime | uv_run | uv_cond_signal | Unit and construction |'
+require_s3_line surface-header '| Surface / arm | Protocol | Timing row | req/s | p50 (us) | CPU/req (us) | callgrind Ir/req | alloc calls/req | refcount calls/req | pinned calls/req | Unit and construction |'
+require_s3_line ranked-header '| Rank | Candidate | Expected impact | Risk | Evidence anchors |'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS s3-tables: all client investigation table headers present with row-local unit and construction columns\n'
+fi
+
+group_fail=0
+if s3_guard_ratio_cells "$doc"; then
+  printf 'FAIL guards-s3-tables: client investigation tables have inconsistent shape, a missing Unit and construction column, or an empty unit cell\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-s3-tables: client investigation tables have consistent separator/row widths and row-local unit and construction cells\n'
+fi
+
+group_fail=0
+s3_repro_bullet="$(awk '/^- Client facade performance investigation \(/ {on=1; print; next} on && /^- / {exit} on' "$doc")"
+s3_repro_bullet_flat="$(printf '%s\n' "$s3_repro_bullet" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+if [ -z "$s3_repro_bullet" ]; then
+  printf 'FAIL reproducing-s3: client investigation advisory bullet missing from Reproducing\n' >&2
+  fail=1
+  group_fail=1
+fi
+require_s3_repro_bullet_fact() {
+  if ! printf '%s' "$s3_repro_bullet_flat" | grep -qF -- "$2"; then
+    printf 'FAIL reproducing-s3: missing %s in client investigation Reproducing bullet\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_s3_repro_bullet_fact bullet-intro '- Client facade performance investigation (native compiled `--native` client drivers measured separately from the default interpreted `lake env lean --run` rows'
+require_s3_repro_bullet_fact bullet-callgrind 'gated client-process callgrind attribution'
+require_s3_repro_bullet_fact bullet-timing 'fixed-window timing'
+require_s3_repro_bullet_fact bullet-compare 'Node/hyper/TransportStd comparison rows'
+require_s3_repro_bullet_fact bullet-raw 'bench/results/client-investigation/'
+require_s3_repro_bullet_fact bullet-pointer 'docs/PERFORMANCE.md` under **Client facade per-request performance investigation (LeanIn v0.26.1)**'
+require_s3_repro_bullet_fact bullet-never 'measured values are recorded, never asserted'
+require_s3_repro_bullet_fact bullet-scope 'systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400%'
+require_s3_repro_bullet_fact bullet-timing-cmd 'run-client-investigation.sh timing'
+require_s3_repro_bullet_fact bullet-timing-flags '--native --arm lean-standalone --protocol h1 --workload bodyless'
+require_s3_repro_bullet_fact bullet-timing-out '--out bench/results/client-investigation/timing'
+require_s3_repro_bullet_fact bullet-profile-cmd 'run-client-investigation.sh profile'
+require_s3_repro_bullet_fact bullet-profile-flags '--requests 100 --warmup-requests 20'
+require_s3_repro_bullet_fact bullet-profile-out '--out bench/results/client-investigation/profile'
+require_s3_repro_bullet_fact bullet-compare-cmd 'run-client-investigation.sh compare'
+require_s3_repro_bullet_fact bullet-compare-flags '--rounds 1 --warmup-seconds 0.2 --measure-seconds 1.0'
+require_s3_repro_bullet_fact bullet-compare-out '--out bench/results/client-investigation/compare'
+s3_repro_shape_cmd='nix develop "path:$PWD" -c bash bench/contracts/client-investigation-shape.sh'
+s3_repro_shape_count="$(printf '%s\n' "$repro_section" | grep -cF -- "$s3_repro_shape_cmd" || true)"
+if [ "${s3_repro_shape_count:-0}" -ne 1 ]; then
+  printf 'FAIL reproducing-s3: client-investigation-shape command in Reproducing appears %s times, expected exactly 1\n' "${s3_repro_shape_count:-0}" >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-s3: client investigation timing/profile/compare and shape commands and report pointer present in Reproducing advisory bullet\n'
+fi
+
+group_fail=0
+if s3_guard_section_process_vocab "$doc"; then
+  printf 'FAIL guards-s3: process vocabulary in client investigation section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if s3_guard_section_local_path "$doc"; then
+  printf 'FAIL guards-s3: machine-local path in client investigation section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if s3_guard_section_escape "$doc"; then
+  printf 'FAIL guards-s3: escape artifact in client investigation section\n' >&2
+  fail=1
+  group_fail=1
+fi
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-s3: client investigation section clean of process vocabulary, local paths, and escape artifacts\n'
 fi
 
 group_fail=0

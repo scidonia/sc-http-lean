@@ -948,6 +948,14 @@ and `--mode h2-inline` and `spawns>=1` for the `--mode h2-serve` mailbox control
 nix develop "path:$PWD" -c bash bench/contracts/h2-inline-overhead.sh
 ```
 
+The client facade per-request performance investigation harness
+`bench/scripts/run-client-investigation.sh` provides `profile`, `timing`, and `compare` modes and
+measures native `--native` compiled client execution separately from the default interpreted
+`lake env lean --run` execution, with its focused shape contract
+`bench/contracts/client-investigation-shape.sh`; construction, workloads, commands,
+attribution, ranked candidates, and limits are in `docs/PERFORMANCE.md` under **Client facade
+per-request performance investigation (LeanIn v0.26.1)**.
+
 The linked package READMEs describe their APIs and configuration; see [Further reading](#further-reading).
 `AGENTS.md` documents the repository and each package's build and check commands, including the
 suite trace contracts, the package seam contracts, and the `websocket-leanin` check.
