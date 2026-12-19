@@ -33,9 +33,10 @@
 # its raw tables, medians, decision/attribution, limits and cadence facts, its
 # reproducing commands, the final H1 verification section heading and its
 # section-scoped construction, host, command, recorded metadata and table,
-# callgrind summary, limits, and cadence facts, the final client facade
-# benchmark and verification section heading and its construction, host,
-# commands, script hash, recorded metadata, raw and summary tables,
+# callgrind summary, ratio unit and construction definitions, limits, and
+# cadence facts, the final client facade benchmark and verification section
+# heading and its construction, host, commands, script hash, recorded
+# metadata, raw and summary tables, ratio unit and construction definition,
 # verification commands and row outcomes, limits, and cadence facts,
 # preserving the earlier H1 adoption and historical client facade sections,
 # the H1 verification fixture reproduction commands, and the added
@@ -1964,6 +1965,23 @@ if [ "$group_fail" -eq 0 ]; then
   printf 'PASS final-h1-facts: final H1 section facts, metadata, rows, callgrind summary, and limits present\n'
 fi
 
+# --- Final H1 ratio unit and construction definitions ---
+group_fail=0
+require_final_h1_ratio() {
+  if ! printf '%s' "$final_h1_flat" | grep -qF -- "$2"; then
+    printf 'FAIL final-h1-ratios: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+final_h1_ratio_s1='`req_s` is requests per second, computed as completed requests multiplied by 1000 divided by elapsed milliseconds: `requests * 1000 / elapsed_ms`, as `bench/scripts/h1-old-shape-client.mjs` computes from its measured `completed` count and `elapsedMs`.'
+final_h1_ratio_s2='`Ir/req` is instructions per request: total `Ir` divided by `requests`, and `alloc Ir/req` is allocation instructions per request: allocation `Ir` divided by `requests`. Each recorded callgrind run used `requests=200`, and `bench/scripts/h1-callgrind-summarize.py` reports both ratios to one decimal place, so every row'"'"'s `Ir/req` is its `Ir total / 200` and its `alloc Ir/req` is its `alloc Ir / 200`.'
+require_final_h1_ratio oldshape-req-s-definition "$final_h1_ratio_s1"
+require_final_h1_ratio callgrind-ratios-definition "$final_h1_ratio_s2"
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS final-h1-ratios: old-shape req_s and callgrind Ir/req/alloc Ir/req definitions present\n'
+fi
+
 # --- Final client facade benchmark and verification document facts ---
 final_cfbench_heading='## Final workstation development-loop client facade benchmark and verification (LeanIn v0.26.0)'
 final_cfbench_historical_heading='## Recorded workstation development-loop client facade benchmark (LeanIn v0.26.0)'
@@ -2715,6 +2733,21 @@ validate_final_cfbench_rows "$final_cfbench_section" "final-cfbench-facts" || tr
 validate_final_cfbench_summary "$final_cfbench_section" "final-cfbench-facts" || true
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS final-cfbench-facts: final client facade section facts, metadata, raw rows, summary tables, verification rows, and limits present\n'
+fi
+
+# --- Final client facade ratio unit and construction definition ---
+group_fail=0
+require_final_cfbench_ratio() {
+  if ! printf '%s' "$final_cfbench_flat" | grep -qF -- "$2"; then
+    printf 'FAIL final-cfbench-ratios: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+final_cfbench_ratio_s3='For the batch rows (`stream`, `backpressure`, `h1max`), `req_s` is requests per second over the measured batch window: the row'"'"'s measured `requests` divided by the batch duration in seconds, where the window starts before the first measured batch and ends after the last measured batch completes, excluding warmup batches, client construction, and close; `bench/contracts/client-facade-bench.sh` computes it as `requests * 1_000_000_000 / duration_ns` from the monotonic clock and reports it to two decimal places.'
+require_final_cfbench_ratio cfbench-req-s-definition "$final_cfbench_ratio_s3"
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS final-cfbench-ratios: client facade req_s definition present\n'
 fi
 
 # --- Historical client facade preservation around the final section ---

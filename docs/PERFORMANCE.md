@@ -3051,6 +3051,10 @@ The 27 old-shape rows as printed:
 | node-h1 | churn | 8 | 86334 | 5000.4 | 17265.39 |
 | node-h1 | churn | 32 | 91986 | 5000.8 | 18394.23 |
 
+`req_s` is requests per second, computed as completed requests multiplied by 1000 divided by
+elapsed milliseconds: `requests * 1000 / elapsed_ms`, as `bench/scripts/h1-old-shape-client.mjs`
+computes from its measured `completed` count and `elapsedMs`.
+
 The four raw `cg-meta` blocks as printed, in run order (before `h1-shared`, before `h1-compat`,
 after `h1-shared`, after `h1-compat`).
 
@@ -3155,6 +3159,12 @@ Callgrind summary (copied from the four runs above; the raw rows remain authorit
 | `h1-compat` | before (`v0.23.0`) | 31682898 | 158414.5 | 296088 | 4603695 | 23018.5 |
 | `h1-compat` | after (`v0.26.0`) | 20620262 | 103101.3 | 209762 | 3236697 | 16183.5 |
 
+`Ir/req` is instructions per request: total `Ir` divided by `requests`, and `alloc Ir/req` is
+allocation instructions per request: allocation `Ir` divided by `requests`. Each recorded callgrind
+run used `requests=200`, and `bench/scripts/h1-callgrind-summarize.py` reports both ratios to one
+decimal place, so every row's `Ir/req` is its `Ir total / 200` and its `alloc Ir/req` is its
+`alloc Ir / 200`.
+
 Recorded deltas (after minus before): for `h1-shared`, `-7,072,443 Ir (-34.2%)`,
 `-35,362.2 Ir/req (-34.2%)`, `-40,679 allocation calls (-26.4%)`, and
 `-648,233 allocation Ir (-25.8%, -3,241.2 Ir/req)`; for `h1-compat`, `-11,062,636 Ir (-34.9%)`,
@@ -3250,6 +3260,13 @@ cfbench h1max mode=h1-shared max_connections=1 default=false offered=8 workers=1
 cfbench h1max mode=h1-shared max_connections=2 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=1051.58 p50_ns=4393351 p99_ns=7216951
 cfbench h1max mode=h1-shared max_connections=4 default=false offered=8 workers=1 iterations=5 warmup=1 requests=40 req_s=1142.56 p50_ns=4797200 p99_ns=7281313
 ```
+
+For the batch rows (`stream`, `backpressure`, `h1max`), `req_s` is requests per second over the
+measured batch window: the row's measured `requests` divided by the batch duration in seconds,
+where the window starts before the first measured batch and ends after the last measured batch
+completes, excluding warmup batches, client construction, and close;
+`bench/contracts/client-facade-bench.sh` computes it as `requests * 1_000_000_000 / duration_ns`
+from the monotonic clock and reports it to two decimal places.
 
 Summary (values copied from the raw rows above; the raw rows remain authoritative and are never
 averaged):

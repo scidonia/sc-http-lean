@@ -21,8 +21,9 @@
 # files; loopback TCP sockets on 127.0.0.1. Nothing inside the routes, clients'
 # parsers, or the runtime is reached.
 # Outcome: the H1 verification document exists, carries the required headings
-# in order, section-scoped construction, host, command, recorded-row, limits,
-# and cadence facts, preserves the historical baseline and old LeanIn reference
+# in order, section-scoped construction, host, command, recorded-row, ratio
+# unit and construction definitions, limits, and cadence facts, preserves the
+# historical baseline and old LeanIn reference
 # sections, and contains no forbidden process vocabulary, local paths, or escape
 # artifacts; the tiny old-shape run exits 0 and prints exactly the 15 bound
 # oldshape-meta keys and 18 oldshape rows in arm/workload/connections order with
@@ -698,6 +699,22 @@ OLD_ROWS
   validate_doc_final_callgrind_summary "$doc_final_section" "doc-shape-final" || true
   if [ "$doc_group_fail" -eq 0 ]; then
     printf 'PASS doc-shape-final: final verification section commands, host facts, metadata, rows, summary, and limits present\n'
+  fi
+
+  doc_group_fail=0
+  require_doc_final_ratio() {
+    if ! printf '%s' "$doc_final_flat" | grep -qF -- "$2"; then
+      printf 'FAIL doc-shape-final-ratios: missing %s\n' "$1" >&2
+      fail=$((fail + 1))
+      doc_group_fail=1
+    fi
+  }
+  doc_final_ratio_s1='`req_s` is requests per second, computed as completed requests multiplied by 1000 divided by elapsed milliseconds: `requests * 1000 / elapsed_ms`, as `bench/scripts/h1-old-shape-client.mjs` computes from its measured `completed` count and `elapsedMs`.'
+  doc_final_ratio_s2='`Ir/req` is instructions per request: total `Ir` divided by `requests`, and `alloc Ir/req` is allocation instructions per request: allocation `Ir` divided by `requests`. Each recorded callgrind run used `requests=200`, and `bench/scripts/h1-callgrind-summarize.py` reports both ratios to one decimal place, so every row'"'"'s `Ir/req` is its `Ir total / 200` and its `alloc Ir/req` is its `alloc Ir / 200`.'
+  require_doc_final_ratio doc-oldshape-req-s-definition "$doc_final_ratio_s1"
+  require_doc_final_ratio doc-callgrind-ratios-definition "$doc_final_ratio_s2"
+  if [ "$doc_group_fail" -eq 0 ]; then
+    printf 'PASS doc-shape-final-ratios: old-shape req_s and callgrind Ir/req/alloc Ir/req definitions present\n'
   fi
 
   doc_group_fail=0
