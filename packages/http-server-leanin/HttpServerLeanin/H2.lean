@@ -2,16 +2,18 @@
   The HTTP/2 serving route over LeanIn's pinned group-carrier entrypoint.
 
   One accepted `PinnedConn` owns the protocol on its owner lane. One long-lived compiled machine per
-  connection runs the handshake and frame loop: a compiled reader child spawned on that lane parks
-  on the connection's receive and forwards octets into the connection's event channel; the
-  connection machine reads frames from those octets in wire order, feeds each frame to the pure
-  server core in `Http.H2.Server`, and performs the core's delivery actions on the owner lane. The
+  connection runs the handshake and frame loop and reads frames in wire order, feeds each frame to
+  the pure server core in `Http.H2.Server`, and performs the core's delivery actions on the owner
+  lane. Under `.mailbox` a compiled reader child spawned on that lane parks on the connection's
+  receive and forwards octets into the connection's event channel, which is also the wake path for
+  work completed off the owner lane, so a response whose handler completes while the client sends
+  nothing further is framed and written without waiting for another client frame. Under `.inline`
+  the connection machine reads the connection directly with `PinnedConn.recvWith?` under the
+  route's clock and read controls and performs no reader spawn or event-channel crossing. The
   connection machine owns the socket write side: it awaits each coalesced write batch through
   `PinnedConn.sendAsync` (one chunk) or `PinnedConn.sendAllAsync` (several chunks) on the owner
   lane's machine-await before advancing, so only the owner writes and every frame keeps its wire
-  order. The event channel is also the wake path for work completed off the owner lane, so a
-  response whose handler completes while the client sends nothing further is framed and written
-  without waiting for another client frame.
+  order.
 
   Under the default `.mailbox` dispatch (`H2Options.dispatch`), each request stream gets one
   bounded mailbox channel with one receiving computation: the stream's worker task, spawned on the
@@ -433,8 +435,8 @@ private def StageInstrument.start : IO (Option StageInstrument) := do
       pure (some { path := path, state := state })
 
 /-- Start one connection's instrument state: capture the accept timestamp and reserve a connection
-identifier. The reader child's spawn on the connection owner lane is part of every request's
-route-spawn count. -/
+identifier. A request sample starts with a zero spawn count; a mailbox stream's worker spawn counts
+one, while the inline direct-read path spawns neither a per-stream worker nor a reader child. -/
 private def StageInstrument.beginConnection (inst : StageInstrument) : IO StageConnection := do
   let now ← IO.monoNanosNow
   let connectionId ← inst.state.atomically do
@@ -491,7 +493,7 @@ private def StageInstrument.sampleRequest (inst : StageInstrument) (connectionId
       liftM (stageWriteCell cells (base + stageIndexHandlerDone) 0)
       liftM (stageWriteCell cells (base + stageIndexResponseEncode) 0)
       liftM (stageWriteCell cells (base + stageIndexWriteComplete) 0)
-      liftM (stageWriteCell cells (base + stageIndexSpawnCrossings) 1)
+      liftM (stageWriteCell cells (base + stageIndexSpawnCrossings) 0)
       liftM (stageWriteCell cells (base + stageIndexChannelCrossings) 0)
       liftM (stageWriteCell cells (base + stageIndexOutcomeAwaits) 0)
       let filled := if state.filled < stageRingCapacity then state.filled + 1 else stageRingCapacity
@@ -673,6 +675,50 @@ private def netMessage : LeanIn.Net.Error → String
   | .busy => "the carrier is already busy with another operation"
   | .closed => "the carrier is closed"
   | .io message => message
+
+/-- One direct connection read's outcome: raw octets from `PinnedConn.recvWith?` or a terminal
+detail text (`none` is a clean end-of-stream). -/
+private inductive DirectConnectionEvent where
+  | bytes (chunk : ByteArray)
+  | eof (detail : Option String)
+
+/-- The compiled pinned-body machine for one direct connection read: awaits a controlled
+`PinnedConn.recvWith?` through the connection route's owner-lane machine-await with the route's
+clock and per-call controls, notes the read instant, and maps every outcome to the same event
+detail text as `readerLoopMachine`. -/
+private async def readDirectMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) : DirectConnectionEvent := do
+  let _unused := pc
+  let outcome : Except LeanIn.Net.Error (Option (Option ByteArray)) :=
+    await (LeanIn.Async.awaitOp connection.push
+      (LeanIn.Runtime.PinnedConn.recvWith? pc connection.clock connection.readControls))
+  stageNoteRead connection.stage?
+  match outcome with
+  | .ok (some (some bytes)) => return (.bytes bytes)
+  | .ok (some none) => return (.eof none)
+  | .ok none => return (.eof (some "the HTTP/2 connection read expired"))
+  | .error .deadline => return (.eof (some "the HTTP/2 connection read expired"))
+  | .error .cancelled => return (.eof (some "the HTTP/2 connection read was stopped"))
+  | .error .closed => return (.eof (some "the HTTP/2 connection is closed"))
+  | .error (.io message) => return (.eof (some message))
+  | .error other => return (.eof (some (netMessage other)))
+
+/-- The handshake's next connection event: the inline route reads directly from the connection
+with `recvWith?`, while the mailbox route awaits the reader child's event channel. -/
+private async def recvHandshakeEventMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (direct : Bool) : Option ServerEvent := do
+  let _unused := pc
+  match direct with
+  | Bool.true =>
+      let read : DirectConnectionEvent :=
+        await (readDirectMachine.run pc connection)
+      match read with
+      | .bytes chunk => return (some (.bytes chunk))
+      | .eof detail => return (some (.eof detail))
+  | Bool.false =>
+      let event? : Option ServerEvent :=
+        await (recvEventMachine.run pc connection.push connection.events connection.stage?)
+      return event?
 
 /-- The compiled pinned-body machine for the connection reader: awaits one controlled receive
 through the connection route's owner-lane machine-await using `PinnedConn.recvWith?` with the
@@ -2478,20 +2524,21 @@ private def handshakeEofError (detail : Option String) :
     | .none => .closed
     | some text => .readFailed text)
 
-/-- Read the client's 24-octet connection preface and initial SETTINGS frame from the event
-channel, validate them through `acceptClientHandshake`, and write the server's SETTINGS and the
+/-- Read the client's 24-octet connection preface and initial SETTINGS frame from the connection
+(the reader child's event channel under `.mailbox` or a direct `PinnedConn.recvWith?` read under
+`.inline`), validate them through `acceptClientHandshake`, and write the server's SETTINGS and the
 SETTINGS acknowledgement from the compiled connection machine. Returns the initial client
 settings and the octets already read past the handshake, or the typed connection-level failure
 that ends the connection. -/
 private async def readHandshakeMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime)
-    (serverSettings : Http.H2.ServerSettings) (buffer : ByteArray) :
+    (serverSettings : Http.H2.ServerSettings) (buffer : ByteArray) (direct : Bool) :
     Except Http.H2.Server.ServerError
       (Http.H2.Server.ClientSettings × ByteArray) := do
   let _unused := pc
   if buffer.size < 24 then
     let received : Option ServerEvent :=
-      await (recvEventMachine.run pc connection.push connection.events connection.stage?)
+      await (recvHandshakeEventMachine.run pc connection direct)
     match received with
     | some (.bytes chunk) =>
         let buffer := buffer ++ chunk
@@ -2509,8 +2556,7 @@ private async def readHandshakeMachine (pc : LeanIn.Runtime.PinnedConn)
         match parseOneFrame after serverSettings.maxFrameSize with
         | .incomplete =>
             let received : Option ServerEvent :=
-              await (recvEventMachine.run pc connection.push connection.events
-                connection.stage?)
+              await (recvHandshakeEventMachine.run pc connection direct)
             match received with
             | some (.bytes chunk) =>
                 let buffer := buffer ++ chunk
@@ -2781,8 +2827,9 @@ private async def connectionEventMachine (pc : LeanIn.Runtime.PinnedConn)
                         connection.inlineRef event
                       return (.continue nextState remaining deferred)
 
-/-- The owner lane's protocol loop: scan the buffer, wait for the next event when no frame is
-complete, apply handler events through the pure core, and perform every returned action. -/
+/-- The mailbox connection's owner-lane protocol loop: scan the buffer, wait for the next event
+when no frame is complete, apply handler events through the pure core, and perform every returned
+action. -/
 private async def connectionLoopMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime) (state : Http.H2.Server.State)
     (buffer : ByteArray) (deferred : Array (UInt32 × String)) : Unit := do
@@ -2809,53 +2856,97 @@ private async def connectionLoopMachine (pc : LeanIn.Runtime.PinnedConn)
       | .ok flushedStateValue flushedDeferredValue =>
           let flushedState : Http.H2.Server.State := flushedStateValue
           let flushedDeferred : Array (UInt32 × String) := flushedDeferredValue
-          if connection.dispatch == .inline then
-            let drained : InlineDrainOutcome :=
-              await (drainInlineMachine.run () pc connection flushedState flushedDeferred)
-            match drained with
-            | .failed drainedFailureState drainedFailureDeferred drainedFailureError =>
-                let failedState : Http.H2.Server.State := drainedFailureState
-                let failedDeferred : Array (UInt32 × String) := drainedFailureDeferred
-                let failureError : Http.H2.Server.ServerError := drainedFailureError
-                await (finishFailureMachine.run () pc connection failedState failureError
-                  failedDeferred)
-                return ()
-            | .done drainedStateValue drainedDeferredValue =>
-                let drainedState : Http.H2.Server.State := drainedStateValue
-                let drainedDeferred : Array (UInt32 × String) := drainedDeferredValue
-                let step : LoopStep :=
-                  await (connectionEventMachine.run pc connection drainedState remaining
-                    drainedDeferred)
-                match step with
-                | .finish => return ()
-                | .continue nextState nextBuffer nextDeferred =>
-                    let state := nextState
-                    let buffer := nextBuffer
-                    let deferred := nextDeferred
-                    recurse
-          else
-            let step : LoopStep :=
-              await (connectionEventMachine.run pc connection flushedState remaining
-                flushedDeferred)
-            match step with
-            | .finish => return ()
-            | .continue nextState nextBuffer nextDeferred =>
-                let state := nextState
-                let buffer := nextBuffer
-                let deferred := nextDeferred
-                recurse
+          let step : LoopStep :=
+            await (connectionEventMachine.run pc connection flushedState remaining
+              flushedDeferred)
+          match step with
+          | .finish => return ()
+          | .continue nextState nextBuffer nextDeferred =>
+              let state := nextState
+              let buffer := nextBuffer
+              let deferred := nextDeferred
+              recurse
 
-/-- The connection's one long-lived compiled machine: spawn the connection reader as a compiled
-child on the owner lane, read and validate the client handshake, and run the frame loop. -/
+/-- The inline connection's owner-lane protocol loop: scan the buffer, flush deferred and inline
+work when no frame is complete, then read the next chunk directly from the connection with
+`PinnedConn.recvWith?` under the route's clock and read controls. EOF and typed read failures end
+the connection through the same `finishFailureMachine` outcome mapping as
+`connectionEventMachine`. -/
+private async def inlineConnectionLoopMachine (pc : LeanIn.Runtime.PinnedConn)
+    (connection : ConnectionRuntime) (state : Http.H2.Server.State)
+    (remaining : ByteArray) (deferred : Array (UInt32 × String)) : Unit := do
+  let _unused := pc
+  let progress : FrameProgress :=
+    await (processFramesMachine.run pc connection state remaining)
+  match progress with
+  | .failed failureStateValue failureErrorValue =>
+      let failureState : Http.H2.Server.State := failureStateValue
+      let failureError : Http.H2.Server.ServerError := failureErrorValue
+      await (finishFailureMachine.run () pc connection failureState failureError deferred)
+      return ()
+  | .needMore currentStateValue remainingValue =>
+      let currentState : Http.H2.Server.State := currentStateValue
+      let remainingBuffer : ByteArray := remainingValue
+      let flushed : FlushOutcome :=
+        await (flushDeferredFailuresMachine.run pc connection currentState deferred)
+      match flushed with
+      | .failed flushErrorValue flushDeferredValue =>
+          let flushError : Http.H2.Server.ServerError := flushErrorValue
+          let flushDeferred : Array (UInt32 × String) := flushDeferredValue
+          await (finishFailureMachine.run () pc connection currentState flushError
+            flushDeferred)
+          return ()
+      | .ok flushedStateValue flushedDeferredValue =>
+          let flushedState : Http.H2.Server.State := flushedStateValue
+          let flushedDeferred : Array (UInt32 × String) := flushedDeferredValue
+          let drained : InlineDrainOutcome :=
+            await (drainInlineMachine.run () pc connection flushedState flushedDeferred)
+          match drained with
+          | .failed drainedStateValue drainedDeferredValue drainedErrorValue =>
+              let drainedState : Http.H2.Server.State := drainedStateValue
+              let drainedDeferred : Array (UInt32 × String) := drainedDeferredValue
+              let drainedError : Http.H2.Server.ServerError := drainedErrorValue
+              await (finishFailureMachine.run () pc connection drainedState drainedError
+                drainedDeferred)
+              return ()
+          | .done drainedStateValue drainedDeferredValue =>
+              let drainedState : Http.H2.Server.State := drainedStateValue
+              let drainedDeferred : Array (UInt32 × String) := drainedDeferredValue
+              let read : DirectConnectionEvent :=
+                await (readDirectMachine.run pc connection)
+              match read with
+              | .bytes chunk =>
+                  let state := drainedState
+                  let remaining := remainingBuffer ++ chunk
+                  let deferred := drainedDeferred
+                  recurse
+              | .eof eofDetail =>
+                  let detail : Option String := eofDetail
+                  let error : Http.H2.Server.ServerError :=
+                    .transport (match detail with
+                      | .none => .closed
+                      | some text => .readFailed text)
+                  await (finishFailureMachine.run () pc connection drainedState error
+                    drainedDeferred)
+                  return ()
+
+/-- The connection's one long-lived compiled machine: under `.mailbox` spawn the connection reader
+as a compiled child on the owner lane, under `.inline` read the connection directly with
+`PinnedConn.recvWith?`; read and validate the client handshake, and run the selected frame loop. -/
 private async def connectionMachine (pc : LeanIn.Runtime.PinnedConn)
     (connection : ConnectionRuntime)
     (serverSettings : Http.H2.ServerSettings) : Unit := do
-  let _readerCell : LeanIn.Runtime.RawCell (Except IO.Error Unit) :=
-    await (readerLoopMachine.spawn connection.push pc connection.push connection.events
-      connection.clock connection.readControls)
+  let direct : Bool := connection.dispatch == .inline
+  match direct with
+  | Bool.false =>
+      let _readerCell : LeanIn.Runtime.RawCell (Except IO.Error Unit) :=
+        await (readerLoopMachine.spawn connection.push pc connection.push connection.events
+          connection.clock connection.readControls)
+      pure ()
+  | Bool.true => pure ()
   let handshake : Except Http.H2.Server.ServerError
       (Http.H2.Server.ClientSettings × ByteArray) :=
-    await (readHandshakeMachine.run pc connection serverSettings ByteArray.empty)
+    await (readHandshakeMachine.run pc connection serverSettings ByteArray.empty direct)
   match handshake with
   | .error error =>
       let state : Http.H2.Server.State :=
@@ -2867,8 +2958,13 @@ private async def connectionMachine (pc : LeanIn.Runtime.PinnedConn)
       let rest : ByteArray := accepted.2
       let state : Http.H2.Server.State :=
         Http.H2.Server.initialState serverSettings client
-      await (connectionLoopMachine.run pc connection state rest #[])
-      return ()
+      match connection.dispatch with
+      | .mailbox =>
+          await (connectionLoopMachine.run pc connection state rest #[])
+          return ()
+      | .inline =>
+          await (inlineConnectionLoopMachine.run pc connection state rest #[])
+          return ()
 
 /-- Serve one accepted HTTP/2 connection on its owner lane: create the event channel and launch the
 connection's one long-lived compiled machine through the connection route. -/
