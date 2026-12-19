@@ -354,7 +354,7 @@ The package depends on the root `http` package and two pinned runtime dependenci
 ```lean
 require http from "../.."
 require leanin from git "https://github.com/scidonia/leanin"@"v0.26.0"
-require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.7.0"
+require sc_tls from git "https://github.com/scidonia/sc-tls-lean.git"@"v0.8.0"
 ```
 
 The root dev shell provides the pinned toolchain, `libuv`, OpenSSL, and the C compiler the linked
@@ -362,7 +362,7 @@ check executable needs. LeanIn is the `v0.26.0` release (`8e75510b78165c89c7d1f1
 `LeanIn.Net.Tcp`, `LeanIn.Net.Transport` and `recvSized?`, together with the public pinned-lane
 entry `Pinned.start`/`PinnedEntry` and the worker/owner-lane observations. It supplies the concurrency runtime and
 the TCP carrier only: it declares no `sc_tls` requirement and ships no TLS module, so the
-`sc_tls` `v0.7.0` session above is this package's own direct dependency. The adapter keeps the
+`sc_tls` `v0.8.0` session above is this package's own direct dependency. The adapter keeps the
 socket and feeds the session, which performs no transport I/O of its own.
 
 ## API

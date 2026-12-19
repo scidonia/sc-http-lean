@@ -666,7 +666,7 @@ The linked package READMEs describe their APIs and configuration; see [Further r
 suite trace contracts, the package seam contracts, and the `websocket-leanin` check.
 
 The root package has no dependencies. The client adapters pin the shared TLS session `sc_tls` at
-`v0.7.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin` and
+`v0.8.0`, and the server package inherits that pin; `transport-leanin`, `websocket-leanin` and
 `http-server-leanin` pin LeanIn at `v0.26.0` (`8e75510b78165c89c7d1f1207c4e1de42dc093f8`). The
 server package's `http-server-leanin-h1-fastpath-adoption-contract` pins the public
 `Pinned.start`/`startOn`/`PinnedEntry` entry, the worker/owner-lane observations and the qualifying
