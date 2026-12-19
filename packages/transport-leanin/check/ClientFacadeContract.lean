@@ -159,6 +159,11 @@
     before accept/send; configured retryable status 503 replays to final 200; stream await
     retries a GET after active loss on a replacement connection while a started request body
     or delivered response data is not replayed; retries are immediate with no wall sleep.
+  * CF17-preserve compile-time preservation control — imports the public Pool/Exchange and
+    `H2.Carrier`/`H2.Pool`/`H2.Outbound` surfaces and elaborates exact-signature bindings for
+    `pooledCarrier`/`pooledPool`/`sharedPooledPool`, the Connection/Stream/Takeover/Exchange
+    types and the H2 Connection/connect/Session/pool exports before printing
+    `PASS CF17-preserve`; no peer, socket, process or sleep is used.
 
   Every caller uses `TransportLeanin.Controls.withoutStop` with a `LeanIn.Runtime.HarnessClock`
   clock composed with the executor's wake; ordering is through in-process gates and join cells,
@@ -170,7 +175,11 @@
     lake exe transport-leanin-client-facade-contract
 -/
 import TransportLeanin
+import TransportLeanin.Pool
 import TransportLeanin.Client
+import TransportLeanin.H2.Carrier
+import TransportLeanin.H2.Pool
+import TransportLeanin.H2.Outbound
 import Http.Client.Config
 import Http.Engine
 import Http.H2
@@ -7673,6 +7682,90 @@ def runCF15Retry : IO Bool := do
           | some detail => [s!"CF15-retry peer failure: {detail}"]
           | none => []))
 
+def cf17PooledCarrier : {cap : Nat} → (config : TransportLeanin.Config) →
+    (executor : LeanIn.Runtime.Executor cap) →
+    (lp : LeanIn.Runtime.Io.CarrierLoop) →
+    (controls : IO TransportLeanin.Controls) →
+    Http.Session.Pool.Carrier TransportLeanin.Connection TransportLeanin.Error :=
+  @TransportLeanin.pooledCarrier
+
+def cf17PooledPool : {cap : Nat} →
+    (poolConfig : Http.Session.Pool.Config TransportLeanin.Error) →
+    (config : TransportLeanin.Config) →
+    (executor : LeanIn.Runtime.Executor cap) →
+    (lp : LeanIn.Runtime.Io.CarrierLoop) →
+    (controls : IO TransportLeanin.Controls) →
+    IO (Http.Session.Pool TransportLeanin.Connection TransportLeanin.Error) :=
+  @TransportLeanin.pooledPool
+
+def cf17SharedPooledPool : {cap : Nat} →
+    (poolConfig : Http.Session.Pool.Config TransportLeanin.Error) →
+    (config : TransportLeanin.Config) →
+    (executor : LeanIn.Runtime.Executor cap) →
+    (lp : LeanIn.Runtime.Io.CarrierLoop) →
+    (controls : IO TransportLeanin.Controls) →
+    IO (Http.Session.Pool TransportLeanin.Connection TransportLeanin.Error) :=
+  @TransportLeanin.sharedPooledPool
+
+def cf17Connection : Type := TransportLeanin.Connection
+def cf17Stream : Type := TransportLeanin.Stream
+def cf17Takeover : Type := TransportLeanin.Takeover
+def cf17Exchange : Type := TransportLeanin.Exchange
+
+def cf17H2CarrierConnection : Type := TransportLeanin.H2.Connection
+
+def cf17H2CarrierConnect : {cap : Nat} → (config : TransportLeanin.Config) →
+    (executor : LeanIn.Runtime.Executor cap) →
+    (lp : LeanIn.Runtime.Io.CarrierLoop) →
+    (controls : IO TransportLeanin.Controls) →
+    (request : Http.Request) →
+    IO (Except TransportLeanin.Error TransportLeanin.H2.Connection) :=
+  @TransportLeanin.H2.connect
+
+def cf17H2PoolH2Carrier : {cap : Nat} → (config : TransportLeanin.Config) →
+    (executor : LeanIn.Runtime.Executor cap) →
+    (lp : LeanIn.Runtime.Io.CarrierLoop) →
+    (controls : IO TransportLeanin.Controls) →
+    Http.Session.Pool.Carrier TransportLeanin.H2.Connection TransportLeanin.Error :=
+  @TransportLeanin.H2.h2Carrier
+
+def cf17H2PoolH2Pool : {cap : Nat} →
+    (poolConfig : Http.Session.Pool.Config TransportLeanin.Error) →
+    (config : TransportLeanin.Config) →
+    (executor : LeanIn.Runtime.Executor cap) →
+    (lp : LeanIn.Runtime.Io.CarrierLoop) →
+    (controls : IO TransportLeanin.Controls) →
+    IO (Http.Session.Pool TransportLeanin.H2.Connection TransportLeanin.Error) :=
+  @TransportLeanin.H2.h2Pool
+
+def cf17H2OutboundSession : Type := TransportLeanin.H2.Outbound.Session
+
+def cf17H2OutboundConnect : {cap : Nat} → (config : TransportLeanin.Config) →
+    (executor : LeanIn.Runtime.Executor cap) →
+    (lp : LeanIn.Runtime.Io.CarrierLoop) →
+    (controls : IO TransportLeanin.Controls) →
+    (addr : Std.Net.SocketAddress) →
+    IO (Except TransportLeanin.Error TransportLeanin.H2.Outbound.Session) :=
+  @TransportLeanin.H2.Outbound.connect
+
+/-! ## Row CF17-preserve - compile-time preservation control -/
+
+def runCF17 : IO Bool := do
+  let _ : Type := cf17Connection
+  let _ : Type := cf17Stream
+  let _ : Type := cf17Takeover
+  let _ : Type := cf17Exchange
+  let _ : Type := cf17H2CarrierConnection
+  let _ : Type := cf17H2OutboundSession
+  let _ := @cf17PooledCarrier
+  let _ := @cf17PooledPool
+  let _ := @cf17SharedPooledPool
+  let _ := @cf17H2CarrierConnect
+  let _ := @cf17H2PoolH2Carrier
+  let _ := @cf17H2PoolH2Pool
+  let _ := @cf17H2OutboundConnect
+  finishRow "CF17-preserve" []
+
 /-! ## Entry point -/
 
 def run : IO UInt32 := do
@@ -7699,6 +7792,7 @@ def run : IO UInt32 := do
   ok := (← runCF15Signer) && ok
   ok := (← runCF15Retry) && ok
   ok := (← runCF16) && ok
+  ok := (← runCF17) && ok
   pure (if ok then 0 else 1)
 
 end ClientFacadeContract
