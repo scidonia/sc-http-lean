@@ -6,7 +6,7 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
 
 - **H2 performance is the headline:** buffered inline response fast path (#200, highest measured leverage from the spike: one drain + coalesced HEADERS/DATA write gave +60-75% m8 and -27% Ir in scratch measurements), then inline connection/per-request overhead and multi-carrier scaling (#202) after the response path and upstream LeanIn #261 slice A adoption (#201).
 - **LeanIn #261 slice A is an externally blocked item:** upstream dispatched it on a patch branch from v0.26.0 for a small v0.26.1 patch (and 0.27). U261 waits for that tag/release before pinning/adopting; no private patch. The item uses the `blocked` label until the tag ping. U261 is conductor-granted `THIRD_PARTY.md`, `bench/scripts/H1-VERIFICATION.md`, and `bench/contracts/h1-verification-shape.sh` for current-pin v0.26.1 statements and minimal shape assertions, plus `packages/websocket-leanin/README.md`, `TransportLeanin/Exchange.lean`, `TransportLeanin/Pool.lean`, and `WebSocketLeanin/Socket.lean` for doc/comment-only v0.26.1 current-pin labels; historical rows/references preserved.
-- **Client performance package:** #196 focused harness/Node-hyper anchors/pre-optimization baseline; #197 investigation; #198 fast paths; #199 multi-worker scaling/anchors. C2/C3/C4 depend on the earlier baseline/investigation; C3/C4 can proceed in parallel and reconcile shared bench/docs surfaces advisory at acceptance.
+- **Client performance package:** #196 focused harness/Node-hyper anchors/pre-optimization baseline; #197 investigation; #198 fast paths; #199 multi-worker scaling/anchors. C2/C3/C4 depend on the earlier baseline/investigation; C3/C4 can proceed in parallel and reconcile shared bench/docs surfaces advisory at acceptance. C2 is conductor-granted `README.md` for the minimal additive client-investigation harness/contract/docs entry beside the focused client harness; historical rows and original text preserved.
 - **Remaining H1 shapes:** #192 carrier-group pinned buffered (shape 1), #193 single-acceptor queued buffered, #194 single-acceptor pinned streaming, chained so shared `Server.lean`/bench/docs edits serialize.
 - **Rename (#195)** runs after the route-shape and H2 fast-path items so it incorporates the final route/benchmark names; legacy `shared` identifiers remain readable until then and are defined through the topology/placement/handler-contract/protocol/count axes.
 - **sc-tls v0.8.0 bump (#205, D1)** is an additive, independent dependency bump: v0.8.0's `Tls.Handshake` is a new record-free TLS 1.3 handshake surface for future QUIC/h3, `Tls.Session` behavior is unchanged, and our dev shell OpenSSL (3.5.8) satisfies its 3.5.0 minimum. D1 pins v0.8.0 across all surfaces, updates pin docs/AGENTS, and runs the TLS/transport/websocket/interop contracts; it does not adopt or use `Tls.Handshake` yet. D1 also owns `packages/http-server-leanin/README.md` for the minimal current-pin sentence update (granted at review, shared advisory with H2R; reconcile at replay/acceptance).
@@ -144,6 +144,36 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
             "packages/transport-leanin/TransportLeanin/Exchange.lean",
             "packages/transport-leanin/TransportLeanin/Pool.lean",
             "packages/websocket-leanin/WebSocketLeanin/Socket.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "C2 wiki-stage conductor grant: README.md minimal additive entry beside focused client harness covering run-client-investigation.sh, client-investigation-shape.sh, and the investigation docs section.",
+      "changes": [
+        {
+          "item": "C2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "bench/scripts",
+            "bench/contracts",
+            "packages/transport-leanin/check",
+            "packages/transport-std/check",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "bench/scripts",
+            "bench/contracts",
+            "packages/transport-leanin/check",
+            "packages/transport-std/check",
+            "docs/PERFORMANCE.md",
+            "AGENTS.md",
+            "README.md"
           ],
           "basis": "boundary"
         }
@@ -416,12 +446,13 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
         "C1"
       ],
       "ownedPaths": [
-        "bench/scripts/",
-        "bench/contracts/",
-        "packages/transport-leanin/check/",
-        "packages/transport-std/check/",
+        "bench/scripts",
+        "bench/contracts",
+        "packages/transport-leanin/check",
+        "packages/transport-std/check",
         "docs/PERFORMANCE.md",
-        "AGENTS.md"
+        "AGENTS.md",
+        "README.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
