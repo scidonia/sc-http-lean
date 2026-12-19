@@ -5,7 +5,7 @@ open Lake DSL
 The `http-server-leanin` package. `HttpServerLeanin` is the library and the default target.
 
 The package requires the root `http` package, the `transport-leanin` path dependency, and LeanIn
-directly at the v0.23.0 release tag. The path dependency's workspace and pin are not edited here.
+directly at the v0.26.0 release tag. The path dependency's workspace and pin are not edited here.
 -/
 
 package «http-server-leanin» where
@@ -21,8 +21,8 @@ require http from "../.."
 /-- The existing LeanIn HTTP adapter. -/
 require «transport-leanin» from "../transport-leanin"
 
-/-- LeanIn, pinned to the v0.23.0 release tag. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.23.0"
+/-- LeanIn, pinned to the v0.26.0 release tag. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.26.0"
 
 /-- The library. The root module is `HttpServerLeanin`, and the submodule glob adds every module
 under `HttpServerLeanin/`. `precompileModules := true` builds and loads the module precompilation
@@ -246,5 +246,73 @@ IO-exception capture at the public buffered route with a scripted throwing respo
 It is not a default target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-h1-machine-contract» where
   root := `H1MachineContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 compatibility fast-path contract: loopback exchanges through the public
+`HttpServerLeanin.H1.serveConn` route pin keep-alive, framing, continue, streaming, refusal and
+bodyless fast-path behavior. It is not a default target and links with the same native arguments
+as the route checks. -/
+lean_exe «http-server-leanin-h1-compat-fastpath-contract» where
+  root := `H1CompatFastPathContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 shared-route fast-path check: loopback exchanges through the public
+`HttpServerLeanin.serveShared` route observe the bodyless request reader, exact-length and
+unknown-length response bodies, bodyless and HEAD responses, Content-Length refusal, and the
+connection reuse policy. It is not a default target and links with the same native arguments as
+the route checks. -/
+lean_exe «http-server-leanin-h1-shared-fastpath-contract» where
+  root := `H1SharedFastPathContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 shared-loop check: loopback scenarios through the public
+`HttpServerLeanin.serveShared` route observe multi-request keep-alive reuse across bodyless,
+fixed-length and chunked requests with an explicit close; the head, framing, body and trailer
+refusal paths with a same-run valid control; per-connection failure containment and a throwing
+`onBodyFailure` callback; handler entry on the caller's worker-0 lane; and the informational
+refusal with exactly one complete framed normal response. It is not a default target and links
+with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h1-shared-loop-contract» where
+  root := `H1SharedLoopContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 shared-group check: loopback scenarios through the public
+`HttpServerLeanin.serveSharedGroup` route observe the group's shared listener and port across
+carriers, shared-handler exchange semantics, per-connection failure containment and callback
+propagation, accepted-connection observation, and the one-carrier instance. It is not a default
+target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h1-shared-group-contract» where
+  root := `H1SharedGroupContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 shared-serve route check: a check-owned loopback raw HTTP/2 peer drives the public
+`serveH2Inline` route with `p = 2` carriers and observes owner-lane inline handling, exact
+SETTINGS and response wire binding, failure and read-control wiring, and the caller-owned
+`Runtime.serveShared`/`Conn.servePinned` runtime prerequisite. It is not a default target and
+links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-shared-serve-contract» where
+  root := `H2SharedServeContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The HTTP/2 caller-owned serve route check: a check-owned loopback raw HTTP/2 peer drives the
+public `serveH2Shared` route over a caller-owned `CarrierLoop` and observes the route exchange,
+typed refusals with a same-run valid control, stop-safe drain, and owner-lane inline handling. It
+is not a default target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h2-caller-owned-serve-contract» where
+  root := `H2CallerOwnedServeContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
+/-- The H1 fast-path adoption contract: the public P252 pinned entry, the owner-lane worker
+observations, and the single-owner direct raw fast path on the H1 routes. It is not a default
+target and links with the same native arguments as the route checks. -/
+lean_exe «http-server-leanin-h1-fastpath-adoption-contract» where
+  root := `H1FastPathAdoptionContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]

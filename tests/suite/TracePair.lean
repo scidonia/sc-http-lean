@@ -22,16 +22,17 @@
   and its first divergence.
 
   The fixture-fidelity control is the dispatcher lane-park pair: `dispatcherParkMachine` records
-  the crossings of the migrated machine-await path (`parkMachine`/`parkStep` and the spawned
-  `readChild` in `TransportLeanin/H2/Outbound.lean`), `dispatcherParkReference` is the reference
-  shape for the same crossings, and `dispatcherParkDivergent` omits the read-cell resolution
-  before the lane resumes. These are constructed records — the sequences follow the machine-await
-  path's and the pre-migration race loop's documented crossings — so the oracle is demonstrated
-  here on recorded crossings, not on a trace captured from an executing route. A trace captured
-  from an executing migrated seam pairs under the same oracle in the per-seam contracts that
-  follow this one. The harness case `trace-pair-dispatcher-oracle` shows the oracle pairs the
-  control and rejects the divergent trace at the first unpaired event, deterministically and
-  without a socket or clock.
+  the crossings of the retired migrated machine-await path (the former `parkMachine`/`parkStep`
+  and spawned `readChild` in `TransportLeanin/H2/Outbound.lean`, before the `LaneHandoff.Mpsc`
+  owner-wake path removed the read cell and `Runtime.select` park), `dispatcherParkReference` is
+  the reference shape for the same crossings, and `dispatcherParkDivergent` omits the read-cell
+  resolution before the lane resumes. These are constructed records — the sequences follow that
+  machine-await path's and the pre-migration race loop's documented crossings — so the oracle is
+  demonstrated here on recorded crossings, not on a trace captured from an executing route. A
+  trace captured from an executing migrated seam pairs under the same oracle in the per-seam
+  contracts that follow this one. The harness case `trace-pair-dispatcher-oracle` shows the
+  oracle pairs the control and rejects the divergent trace at the first unpaired event,
+  deterministically and without a socket or clock.
 -/
 import SuiteReport
 
@@ -229,11 +230,13 @@ theorem witness_firstDivergence :
 
 /-! ## Dispatcher lane-park fixture-fidelity control -/
 
-/-- The outbound dispatcher lane-park trace in the migrated machine form. The sequence follows
-`laneLoop`'s park step in `TransportLeanin/H2/Outbound.lean`: enter the park stage, spawn the
-read child when no read is outstanding, await `Runtime.select` over the read cell and the mailbox
-wake cell through `parkMachine`'s `awaitOp`, resolve the read cell through the owner push in
-`readChild`, and leave the park stage with the read outcome. -/
+/-- The outbound dispatcher lane-park trace in the retired migrated machine form. The sequence
+follows the former park step in `TransportLeanin/H2/Outbound.lean`: enter the park stage, spawn
+the read child when no read is outstanding, await `Runtime.select` over the read cell and the
+mailbox wake cell through `parkMachine`'s `awaitOp`, resolve the read cell through the owner push
+in `readChild`, and leave the park stage with the read outcome. The current lane waits for owner
+work through `LaneHandoff.Mpsc` (`Mpsc.awaitOwner`); the event subjects here remain the
+constructed historical labels of that retired fixture. -/
 def dispatcherParkMachine : Trace :=
   { surface := "transport-leanin.h2.outbound.dispatcher.park"
     events := [
@@ -330,8 +333,9 @@ theorem dispatcherDivergent_rejected :
 
 /-- The fixture-fidelity case: the oracle pairs the dispatcher lane-park machine trace with its
 reference shape, and rejects a divergent reference shape at the first unpaired event. Both
-records are constructed, following the documented crossings; a trace captured from an executing
-migrated seam pairs under the same oracle in the per-seam contracts. -/
+records are constructed, following the documented crossings of the retired machine-await park
+step; a trace captured from an executing migrated seam pairs under the same oracle in the
+per-seam contracts. -/
 def run : IO Bool :=
   runCase "trace-pair-dispatcher-oracle" fun failures => do
     let events ← failures.eq

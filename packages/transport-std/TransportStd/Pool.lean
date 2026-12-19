@@ -49,14 +49,27 @@ private def connectionErrorToError : ConnectionError → Error
   | .busy => .connectFailed "the connection was already carrying an exchange"
   | .notReusable detail => .connectFailed detail
 
+/-- Close a failed exchange and return its typed failure. `Exchange.close` releases the carrier's
+claim before closing the carrier, so a clean close preserves `error` (including a bounded
+`bodyTooLarge` refusal) and a non-clean close reports the typed cleanup error instead. -/
+private def finishExchangeFailure (exchange : Exchange) (error : Error) :
+    IO (Except Error Response) := do
+  match ← Exchange.close exchange with
+  | .ok none => pure (.error error)
+  | .ok (some note) => pure (.error note)
+  | .error connectionError =>
+      pure (.error (connectionErrorToError connectionError))
+
 /-- Carry one exchange over an open carrier and drain it to completion, assembling the body
 through a `BodyAccumulator`. The request uses the keep-alive rendering, so the adapter leaves a
 reusable carrier open; a response that ends the carrier is closed by the adapter at completion
 and reported by `Connection.reusable?` as the pool's veto.
 
 A bounded accumulator refuses an over-limit piece before retaining it, and the drain then stops
-with the adapter's typed `WireError.bodyTooLarge limit` instead of joining the body; the pool
-closes the unfinished carrier. The legacy unbounded route uses `BodyAccumulator.unbounded` and is
+with the adapter's typed `WireError.bodyTooLarge limit` instead of joining the body. On any
+failure the active exchange is closed before returning, releasing its carrier claim and closing
+the carrier; a clean close preserves the original typed failure and a non-clean close surfaces
+the typed cleanup error. The legacy unbounded route uses `BodyAccumulator.unbounded` and is
 unchanged in behaviour. -/
 private def exchangeOnWithin (limit? : Option Nat) (connection : Connection)
     (request : Request) : IO (Except Error Response) := do
@@ -85,18 +98,21 @@ private def exchangeOnWithin (limit? : Option Nat) (connection : Connection)
             | .ok next => body := next
         | .ok (some (.trailers _)) => pure ()
         | .ok (some .complete) => done := true
-      match failed with
-      | some error => pure (.error error)
-      | none =>
-          match head with
-          | some value =>
-              pure (.ok {
-                version := value.version
-                status := value.status
-                headers := value.headers
-                body := body.body })
-          | none =>
-              pure (.error (.receiveFailed "the exchange completed without a response head"))
+      let result : Except Error Response :=
+        match failed with
+        | some error => .error error
+        | none =>
+            match head with
+            | some value =>
+                .ok {
+                  version := value.version
+                  status := value.status
+                  headers := value.headers
+                  body := body.body }
+            | none => .error (.receiveFailed "the exchange completed without a response head")
+      match result with
+      | .ok response => pure (.ok response)
+      | .error error => finishExchangeFailure exchange error
 
 /-- The legacy whole-response route: assemble without a body bound. -/
 private def exchangeOn (connection : Connection) (request : Request) :
@@ -201,10 +217,10 @@ private def exchangeStreamOn (connection : Connection) (request : Request) :
               close := abandonExchange exchange })
 
 /-- The adapter operations the generic pool drives. A close failure is a carrier-teardown
-diagnostic, not an exchange outcome: a pooled exchange has already returned its response or
+diagnostic rather than a response: a pooled exchange has already returned its response or
 failure before the pool closes the carrier, so `close` reports the typed failure or the close
 note as `some error` and a clean close as `none`, and the pool's sink decides what to do with
-it. -/
+it (a caller may surface that failure instead of the earlier outcome). -/
 def pooledCarrier (config : Config) : Http.Session.Pool.Carrier Connection Error where
   acquire := fun request => connect config request
   exchange := exchangeOn

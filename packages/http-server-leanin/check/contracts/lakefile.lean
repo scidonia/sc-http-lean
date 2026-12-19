@@ -27,8 +27,8 @@ require «http» from "../../../.."
 /-- The LeanIn HTTP adapter, carried into the closure for the package's route checks. -/
 require «transport-leanin» from "../../../transport-leanin"
 
-/-- LeanIn, pinned to the same v0.23.0 release tag as the outer package. -/
-require leanin from git "https://github.com/scidonia/leanin"@"v0.23.0"
+/-- LeanIn, pinned to the same v0.26.0 release tag as the outer package. -/
+require leanin from git "https://github.com/scidonia/leanin"@"v0.26.0"
 
 /-- The C1 mailbox contract: a package consumer offers gated, queued, withheld and repeated jobs
 to the bounded mailbox and observes the named construction refusals. It is not a default target

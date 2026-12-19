@@ -56,6 +56,8 @@
       trap "rm -rf \"$artifacts\"" EXIT &&
       cc -O2 -std=c11 -Wall -Wextra -pthread -o "$artifacts/peer" check/contracts/OutboundPinnedRecvPeer.c &&
       timeout --kill-after=1s 60s lake env lean \
+        --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_common.so \
+        --load-dynlib=.lake/packages/leanin/.lake/build/lib/liblane_handoff_mpsc.so \
         --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
         --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
         --load-dynlib=.lake/packages/leanin/.lake/build/lib/libpinned_cell.so \

@@ -1,0 +1,263 @@
+/-
+  Worker-bound standalone client over the LeanIn adapter.
+
+  A `Standalone` value is bound to the owner worker that constructed it. Its operations are
+  `LeanIn.Task.Async` operations that observe `Async.currentOwnerLane?` before touching the
+  backend or a live stream handle, refusing an absent lane (`unboundContext`), a lane of
+  another executor (`wrongExecutor`) and another worker of the same executor (`wrongWorker`).
+  Live stream handles are owner-bound in the same way; their operations refuse with the policy
+  refusal vocabulary before touching the adapter.
+
+  Construction plans the destination protocol through `Negotiation.plan` before any socket:
+  cleartext `.negotiate` and `.http2` select one h2c prior-knowledge connection actor, `.http1`
+  and `https` negotiate select the bounded HTTP/1.1 pool, and explicit `.http2` on `https`,
+  `.http3` and unsupported schemes return typed `protocolRefused`. The selection belongs to
+  this standalone instance only, never to a global cache, and two standalones of one origin
+  keep independent connections. `Standalone` never touches an `OriginPool`.
+
+  `run` and `openStream` apply the destination's profile, signer, retry and redirect policy
+  through the shared Async policy engine. `run` returns a bounded response; `openStream`
+  serves await-only HTTP/1.1 streams and await-only, duplex and subscription HTTP/2 streams.
+-/
+import Http.Client.Config
+import Http.Client.Profile
+import Http.Client.Signer
+import Http.Session
+import Http.Session.Transport
+import Http.Value
+import Http.Wire.Types
+import LeanIn.Runtime.Basic
+import LeanIn.Runtime.Net
+import LeanIn.Sched.Executor
+import LeanIn.Task.Basic
+import LeanIn.Task.Error
+import Std.Sync.Mutex
+import TransportLeanin.Config
+import TransportLeanin.Error
+import TransportLeanin.Exchange
+import TransportLeanin.Negotiation
+import TransportLeanin.Client.Error
+import TransportLeanin.Client.Connection
+import TransportLeanin.Client.Config
+import TransportLeanin.Client.Runtime
+import TransportLeanin.Client.Backend
+import TransportLeanin.Client.Policy
+import TransportLeanin.Client.Stream
+
+namespace TransportLeanin.Client
+
+open Http
+
+namespace Standalone
+
+/-- Configuration of one worker-bound standalone client. -/
+structure Config where
+  /-- Canonical destination: origin, protocol preference, TLS security and body bound. -/
+  destination : Http.Client.DestinationConfig
+  /-- Wire head and trailer limits. -/
+  limits : Http.Wire.Limits := {}
+  /-- The most plaintext bytes one TLS read asks for. -/
+  recvChunkSize : UInt64 := 65536
+  /-- The total connect budget. -/
+  connectTimeout : Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat 10000
+  /-- The host resolver for the pinned carrier. -/
+  resolver : LeanIn.Net.Resolver := LeanIn.Net.Resolver.default
+  /-- The most HTTP/1.1 connections this standalone lazily grows to on its owner lane. -/
+  maxConnections : Nat := 1
+  /-- The bounded pending queue length. -/
+  pendingLimit : Nat := 64
+  /-- The finite drain deadline in milliseconds. -/
+  drainDeadlineMs : Nat := 5000
+  /-- Optional defaults/profile view applied per attempt and hop. -/
+  profile : Option Http.Client.Profile := none
+  /-- Optional request signer. -/
+  signer : Option Http.Client.RequestSigner := none
+  /-- Injected timestamp source for the signer context. -/
+  now : IO Nat := pure 0
+
+end Standalone
+
+private def standaloneEndpoint (config : TransportLeanin.Client.Standalone.Config) :
+    Internal.EndpointConfig :=
+  { origin := config.destination.origin
+    connection := {
+      protocol := config.destination.protocol
+      tls := config.destination.tls
+      limits := config.limits
+      recvChunkSize := config.recvChunkSize
+      connectTimeout := config.connectTimeout
+      resolver := config.resolver }
+    maxConnections := config.maxConnections
+    pendingLimit := config.pendingLimit
+    drainDeadlineMs := config.drainDeadlineMs
+    maxBodyBytes := config.destination.maxBodyBytes }
+
+private def standalonePolicy (config : TransportLeanin.Client.Standalone.Config) :
+    Internal.PolicySettings :=
+  { profile := config.profile
+    signer := config.signer
+    now := config.now
+    retry := config.destination.retry
+    redirectLimits := config.destination.redirectLimits
+    maxBodyBytes := config.destination.maxBodyBytes }
+
+private def checkRequestDestination (config : TransportLeanin.Client.Standalone.Config)
+    (request : Request) : Except Error Http.Client.Origin :=
+  match Http.Client.Origin.ofUrl? request.url with
+  | none => .error (.unresolvedDestination request.url)
+  | some actual =>
+      if actual == config.destination.origin then
+        .ok actual
+      else
+        .error (.wrongDestination config.destination.origin actual)
+
+private structure StandaloneImpl where
+  binding : Internal.OwnerBinding
+  config : TransportLeanin.Client.Standalone.Config
+  endpoint : Internal.EndpointConfig
+  backend : Internal.Backend
+  controls : IO TransportLeanin.Controls
+  closed : Std.Mutex Bool
+
+private structure StandaloneSpec where
+  ty : Type
+  ofImpl : StandaloneImpl → ty
+  toImpl : ty → StandaloneImpl
+
+private def standaloneSpecImpl : StandaloneSpec where
+  ty := StandaloneImpl
+  ofImpl := id
+  toImpl := id
+
+private opaque standaloneSpec : StandaloneSpec := standaloneSpecImpl
+
+/-- A worker-bound standalone client. The type is opaque: no public constructor, field or
+eliminator reaches its configuration, backend or retained pinned entry. -/
+def Standalone : Type := standaloneSpec.ty
+
+private def mkStandalone (impl : StandaloneImpl) : Standalone := standaloneSpec.ofImpl impl
+
+private def standaloneImpl (s : Standalone) : StandaloneImpl := standaloneSpec.toImpl s
+
+private def implIsClosed (impl : StandaloneImpl) : IO Bool :=
+  impl.closed.atomically do
+    pure (← get)
+
+private def markClosed (impl : StandaloneImpl) : IO Unit :=
+  impl.closed.atomically do
+    set (true : Bool)
+
+private def standaloneClosed? (impl : StandaloneImpl) : IO Bool := do
+  if ← implIsClosed impl then
+    pure true
+  else
+    match impl.binding.executor with
+    | ⟨_, e⟩ => LeanIn.Sched.Executor.isStopping e
+
+namespace Standalone
+
+/-- Construct a standalone client bound to the current owner lane of executor `e`. The protocol
+is planned first with the adapter's capabilities; unsupported preferences and schemes return
+`protocolRefused` before any socket. The owner-lane actor is started with `Runtime.Pinned.start`
+and retained as a `PinnedEntry`. -/
+def new {cap : Nat} (e : LeanIn.Runtime.Executor cap) (config : Config)
+    (controls : IO TransportLeanin.Controls) :
+    LeanIn.Task.Async (Except Error Standalone) := do
+  match ← Internal.bindOwner e with
+  | .error err => pure (.error err)
+  | .ok binding =>
+      let endpoint := standaloneEndpoint config
+      match ← Internal.Backend.create e binding endpoint controls with
+      | .error err => pure (.error err)
+      | .ok backend =>
+          let closed ← LeanIn.Task.Async.ofIO (Std.Mutex.new (false : Bool))
+          pure (.ok (mkStandalone {
+            binding := binding
+            config := config
+            endpoint := endpoint
+            backend := backend
+            controls := controls
+            closed := closed }))
+
+/-- Carry one request over the standalone's backend. The caller's task must run on the
+owner lane; a foreign or absent lane returns typed refusals before any backend or socket work.
+Profile defaults/overrides, signer, retry and redirect policy and the destination's body bound
+are applied by the shared policy engine. -/
+def run (s : Standalone) (request : Request) :
+    LeanIn.Task.Async (Except (Http.Session.Failure Error) Response) := do
+  let impl := standaloneImpl s
+  match ← Internal.checkOwner impl.binding with
+  | .error err => pure (.error (.transport err))
+  | .ok _ =>
+      let closed ← LeanIn.Task.Async.ofIO (standaloneClosed? impl)
+      if closed then
+        pure (.error (.transport .closed))
+      else
+        match checkRequestDestination impl.config request with
+        | .error err => pure (.error (.transport err))
+        | .ok _ =>
+            let settings := standalonePolicy impl.config
+            let send : Request → Nat → LeanIn.Task.Async (Except Error Response) :=
+              fun req limit =>
+                match checkRequestDestination impl.config req with
+                | .error err => pure (.error err)
+                | .ok _ =>
+                    Internal.Backend.runBuffered impl.binding impl.backend impl.controls
+                      req limit
+            Internal.runBuffered settings send request
+
+/-- Open a response stream on the standalone's backend. The returned handle is bound to the
+opening owner lane; HTTP/1.1 serves await-only streams and refuses other kinds typed before any
+pool work; HTTP/2 serves await-only, duplex and subscription streams. Profile defaults and
+signing apply at open and the body bound comes from `options` or the destination default. -/
+def openStream (s : Standalone) (request : Request)
+    (kind : Http.Session.StreamKind := .awaitOnly)
+    (options : Http.Session.StreamOptions := {}) :
+    LeanIn.Task.Async (Except (Http.Session.StreamPolicyFailure Error) StreamHandle) := do
+  let impl := standaloneImpl s
+  match ← Internal.checkStreamOwner impl.binding with
+  | .error failure => pure (.error failure)
+  | .ok () =>
+      let closed ← LeanIn.Task.Async.ofIO (standaloneClosed? impl)
+      if closed then
+        pure (.error (.stream (.transport .closed)))
+      else
+        match checkRequestDestination impl.config request with
+        | .error err => pure (.error (.stream (.transport err)))
+        | .ok _ =>
+            let settings := standalonePolicy impl.config
+            let openRaw : Request → Http.Session.StreamKind → Nat →
+                LeanIn.Task.Async
+                  (Except (Http.Session.StreamPolicyFailure Error)
+                    Internal.RawHandleBackend) :=
+              fun req kind limit =>
+                match checkRequestDestination impl.config req with
+                | .error err => pure (.error (.stream (.transport err)))
+                | .ok _ =>
+                    Internal.Backend.openStreamRaw impl.binding impl.backend impl.controls
+                      req kind limit
+            Internal.openPolicyStream impl.binding settings openRaw request kind options
+              impl.config.destination.maxBodyBytes
+
+/-- Close the standalone: owner-lane only, refuses queued work with `closing`, drains active
+work up to the configured deadline, closes the connection(s) and cancels its pinned actor.
+Idempotent. -/
+def close (s : Standalone) :
+    LeanIn.Task.Async (Except Error (Option Error)) := do
+  let impl := standaloneImpl s
+  match ← Internal.checkOwner impl.binding with
+  | .error err => pure (.error err)
+  | .ok _ =>
+      let already ← LeanIn.Task.Async.ofIO (implIsClosed impl)
+      if already then
+        pure (.ok none)
+      else
+        match ← Internal.Backend.close impl.binding impl.backend with
+        | .error err => pure (.error err)
+        | .ok closeError? => do
+            LeanIn.Task.Async.ofIO (markClosed impl)
+            pure (.ok closeError?)
+
+end Standalone
+
+end TransportLeanin.Client

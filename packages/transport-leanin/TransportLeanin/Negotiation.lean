@@ -1,0 +1,121 @@
+/-
+  Protocol negotiation for the `TransportLeanin` adapter.
+
+  This seam turns a `Config.protocol` preference and a request destination into a pure
+  `Http.Protocol.Plan` and applies that plan to the existing routes. This adapter carries
+  HTTP/1.1 over `http` and `https` and cleartext h2c prior knowledge through the existing
+  `TransportLeanin.H2` routes; it does not carry HTTP/2 over TLS, so `.http2` on `https` and
+  `.http3` are refused typed before any carrier work. `openStream` and `openExchange` wrap the
+  existing HTTP/1.1 routes under `planHttp1`: `.negotiate` falls back to HTTP/1.1 there and
+  cleartext still offers no ALPN extension. The overall `plan` selects h2c prior knowledge for
+  cleartext `.negotiate` so callers dispatch to the existing h2c route with `configure`, and
+  `planH2c` decides the h2c-only view before any socket. Existing routes are unchanged and read
+  only their existing fields and `tlsAlpn`.
+-/
+import Http.Protocol
+import TransportLeanin.Config
+import TransportLeanin.Error
+import TransportLeanin.Exchange
+
+namespace TransportLeanin
+
+namespace Negotiation
+
+open Http
+
+/-- What this adapter carries: HTTP/1.1 over `http` and `https`, and cleartext h2c prior
+knowledge. HTTP/2 over TLS is not carried by its existing routes. -/
+def capabilities : Http.Protocol.Capabilities := {
+  http1 := true
+  h2OverTls := false
+  h2cUpgrade := false
+  h2cPriorKnowledge := true
+}
+
+/-- The HTTP/1.1 route's capabilities: only `http1` is carried, so `.negotiate` falls back to
+HTTP/1.1 and explicit `.http2` is refused typed before any carrier work. -/
+def http1Capabilities : Http.Protocol.Capabilities := {
+  http1 := true
+  h2OverTls := false
+  h2cUpgrade := false
+  h2cPriorKnowledge := false
+}
+
+/-- The cleartext h2c prior-knowledge route's capabilities: only `h2cPriorKnowledge` is carried,
+so cleartext `.negotiate` and `.http2` select prior knowledge while `.http1`, `https` (including
+explicit `.http2`), and `.http3` are refused typed before any socket work. -/
+def h2cCapabilities : Http.Protocol.Capabilities := {
+  http1 := false
+  h2OverTls := false
+  h2cUpgrade := false
+  h2cPriorKnowledge := true
+}
+
+/-- Plan the protocol for a request destination under an explicit set of route capabilities. -/
+def planWith (caps : Http.Protocol.Capabilities) (config : Config) (request : Request) :
+    Except Http.Protocol.Refusal Http.Protocol.Plan :=
+  match Http.Protocol.securityOfUrl request.url with
+  | .error refusal => .error refusal
+  | .ok security => Http.Protocol.decide config.protocol security caps
+
+/-- Plan under the adapter's overall capabilities. `.negotiate` on cleartext selects h2c prior
+knowledge so callers dispatch to the existing h2c route. -/
+def plan (config : Config) (request : Request) :
+    Except Http.Protocol.Refusal Http.Protocol.Plan :=
+  planWith capabilities config request
+
+/-- Plan for the HTTP/1.1 route: `.negotiate` falls back to HTTP/1.1 and explicit `.http2` is
+refused typed before any carrier work. -/
+def planHttp1 (config : Config) (request : Request) :
+    Except Http.Protocol.Refusal Http.Protocol.Plan :=
+  planWith http1Capabilities config request
+
+/-- Plan for the cleartext h2c prior-knowledge route: `.negotiate` and `.http2` on `http`
+select h2c; `.http1`, `https`, and `.http3` are refused typed before any socket work. -/
+def planH2c (config : Config) (request : Request) :
+    Except Http.Protocol.Refusal Http.Protocol.Plan :=
+  planWith h2cCapabilities config request
+
+/-- Apply a plan's ALPN offer to a configuration, leaving every other field unchanged. -/
+def configure (config : Config) (plan : Http.Protocol.Plan) : Config :=
+  { config with tlsAlpn := plan.alpn }
+
+/-- Plan and configuration in one value, or the typed refusal before any carrier work. -/
+def prepare (config : Config) (request : Request) :
+    Except Http.Protocol.Refusal (Http.Protocol.Plan × Config) :=
+  match plan config request with
+  | .error refusal => .error refusal
+  | .ok decision => .ok (decision, configure config decision)
+
+/-- Open a response stream under the configured protocol preference.
+
+  The HTTP/1.1 plan is decided first: an unsupported preference or scheme returns `.error
+  refusal` inside the result before any carrier or socket work, so `.http3`, explicit `.http2`,
+  and unsupported schemes are refused typed before writing. A supported plan calls the existing
+  `TransportLeanin.openStream` with the plan's ALPN offer; transport failures stay on the
+  `TransportLeanin.Error` channel. -/
+def openStream (config : Config) (request : Request) (controls : Controls) :
+    EA (Except Http.Protocol.Refusal Stream) :=
+  match planHttp1 config request with
+  | .error refusal => pure (.error refusal)
+  | .ok decision => do
+      let stream ← TransportLeanin.openStream (configure config decision) request controls
+      pure (.ok stream)
+
+/-- Open an early exchange handle under the configured protocol preference.
+
+  The HTTP/1.1 plan is decided first and an unsupported preference or scheme returns `.error
+  refusal` before any carrier or socket work. A supported plan calls the existing
+  `TransportLeanin.openExchange` with the plan's ALPN offer; transport failures stay on the
+  `TransportLeanin.Error` channel. -/
+def openExchange (config : Config) (request : Request) (controls : Controls) :
+    EA (Except Http.Protocol.Refusal Exchange) :=
+  match planHttp1 config request with
+  | .error refusal => pure (.error refusal)
+  | .ok decision => do
+      let exchange ← TransportLeanin.openExchange (configure config decision) request controls
+      pure (.ok exchange)
+
+end Negotiation
+
+end TransportLeanin

@@ -1,0 +1,79 @@
+/-
+  Connection-level configuration and compatibility key for the LeanIn client facade.
+
+  `PoolKey` is the compatibility key an `OriginPool` entry is shared by: the canonical origin
+  plus the connection security, protocol and transport configuration. Path, query and request
+  headers never participate, and the function-valued `resolver` is deliberately excluded (two
+  configurations differing only in resolver share an entry and use the resolver of the entry's
+  opening owner).
+-/
+import Http.Client.Config
+import Http.Wire.Types
+import Http.Protocol
+import LeanIn.Net.Resolver
+import TransportLeanin.Config
+
+namespace TransportLeanin.Client
+
+open Http
+
+/-- Connection-level configuration for one destination: protocol preference, TLS security, wire
+limits, TLS plaintext read geometry, connect budget and resolver. No `Repr`/`BEq`: `resolver` is
+function-valued. -/
+structure ConnectionConfig where
+  /-- Strategy-level protocol preference. -/
+  protocol : Http.Protocol.Preference := .negotiate
+  /-- Connection-level TLS/mTLS/verification settings. -/
+  tls : Http.Client.TlsConfig := {}
+  /-- Wire head and trailer limits. -/
+  limits : Http.Wire.Limits := {}
+  /-- The most plaintext bytes one TLS read asks for. -/
+  recvChunkSize : UInt64 := 65536
+  /-- The total connect budget. -/
+  connectTimeout : Std.Time.Millisecond.Offset := Std.Time.Millisecond.Offset.ofNat 10000
+  /-- The host resolver. Function-valued, so excluded from `PoolKey`. -/
+  resolver : LeanIn.Net.Resolver := LeanIn.Net.Resolver.default
+
+/-- The compatibility key of one pooled destination entry: canonical origin plus the connection
+security, protocol and transport configuration. The resolver is function-valued and excluded. -/
+structure PoolKey where
+  /-- Canonical destination origin. -/
+  origin : Http.Client.Origin
+  /-- Protocol preference. -/
+  protocol : Http.Protocol.Preference
+  /-- TLS/mTLS/verification settings. -/
+  tls : Http.Client.TlsConfig
+  /-- Wire limits. -/
+  limits : Http.Wire.Limits
+  /-- TLS read chunk size. -/
+  recvChunkSize : UInt64
+  /-- Connect budget in whole milliseconds. -/
+  connectTimeoutMs : Nat
+deriving Repr, BEq, DecidableEq
+
+/-- The connection configuration's compatibility key for `origin`. Two configurations that differ
+only in their resolver produce the same key. -/
+def ConnectionConfig.poolKey (config : ConnectionConfig) (origin : Http.Client.Origin) : PoolKey :=
+  let millis := config.connectTimeout.toInt
+  { origin := origin
+    protocol := config.protocol
+    tls := config.tls
+    limits := config.limits
+    recvChunkSize := config.recvChunkSize
+    connectTimeoutMs := if millis ≤ 0 then 0 else millis.toNat }
+
+namespace Internal
+
+/-- The resolved per-worker endpoint configuration shared by `Standalone`, `Client` and
+`OriginPool` entries: the canonical origin, connection-level settings and per-worker pool knobs. -/
+structure EndpointConfig where
+  origin : Http.Client.Origin
+  connection : ConnectionConfig := {}
+  maxConnections : Nat := 1
+  pendingLimit : Nat := 64
+  drainDeadlineMs : Nat := 5000
+  maxBodyBytes : Nat := Http.Wire.defaultMaxBodyBytes
+
+end Internal
+
+end TransportLeanin.Client

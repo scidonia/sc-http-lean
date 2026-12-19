@@ -436,39 +436,27 @@ def respond (writer : ResponseWriter) (head : ResponseHead) (body : ByteArray) :
 
 /-! ## `VM` and connection bridges -/
 
-private def vmGet {σ : Type} (ref : IO.Ref σ) : VM σ := monadLift (BaseIO.toIO ref.get)
+/-- Read a reference from within a `VM` leaf's `IO` action. -/
+private def ioRefGet {σ : Type} (ref : IO.Ref σ) : IO σ := BaseIO.toIO ref.get
 
-private def vmSet {σ : Type} (ref : IO.Ref σ) (value : σ) : VM Unit :=
-  monadLift (BaseIO.toIO (ref.set value))
+/-- Write a reference from within a `VM` leaf's `IO` action. -/
+private def ioRefSet {σ : Type} (ref : IO.Ref σ) (value : σ) : IO Unit :=
+  BaseIO.toIO (ref.set value)
 
-/-- Send one buffer as a `VM` step; a transport failure aborts. -/
-private def sendVm (conn : LeanIn.Runtime.Conn) (bytes : ByteArray) : VM Unit :=
-  VM.abortOnFailure fun kok fail =>
-    LeanIn.Runtime.Io.sendRaw conn bytes fun
-      | .ok _ => kok ()
-      | .error error => fail error
-
-/-- Send several buffers as one `VM` step; a transport failure aborts. -/
-private def sendAllVm (conn : LeanIn.Runtime.Conn) (chunks : Array ByteArray) : VM Unit :=
-  VM.abortOnFailure fun kok fail =>
-    LeanIn.Runtime.Io.sendAllRaw conn chunks fun
-      | .ok _ => kok ()
-      | .error error => fail error
-
-/-- One raw read for a `VM` body reader, aborting on a stall, a close, or a transport failure. -/
-private def readChunkVm (conn : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
-    (stall : Std.Time.Millisecond.Offset) (phase : String) : VM ByteArray :=
-  VM.abortOnFailure fun kok fail =>
-    let resume : Option (Except IO.Error (Option ByteArray)) → IO Unit := fun result =>
-      match result with
-      | none => fail (.userError s!"Http: the peer stalled {phase}")
-      | some (.ok none) => fail (.userError s!"Http: the peer closed {phase}")
-      | some (.ok (some bytes)) => kok bytes
-      | some (.error error) => fail error
-    if clock.swept then
-      LeanIn.Runtime.Io.recvStallRaw conn stall 65536 resume
-    else
-      LeanIn.Runtime.Io.recvTimeoutRaw conn clock.schedule stall 65536 resume
+/-- One raw body read inside a `VM` leaf, aborting on a stall, a close, or a transport failure. -/
+private def readBodyChunkIo (conn : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
+    (stall : Std.Time.Millisecond.Offset) (phase : String)
+    (onBytes : ByteArray → IO Unit) (onFail : IO.Error → IO Unit) : IO Unit :=
+  let resume : Option (Except IO.Error (Option ByteArray)) → IO Unit := fun result =>
+    match result with
+    | none => onFail (.userError s!"Http: the peer stalled {phase}")
+    | some (.ok none) => onFail (.userError s!"Http: the peer closed {phase}")
+    | some (.ok (some bytes)) => onBytes bytes
+    | some (.error error) => onFail error
+  if clock.swept then
+    LeanIn.Runtime.Io.recvStallRaw conn stall 65536 resume
+  else
+    LeanIn.Runtime.Io.recvTimeoutRaw conn clock.schedule stall 65536 resume
 
 /-! ## The request body reader
 
@@ -499,132 +487,6 @@ structure BodyState where
   tooLarge : Bool := false
 deriving Inhabited
 
-/-- `recv` over a body state, in any effect: decode from the buffer and read the socket only when
-it runs out. `readChunk` performs one raw read and aborts on stall or close; `fail` raises a
-body-limit or framing error in the same effect. -/
-private partial def recvSomeWith {m : Type → Type} [Monad m]
-    (getState : m BodyState) (setState : BodyState → m Unit)
-    (readChunk : String → m ByteArray) (fail : {β : Type} → IO.Error → m β)
-    (n : Nat) : m (Option ByteArray) := do
-  let s ← getState
-  if s.tooLarge then fail bodyTooLarge
-  if s.done then
-    setState { s with leftover := s.buf.extract s.pos s.buf.size }
-    return none
-  if s.pos >= s.buf.size then
-    let bs ← readChunk "while sending a request body"
-    let s ← getState
-    setState { s with buf := s.buf ++ bs }
-    recvSomeWith getState setState readChunk fail n
-  else if let some rem := s.remaining then
-    let avail := s.buf.size - s.pos
-    let k := min (min n rem) avail
-    let data := s.buf.extract s.pos (s.pos + k)
-    let rem' := rem - k
-    let done := rem' == 0
-    let leftover := if done then s.buf.extract (s.pos + k) s.buf.size else .empty
-    if s.seen + k > s.limit then fail bodyTooLarge
-    setState { s with pos := s.pos + k, remaining := some rem', done, leftover, seen := s.seen + k }
-    return some data
-  else match s.chunk with
-  | some .sizeLine =>
-    match findLF s.buf s.pos with
-    | none =>
-      let bs ← readChunk "in a chunk-size line"
-      let s ← getState
-      setState { s with buf := s.buf ++ bs }
-      recvSomeWith getState setState readChunk fail n
-    | some nl =>
-      let lineStop := if nl > s.pos && s.buf.get! (nl - 1) == 0x0D then nl - 1 else nl
-      match chunkSize? s.buf s.pos lineStop with
-      | none => fail (.userError "Http: malformed chunk size")
-      | some 0 =>
-        setState { s with pos := nl + 1, chunk := some .trailers }
-        recvSomeWith getState setState readChunk fail n
-      | some sz =>
-        setState { s with pos := nl + 1, chunk := some (.data sz) }
-        recvSomeWith getState setState readChunk fail n
-  | some (.data rem) =>
-    let avail := s.buf.size - s.pos
-    if avail == 0 then
-      let bs ← readChunk "in a chunk"
-      let s ← getState
-      setState { s with buf := s.buf ++ bs }
-      recvSomeWith getState setState readChunk fail n
-    else
-      let k := min (min n rem) avail
-      let data := s.buf.extract s.pos (s.pos + k)
-      let rem' := rem - k
-      if s.seen + k > s.limit then fail bodyTooLarge
-      let st' := if rem' == 0 then { s with pos := s.pos + k, chunk := some .dataCRLF, seen := s.seen + k }
-                 else { s with pos := s.pos + k, chunk := some (.data rem'), seen := s.seen + k }
-      setState st'
-      return some data
-  | some .dataCRLF =>
-    if s.buf.size - s.pos < 2 then
-      let bs ← readChunk "after a chunk"
-      let s ← getState
-      setState { s with buf := s.buf ++ bs }
-      recvSomeWith getState setState readChunk fail n
-    else
-      setState { s with pos := s.pos + 2, chunk := some .sizeLine }
-      recvSomeWith getState setState readChunk fail n
-  | some .trailers =>
-    match findLF s.buf s.pos with
-    | none =>
-      let bs ← readChunk "in trailers"
-      let s ← getState
-      setState { s with buf := s.buf ++ bs }
-      recvSomeWith getState setState readChunk fail n
-    | some nl =>
-      let lineStop := if nl > s.pos && s.buf.get! (nl - 1) == 0x0D then nl - 1 else nl
-      if lineStop == s.pos then
-        setState { s with pos := nl + 1, chunk := some .done, done := true,
-                            leftover := s.buf.extract (nl + 1) s.buf.size }
-        return none
-      else
-        setState { s with pos := nl + 1 }
-        recvSomeWith getState setState readChunk fail n
-  | some .done =>
-    setState { s with done := true, leftover := s.buf.extract s.pos s.buf.size }
-    return none
-  | none => fail (.userError "Http: body framing lost")
-
-/-- The body reader for a head and the bytes already buffered behind it. -/
-private def bodyReaderFor (head : RequestHead) (initial : ByteArray)
-    (conn : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
-    (stall : Std.Time.Millisecond.Offset) (limit : Nat) : VM BodyReader := do
-  let chunked := chunked? head
-  let cl := if chunked then 0 else (contentLength? head.buf head.headers).getD 0
-  let state ← (monadLift (IO.mkRef ({
-      buf := initial
-      remaining := if chunked then none else some cl
-      chunk := if chunked then some .sizeLine else none
-      done := !chunked && cl == 0
-      limit
-      tooLarge := !chunked && cl > limit } : BodyState)) : VM (IO.Ref BodyState))
-  let peer ← (monadLift (LeanIn.Runtime.peerAddr conn) :
-    VM (Option Std.Net.SocketAddress))
-  return {
-    peer
-    recv := fun n => recvSomeWith (vmGet state) (vmSet state)
-      (fun phase => readChunkVm conn clock stall phase)
-      (fun {β : Type} (e : IO.Error) => (throw e : VM β)) n
-    drained := (do
-      let s ← vmGet state
-      return s.done)
-    leftover := (do
-      let s ← vmGet state
-      return s.leftover)
-  }
-
-/-! ## The response writer
-
-  The framing is chosen once at `start` and every operation stays in the handler's effect. The
-  head is encoded by the package-local port of the pinned v0.9.2 encoder, which interpolates the
-  supplied status, reason, and fields verbatim; `encodeHead` records the raw-header
-  compatibility risk this preserves. -/
-
 /-- The writer's running state. -/
 private structure WriterState where
   started : Bool := false
@@ -632,6 +494,182 @@ private structure WriterState where
   chunked : Option Bool := none
   status : Option Nat := none
 deriving Inhabited
+
+/-- The private per-request state cell: the body decoder and the response writer share one
+reference for one request. -/
+private structure RequestState where
+  body : BodyState
+  writer : WriterState
+deriving Inhabited
+
+/-- Read the request's private state in one `VM` leaf. -/
+private def getRequestState (cell : IO.Ref RequestState) : VM RequestState :=
+  monadLift (ioRefGet cell)
+
+/-- Replace the writer half of the request's state without disturbing the body half. -/
+private def setWriterState (cell : IO.Ref RequestState) (writer : WriterState) : IO Unit := do
+  let st ← ioRefGet cell
+  ioRefSet cell { st with writer }
+
+/-- The outcome of one body-read leaf: a delivered piece or the end of the body, a framing or
+body-limit error raised in the handler's effect, or a transport failure for the abort channel. -/
+private inductive BodyRecvResult where
+  | ok (data : Option ByteArray)
+  | raise (error : IO.Error)
+  | abort (error : IO.Error)
+
+/-- Commit the decoder's final state once, preserving the writer half, and report the outcome. -/
+private def finishBodyRecv (cell : IO.Ref RequestState) (body : BodyState)
+    (finish : BodyRecvResult → IO Unit) (result : BodyRecvResult) : IO Unit := do
+  let st ← ioRefGet cell
+  ioRefSet cell { st with body }
+  finish result
+
+/-- Decode one body piece from a local state in a single `IO` leaf callback: advance the state,
+perform a raw read inside the same callback only when the buffer runs out, and commit the state
+once at the read's outcome. -/
+private partial def bodyDecodeIo (cell : IO.Ref RequestState)
+    (conn : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
+    (stall : Std.Time.Millisecond.Offset) (n : Nat)
+    (finish : BodyRecvResult → IO Unit) (s : BodyState) : IO Unit := do
+  if s.tooLarge then
+    finishBodyRecv cell s finish (.raise bodyTooLarge)
+  else if s.done then
+    finishBodyRecv cell { s with leftover := s.buf.extract s.pos s.buf.size } finish (.ok none)
+  else if s.pos >= s.buf.size then
+    readBodyChunkIo conn clock stall "while sending a request body"
+      (fun bytes => bodyDecodeIo cell conn clock stall n finish { s with buf := s.buf ++ bytes })
+      (fun error => finishBodyRecv cell s finish (.abort error))
+  else if let some rem := s.remaining then
+    let avail := s.buf.size - s.pos
+    let k := min (min n rem) avail
+    let data := s.buf.extract s.pos (s.pos + k)
+    let rem' := rem - k
+    let done := rem' == 0
+    let leftover := if done then s.buf.extract (s.pos + k) s.buf.size else .empty
+    if s.seen + k > s.limit then
+      finishBodyRecv cell s finish (.raise bodyTooLarge)
+    else
+      finishBodyRecv cell
+        { s with pos := s.pos + k, remaining := some rem', done, leftover, seen := s.seen + k }
+        finish (.ok (some data))
+  else match s.chunk with
+  | some .sizeLine =>
+    match findLF s.buf s.pos with
+    | none =>
+      readBodyChunkIo conn clock stall "in a chunk-size line"
+        (fun bytes => bodyDecodeIo cell conn clock stall n finish { s with buf := s.buf ++ bytes })
+        (fun error => finishBodyRecv cell s finish (.abort error))
+    | some nl =>
+      let lineStop := if nl > s.pos && s.buf.get! (nl - 1) == 0x0D then nl - 1 else nl
+      match chunkSize? s.buf s.pos lineStop with
+      | none => finishBodyRecv cell s finish (.raise (.userError "Http: malformed chunk size"))
+      | some 0 =>
+        bodyDecodeIo cell conn clock stall n finish
+          { s with pos := nl + 1, chunk := some .trailers }
+      | some sz =>
+        bodyDecodeIo cell conn clock stall n finish
+          { s with pos := nl + 1, chunk := some (.data sz) }
+  | some (.data rem) =>
+    let avail := s.buf.size - s.pos
+    if avail == 0 then
+      readBodyChunkIo conn clock stall "in a chunk"
+        (fun bytes => bodyDecodeIo cell conn clock stall n finish { s with buf := s.buf ++ bytes })
+        (fun error => finishBodyRecv cell s finish (.abort error))
+    else
+      let k := min (min n rem) avail
+      let data := s.buf.extract s.pos (s.pos + k)
+      let rem' := rem - k
+      if s.seen + k > s.limit then
+        finishBodyRecv cell s finish (.raise bodyTooLarge)
+      else
+        let next := if rem' == 0 then
+            { s with pos := s.pos + k, chunk := some .dataCRLF, seen := s.seen + k }
+          else
+            { s with pos := s.pos + k, chunk := some (.data rem'), seen := s.seen + k }
+        finishBodyRecv cell next finish (.ok (some data))
+  | some .dataCRLF =>
+    if s.buf.size - s.pos < 2 then
+      readBodyChunkIo conn clock stall "after a chunk"
+        (fun bytes => bodyDecodeIo cell conn clock stall n finish { s with buf := s.buf ++ bytes })
+        (fun error => finishBodyRecv cell s finish (.abort error))
+    else
+      bodyDecodeIo cell conn clock stall n finish
+        { s with pos := s.pos + 2, chunk := some .sizeLine }
+  | some .trailers =>
+    match findLF s.buf s.pos with
+    | none =>
+      readBodyChunkIo conn clock stall "in trailers"
+        (fun bytes => bodyDecodeIo cell conn clock stall n finish { s with buf := s.buf ++ bytes })
+        (fun error => finishBodyRecv cell s finish (.abort error))
+    | some nl =>
+      let lineStop := if nl > s.pos && s.buf.get! (nl - 1) == 0x0D then nl - 1 else nl
+      if lineStop == s.pos then
+        finishBodyRecv cell
+          { s with pos := nl + 1, chunk := some .done, done := true,
+                   leftover := s.buf.extract (nl + 1) s.buf.size }
+          finish (.ok none)
+      else
+        bodyDecodeIo cell conn clock stall n finish { s with pos := nl + 1 }
+  | some .done =>
+    finishBodyRecv cell
+      { s with done := true, leftover := s.buf.extract s.pos s.buf.size } finish (.ok none)
+  | none =>
+    finishBodyRecv cell s finish (.raise (.userError "Http: body framing lost"))
+
+/-- `recv` over the private body state in one `IO` leaf callback: read the state once, decode,
+perform any raw read inside the same callback, and commit the state once. -/
+private partial def bodyRecvIo (cell : IO.Ref RequestState)
+    (conn : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
+    (stall : Std.Time.Millisecond.Offset) (n : Nat)
+    (finish : BodyRecvResult → IO Unit) : IO Unit := do
+  let st ← ioRefGet cell
+  bodyDecodeIo cell conn clock stall n finish st.body
+
+/-- Read the next body piece in one `VM` leaf: decode from the private state, update it once,
+and perform any needed raw read inside the same leaf callback. -/
+private def recvBody (cell : IO.Ref RequestState) (conn : LeanIn.Runtime.Conn)
+    (clock : LeanIn.Runtime.Clock) (stall : Std.Time.Millisecond.Offset)
+    (n : Nat) : VM (Option ByteArray) := do
+  let action : VM (Except IO.Error (Option ByteArray)) :=
+    VM.abortOnFailure fun kok kab =>
+      bodyRecvIo cell conn clock stall n fun
+        | .ok data => kok (.ok data)
+        | .raise error => kok (.error error)
+        | .abort error => kab error
+  let decision ← action
+  match decision with
+  | .ok data => pure data
+  | .error error => throw error
+
+/-- The body reader for a request: a bodyless request with no bytes already buffered behind the
+head gets a pure reader (`recv` returns `none`, the body is drained, and no bytes are left over)
+without touching the state cell; any other request decodes from the shared state cell. -/
+private def bodyReaderFor (cell : IO.Ref RequestState) (initial : ByteArray)
+    (chunked : Bool) (cl : Nat) (conn : LeanIn.Runtime.Conn)
+    (clock : LeanIn.Runtime.Clock) (stall : Std.Time.Millisecond.Offset)
+    (peer : Option Std.Net.SocketAddress) : BodyReader :=
+  if !chunked && cl == 0 && initial.isEmpty then
+    { recv := fun _ => pure none
+      drained := pure true
+      leftover := pure ByteArray.empty
+      peer }
+  else
+    { recv := fun n => recvBody cell conn clock stall n
+      drained := (do
+        let st ← getRequestState cell
+        pure st.body.done)
+      leftover := (do
+        let st ← getRequestState cell
+        pure st.body.leftover)
+      peer }
+
+/-! ## The response writer
+
+  The framing is chosen once at `start` and every operation stays in the handler's effect. The
+  head is encoded by the package-local port of the pinned v0.9.2 encoder, which interpolates the
+  supplied status, reason, and fields verbatim; `encodeHead` records the raw-header
+  compatibility risk this preserves. -/
 
 /-- A byte count as lowercase hexadecimal digits, most significant first. -/
 private def hexOf (n : Nat) : String := String.ofList (Nat.toDigits 16 n)
@@ -649,15 +687,16 @@ private def encodeHead (head : ResponseHead) : ByteArray :=
   (s!"HTTP/1.1 {head.status} {head.reason}\r\n" ++ fields ++ "\r\n").toUTF8
 
 /-- Build the writer for one response over the connection. `bodyAllowed` is false for a `HEAD`
-request; a status that forbids a body suppresses the body bytes while the head is still framed. -/
-private def responseWriter (conn : LeanIn.Runtime.Conn) (version : Version)
-    (bodyAllowed : Bool) : VM ResponseWriter := do
-  let state ← (monadLift (IO.mkRef ({} : WriterState)) : VM (IO.Ref WriterState))
-  let readState : VM WriterState := vmGet state
-  let writeState (next : WriterState) : VM Unit := vmSet state next
-  let sendAll (chunks : Array ByteArray) : VM Unit := sendAllVm conn chunks
-  pure {
-    sendContinue := sendAll #[continueBytes]
+request; a status that forbids a body suppresses the body bytes while the head is still framed.
+Every operation reads and updates the request's private state and performs its raw send in at
+most one `VM` leaf; a transport failure aborts while a validation error raises. -/
+private def responseWriter (cell : IO.Ref RequestState) (conn : LeanIn.Runtime.Conn)
+    (version : Version) (bodyAllowed : Bool) : ResponseWriter :=
+  { sendContinue :=
+      VM.abortOnFailure fun kok kab =>
+        LeanIn.Runtime.Io.sendAllRaw conn #[continueBytes] fun
+          | .ok _ => kok ()
+          | .error error => kab error
     start := fun head => do
       let declared := head.headers.any fun (name, _) => name.toLower == "content-length"
       let closeAsked := head.headers.any fun (name, value) =>
@@ -675,36 +714,66 @@ private def responseWriter (conn : LeanIn.Runtime.Conn) (version : Version)
           { head with headers := head.headers.push ("Connection", "close") }
         else head
       let bytes := encodeHead head
-      sendAll #[bytes]
-      writeState { started := true, finished := false, chunked := some chunked,
-                   status := some head.status }
+      let next : WriterState := { started := true, finished := false, chunked := some chunked,
+                                   status := some head.status }
+      VM.abortOnFailure fun kok kab =>
+        LeanIn.Runtime.Io.sendAllRaw conn #[bytes] fun
+          | .ok _ => do
+              setWriterState cell next
+              kok ()
+          | .error error => kab error
     write := fun bytes => do
-      let current ← readState
-      let allowed := bodyAllowed && match current.status with
-        | some status => !bodyForbidden status
-        | none => true
-      if !allowed then pure ()
-      else if !current.started then
-        throw (.userError "Http: a response body was written before its head")
-      else if current.finished then
-        throw (.userError "Http: a response body was written after finish")
-      else if current.chunked == some true then
-        sendAll #[s!"{hexOf bytes.size}\r\n".toUTF8, bytes, "\r\n".toUTF8]
-      else sendVm conn bytes
-    finish := do
-      let current ← readState
-      let allowed := bodyAllowed && match current.status with
-        | some status => !bodyForbidden status
-        | none => true
-      if !allowed then writeState { current with finished := true }
-      else if !current.started then pure ()
-      else if current.finished then pure ()
-      else if current.chunked == some true then do
-        sendAll #["0\r\n\r\n".toUTF8]
-        writeState { current with finished := true }
-      else writeState { current with finished := true }
+      let action : VM (Except IO.Error Unit) :=
+        VM.abortOnFailure fun kok kab => do
+          let st ← ioRefGet cell
+          let current := st.writer
+          let allowed := bodyAllowed && match current.status with
+            | some status => !bodyForbidden status
+            | none => true
+          if !allowed then kok (.ok ())
+          else if !current.started then
+            kok (.error (.userError "Http: a response body was written before its head"))
+          else if current.finished then
+            kok (.error (.userError "Http: a response body was written after finish"))
+          else if current.chunked == some true then
+            LeanIn.Runtime.Io.sendAllRaw conn
+              #[s!"{hexOf bytes.size}\r\n".toUTF8, bytes, "\r\n".toUTF8] fun
+              | .ok _ => kok (.ok ())
+              | .error error => kab error
+          else
+            LeanIn.Runtime.Io.sendRaw conn bytes fun
+              | .ok _ => kok (.ok ())
+              | .error error => kab error
+      let decision ← action
+      match decision with
+      | .ok () => pure ()
+      | .error error => throw error
+    finish :=
+      VM.abortOnFailure fun kok kab => do
+        let st ← ioRefGet cell
+        let current := st.writer
+        let allowed := bodyAllowed && match current.status with
+          | some status => !bodyForbidden status
+          | none => true
+        if !allowed then
+          setWriterState cell { current with finished := true }
+          kok ()
+        else if !current.started then
+          kok ()
+        else if current.finished then
+          kok ()
+        else if current.chunked == some true then
+          LeanIn.Runtime.Io.sendAllRaw conn #["0\r\n\r\n".toUTF8] fun
+            | .ok _ => do
+                setWriterState cell { current with finished := true }
+                kok ()
+            | .error error => kab error
+        else do
+          setWriterState cell { current with finished := true }
+          kok ()
     status := do
-      let current ← readState
+      let st ← getRequestState cell
+      let current := st.writer
       return (current.started, current.finished, current.chunked.getD false)
   }
 
@@ -723,27 +792,43 @@ private def exchange (config : Config) (clock : LeanIn.Runtime.Clock)
     VM (Bool × ByteArray × Bool × Bool) := do
   let chunked := chunked? head
   let cl := if chunked then 0 else (contentLength? head.buf head.headers).getD 0
-  let reader ← bodyReaderFor head initial conn clock config.stallTimeout config.limits.maxBody
-  let writer ← responseWriter conn head.version (head.method != .head)
+  let bodyState : BodyState :=
+    { buf := initial
+      remaining := if chunked then none else some cl
+      chunk := if chunked then some .sizeLine else none
+      done := !chunked && cl == 0
+      limit := config.limits.maxBody
+      tooLarge := !chunked && cl > config.limits.maxBody }
+  let setup : IO (IO.Ref RequestState × Option Std.Net.SocketAddress) := do
+    let cell ← IO.mkRef ({ body := bodyState, writer := ({} : WriterState) } : RequestState)
+    let peer ← LeanIn.Runtime.peerAddr conn
+    return (cell, peer)
+  let (cell, peer) ←
+    (monadLift setup : VM (IO.Ref RequestState × Option Std.Net.SocketAddress))
+  let reader : BodyReader := bodyReaderFor cell initial chunked cl conn clock
+    config.stallTimeout peer
+  let writer : ResponseWriter := responseWriter cell conn head.version (head.method != .head)
   if !chunked && cl > config.limits.maxBody then
     -- The head is the only place the driver learns the size before the handler writes; rejecting
     -- here means the 413 is not sent after a handler has already begun its response.
     respond writer { status := 413, reason := "Payload Too Large" } ByteArray.empty
-    let (started, finished, _) ← writer.status
-    return (false, ByteArray.empty, started, finished)
+    let st ← getRequestState cell
+    return (false, ByteArray.empty, st.writer.started, st.writer.finished)
   else
     try
       handler head reader writer
-      let drained ← reader.drained
-      let left ← reader.leftover
-      let (started, _, _) ← writer.status
-      if !started then
+      let st ← getRequestState cell
+      let drained := st.body.done
+      let left := st.body.leftover
+      if !st.writer.started then
         respond writer { status := 500, reason := "Internal Server Error" } ByteArray.empty
-      let (started', finished', _) ← writer.status
-      return (drained, left, started', finished')
+        let st' ← getRequestState cell
+        return (drained, left, st'.writer.started, st'.writer.finished)
+      else
+        return (drained, left, st.writer.started, st.writer.finished)
     catch error =>
-      let (started, _, _) ← writer.status
-      if !started then
+      let st ← getRequestState cell
+      if !st.writer.started then
         (try
           if isBodyTooLarge error then
             respond writer { status := 413, reason := "Payload Too Large" } ByteArray.empty
@@ -754,98 +839,72 @@ private def exchange (config : Config) (clock : LeanIn.Runtime.Clock)
 
 /-! ## Connection handling -/
 
-/-- The scheduled-branch read for a connection whose stall bound is armed rather than swept: the raw
-deadline race awaited on the compiled machine. `none` is the expiry, `some (.ok bytes)` the bytes
-read, and `some (.error error)` the read's own failure, delivered on the machine's failure channel. -/
-private async def recvTimedScheduled (u : Unit)
-    (conn : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
-    (stall : Std.Time.Millisecond.Offset) :
+/-- Map the raw-send refusal texts back to the `Io.Conn.send` texts these former `Io.send` sites
+carried, leaving every other error unchanged. -/
+private def compatSendError (error : IO.Error) : IO.Error :=
+  match error with
+  | .userError message =>
+      if message == "Io.sendRaw: the registration-ticket space is exhausted" then
+        .userError "Io.Conn.send: the registration-ticket space is exhausted"
+      else if message == "Io.sendRaw: the loop refused a write submission" then
+        .userError "Io.Conn.send: the loop refused a write submission"
+      else error
+  | other => other
+
+/-- A read bounded by the connection's stall deadline, awaited on the compiled machine: `none`
+when the deadline expired, `some none` at end of stream, and `some bytes` otherwise. The swept clock
+uses the raw stall read; a scheduled clock arms `clock.schedule` once for the deadline race. -/
+private async def recvTimedMachine (conn : LeanIn.Runtime.Conn)
+    (clock : LeanIn.Runtime.Clock) (stall : Std.Time.Millisecond.Offset) :
     Option (Option ByteArray) := do
-  let _unused := u
-  let result : Option (Except IO.Error (Option ByteArray)) :=
-    await (LeanIn.Runtime.Io.recvTimeoutRaw conn clock.schedule stall 65536)
-  match result with
-  | none => return none
-  | some (.ok bytes) => return some bytes
-  | some (.error error) => throw error
-
-/-- A read bounded by the connection's stall deadline: `none` when the deadline expired, `some
-none` at end of stream, and the bytes otherwise.
-
-Mapping note: the scheduled branch's hand-written CPS constructor
-`⟨fun k ctx => Io.recvTimeoutRaw conn clock.schedule stall 65536 fun result => k … ctx⟩` is replaced
-by `recvTimedScheduled`, a compiled machine that awaits the raw operation directly: the compiler
-wraps `Io.recvTimeoutRaw conn clock.schedule stall 65536` as the machine's awaitable operation and
-supplies the machine continuation as its resume callback, so a stalled deadline maps to `none`,
-bytes to `some bytes`, an end of stream to `some none`, and a read failure to the machine's failure
-channel. The swept branch keeps the plain `Io.recvStall` operation. -/
-private def recvTimed (conn : LeanIn.Runtime.Conn) (clock : LeanIn.Runtime.Clock)
-    (stall : Std.Time.Millisecond.Offset) :
-    LeanIn.Task.EAsync IO.Error (Option (Option ByteArray)) :=
   if clock.swept then
-    LeanIn.Runtime.Io.recvStall conn stall 65536
+    let result : Option (Except IO.Error (Option ByteArray)) :=
+      await (LeanIn.Runtime.Io.recvStallRaw conn stall 65536)
+    match result with
+    | none => return none
+    | some (.ok bytes) => return some bytes
+    | some (.error error) => throw error
   else
-    recvTimedScheduled () conn clock stall
+    let result : Option (Except IO.Error (Option ByteArray)) :=
+      await (LeanIn.Runtime.Io.recvTimeoutRaw conn clock.schedule stall 65536)
+    match result with
+    | none => return none
+    | some (.ok bytes) => return some bytes
+    | some (.error error) => throw error
 
-/-- Close the connection's handle, reporting whether the loop accepted the close.
-
-Mapping note: the hand-written CPS constructor
-`⟨fun k ctx => do let accepted ← Io.closeRaw conn; k (.ok accepted) ctx⟩` is replaced by the library
-lift `EAsync.ofAsync (Async.ofIO (Io.closeRaw conn))`: the close runs in the caller's `Task.Ctx`
-verbatim, its acceptance is the computation's `ok` value, and a `closeRaw` exception propagates out
-of the step as before. -/
-private def closeAccepted (conn : LeanIn.Runtime.Conn) :
-    LeanIn.Task.EAsync IO.Error Bool :=
-  LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO (LeanIn.Runtime.Io.closeRaw conn))
-
-/-- Close the connection and report a refusal or the given failure.
-
-Mapping note: the composition is the `EAsync` monad over the migrated `closeAccepted`: the refusal
-keeps its typed text, and a given failure is raised after the close in both acceptance outcomes with
+/-- Close the connection's handle and report a refusal or the given failure. The close is awaited
+as an in-step operation; a refused close keeps its typed text, and a given failure is raised with
 the cleanup-close refusal appended when the loop refused the close. -/
-private def closeThen (conn : LeanIn.Runtime.Conn) (error? : Option IO.Error) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  let accepted : Bool ← closeAccepted conn
-  match error? with
-  | none =>
-      if accepted then pure ()
-      else throw (.userError "Io.closeRaw: the loop refused the connection's close submission")
-  | some error =>
-      throw (if accepted then error
-        else .userError s!"{error}; and the shim refused the cleanup close")
-
-/-- The exchange machine for one request: awaits the request-scoped `VM` run and returns its value. -/
-private async def runExchangeMachine (u : Unit) (α : Type) (machine : VM α) : α := do
-  let _unused := u
-  let value : α := await (LeanIn.Runtime.VM.runAsync machine)
-  return value
-
-/-- Run one request's `VM` machine under its request scope, reporting the machine's value as the
-`EAsync` value.
-
-Mapping note: the hand-written CPS constructor
-`⟨fun k ctx => VM.runAsync machine (fun value => k (.ok value) ctx)⟩` is replaced by the compiled
-machine `runExchangeMachine`, which awaits `VM.runAsync machine` through the machine's `await`: the
-compiler supplies the machine continuation as the VM runner's completion callback, so one request's
-VM value is delivered as the `EAsync` value and a raise or abort escaping the VM machine propagates
-as the step's failure. -/
-private def runExchangeTask {α : Type} (machine : VM α) :
-    LeanIn.Task.EAsync IO.Error α :=
-  runExchangeMachine () α machine
+private async def closeThenMachine (conn : LeanIn.Runtime.Conn)
+    (error? : Option IO.Error) : Unit := do
+  let accepted : Bool := await (LeanIn.Runtime.Io.closeRaw conn)
+  if accepted && error?.isNone then
+    return ()
+  else
+    let failure : IO.Error :=
+      match error?, accepted with
+      | none, _ =>
+          .userError "Io.closeRaw: the loop refused the connection's close submission"
+      | some error, true => error
+      | some error, false =>
+          .userError s!"{error}; and the shim refused the cleanup close"
+    throw failure
 
 /-- Write the driver's own refusal head — the status, an empty body, and a close — then close the
 connection. A refused send is reported with the close. -/
-private def refuse (conn : LeanIn.Runtime.Conn) (status : Nat) (reason : String) :
-    LeanIn.Task.EAsync IO.Error Unit := do
-  let sent : Bool ←
-    (try
-      LeanIn.Runtime.Io.send conn
-        (s!"HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toUTF8)
-      pure true
-     catch error =>
-      closeThen conn (some error)
-      pure false)
-  if sent then closeThen conn none else pure ()
+private async def refuseMachine (conn : LeanIn.Runtime.Conn)
+    (status : Nat) (reason : String) : Unit := do
+  let head : ByteArray :=
+    s!"HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n".toUTF8
+  let sent : Except IO.Error Unit :=
+    await (LeanIn.Runtime.Io.sendRaw conn head)
+  match sent with
+  | .ok () =>
+      await (closeThenMachine.run conn none)
+      return ()
+  | .error error =>
+      await (closeThenMachine.run conn (some (compatSendError error)))
+      return ()
 
 /-- Serve one accepted connection: parse one request head, dispatch its handler as soon as the
 head is complete, and reuse the connection for the next request when the body was drained, the
@@ -853,56 +912,78 @@ response was finished, the peer did not ask to close, and the message count has 
 `maxMessages`. A head the pinned codec refuses is answered with `431` or `400` and a close. The
 body's framing fields are read by the pinned interpretation, which dispatches rather than
 refusing a request whose `Content-Length` and `Transfer-Encoding` fields disagree; only a fixed
-declared length over `maxBody` is refused before dispatch. -/
-private partial def serveConnFrom (config : Config) (clock : LeanIn.Runtime.Clock)
-    (conn : LeanIn.Runtime.Conn) (handler : StreamHandler) (buf : ByteArray)
-    (messageCount : Nat) : LeanIn.Task.EAsync IO.Error Unit := do
+declared length over `maxBody` is refused before dispatch. The loop is a compiled machine: the
+connection is the constant step parameter, the remaining arguments are threaded across `recurse`. -/
+private async def serveConnFrom (conn : LeanIn.Runtime.Conn)
+    (config : Config) (clock : LeanIn.Runtime.Clock)
+    (handler : StreamHandler) (buf : ByteArray)
+    (messageCount : Nat) : Unit := do
   match parseHead buf 0 config.limits with
   | .incomplete =>
-      match ← recvTimed conn clock config.stallTimeout with
-      | none => closeThen conn none
+      let read : Option (Option ByteArray) :=
+        await (recvTimedMachine.run conn clock config.stallTimeout)
+      match read with
+      | none =>
+          await (closeThenMachine.run conn none)
+          return ()
       | some none =>
-          if buf.isEmpty then closeThen conn none
-          else serveConnFrom config clock conn handler buf messageCount
+          if buf.isEmpty then
+            await (closeThenMachine.run conn none)
+            return ()
+          else
+            recurse
       | some (some bytes) =>
-          serveConnFrom config clock conn handler (buf ++ bytes) messageCount
+          let buf := buf ++ bytes
+          recurse
   | .failed error =>
-      let (status, reason) := match error with
-        | .headersTooLarge => (431, "Request Header Fields Too Large")
-        | .bodyTooLarge => (413, "Payload Too Large")
-        | .badRequest => (400, "Bad Request")
-      refuse conn status reason
+      let status : Nat :=
+        match error with
+        | .headersTooLarge => 431
+        | .bodyTooLarge => 413
+        | .badRequest => 400
+      let reason : String :=
+        match error with
+        | .headersTooLarge => "Request Header Fields Too Large"
+        | .bodyTooLarge => "Payload Too Large"
+        | .badRequest => "Bad Request"
+      await (refuseMachine.run conn status reason)
+      return ()
   | .ok head bodyStart =>
-      let initial := buf.extract bodyStart buf.size
-      let count := messageCount + 1
-      let keepAlive := !wantsClose buf head && count < config.limits.maxMessages
-      let chunked := chunked? head
-      let cl := if chunked then 0 else (contentLength? head.buf head.headers).getD 0
-      let hasBody := chunked || decide (cl > 0)
-      let autoContinue := match config.continuePolicy with
+      let reqHead : RequestHead := head
+      let initial : ByteArray := buf.extract bodyStart buf.size
+      let count : Nat := messageCount + 1
+      let keepAlive : Bool := !wantsClose buf reqHead && count < config.limits.maxMessages
+      let chunked : Bool := chunked? reqHead
+      let cl : Nat := if chunked then 0 else (contentLength? reqHead.buf reqHead.headers).getD 0
+      let hasBody : Bool := chunked || decide (cl > 0)
+      let autoContinue : Bool := match config.continuePolicy with
         | .automatic => config.limits.autoContinue
         | .application => false
-      let answeredContinue : Bool ←
-        if autoContinue && hasBody && expectsContinue head then
-          (try
-            LeanIn.Runtime.Io.send conn continueBytes
-            pure true
-           catch error =>
-            closeThen conn (some error)
-            pure false)
-        else pure true
-      if answeredContinue then
-        let outcome ←
-          runExchangeTask (LeanIn.Runtime.VM.requestScope
-            (exchange config clock conn handler head initial))
-        match outcome with
-        | .ok (drained, left, _started, finished) =>
-            if drained && finished && keepAlive then
-              serveConnFrom config clock conn handler left count
-            else closeThen conn none
-        | .error error => closeThen conn (some error)
-        | .aborted reason => closeThen conn (some reason)
-      else pure ()
+      if autoContinue && hasBody && expectsContinue reqHead then
+        let sent : Except IO.Error Unit :=
+          await (LeanIn.Runtime.Io.sendRaw conn continueBytes)
+        match sent with
+        | .ok () => pure ()
+        | .error error =>
+            await (closeThenMachine.run conn (some (compatSendError error)))
+      let outcome : Outcome (Bool × ByteArray × Bool × Bool) :=
+        await (LeanIn.Runtime.VM.runAsync (LeanIn.Runtime.VM.requestScope
+          (exchange config clock conn handler reqHead initial)))
+      match outcome with
+      | .ok (drained, left, _started, finished) =>
+          if drained && finished && keepAlive then
+            let buf := left
+            let messageCount := count
+            recurse
+          else
+            await (closeThenMachine.run conn none)
+            return ()
+      | .error error =>
+          await (closeThenMachine.run conn (some error))
+          return ()
+      | .aborted reason =>
+          await (closeThenMachine.run conn (some reason))
+          return ()
 
 /-- Serve a streaming handler on one connection the route admitted. The connection is closed
 when the handler's exchange leaves it unusable, at end of stream, on a stall, or at the message
@@ -910,6 +991,6 @@ cap. The route supplies the connection and owns its lifetime; this function owns
 def serveConn (config : Config) (clock : LeanIn.Runtime.Clock)
     (conn : LeanIn.Runtime.Conn) (handler : StreamHandler) :
     LeanIn.Task.EAsync IO.Error Unit :=
-  serveConnFrom config clock conn handler ByteArray.empty 0
+  serveConnFrom conn config clock handler ByteArray.empty 0
 
 end HttpServerLeanin.H1

@@ -18,7 +18,7 @@ rounds=3
 nrequests=10000
 out_dir="bench/results"
 
-arms=(h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1)
+arms=(h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 h2-inline-4 h2-shared h2-shared-m1 h2-shared-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1)
 skip_arms=()
 fixed_clients=4
 h2_max_streams=8
@@ -275,7 +275,7 @@ arm_proto() {
   h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | node-h1 | hyper-h1)
     printf 'h1\n'
     ;;
-  h2-serve | h2-serve-m1 | h2-serve-4 | h2-inline | h2-inline-m1 | node-h2 | node-h2-m1 | hyper-h2 | hyper-h2-m1)
+  h2-serve | h2-serve-m1 | h2-serve-4 | h2-inline | h2-inline-m1 | h2-inline-4 | h2-shared | h2-shared-m1 | h2-shared-4 | node-h2 | node-h2-m1 | hyper-h2 | hyper-h2-m1)
     printf 'h2\n'
     ;;
   *)
@@ -296,7 +296,7 @@ start_server() {
     return 1
   fi
   case "$arm" in
-  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | h2-serve | h2-inline)
+  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | h2-serve | h2-inline | h2-shared)
     mode="$arm"
     ;;
   h2-serve-m1)
@@ -309,9 +309,20 @@ start_server() {
   h2-inline-m1)
     mode="h2-inline"
     ;;
+  h2-shared-m1)
+    mode="h2-shared"
+    ;;
+  h2-inline-4)
+    mode="h2-inline"
+    workers_args=(--workers 4)
+    ;;
+  h2-shared-4)
+    mode="h2-shared"
+    workers_args=(--workers 4)
+    ;;
   esac
   case "$arm" in
-  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | h2-serve | h2-serve-m1 | h2-serve-4 | h2-inline | h2-inline-m1)
+  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | h2-serve | h2-serve-m1 | h2-serve-4 | h2-inline | h2-inline-m1 | h2-inline-4 | h2-shared | h2-shared-m1 | h2-shared-4)
     # Launch the binary built once at driver start rather than starting a dev
     # shell for every Lean arm.
     "$server_bin" --mode "$mode" "${workers_args[@]}" \
@@ -463,10 +474,10 @@ run_measurement() {
   h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | node-h1 | hyper-h1)
     load_args+=(--h1 -c "$fixed_clients")
     ;;
-  h2-serve | h2-serve-4 | h2-inline | node-h2 | hyper-h2)
+  h2-serve | h2-serve-4 | h2-inline | h2-inline-4 | h2-shared | h2-shared-4 | node-h2 | hyper-h2)
     load_args+=(-p h2c -m "$h2_max_streams" -c "$fixed_clients")
     ;;
-  h2-serve-m1 | h2-inline-m1 | node-h2-m1 | hyper-h2-m1)
+  h2-serve-m1 | h2-inline-m1 | h2-shared-m1 | node-h2-m1 | hyper-h2-m1)
     load_args+=(-p h2c -m 1 -c "$fixed_clients")
     ;;
   *)

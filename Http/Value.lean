@@ -332,9 +332,42 @@ before writing one so the check sits at the point the bytes leave. -/
 def validate (h : Header) : Except HeaderError Unit :=
   validateNameValue h.name h.value
 
-/-- Whether the field name equals `name`, ignoring case. -/
+/-- Fold an ASCII `A`–`Z` byte to `a`–`z`, leaving every other byte unchanged. `Char.toLower`
+changes no byte outside that range, so folding bytes matches `String.toLower`. -/
+private def asciiLowerByte (b : UInt8) : UInt8 :=
+  if 65 ≤ b && b ≤ 90 then b + 32 else b
+
+/-- Compare the UTF-8 bytes of two equal-length strings at index `i`, with `remaining` bytes
+left to check. Recursion is structural on `remaining`, so the compiled loop allocates nothing. -/
+private def asciiCaseInsensitiveEqFrom (a b : String) (size i remaining : Nat)
+    (hinv : i + remaining = size)
+    (ha : size = a.utf8ByteSize) (hb : size = b.utf8ByteSize) : Bool :=
+  match remaining with
+  | 0 => true
+  | remaining + 1 =>
+    have hi : i < size := by omega
+    have ha' : i < a.utf8ByteSize := ha ▸ hi
+    have hb' : i < b.utf8ByteSize := hb ▸ hi
+    let ca := asciiLowerByte (String.getUTF8Byte a ⟨i⟩ (by simpa [String.rawEndPos] using ha'))
+    let cb := asciiLowerByte (String.getUTF8Byte b ⟨i⟩ (by simpa [String.rawEndPos] using hb'))
+    if ca == cb then
+      asciiCaseInsensitiveEqFrom a b size (i + 1) remaining (by omega) ha hb
+    else
+      false
+
+/-- Whether two strings are equal ignoring ASCII case, walking their UTF-8 bytes in place.
+Equal strings have equal byte lengths, and folding preserves the length of every byte, so the
+byte-wise comparison matches comparing `toLower` character-wise without allocating. -/
+private def asciiCaseInsensitiveEq (a b : String) : Bool :=
+  if hlen : a.utf8ByteSize = b.utf8ByteSize then
+    asciiCaseInsensitiveEqFrom a b a.utf8ByteSize 0 a.utf8ByteSize (by omega) rfl hlen
+  else
+    false
+
+/-- Whether the field name equals `name`, ignoring ASCII case. The comparison walks both
+strings' UTF-8 bytes in place, folding only `A`–`Z`, with no allocation. -/
 def nameEq (h : Header) (name : String) : Bool :=
-  h.name.toLower == name.toLower
+  asciiCaseInsensitiveEq h.name name
 
 end Header
 

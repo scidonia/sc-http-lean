@@ -229,6 +229,9 @@ def checkBoundedSessionFailure (label : String) (expectedLimit : Nat)
   | .error (.error .invalidRetryBudget) => do
       reportFailure label s!"expected bodyTooLarge {expectedLimit}, got invalidRetryBudget"
       pure false
+  | .error (.error (.signer signerError)) => do
+      reportFailure label s!"expected bodyTooLarge {expectedLimit}, got signer {reprStr signerError}"
+      pure false
   | .error .cannotEnforceBodyBound => do
       reportFailure label
         s!"expected bodyTooLarge {expectedLimit}, got cannotEnforceBodyBound"
