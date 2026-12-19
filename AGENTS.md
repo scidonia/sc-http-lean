@@ -471,7 +471,8 @@ zero.
 - `serveH2` serves h2c HTTP/2 over the same pinned group-carrier entrypoint: the caller supplies
   the executor, its own handler context, the carrier count, the address, an `H2Handler` and the
   required `onFailure : H2Failure → IO Unit`, with `H2Options.serverSettings`,
-  `H2Options.dispatch` (default `.mailbox`), `H2Options.readControls` (default `{}`), `count?`,
+  `H2Options.dispatch` (default `.mailbox`), `H2Options.readControls` (default `{}`),
+  `H2Options.inlineResponsePrefetch : Bool := false`, `count?`,
   `forceHandoff` and `announce` as the route's controls and no admission bound. One accepted
   `PinnedConn` owns the protocol on its owner lane: one long-lived compiled machine per connection
   runs the handshake and frame/event loop through the connection route's `route.run`, launched
@@ -497,11 +498,16 @@ zero.
   once the request side is complete — immediately for a bodyless request — runs the handler
   computation on the connection's owner lane, so a later inline stream's handler starts only
   after the previous one returns; a response body source's `openReader` and every `next` pull
-  still run on `servePinned`'s blocking pool, except that on the inline response path an eligible
-  known-length source at most `h2InlineResponseBufferLimit` octets with no `Trailer` header field
-  drains in one blocking-pool action while other responses keep per-pull streaming and `.mailbox`
-  response delivery is unchanged. Request body pieces carry the core's cumulative
-  stream offsets and the body cursor asserts contiguity under both selections; under `.mailbox`
+  still run on `servePinned`'s blocking pool. Inline response delivery is gated by
+  `H2Options.inlineResponsePrefetch : Bool := false`: with the default `false`, every inline
+  response body source streams through the unchanged streaming machine (`HEADERS` written before
+  the source is opened or pulled, pulling to its terminal `.end`, including known-small sources
+  gated at `openReader` or first pull); with `true`, an eligible known-length source at most
+  `h2InlineResponseBufferLimit` octets with no `Trailer` header field drains in one blocking-pool
+  action while other responses keep per-pull streaming, and `true` is the caller's attestation
+  that response body sources on the route are safe to pre-read; `inlineResponsePrefetch` is
+  ignored under `.mailbox`, whose response delivery is unchanged. Request body pieces carry the
+  core's cumulative stream offsets and the body cursor asserts contiguity under both selections; under `.mailbox`
   handler computations run as cooperative async work on the executor, while under `.inline` the
   owner lane runs them. A peer `RST_STREAM` drains and closes that stream's mailbox, or retires
   its inline stream with its reset flag set, so no queued work starts and a body cursor reports
@@ -525,23 +531,33 @@ zero.
   callback fires on every connection end — a transport-closed row plus one row per active stream
   on a normal disconnect — so callers do not treat disconnect noise as faults.
 - Inline HTTP/2 response fast path. Across `serveH2` with `.inline` dispatch, `serveH2Inline`, and
-  `serveH2Shared`, the public `HttpServerLeanin.h2InlineResponseBufferLimit` (`4096`) bounds the
-  buffered inline response fast path: a response body source with a known exact `source.length`
-  at most `4096` and a response carrying no `Trailer` header field (matched ASCII-case-insensitively)
-  is drained in one blocking-pool action (open plus the pulls up to the declared length, with no
-  terminal `.end` pull for a positive length) and its `HEADERS`/`CONTINUATION` and `DATA` events
-  are stepped through the pure core in one action batch so contiguous frames coalesce into one
-  write batch where flow control permits. Unknown-length/streaming sources, over-limit sources,
-  responses carrying a `Trailer` header field, head-only/bodyless responses, and a source that
-  overruns its declared length keep the existing streaming delivery machine; `HEADERS`/`DATA`
-  framing, flow control, failure mapping, reset, stop and cancellation behavior are preserved,
-  and the default `serveH2` `.mailbox` response path is unchanged. The route contract
+  `serveH2Shared`, the additive `H2Options.inlineResponsePrefetch : Bool := false` and
+  `H2InlineOptions.inlineResponsePrefetch : Bool := false` options gate the bounded buffered inline
+  response fast path, and the public `HttpServerLeanin.h2InlineResponseBufferLimit` (`4096`) bounds
+  it. With the default `false`, every inline response body source streams through the unchanged
+  streaming machine: `HEADERS` is written before the source is opened or pulled, and the source is
+  pulled to its terminal `.end`, including known-small sources gated at `openReader` or first pull.
+  With `true`, a response body source with a known exact `source.length` at most `4096` and a
+  response carrying no `Trailer` header field (matched ASCII-case-insensitively) is drained in one
+  blocking-pool action (open plus the pulls up to the declared length, with no terminal `.end` pull
+  for a positive length) and its `HEADERS`/`CONTINUATION` and `DATA` events are stepped through the
+  pure core in one action batch so contiguous frames coalesce into one write batch where flow
+  control permits; `true` is the caller's attestation that response body sources on the route are
+  safe to pre-read (do not block `openReader` or the first `next`). Unknown-length/streaming
+  sources, over-limit sources, responses carrying a `Trailer` header field, head-only/bodyless
+  responses, and a source that overruns its declared length keep the existing streaming delivery
+  machine under either option value; `HEADERS`/`DATA` framing, flow control, failure mapping,
+  reset, stop and cancellation behavior are preserved, and `inlineResponsePrefetch` is ignored
+  under `.mailbox`, whose streaming response machine is unchanged. `serveH2Inline` and
+  `serveH2Shared` map `H2InlineOptions.inlineResponsePrefetch` into inline delivery; the public
+  route signatures are unchanged except for the two additive option fields. The route contract
   `http-server-leanin-h2-inline-fastpath-contract` pins these rows as H2FP1–H2FP7.
 - `serveH2Inline` serves h2c HTTP/2 as the h2-shared serving shape on the same connection core:
   the caller supplies the executor, its own handler context, the carrier count `p`, the address,
   an `H2Handler` and the required `onFailure`, with the same `count?`, `forceHandoff` and
-  `announce` startup controls as `serveH2` and `H2InlineOptions` carrying only `serverSettings`
-  (the advertised SETTINGS) and `readControls` (default `{}`). The group accepts on `p` carriers
+  `announce` startup controls as `serveH2` and `H2InlineOptions` carrying the advertised
+  `serverSettings`, `readControls` (default `{}`), and `inlineResponsePrefetch : Bool := false`.
+  The group accepts on `p` carriers
   and each accepted connection is a `PinnedConn` whose connection body is owned by the accepting
   carrier's loop; dispatch is fixed `.inline` because `H2InlineOptions` has no `dispatch` field,
   so no per-stream mailbox channel, worker computation or channel work item is created, each
@@ -549,10 +565,15 @@ zero.
   runs on that owner lane with the next inline stream's handler starting only after the previous
   one returns, serializing handler execution per connection. The connection machine, reader,
   writer, body cursors, failure policy, blocking-pool response sources, stage instrument and
-  startup controls are `serveH2`'s unchanged; the shared inline response fast path applies to
-  `serveH2Inline` for an eligible known-length non-`Trailer` response body at most
-  `h2InlineResponseBufferLimit` octets while other responses keep streaming; `serveH2` keeps its existing behavior when
-  `onAccepted?` is `none` (its optional trailing observer), and `H2Options` is unchanged.
+  startup controls are `serveH2`'s unchanged. `serveH2Inline` maps
+  `H2InlineOptions.inlineResponsePrefetch` into inline delivery: with the default `false`, every
+  inline response body source streams through the unchanged streaming machine (`HEADERS` written
+  before opening or pulling, terminal `.end`); with `true`, the shared inline response fast path
+  applies to `serveH2Inline` for an eligible known-length non-`Trailer` response body at most
+  `h2InlineResponseBufferLimit` octets while other responses keep streaming, and `true` is the
+  caller's attestation that response body sources on the route are safe to pre-read; the public
+  route signatures are unchanged except for the two additive option fields. `serveH2` keeps its
+  existing behavior when `onAccepted?` is `none` (its optional trailing observer).
   `serveH2Inline` is the route the `h2-shared-n` arms drive (`bench-serving --mode h2-shared --workers n` for `n` in `{1,2,4,8}`): carrier-group/pinned/streaming/h2 with `n`
   workers = `n` carriers = `n` acceptors, one per carrier/worker. Optional trailing
   `onAccepted? : Option (Option Nat → IO Unit) := none` observes accepted connections through
@@ -561,16 +582,22 @@ zero.
 - Caller-owned HTTP/2 route. `serveH2Shared` serves h2c HTTP/2 on the caller's own `CarrierLoop`
   through LeanIn `v0.26.0`'s public `Runtime.servePinned`. The caller supplies the loop, executor,
   its own handler context, the address, an `H2Handler` and the required `onFailure`, with
-  `H2InlineOptions` (`serverSettings`, `readControls`; fixed `.inline` dispatch), optional `count?`
-  and `announce`, and the route returns `IO (Except LeanIn.Runtime.PinnedServeFailure Unit)`
+  `H2InlineOptions` (`serverSettings`, `readControls`, `inlineResponsePrefetch : Bool := false`;
+  fixed `.inline` dispatch), optional `count?` and `announce`, and the route returns
+  `IO (Except LeanIn.Runtime.PinnedServeFailure Unit)`
   unchanged. `Runtime.servePinned` performs the caller-owned accept with
   `count?`/announce/close-once rollback and stop-safe drain, launches each accepted
   `PinnedConn → Pinned Unit` body non-blockingly on the accepting worker's owner lane with pinned
   delivery installed, and returns typed `PinnedServeRefusal` (`.nonOwner`, `.unregisteredThread`,
   `.stoppedLane`) and `PinnedServeFailure` (`.refused`, `.failed`). The connection core is
-  `serveH2`'s unchanged with fixed `.inline`, sharing the bounded inline response fast path
-  (`h2InlineResponseBufferLimit`) for eligible known-length non-`Trailer` response bodies while
-  other responses keep streaming; the route owns a width-4 response-source blocking
+  `serveH2`'s unchanged with fixed `.inline`, and it maps `H2InlineOptions.inlineResponsePrefetch`
+  into inline delivery: with the default `false`, every inline response body source streams
+  through the unchanged streaming machine (`HEADERS` written before opening or pulling, terminal
+  `.end`); with `true`, it shares the bounded inline response fast path
+  (`h2InlineResponseBufferLimit`, 4096) for eligible known-length non-`Trailer` response bodies
+  while other responses keep streaming, and `true` is the caller's attestation that response body
+  sources on the route are safe to pre-read; the public route signature is unchanged except for
+  the additive option fields. The route owns a width-4 response-source blocking
   pool and shuts it down with `shutdownAndWait` after the runtime call returns or throws (waiting
   for every worker and unbounded if a response-source job never returns), and it reads the
   diagnostic `H2_STAGE_INSTRUMENT` as `serveH2` does. On executor stop, registered pinned awaits
@@ -993,19 +1020,26 @@ Run every command through the flake from the repository root.
   on the connection's owner lane, and a request with a body delivers the full buffered body to an
   inline handler. The `h2-inline-fastpath-contract` covers the shared inline response fast path
   (`h2InlineResponseBufferLimit`, 4096) across `serveH2Inline`, `serveH2` (`.inline`), and
-  `serveH2Shared` with the default `serveH2` `.mailbox` route as a streaming control, in seven
-  rows: H2FP1 fast-wire parity (200 single/multi-piece, 4096 at the bound, zero, early-end and
-  overrun sources match unknown-length controls, with eligible positive exact-length sources
-  opening once and stopping at their declared length without a terminal `.end` pull); H2FP2 inline
-  entry points share the source boundary and wire output while `.mailbox` drains to `.end`; H2FP3
-  fallback controls for 4097-octet, gated unknown-length and case-varied `Trailer`-header
-  responses, preserving the header and streaming to `.end`; H2FP4 zero-window flow control writes
-  HEADERS only then exact DATA on `WINDOW_UPDATE`; H2FP5 typed failures for pre-response/policy
-  failures, open/first-pull errors with HEADERS before GOAWAY, pull-then-error lookahead
-  withholding, overrun fallback and a paired fast success control; H2FP6 reset/stop preservation
+  `serveH2Shared` from the route contract's opt-in-true fast/fallback rows, default-false
+  streaming rows, and mailbox control, in seven rows: H2FP1 opt-in-true fast-wire parity (200
+  single/multi-piece, 4096 at the bound, zero, early-end and overrun sources match unknown-length
+  controls, with eligible positive exact-length sources opening once and stopping at their
+  declared length without a terminal `.end` pull); H2FP2 opt-in-true inline entry points share
+  the source boundary and wire output while the `serveH2` `.mailbox` control with
+  `inlineResponsePrefetch := true` keeps the streaming machine and drains to `.end`; H2FP3
+  opt-in-true fallback controls for 4097-octet, gated unknown-length and case-varied
+  `Trailer`-header responses, preserving the header and streaming to `.end`, plus default-false
+  streaming rows under `{}` including known-small exact-length 200- and 64-octet sources and
+  known-small sources gated at `openReader` or at first pull that deliver `HEADERS` while the gate
+  is held then complete with terminal `.end`, each paired with an opt-in-true fast control
+  showing no-end parity and an opted-in gated known-small source completing after source-entry
+  release; H2FP4 opt-in-true zero-window flow control writes HEADERS only then exact DATA on
+  `WINDOW_UPDATE`; H2FP5 opt-in-true typed failures for pre-response/policy failures,
+  open/first-pull errors with HEADERS before GOAWAY, pull-then-error lookahead withholding,
+  overrun fallback and a paired fast success control; H2FP6 opt-in-true reset/stop preservation
   with a peer reset retiring an incomplete stream and a pre-fired read-control stop preventing
-  handler invocation; H2FP7 bounded buffering for over-bound single pieces and gated sources
-  falling back and streaming early HEADERS/DATA beside a paired fast control. The
+  handler invocation; H2FP7 opt-in-true bounded buffering for over-bound single pieces and gated
+  sources falling back and streaming early HEADERS/DATA beside a paired fast control. The
   `h2-failure-contract` covers the route's typed failure policy: a pre-response
   handler failure writes `RST_STREAM(INTERNAL_ERROR)` and no response bytes with one stream-scoped
   callback while
@@ -2004,6 +2038,10 @@ HTTP/2 serving and gated callgrind drivers (`bench/scripts/run-paired-h2-serving
 `bench/scripts/run-h2-callgrind.sh`) measure two exported trees in one session and record gated
 before/after profiles; the recorded rows live in `docs/PERFORMANCE.md` under **Recorded
 workstation development-loop HTTP/2 inline response fast-path measurement (LeanIn v0.26.0)**.
+In `bench/ServeBench.lean`, the `h2-inline` and `h2-shared` arms set
+`inlineResponsePrefetch := true` to measure the opt-in bounded fast path; default routes
+(`inlineResponsePrefetch := false`) remain streaming and `h2-serve` keeps `.mailbox` dispatch
+unchanged.
 
 - Dev-shell anchor toolchains: asserts the dev shell resolves `node`, `cargo`, and `rustc`
   hermetically under `/nix/store` with `h2load` present; invoked with plain bash from the
@@ -2023,8 +2061,11 @@ workstation development-loop HTTP/2 inline response fast-path measurement (LeanI
   `h2-serve --metered` run; also drives the `h1-shared-group` and `h1-shared-group --workers 4`
   rows with sorted `serve-connection` rows and one `serve-connection-total` row for mode
   `h1-shared-group`; the `ws-serve` upgrade mode is covered by the WebSocket shape contract
-  instead; asserts the `serve-carrier` row count, carrier-to-worker binding, cadence, and metered
-  flag, with snapshot values never asserted:
+  instead; the `h2-inline` and `h2-shared` arms set `inlineResponsePrefetch := true` in
+  `bench/ServeBench.lean` to measure the opt-in bounded fast path, while `h2-serve` keeps
+  `.mailbox` dispatch unchanged and default routes (`inlineResponsePrefetch := false`) remain
+  streaming; asserts the `serve-carrier` row count, carrier-to-worker binding, cadence, and
+  metered flag, with snapshot values never asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/serving-modes.sh
   ```
@@ -2041,8 +2082,11 @@ workstation development-loop HTTP/2 inline response fast-path measurement (LeanI
   ```
 - H2 serving shape: asserts the loopback shape of the multi-worker `h2-inline` and `h2-shared`
   modes (`--workers 4` carrier rows) and the preserved `h2-serve` and `h2-serve --workers 4`
-  shapes, with the usage/help line listing `h2-shared` and the `h1-shared-group` token, and
-  snapshot and throughput values never asserted:
+  shapes, with the usage/help line listing `h2-shared` and the `h1-shared-group` token; the
+  `h2-inline` and `h2-shared` arms set `inlineResponsePrefetch := true` in `bench/ServeBench.lean`
+  to measure the opt-in bounded fast path, `h2-serve` keeps `.mailbox` dispatch unchanged, and
+  default routes (`inlineResponsePrefetch := false`) remain streaming; snapshot and throughput
+  values never asserted:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/h2-serving-shape.sh
   ```
@@ -2208,7 +2252,10 @@ workstation development-loop HTTP/2 inline response fast-path measurement (LeanI
   development-loop HTTP/2 inline response fast-path measurement section before Reproducing with
   its paired throughput construction, raw rows, median/min-max/delta table, gated callgrind
   construction, Ir/alloc/category summary tables and ratio unit/construction cells, limits, and
-  cadence facts, and no process vocabulary:
+  cadence facts, its opt-in arm statement that `bench/ServeBench.lean`'s `h2-inline` and
+  `h2-shared` arms set `inlineResponsePrefetch := true` while default routes remain streaming and
+  `h2-serve` mailboxes are unchanged, its per-tree `lake update` materialization, pinned
+  checkout, rev-parse verification, and before/after build commands, and no process vocabulary:
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
   ```

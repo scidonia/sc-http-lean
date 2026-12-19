@@ -902,6 +902,33 @@ if [ "$group_fail" -eq 0 ]; then
   printf 'PASS route-contract: HTTP/2 inline fast-path route-contract inventory, commands, counts, and description facts present\n'
 fi
 
+# --- HTTP/2 inline response prefetch option and revised route/bench facts ---
+group_fail=0
+require_prefetch_fact() {
+  if ! printf '%s' "$doc_flat" | grep -qF -- "$2"; then
+    printf 'FAIL prefetch: missing %s\n' "$1" >&2
+    fail=1
+    group_fail=1
+  fi
+}
+require_prefetch_fact option-h2 '`H2Options.inlineResponsePrefetch : Bool := false`'
+require_prefetch_fact option-h2inline '`H2InlineOptions.inlineResponsePrefetch : Bool := false`'
+require_prefetch_fact default-streaming 'With the default `false`, every inline response body source streams through the unchanged streaming machine: `HEADERS` is written before the source is opened or pulled, and the source is pulled to its terminal `.end`, including known-small sources gated at `openReader` or first pull.'
+require_prefetch_fact opt-in-attestation '`true` is the caller'"'"'s attestation that response body sources on the route are safe to pre-read'
+require_prefetch_fact mailbox-ignored '`inlineResponsePrefetch` is ignored under `.mailbox`, whose streaming response machine is unchanged.'
+require_prefetch_fact mapping '`serveH2Inline` and `serveH2Shared` map `H2InlineOptions.inlineResponsePrefetch` into inline delivery'
+require_prefetch_fact signatures 'the public route signatures are unchanged except for the two additive option fields'
+require_prefetch_fact bench-arms '`h2-inline` and `h2-shared` arms set `inlineResponsePrefetch := true` in `bench/ServeBench.lean`'
+require_prefetch_fact bench-default 'default routes (`inlineResponsePrefetch := false`) remain streaming'
+require_prefetch_fact bench-mailbox '`h2-serve` keeps `.mailbox` dispatch unchanged'
+require_prefetch_fact contract-default-gated 'known-small sources gated at `openReader` or at first pull that deliver `HEADERS` while the gate is held then complete with terminal `.end`'
+require_prefetch_fact contract-mailbox 'the `serveH2` `.mailbox` control with `inlineResponsePrefetch := true` keeps the streaming machine and drains to `.end`'
+require_prefetch_fact doc-shape-opt-in 'its opt-in arm statement that `bench/ServeBench.lean`'"'"'s `h2-inline` and `h2-shared` arms set `inlineResponsePrefetch := true` while default routes remain streaming'
+require_prefetch_fact doc-shape-materialization 'per-tree `lake update` materialization, pinned checkout, rev-parse verification, and before/after build commands'
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS prefetch: H2 inline response prefetch option, default streaming, bench and contract facts present\n'
+fi
+
 # --- Whole-document guards ---
 group_fail=0
 if guard_forbidden_vocab "$doc"; then
