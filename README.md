@@ -201,6 +201,17 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   and seventeen-row `ClientStreamPolicyContract` standalone contracts registered in `AGENTS.md`,
   and the
   [package README](packages/transport-leanin/README.md) documents the detailed route inventory.
+- The direct-import `TransportLeanin.Client` facade exposes a multi-worker `Client`
+  (`Client.new`/`run`/`openStream`/`close`), the opt-in refcounted `OriginPool`
+  (`OriginPool.new`/`close`), the worker-bound `Standalone` (`Standalone.new`/`run`/`openStream`/
+  `close`), the owner-bound `StreamHandle` and the `Error`/`Config`/`ConnectionConfig`/`PoolKey`
+  vocabulary; the package root does not re-export it and no public `Subclient` exists. Per-worker
+  HTTP/2 uses one connection per destination with a bounded pending queue, and HTTP/1.1 uses a
+  bounded `maxConnections` pool (default 1) with lazy growth and typed `busy` overflow. `PoolKey`
+  pairs canonical origin with connection security, protocol and transport configuration while
+  excluding the function-valued resolver. Existing `Pool`/`H2` surfaces and the root `Http`
+  import closure are unchanged. The loopback contract `transport-leanin-client-facade-contract`
+  and the package README document the facade's API, preconditions and 24-row check.
 
 ### WebSocket clients
 
@@ -536,6 +547,13 @@ assertion:
 
 ```bash
 nix develop "path:$PWD" -c lake env lean --run tests/client/SignerContract.lean
+```
+
+The LeanIn client facade contract runs from the `transport-leanin` package directory and prints
+one `PASS` or `FAIL` line per row:
+
+```bash
+nix develop "path:$PWD" -c bash -c 'cd packages/transport-leanin && lake build transport-leanin-client-facade-contract && lake exe transport-leanin-client-facade-contract'
 ```
 
 The linked package READMEs describe their APIs and configuration; see [Further reading](#further-reading).
