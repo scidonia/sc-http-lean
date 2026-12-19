@@ -290,6 +290,17 @@ lean_exe «http-server-leanin-h1-shared-group-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
+/-- The H1 carrier-group pinned buffered check: loopback scenarios through the public
+`HttpServerLeanin.servePinnedBufferedGroup` route observe the group's shared listener and port
+across carriers, accepting-carrier owner-lane handling, buffered shared-handler exchange
+semantics, per-connection failure containment and callback propagation, accepted-connection
+observation, and the one-carrier instance. It is not a default target and links with the same
+native arguments as the route checks. -/
+lean_exe «http-server-leanin-h1-pinned-buffered-group-contract» where
+  root := `H1PinnedBufferedGroupContract
+  srcDir := "check"
+  moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
+
 /-- The HTTP/2 shared-serve route check: a check-owned loopback raw HTTP/2 peer drives the public
 `serveH2Inline` route with `p = 2` carriers and observes owner-lane inline handling, exact
 SETTINGS and response wire binding, failure and read-control wiring, and the caller-owned
