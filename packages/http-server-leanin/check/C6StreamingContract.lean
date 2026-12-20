@@ -1,10 +1,10 @@
 /-
-  C6: the pinned `serve` route streams live request and response bodies.
+  C6: the pinned `serveH1CarrierGroupPinnedStreaming` route streams live request and response bodies.
 
   Actor: a consumer of `http-server-leanin` that supplies its own handler context and a
-  `PinnedHandler`, and a repository-local loopback client.
+  `PinnedStreamingHandler`, and a repository-local loopback client.
 
-  Boundary: the public group-carrier `HttpServerLeanin.serve` route bound on `127.0.0.1`, with
+  Boundary: the public group-carrier `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming` route bound on `127.0.0.1`, with
   the route's own carriers serving every accepted connection. Every exchange is a real loopback
   TCP exchange; no internal adapter call is asserted and no external network, model, clock, or
   file is used.
@@ -313,7 +313,7 @@ def Announce.wait (announce : Announce) : IO (Except IO.Error Std.Net.SocketAddr
         return (Except.error (.userError "the route startup wait woke without a state")))
 
 
-/-- Serve `handler` through the public group-carrier `serve` route on a fresh executor, run the
+/-- Serve `handler` through the public group-carrier `serveH1CarrierGroupPinnedStreaming` route on a fresh executor, run the
 client program on a carrier loop and executor of its own against the published address, and
 return the client's result together with the route's own outcome once both have finished.
 `connections` bounds the route's accepts, so every check-owned connection counts once.
@@ -322,14 +322,14 @@ The route's inner outcome is returned as a value rather than turned into a helpe
 scenario whose final exchange deliberately makes the route refuse still judges the bytes its
 client observed, and the scenario checks the route outcome its design expects. -/
 def withPinnedRoute {α : Type} (connections : Nat)
-    (handler : HttpServerLeanin.PinnedHandler Unit)
+    (handler : HttpServerLeanin.PinnedStreamingHandler Unit)
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :
     IO (Except IO.Error (α × Except IO.Error Unit)) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let announce ← Announce.new
   let server ← IO.asTask (do
       let (_carriers, outcome) ←
-        HttpServerLeanin.serve executor () 1 (LeanIn.Runtime.loopback 0) handler
+        HttpServerLeanin.serveH1CarrierGroupPinnedStreaming executor () 1 (LeanIn.Runtime.loopback 0) handler
           (count? := some connections)
           (announce := fun address _ => Announce.publish announce address)
       pure outcome)
@@ -387,7 +387,7 @@ def isClientErrorSentinel (error : IO.Error) : Bool :=
   | _ => false
 
 /-- The response the sentinel check's handler would serve if a request reached it. -/
-def sentinelHandler : HttpServerLeanin.PinnedHandler Unit :=
+def sentinelHandler : HttpServerLeanin.PinnedStreamingHandler Unit :=
   fun _ _ => pure { status := { code := 200 } }
 
 /-- A valid request used only to complete a probe connection the route unexpectedly accepted. -/
@@ -492,7 +492,7 @@ def c6aRequest : ByteArray :=
 
 /-- Pull the live request body, accumulating the pieces the connection actually supplied. Only a
 typed body error selects the 422 branch; a completed body must not. -/
-def c6aHandler : HttpServerLeanin.PinnedHandler Unit :=
+def c6aHandler : HttpServerLeanin.PinnedStreamingHandler Unit :=
   fun _context request => do
     let mut received := ByteArray.empty
     let mut truncated := false
@@ -577,7 +577,7 @@ def c6bControlResponse : Http.Server.Response :=
   { status := { code := 200 }, body := some (finiteSource c6bControlBody) }
 
 /-- Both named responses are handler results on the same route and run. -/
-def c6bHandler : HttpServerLeanin.PinnedHandler Unit :=
+def c6bHandler : HttpServerLeanin.PinnedStreamingHandler Unit :=
   fun _context request =>
     if request.head.target == "/c6b-stream" then
       pure c6bStreamResponse
@@ -698,7 +698,7 @@ def c6cResponse : IO Http.Server.Response := do
 
 /-- The handler returns exactly the response the scenario builds for it. -/
 def c6cHandler (response : Http.Server.Response) :
-    HttpServerLeanin.PinnedHandler Unit :=
+    HttpServerLeanin.PinnedStreamingHandler Unit :=
   fun _context _request => pure response
 
 /-- The one close directive this scenario sends and expects: it constructs the request and is the
@@ -767,7 +767,7 @@ def c6dDuplicateRequest : ByteArray :=
 /-- The control handler result, and a result carrying two identical `Content-Length` fields whose
 value matches the finite source's byte count. The duplicate field is built before the route
 starts, because a pinned step runs no plain `IO`. -/
-def c6dHandler (duplicate : Http.Header) : HttpServerLeanin.PinnedHandler Unit :=
+def c6dHandler (duplicate : Http.Header) : HttpServerLeanin.PinnedStreamingHandler Unit :=
   fun _context request => do
     if request.head.target == "/c6d-control" then
       pure { status := { code := 200 }, body := some (finiteSource c6dControlBody) }
@@ -837,7 +837,7 @@ def declaredLengthHeader (length : Nat) : IO Http.Header := do
 /-- The control result carries the marker with its computed length; the 205 results carry the
 same marker source under an absent, zero, and nonzero declared length. The two declared-length
 fields are built before the route starts, because a pinned step runs no plain `IO`. -/
-def bodylessHandler (zero nonzero : Http.Header) : HttpServerLeanin.PinnedHandler Unit :=
+def bodylessHandler (zero nonzero : Http.Header) : HttpServerLeanin.PinnedStreamingHandler Unit :=
   fun _context request => do
     if request.head.target == bodylessControlTarget then
       pure { status := { code := 200 }, body := some (finiteSource bodylessMarker) }
@@ -961,7 +961,7 @@ def informationalControlBody : ByteArray := "informational-control-body".toUTF8
 
 /-- The core handler returns one final response: the control is a normal 200, and the two
 informational results are the statuses whose heads the route must never commit. -/
-def informationalHandler : HttpServerLeanin.PinnedHandler Unit :=
+def informationalHandler : HttpServerLeanin.PinnedStreamingHandler Unit :=
   fun _context request =>
     if request.head.target == informationalControlTarget then
       pure { status := { code := 200 }, body := some (finiteSource informationalControlBody) }

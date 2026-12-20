@@ -1,11 +1,11 @@
 /-
-  W2: the pinned `serveUpgrade` route hands a connection over or refuses it with a typed value.
+  W2: the pinned `serveH1CarrierGroupPinnedStreamingUpgrade` route hands a connection over or refuses it with a typed value.
 
   Actor: a consumer of `http-server-leanin` that supplies its own handler context and a
-  `PinnedUpgradeHandler`, and a repository-local loopback client with a carrier loop and executor
+  `PinnedStreamingUpgradeHandler`, and a repository-local loopback client with a carrier loop and executor
   of its own.
 
-  Boundary: the public group-carrier `HttpServerLeanin.serveUpgrade` route, bound on `127.0.0.1`
+  Boundary: the public group-carrier `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade` route, bound on `127.0.0.1`
   and running its own carriers. Every exchange is a real loopback TCP exchange; the only doubles
   are the handlers' fixed in-process responses, their in-memory body sources, and the in-process
   refusal recorder. No internal adapter call is asserted and no external network, model, clock,
@@ -16,7 +16,7 @@
   built, and the expected refusal and body bytes are derived from those values rather than
   retyped.
 
-  When: each scenario starts `serveUpgrade` on the bound address and its check-owned loopback
+  When: each scenario starts `serveH1CarrierGroupPinnedStreamingUpgrade` on the bound address and its check-owned loopback
   client submits its requests to that listener. C1 sends one request whose single write carries
   its head plus an HTTP-like tail; C2 sends a refused handover request and then an ordinary one
   on the same listener, and after its completion probes one final harness connection releases the
@@ -80,8 +80,8 @@ namespace W2UpgradeContract
 
 /-! ## C6 — alternate route interface pins
 
-  Only the pinned group-carrier route admits a handover. `serveShared`, `serveDispatched`,
-  `StdHandler.serve`, and `Compat.serve` take handler forms that cannot construct a `Handover`, so
+  Only the pinned group-carrier route admits a handover. `serveH1SinglePinnedBuffered`, `serveH1CarrierGroupPinnedDispatch`,
+  `StdHandler.serveH1SinglePinnedStreaming`, and `Compat.serveH1SinglePinnedBuffered` take handler forms that cannot construct a `Handover`, so
   the exclusion is a property of the public signatures rather than of a wire exchange: no request
   an alternate route serves can ask it to leave HTTP dispatch. Each ascription spells out the
   route's complete public telescope as that route declares it — the implicit `cap`, the executor
@@ -90,18 +90,18 @@ namespace W2UpgradeContract
   defaults, and the returned effect — and fails to elaborate if a parameter is widened to an
   upgrade-capable handler or the telescope is reordered. The anonymous handler forms are expanded
   in the ascription rather than named through an abbreviation — the request handler function types
-  of `serveUpgrade`, `serve`, and `serveShared`, and `Compat`'s state type with its
-  `Std.Http.Server.Handler` instance — while `StdHandler.serve`'s handler form is the public
-  `HttpServerLeanin.StdHandler.Handler` name and `serveDispatched`'s selection is the public
+  of `serveH1CarrierGroupPinnedStreamingUpgrade`, `serveH1CarrierGroupPinnedStreaming`, and `serveH1SinglePinnedBuffered`, and `Compat`'s state type with its
+  `Std.Http.Server.Handler` instance — while `StdHandler.serveH1SinglePinnedStreaming`'s handler form is the public
+  `HttpServerLeanin.StdHandler.Handler` name and `serveH1CarrierGroupPinnedDispatch`'s selection is the public
   `HttpServerLeanin.Dispatch.DispatchSelection` type whose `.inline` alternative takes
   `DispatchHandler` and `.mailbox` alternative takes a `RequestMailbox` carrying `MailboxHandler`.
   Naming that handler type does not put the no-`Handover` property on the pin: source inspection of
   `HttpServerLeanin.StdHandler.Handler` establishes it, because its `onRequest` returns an ordinary
   `Std.Http.Response` rather than the `Http.Server.HandlerResult` a handover requires, so a handler
   of that shape cannot construct one; source inspection of `DispatchSelection`'s two alternatives
-  establishes the same for `serveDispatched`, each carrying a handler that returns an ordinary
+  establishes the same for `serveH1CarrierGroupPinnedDispatch`, each carrying a handler that returns an ordinary
   `Http.Server.Response`; and source inspection of each other route's own definition and telescope
-  establishes it for its expanded form. The `serveDispatched` pin completes this route enumeration;
+  establishes it for its expanded form. The `serveH1CarrierGroupPinnedDispatch` pin completes this route enumeration;
   the route's telescope is the public signature it already declares, and the pin adds only its
   compile-time ascription. This is a compile-time interface check; it asserts no served behavior and
   observes no wire exchange.
@@ -111,7 +111,7 @@ namespace W2UpgradeContract
   in by the elaborator, which would silently leave those binders out of the pinned type, while `@`
   keeps the route's own telescope and every `optParam` binder carries the definition's default. -/
 
-#check (@HttpServerLeanin.serveUpgrade :
+#check (@HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade :
   {cap : Nat} → {Context : Type} → LeanIn.Runtime.Executor cap → Context → Nat →
     Std.Net.SocketAddress →
     (Context → HttpServerLeanin.PinnedRequest →
@@ -122,10 +122,10 @@ namespace W2UpgradeContract
     optParam (Option Nat) none → optParam Bool false →
     optParam (Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
       (fun _ _ => pure ()) →
-    optParam HttpServerLeanin.PinnedReadControls {} →
+    optParam HttpServerLeanin.ReadControls {} →
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
 
-#check (@HttpServerLeanin.serve :
+#check (@HttpServerLeanin.serveH1CarrierGroupPinnedStreaming :
   {cap : Nat} → {Context : Type} → LeanIn.Runtime.Executor cap → Context → Nat →
     Std.Net.SocketAddress →
     (Context → HttpServerLeanin.PinnedRequest →
@@ -134,10 +134,10 @@ namespace W2UpgradeContract
     optParam (Option Nat) none → optParam Bool false →
     optParam (Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
       (fun _ _ => pure ()) →
-    optParam HttpServerLeanin.PinnedReadControls {} →
+    optParam HttpServerLeanin.ReadControls {} →
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
 
-#check (@HttpServerLeanin.serveShared :
+#check (@HttpServerLeanin.serveH1SinglePinnedBuffered :
   {cap : Nat} → HttpServerLeanin.ServerContext cap → Std.Net.SocketAddress →
     optParam (Option Nat) none →
     optParam (Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
@@ -148,17 +148,17 @@ namespace W2UpgradeContract
     (IO.Error → IO Unit) →
     IO (Except IO.Error Unit))
 
-#check (@HttpServerLeanin.StdHandler.serve :
+#check (@HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming :
   {cap : Nat} → HttpServerLeanin.ServerContext cap → LeanIn.Runtime.Listener →
     HttpServerLeanin.StdHandler.Handler →
     optParam HttpServerLeanin.StdHandler.Config {} → LeanIn.Task.EAsync IO.Error Unit)
 
-#check (@HttpServerLeanin.Compat.serve :
+#check (@HttpServerLeanin.Compat.serveH1SinglePinnedBuffered :
   {cap : Nat} → {σ : Type} → [Std.Http.Server.Handler σ] →
     HttpServerLeanin.ServerContext cap → LeanIn.Runtime.Listener → σ →
     optParam HttpServerLeanin.Compat.Config {} → LeanIn.Task.EAsync IO.Error Unit)
 
-#check (@HttpServerLeanin.serveDispatched :
+#check (@HttpServerLeanin.serveH1CarrierGroupPinnedDispatch :
   {cap : Nat} → {Context : Type} → LeanIn.Runtime.Executor cap → Context → Nat →
     Std.Net.SocketAddress →
     HttpServerLeanin.Dispatch.DispatchSelection Context →
@@ -167,7 +167,7 @@ namespace W2UpgradeContract
     optParam (Option Nat) none → optParam Bool false →
     optParam (Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit)
       (fun _ _ => pure ()) →
-    optParam HttpServerLeanin.PinnedReadControls {} →
+    optParam HttpServerLeanin.ReadControls {} →
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit))
 
 /-! ## Reporting -/
@@ -397,13 +397,13 @@ def checkServeCompleted (label : String) (completed : Bool) : IO Bool :=
     reportFailure label "the serve task had not completed after the count-bounded drain"
     pure false
 
-/-- Serve `handler` through the public group-carrier `serveUpgrade` route on a fresh executor, run
+/-- Serve `handler` through the public group-carrier `serveH1CarrierGroupPinnedStreamingUpgrade` route on a fresh executor, run
 the client program on a carrier loop and executor of its own against the published address, and
 return the client's result once the route and the client have both finished. `connections` bounds
 the route's accepts, so every check-owned connection counts once; the client receives the serving
 task itself, which is what the completion probes read. -/
 def withPinnedUpgradeRoute {α : Type} (connections : Nat)
-    (handler : HttpServerLeanin.PinnedUpgradeHandler Unit
+    (handler : HttpServerLeanin.PinnedStreamingUpgradeHandler Unit
       (HttpServerLeanin.UpgradeChannel 256))
     (onRefusal : HttpServerLeanin.HandoverRefusal → IO Unit)
     (client : Nat → RunProbe → LeanIn.Task.EAsync IO.Error α) :
@@ -412,7 +412,7 @@ def withPinnedUpgradeRoute {α : Type} (connections : Nat)
   let announce ← Announce.new
   let server : RunProbe ← IO.asTask (do
       let (_carriers, outcome) ←
-        HttpServerLeanin.serveUpgrade executor () 1 (LeanIn.Runtime.loopback 0) handler
+        HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade executor () 1 (LeanIn.Runtime.loopback 0) handler
           onRefusal (count? := some connections)
           (announce := fun address _ => Announce.publish announce address)
       match outcome with
@@ -472,7 +472,7 @@ def isClientErrorSentinel (error : IO.Error) : Bool :=
   | _ => false
 
 /-- The ordinary response the sentinel check's handler would serve if a request reached it. -/
-def sentinelHandler : HttpServerLeanin.PinnedUpgradeHandler Unit
+def sentinelHandler : HttpServerLeanin.PinnedStreamingUpgradeHandler Unit
     (HttpServerLeanin.UpgradeChannel 256) :=
   fun _ _ => pure (.response { status := { code := 200 } })
 
@@ -572,7 +572,7 @@ def c1Request : ByteArray :=
 
 /-- The handler's handover: a bodyless 101 whose continuation sends only the initials it is
 given, so the bytes on the wire after the 101 head are exactly the bytes the route handed over. -/
-def c1Handler : HttpServerLeanin.PinnedUpgradeHandler Unit
+def c1Handler : HttpServerLeanin.PinnedStreamingUpgradeHandler Unit
     (HttpServerLeanin.UpgradeChannel 256) :=
   fun _context _request =>
     pure (.handover
@@ -621,7 +621,7 @@ def c2Request (target : String) : ByteArray :=
 
 /-- `/refuse` asks to hand over under a non-101 status; `/ordinary` is the ordinary response on
 the same listener that proves the route is still serving. -/
-def c2Handler : HttpServerLeanin.PinnedUpgradeHandler Unit
+def c2Handler : HttpServerLeanin.PinnedStreamingUpgradeHandler Unit
     (HttpServerLeanin.UpgradeChannel 256) :=
   fun _context request =>
     if request.head.target == c2RefuseTarget then
@@ -779,7 +779,7 @@ def entityChunkedRequest : ByteArray :=
 
 /-- Every target asks to hand over under a bodyless 101; the request's framing alone must decide
 whether the route admits the handover. -/
-def entityHandler : HttpServerLeanin.PinnedUpgradeHandler Unit
+def entityHandler : HttpServerLeanin.PinnedStreamingUpgradeHandler Unit
     (HttpServerLeanin.UpgradeChannel 256) :=
   fun _context request =>
     if request.head.target == entityTarget
@@ -942,7 +942,7 @@ def c8OrdinaryRequest : ByteArray :=
 
 /-- Every handover target asks for a bodyless 101 whose fields are that target's own; the ordinary
 target answers with the finite body the final exchange parses. -/
-def c8Handler : HttpServerLeanin.PinnedUpgradeHandler Unit
+def c8Handler : HttpServerLeanin.PinnedStreamingUpgradeHandler Unit
     (HttpServerLeanin.UpgradeChannel 256) :=
   fun _context request =>
     let target := request.head.target

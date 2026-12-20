@@ -33,7 +33,7 @@
   Under `.mailbox` the typed work item implements `Dispatch.MailboxJob` here without touching
   `Dispatch.lean`, so the dispatch seam does not depend on how a handler is authored.
 
-  Handler response sources run on `servePinned`'s blocking pool (`BlockingPool`) through the pool
+  Handler response sources run on `serveGroupCarriersPinned`'s blocking pool (`BlockingPool`) through the pool
   the route's pinned entrypoint creates. Inline response delivery streams by default: with
   `inlineResponsePrefetch := false` (the default) every inline response body source takes the
   generic streaming machine, writing HEADERS before opening or pulling the source and pulling to
@@ -76,7 +76,7 @@ open HttpServerLeanin.Dispatch
 
 /-! ## The public HTTP/2 handler surface -/
 
-/-- How `serveH2` dispatches one request stream's handler computation. -/
+/-- How `serveH2CarrierGroupPinnedStreaming` dispatches one request stream's handler computation. -/
 inductive H2Dispatch where
   /-- The default: each request stream gets one bounded mailbox channel and one worker computation
   spawned on the executor. -/
@@ -107,7 +107,7 @@ structure H2BodyReader where
   /-- The next observation from the body. -/
   next : LeanIn.Task.EAsync IO.Error H2BodyRead
 
-/-- A request as `serveH2` delivers it to an `H2Handler`: its stream identity, its parsed head,
+/-- A request as `serveH2CarrierGroupPinnedStreaming` delivers it to an `H2StreamingHandler`: its stream identity, its parsed head,
 and a live cursor over the body octets in the cumulative offset order the pure core defined. -/
 structure H2Request where
   /-- The client stream identifier this request occupies. -/
@@ -122,8 +122,13 @@ computation. Under the default `.mailbox` dispatch the handler runs off the conn
 lane, its body pulls are the stream mailbox's receives, and its response body source's IO work
 runs on the route's blocking pool; under `.inline` the owner lane runs the handler computation
 itself over its buffered request body. -/
-abbrev H2Handler (Context : Type) :=
+abbrev H2StreamingHandler (Context : Type) :=
   Context → H2Request → LeanIn.Task.EAsync IO.Error Http.Server.Response
+
+/-- Deprecated alias of `H2StreamingHandler`. -/
+@[deprecated "use HttpServerLeanin.H2StreamingHandler" (since := "2026-12-20")]
+abbrev H2Handler (Context : Type) :=
+  H2StreamingHandler Context
 
 /-- The HTTP/2 route's options. `serverSettings` is what the server advertises in its initial
 SETTINGS frame and applies to inbound frames; `dispatch` selects how each request stream's handler
@@ -139,7 +144,7 @@ structure H2Options where
   (default the route's live clock), an optional relative deadline and an optional caller-owned
   stop arm. The default empty value preserves the route's read behavior: live clock, no deadline
   and no stop arm. -/
-  readControls : PinnedReadControls := {}
+  readControls : ReadControls := {}
   /-- Opt in to the bounded buffered inline response fast path. Default `false` streams every
   inline response body source through the unchanged generic inline branch, writing `HEADERS`
   before opening or pulling the source and pulling to the source's terminal `.end`. When `true`,
@@ -157,7 +162,7 @@ structure H2InlineOptions where
   /-- The server's advertised HTTP/2 settings. -/
   serverSettings : Http.H2.ServerSettings := {}
   /-- Per-call controls for the connection reader's reads. Default `{}`. -/
-  readControls : PinnedReadControls := {}
+  readControls : ReadControls := {}
   /-- Opt in to the bounded buffered inline response fast path. Default `false` streams every
   inline response body source through the unchanged generic inline branch, writing `HEADERS`
   before opening or pulling the source and pulling to the source's terminal `.end`. When `true`,
@@ -175,7 +180,7 @@ head-only and otherwise ineligible responses keep the streaming delivery machine
 response while `inlineResponsePrefetch` is its default `false`. -/
 def h2InlineResponseBufferLimit : Nat := 4096
 
-/-- One failure observation `serveH2` reports through its required `onFailure` callback. A
+/-- One failure observation `serveH2CarrierGroupPinnedStreaming` reports through its required `onFailure` callback. A
 stream-scoped failure is local to one stream and leaves the connection serving its siblings; a
 connection-scoped failure ends the connection after its GOAWAY. -/
 inductive H2Failure where
@@ -419,7 +424,7 @@ private def describeServerError (error : Http.H2.Server.ServerError) : String :=
 
 /-! ## Stage timing and crossing-count instrumentation
 
-  The route reads `H2_STAGE_INSTRUMENT` once when `serveH2` starts. The value is the dump path,
+  The route reads `H2_STAGE_INSTRUMENT` once when `serveH2CarrierGroupPinnedStreaming` starts. The value is the dump path,
   optionally followed by `|N` to sample one request in `N` (default 64; the first request of each
   cycle is sampled). An empty value uses `/tmp/h2-stage-instrument.dump`. When the variable is
   absent the private handle is `none` and every stage point takes the dormant branch without
@@ -2967,7 +2972,7 @@ private async def connectionMachine (pc : LeanIn.Runtime.PinnedConn)
 connection's one long-lived compiled machine through the connection route. -/
 private def serveConnection {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (pool : LeanIn.Runtime.BlockingPool)
-    (context : Context) (handler : H2Handler Context)
+    (context : Context) (handler : H2StreamingHandler Context)
     (onFailure : H2Failure → IO Unit) (options : H2Options)
     (onAccepted? : Option (Option Nat → IO Unit))
     (instrument? : Option StageInstrument)
@@ -3057,13 +3062,13 @@ and its head and body are framed in one write batch where flow control allows; l
 unknown-length, trailer-bearing and head-only inline responses keep the streaming machine. Under
 `.mailbox` dispatch the option is ignored and the mailbox response machine is unchanged. The route
 is h2c only, with no admission bound; `handlerContext` is the caller's own value, `count?`,
-`forceHandoff` and `announce` are the group startup controls `serve` exposes. When `onAccepted?` is `some observe`,
+`forceHandoff` and `announce` are the group startup controls `serveH1CarrierGroupPinnedStreaming` exposes. When `onAccepted?` is `some observe`,
 each accepted connection calls public `PinnedConn.acceptedLoopId?` once on its owner lane and
 passes the result to `observe` before that connection is served; `none` performs no observation
 call. -/
-def serveH2 {cap : Nat} {Context : Type}
+def serveH2CarrierGroupPinnedStreaming {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
-    (address : Std.Net.SocketAddress) (handler : H2Handler Context)
+    (address : Std.Net.SocketAddress) (handler : H2StreamingHandler Context)
     (onFailure : H2Failure → IO Unit)
     (options : H2Options := {})
     (count? : Option Nat := none) (forceHandoff : Bool := false)
@@ -3074,7 +3079,7 @@ def serveH2 {cap : Nat} {Context : Type}
   let instrument ← H2Internal.StageInstrument.start
   let result ←
     try
-      servePinned executor p address count? forceHandoff announce (fun pool pc =>
+      serveGroupCarriersPinned executor p address count? forceHandoff announce (fun pool pc =>
         H2Internal.serveConnection executor pool handlerContext handler onFailure options
           onAccepted? instrument pc)
     catch error =>
@@ -3083,22 +3088,37 @@ def serveH2 {cap : Nat} {Context : Type}
   H2Internal.StageInstrument.dump instrument
   pure result
 
+/-- Deprecated alias of `serveH2CarrierGroupPinnedStreaming`. -/
+@[deprecated "use HttpServerLeanin.serveH2CarrierGroupPinnedStreaming" (since := "2026-12-20")]
+def serveH2 {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress) (handler : H2StreamingHandler Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2Options := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onAccepted? : Option (Option Nat → IO Unit) := none) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  serveH2CarrierGroupPinnedStreaming executor handlerContext p address handler onFailure
+    options count? forceHandoff announce onAccepted?
+
 /-- Serve HTTP/2 on LeanIn's pinned group-carrier route with a fixed inline handler dispatch: the
-h2-shared serving shape. The group accepts on `p` carriers of `executor`, so every accepted
+`h2-carrier-group-pinned-streaming-inline` serving shape. The group accepts on `p` carriers of `executor`, so every accepted
 connection is a `PinnedConn` body owned by the loop that accepted it, and the route's handler
 dispatch is fixed `.inline`: no per-stream mailbox channel, worker computation, or channel work
 item is created, the connection's owner lane buffers the request body and runs each stream's
 handler computation itself, and within one connection the next inline stream's handler starts only
-after the previous one returns. The route is `serveH2` with `dispatch := .inline`;
+after the previous one returns. The route is `serveH2CarrierGroupPinnedStreaming` with `dispatch := .inline`;
 `H2InlineOptions` carries only the advertised `serverSettings`, the connection reader's
 `readControls`, and the `inlineResponsePrefetch` fast-path opt-in (enabled by `true`, streaming
 when `false`), so a mailbox dispatch is unrepresentable. Connection machine, reader, writer, body
 cursors, failure policy, blocking-pool response sources, stage instrument, and the `count?`,
-`forceHandoff` and `announce` group startup controls are those of `serveH2` unchanged, and
+`forceHandoff` and `announce` group startup controls are those of `serveH2CarrierGroupPinnedStreaming` unchanged, and
 `onAccepted?` carries the same optional accepted-connection observation. -/
-def serveH2Inline {cap : Nat} {Context : Type}
+def serveH2CarrierGroupPinnedStreamingInline {cap : Nat} {Context : Type}
     (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
-    (address : Std.Net.SocketAddress) (handler : H2Handler Context)
+    (address : Std.Net.SocketAddress) (handler : H2StreamingHandler Context)
     (onFailure : H2Failure → IO Unit)
     (options : H2InlineOptions := {})
     (count? : Option Nat := none) (forceHandoff : Bool := false)
@@ -3106,11 +3126,26 @@ def serveH2Inline {cap : Nat} {Context : Type}
       fun _ _ => pure ())
     (onAccepted? : Option (Option Nat → IO Unit) := none) :
     IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
-  serveH2 executor handlerContext p address handler onFailure
+  serveH2CarrierGroupPinnedStreaming executor handlerContext p address handler onFailure
     { serverSettings := options.serverSettings, dispatch := .inline,
       readControls := options.readControls,
       inlineResponsePrefetch := options.inlineResponsePrefetch }
     count? forceHandoff announce onAccepted?
+
+/-- Deprecated alias of `serveH2CarrierGroupPinnedStreamingInline`. -/
+@[deprecated "use HttpServerLeanin.serveH2CarrierGroupPinnedStreamingInline" (since := "2026-12-20")]
+def serveH2Inline {cap : Nat} {Context : Type}
+    (executor : LeanIn.Runtime.Executor cap) (handlerContext : Context) (p : Nat)
+    (address : Std.Net.SocketAddress) (handler : H2StreamingHandler Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2InlineOptions := {})
+    (count? : Option Nat := none) (forceHandoff : Bool := false)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ())
+    (onAccepted? : Option (Option Nat → IO Unit) := none) :
+    IO (LeanIn.Runtime.Carriers cap × Except IO.Error Unit) :=
+  serveH2CarrierGroupPinnedStreamingInline executor handlerContext p address handler onFailure
+    options count? forceHandoff announce onAccepted?
 
 /-- The caller-owned HTTP/2 route's response-source blocking-pool width, matching the H1 pinned
 routes' `streamingPoolWidth`. -/
@@ -3120,18 +3155,18 @@ private def serveH2SharedPoolWidth : Nat := 4
 `Runtime.servePinned`: one caller-owned `CarrierLoop` accept with `count?`, `announce`
 and close-once rollback in the runtime; every accepted `PinnedConn` gets a non-blocking
 `PinnedConn → Pinned Unit` body on the accepting worker's owner lane with pinned delivery
-installed. The connection core is `serveH2`'s unchanged with fixed `.inline` stream dispatch,
+installed. The connection core is `serveH2CarrierGroupPinnedStreaming`'s unchanged with fixed `.inline` stream dispatch,
 and `H2InlineOptions.inlineResponsePrefetch` enables the bounded buffered inline response fast
-path exactly as on `serveH2Inline`; the route owns and shuts down its response-source blocking
-pool and reads the diagnostic `H2_STAGE_INSTRUMENT` exactly as `serveH2` does. Returns the
+path exactly as on `serveH2CarrierGroupPinnedStreamingInline`; the route owns and shuts down its response-source blocking
+pool and reads the diagnostic `H2_STAGE_INSTRUMENT` exactly as `serveH2CarrierGroupPinnedStreaming` does. Returns the
 runtime's typed
 refusal/failure result unchanged. -/
-def serveH2Shared {cap : Nat} {Context : Type}
+def serveH2SinglePinnedStreaming {cap : Nat} {Context : Type}
     (loop : LeanIn.Runtime.Io.CarrierLoop)
     (executor : LeanIn.Runtime.Executor cap)
     (handlerContext : Context)
     (address : Std.Net.SocketAddress)
-    (handler : H2Handler Context)
+    (handler : H2StreamingHandler Context)
     (onFailure : H2Failure → IO Unit)
     (options : H2InlineOptions := {})
     (count? : Option Nat := none)
@@ -3158,5 +3193,22 @@ def serveH2Shared {cap : Nat} {Context : Type}
       throw error
   H2Internal.StageInstrument.dump instrument
   pure result
+
+/-- Deprecated alias of `serveH2SinglePinnedStreaming`. -/
+@[deprecated "use HttpServerLeanin.serveH2SinglePinnedStreaming" (since := "2026-12-20")]
+def serveH2Shared {cap : Nat} {Context : Type}
+    (loop : LeanIn.Runtime.Io.CarrierLoop)
+    (executor : LeanIn.Runtime.Executor cap)
+    (handlerContext : Context)
+    (address : Std.Net.SocketAddress)
+    (handler : H2StreamingHandler Context)
+    (onFailure : H2Failure → IO Unit)
+    (options : H2InlineOptions := {})
+    (count? : Option Nat := none)
+    (announce : Std.Net.SocketAddress → LeanIn.Runtime.ListenerRoute → IO Unit :=
+      fun _ _ => pure ()) :
+    IO (Except LeanIn.Runtime.PinnedServeFailure Unit) :=
+  serveH2SinglePinnedStreaming loop executor handlerContext address handler onFailure
+    options count? announce
 
 end HttpServerLeanin

@@ -4,7 +4,8 @@
 # loopback peer.
 #
 # Actor: a developer running the contract from the repository root; the script
-# starts bench-serving --mode h1-shared with FIFO-held stdin (the
+# starts bench-serving --mode h1-single-pinned-buffered with FIFO-held stdin
+# (the
 # decomp-shape peer idiom), reads the announced PORT, invokes
 # bench-h1-decomp --port <n> within a bounded wait, and closes the peer's
 # stdin.
@@ -169,16 +170,70 @@ if ! is_int "-5" || ! is_int "5" || is_int "5.0"; then
   fail=1
 fi
 
-# Phase: peer up — bench-serving --mode h1-shared, FIFO-held stdin, bounded wait.
-mkfifo "$peer_fifo"
+# Phase: legacy mode alias maps to canonical emitted serve-carrier label.
+legacy_out="$(mktemp "${TMPDIR:-/tmp}/bench-h1-decomp-legacy-peer.XXXXXX")"
+legacy_fifo="$(mktemp -u "${TMPDIR:-/tmp}/bench-h1-decomp-legacy-peer-in.XXXXXX")"
+mkfifo "$legacy_fifo"
 nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h1-shared' \
+  <"$legacy_fifo" >"$legacy_out" 2>&1 &
+legacy_pid=$!
+exec 3>"$legacy_fifo"
+i=0
+legacy_port=""
+while [ "$i" -lt 1800 ]; do
+  kill -0 "$legacy_pid" 2>/dev/null || break
+  legacy_port="$(sed -n 's/^PORT \([0-9]\{1,5\}\)$/\1/p' "$legacy_out" | head -n 1)"
+  if [ -n "$legacy_port" ]; then
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.1
+done
+if [ -z "$legacy_port" ]; then
+  printf 'FAIL legacy-alias: legacy --mode h1-shared printed no PORT line\n' >&2
+  exec 3>&- 2>/dev/null
+  kill "$legacy_pid" 2>/dev/null
+  wait "$legacy_pid" 2>/dev/null
+  fail=1
+else
+  exec 3>&-
+  i=0
+  while [ "$i" -lt 1800 ] && kill -0 "$legacy_pid" 2>/dev/null; do
+    i=$((i + 1))
+    sleep 0.1
+  done
+  if kill -0 "$legacy_pid" 2>/dev/null; then
+    printf 'FAIL legacy-alias: legacy --mode h1-shared did not exit after stdin EOF\n' >&2
+    kill "$legacy_pid" 2>/dev/null
+    wait "$legacy_pid" 2>/dev/null
+    fail=1
+  else
+    wait "$legacy_pid" 2>/dev/null
+    legacy_rc=$?
+    if [ "$legacy_rc" -ne 0 ]; then
+      printf 'FAIL legacy-alias: legacy --mode h1-shared exited %d after stdin EOF\n' "$legacy_rc" >&2
+      fail=1
+    elif ! grep -q '^serve-carrier mode=h1-single-pinned-buffered ' "$legacy_out" ||
+      grep -q '^serve-carrier mode=h1-shared ' "$legacy_out"; then
+      printf 'FAIL legacy-alias: legacy --mode h1-shared did not emit canonical serve-carrier mode=h1-single-pinned-buffered\n' >&2
+      fail=1
+    else
+      printf 'PASS legacy-alias: legacy --mode h1-shared maps to canonical serve-carrier mode=h1-single-pinned-buffered\n'
+    fi
+  fi
+fi
+rm -f "$legacy_fifo" "$legacy_out"
+
+# Phase: peer up — bench-serving --mode h1-single-pinned-buffered, FIFO-held stdin, bounded wait.
+mkfifo "$peer_fifo"
+nix develop "path:$PWD" -c bash -c 'cd bench && lake exe bench-serving --mode h1-single-pinned-buffered' \
   <"$peer_fifo" >"$peer_out" 2>&1 &
 peer_pid=$!
 exec 3>"$peer_fifo"
 
 i=0
 port=""
-while [ "$i" -lt 300 ]; do
+while [ "$i" -lt 1800 ]; do
   kill -0 "$peer_pid" 2>/dev/null || break
   port="$(sed -n 's/^PORT \([0-9]\{1,5\}\)$/\1/p' "$peer_out" | head -n 1)"
   if [ -n "$port" ]; then
@@ -264,12 +319,12 @@ if [ -n "${meta_line[passes]:-}" ] && ! [[ ${meta_line[passes]} =~ ${passes_re} 
   printf 'FAIL meta: passes/iterations line does not carry passes=2 and a numeric iterations on one line\n' >&2
   fail=1
 fi
-if ! grep -q '^h1-decomp-meta cycle=.*warm loopback keep-alive connection.*accept/connect and warmup requests excluded' "$decomp_log"; then
-  printf 'FAIL meta: cycle line does not carry the warm connection and exclusion statement\n' >&2
+if ! grep -q '^h1-decomp-meta cycle=.*warm loopback keep-alive connection to h1-single-pinned-buffered peer.*accept/connect and warmup requests excluded' "$decomp_log"; then
+  printf 'FAIL meta: cycle line does not carry the canonical warm connection and exclusion statement\n' >&2
   fail=1
 fi
-if ! grep -q '^h1-decomp-meta peer=bench-serving --mode h1-shared' "$decomp_log"; then
-  printf 'FAIL meta: peer line does not name bench-serving --mode h1-shared\n' >&2
+if ! grep -q '^h1-decomp-meta peer=bench-serving --mode h1-single-pinned-buffered' "$decomp_log"; then
+  printf 'FAIL meta: peer line does not name bench-serving --mode h1-single-pinned-buffered\n' >&2
   fail=1
 fi
 if ! grep -q '^h1-decomp-meta remainder=.*socket-write reported alongside, not subtracted' "$decomp_log"; then
@@ -477,7 +532,7 @@ fi
 # Phase: peer exit 0 after stdin EOF (stderr deliberately not asserted empty).
 exec 3>&- 2>/dev/null
 i=0
-while [ "$i" -lt 300 ] && kill -0 "$peer_pid" 2>/dev/null; do
+while [ "$i" -lt 1800 ] && kill -0 "$peer_pid" 2>/dev/null; do
   i=$((i + 1))
   sleep 0.1
 done

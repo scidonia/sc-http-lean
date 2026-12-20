@@ -9,31 +9,39 @@
 # and this driver's stdout and exit status. Nothing inside the routes or runtime is reached.
 #
 # Fixed arms (declared order, 17 total):
-#   h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8
-#   h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8
-#   h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8
-#   h1-single-pinned-1
-#   h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8
+#   h1-carrier-group-queued-buffered-1 h1-carrier-group-queued-buffered-2
+#   h1-carrier-group-queued-buffered-4 h1-carrier-group-queued-buffered-8
+#   h1-carrier-group-pinned-buffered-1 h1-carrier-group-pinned-buffered-2
+#   h1-carrier-group-pinned-buffered-4 h1-carrier-group-pinned-buffered-8
+#   h1-single-queued-buffered-1 h1-single-queued-buffered-2
+#   h1-single-queued-buffered-4 h1-single-queued-buffered-8
+#   h1-single-pinned-streaming-1
+#   h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2
+#   h2-carrier-group-pinned-streaming-inline-4 h2-carrier-group-pinned-streaming-inline-8
 # Arm mapping (carrier-group arms: n workers = n carriers = n acceptors, one per carrier/worker;
-# h1-single-queued-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers;
-# h1-single-pinned-1: 1 acceptor on the caller-owned loop and worker 0 on that loop):
-#   h1-shared-n -> bench-serving --mode h1-shared-group --workers n -> route serveSharedGroup
+# h1-single-queued-buffered-n: 1 dedicated acceptor on the caller-owned loop + n queued pool
+# workers; h1-single-pinned-streaming-1: 1 acceptor on the caller-owned loop and worker 0 on that
+# loop):
+#   h1-carrier-group-queued-buffered-n -> bench-serving --mode h1-carrier-group-queued-buffered --workers n
+#                  -> route serveH1CarrierGroupQueuedBuffered
 #                  topology=carrier-group placement=queued handler_contract=buffered protocol=h1
-#   h1-pinned-buffered-n -> bench-serving --mode h1-pinned-buffered --workers n
-#                           -> route servePinnedBufferedGroup
+#   h1-carrier-group-pinned-buffered-n -> bench-serving --mode h1-carrier-group-pinned-buffered --workers n
+#                  -> route serveH1CarrierGroupPinnedBuffered
 #                  topology=carrier-group placement=pinned handler_contract=buffered protocol=h1
-#   h1-single-queued-n -> bench-serving --mode h1-single-queued --workers n
-#                         -> route serveSingleQueuedBuffered
+#   h1-single-queued-buffered-n -> bench-serving --mode h1-single-queued-buffered --workers n
+#                  -> route serveH1SingleQueuedBuffered
 #                  topology=single placement=queued handler_contract=buffered protocol=h1
-#   h1-single-pinned-1 -> bench-serving --mode h1-single-pinned --workers 1
-#                         -> route serveSinglePinnedStreaming
-#                         topology=single placement=pinned handler_contract=streaming protocol=h1
-#   h2-shared-n -> bench-serving --mode h2-shared --workers n -> route serveH2Inline
+#   h1-single-pinned-streaming-1 -> bench-serving --mode h1-single-pinned-streaming --workers 1
+#                  -> route serveH1SinglePinnedStreaming
+#                  topology=single placement=pinned handler_contract=streaming protocol=h1
+#   h2-carrier-group-pinned-streaming-inline-n -> bench-serving --mode h2-carrier-group-pinned-streaming-inline --workers n
+#                  -> route serveH2CarrierGroupPinnedStreamingInline
 #                  topology=carrier-group placement=pinned handler_contract=streaming protocol=h2
 #
+# Legacy arm tokens (h1-shared-n, h1-pinned-buffered-n, h1-single-queued-n, h1-single-pinned-1,
+# h2-shared-n) are accepted as deprecated input aliases and map to the same canonical arms.
 # The driver measures these carrier-group and single-topology shapes; the historical single
-# shapes (`serveShared`: single / pinned / buffered / h1, `serveH2Shared`: single / pinned /
-# streaming / h2) are not arms of this driver.
+# shapes (serveH1SinglePinnedBuffered, serveH2SinglePinnedStreaming) are not arms of this driver.
 #
 # Each round runs all seventeen arms; odd rounds run the declared order, even rounds the exact
 # reverse order. Every run uses one h2load duration-mode invocation with a same-process
@@ -67,7 +75,7 @@
 #     --rounds 2 --warmup-seconds 2 --measure-seconds 1 --out /tmp/shared-scaling-dry
 set -u
 
-declared_arms=(h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h1-single-pinned-1 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8)
+declared_arms=(h1-carrier-group-queued-buffered-1 h1-carrier-group-queued-buffered-2 h1-carrier-group-queued-buffered-4 h1-carrier-group-queued-buffered-8 h1-carrier-group-pinned-buffered-1 h1-carrier-group-pinned-buffered-2 h1-carrier-group-pinned-buffered-4 h1-carrier-group-pinned-buffered-8 h1-single-queued-buffered-1 h1-single-queued-buffered-2 h1-single-queued-buffered-4 h1-single-queued-buffered-8 h1-single-pinned-streaming-1 h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2 h2-carrier-group-pinned-streaming-inline-4 h2-carrier-group-pinned-streaming-inline-8)
 rounds=5
 warmup_seconds=2
 measure_seconds=10
@@ -113,31 +121,26 @@ repository root through the dev shell. The driver builds bench-serving once and 
 built binary directly.
 
 Fixed arms (declared order, 17 total):
-  h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8
-  h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8
-  h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8
-  h1-single-pinned-1
-  h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8
+  h1-carrier-group-queued-buffered-1 h1-carrier-group-queued-buffered-2 h1-carrier-group-queued-buffered-4 h1-carrier-group-queued-buffered-8
+  h1-carrier-group-pinned-buffered-1 h1-carrier-group-pinned-buffered-2 h1-carrier-group-pinned-buffered-4 h1-carrier-group-pinned-buffered-8
+  h1-single-queued-buffered-1 h1-single-queued-buffered-2 h1-single-queued-buffered-4 h1-single-queued-buffered-8
+  h1-single-pinned-streaming-1
+  h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2 h2-carrier-group-pinned-streaming-inline-4 h2-carrier-group-pinned-streaming-inline-8
 
 Arm mapping (carrier-group arms: n workers = n carriers = n acceptors, one per carrier/worker;
-h1-single-queued-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers;
-h1-single-pinned-1: 1 acceptor on the caller-owned loop and worker 0 on that loop):
-  h1-shared-n  -> bench-serving --mode h1-shared-group --workers n -> route=serveSharedGroup
-                  topology=carrier-group placement=queued handler_contract=buffered protocol=h1
-  h1-pinned-buffered-n -> bench-serving --mode h1-pinned-buffered --workers n
-                  -> route=servePinnedBufferedGroup
-                  topology=carrier-group placement=pinned handler_contract=buffered protocol=h1
-  h1-single-queued-n -> bench-serving --mode h1-single-queued --workers n
-                  -> route=serveSingleQueuedBuffered
-                  topology=single placement=queued handler_contract=buffered protocol=h1
-  h1-single-pinned-1 -> bench-serving --mode h1-single-pinned --workers 1
-                  -> route=serveSinglePinnedStreaming
-                  topology=single placement=pinned handler_contract=streaming protocol=h1
-  h2-shared-n  -> bench-serving --mode h2-shared --workers n -> route=serveH2Inline
-                  topology=carrier-group placement=pinned handler_contract=streaming protocol=h2
+h1-single-queued-buffered-n: 1 dedicated acceptor on the caller-owned loop + n queued pool
+workers; h1-single-pinned-streaming-1: 1 acceptor on the caller-owned loop and worker 0 on that
+loop):
+  h1-carrier-group-queued-buffered-n -> bench-serving --mode h1-carrier-group-queued-buffered --workers n -> route=serveH1CarrierGroupQueuedBuffered topology=carrier-group placement=queued handler_contract=buffered protocol=h1
+  h1-carrier-group-pinned-buffered-n -> bench-serving --mode h1-carrier-group-pinned-buffered --workers n -> route=serveH1CarrierGroupPinnedBuffered topology=carrier-group placement=pinned handler_contract=buffered protocol=h1
+  h1-single-queued-buffered-n -> bench-serving --mode h1-single-queued-buffered --workers n -> route=serveH1SingleQueuedBuffered topology=single placement=queued handler_contract=buffered protocol=h1
+  h1-single-pinned-streaming-1 -> bench-serving --mode h1-single-pinned-streaming --workers 1 -> route=serveH1SinglePinnedStreaming topology=single placement=pinned handler_contract=streaming protocol=h1
+  h2-carrier-group-pinned-streaming-inline-n -> bench-serving --mode h2-carrier-group-pinned-streaming-inline --workers n -> route=serveH2CarrierGroupPinnedStreamingInline topology=carrier-group placement=pinned handler_contract=streaming protocol=h2
 
 Only these carrier-group and single-topology shapes are measured; the historical single shapes
-(serveShared, serveH2Shared) are not arms of this driver.
+(serveH1SinglePinnedBuffered, serveH2SinglePinnedStreaming) are not arms of this driver.
+Legacy arm tokens (h1-shared-n, h1-pinned-buffered-n, h1-single-queued-n, h1-single-pinned-1,
+h2-shared-n) are accepted as deprecated input aliases.
 
 Alternation: odd rounds run the declared arm order; even rounds run the exact reverse order.
 
@@ -202,6 +205,18 @@ cleanup_current() {
 fail() {
   printf 'FAIL %s\n' "$*" >&2
   exit 1
+}
+
+canonical_arm() {
+  # $1 = canonical arm or legacy arm alias; echoes the canonical arm name.
+  case "$1" in
+  h1-shared-[0-9]*) printf 'h1-carrier-group-queued-buffered-%s\n' "${1##*-}" ;;
+  h1-pinned-buffered-[0-9]*) printf 'h1-carrier-group-pinned-buffered-%s\n' "${1##*-}" ;;
+  h1-single-queued-[0-9]*) printf 'h1-single-queued-buffered-%s\n' "${1##*-}" ;;
+  h1-single-pinned-[0-9]*) printf 'h1-single-pinned-streaming-%s\n' "${1##*-}" ;;
+  h2-shared-[0-9]*) printf 'h2-carrier-group-pinned-streaming-inline-%s\n' "${1##*-}" ;;
+  *) printf '%s\n' "$1" ;;
+  esac
 }
 
 trap 'cleanup_current' EXIT
@@ -416,6 +431,7 @@ if [ "$paired_mode" -eq 1 ]; then
     declare -A seen_arms=()
     for arm_entry in "${parsed_arms[@]}"; do
       [ -n "$arm_entry" ] || fail "--arms contains an empty entry"
+      arm_entry="$(canonical_arm "$arm_entry")"
       if ! arm_is_declared "$arm_entry"; then
         fail "--arms entry is not a declared arm: '$arm_entry'"
       fi
@@ -607,22 +623,22 @@ mkdir -p "$out_dir" || fail "could not create output directory $out_dir"
 
 arm_mode() {
   case "$1" in
-  h1-shared-*) printf 'h1-shared-group\n' ;;
-  h1-pinned-buffered-*) printf 'h1-pinned-buffered\n' ;;
-  h1-single-queued-*) printf 'h1-single-queued\n' ;;
-  h1-single-pinned-*) printf 'h1-single-pinned\n' ;;
-  h2-shared-*) printf 'h2-shared\n' ;;
+  h1-carrier-group-queued-buffered-*) printf 'h1-carrier-group-queued-buffered\n' ;;
+  h1-carrier-group-pinned-buffered-*) printf 'h1-carrier-group-pinned-buffered\n' ;;
+  h1-single-queued-buffered-*) printf 'h1-single-queued-buffered\n' ;;
+  h1-single-pinned-streaming-*) printf 'h1-single-pinned-streaming\n' ;;
+  h2-carrier-group-pinned-streaming-inline-*) printf 'h2-carrier-group-pinned-streaming-inline\n' ;;
   *) return 1 ;;
   esac
 }
 
 arm_route() {
   case "$1" in
-  h1-shared-*) printf 'serveSharedGroup\n' ;;
-  h1-pinned-buffered-*) printf 'servePinnedBufferedGroup\n' ;;
-  h1-single-queued-*) printf 'serveSingleQueuedBuffered\n' ;;
-  h1-single-pinned-*) printf 'serveSinglePinnedStreaming\n' ;;
-  h2-shared-*) printf 'serveH2Inline\n' ;;
+  h1-carrier-group-queued-buffered-*) printf 'serveH1CarrierGroupQueuedBuffered\n' ;;
+  h1-carrier-group-pinned-buffered-*) printf 'serveH1CarrierGroupPinnedBuffered\n' ;;
+  h1-single-queued-buffered-*) printf 'serveH1SingleQueuedBuffered\n' ;;
+  h1-single-pinned-streaming-*) printf 'serveH1SinglePinnedStreaming\n' ;;
+  h2-carrier-group-pinned-streaming-inline-*) printf 'serveH2CarrierGroupPinnedStreamingInline\n' ;;
   *) return 1 ;;
   esac
 }
@@ -633,49 +649,49 @@ arm_workers() {
 
 arm_protocol() {
   case "$1" in
-  h1-shared-*) printf 'h1\n' ;;
-  h1-pinned-buffered-*) printf 'h1\n' ;;
-  h1-single-queued-*) printf 'h1\n' ;;
-  h1-single-pinned-*) printf 'h1\n' ;;
-  h2-shared-*) printf 'h2\n' ;;
+  h1-carrier-group-queued-buffered-*) printf 'h1\n' ;;
+  h1-carrier-group-pinned-buffered-*) printf 'h1\n' ;;
+  h1-single-queued-buffered-*) printf 'h1\n' ;;
+  h1-single-pinned-streaming-*) printf 'h1\n' ;;
+  h2-carrier-group-pinned-streaming-inline-*) printf 'h2\n' ;;
   *) return 1 ;;
   esac
 }
 
 arm_placement() {
   case "$1" in
-  h1-shared-*) printf 'queued\n' ;;
-  h1-pinned-buffered-*) printf 'pinned\n' ;;
-  h1-single-queued-*) printf 'queued\n' ;;
-  h1-single-pinned-*) printf 'pinned\n' ;;
-  h2-shared-*) printf 'pinned\n' ;;
+  h1-carrier-group-queued-buffered-*) printf 'queued\n' ;;
+  h1-carrier-group-pinned-buffered-*) printf 'pinned\n' ;;
+  h1-single-queued-buffered-*) printf 'queued\n' ;;
+  h1-single-pinned-streaming-*) printf 'pinned\n' ;;
+  h2-carrier-group-pinned-streaming-inline-*) printf 'pinned\n' ;;
   *) return 1 ;;
   esac
 }
 
 arm_handler_contract() {
   case "$1" in
-  h1-shared-*) printf 'buffered\n' ;;
-  h1-pinned-buffered-*) printf 'buffered\n' ;;
-  h1-single-queued-*) printf 'buffered\n' ;;
-  h1-single-pinned-*) printf 'streaming\n' ;;
-  h2-shared-*) printf 'streaming\n' ;;
+  h1-carrier-group-queued-buffered-*) printf 'buffered\n' ;;
+  h1-carrier-group-pinned-buffered-*) printf 'buffered\n' ;;
+  h1-single-queued-buffered-*) printf 'buffered\n' ;;
+  h1-single-pinned-streaming-*) printf 'streaming\n' ;;
+  h2-carrier-group-pinned-streaming-inline-*) printf 'streaming\n' ;;
   *) return 1 ;;
   esac
 }
 
 arm_topology() {
   case "$1" in
-  h1-shared-* | h1-pinned-buffered-* | h2-shared-*) printf 'carrier-group\n' ;;
-  h1-single-queued-* | h1-single-pinned-*) printf 'single\n' ;;
+  h1-carrier-group-queued-buffered-* | h1-carrier-group-pinned-buffered-* | h2-carrier-group-pinned-streaming-inline-*) printf 'carrier-group\n' ;;
+  h1-single-queued-buffered-* | h1-single-pinned-streaming-*) printf 'single\n' ;;
   *) return 1 ;;
   esac
 }
 
 arm_acceptors() {
   case "$1" in
-  h1-shared-* | h1-pinned-buffered-* | h2-shared-*) printf '%s\n' "${1##*-}" ;;
-  h1-single-queued-* | h1-single-pinned-*) printf '1\n' ;;
+  h1-carrier-group-queued-buffered-* | h1-carrier-group-pinned-buffered-* | h2-carrier-group-pinned-streaming-inline-*) printf '%s\n' "${1##*-}" ;;
+  h1-single-queued-buffered-* | h1-single-pinned-streaming-*) printf '1\n' ;;
   *) return 1 ;;
   esac
 }
@@ -720,7 +736,7 @@ printf 'scaling-meta h2_streams=%s\n' "$h2_streams"
 printf 'scaling-meta alternation=%s\n' "odd rounds run the declared arm order; even rounds run the exact reverse order"
 printf 'scaling-meta mode_mapping=%s\n' "$mode_mapping_entries"
 printf 'scaling-meta route_mapping=%s\n' "$route_mapping_entries"
-printf 'scaling-meta count_convention=%s\n' "carrier-group arms: n workers = n carriers = n acceptors, one per carrier (one acceptor per carrier/worker); h1-single-queued-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers; h1-single-pinned-1: 1 acceptor on the caller-owned loop and worker 0 on that loop; historical single shapes (serveShared, serveH2Shared) are not arms of this driver"
+printf 'scaling-meta count_convention=%s\n' "carrier-group arms: n workers = n carriers = n acceptors, one per carrier (one acceptor per carrier/worker); h1-single-queued-buffered-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers; h1-single-pinned-streaming-1: 1 acceptor on the caller-owned loop and worker 0 on that loop; historical single shapes (serveH1SinglePinnedBuffered, serveH2SinglePinnedStreaming) are not arms of this driver"
 printf 'scaling-meta workers=%s\n' "$workers_entries"
 printf 'scaling-meta acceptors=%s\n' "$acceptors_entries"
 printf 'scaling-meta nproc=%s\n' "$nproc_value"

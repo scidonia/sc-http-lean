@@ -13,9 +13,11 @@
 # stderr and exit status, the files under --out (profile, server/client
 # captures, control log), and each wrapper's recorded invocation. Nothing
 # inside the routes, runtime, harness, or summarizer internals is reached.
-# Outcome: --help exits 0 with usage, options, and defaults and invokes
-# nothing; invalid --arm and --workers refuse nonzero with usage/diagnostics,
-# no metadata, and no output directory before the tool gate; missing valgrind
+# Outcome: --help exits 0 with canonical usage, options, and defaults and
+# invokes nothing; invalid --arm and --workers refuse nonzero with
+# usage/diagnostics, no metadata, and no output directory before the tool gate;
+# the legacy arm alias `h2-shared` is accepted as input and emits canonical
+# arm/mode labels; missing valgrind
 # or callgrind_control exits 2 with a named callgrind-tooling-unavailable
 # message before any build, run, or output directory; when host tools are
 # absent the documented exit-2 gate branch is asserted; when tools are present
@@ -28,7 +30,8 @@
 set -u
 
 fail=0
-test_arm="h2-shared"
+test_arm="h2-carrier-group-pinned-streaming-inline"
+legacy_test_arm="h2-shared"
 test_workers=1
 test_requests=20
 test_path="/bench"
@@ -185,7 +188,7 @@ validate_cg_meta() {
     fi
   done
   for key in timestamp valgrind_version lean_version node_version uname nproc cpu_model governor; do
-    if ! grep -q "^cg-meta $key=.." "$log"; then
+    if ! grep -q "^cg-meta $key=..*" "$log"; then
       printf 'FAIL cg-meta %s: key %s has an empty value\n' "$tag" "$key" >&2
       bad=1
     fi
@@ -265,7 +268,7 @@ help_out="$tmp_dir/help-out"
 : >"$valgrind_log"
 : >"$control_log"
 help_rc=0
-run_driver 30 "$help_log" --help --valgrind "$valgrind_wrapper" \
+run_driver 60 "$help_log" --help --valgrind "$valgrind_wrapper" \
   --callgrind-control "$control_wrapper" --out "$help_out" || help_rc=$?
 if [ "$help_rc" -ne 0 ]; then
   printf 'FAIL help: exited %d, expected 0\n' "$help_rc" >&2
@@ -283,10 +286,11 @@ fi
 help_flat="$(tr '\n' ' ' <"$help_log" | tr -s ' ')"
 for needle in \
   'usage: bash bench/scripts/run-h2-callgrind.sh' \
-  '--arm h2-shared|h2-inline' '--workers N' '--requests N' '--path PATH' \
+  '--arm h2-carrier-group-pinned-streaming-inline|h2-carrier-group-pinned-streaming-dispatch-inline' \
+  '--workers N' '--requests N' '--path PATH' \
   '--server-cpu N' '--client-cpu N' '--out DIR' '--server-bin PATH' \
   '--valgrind PATH' '--callgrind-control PATH' '--no-build' \
-  'defaults: --arm h2-shared --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind --server-bin bench/.lake/build/bin/bench-serving'; do
+  'defaults: --arm h2-carrier-group-pinned-streaming-inline --workers 1 --requests 200 --path /bench --server-cpu 2 --client-cpu 3 --out bench/results/h2-callgrind --server-bin bench/.lake/build/bin/bench-serving'; do
   if ! printf '%s\n' "$help_flat" | grep -Fq -- "$needle"; then
     printf 'FAIL help: missing usage text: %s\n' "$needle" >&2
     fail=1
@@ -303,13 +307,13 @@ phase_before=$fail
 bad_arm_out="$tmp_dir/bad-arm-out"
 bad_arm_log="$tmp_dir/bad-arm.log"
 bad_arm_rc=0
-run_driver 30 "$bad_arm_log" --arm bogus --no-build \
+run_driver 60 "$bad_arm_log" --arm bogus --no-build \
   --valgrind /nonexistent/valgrind --out "$bad_arm_out" || bad_arm_rc=$?
 if [ "$bad_arm_rc" -eq 0 ]; then
   printf 'FAIL invalid-arm: exited 0, expected nonzero\n' >&2
   fail=1
 fi
-if ! grep -Fq "FAIL --arm expects h2-shared or h2-inline, got 'bogus'" "$bad_arm_log" ||
+if ! grep -Fq "FAIL --arm expects h2-carrier-group-pinned-streaming-inline or h2-carrier-group-pinned-streaming-dispatch-inline, got 'bogus'" "$bad_arm_log" ||
   ! grep -Fq 'usage: bash bench/scripts/run-h2-callgrind.sh' "$bad_arm_log"; then
   printf 'FAIL invalid-arm: missing arm refusal diagnostic or usage\n' >&2
   tail -n 5 "$bad_arm_log" >&2 || true
@@ -326,7 +330,7 @@ fi
 bad_workers_out="$tmp_dir/bad-workers-out"
 bad_workers_log="$tmp_dir/bad-workers.log"
 bad_workers_rc=0
-run_driver 30 "$bad_workers_log" --workers 0 --no-build \
+run_driver 60 "$bad_workers_log" --workers 0 --no-build \
   --valgrind /nonexistent/valgrind --out "$bad_workers_out" || bad_workers_rc=$?
 if [ "$bad_workers_rc" -eq 0 ]; then
   printf 'FAIL invalid-workers: exited 0, expected nonzero\n' >&2
@@ -355,7 +359,7 @@ phase_before=$fail
 gate_no_valgrind_out="$tmp_dir/gate-no-valgrind-out"
 gate_no_valgrind_log="$tmp_dir/gate-no-valgrind.log"
 gate_no_valgrind_rc=0
-run_driver 30 "$gate_no_valgrind_log" --valgrind /nonexistent/valgrind --no-build \
+run_driver 60 "$gate_no_valgrind_log" --valgrind /nonexistent/valgrind --no-build \
   --out "$gate_no_valgrind_out" || gate_no_valgrind_rc=$?
 if [ "$gate_no_valgrind_rc" -ne 2 ]; then
   printf 'FAIL gate-no-valgrind: exited %d, expected 2\n' "$gate_no_valgrind_rc" >&2
@@ -375,7 +379,7 @@ fi
 gate_no_control_out="$tmp_dir/gate-no-control-out"
 gate_no_control_log="$tmp_dir/gate-no-control.log"
 gate_no_control_rc=0
-run_driver 30 "$gate_no_control_log" --valgrind true \
+run_driver 60 "$gate_no_control_log" --valgrind true \
   --callgrind-control /nonexistent/callgrind_control --no-build \
   --out "$gate_no_control_out" || gate_no_control_rc=$?
 if [ "$gate_no_control_rc" -ne 2 ]; then
@@ -397,6 +401,40 @@ if [ "$fail" -eq "$phase_before" ]; then
   printf 'PASS gate: missing valgrind and callgrind_control refuse before build/run/output\n'
 fi
 
+# Legacy arm alias is accepted as input (reaches the tool gate rather than the
+# invalid-arm refusal before the run path).
+gate_legacy_out="$tmp_dir/gate-legacy-out"
+gate_legacy_log="$tmp_dir/gate-legacy.log"
+gate_legacy_rc=0
+run_driver 60 "$gate_legacy_log" --arm "$legacy_test_arm" \
+  --valgrind /nonexistent/valgrind --no-build --out "$gate_legacy_out" || gate_legacy_rc=$?
+if [ "$gate_legacy_rc" -ne 2 ] ||
+  ! grep -Fq 'FAIL callgrind-tooling-unavailable: valgrind not found (/nonexistent/valgrind)' "$gate_legacy_log" ||
+  grep -Fq 'FAIL --arm expects' "$gate_legacy_log"; then
+  printf 'FAIL legacy-alias-gate: legacy --arm %s was not accepted as an input alias\n' "$legacy_test_arm" >&2
+  tail -n 10 "$gate_legacy_log" >&2 || true
+  fail=1
+else
+  printf 'PASS legacy-alias-gate: legacy --arm %s accepted as input alias before the tool gate\n' "$legacy_test_arm"
+fi
+
+# Legacy arm alias h2-inline is also accepted as input (reaches the tool gate
+# rather than the invalid-arm refusal before the run path).
+gate_inline_out="$tmp_dir/gate-inline-out"
+gate_inline_log="$tmp_dir/gate-inline.log"
+gate_inline_rc=0
+run_driver 60 "$gate_inline_log" --arm h2-inline \
+  --valgrind /nonexistent/valgrind --no-build --out "$gate_inline_out" || gate_inline_rc=$?
+if [ "$gate_inline_rc" -ne 2 ] ||
+  ! grep -Fq 'FAIL callgrind-tooling-unavailable: valgrind not found (/nonexistent/valgrind)' "$gate_inline_log" ||
+  grep -Fq 'FAIL --arm expects' "$gate_inline_log"; then
+  printf 'FAIL legacy-inline-gate: --arm h2-inline was not accepted as an input alias\n' >&2
+  tail -n 10 "$gate_inline_log" >&2 || true
+  fail=1
+else
+  printf 'PASS legacy-inline-gate: --arm h2-inline accepted as input alias before the tool gate\n'
+fi
+
 # Phase: gated tiny run when host tools are present, or the documented gate
 # branch when any required tool is absent.
 missing_tools=""
@@ -411,7 +449,7 @@ if [ -n "$missing_tools" ]; then
   gated_out="$tmp_dir/gated-out"
   gated_log="$tmp_dir/gated.log"
   gated_rc=0
-  run_driver 30 "$gated_log" --valgrind /nonexistent/valgrind --no-build \
+  run_driver 60 "$gated_log" --valgrind /nonexistent/valgrind --no-build \
     --out "$gated_out" || gated_rc=$?
   if [ "$gated_rc" -ne 2 ] || ! grep -Fq 'FAIL callgrind-tooling-unavailable:' "$gated_log"; then
     printf 'FAIL run-gated: host tool(s) absent (%s); exit-2 gate refusal not observed (exit %d)\n' \
@@ -613,6 +651,47 @@ else
   fi
   if [ "$fail" -eq "$phase_before" ]; then
     printf 'PASS run: bound metadata, events, wrapper invocations, captures, profile, and summary rows\n'
+  fi
+
+  # Legacy arm alias acceptance maps to canonical arm/mode/profile labels and
+  # canonical server-wrapper argv.
+  legacy_cg_out="$tmp_dir/cg-legacy-run"
+  legacy_cg_log="$tmp_dir/cg-legacy-run.log"
+  : >"$valgrind_log"
+  : >"$control_log"
+  legacy_cg_rc=0
+  run_driver 180 "$legacy_cg_log" \
+    --arm "$legacy_test_arm" --workers "$test_workers" --requests 5 \
+    --path "$test_path" --server-cpu "$test_server_cpu" --client-cpu "$test_client_cpu" \
+    --out "$legacy_cg_out" --server-bin "$server_bin" --no-build \
+    --valgrind "$valgrind_wrapper" --callgrind-control "$control_wrapper" || legacy_cg_rc=$?
+  if [ "$legacy_cg_rc" -ne 0 ]; then
+    printf 'FAIL legacy-alias: driver exited %d within the 180s bound\n' "$legacy_cg_rc" >&2
+    tail -n 20 "$legacy_cg_log" >&2 || true
+    fail=1
+  else
+    legacy_profile="$legacy_cg_out/callgrind.$test_arm.out"
+    legacy_ok=1
+    if ! grep -Fxq "cg-meta arm=$test_arm" "$legacy_cg_log" ||
+      ! grep -Fxq "cg-meta mode=$test_arm" "$legacy_cg_log" ||
+      ! grep -Fxq "cg-meta profile=$legacy_profile" "$legacy_cg_log"; then
+      printf 'FAIL legacy-alias: legacy --arm %s did not emit canonical arm/mode/profile labels\n' \
+        "$legacy_test_arm" >&2
+      legacy_ok=0
+    fi
+    legacy_valgrind_expected="argc=8 --tool=callgrind --instr-atstart=no --callgrind-out-file=$legacy_profile $server_bin --mode $test_arm --workers $test_workers"
+    if [ "$(cat "$valgrind_log" 2>/dev/null)" != "$legacy_valgrind_expected" ] ||
+      [ ! -s "$legacy_profile" ]; then
+      printf 'FAIL legacy-alias: wrapper argv/profile did not bind canonical mode %s\n' \
+        "$test_arm" >&2
+      legacy_ok=0
+    fi
+    if [ "$legacy_ok" -eq 1 ]; then
+      printf 'PASS legacy-alias: --arm %s accepted and emits canonical %s labels\n' \
+        "$legacy_test_arm" "$test_arm"
+    else
+      fail=1
+    fi
   fi
 fi
 

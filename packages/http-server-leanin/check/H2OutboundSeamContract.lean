@@ -1,6 +1,6 @@
 /-
   Outbound seam contract: the repository's dispatched HTTP/2 client drives the repository's own
-  `serveH2` route over one real loopback TCP connection.
+  `serveH2CarrierGroupPinnedStreaming` route over one real loopback TCP connection.
 
   Actor: a Lean caller of `TransportLeanin.H2.Outbound` — the owner thread inside
   `LeanIn.Runtime.withCarrierLoop` for `connect`, C's `StreamHandle.await`, A's handle await and
@@ -9,10 +9,10 @@
 
   Boundary: a real loopback TCP connection on `127.0.0.1` between the dispatched client stack
   (`Outbound.connect` → `Outbound.Session.openStream` → `Outbound.StreamHandle.await`, plus
-  `Outbound.Session.close`) and the public `HttpServerLeanin.serveH2` route bound on
+  `Outbound.Session.close`) and the public `HttpServerLeanin.serveH2CarrierGroupPinnedStreaming` route bound on
   `127.0.0.1`, with per-stream dispatch on the client side.
 
-  Given: each scenario starts `serveH2` on its own executor with default options, a scripted
+  Given: each scenario starts `serveH2CarrierGroupPinnedStreaming` on its own executor with default options, a scripted
   handler whose response heads and body sources are constructed by the check, a check-owned
   handler register recording each request's path and stream identifier, a check-owned cell
   recording the non-owner thread's await outcome, and an in-process one-shot gate shared between
@@ -192,7 +192,7 @@ def AwaitCell.snapshot (cell : AwaitCell) :
     IO (Option (Except TransportLeanin.H2.Outbound.StreamFailure Http.Response)) :=
   cell.outcome.atomically do pure (← get)
 
-/-! ## Loopback serveH2 harness -/
+/-! ## Loopback serveH2CarrierGroupPinnedStreaming harness -/
 
 abbrev CheckExecutor := LeanIn.Runtime.Executor 256
 
@@ -208,18 +208,18 @@ def freshControls (executor : CheckExecutor) : IO Controls := do
     LeanIn.Runtime.HarnessClock.clockWithWake hc (LeanIn.Runtime.sharedPush executor)
   Controls.withoutStop hooks clock
 
-/-- Serve `handler` through the public `serveH2` route on a fresh executor, run the client stack
+/-- Serve `handler` through the public `serveH2CarrierGroupPinnedStreaming` route on a fresh executor, run the client stack
 on its own `withCarrierLoop` loop and executor once the route publishes its address, and return
 the client's result once the route and client have both finished. The client is responsible for
 closing its connection so the count-bounded route can drain. -/
-private def withServedH2 {α : Type} (handler : HttpServerLeanin.H2Handler Unit)
+private def withServedH2 {α : Type} (handler : HttpServerLeanin.H2StreamingHandler Unit)
     (client : Nat → LeanIn.Runtime.Io.CarrierLoop → CheckExecutor → IO α) :
     IO (Except IO.Error α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let announce ← Announce.new
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       let (_carriers, outcome) ←
-        HttpServerLeanin.serveH2 executor () 1 (LeanIn.Runtime.loopback 0) handler
+        HttpServerLeanin.serveH2CarrierGroupPinnedStreaming executor () 1 (LeanIn.Runtime.loopback 0) handler
           (fun _ => pure ()) (count? := some 1)
           (announce := fun address _ => Announce.publish announce address)
       match outcome with
@@ -335,7 +335,7 @@ def runGatedConsumerScenario : IO Bool := do
   let releasedHeaders ← makeHeaders #[("x-outbound-seam", "released")]
   let register ← Std.Mutex.new ({} : HandlerRegisterState)
   let gate ← Gate.new
-  let handler : HttpServerLeanin.H2Handler Unit :=
+  let handler : HttpServerLeanin.H2StreamingHandler Unit :=
     fun _ request => do
       eio (recordHandlerStart register request.head.path request.streamId)
       if request.head.path == parkedPath then do
@@ -480,7 +480,7 @@ def runCancelWitnessScenario : IO Bool := do
   let heldHeaders ← makeHeaders #[("x-outbound-seam", "held")]
   let register ← Std.Mutex.new ({} : HandlerRegisterState)
   let gate ← Gate.new
-  let handler : HttpServerLeanin.H2Handler Unit :=
+  let handler : HttpServerLeanin.H2StreamingHandler Unit :=
     fun _ request => do
       eio (recordHandlerStart register request.head.path request.streamId)
       if request.head.path == heldPath then do

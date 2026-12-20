@@ -15,20 +15,28 @@
 # `--help` usage text. Nothing inside the driver or server internals is
 # reached.
 # Outcome: `--help` exits 0 and prints the fixed declared arm sequence, the
-# h1-shared-n -> h1-shared-group -> serveSharedGroup (carrier-group / queued /
-# buffered / h1), h1-pinned-buffered-n -> h1-pinned-buffered ->
-# servePinnedBufferedGroup (carrier-group / pinned / buffered / h1),
-# h1-single-queued-n -> h1-single-queued -> serveSingleQueuedBuffered
-# (single / queued / buffered / h1), h1-single-pinned-1 -> h1-single-pinned ->
-# serveSinglePinnedStreaming (single / pinned / streaming / h1), and
-# h2-shared-n -> h2-shared -> serveH2Inline (carrier-group / pinned / streaming
+# h1-carrier-group-queued-buffered-n -> bench-serving --mode
+# h1-carrier-group-queued-buffered -> serveH1CarrierGroupQueuedBuffered
+# (carrier-group / queued / buffered / h1),
+# h1-carrier-group-pinned-buffered-n -> bench-serving --mode
+# h1-carrier-group-pinned-buffered -> serveH1CarrierGroupPinnedBuffered
+# (carrier-group / pinned / buffered / h1),
+# h1-single-queued-buffered-n -> bench-serving --mode
+# h1-single-queued-buffered -> serveH1SingleQueuedBuffered
+# (single / queued / buffered / h1), h1-single-pinned-streaming-1 ->
+# bench-serving --mode h1-single-pinned-streaming ->
+# serveH1SinglePinnedStreaming (single / pinned / streaming / h1), and
+# h2-carrier-group-pinned-streaming-inline-n -> bench-serving --mode
+# h2-carrier-group-pinned-streaming-inline ->
+# serveH2CarrierGroupPinnedStreamingInline (carrier-group / pinned / streaming
 # / h2) mappings, the count convention (carrier-group n workers = n carriers =
-# n acceptors, one per carrier/worker; h1-single-queued-n is 1 dedicated
-# acceptor on the caller-owned loop plus n queued pool workers;
-# h1-single-pinned-1 is 1 acceptor on the caller-owned loop and worker 0 on
-# that loop), the out-of-scope statement (the historical single shapes
-# serveShared/serveH2Shared are not arms, with no owner-pinned carrier-group
-# buffered h1 shape and no follow-on item names), and the option defaults,
+# n acceptors, one per carrier/worker; h1-single-queued-buffered-n is 1
+# dedicated acceptor on the caller-owned loop plus n queued pool workers;
+# h1-single-pinned-streaming-1 is 1 acceptor on the caller-owned loop and
+# worker 0 on that loop), the out-of-scope statement (the historical single
+# shapes serveH1SinglePinnedBuffered/serveH2SinglePinnedStreaming are not arms,
+# with no owner-pinned carrier-group buffered h1 shape and no follow-on item
+# names), and the option defaults,
 # without invoking h2load or a server; an invalid `--rounds 0` exits nonzero
 # with the validation message and no scaling output; a bounded two-round
 # short-window run exits 0 and emits exactly 33 keyed `scaling-meta` lines, 34
@@ -160,16 +168,16 @@ arm_expect() {
   # $1 = arm; prints "route mode topology placement handler_contract protocol workers acceptors".
   local arm="$1" n="${1##*-}"
   case "$arm" in
-  h1-shared-*) printf 'serveSharedGroup h1-shared-group carrier-group queued buffered h1 %s %s\n' "$n" "$n" ;;
-  h1-pinned-buffered-*) printf 'servePinnedBufferedGroup h1-pinned-buffered carrier-group pinned buffered h1 %s %s\n' "$n" "$n" ;;
-  h1-single-queued-*) printf 'serveSingleQueuedBuffered h1-single-queued single queued buffered h1 %s 1\n' "$n" ;;
-  h1-single-pinned-*) printf 'serveSinglePinnedStreaming h1-single-pinned single pinned streaming h1 1 1\n' ;;
-  h2-shared-*) printf 'serveH2Inline h2-shared carrier-group pinned streaming h2 %s %s\n' "$n" "$n" ;;
+  h1-carrier-group-queued-buffered-*) printf 'serveH1CarrierGroupQueuedBuffered h1-carrier-group-queued-buffered carrier-group queued buffered h1 %s %s\n' "$n" "$n" ;;
+  h1-carrier-group-pinned-buffered-*) printf 'serveH1CarrierGroupPinnedBuffered h1-carrier-group-pinned-buffered carrier-group pinned buffered h1 %s %s\n' "$n" "$n" ;;
+  h1-single-queued-buffered-*) printf 'serveH1SingleQueuedBuffered h1-single-queued-buffered single queued buffered h1 %s 1\n' "$n" ;;
+  h1-single-pinned-streaming-*) printf 'serveH1SinglePinnedStreaming h1-single-pinned-streaming single pinned streaming h1 1 1\n' ;;
+  h2-carrier-group-pinned-streaming-inline-*) printf 'serveH2CarrierGroupPinnedStreamingInline h2-carrier-group-pinned-streaming-inline carrier-group pinned streaming h2 %s %s\n' "$n" "$n" ;;
   *) return 1 ;;
   esac
 }
 
-declared_arms=(h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h1-single-pinned-1 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8)
+declared_arms=(h1-carrier-group-queued-buffered-1 h1-carrier-group-queued-buffered-2 h1-carrier-group-queued-buffered-4 h1-carrier-group-queued-buffered-8 h1-carrier-group-pinned-buffered-1 h1-carrier-group-pinned-buffered-2 h1-carrier-group-pinned-buffered-4 h1-carrier-group-pinned-buffered-8 h1-single-queued-buffered-1 h1-single-queued-buffered-2 h1-single-queued-buffered-4 h1-single-queued-buffered-8 h1-single-pinned-streaming-1 h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2 h2-carrier-group-pinned-streaming-inline-4 h2-carrier-group-pinned-streaming-inline-8)
 expected_seq=()
 for arm in "${declared_arms[@]}"; do
   expected_seq+=("1:$arm")
@@ -195,43 +203,43 @@ if [ -s "$argv_log" ]; then
   fail=1
 fi
 help_flat="$(tr '\n' ' ' <"$help_log" | tr -s ' ')"
-if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h1-single-pinned-1 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'; then
+if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-carrier-group-queued-buffered-1 h1-carrier-group-queued-buffered-2 h1-carrier-group-queued-buffered-4 h1-carrier-group-queued-buffered-8 h1-carrier-group-pinned-buffered-1 h1-carrier-group-pinned-buffered-2 h1-carrier-group-pinned-buffered-4 h1-carrier-group-pinned-buffered-8 h1-single-queued-buffered-1 h1-single-queued-buffered-2 h1-single-queued-buffered-4 h1-single-queued-buffered-8 h1-single-pinned-streaming-1 h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2 h2-carrier-group-pinned-streaming-inline-4 h2-carrier-group-pinned-streaming-inline-8'; then
   printf 'FAIL help: fixed declared arm sequence missing\n' >&2
   fail=1
 fi
-if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-shared-n -> bench-serving --mode h1-shared-group --workers n -> route=serveSharedGroup topology=carrier-group placement=queued handler_contract=buffered protocol=h1'; then
-  printf 'FAIL help: h1 arm mapping to h1-shared-group/serveSharedGroup with carrier-group/queued/buffered/h1 axes missing\n' >&2
+if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-carrier-group-queued-buffered-n -> bench-serving --mode h1-carrier-group-queued-buffered --workers n -> route=serveH1CarrierGroupQueuedBuffered topology=carrier-group placement=queued handler_contract=buffered protocol=h1'; then
+  printf 'FAIL help: h1 arm mapping to h1-carrier-group-queued-buffered/serveH1CarrierGroupQueuedBuffered with carrier-group/queued/buffered/h1 axes missing\n' >&2
   fail=1
 fi
-if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-pinned-buffered-n -> bench-serving --mode h1-pinned-buffered --workers n -> route=servePinnedBufferedGroup topology=carrier-group placement=pinned handler_contract=buffered protocol=h1'; then
-  printf 'FAIL help: h1-pinned-buffered arm mapping to h1-pinned-buffered/servePinnedBufferedGroup with carrier-group/pinned/buffered/h1 axes missing\n' >&2
+if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-carrier-group-pinned-buffered-n -> bench-serving --mode h1-carrier-group-pinned-buffered --workers n -> route=serveH1CarrierGroupPinnedBuffered topology=carrier-group placement=pinned handler_contract=buffered protocol=h1'; then
+  printf 'FAIL help: h1-carrier-group-pinned-buffered arm mapping to serveH1CarrierGroupPinnedBuffered with carrier-group/pinned/buffered/h1 axes missing\n' >&2
   fail=1
 fi
-if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-single-queued-n -> bench-serving --mode h1-single-queued --workers n -> route=serveSingleQueuedBuffered topology=single placement=queued handler_contract=buffered protocol=h1'; then
-  printf 'FAIL help: h1-single-queued arm mapping to h1-single-queued/serveSingleQueuedBuffered with single/queued/buffered/h1 axes missing\n' >&2
+if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-single-queued-buffered-n -> bench-serving --mode h1-single-queued-buffered --workers n -> route=serveH1SingleQueuedBuffered topology=single placement=queued handler_contract=buffered protocol=h1'; then
+  printf 'FAIL help: h1-single-queued-buffered arm mapping to serveH1SingleQueuedBuffered with single/queued/buffered/h1 axes missing\n' >&2
   fail=1
 fi
-if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-single-pinned-1 -> bench-serving --mode h1-single-pinned --workers 1 -> route=serveSinglePinnedStreaming topology=single placement=pinned handler_contract=streaming protocol=h1'; then
-  printf 'FAIL help: h1-single-pinned arm mapping to h1-single-pinned/serveSinglePinnedStreaming with single/pinned/streaming/h1 axes missing\n' >&2
+if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-single-pinned-streaming-1 -> bench-serving --mode h1-single-pinned-streaming --workers 1 -> route=serveH1SinglePinnedStreaming topology=single placement=pinned handler_contract=streaming protocol=h1'; then
+  printf 'FAIL help: h1-single-pinned-streaming arm mapping to serveH1SinglePinnedStreaming with single/pinned/streaming/h1 axes missing\n' >&2
   fail=1
 fi
-if ! printf '%s\n' "$help_flat" | grep -Fq 'h2-shared-n -> bench-serving --mode h2-shared --workers n -> route=serveH2Inline topology=carrier-group placement=pinned handler_contract=streaming protocol=h2'; then
-  printf 'FAIL help: h2 arm mapping to h2-shared/serveH2Inline with carrier-group/pinned/streaming/h2 axes missing\n' >&2
+if ! printf '%s\n' "$help_flat" | grep -Fq 'h2-carrier-group-pinned-streaming-inline-n -> bench-serving --mode h2-carrier-group-pinned-streaming-inline --workers n -> route=serveH2CarrierGroupPinnedStreamingInline topology=carrier-group placement=pinned handler_contract=streaming protocol=h2'; then
+  printf 'FAIL help: h2 arm mapping to h2-carrier-group-pinned-streaming-inline/serveH2CarrierGroupPinnedStreamingInline with carrier-group/pinned/streaming/h2 axes missing\n' >&2
   fail=1
 fi
 if ! printf '%s\n' "$help_flat" | grep -Fq 'n workers = n carriers = n acceptors, one per carrier/worker'; then
   printf 'FAIL help: carrier-group count convention missing\n' >&2
   fail=1
 fi
-if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-single-queued-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers'; then
-  printf 'FAIL help: h1-single-queued dedicated-acceptor count convention missing\n' >&2
+if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-single-queued-buffered-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers'; then
+  printf 'FAIL help: h1-single-queued-buffered dedicated-acceptor count convention missing\n' >&2
   fail=1
 fi
-if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-single-pinned-1: 1 acceptor on the caller-owned loop and worker 0 on that loop'; then
-  printf 'FAIL help: h1-single-pinned count convention missing\n' >&2
+if ! printf '%s\n' "$help_flat" | grep -Fq 'h1-single-pinned-streaming-1: 1 acceptor on the caller-owned loop and worker 0 on that loop'; then
+  printf 'FAIL help: h1-single-pinned-streaming count convention missing\n' >&2
   fail=1
 fi
-if ! printf '%s\n' "$help_flat" | grep -Fq 'historical single shapes (serveShared, serveH2Shared) are not arms of this driver.'; then
+if ! printf '%s\n' "$help_flat" | grep -Fq 'historical single shapes (serveH1SinglePinnedBuffered, serveH2SinglePinnedStreaming) are not arms of this driver.'; then
   printf 'FAIL help: out-of-scope statement for historical single shapes missing\n' >&2
   fail=1
 fi
@@ -239,7 +247,7 @@ if printf '%s\n' "$help_flat" | grep -Fq 'owner-pinned carrier-group buffered h1
   printf 'FAIL help: owner-pinned carrier-group buffered h1 shape phrase appears in usage text\n' >&2
   fail=1
 fi
-stale_scope_sample='the single shapes (serveShared, serveH2Shared) and an owner-pinned carrier-group buffered h1 shape are not arms of this driver.'
+stale_scope_sample='the single shapes (serveH1SinglePinnedBuffered, serveH2SinglePinnedStreaming) and an owner-pinned carrier-group buffered h1 shape are not arms of this driver.'
 if ! printf '%s\n' "$stale_scope_sample" | grep -Fq 'owner-pinned carrier-group buffered h1 shape are not arms'; then
   printf 'FAIL help: stale-phrase absence detector control did not match a sample containing the phrase\n' >&2
   fail=1
@@ -295,10 +303,10 @@ fi
 phase_before=$fail
 fail=0
 prebuild_rc=0
-nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving' \
+nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h2-stage' \
   >"$prebuild_log" 2>&1 || prebuild_rc=$?
 if [ "$prebuild_rc" -ne 0 ]; then
-  printf 'FAIL prebuild: bench-serving build exited %d\n' "$prebuild_rc" >&2
+  printf 'FAIL prebuild: bench-serving and bench-h2-stage build exited %d\n' "$prebuild_rc" >&2
   tail -n 20 "$prebuild_log" >&2
   exit 1
 fi
@@ -402,7 +410,7 @@ if [ "${meta[out_dir]:-}" != "$out_dir" ]; then
   printf 'FAIL meta: out_dir=%s does not equal supplied --out %s\n' "${meta[out_dir]:-}" "$out_dir" >&2
   fail=1
 fi
-expected_arms='h1-shared-1 h1-shared-2 h1-shared-4 h1-shared-8 h1-pinned-buffered-1 h1-pinned-buffered-2 h1-pinned-buffered-4 h1-pinned-buffered-8 h1-single-queued-1 h1-single-queued-2 h1-single-queued-4 h1-single-queued-8 h1-single-pinned-1 h2-shared-1 h2-shared-2 h2-shared-4 h2-shared-8'
+expected_arms='h1-carrier-group-queued-buffered-1 h1-carrier-group-queued-buffered-2 h1-carrier-group-queued-buffered-4 h1-carrier-group-queued-buffered-8 h1-carrier-group-pinned-buffered-1 h1-carrier-group-pinned-buffered-2 h1-carrier-group-pinned-buffered-4 h1-carrier-group-pinned-buffered-8 h1-single-queued-buffered-1 h1-single-queued-buffered-2 h1-single-queued-buffered-4 h1-single-queued-buffered-8 h1-single-pinned-streaming-1 h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2 h2-carrier-group-pinned-streaming-inline-4 h2-carrier-group-pinned-streaming-inline-8'
 if [ "${meta[arms]:-}" != "$expected_arms" ]; then
   printf 'FAIL meta: arms=%s, expected the declared seventeen arms in order\n' "${meta[arms]:-}" >&2
   fail=1
@@ -419,9 +427,9 @@ if ! printf '%s\n' "${meta[alternation]:-}" | grep -Fq 'odd rounds run the decla
   fail=1
 fi
 if ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'n workers = n carriers = n acceptors, one per carrier (one acceptor per carrier/worker)' ||
-  ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'h1-single-queued-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers' ||
-  ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'h1-single-pinned-1: 1 acceptor on the caller-owned loop and worker 0 on that loop' ||
-  ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'historical single shapes (serveShared, serveH2Shared) are not arms of this driver'; then
+  ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'h1-single-queued-buffered-n: 1 dedicated acceptor on the caller-owned loop + n queued pool workers' ||
+  ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'h1-single-pinned-streaming-1: 1 acceptor on the caller-owned loop and worker 0 on that loop' ||
+  ! printf '%s\n' "${meta[count_convention]:-}" | grep -Fq 'historical single shapes (serveH1SinglePinnedBuffered, serveH2SinglePinnedStreaming) are not arms of this driver'; then
   printf 'FAIL meta: count_convention missing carrier-group, h1-single-queued, h1-single-pinned, or historical single wording\n' >&2
   fail=1
 fi
@@ -846,7 +854,7 @@ for idx in "${!argv_lines[@]}"; do
     fail=1
   fi
   case "$arm" in
-  h1-shared-* | h1-pinned-buffered-* | h1-single-queued-* | h1-single-pinned-*)
+  h1-carrier-group-queued-buffered-* | h1-carrier-group-pinned-buffered-* | h1-single-queued-buffered-* | h1-single-pinned-streaming-*)
     if ! argv_has "--h1" "${args[@]}"; then
       printf 'FAIL argv: invocation %d (%s) lacks --h1\n' "$idx" "$arm" >&2
       fail=1
@@ -872,7 +880,7 @@ for idx in "${!argv_lines[@]}"; do
       fail=1
     fi
     ;;
-  h2-shared-*)
+  h2-carrier-group-pinned-streaming-inline-*)
     if ! argv_has_pair "-p" "h2c" "${args[@]}"; then
       printf 'FAIL argv: invocation %d (%s) lacks -p h2c\n' "$idx" "$arm" >&2
       fail=1
@@ -1090,7 +1098,7 @@ write_validation_bin "$temp_bin_b" "validation-bin-b"
 
 pair_expected_round=(1 1 1 1 2 2 2 2)
 pair_expected_sides=(A B A B B A B A)
-pair_expected_arms=(h2-shared-1 h2-shared-1 h2-shared-2 h2-shared-2 h2-shared-2 h2-shared-2 h2-shared-1 h2-shared-1)
+pair_expected_arms=(h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2 h2-carrier-group-pinned-streaming-inline-2 h2-carrier-group-pinned-streaming-inline-2 h2-carrier-group-pinned-streaming-inline-2 h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-1)
 
 # Phase: paired-help (new surface).
 phase_before=$fail
@@ -1176,10 +1184,13 @@ if ! grep -Fq 'usage: bash bench/scripts/run-shared-scaling.sh' "$extra_root/pai
   printf 'FAIL paired-validation: a stderr lacks usage text\n' >&2
   fail=1
 fi
-run_pair_validation b 1 "FAIL --arms entry is not a declared arm: 'h2-shared-3'" \
-  --server-a "$temp_bin_a" --server-b "$temp_bin_b" --arms h2-shared-3 >/dev/null
-run_pair_validation c 1 "FAIL --arms contains duplicate arm: 'h2-shared-1'" \
-  --server-a "$temp_bin_a" --server-b "$temp_bin_b" --arms h2-shared-1,h2-shared-1 >/dev/null
+run_pair_validation b 1 "FAIL --arms entry is not a declared arm: 'h2-carrier-group-pinned-streaming-inline-3'" \
+  --server-a "$temp_bin_a" --server-b "$temp_bin_b" --arms h2-carrier-group-pinned-streaming-inline-3 >/dev/null
+run_pair_validation c 1 "FAIL --arms contains duplicate arm: 'h2-carrier-group-pinned-streaming-inline-1'" \
+  --server-a "$temp_bin_a" --server-b "$temp_bin_b" --arms h2-carrier-group-pinned-streaming-inline-1,h2-carrier-group-pinned-streaming-inline-1 >/dev/null
+run_pair_validation e 1 'FAIL --arms contains duplicate arm:' \
+  --server-a "$temp_bin_a" --server-b "$temp_bin_b" \
+  --arms h1-shared-1,h1-pinned-buffered-1,h1-single-queued-1,h1-single-pinned-1,h2-shared-1,h2-shared-1 >/dev/null
 missing_pair_server="$extra_root/pair-missing-server"
 run_pair_validation d 1 "FAIL --server-a binary missing or not executable: $missing_pair_server" \
   --server-a "$missing_pair_server" --server-b "$temp_bin_b" >/dev/null
@@ -1196,7 +1207,7 @@ if [ -s "$lake_log" ]; then
   fail=1
 fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS paired-validation: four refusals, expected messages, no scaling/server/h2load/lake invocation\n'
+  printf 'PASS paired-validation: five refusals, expected messages, no scaling/server/h2load/lake invocation\n'
 fi
 if [ "$phase_before" -ne 0 ]; then
   fail=1
@@ -1216,6 +1227,9 @@ pair_rev_b="pair-head-b-3f2d8b"
 pair_leanin_a="pair-leanin-a-11aa22"
 pair_leanin_b="pair-leanin-b-33cc44"
 pair_run_rc=0
+# The paired run supplies the legacy arm aliases as input and asserts that the
+# driver maps them to canonical arm labels in meta, rows, wrapper argv and raw
+# file names.
 # shellcheck disable=SC2016 # inner script is intentionally single-quoted
 timeout --kill-after=10s 180s nix develop "path:$PWD" -c bash -c \
   'PATH="$1:$2:$PATH"; shift 2; exec bash bench/scripts/run-shared-scaling.sh "$@"' \
@@ -1280,9 +1294,9 @@ for idx in "${!pair_wrapper_lines[@]}"; do
       fail=1
     fi
     expected_workers="${expected_arm##*-}"
-    if [ "${#args[@]}" -ne 4 ] || [ "${args[0]:-}" != "--mode" ] || [ "${args[1]:-}" != "h2-shared" ] ||
+    if [ "${#args[@]}" -ne 4 ] || [ "${args[0]:-}" != "--mode" ] || [ "${args[1]:-}" != "h2-carrier-group-pinned-streaming-inline" ] ||
       [ "${args[2]:-}" != "--workers" ] || [ "${args[3]:-}" != "$expected_workers" ]; then
-      printf 'FAIL paired-run: invocation %d argv is not exactly --mode h2-shared --workers %s (got %s)\n' \
+      printf 'FAIL paired-run: invocation %d argv is not exactly --mode h2-carrier-group-pinned-streaming-inline --workers %s (got %s)\n' \
         "$idx" "$expected_workers" "$line" >&2
       fail=1
     fi
@@ -1372,8 +1386,8 @@ if [ "${pair_meta[git_head_a]:-}" != "$pair_rev_a" ] || [ "${pair_meta[git_head_
   printf 'FAIL paired-run: meta git/LeanIn revisions not bound to supplied revisions\n' >&2
   fail=1
 fi
-if [ "${pair_meta[arms]:-}" != 'h2-shared-1 h2-shared-2' ]; then
-  printf 'FAIL paired-run: meta arms=%s, expected h2-shared-1 h2-shared-2\n' "${pair_meta[arms]:-}" >&2
+if [ "${pair_meta[arms]:-}" != 'h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2' ]; then
+  printf 'FAIL paired-run: meta arms=%s, expected h2-carrier-group-pinned-streaming-inline-1 h2-carrier-group-pinned-streaming-inline-2\n' "${pair_meta[arms]:-}" >&2
   fail=1
 fi
 if [ "${pair_meta[rounds]:-}" != 2 ] || [ "${pair_meta[warmup_seconds]:-}" != 1 ] ||
@@ -1795,7 +1809,7 @@ run_stage_help_variant() {
     'usage: bash bench/scripts/run-stage-decomposition.sh' \
     '--passes N' '--requests N' '--mode MODE' '--workers N' '--sample-rate N' '--out DIR' \
     '--server-bin PATH' '--no-build' '--git-head REV' \
-    'defaults: --passes 2 --requests 800 --mode h2-serve --workers 1 --sample-rate 1 --out bench/results/w2-stage (builds bench-serving and bench-h2-stage)'; do
+    'defaults: --passes 2 --requests 800 --mode h2-carrier-group-pinned-streaming --workers 1 --sample-rate 1 --out bench/results/w2-stage (builds bench-serving and bench-h2-stage)'; do
     if ! printf '%s\n' "$flat" | grep -Fq -- "$fragment"; then
       printf 'FAIL stage-help: %s usage lacks %s\n' "$flag" "$fragment" >&2
       fail=1
@@ -1850,7 +1864,7 @@ run_stage_validation() {
   fi
 }
 missing_stage_server="$extra_root/stage-missing-server"
-stage_val_base_args=(--passes 1 --requests 10 --mode h2-serve --workers 1 --sample-rate 1 --no-build)
+stage_val_base_args=(--passes 1 --requests 10 --mode h2-carrier-group-pinned-streaming --workers 1 --sample-rate 1 --no-build)
 run_stage_validation a 1 "FAIL missing or non-executable server binary: $missing_stage_server" \
   "${stage_val_base_args[@]}" --out "$extra_root/stage-val-out-a" --server-bin "$missing_stage_server"
 run_stage_validation b 1 'FAIL --server-bin expects a non-empty path' \
@@ -1892,7 +1906,7 @@ stage_run_rc=0
 timeout --kill-after=10s 180s nix develop "path:$PWD" -c bash -c \
   'PATH="$1:$2:$PATH"; shift 2; exec bash bench/scripts/run-stage-decomposition.sh "$@"' \
   _ "$shim_dir" "$lake_shim_dir" \
-  --passes 1 --requests 10 --mode h2-serve --workers 1 --sample-rate 1 \
+  --passes 1 --requests 10 --mode h2-carrier-group-pinned-streaming --workers 1 --sample-rate 1 \
   --out "$stage_run_out" --server-bin "$stage_wrapper" --no-build \
   --git-head "$stage_recorded_rev" >"$stage_run_log" 2>"$stage_run_err" || stage_run_rc=$?
 if [ "$stage_run_rc" -ne 0 ]; then
@@ -1940,9 +1954,9 @@ if [ "${#stage_wrapper_lines[@]}" -ge 1 ]; then
       printf 'FAIL stage-run: server wrapper argc=%s but recorded %d arguments\n' "$declared_argc" "${#args[@]}" >&2
       fail=1
     fi
-    if [ "${#args[@]}" -ne 4 ] || [ "${args[0]:-}" != "--mode" ] || [ "${args[1]:-}" != "h2-serve" ] ||
+    if [ "${#args[@]}" -ne 4 ] || [ "${args[0]:-}" != "--mode" ] || [ "${args[1]:-}" != "h2-carrier-group-pinned-streaming" ] ||
       [ "${args[2]:-}" != "--workers" ] || [ "${args[3]:-}" != "1" ]; then
-      printf 'FAIL stage-run: server wrapper argv is not exactly --mode h2-serve --workers 1 (got %s)\n' "$line" >&2
+      printf 'FAIL stage-run: server wrapper argv is not exactly --mode h2-carrier-group-pinned-streaming --workers 1 (got %s)\n' "$line" >&2
       fail=1
     fi
   fi
@@ -2031,10 +2045,10 @@ check_stage_meta() {
     printf 'FAIL %s: stage-driver-meta git_head=%s, expected %s\n' "$label" "${stage_meta[git_head]:-}" "$expected_git_head" >&2
     fail=1
   fi
-  if [ "${stage_meta[mode]:-}" != h2-serve ] || [ "${stage_meta[workers]:-}" != 1 ] ||
+  if [ "${stage_meta[mode]:-}" != h2-carrier-group-pinned-streaming ] || [ "${stage_meta[workers]:-}" != 1 ] ||
     [ "${stage_meta[requests]:-}" != 10 ] || [ "${stage_meta[passes]:-}" != 1 ] ||
     [ "${stage_meta[sample_rate]:-}" != 1 ]; then
-    printf 'FAIL %s: stage-driver-meta option values not bound to mode=h2-serve workers=1 requests=10 passes=1 sample_rate=1\n' "$label" >&2
+    printf 'FAIL %s: stage-driver-meta option values not bound to mode=h2-carrier-group-pinned-streaming workers=1 requests=10 passes=1 sample_rate=1\n' "$label" >&2
     fail=1
   fi
   if [ "${stage_meta[instrument]:-}" != 'H2_STAGE_INSTRUMENT=<dump>|1' ]; then
@@ -2052,7 +2066,7 @@ check_stage_meta() {
 }
 check_stage_files() {
   local dir="$1" label="$2"
-  local -a expected=(h2-serve-pass1.dump h2-serve-pass1.h2load h2-serve-pass1.analysis.txt h2-serve-pass1.server.txt)
+  local -a expected=(h2-carrier-group-pinned-streaming-pass1.dump h2-carrier-group-pinned-streaming-pass1.h2load h2-carrier-group-pinned-streaming-pass1.analysis.txt h2-carrier-group-pinned-streaming-pass1.server.txt)
   local -a actual=()
   local name entry known
   if [ ! -d "$dir" ]; then
@@ -2107,8 +2121,8 @@ check_stage_analyzer_output() {
 }
 check_stage_meta stage-run "$stage_recorded_rev" "$stage_run_log"
 check_stage_files "$stage_run_out" stage-run
-if [ -s "$stage_run_out/h2-serve-pass1.analysis.txt" ]; then
-  check_stage_analyzer_output "$stage_run_log" stage-run "$stage_run_out/h2-serve-pass1.analysis.txt"
+if [ -s "$stage_run_out/h2-carrier-group-pinned-streaming-pass1.analysis.txt" ]; then
+  check_stage_analyzer_output "$stage_run_log" stage-run "$stage_run_out/h2-carrier-group-pinned-streaming-pass1.analysis.txt"
 else
   check_stage_analyzer_output "$stage_run_log" stage-run
 fi
@@ -2127,7 +2141,7 @@ stage_ctl_log="$extra_root/stage-control.out"
 stage_ctl_err="$extra_root/stage-control.err"
 stage_ctl_rc=0
 timeout --kill-after=10s 180s nix develop "path:$PWD" -c bash bench/scripts/run-stage-decomposition.sh \
-  --passes 1 --requests 10 --mode h2-serve --workers 1 --sample-rate 1 --out "$stage_ctl_out" \
+  --passes 1 --requests 10 --mode h2-carrier-group-pinned-streaming --workers 1 --sample-rate 1 --out "$stage_ctl_out" \
   >"$stage_ctl_log" 2>"$stage_ctl_err" || stage_ctl_rc=$?
 if [ "$stage_ctl_rc" -ne 0 ]; then
   printf 'FAIL stage-default-control: exited %d within the 180s bound, expected 0\n' "$stage_ctl_rc" >&2
@@ -2142,8 +2156,8 @@ if [ -z "$observed_git_head" ]; then
 fi
 check_stage_meta stage-default-control "$observed_git_head" "$stage_ctl_log"
 check_stage_files "$stage_ctl_out" stage-default-control
-if [ -s "$stage_ctl_out/h2-serve-pass1.analysis.txt" ]; then
-  check_stage_analyzer_output "$stage_ctl_log" stage-default-control "$stage_ctl_out/h2-serve-pass1.analysis.txt"
+if [ -s "$stage_ctl_out/h2-carrier-group-pinned-streaming-pass1.analysis.txt" ]; then
+  check_stage_analyzer_output "$stage_ctl_log" stage-default-control "$stage_ctl_out/h2-carrier-group-pinned-streaming-pass1.analysis.txt"
 else
   check_stage_analyzer_output "$stage_ctl_log" stage-default-control
 fi

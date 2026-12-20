@@ -1,15 +1,15 @@
 /-
-  C9a-e: the pinned `serve` route and the caller-owned `serveShared` route apply the caller's
+  C9a-e: the pinned `serveH1CarrierGroupPinnedStreaming` route and the caller-owned `serveH1SinglePinnedBuffered` route apply the caller's
   configured request limits and refuse a request that
   exceeds them at the boundary the limit governs.
 
-  Actor: a package consumer that supplies its own handler context and `PinnedHandler` for the
-  pinned `serve` route, and that owns the caller's loop, executor, and `ServerContext` created
+  Actor: a package consumer that supplies its own handler context and `PinnedStreamingHandler` for the
+  pinned `serveH1CarrierGroupPinnedStreaming` route, and that owns the caller's loop, executor, and `ServerContext` created
   through `ServerContext.create` for the caller-owned route, together with a repository-local
   loopback client.
 
-  Boundary: the public pinned `HttpServerLeanin.serve` route on its own carrier group, and the
-  public `HttpServerLeanin.serveShared` route called on the owning thread of the same
+  Boundary: the public pinned `HttpServerLeanin.serveH1CarrierGroupPinnedStreaming` route on its own carrier group, and the
+  public `HttpServerLeanin.serveH1SinglePinnedBuffered` route called on the owning thread of the same
   `Runtime.withCarrierLoop` continuation that created the context, with the caller's
   `RequestLimits` passed as the route's optional argument and a harness recorder passed as
   `onBodyFailure`. The route binds and announces its listener; the check's client runs on a
@@ -380,18 +380,18 @@ def pinnedIO {α : Type} (action : IO α) : LeanIn.Runtime.Pinned α :=
     (LeanIn.Runtime.Shared.ofEAsync
       (LeanIn.Task.EAsync.ofAsync (LeanIn.Task.Async.ofIO action)))
 
-/-- Serve `handler` through the public group-carrier `serve` route on a fresh executor with the
+/-- Serve `handler` through the public group-carrier `serveH1CarrierGroupPinnedStreaming` route on a fresh executor with the
 caller's `limits`, run the client program on a carrier loop and executor of its own against the
 published address, and return the client's result once the route and the client have both
 finished. `connections` bounds the route's accepts, so every check-owned connection counts once. -/
 def withPinnedRoute {α : Type} (limits : HttpServerLeanin.RequestLimits) (connections : Nat)
-    (handler : HttpServerLeanin.PinnedHandler Unit)
+    (handler : HttpServerLeanin.PinnedStreamingHandler Unit)
     (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let announce ← Announce.new
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       let (_carriers, outcome) ←
-        HttpServerLeanin.serve executor () 1 (LeanIn.Runtime.loopback 0) handler limits
+        HttpServerLeanin.serveH1CarrierGroupPinnedStreaming executor () 1 (LeanIn.Runtime.loopback 0) handler limits
           (count? := some connections)
           (announce := fun address _ => Announce.publish announce address)
       match outcome with
@@ -440,7 +440,7 @@ def withPinnedRoute {α : Type} (limits : HttpServerLeanin.RequestLimits) (conne
 
 /-! ## One served route on a caller-owned loop -/
 
-/-- Serve `handler` through the public `serveShared` route on the calling thread's own
+/-- Serve `handler` through the public `serveH1SinglePinnedBuffered` route on the calling thread's own
 `withCarrierLoop` loop. The route binds and announces its listener, and a dedicated IO task runs
 `client` on a carrier loop and executor of its own once that address is published. `connections`
 bounds the route's accepts, so every check-owned connection counts once; the route returns once
@@ -448,7 +448,7 @@ it has admitted that many connections, and the client's result is returned once 
 finished. The returned pair is the client's value and the per-connection body failures the route
 contained. `requestLimits` is passed to the route unchanged. -/
 def withServedRoute {α : Type} (connections : Nat)
-    (handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256))
+    (handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256))
     (client : Nat → LeanIn.Task.EAsync IO.Error α)
     (requestLimits : HttpServerLeanin.RequestLimits := {}) :
     IO (Except IO.Error (α × Array IO.Error)) := do
@@ -509,7 +509,7 @@ def withServedRoute {α : Type} (connections : Nat)
                   throw error)
       _root_.Task.Priority.dedicated
     let served : Except IO.Error Unit ← try
-        HttpServerLeanin.serveShared context (LeanIn.Runtime.loopback 0) (some connections)
+        HttpServerLeanin.serveH1SinglePinnedBuffered context (LeanIn.Runtime.loopback 0) (some connections)
           (fun address _ => Announce.publish announce address) handler requestLimits
           (fun error => bodyFailures.modify fun failures => failures.push error)
       catch error => pure (.error error)
@@ -542,7 +542,7 @@ def isClientErrorSentinel (error : IO.Error) : Bool :=
   | _ => false
 
 /-- The response the sentinel check's handler would serve if a request reached it. -/
-def sentinelHandler : HttpServerLeanin.PinnedHandler Unit :=
+def sentinelHandler : HttpServerLeanin.PinnedStreamingHandler Unit :=
   fun _ _ => pure { status := { code := 200 } }
 
 /-- A valid request used only to complete a probe connection the route unexpectedly accepted. -/
@@ -749,7 +749,7 @@ def serveHandler (record : IO.Ref (Array String))
     (observation : IO.Ref (Option BodyObservation)) (validTarget : String)
     (validResponse : Http.Server.Response) (drainTarget : Option String)
     (candidateResponse : Http.Server.Response) :
-    HttpServerLeanin.PinnedHandler Unit :=
+    HttpServerLeanin.PinnedStreamingHandler Unit :=
   fun _context request => do
     let _ ← pinnedIO do
       let seen ← record.get
@@ -793,7 +793,7 @@ def recordTarget (record : IO.Ref (Array String)) (target : String) :
 /-- The caller-owned handler: the same record and answers as the pinned one. -/
 def sharedHandler (record : IO.Ref (Array String)) (validTarget : String)
     (validResponse : Http.Server.Response) :
-    HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+    HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
   fun _context request => do
     recordTarget record request.head.target
     if request.head.target == validTarget then pure validResponse
@@ -933,14 +933,14 @@ def routeName (kind : RouteKind) (scenario : String) : String :=
   | .serving => s!"{scenario} (serve)"
   | .shared => s!"{scenario} (serveShared)"
 
-/-- Serve one scenario's route by kind: the pinned `serve` route on its own carrier group, or the
+/-- Serve one scenario's route by kind: the pinned `serveH1CarrierGroupPinnedStreaming` route on its own carrier group, or the
 caller-owned route on the caller's loop, which binds its own listener. Every scenario opens
 exactly two connections: its in-limit control and its over-limit request. The returned pair is
 the client's value and the per-connection body failures the caller-owned route contained (empty
 for the pinned route, which has no such reporter). -/
 def withRoute {α : Type} (kind : RouteKind) (limits : HttpServerLeanin.RequestLimits)
-    (servingHandler : HttpServerLeanin.PinnedHandler Unit)
-    (sharedHandler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256))
+    (servingHandler : HttpServerLeanin.PinnedStreamingHandler Unit)
+    (sharedHandler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256))
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :
     IO (Except IO.Error (α × Array IO.Error)) :=
   match kind with

@@ -5,7 +5,7 @@
 # and a lock per item, so these readings corroborate the unmetered headline rows and
 # are never headline throughput.
 #
-#   - bench-serving --mode h2-serve --metered, driven by h2load, prints
+#   - bench-serving --mode h2-carrier-group-pinned-streaming --metered, driven by h2load, prints
 #     `serve-metrics` lines after the route returns (Carriers.metrics and
 #     Carriers.loopObservations, read once at that cadence).
 #   - bench-dispatcher --port <peer> --streams 200 --metered runs both arms and
@@ -127,11 +127,11 @@ wait_port() {
   return 1
 }
 
-# Phase 1: metered h2-serve route under h2load; serve-metrics printed after route return.
+# Phase 1: metered h2-carrier-group-pinned-streaming route under h2load; serve-metrics printed after route return.
 srv_out="$out_dir/metered-server.txt"
 fifo="$(mktemp -u "${TMPDIR:-/tmp}/bench-metered-in.XXXXXX")"
 mkfifo "$fifo" || fail "mkfifo failed"
-taskset -c "$server_cpu" "$server_bin" --mode h2-serve --workers 1 --metered \
+taskset -c "$server_cpu" "$server_bin" --mode h2-carrier-group-pinned-streaming --workers 1 --metered \
   <"$fifo" >"$srv_out" 2>&1 &
 server_pid=$!
 exec 3>"$fifo"
@@ -150,11 +150,11 @@ rm -f "$fifo"; fifo=""
 [ "$server_rc" -eq 0 ] || fail "metered server exited $server_rc"
 grep '^serve-metrics' "$srv_out" || fail "metered server printed no serve-metrics lines"
 
-# Phase 2: dispatcher both arms metered, against a plain h2-serve peer, with perf attached.
+# Phase 2: dispatcher both arms metered, against a plain h2-carrier-group-pinned-streaming peer, with perf attached.
 peer_out="$out_dir/peer.txt"
 fifo="$(mktemp -u "${TMPDIR:-/tmp}/bench-metered-peer.XXXXXX")"
 mkfifo "$fifo" || fail "mkfifo failed"
-taskset -c "$server_cpu" "$server_bin" --mode h2-serve --workers 1 \
+taskset -c "$server_cpu" "$server_bin" --mode h2-carrier-group-pinned-streaming --workers 1 \
   <"$fifo" >"$peer_out" 2>&1 &
 server_pid=$!
 exec 3>"$fifo"

@@ -4,9 +4,9 @@
   Actor: a loopback peer sending a request stream and then RST_STREAM for it mid-exchange, plus a
   sibling request that completes.
 
-  Boundary: the public `HttpServerLeanin.serveH2` route.
+  Boundary: the public `HttpServerLeanin.serveH2CarrierGroupPinnedStreaming` route.
 
-  Given: the check starts `serveH2` on its own executor with a check-owned handler register and a
+  Given: the check starts `serveH2CarrierGroupPinnedStreaming` on its own executor with a check-owned handler register and a
   check-owned gate. Every reset-stream handler records its start, signals the check, waits on the
   gate before its first body pull, records its first body observation, then completes. The client
   sends a request head without END_STREAM and several body-bearing DATA frames followed by
@@ -133,7 +133,7 @@ def observationOf (read : HttpServerLeanin.H2BodyRead) : BodyObservation :=
 
 def handler (register : Std.Mutex RegisterState) (gate : Gate)
     (startedSignal : Signal UInt32) (doneSignal : Signal UInt32) :
-    HttpServerLeanin.H2Handler Unit :=
+    HttpServerLeanin.H2StreamingHandler Unit :=
   fun _ request => do
     eio (recordStart register request.streamId request.head.path)
     if request.head.path == resetPath then do

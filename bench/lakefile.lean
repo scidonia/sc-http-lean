@@ -18,7 +18,7 @@ package «bench» where
 /-- The pure package whose wire codecs the benchmarks drive directly. -/
 require http from ".."
 
-/-- The LeanIn HTTP/1.1 adapter whose shared pool the caller-owned `serveShared` route requires. -/
+/-- The LeanIn HTTP/1.1 adapter whose shared pool the caller-owned `serveH1SinglePinnedBuffered` route requires. -/
 require «transport-leanin» from "../packages/transport-leanin"
 
 /-- The serving routes the server executable drives. -/
@@ -58,8 +58,8 @@ lean_exe «bench-hpack-decode» where
   root := `HpackDecode
   srcDir := "."
 
-/-- The serving-route server executable: one mode per `{h1, h2} × {serve, serveShared,
-serveDispatched (1 and N workers)}` arm on loopback. It links the same native libraries as every
+/-- The serving-route server executable: one mode per `{h1, h2} × {serveH1CarrierGroupPinnedStreaming, serveH1SinglePinnedBuffered,
+serveH1CarrierGroupPinnedDispatch (1 and N workers)}` arm on loopback. It links the same native libraries as every
 `http-server-leanin` check executable. -/
 @[default_target]
 lean_exe «bench-serving» where
@@ -67,7 +67,7 @@ lean_exe «bench-serving» where
   srcDir := "."
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 /-- The outbound HTTP/2 dispatcher executable: streams/sec and per-stream latency over one pinned
-connection to a `bench-serving --mode h2-serve` peer, with a baseline arm and a
+connection to a `bench-serving --mode h2-carrier-group-pinned-streaming` peer, with a baseline arm and a
 worker-0-contention arm alternating twice per run. It links the same native libraries as the
 `transport-leanin` outbound session check executable. -/
 @[default_target]
@@ -77,7 +77,7 @@ lean_exe «bench-dispatcher» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 /-- The WebSocket echo and throughput executable: upgrade, sequential message, concurrent
 multi-connection binary echo, Socket+BufReader, and raw TCP ceiling arms against
-`bench-serving --mode ws-serve` and the loopback raw echo peer. The concurrent arms take
+`bench-serving --mode h1-carrier-group-pinned-streaming-upgrade` and the loopback raw echo peer. The concurrent arms take
 `--connections`, `--in-flight`, and `--workers` options, each defaulting to `4`. -/
 @[default_target]
 lean_exe «bench-websocket» where
@@ -86,7 +86,7 @@ lean_exe «bench-websocket» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 /-- The per-stream serving-cost decomposition executable: six component rows over the fixed
 bodyless GET / workload plus cycle, throughput, and remainder rows against a
-`bench-serving --mode h2-serve` peer. It links the same native libraries as `bench-serving`. -/
+`bench-serving --mode h2-carrier-group-pinned-streaming` peer. It links the same native libraries as `bench-serving`. -/
 @[default_target]
 lean_exe «bench-h2-decomp» where
   root := `H2Decompose
@@ -95,7 +95,7 @@ lean_exe «bench-h2-decomp» where
 /-- The HTTP/1.1 serving-cost decomposition executable: four component rows (`parse-head`,
 `handler`, `response-encode`, `socket-write`) over the fixed bodyless `GET /` workload plus a warm
 persistent keep-alive cycle and per-pass remainder rows against a
-`bench-serving --mode h1-shared` peer. It links the same native libraries as `bench-serving`. -/
+`bench-serving --mode h1-single-pinned-buffered` peer. It links the same native libraries as `bench-serving`. -/
 @[default_target]
 lean_exe «bench-h1-decomp» where
   root := `H1Decompose

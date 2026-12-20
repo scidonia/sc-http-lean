@@ -1,8 +1,10 @@
 # H1 verification fixture
 
 Reusable loopback-only fixture for the Gavin-shape H1 regression and gated callgrind A/B: the
-old-shape request-throughput table for the serving arms (`h1-shared`, `h1-compat`, `node-h1`)
-and a callgrind profile summary over 200 sequential keep-alive requests. Every figure below is a
+old-shape request-throughput table for the serving arms (`h1-single-pinned-buffered`, `h1-compat`,
+`node-h1`) and a callgrind profile summary over 200 sequential keep-alive requests. The canonical
+route-matrix glossary and old-to-canonical mapping live in `packages/http-server-leanin/README.md`
+and under **Historical benchmark naming** below. Every figure below is a
 workstation development-loop baseline recorded from an executed run; the fixture behavior checks
 and drivers assert output shapes only and never assert measured values, while the document-shape
 phase asserts recorded documentation facts only. The current LeanIn pin is `v0.26.1` at commit
@@ -20,10 +22,13 @@ All traffic is loopback `127.0.0.1` on an ephemeral port announced by the server
 fixed 200-byte body.
 
 - **Serving arms.**
-  - `h1-shared`: `bench/.lake/build/bin/bench-serving --mode h1-shared`.
+  - `h1-single-pinned-buffered`: `bench/.lake/build/bin/bench-serving --mode h1-single-pinned-buffered`,
+    the single/pinned/buffered/h1 route `HttpServerLeanin.serveH1SinglePinnedBuffered` with the
+    `BufferedHandler Context` handler contract; legacy `h1-shared` remains accepted as a deprecated input alias.
   - `h1-compat`: `bench/.lake/build/bin/bench-h1-compat`, built from `bench/H1CompatBench.lean`
-    through the additive `bench-h1-compat` lake target. It binds `127.0.0.1` ephemeral through
-    the public `HttpServerLeanin.H1.serveConn` route with a direct `H1.StreamHandler` calling
+    through the additive `bench-h1-compat` lake target. It is the H1 compatibility-driver arm and
+    not a matrix route cell: it binds `127.0.0.1` ephemeral through the public
+    `HttpServerLeanin.H1.serveConn` route with a direct `H1.StreamHandler` calling
     `H1.respond`, raises `H1.Limits.maxMessages` to `1000000000` so one keep-alive connection
     serves a whole workload point, keeps `stallTimeout` at 12000, prints `PORT <n>`, and exits 0
     on stdin EOF. `--help` exits 0 with `usage: bench-h1-compat`; invalid arguments exit nonzero
@@ -40,7 +45,8 @@ fixed 200-byte body.
     200-byte response body by length (body bytes are not compared); any socket error, premature
     close, stall, malformed or non-200 response, or zero-completion run exits nonzero.
 - **Old-shape driver** (`bench/scripts/run-h1-old-shape.sh`): defaults are arms
-  `h1-shared,h1-compat,node-h1`, workloads `d1,p16,churn`, connections `1,8,32`, point duration
+  `h1-single-pinned-buffered,h1-compat,node-h1` (legacy `h1-shared` accepted as a deprecated input
+  alias), workloads `d1,p16,churn`, connections `1,8,32`, point duration
   5000 ms, server CPU 2, client CPU 3, output `bench/results/h1-old-shape`, binaries
   `bench/.lake/build/bin/bench-serving` and `bench/.lake/build/bin/bench-h1-compat`; `--no-build`
   skips the one-time build of both targets. Each point starts a fresh server process with
@@ -61,8 +67,9 @@ fixed 200-byte body.
   `DONE requests=<N> completed=<c> errors=1`, destroys the socket, and exits 1 immediately without
   waiting for stdin EOF; argument errors print usage to stderr and exit 1 without a `DONE` line. A
   successful or failed request run prints exactly one `DONE` line.
-- **Callgrind driver** (`bench/scripts/run-h1-callgrind.sh`): defaults are `--arm h1-shared`
-  (or `h1-compat`), `--requests 200`, `--path /bench`, server CPU 2, client CPU 3, output
+- **Callgrind driver** (`bench/scripts/run-h1-callgrind.sh`): defaults are
+  `--arm h1-single-pinned-buffered` (or `h1-compat`; legacy `h1-shared` accepted as a deprecated
+  input alias), `--requests 200`, `--path /bench`, server CPU 2, client CPU 3, output
   `bench/results/h1-callgrind`, `--valgrind valgrind`, `--callgrind-control callgrind_control`,
   `--server-bin bench/.lake/build/bin/bench-serving` and
   `--compat-bin bench/.lake/build/bin/bench-h1-compat`; `--no-build` skips the one-target build.
@@ -115,7 +122,7 @@ nix develop "path:$PWD" -c bash -c 'cd bench && lake build bench-serving bench-h
 nix develop "path:$PWD" -c bash bench/scripts/run-h1-old-shape.sh
 
 # Gated callgrind 200-request workload, one arm at a time.
-nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared
+nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-single-pinned-buffered
 nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-compat
 
 # Fixture contract (builds both targets once, then runs bounded checks and both callgrind arms).
@@ -146,7 +153,7 @@ All meta and table rows are single keyed lines on stdout; errors go to stderr an
   `server_cpu`, `client_cpu`, `pinning`, `duration_ms`, `arms`, `workloads`, `connections`,
   `caveat`. `pinning` records `taskset -c <server_cpu> server; taskset -c <client_cpu> client (disjoint)`, and `caveat` records that values are workstation development-loop baselines,
   recorded, never asserted.
-- `oldshape arm=<h1-shared|h1-compat|node-h1> workload=<d1|p16|churn> connections=<C> requests=<n> elapsed_ms=<n.n> req_s=<n.nn> errors=0`
+- `oldshape arm=<h1-single-pinned-buffered|h1-compat|node-h1> workload=<d1|p16|churn> connections=<C> requests=<n> elapsed_ms=<n.n> req_s=<n.nn> errors=0`
   emits one row per point in arm-outer, workload-middle, connections-inner order.
 - Old-shape captures: `<point>.server.txt` carries exactly one `PORT <n>` line, and
   `<point>.client.txt` carries exactly one
@@ -649,3 +656,19 @@ would be recorded in `THIRD_PARTY.md` first.
 - Final measured rows and `AGENTS.md` entries are recorded under **Recorded workstation
   development-loop final verification (LeanIn v0.26.0)** above and in `docs/PERFORMANCE.md`;
   this fixture records the construction, commands, grammar, and observed rows.
+
+## Historical benchmark naming
+
+Historical benchmark records preserve measured values, row labels, host metadata, section
+headings, and command lines verbatim; those old labels are annotated here rather than rewritten.
+The canonical route-matrix glossary, axes, and full old-to-canonical mapping live in
+`packages/http-server-leanin/README.md` (the Route-matrix glossary).
+
+- Old mode/arm `h1-shared` maps to canonical `h1-single-pinned-buffered` (route `serveH1SinglePinnedBuffered`, the single pinned buffered route); legacy `h1-shared` remains accepted as a deprecated input alias; canonical tokens are emitted by current drivers.
+- The matrix arm `h1-shared` maps to `h1-single-pinned-buffered` and `serveH1SinglePinnedBuffered`
+  (single pinned buffered), while the focused-scaling arm `h1-shared-n` maps to
+  `h1-carrier-group-queued-buffered` and `serveH1CarrierGroupQueuedBuffered` (carrier-group queued
+  buffered).
+- `h1-compat` is kept and is not a matrix route cell.
+- Historical commands showing `nix develop "path:$PWD" -c bash bench/scripts/run-h1-callgrind.sh --arm h1-shared` and `oldshape-meta arms=h1-shared,h1-compat,node-h1` are preserved as records;
+  the current canonical command uses `--arm h1-single-pinned-buffered`.

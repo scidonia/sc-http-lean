@@ -4,9 +4,9 @@
   Actor: a loopback peer sending one request stream whose body is fragmented across DATA frames
   (padding included) in wire order, a one-frame control, and a trailers variant.
 
-  Boundary: the public `HttpServerLeanin.serveH2` route; the handler assembles the body.
+  Boundary: the public `HttpServerLeanin.serveH2CarrierGroupPinnedStreaming` route; the handler assembles the body.
 
-  Given: the check starts `serveH2` on its own executor with a handler that records every request
+  Given: the check starts `serveH2CarrierGroupPinnedStreaming` on its own executor with a handler that records every request
   body observation in a check-owned register and echoes the assembled body; the body segments,
   padding lengths, trailer fields, and all expected offsets are constructed by the check. No
   external network, model, clock, or file is used.
@@ -153,7 +153,7 @@ def pullAllBody (reader : HttpServerLeanin.H2BodyReader) :
         done := true
   pure (bytes, observations)
 
-def handler (register : Std.Mutex RegisterState) : HttpServerLeanin.H2Handler Unit :=
+def handler (register : Std.Mutex RegisterState) : HttpServerLeanin.H2StreamingHandler Unit :=
   fun _ request => do
     let (bytes, observations) ← pullAllBody request.body
     eio (recordStream register request.streamId bytes observations)

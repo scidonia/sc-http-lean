@@ -2,11 +2,11 @@
   Caller-owned HTTP/2 serve route check.
 
   Actor: a check-owned raw HTTP/2 loopback client and a public consumer of
-  `HttpServerLeanin.serveH2Shared` running on a caller-owned `CarrierLoop` created with
+  `HttpServerLeanin.serveH2SinglePinnedStreaming` running on a caller-owned `CarrierLoop` created with
   `LeanIn.Runtime.withCarrierLoop`; `onFailure` callbacks record into a check-owned register and
   gates and latches are check-owned.
 
-  Boundary: the public `HttpServerLeanin.serveH2Shared` entry point, the announced loopback
+  Boundary: the public `HttpServerLeanin.serveH2SinglePinnedStreaming` entry point, the announced loopback
   `127.0.0.1` address, the raw h2c wire exchange, the returned
   `Except LeanIn.Runtime.PinnedServeFailure Unit`, the handler's check-owned registers and TIDs,
   the `onFailure` register, and public `executor.stop`. Nothing inside the adapter, connection
@@ -246,11 +246,11 @@ def firstRequest : RequestSpec :=
 def secondRequest : RequestSpec :=
   { streamId := 1, method := "GET", scheme := "http", authority := "h2.caller", path := "/second" }
 
-def fixedHandler : H2Handler Unit := fun _ _ => do
+def fixedHandler : H2StreamingHandler Unit := fun _ _ => do
   let response ← eio fixedResponse
   pure response
 
-def countHandler (invocations : IO.Ref Nat) : H2Handler Unit :=
+def countHandler (invocations : IO.Ref Nat) : H2StreamingHandler Unit :=
   fun _ _ => do
     eio (invocations.modify fun count => count + 1)
     let response ← eio fixedResponse
@@ -267,7 +267,7 @@ structure SharedRouteRun (α : Type) where
   failures : Array FailureObservation
 
 def withSharedRoute {α : Type} (connections : Nat)
-    (handler : H2Handler Unit)
+    (handler : H2StreamingHandler Unit)
     (failures : Std.Mutex (Array FailureObservation))
     (options : H2InlineOptions := {})
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :
@@ -282,7 +282,7 @@ def withSharedRoute {α : Type} (connections : Nat)
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       try
         let result ← LeanIn.Runtime.withCarrierLoop fun loop =>
-          serveH2Shared loop executor () (LeanIn.Runtime.loopback 0) handler
+          serveH2SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0) handler
             (recordFailure failures) options
             (count? := some connections)
             (announce := fun address route => do
@@ -420,7 +420,7 @@ def runStoppedLaneRefusal : IO Bool := do
     let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
     executor.stop
     let outcome ← LeanIn.Runtime.withCarrierLoop fun loop =>
-      serveH2Shared loop executor () (LeanIn.Runtime.loopback 0) (countHandler invocations)
+      serveH2SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0) (countHandler invocations)
         (recordFailure failures) ({} : H2InlineOptions)
         (announce := fun _ _ => announceCount.modify fun count => count + 1)
     try executor.stop catch _error => pure ()
@@ -450,7 +450,7 @@ def runNonOwnerRefusal : IO Bool := do
     let probeFailureRef ← IO.mkRef (none : Option String)
     LeanIn.Runtime.withCarrierLoop fun loop => do
       let probeTask : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
-          let outcome ← serveH2Shared loop executor () (LeanIn.Runtime.loopback 0)
+          let outcome ← serveH2SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0)
             (countHandler invocations) (recordFailure failures)
             ({} : H2InlineOptions)
             (announce := fun _ _ => announceCount.modify fun count => count + 1)
@@ -538,7 +538,7 @@ def runUnregisteredLoopRefusal : IO Bool := do
           catch error =>
             cleanupFailureRef.set (some (describeErrorText error))
         try
-          let outcome ← serveH2Shared loop executor () (LeanIn.Runtime.loopback 0)
+          let outcome ← serveH2SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0)
             (countHandler invocations) (recordFailure failures)
             ({} : H2InlineOptions)
             (announce := fun _ _ => announceCount.modify fun count => count + 1)
@@ -665,7 +665,7 @@ def runStopDrain : IO Bool := do
     let entryLatch ← Latch.new
     let completedLatch ← Latch.new
     let gate ← Gate.new
-    let handler : H2Handler Unit := fun _ request => do
+    let handler : H2StreamingHandler Unit := fun _ request => do
       if request.head.path != stopDrainRequest.path then
         throw (IO.userError
           s!"the stop-drain handler received an unexpected path: {request.head.path}")
@@ -683,7 +683,7 @@ def runStopDrain : IO Bool := do
     let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
         try
           let result ← LeanIn.Runtime.withCarrierLoop fun loop =>
-            serveH2Shared loop executor () (LeanIn.Runtime.loopback 0) handler
+            serveH2SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0) handler
               (recordFailure failures) ({} : H2InlineOptions) (count? := some 1)
               (announce := fun address _ => do
                 announcedRef.set (some address)
@@ -829,7 +829,7 @@ structure OwnerLaneEvent where
   deriving Repr, BEq
 
 def ownerLaneHandler (register : Std.Mutex (Array OwnerLaneEvent))
-    (enteredFirst : Signal UInt32) (gate : Gate) : H2Handler Unit :=
+    (enteredFirst : Signal UInt32) (gate : Gate) : H2StreamingHandler Unit :=
   fun _ request => do
     let rawTid : UInt64 ← monadLift (show BaseIO UInt64 from IO.getTID)
     let tid := rawTid.toNat
@@ -923,7 +923,7 @@ def runOwnerLane : IO Bool := do
           let result ← LeanIn.Runtime.withCarrierLoop fun loop => do
             let callerTid := (← IO.getTID).toNat
             callerTidRef.set (some callerTid)
-            serveH2Shared loop executor () (LeanIn.Runtime.loopback 0) handler
+            serveH2SinglePinnedStreaming loop executor () (LeanIn.Runtime.loopback 0) handler
               (recordFailure failures) ({} : H2InlineOptions) (count? := some 2)
               (announce := fun address _ => do
                 announcedRef.set (some address)

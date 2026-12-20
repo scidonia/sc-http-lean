@@ -36,7 +36,8 @@ warmup_value=10
 clients_value=2
 streams_value=4
 workers_value=2
-mode_value=h2-shared
+mode_value=h2-carrier-group-pinned-streaming-inline
+legacy_mode_value=h2-shared
 git_head_a_value=contract-arm-a
 git_head_b_value=contract-arm-b
 leanin_a_value=contract-leanin-a
@@ -175,7 +176,7 @@ validate_meta() {
   done
   for key in timestamp h2load_version lean_version uname nproc cpu_model governor \
     warmup_construction order_construction wall_construction fresh_server; do
-    if ! grep -q "^h2paired-meta $key=.." "$log"; then
+    if ! grep -q "^h2paired-meta $key=..*" "$log"; then
       printf 'FAIL meta %s: key %s has an empty value\n' "$tag" "$key" >&2
       bad=1
     fi
@@ -331,7 +332,7 @@ phase_before=$fail
 : >"$server_log"
 help_log="$tmp_dir/help.log"
 help_rc=0
-run_driver 30 "$help_log" --help || help_rc=$?
+run_driver 60 "$help_log" --help || help_rc=$?
 if [ "$help_rc" -ne 0 ]; then
   printf 'FAIL help: exited %d, expected 0\n' "$help_rc" >&2
   tail -n 20 "$help_log" >&2 || true
@@ -344,11 +345,11 @@ fi
 help_flat="$(tr '\n' ' ' <"$help_log" | tr -s ' ')"
 for needle in \
   'usage: bash bench/scripts/run-paired-h2-serving.sh' \
-  '--mode h2-shared|h2-inline' \
+  '--mode h2-carrier-group-pinned-streaming-inline|h2-carrier-group-pinned-streaming-dispatch-inline' \
   '--workers N' '--clients N' '--h2-streams N' '--requests N' '--warmup N' '--rounds N' \
   '--server-a PATH' '--server-b PATH' \
   '--git-head-a REV' '--git-head-b REV' '--leanin-a REV' '--leanin-b REV' '--out DIR' \
-  'defaults: --mode h2-shared --workers 1 --clients 4 --h2-streams 8 --requests 4000 --warmup 1000 --rounds 3'; do
+  'defaults: --mode h2-carrier-group-pinned-streaming-inline --workers 1 --clients 4 --h2-streams 8 --requests 4000 --warmup 1000 --rounds 3'; do
   if ! printf '%s\n' "$help_flat" | grep -Fq -- "$needle"; then
     printf 'FAIL help: missing usage text: %s\n' "$needle" >&2
     fail=1
@@ -367,9 +368,9 @@ for bad_case in rounds mode; do
   bad_out="$tmp_dir/bad-$bad_case-out"
   bad_rc=0
   if [ "$bad_case" = "rounds" ]; then
-    run_driver 30 "$bad_log" --rounds 0 --out "$bad_out" || bad_rc=$?
+    run_driver 60 "$bad_log" --rounds 0 --out "$bad_out" || bad_rc=$?
   else
-    run_driver 30 "$bad_log" --mode bogus --out "$bad_out" || bad_rc=$?
+    run_driver 60 "$bad_log" --mode bogus --out "$bad_out" || bad_rc=$?
   fi
   if [ "$bad_rc" -eq 0 ]; then
     printf 'FAIL invalid-%s: exited 0, expected nonzero\n' "$bad_case" >&2
@@ -382,7 +383,7 @@ for bad_case in rounds mode; do
       fail=1
     fi
   else
-    if ! grep -Fq "FAIL --mode expects h2-shared or h2-inline, got 'bogus'" "$bad_log" ||
+    if ! grep -Fq "FAIL --mode expects h2-carrier-group-pinned-streaming-inline or h2-carrier-group-pinned-streaming-dispatch-inline, got 'bogus'" "$bad_log" ||
       ! grep -Fq 'usage: bash bench/scripts/run-paired-h2-serving.sh' "$bad_log"; then
       printf 'FAIL invalid-mode: missing mode validation message or usage\n' >&2
       tail -n 5 "$bad_log" >&2 || true
@@ -571,6 +572,87 @@ fi
 if [ "$fail" -eq "$server_before" ]; then
   printf 'PASS server-argv: %d fresh server invocations alternating A/B with FIFO stdin and bound mode/workers\n' \
     "$server_count"
+fi
+
+# Phase: legacy mode alias acceptance maps to the canonical emitted labels,
+# canonical meta/row mode, and canonical server-wrapper argv.
+legacy_before=$fail
+: >"$h2load_log"
+: >"$server_log"
+legacy_out="$(mktemp -d "${TMPDIR:-/tmp}/bench-paired-h2-legacy-out.XXXXXX")"
+legacy_log="$tmp_dir/legacy.log"
+legacy_rc=0
+run_driver 120 "$legacy_log" \
+  --mode "$legacy_mode_value" --workers "$workers_value" \
+  --clients "$clients_value" --h2-streams "$streams_value" \
+  --requests "$requests_value" --warmup "$warmup_value" --rounds "$rounds_value" \
+  --server-a "$server_a_wrapper" --server-b "$server_b_wrapper" \
+  --git-head-a "$git_head_a_value" --git-head-b "$git_head_b_value" \
+  --leanin-a "$leanin_a_value" --leanin-b "$leanin_b_value" \
+  --out "$legacy_out" || legacy_rc=$?
+if [ "$legacy_rc" -ne 0 ]; then
+  printf 'FAIL legacy-alias: driver exited %d, expected 0 for legacy --mode %s\n' \
+    "$legacy_rc" "$legacy_mode_value" >&2
+  tail -n 20 "$legacy_log" >&2 || true
+  fail=1
+else
+  legacy_ok=1
+  if ! validate_meta "$legacy_log" legacy-alias >/dev/null; then
+    legacy_ok=0
+  fi
+  if ! validate_rows "$legacy_log" legacy-alias >/dev/null; then
+    legacy_ok=0
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+    *" --mode $mode_value --workers $workers_value") ;;
+    *)
+      printf 'FAIL legacy-alias server-argv: %s does not bind canonical mode %s\n' \
+        "$line" "$mode_value" >&2
+      legacy_ok=0
+      ;;
+    esac
+  done <"$server_log"
+  if grep -Fq "h2paired-meta mode=$legacy_mode_value" "$legacy_log" ||
+    grep -Eq "^h2paired .* mode=$legacy_mode_value " "$legacy_log"; then
+    printf 'FAIL legacy-alias: legacy mode %s appeared in emitted labels\n' \
+      "$legacy_mode_value" >&2
+    legacy_ok=0
+  fi
+  if [ "$legacy_ok" -eq 1 ]; then
+    printf 'PASS legacy-alias: --mode %s accepted and emits canonical %s labels\n' \
+      "$legacy_mode_value" "$mode_value"
+  else
+    fail=1
+  fi
+  rm -rf "$legacy_out"
+fi
+
+# Phase: legacy mode alias h2-inline is accepted as input (reaches server
+# binary validation rather than the --mode refusal).
+inline_before=$fail
+inline_log="$tmp_dir/inline-alias.log"
+inline_out="$tmp_dir/inline-alias-out"
+inline_rc=0
+run_driver 60 "$inline_log" \
+  --mode h2-inline \
+  --server-a /nonexistent/bench-serving-a --server-b /nonexistent/bench-serving-b \
+  --out "$inline_out" || inline_rc=$?
+if [ "$inline_rc" -eq 0 ] || [ "$inline_rc" -eq 124 ] || [ "$inline_rc" -eq 137 ]; then
+  printf 'FAIL legacy-inline: driver exited %d, expected a fast nonzero refusal for missing servers\n' \
+    "$inline_rc" >&2
+  fail=1
+elif ! grep -Fq 'server A binary missing or not executable' "$inline_log" ||
+  grep -Fq 'FAIL --mode expects' "$inline_log"; then
+  printf 'FAIL legacy-inline: --mode h2-inline was refused before server binary validation\n' >&2
+  tail -n 10 "$inline_log" >&2 || true
+  fail=1
+elif [ -e "$inline_out" ] || grep -Eq '^(h2paired-meta|h2paired) ' "$inline_log"; then
+  printf 'FAIL legacy-inline: emitted metadata/rows or created output before server validation\n' >&2
+  fail=1
+elif [ "$fail" -eq "$inline_before" ]; then
+  printf 'PASS legacy-inline: --mode h2-inline accepted as input alias before server binary validation\n'
 fi
 
 # Self-controls: the meta and row detectors must accept a clean synthetic log

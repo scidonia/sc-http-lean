@@ -1,23 +1,23 @@
 /-
   H1 single-acceptor queued buffered contract: the public
-  `HttpServerLeanin.serveSingleQueuedBuffered` route serves buffered HTTP/1.1 with one dedicated
+  `HttpServerLeanin.serveH1SingleQueuedBuffered` route serves buffered HTTP/1.1 with one dedicated
   acceptor on the caller-owned carrier loop and `n` queued pool workers on the caller's executor.
 
   Model: topology = single with one dedicated acceptor on the caller-owned loop (the loop's owner
   thread) and `n` queued pool workers on the caller's executor; placement = queued (each accepted
   connection's body is queued on the pool executor's shared inject and its handler runs on a pool
-  carrier); handler contract = buffered (`SharedHandler Context`, complete request body before
+  carrier); handler contract = buffered (`BufferedHandler Context`, complete request body before
   dispatch, response body drained before the head declares its size); protocol = h1. The acceptor
   is not one of the `n` pool workers: an accepted connection's handler thread id is a pool carrier
   thread id, never the caller loop thread id.
 
   Actor: a consumer of `http-server-leanin` that creates a pool executor (`Executor.new
   LeanIn.Task.Item 256 n`), enters `Runtime.withCarrierLoop` on its server thread, calls the
-  public `serveSingleQueuedBuffered` route over loopback with a check-owned `SharedHandler Unit`, a
+  public `serveH1SingleQueuedBuffered` route over loopback with a check-owned `BufferedHandler Unit`, a
   required `onBodyFailure`, optional `onAccepted?`, and check-owned raw TCP clients driven from a
   separate client loop.
 
-  Boundary: the public `serveSingleQueuedBuffered` route entry, its announced loopback
+  Boundary: the public `serveH1SingleQueuedBuffered` route entry, its announced loopback
   listener/port, raw HTTP/1.1 wire bytes on `127.0.0.1`, the handler/`onBodyFailure`/`onAccepted?`
   callbacks, `RequestLimits`, `count?`/`announce`, and the returned `(Carriers cap × Except
   IO.Error Unit)` observed through public `Carriers.count`/`Carriers.tids`/
@@ -690,7 +690,7 @@ def portOfAddress (address : Std.Net.SocketAddress) : Nat :=
   | .v6 bound => bound.port.toNat
 
 def withSingleQueuedRoute {α : Type} (n connections : Nat)
-    (handler : HttpServerLeanin.SharedHandler Unit)
+    (handler : HttpServerLeanin.BufferedHandler Unit)
     (client : Nat → LeanIn.Task.EAsync IO.Error α)
     (requestLimits : HttpServerLeanin.RequestLimits := {})
     (onBodyFailure? : Option (IO.Error → IO Unit) := none)
@@ -726,7 +726,7 @@ def withSingleQueuedRoute {α : Type} (n connections : Nat)
           callerTidRef.set (some callerTid)
           callerLoopTidRef.set loopTid?
           let (carriers, outcome) ←
-            HttpServerLeanin.serveSingleQueuedBuffered loop executor () n
+            HttpServerLeanin.serveH1SingleQueuedBuffered loop executor () n
               (LeanIn.Runtime.loopback 0) handler
               (requestLimits := requestLimits)
               (count? := some connections)
@@ -1033,7 +1033,7 @@ def runSingleAcceptorDedicatedPoolP2 : IO Bool := do
   let fixedResponse ← responseWithLength 200 fixedBody
   let expectedBody ← drainSource fixedSource
   let handlerTids ← Std.Mutex.new (#[] : Array UInt64)
-  let handler : HttpServerLeanin.SharedHandler Unit := fun () _request => do
+  let handler : HttpServerLeanin.BufferedHandler Unit := fun () _request => do
     let entryTid ← monadLift (show BaseIO UInt64 from IO.getTID)
     monadLift (mutexPush handlerTids entryTid : IO Unit)
     pure fixedResponse
@@ -1119,7 +1119,7 @@ def runQueuedPoolDistributionP2 : IO Bool := do
   let expectedSecond ← drainSource secondSource
   let barrier ← Std.Mutex.new (0 : Nat)
   let handlerTids ← Std.Mutex.new (#[] : Array UInt64)
-  let handler : HttpServerLeanin.SharedHandler Unit := fun () request => do
+  let handler : HttpServerLeanin.BufferedHandler Unit := fun () request => do
     let entryTid ← monadLift (show BaseIO UInt64 from IO.getTID)
     monadLift (mutexPush handlerTids entryTid : IO Unit)
     monadLift (barrierArriveAndWait barrier 2 : IO Unit)
@@ -1264,7 +1264,7 @@ def runBufferedHandlerExchangeP2 : IO Bool := do
   let postFixedSeen ← IO.mkRef (none : Option BodyObservation)
   let postChunkedSeen ← IO.mkRef (none : Option BodyObservation)
   let bodyError ← IO.mkRef (none : Option String)
-  let handler : HttpServerLeanin.SharedHandler Unit :=
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
     fun () request => do
       let target := request.head.target
       monadLift (mutexPush invoked target : IO Unit)
@@ -1498,7 +1498,7 @@ def runRefusalPathsP2 : IO Bool := do
   let expectedControlBody ← drainSource refusalControlSource
   let controlSource := finiteSource refusalControlBody
   let seen ← Std.Mutex.new (#[] : Array String)
-  let handler : HttpServerLeanin.SharedHandler Unit :=
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
     fun () request => do
       monadLift (mutexPush seen request.head.target : IO Unit)
       if request.head.target == refusalControlTarget then
@@ -1557,7 +1557,7 @@ def containThrowRequest : ByteArray := h1CloseRequest containThrowTarget
 def containControlRequest : ByteArray := h1CloseRequest containControlTarget
 
 def containHandler (controlSource : BodySource) :
-    HttpServerLeanin.SharedHandler Unit :=
+    HttpServerLeanin.BufferedHandler Unit :=
   fun () request => do
     if request.head.target == containThrowTarget then
       throw containHandlerError
@@ -1679,7 +1679,7 @@ def runN1DegenerateSinglePoolWorker : IO Bool := do
   let expectedSecond ← drainSource secondSource
   let expectedControl ← drainSource controlSource
   let entriesMutex ← Std.Mutex.new (#[] : Array (String × UInt64))
-  let handler : HttpServerLeanin.SharedHandler Unit :=
+  let handler : HttpServerLeanin.BufferedHandler Unit :=
     fun () request => do
       let entryTid ← monadLift (show BaseIO UInt64 from IO.getTID)
       monadLift (mutexPush entriesMutex (request.head.target, entryTid) : IO Unit)
@@ -1797,11 +1797,11 @@ structure ValidationRun where
 
 def validationWithLoop (executor : LeanIn.Runtime.Executor 256)
     (loop : LeanIn.Runtime.Io.CarrierLoop) (n : Nat)
-    (handler : HttpServerLeanin.SharedHandler Unit)
+    (handler : HttpServerLeanin.BufferedHandler Unit)
     (announceCount : Std.Mutex Nat) : IO ValidationRun := do
   try
     let (carriers, _) ←
-      HttpServerLeanin.serveSingleQueuedBuffered loop executor () n
+      HttpServerLeanin.serveH1SingleQueuedBuffered loop executor () n
         (LeanIn.Runtime.loopback 0) handler
         (count? := some 0)
         (announce := fun _ _ => mutexIncrement announceCount)
@@ -1816,11 +1816,11 @@ def validationWithLoop (executor : LeanIn.Runtime.Executor 256)
 
 def validationOnForeignThread (executor : LeanIn.Runtime.Executor 256)
     (loop : LeanIn.Runtime.Io.CarrierLoop) (n : Nat)
-    (handler : HttpServerLeanin.SharedHandler Unit)
+    (handler : HttpServerLeanin.BufferedHandler Unit)
     (announceCount : Std.Mutex Nat) : IO ValidationRun := do
   let task : _root_.Task (Except IO.Error Bool) ← IO.asTask (do
       let (carriers, _) ←
-        HttpServerLeanin.serveSingleQueuedBuffered loop executor () n
+        HttpServerLeanin.serveH1SingleQueuedBuffered loop executor () n
           (LeanIn.Runtime.loopback 0) handler
           (count? := some 0)
           (announce := fun _ _ => mutexIncrement announceCount)
@@ -1842,7 +1842,7 @@ def runControlsCountAnnounceObserveAndValidation : IO Bool := do
   let expectedR7 ← drainSource r7Source
   let r7Response ← responseWithLength 200 r7Body
   let observeEntries ← Std.Mutex.new (#[] : Array (String × UInt64))
-  let observedHandler : HttpServerLeanin.SharedHandler Unit :=
+  let observedHandler : HttpServerLeanin.BufferedHandler Unit :=
     fun () request => do
       let entryTid ← monadLift (show BaseIO UInt64 from IO.getTID)
       monadLift (mutexPush observeEntries (request.head.target, entryTid) : IO Unit)
@@ -1899,7 +1899,7 @@ def runControlsCountAnnounceObserveAndValidation : IO Bool := do
           "R7 controls" (entries.map Prod.snd) tids observedCallerTid?
         pure (boundsOk && acceptedCountOk && acceptedOk && entryCountOk && entriesOk)
   let controlResponse ← responseWithLength 200 r7Body
-  let controlHandler : HttpServerLeanin.SharedHandler Unit :=
+  let controlHandler : HttpServerLeanin.BufferedHandler Unit :=
     fun () _request => pure controlResponse
   let controlRun ← withSingleQueuedRoute 2 2 controlHandler
     (fun port => twoCloseResponsesClient port r7Target r7Target)
@@ -1932,7 +1932,7 @@ def runControlsCountAnnounceObserveAndValidation : IO Bool := do
     "R7 controls: onAccepted? := none records zero observation calls"
     0 controlRun.accepted.size
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
-  let dummyHandler : HttpServerLeanin.SharedHandler Unit :=
+  let dummyHandler : HttpServerLeanin.BufferedHandler Unit :=
     fun () _request => pure { status := { code := 200 }, body := none }
   let zeroAnnounce ← Std.Mutex.new (0 : Nat)
   let zeroRun ← LeanIn.Runtime.withCarrierLoop fun loop =>
@@ -1971,7 +1971,7 @@ def runControlsCountAnnounceObserveAndValidation : IO Bool := do
     "the route returned a carrier capability" (!foreignRun.returnedCarriers)
   try executor.stop catch _error => pure ()
   let validResponse ← responseWithLength 200 r7Body
-  let validHandler : HttpServerLeanin.SharedHandler Unit :=
+  let validHandler : HttpServerLeanin.BufferedHandler Unit :=
     fun () _request => pure validResponse
   let validRun ← withSingleQueuedRoute 1 1 validHandler
     (fun port => singleCloseResponseClient port r7Target)

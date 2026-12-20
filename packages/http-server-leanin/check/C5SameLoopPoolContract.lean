@@ -7,7 +7,7 @@
   its two-worker executor with one carrier started at executor index 1, and a `ServerContext`
   built with the public `ServerContext.create` over that same loop and executor.
 
-  Boundary: the public `HttpServerLeanin.serveShared` route, called on the owner thread of the
+  Boundary: the public `HttpServerLeanin.serveH1SinglePinnedBuffered` route, called on the owner thread of the
   caller's continuation with `loopback 0`, `count? = some 2`, and an `announce` callback that the
   check's dedicated client task waits on. That served handler calls the public
   `Http.Session.Pool.sendBounded context.pool` against the same public route at the
@@ -43,7 +43,7 @@
 
   Clocks: the context's `Controls` are backed by a `HarnessClock` and the pool configuration's
   `now` is the fixed function `pure 0`, so no assertion here reads elapsed time and no test
-  advances a clock. The production `TransportLeanin` connect timeout and the public `serveShared`
+  advances a clock. The production `TransportLeanin` connect timeout and the public `serveH1SinglePinnedBuffered`
   route's accept polling run on their own production clocks, as they do outside this check.
 
   Why: the handler's client pool must reach the loop and executor the caller gave the context, a
@@ -253,7 +253,7 @@ structure ServedRun (α : Type) where
   client : Except IO.Error α
   carrierTeardown : Except IO.Error Unit
 
-/-- Serve `handler` through the public `serveShared` route on the calling thread's own
+/-- Serve `handler` through the public `serveH1SinglePinnedBuffered` route on the calling thread's own
 `withCarrierLoop` loop, with one carrier active at executor index 1, and run the check's client on
 a dedicated IO task once the route announces its address. `connections` bounds the route's
 accepts, so the external request and the handler's pool-backed upstream exchange each admit one
@@ -262,7 +262,7 @@ connection and the route returns once both are served. The announced port is pub
 contains every per-connection failure; this scenario passes it and reads no count from it. -/
 def withServedSharedRoute {α : Type} (connections : Nat)
     (announcedPort : IO.Ref (Option Nat))
-    (handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256))
+    (handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256))
     (client : Nat → LeanIn.Task.EAsync IO.Error α) :
     IO (ServedRun α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 2
@@ -328,7 +328,7 @@ def withServedSharedRoute {α : Type} (connections : Nat)
                   throw error)
       _root_.Task.Priority.dedicated
     let route : Except IO.Error Unit ← try
-        HttpServerLeanin.serveShared context (LeanIn.Runtime.loopback 0) (some connections)
+        HttpServerLeanin.serveH1SinglePinnedBuffered context (LeanIn.Runtime.loopback 0) (some connections)
           (fun address _ => do
             match address with
             | .v4 bound => announcedPort.set (some bound.port.toNat)
@@ -388,7 +388,7 @@ def runCheck : IO Bool := do
   -- `/c5` calls the context's own pool and re-serves the pool's response to the external
   -- client — status, fields, and the bytes the pool assembled. The pool call is an `IO` action,
   -- lifted onto the served handler's `LeanIn.Task.EAsync` channel.
-  let handler : HttpServerLeanin.SharedHandler (HttpServerLeanin.ServerContext 256) :=
+  let handler : HttpServerLeanin.BufferedHandler (HttpServerLeanin.ServerContext 256) :=
     fun innerContext request => do
       if request.head.target == c5UpstreamTarget then
         pure upstreamResponse

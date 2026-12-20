@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Paired dispatcher driver: runs two bench-dispatcher client binaries in
 # alternation on the same host in one session, each against a fresh
-# bench-serving --mode h2-serve peer started with FIFO-held stdin, and prints
+# bench-serving --mode h2-carrier-group-pinned-streaming peer started with FIFO-held stdin, and prints
 # keyed metadata plus one paired line per arm and pass from each measured
 # client run with the host load average before and after each run. Client
 # order alternates A then B on odd rounds and B then A on even rounds. Raw
@@ -263,7 +263,7 @@ start_peer() {
   peer_out="$capture"
   peer_fifo="$(mktemp -u "${TMPDIR:-/tmp}/bench-paired-disp-in.XXXXXX")" || return 1
   mkfifo "$peer_fifo" || return 1
-  "$peer" --mode h2-serve <"$peer_fifo" >"$capture" 2>&1 &
+  "$peer" --mode h2-carrier-group-pinned-streaming <"$peer_fifo" >"$capture" 2>&1 &
   peer_pid=$!
   # Writer holds the FIFO open; this unblocks once the peer opens its stdin.
   exec 3>"$peer_fifo" || return 1

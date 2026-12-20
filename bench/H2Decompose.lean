@@ -1,7 +1,8 @@
 /-
   HTTP/2 serving-cost decomposition instrument.
 
-  Actor: a benchmark driver that starts `bench-serving --mode h2-serve` with piped stdin (FIFO-held),
+  Actor: a benchmark driver that starts `bench-serving --mode h2-carrier-group-pinned-streaming`
+  with piped stdin (FIFO-held),
   reads its `PORT <n>` line, invokes this executable with `--port <n>`, and closes the peer's stdin to
   end the run.
 
@@ -1133,7 +1134,7 @@ def run (options : Options) : IO UInt32 := do
   IO.println s!"decomp-meta passes={passes} iterations={componentIterations}"
   IO.println "decomp-meta cycle=idle-connection single-request cycle: one outstanding request at a time; p50/p99 nearest-rank per pass"
   IO.println "decomp-meta throughput=four non-owner threads, at most one outstanding each, matched -m 1 construction"
-  IO.println "decomp-meta peer=bench-serving --mode h2-serve (1 carrier, fixed 200-byte body)"
+  IO.println "decomp-meta peer=bench-serving --mode h2-carrier-group-pinned-streaming (1 carrier, fixed 200-byte body)"
   IO.println "decomp-meta allocations=not exposed: the Lean toolchain exposes no per-op allocation counter; no proxy is claimed"
   IO.println "decomp-meta caveat=these are workstation development-loop baselines; canonical figures come from the leased reference gcloud instance"
   (← IO.getStdout).flush

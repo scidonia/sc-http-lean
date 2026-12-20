@@ -7,7 +7,7 @@
 # output directory.
 #
 # Run from the repository root through the dev shell:
-#   nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serving.sh --mode h2-shared --workers 4
+#   nix develop "path:$PWD" -c bash bench/scripts/run-paired-h2-serving.sh --mode h2-carrier-group-pinned-streaming-inline --workers 4
 #
 # The figures are workstation development-loop baselines; values are recorded, never asserted.
 set -u
@@ -23,7 +23,7 @@ requests=4000
 warmup=1000
 out_dir="bench/results/paired-h2-serving"
 
-mode=h2-shared
+mode=h2-carrier-group-pinned-streaming-inline
 workers=1
 fixed_clients=4
 h2_streams=8
@@ -39,8 +39,8 @@ server_out=""
 server_fd_open=0
 
 usage() {
-  printf 'usage: bash bench/scripts/run-paired-h2-serving.sh [--mode h2-shared|h2-inline] [--workers N] [--clients N] [--h2-streams N] [--requests N] [--warmup N] [--rounds N] [--server-a PATH] [--server-b PATH] [--git-head-a REV] [--git-head-b REV] [--leanin-a REV] [--leanin-b REV] [--out DIR]\n' >&2
-  printf 'defaults: --mode h2-shared --workers 1 --clients 4 --h2-streams 8 --requests 4000 --warmup 1000 --rounds 3\n' >&2
+  printf 'usage: bash bench/scripts/run-paired-h2-serving.sh [--mode h2-carrier-group-pinned-streaming-inline|h2-carrier-group-pinned-streaming-dispatch-inline] [--workers N] [--clients N] [--h2-streams N] [--requests N] [--warmup N] [--rounds N] [--server-a PATH] [--server-b PATH] [--git-head-a REV] [--git-head-b REV] [--leanin-a REV] [--leanin-b REV] [--out DIR]\n' >&2
+  printf 'defaults: --mode h2-carrier-group-pinned-streaming-inline --workers 1 --clients 4 --h2-streams 8 --requests 4000 --warmup 1000 --rounds 3\n' >&2
 }
 
 cleanup_current() {
@@ -213,11 +213,16 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+raw_mode="$mode"
 case "$mode" in
-h2-shared | h2-inline) ;;
+h2-shared) mode="h2-carrier-group-pinned-streaming-inline" ;;
+h2-inline) mode="h2-carrier-group-pinned-streaming-dispatch-inline" ;;
+esac
+case "$mode" in
+h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-dispatch-inline) ;;
 *)
   usage
-  fail "--mode expects h2-shared or h2-inline, got '$mode'"
+  fail "--mode expects h2-carrier-group-pinned-streaming-inline or h2-carrier-group-pinned-streaming-dispatch-inline, got '$raw_mode'"
   ;;
 esac
 case "$rounds" in

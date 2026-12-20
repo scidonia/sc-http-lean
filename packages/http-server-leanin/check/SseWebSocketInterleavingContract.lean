@@ -1,12 +1,12 @@
 /-
-  One public `serveUpgrade` route serves a server-sent event stream, an ordinary REST response,
+  One public `serveH1CarrierGroupPinnedStreamingUpgrade` route serves a server-sent event stream, an ordinary REST response,
   and a live WebSocket handover on the same listener, interleaved.
 
   Actor: a consumer of `http-server-leanin` that supplies its own handler context and a
-  `PinnedUpgradeHandler`, and a repository-local loopback client with a carrier loop and executor
+  `PinnedStreamingUpgradeHandler`, and a repository-local loopback client with a carrier loop and executor
   of its own.
 
-  Boundary: the public group-carrier `HttpServerLeanin.serveUpgrade` route, bound on `127.0.0.1`
+  Boundary: the public group-carrier `HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade` route, bound on `127.0.0.1`
   and running its own carrier. Every exchange is a real loopback TCP exchange: no direct call
   reaches the executor or the handler, and no external peer, model, network, or file is used. The
   only doubles are the check-owned in-process event producer and its gate, and the finite
@@ -321,7 +321,7 @@ partial def wsEchoLoop (channel : HttpServerLeanin.UpgradeChannel 256)
 ordinary response, and `/ws` the server handshake over the public upgrade route. -/
 def handler (gate : EventGate)
     (recorded : IO.Ref (Option Http.WebSocket.Handshake.ServerHandshake)) :
-    HttpServerLeanin.PinnedUpgradeHandler Unit
+    HttpServerLeanin.PinnedStreamingUpgradeHandler Unit
       (HttpServerLeanin.UpgradeChannel 256) :=
   fun _context request => do
     if request.head.target == eventsTarget then do
@@ -599,7 +599,7 @@ def Announce.wait (announce : Announce) : IO (Except IO.Error Std.Net.SocketAddr
         return (Except.error (.userError "the route startup wait woke without a state")))
 
 
-/-- Serve `handler` through the public group-carrier `serveUpgrade` route on a fresh single-carrier
+/-- Serve `handler` through the public group-carrier `serveH1CarrierGroupPinnedStreamingUpgrade` route on a fresh single-carrier
 executor, run the client program on a carrier loop and executor of its own against the published
 address, release the event gate on every outcome, and return the client's result once the route
 and the client have both finished. `connections` bounds the route's accepts: the event stream, the
@@ -609,7 +609,7 @@ The route's carrier is the only server-side carrier, so a route that parks it in
 cannot accept the WebSocket or serve the REST request. The gate release before waiting for the
 route is what lets a failed client run still drain the parked producer on the failure path. -/
 def withPinnedUpgradeRoute {α : Type} (gate : EventGate) (connections : Nat)
-    (handler : HttpServerLeanin.PinnedUpgradeHandler Unit
+    (handler : HttpServerLeanin.PinnedStreamingUpgradeHandler Unit
       (HttpServerLeanin.UpgradeChannel 256))
     (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
@@ -617,7 +617,7 @@ def withPinnedUpgradeRoute {α : Type} (gate : EventGate) (connections : Nat)
   let onRefusal : HttpServerLeanin.HandoverRefusal → IO Unit := fun _ => pure ()
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       let (_carriers, outcome) ←
-        HttpServerLeanin.serveUpgrade executor () 1 (LeanIn.Runtime.loopback 0) handler onRefusal
+        HttpServerLeanin.serveH1CarrierGroupPinnedStreamingUpgrade executor () 1 (LeanIn.Runtime.loopback 0) handler onRefusal
           (count? := some connections)
           (announce := fun address _ => Announce.publish announce address)
       match outcome with
@@ -678,7 +678,7 @@ def isClientErrorSentinel (error : IO.Error) : Bool :=
   | _ => false
 
 /-- The ordinary response the sentinel check's handler would serve if a request reached it. -/
-def sentinelHandler : HttpServerLeanin.PinnedUpgradeHandler Unit
+def sentinelHandler : HttpServerLeanin.PinnedStreamingUpgradeHandler Unit
     (HttpServerLeanin.UpgradeChannel 256) :=
   fun _ _ => pure (.response { status := { code := 200 } })
 

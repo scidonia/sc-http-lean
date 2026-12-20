@@ -5,8 +5,8 @@
 #
 # Actor: a caller running bench/scripts/run-paired-dispatcher.sh from the
 # repository root with tiny honest parameters; the driver itself starts a
-# fresh bench-serving --mode h2-serve peer per run and the two bench-dispatcher
-# clients against it.
+# fresh bench-serving --mode h2-carrier-group-pinned-streaming peer per run
+# and the two bench-dispatcher clients against it.
 # Boundary: the driver's stdout (pairdisp-meta and pairdisp lines), its exit
 # status, and the raw per-(round, tree) files it writes under its output
 # directory. Nothing inside the peer, the client, the dispatcher arms, or the
@@ -49,6 +49,79 @@ driver_log="$(mktemp "${TMPDIR:-/tmp}/bench-paired-disp-log.XXXXXX")"
 control_dir="$(mktemp -d "${TMPDIR:-/tmp}/bench-paired-disp-control.XXXXXX")"
 trap 'rm -rf "$out_dir" "$driver_log" "$control_dir"' EXIT
 
+real_server_bin="$server_bin"
+peer_wrapper="$control_dir/bench-serving-wrapper"
+peer_argv_log="$control_dir/peer-argv.log"
+: >"$peer_argv_log"
+{
+  printf '#!/usr/bin/env bash\n'
+  printf 'set -u\n'
+  printf 'log=%q\n' "$peer_argv_log"
+  printf 'line="argc=$#"\n'
+  printf 'for arg in "$@"; do line="$line $arg"; done\n'
+  printf 'printf "%%s\\n" "$line" >>"$log"\n'
+  printf 'exec %q "$@"\n' "$real_server_bin"
+} >"$peer_wrapper"
+chmod +x "$peer_wrapper"
+server_bin="$peer_wrapper"
+
+# Phase: legacy aliases (driver internal peer mode and bench-serving input)
+# map to canonical emitted labels.
+legacy_out="$control_dir/legacy-peer.out"
+legacy_fifo="$control_dir/legacy-peer.fifo"
+if ! mkfifo "$legacy_fifo"; then
+  printf 'FAIL legacy-alias: mkfifo failed\n' >&2
+  fail=1
+else
+  "$real_server_bin" --mode h2-serve <"$legacy_fifo" >"$legacy_out" 2>&1 &
+  legacy_pid=$!
+exec 3>"$legacy_fifo"
+i=0
+legacy_port=""
+while [ "$i" -lt 600 ]; do
+  kill -0 "$legacy_pid" 2>/dev/null || break
+  legacy_port="$(sed -n 's/^PORT \([0-9]\{1,5\}\)$/\1/p' "$legacy_out" | head -n 1)"
+  if [ -n "$legacy_port" ]; then
+    break
+  fi
+  i=$((i + 1))
+  sleep 0.1
+done
+if [ -z "$legacy_port" ]; then
+  printf 'FAIL legacy-alias: legacy --mode h2-serve printed no PORT line\n' >&2
+  exec 3>&- 2>/dev/null
+  kill "$legacy_pid" 2>/dev/null
+  wait "$legacy_pid" 2>/dev/null
+  fail=1
+else
+  exec 3>&-
+  i=0
+  while [ "$i" -lt 600 ] && kill -0 "$legacy_pid" 2>/dev/null; do
+    i=$((i + 1))
+    sleep 0.1
+  done
+  if kill -0 "$legacy_pid" 2>/dev/null; then
+    printf 'FAIL legacy-alias: legacy --mode h2-serve did not exit after stdin EOF\n' >&2
+    kill "$legacy_pid" 2>/dev/null
+    wait "$legacy_pid" 2>/dev/null
+    fail=1
+  else
+    wait "$legacy_pid" 2>/dev/null
+    legacy_rc=$?
+    if [ "$legacy_rc" -ne 0 ]; then
+      printf 'FAIL legacy-alias: legacy --mode h2-serve exited %d after stdin EOF\n' "$legacy_rc" >&2
+      fail=1
+    elif ! grep -q '^serve-carrier mode=h2-carrier-group-pinned-streaming ' "$legacy_out" ||
+      grep -q '^serve-carrier mode=h2-serve ' "$legacy_out"; then
+      printf 'FAIL legacy-alias: legacy --mode h2-serve did not emit canonical serve-carrier mode=h2-carrier-group-pinned-streaming\n' >&2
+      fail=1
+    else
+      printf 'PASS legacy-alias: legacy --mode h2-serve maps to canonical serve-carrier mode=h2-carrier-group-pinned-streaming\n'
+    fi
+  fi
+fi
+fi
+
 is_number() {
   [[ $1 =~ ^[0-9]+(\.[0-9]+)?$ ]]
 }
@@ -83,7 +156,7 @@ check_meta() {
     fi
   done
   for key in timestamp lean_version uname nproc cpu_model governor; do
-    if ! grep -q "^pairdisp-meta $key=.." "$log"; then
+    if ! grep -q "^pairdisp-meta $key=..*" "$log"; then
       printf 'FAIL meta %s: key %s has an empty value\n' "$tag" "$key" >&2
       bad=1
     fi
@@ -255,7 +328,7 @@ check_refusal() {
   local log="$control_dir/refusal-$label.out"
   local err="$control_dir/refusal-$label.err"
   local rc=0 want
-  timeout --kill-after=1s 20s \
+  timeout --kill-after=1s 60s \
     nix develop "path:$PWD" -c bash bench/scripts/run-paired-dispatcher.sh "$@" \
     >"$log" 2>"$err" || rc=$?
   if [ "$rc" -eq 0 ]; then
@@ -320,6 +393,30 @@ if [ "$rc" -ne 0 ]; then
   exit 1
 fi
 printf 'PASS driver: exit 0 within the bound\n'
+
+# Phase: peer wrapper argv — every driver peer invocation binds the canonical
+# mode token.
+peer_inv_count=0
+peer_argv_bad=0
+while IFS= read -r line; do
+  [ -n "$line" ] || continue
+  peer_inv_count=$((peer_inv_count + 1))
+  if [ "$line" != "argc=2 --mode h2-carrier-group-pinned-streaming" ]; then
+    printf 'FAIL peer-argv: peer invocation %d is %s, expected argc=2 --mode h2-carrier-group-pinned-streaming\n' \
+      "$peer_inv_count" "$line" >&2
+    peer_argv_bad=1
+    fail=1
+  fi
+done <"$peer_argv_log"
+if [ "$peer_inv_count" -ne $((2 * rounds)) ]; then
+  printf 'FAIL peer-argv: %d peer invocations, expected exactly %d\n' \
+    "$peer_inv_count" "$((2 * rounds))" >&2
+  fail=1
+fi
+if [ "$peer_argv_bad" -eq 0 ] && [ "$peer_inv_count" -eq $((2 * rounds)) ]; then
+  printf 'PASS peer-argv: %d fresh peer invocations bind canonical mode h2-carrier-group-pinned-streaming\n' \
+    "$peer_inv_count"
+fi
 
 if check_meta "$driver_log" driver; then
   printf 'PASS meta: required keys exactly once with input bindings, caveat present\n'

@@ -5,7 +5,7 @@
   `LeanIn.Runtime.Listener` bound on `127.0.0.1`, and the caller thread's runtime loop
   continuation.
 
-  Boundary: the public `HttpServerLeanin.StdHandler.serve` route, started with
+  Boundary: the public `HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming` route, started with
   `LeanIn.Runtime.runOn` on the caller-owned loop and executor and serving the caller's
   already-bound listener. Every exchange is a real loopback TCP exchange between the
   check-owned client and that listener; no internal adapter call is asserted, and no external
@@ -334,7 +334,7 @@ def exchange (port : Nat) (request : ByteArray) : LeanIn.Task.EAsync IO.Error By
 /-! ## One served route on a caller-owned loop -/
 
 /-- Bind a listener on `127.0.0.1` and serve `handler` through the public
-`HttpServerLeanin.StdHandler.serve` route on the caller-owned loop and executor, run the
+`HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming` route on the caller-owned loop and executor, run the
 client program against that listener, then stop the executor and drain the serve task. -/
 def withServedStdRoute {α : Type} (handler : Handler) (config : Config)
     (client : Nat → LeanIn.Task.EAsync IO.Error α) : IO (Except IO.Error α) := do
@@ -356,7 +356,7 @@ def withServedStdRoute {α : Type} (handler : Handler) (config : Config)
     let context ← HttpServerLeanin.ServerContext.create loop executor poolConfig {} (pure controls)
     let program : LeanIn.Task.EAsync IO.Error α := do
       let serveHandle ← LeanIn.Task.MonadAsync.spawn
-        (HttpServerLeanin.StdHandler.serve context listener handler config)
+        (HttpServerLeanin.StdHandler.serveH1SinglePinnedStreaming context listener handler config)
       let outcome : Except IO.Error α ← try
           let value ← client port
           pure (.ok value)

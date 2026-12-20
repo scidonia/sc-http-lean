@@ -16,9 +16,11 @@
 # non-empty dump of complete `h2-stage` request records (h2-stage, request,
 # connection, stream, accept, read, decode, stream-open, handler-start,
 # handler-done, response-encode, write-complete, spawns, channel,
-# outcome-awaits). For the inline-direct-read-crossings rows (`--mode h2-shared`
-# and `--mode h2-inline`, default workers) every parsed request record reports
-# spawns=0 and channel=0. For the mailbox-fallback-control row (`--mode h2-serve`,
+# outcome-awaits). For the inline-direct-read-crossings rows (`--mode
+# h2-carrier-group-pinned-streaming-inline` and `--mode
+# h2-carrier-group-pinned-streaming-dispatch-inline`, default workers) every
+# parsed request record reports spawns=0 and channel=0. For the
+# mailbox-fallback-control row (`--mode h2-carrier-group-pinned-streaming`,
 # default workers) every parsed request record reports spawns>=1 and channel>=1
 # (the positive channel-crossing control). The
 # server binary is BENCH_INLINE_OVERHEAD_SERVER_BIN when set, otherwise
@@ -339,8 +341,8 @@ fi
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/bench-h2-inline-overhead.XXXXXX")" ||
   setup_fail "could not create temporary directory"
 
-run_row "inline-direct-read-crossings" "h2-shared" "inline"
-run_row "inline-direct-read-crossings" "h2-inline" "inline"
-run_row "mailbox-fallback-control" "h2-serve" "mailbox"
+run_row "inline-direct-read-crossings" "h2-carrier-group-pinned-streaming-inline" "inline"
+run_row "inline-direct-read-crossings" "h2-carrier-group-pinned-streaming-dispatch-inline" "inline"
+run_row "mailbox-fallback-control" "h2-carrier-group-pinned-streaming" "mailbox"
 
 exit "$fail"

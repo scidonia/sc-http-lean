@@ -18,11 +18,11 @@ rounds=3
 nrequests=10000
 out_dir="bench/results"
 
-arms=(h1-serve node-h1 h1-shared hyper-h1 h1-dispatched-1 h1-dispatched-n h1-dispatched-mailbox h2-serve h2-serve-m1 h2-serve-4 h2-inline h2-inline-m1 h2-inline-4 h2-shared h2-shared-m1 h2-shared-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1)
+arms=(h1-carrier-group-pinned-streaming node-h1 h1-single-pinned-buffered hyper-h1 h1-carrier-group-pinned-dispatch-inline-1 h1-carrier-group-pinned-dispatch-inline-4 h1-carrier-group-pinned-dispatch-mailbox h2-carrier-group-pinned-streaming h2-carrier-group-pinned-streaming-m1 h2-carrier-group-pinned-streaming-4 h2-carrier-group-pinned-streaming-dispatch-inline h2-carrier-group-pinned-streaming-dispatch-inline-m1 h2-carrier-group-pinned-streaming-dispatch-inline-4 h2-carrier-group-pinned-streaming-inline h2-carrier-group-pinned-streaming-inline-m1 h2-carrier-group-pinned-streaming-inline-4 node-h2 node-h2-m1 hyper-h2 hyper-h2-m1)
 skip_arms=()
 fixed_clients=4
 h2_max_streams=8
-warmup_arm=h1-serve
+warmup_arm=h1-carrier-group-pinned-streaming
 warmup_nrequests=1000
 
 wait_tick_seconds=0.1
@@ -72,6 +72,27 @@ fail() {
   exit 1
 }
 
+canonical_arm() {
+  # $1 = canonical arm or legacy arm alias; echoes the canonical arm name.
+  case "$1" in
+  h1-serve) printf 'h1-carrier-group-pinned-streaming\n' ;;
+  h1-shared) printf 'h1-single-pinned-buffered\n' ;;
+  h1-dispatched-1) printf 'h1-carrier-group-pinned-dispatch-inline-1\n' ;;
+  h1-dispatched-n) printf 'h1-carrier-group-pinned-dispatch-inline-4\n' ;;
+  h1-dispatched-mailbox) printf 'h1-carrier-group-pinned-dispatch-mailbox\n' ;;
+  h2-serve) printf 'h2-carrier-group-pinned-streaming\n' ;;
+  h2-serve-m1) printf 'h2-carrier-group-pinned-streaming-m1\n' ;;
+  h2-serve-4) printf 'h2-carrier-group-pinned-streaming-4\n' ;;
+  h2-inline) printf 'h2-carrier-group-pinned-streaming-dispatch-inline\n' ;;
+  h2-inline-m1) printf 'h2-carrier-group-pinned-streaming-dispatch-inline-m1\n' ;;
+  h2-inline-4) printf 'h2-carrier-group-pinned-streaming-dispatch-inline-4\n' ;;
+  h2-shared) printf 'h2-carrier-group-pinned-streaming-inline\n' ;;
+  h2-shared-m1) printf 'h2-carrier-group-pinned-streaming-inline-m1\n' ;;
+  h2-shared-4) printf 'h2-carrier-group-pinned-streaming-inline-4\n' ;;
+  *) printf '%s\n' "$1" ;;
+  esac
+}
+
 trap 'cleanup_current' EXIT
 trap 'cleanup_current; exit 130' INT
 trap 'cleanup_current; exit 143' TERM
@@ -107,11 +128,11 @@ while [ "$#" -gt 0 ]; do
     ;;
   --skip-arm)
     [ "$#" -ge 2 ] || fail "--skip-arm expects an arm name"
-    skip_arms+=("$2")
+    skip_arms+=("$(canonical_arm "$2")")
     shift 2
     ;;
   --skip-arm=*)
-    skip_arms+=("${1#--skip-arm=}")
+    skip_arms+=("$(canonical_arm "${1#--skip-arm=}")")
     shift
     ;;
   -h | --help)
@@ -272,10 +293,10 @@ printf 'matrix-meta caveat=%s\n' "these are workstation development-loop baselin
 arm_proto() {
   # $1 = arm name; echoes its HTTP protocol (h1 or h2).
   case "$1" in
-  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | node-h1 | hyper-h1)
+  h1-carrier-group-pinned-streaming | h1-single-pinned-buffered | h1-carrier-group-pinned-dispatch-inline-1 | h1-carrier-group-pinned-dispatch-inline-4 | h1-carrier-group-pinned-dispatch-mailbox | node-h1 | hyper-h1)
     printf 'h1\n'
     ;;
-  h2-serve | h2-serve-m1 | h2-serve-4 | h2-inline | h2-inline-m1 | h2-inline-4 | h2-shared | h2-shared-m1 | h2-shared-4 | node-h2 | node-h2-m1 | hyper-h2 | hyper-h2-m1)
+  h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-m1 | h2-carrier-group-pinned-streaming-4 | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-dispatch-inline-m1 | h2-carrier-group-pinned-streaming-dispatch-inline-4 | h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-inline-m1 | h2-carrier-group-pinned-streaming-inline-4 | node-h2 | node-h2-m1 | hyper-h2 | hyper-h2-m1)
     printf 'h2\n'
     ;;
   *)
@@ -296,33 +317,33 @@ start_server() {
     return 1
   fi
   case "$arm" in
-  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | h2-serve | h2-inline | h2-shared)
+  h1-carrier-group-pinned-streaming | h1-single-pinned-buffered | h1-carrier-group-pinned-dispatch-inline-1 | h1-carrier-group-pinned-dispatch-inline-4 | h1-carrier-group-pinned-dispatch-mailbox | h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-inline)
     mode="$arm"
     ;;
-  h2-serve-m1)
-    mode="h2-serve"
+  h2-carrier-group-pinned-streaming-m1)
+    mode="h2-carrier-group-pinned-streaming"
     ;;
-  h2-serve-4)
-    mode="h2-serve"
+  h2-carrier-group-pinned-streaming-4)
+    mode="h2-carrier-group-pinned-streaming"
     workers_args=(--workers 4)
     ;;
-  h2-inline-m1)
-    mode="h2-inline"
+  h2-carrier-group-pinned-streaming-dispatch-inline-m1)
+    mode="h2-carrier-group-pinned-streaming-dispatch-inline"
     ;;
-  h2-shared-m1)
-    mode="h2-shared"
-    ;;
-  h2-inline-4)
-    mode="h2-inline"
+  h2-carrier-group-pinned-streaming-dispatch-inline-4)
+    mode="h2-carrier-group-pinned-streaming-dispatch-inline"
     workers_args=(--workers 4)
     ;;
-  h2-shared-4)
-    mode="h2-shared"
+  h2-carrier-group-pinned-streaming-inline-m1)
+    mode="h2-carrier-group-pinned-streaming-inline"
+    ;;
+  h2-carrier-group-pinned-streaming-inline-4)
+    mode="h2-carrier-group-pinned-streaming-inline"
     workers_args=(--workers 4)
     ;;
   esac
   case "$arm" in
-  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | h2-serve | h2-serve-m1 | h2-serve-4 | h2-inline | h2-inline-m1 | h2-inline-4 | h2-shared | h2-shared-m1 | h2-shared-4)
+  h1-carrier-group-pinned-streaming | h1-single-pinned-buffered | h1-carrier-group-pinned-dispatch-inline-1 | h1-carrier-group-pinned-dispatch-inline-4 | h1-carrier-group-pinned-dispatch-mailbox | h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-m1 | h2-carrier-group-pinned-streaming-4 | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-dispatch-inline-m1 | h2-carrier-group-pinned-streaming-dispatch-inline-4 | h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-inline-m1 | h2-carrier-group-pinned-streaming-inline-4)
     # Launch the binary built once at driver start rather than starting a dev
     # shell for every Lean arm.
     "$server_bin" --mode "$mode" "${workers_args[@]}" \
@@ -471,13 +492,13 @@ run_measurement() {
 
   load_args=(-n "$requests")
   case "$arm" in
-  h1-serve | h1-shared | h1-dispatched-1 | h1-dispatched-n | h1-dispatched-mailbox | node-h1 | hyper-h1)
+  h1-carrier-group-pinned-streaming | h1-single-pinned-buffered | h1-carrier-group-pinned-dispatch-inline-1 | h1-carrier-group-pinned-dispatch-inline-4 | h1-carrier-group-pinned-dispatch-mailbox | node-h1 | hyper-h1)
     load_args+=(--h1 -c "$fixed_clients")
     ;;
-  h2-serve | h2-serve-4 | h2-inline | h2-inline-4 | h2-shared | h2-shared-4 | node-h2 | hyper-h2)
+  h2-carrier-group-pinned-streaming | h2-carrier-group-pinned-streaming-4 | h2-carrier-group-pinned-streaming-dispatch-inline | h2-carrier-group-pinned-streaming-dispatch-inline-4 | h2-carrier-group-pinned-streaming-inline | h2-carrier-group-pinned-streaming-inline-4 | node-h2 | hyper-h2)
     load_args+=(-p h2c -m "$h2_max_streams" -c "$fixed_clients")
     ;;
-  h2-serve-m1 | h2-inline-m1 | h2-shared-m1 | node-h2-m1 | hyper-h2-m1)
+  h2-carrier-group-pinned-streaming-m1 | h2-carrier-group-pinned-streaming-dispatch-inline-m1 | h2-carrier-group-pinned-streaming-inline-m1 | node-h2-m1 | hyper-h2-m1)
     load_args+=(-p h2c -m 1 -c "$fixed_clients")
     ;;
   *)
@@ -547,7 +568,7 @@ run_measurement() {
   fi
 }
 
-# One discard warmup pass against h1-serve before round 1.
+# One discard warmup pass against h1-carrier-group-pinned-streaming before round 1.
 run_measurement warmup "$warmup_arm" "$warmup_nrequests" "" 0
 
 for ((round = 1; round <= rounds; round++)); do

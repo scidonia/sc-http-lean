@@ -1,6 +1,6 @@
 /-
   H2 seam contract: the repository's own HTTP/2 client session drives the repository's own
-  `serveH2` route over one real loopback TCP connection.
+  `serveH2CarrierGroupPinnedStreaming` route over one real loopback TCP connection.
 
   Actor: a Lean caller of `Http.Session` that builds a pool from `TransportLeanin.H2.h2Pool`
   (a pinned `Config`, an executor, the carrier loop it owns from `Runtime.withCarrierLoop`, and
@@ -11,10 +11,10 @@
 
   Boundary: a real loopback TCP connection between the repository's client stack
   (`TransportLeanin.H2.h2Pool` → `Http.Session.Pool.toTransport` →
-  `Http.Session.Session.openStream`) and the public `HttpServerLeanin.serveH2` route bound on
+  `Http.Session.Session.openStream`) and the public `HttpServerLeanin.serveH2CarrierGroupPinnedStreaming` route bound on
   `127.0.0.1`.
 
-  Given: each scenario starts `serveH2` on its own executor with default options, a scripted
+  Given: each scenario starts `serveH2CarrierGroupPinnedStreaming` on its own executor with default options, a scripted
   handler whose response heads and body sources are constructed by the check, and a check-owned
   handler register; the expected response bodies are derived by draining the same scripted body
   sources the handler returns. The client stack is the repository's real code; the only doubles
@@ -189,18 +189,18 @@ private def withSession {α : Type} (lp : LeanIn.Runtime.Io.CarrierLoop)
   pool.sweep
   pure result
 
-/-- Serve `handler` through the public `serveH2` route on a fresh executor, run the client stack
+/-- Serve `handler` through the public `serveH2CarrierGroupPinnedStreaming` route on a fresh executor, run the client stack
 on its own `withCarrierLoop` loop and executor once the route publishes its address, and return
 the client's result once the route and client have both finished. The client is responsible for
 closing its connection so the count-bounded route can drain. -/
-private def withServedH2 {α : Type} (handler : HttpServerLeanin.H2Handler Unit)
+private def withServedH2 {α : Type} (handler : HttpServerLeanin.H2StreamingHandler Unit)
     (client : Nat → LeanIn.Runtime.Io.CarrierLoop → CheckExecutor → IO α) :
     IO (Except IO.Error α) := do
   let executor ← LeanIn.Sched.Executor.new LeanIn.Task.Item 256 1
   let announce ← Announce.new
   let server : _root_.Task (Except IO.Error Unit) ← IO.asTask (do
       let (_carriers, outcome) ←
-        HttpServerLeanin.serveH2 executor () 1 (LeanIn.Runtime.loopback 0) handler
+        HttpServerLeanin.serveH2CarrierGroupPinnedStreaming executor () 1 (LeanIn.Runtime.loopback 0) handler
           (fun _ => pure ()) (count? := some 1)
           (announce := fun address _ => Announce.publish announce address)
       match outcome with
@@ -304,7 +304,7 @@ def checkTypedFailureOutcome (label : String) (expectedDetail : String)
         s!"await returned ok with status {response.status.code} and {response.body.size} body octets"
       pure false
 
-/-! ## Scenario 1 — one stream through the client stack to serveH2 -/
+/-! ## Scenario 1 — one stream through the client stack to serveH2CarrierGroupPinnedStreaming -/
 
 def seamSinglePath : String := "/seam-single"
 def seamSingleStatus : Nat := 200
@@ -316,7 +316,7 @@ def runSingleScenario : IO Bool := do
   let expectedBody ← drainSource bodySource
   let headers ← makeHeaders #[("x-seam", "single"), ("content-type", "text/plain")]
   let register ← Std.Mutex.new ({} : HandlerRegisterState)
-  let handler : HttpServerLeanin.H2Handler Unit :=
+  let handler : HttpServerLeanin.H2StreamingHandler Unit :=
     fun _ request => do
       eio (recordHandlerStart register request.head.path request.streamId)
       eio (recordHandlerComplete register request.head.path)
@@ -371,7 +371,7 @@ def runTwoStreamsScenario : IO Bool := do
   let firstHeaders ← makeHeaders #[("x-seam-order", "first")]
   let secondHeaders ← makeHeaders #[("x-seam-order", "second")]
   let register ← Std.Mutex.new ({} : HandlerRegisterState)
-  let handler : HttpServerLeanin.H2Handler Unit :=
+  let handler : HttpServerLeanin.H2StreamingHandler Unit :=
     fun _ request => do
       eio (recordHandlerStart register request.head.path request.streamId)
       if request.head.path == seamFirstPath then do
@@ -437,7 +437,7 @@ def runFailureScopingScenario : IO Bool := do
   let siblingHeaders ← makeHeaders #[("x-seam-scope", "sibling")]
   let register ← Std.Mutex.new ({} : HandlerRegisterState)
   let raisedError : IO.Error := IO.userError seamFailureMessage
-  let handler : HttpServerLeanin.H2Handler Unit :=
+  let handler : HttpServerLeanin.H2StreamingHandler Unit :=
     fun _ request => do
       eio (recordHandlerStart register request.head.path request.streamId)
       if request.head.path == seamFailsPath then
