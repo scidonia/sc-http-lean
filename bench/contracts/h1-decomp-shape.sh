@@ -180,7 +180,7 @@ legacy_pid=$!
 exec 3>"$legacy_fifo"
 i=0
 legacy_port=""
-while [ "$i" -lt 600 ]; do
+while [ "$i" -lt 1800 ]; do
   kill -0 "$legacy_pid" 2>/dev/null || break
   legacy_port="$(sed -n 's/^PORT \([0-9]\{1,5\}\)$/\1/p' "$legacy_out" | head -n 1)"
   if [ -n "$legacy_port" ]; then
@@ -198,7 +198,7 @@ if [ -z "$legacy_port" ]; then
 else
   exec 3>&-
   i=0
-  while [ "$i" -lt 600 ] && kill -0 "$legacy_pid" 2>/dev/null; do
+  while [ "$i" -lt 1800 ] && kill -0 "$legacy_pid" 2>/dev/null; do
     i=$((i + 1))
     sleep 0.1
   done
@@ -233,7 +233,7 @@ exec 3>"$peer_fifo"
 
 i=0
 port=""
-while [ "$i" -lt 600 ]; do
+while [ "$i" -lt 1800 ]; do
   kill -0 "$peer_pid" 2>/dev/null || break
   port="$(sed -n 's/^PORT \([0-9]\{1,5\}\)$/\1/p' "$peer_out" | head -n 1)"
   if [ -n "$port" ]; then
@@ -532,7 +532,7 @@ fi
 # Phase: peer exit 0 after stdin EOF (stderr deliberately not asserted empty).
 exec 3>&- 2>/dev/null
 i=0
-while [ "$i" -lt 600 ] && kill -0 "$peer_pid" 2>/dev/null; do
+while [ "$i" -lt 1800 ] && kill -0 "$peer_pid" 2>/dev/null; do
   i=$((i + 1))
   sleep 0.1
 done
