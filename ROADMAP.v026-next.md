@@ -8,7 +8,7 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
 - **LeanIn #261 slice A is an externally blocked item:** upstream dispatched it on a patch branch from v0.26.0 for a small v0.26.1 patch (and 0.27). U261 waits for that tag/release before pinning/adopting; no private patch. The item uses the `blocked` label until the tag ping. U261 is conductor-granted `THIRD_PARTY.md`, `bench/scripts/H1-VERIFICATION.md`, and `bench/contracts/h1-verification-shape.sh` for current-pin v0.26.1 statements and minimal shape assertions, plus `packages/websocket-leanin/README.md`, `TransportLeanin/Exchange.lean`, `TransportLeanin/Pool.lean`, and `WebSocketLeanin/Socket.lean` for doc/comment-only v0.26.1 current-pin labels; historical rows/references preserved.
 - **Client performance package:** #196 focused harness/Node-hyper anchors/pre-optimization baseline; #197 investigation; #198 fast paths; #199 multi-worker scaling/anchors. C2/C3/C4 depend on the earlier baseline/investigation; C3/C4 can proceed in parallel and reconcile shared bench/docs surfaces advisory at acceptance. C2 is conductor-granted `README.md` for the minimal additive client-investigation harness/contract/docs entry beside the focused client harness; historical rows and original text preserved.
 - **Remaining H1 shapes:** #192 carrier-group pinned buffered (shape 1), #193 single-acceptor queued buffered, #194 single-acceptor pinned streaming, chained so shared `Server.lean`/bench/docs edits serialize.
-- **Rename (#195)** runs after the route-shape and H2 fast-path items so it incorporates the final route/benchmark names; legacy `shared` identifiers remain readable until then and are defined through the topology/placement/handler-contract/protocol/count axes.
+- **Rename (#195)** runs after the route-shape and H2 fast-path items so it incorporates the final route/benchmark names; legacy `shared` identifiers remain readable until then and are defined through the topology/placement/handler-contract/protocol/count axes. R1 is conductor-granted `bench/H1Decompose.lean`, `bench/H2Decompose.lean`, `bench/WebSocketBench.lean`, `bench/lakefile.lean`, `packages/http-server-leanin/lakefile.lean`, `packages/http-server-leanin/HttpServerLeanin/Dispatch.lean`, `packages/http-server-leanin/HttpServerLeanin/Upgrade.lean`, and `tests/suite/lakefile.lean` for literal canonical mode/meta/route-name comments, docstrings, and descriptions only; no runtime, target-name, dependency, or option changes, and deprecated aliases remain marked.
 - **sc-tls v0.8.0 bump (#205, D1)** is an additive, independent dependency bump: v0.8.0's `Tls.Handshake` is a new record-free TLS 1.3 handshake surface for future QUIC/h3, `Tls.Session` behavior is unchanged, and our dev shell OpenSSL (3.5.8) satisfies its 3.5.0 minimum. D1 pins v0.8.0 across all surfaces, updates pin docs/AGENTS, and runs the TLS/transport/websocket/interop contracts; it does not adopt or use `Tls.Handshake` yet. D1 also owns `packages/http-server-leanin/README.md` for the minimal current-pin sentence update (granted at review, shared advisory with H2R; reconcile at replay/acceptance).
 - **Final verification (#203)** records final gate/benchmark/doc rows after all items land; historical rows remain preserved.
 - **Not in this wave / later:** LeanIn #261 slice B; node-cluster/hyper anchor follow-ups beyond the client scaling item; H2 queue/priority API, extra connections per worker, idle eviction/background reconnect, cookies/compression, WebSocket facade, actual H3 transport, proxy CONNECT; old open parent trackers #128/#141/#142/#143 were superseded by the merged v0.25 child items.
@@ -174,6 +174,59 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
             "docs/PERFORMANCE.md",
             "AGENTS.md",
             "README.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 5,
+      "source": "#proposal",
+      "reason": "R1 conductor-granted paths for literal canonical mode/meta/route-name updates: bench/H1Decompose.lean, bench/H2Decompose.lean, bench/WebSocketBench.lean, bench/lakefile.lean, packages/http-server-leanin/lakefile.lean, packages/http-server-leanin/HttpServerLeanin/Dispatch.lean, packages/http-server-leanin/HttpServerLeanin/Upgrade.lean, tests/suite/lakefile.lean (comments/descriptions/literals only, no runtime/name/target changes).",
+      "changes": [
+        {
+          "item": "R1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+            "packages/http-server-leanin/HttpServerLeanin/StdHandler.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Compat.lean",
+            "packages/http-server-leanin/check",
+            "packages/http-server-leanin/README.md",
+            "packages/transport-leanin/README.md",
+            "packages/transport-std/README.md",
+            "bench/ServeBench.lean",
+            "bench/scripts",
+            "bench/contracts",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "AGENTS.md"
+          ],
+          "to": [
+            "packages/http-server-leanin/HttpServerLeanin/Server.lean",
+            "packages/http-server-leanin/HttpServerLeanin/H2.lean",
+            "packages/http-server-leanin/HttpServerLeanin/StdHandler.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Compat.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+            "packages/http-server-leanin/HttpServerLeanin/Upgrade.lean",
+            "packages/http-server-leanin/lakefile.lean",
+            "packages/http-server-leanin/check",
+            "packages/http-server-leanin/README.md",
+            "packages/transport-leanin/README.md",
+            "packages/transport-std/README.md",
+            "bench/ServeBench.lean",
+            "bench/H1Decompose.lean",
+            "bench/H2Decompose.lean",
+            "bench/WebSocketBench.lean",
+            "bench/lakefile.lean",
+            "bench/scripts",
+            "bench/contracts",
+            "docs/PERFORMANCE.md",
+            "README.md",
+            "AGENTS.md",
+            "tests/suite/lakefile.lean"
           ],
           "basis": "boundary"
         }
@@ -391,16 +444,24 @@ v0.25.0 shipped with the corrected focused reference baseline (`docs/PERFORMANCE
         "packages/http-server-leanin/HttpServerLeanin/H2.lean",
         "packages/http-server-leanin/HttpServerLeanin/StdHandler.lean",
         "packages/http-server-leanin/HttpServerLeanin/Compat.lean",
-        "packages/http-server-leanin/check/",
+        "packages/http-server-leanin/HttpServerLeanin/Dispatch.lean",
+        "packages/http-server-leanin/HttpServerLeanin/Upgrade.lean",
+        "packages/http-server-leanin/lakefile.lean",
+        "packages/http-server-leanin/check",
         "packages/http-server-leanin/README.md",
         "packages/transport-leanin/README.md",
         "packages/transport-std/README.md",
         "bench/ServeBench.lean",
-        "bench/scripts/",
-        "bench/contracts/",
+        "bench/H1Decompose.lean",
+        "bench/H2Decompose.lean",
+        "bench/WebSocketBench.lean",
+        "bench/lakefile.lean",
+        "bench/scripts",
+        "bench/contracts",
         "docs/PERFORMANCE.md",
         "README.md",
-        "AGENTS.md"
+        "AGENTS.md",
+        "tests/suite/lakefile.lean"
       ],
       "profile": "Standard",
       "workflow": "build-first",
