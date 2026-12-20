@@ -7424,12 +7424,12 @@ The #211 production duplex receive-cancellation race is unchanged, with stable-a
 ## Recorded LeanIn v0.28.1 pin adoption and runtime verification
 
 This section records the LeanIn `v0.28.1` pin adoption, the single-library loader adoption, and
-the runtime verification of the #286/#287 fixes at measured code state `e2d870c199b572aa557889b2492f2d1c3de44547`.
+the runtime verification of the #286/#287 fixes on the verified code composition of base `e2d870c199b572aa557889b2492f2d1c3de44547` plus pin commit `6986787805eecc05e22e745daea75f9be8f21e99` and loader/contracts commit `b6a3b1f02e3fa671f450d31ffcb4e405349f9807` (production and bench code final), with documentation recorded at `23889a14d1b83684bdf8448ec42853c491eb9b94`; later documentation-only corrections do not change the measured code or binaries.
 All figures are recorded as printed and never asserted in bench drivers.
 
 ### Measured code state, pins, and host construction
 
-Measured code state is `e2d870c199b572aa557889b2492f2d1c3de44547`, with LeanIn `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3` and sc_tls `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`.
+Measured production and bench code state is `b6a3b1f02e3fa671f450d31ffcb4e405349f9807` (production and bench code final), composed of base `e2d870c199b572aa557889b2492f2d1c3de44547` plus pin commit `6986787805eecc05e22e745daea75f9be8f21e99` and loader/contracts commit `b6a3b1f02e3fa671f450d31ffcb4e405349f9807`; documentation was recorded at `23889a14d1b83684bdf8448ec42853c491eb9b94`, and later documentation-only corrections do not change the measured code or binaries, with LeanIn `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3` and sc_tls `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`.
 The six manifests (bench, packages/transport-leanin, packages/http-server-leanin, packages/http-server-leanin/check/contracts, packages/websocket-leanin, tests/suite) record LeanIn at revision 4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3 for the v0.28.1 tag, with sc_tls entries unchanged at 766d720d0cc55416b634772b192f807265c2e6c2 for v0.8.0; every materialized LeanIn checkout reads back HEAD 4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3 and exact tag v0.28.1.
 The materialized upstream sources carry the #286 lean_mark_mt registration anchors in c/netuv.c and the #287 carrier-loop raw/direct drain anchors in LeanIn/Runtime/Io.lean.
 The built `libleanin_LeanIn.so` is self-contained: readelf NEEDED lists only libc, libpthread, libdl and libm, and nm reports zero undefined `np_*` symbols; the single-loader smoke prints `single-loader-ok` and exits 0.

@@ -9181,6 +9181,8 @@ nv_open_pin='The current LeanIn pin is `v0.28.1` at commit `4f6a2556b3f403a14d7b
 nv_open_sctls='The current `sc_tls` pin is `v0.8.0`'
 nv_open_pointer='**Recorded LeanIn v0.28.1 pin adoption and runtime verification**'
 nv_stale_open_pin='The current LeanIn pin is `v0.26.1`'
+nv_stale_measured_state='Measured code state is `e2d870c199b572aa557889b2492f2d1c3de44547`'
+nv_stale_at_measured_state='at measured code state `e2d870c199b572aa557889b2492f2d1c3de44547`'
 
 nv_section() {
   awk -v h="$nv_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
@@ -9194,11 +9196,14 @@ nv_opening_flat() {
 
 nv_fact_needles() {
   cat <<'NV_FACTS'
-measured-state@@@Measured code state is `e2d870c199b572aa557889b2492f2d1c3de44547`
+measured-state@@@Measured production and bench code state is `b6a3b1f02e3fa671f450d31ffcb4e405349f9807` (production and bench code final)
+measured-composition@@@base `e2d870c199b572aa557889b2492f2d1c3de44547` plus pin commit `6986787805eecc05e22e745daea75f9be8f21e99` and loader/contracts commit `b6a3b1f02e3fa671f450d31ffcb4e405349f9807`
+measured-docs@@@documentation was recorded at `23889a14d1b83684bdf8448ec42853c491eb9b94`
 leanin-pin@@@LeanIn `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`
 sctls-pin@@@sc_tls `v0.8.0` at commit `766d720d0cc55416b634772b192f807265c2e6c2`
 host@@@Host `guanyin`, Linux `6.18.68` x86_64
 scope@@@systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400%
+scope-actual@@@without a separate scope
 lean-version@@@Lean 4.35.0 commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
 node-version@@@Node `v24.21.0`
 h2load-version@@@h2load `nghttp2/1.70.0`
@@ -9255,6 +9260,10 @@ nv_check_opening() {
     printf 'FAIL opening-nv: stale current LeanIn v0.26.1 pin statement remains in PERFORMANCE opening\n' >&2
     bad=1
   fi
+  if [[ $flat == *"$nv_stale_at_measured_state"* ]]; then
+    printf 'FAIL opening-nv: stale measured code state e2d870c statement remains in PERFORMANCE opening\n' >&2
+    bad=1
+  fi
   return "$bad"
 }
 
@@ -9300,6 +9309,14 @@ nv_check_facts() {
       bad=1
     fi
   done <<<"$(nv_fact_needles)"
+  if [[ $flat == *"$nv_stale_measured_state"* ]]; then
+    printf 'FAIL facts-nv: stale measured code state e2d870c sentence remains in PERFORMANCE section\n' >&2
+    bad=1
+  fi
+  if [[ $flat == *"$nv_stale_at_measured_state"* ]]; then
+    printf 'FAIL facts-nv: stale at measured code state e2d870c phrase remains in PERFORMANCE section\n' >&2
+    bad=1
+  fi
   return "$bad"
 }
 
@@ -9432,10 +9449,22 @@ awk -v prev="$nv_prev_heading" -v new="$nv_heading" '$0 == prev {print new; next
 nv_control_check wrong-heading-order nv_check_headings "$nv_control_tmp/dirty-order-heading.md" "$nv_control_clean" dirty-fail
 nv_remove_literal 'LeanIn `v0.28.1` at commit `4f6a2556b3f403a14d7bd8c5ce3f7f0a1b1021f3`' "$nv_control_clean" "$nv_control_tmp/dirty-fact.md"
 nv_control_check missing-pin-fact nv_check_facts "$nv_control_tmp/dirty-fact.md" "$nv_control_clean" dirty-fail
+nv_remove_literal 'Measured production and bench code state is `b6a3b1f02e3fa671f450d31ffcb4e405349f9807` (production and bench code final)' "$nv_control_clean" "$nv_control_tmp/dirty-measured-state.md"
+nv_control_check missing-measured-state nv_check_facts "$nv_control_tmp/dirty-measured-state.md" "$nv_control_clean" dirty-fail
+nv_remove_literal 'base `e2d870c199b572aa557889b2492f2d1c3de44547` plus pin commit `6986787805eecc05e22e745daea75f9be8f21e99` and loader/contracts commit `b6a3b1f02e3fa671f450d31ffcb4e405349f9807`' "$nv_control_clean" "$nv_control_tmp/dirty-measured-composition.md"
+nv_control_check missing-measured-composition nv_check_facts "$nv_control_tmp/dirty-measured-composition.md" "$nv_control_clean" dirty-fail
+nv_remove_literal 'documentation was recorded at `23889a14d1b83684bdf8448ec42853c491eb9b94`' "$nv_control_clean" "$nv_control_tmp/dirty-measured-docs.md"
+nv_control_check missing-measured-docs nv_check_facts "$nv_control_tmp/dirty-measured-docs.md" "$nv_control_clean" dirty-fail
 nv_remove_literal 'bash stress.sh <binary> 2 10 1 1' "$nv_control_clean" "$nv_control_tmp/dirty-command.md"
 nv_control_check missing-stress-command nv_check_commands "$nv_control_tmp/dirty-command.md" "$nv_control_clean" dirty-fail
 sed 's/The current LeanIn pin is `v0.28.1`/The current LeanIn pin is `v0.26.1`/' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-open-pin.md"
 nv_control_check stale-opening-pin nv_check_opening "$nv_control_tmp/dirty-stale-open-pin.md" "$nv_control_clean" dirty-fail
+awk '/^## Construction$/{print "at measured code state `e2d870c199b572aa557889b2492f2d1c3de44547`."; print; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-opening-measured-state.md"
+nv_control_check stale-opening-measured-state nv_check_opening "$nv_control_tmp/dirty-stale-opening-measured-state.md" "$nv_control_clean" dirty-fail
+awk -v h="$nv_heading" '$0 == h {print; print "Measured code state is `e2d870c199b572aa557889b2492f2d1c3de44547`."; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-section-measured-state.md"
+nv_control_check stale-section-measured-state nv_check_facts "$nv_control_tmp/dirty-stale-section-measured-state.md" "$nv_control_clean" dirty-fail
+awk -v h="$nv_heading" '$0 == h {print; print "at measured code state `e2d870c199b572aa557889b2492f2d1c3de44547`."; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-stale-section-at-measured-state.md"
+nv_control_check stale-section-at-measured-state nv_check_facts "$nv_control_tmp/dirty-stale-section-at-measured-state.md" "$nv_control_clean" dirty-fail
 awk -v h="$nv_heading" '$0 == h {print; print "planner"; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-vocab.md"
 nv_control_check new-section-vocab nv_check_guards "$nv_control_tmp/dirty-vocab.md" "$nv_control_clean" dirty-fail
 awk -v h="$nv_heading" '$0 == h {print; print "/home/maren/example"; next} {print}' "$nv_control_clean" >"$nv_control_tmp/dirty-path.md"

@@ -146,22 +146,96 @@ guard_active_commands_old_dynlib() {
     inblock {print}
   ' "$path" | grep -qE 'liblane_handoff|libsync_core\.so|libnetuv\.so|libpinned_cell\.so'
 }
+guard_invocations_bad_loader() {
+  local path="$1"
+  awk -v doc="$path" '
+    function flat(s) {
+      gsub(/[[:space:]]+/, " ", s)
+      sub(/^ /, "", s)
+      sub(/ $/, "", s)
+      return s
+    }
+    function single_quote_count(s,   i, c, n) {
+      n = 0
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (c == sprintf("%c", 39)) n++
+      }
+      return n
+    }
+    function emit(inv,   flags, pkg, suite, tmp) {
+      if (inv == "") return
+      tmp = inv
+      flags = gsub(/--load-dynlib/, "&", tmp)
+      if (flags == 0) return
+      tmp = inv
+      pkg = gsub(/--load-dynlib=\.lake\/packages\/leanin\/\.lake\/build\/lib\/libleanin_LeanIn\.so/, "&", tmp)
+      tmp = inv
+      suite = gsub(/--load-dynlib=\.\.\/\.\.\/packages\/transport-leanin\/\.lake\/packages\/leanin\/\.lake\/build\/lib\/libleanin_LeanIn\.so/, "&", tmp)
+      if (flags != 1 || pkg + suite != 1) {
+        print doc "\t" flags "\t" (pkg + suite) "\t" flat(inv)
+      }
+    }
+    /^[[:space:]]*```bash[[:space:]]*$/ {
+      if (inblock && inv != "") emit(inv)
+      inblock = 1; inv = ""; qopen = 0; next
+    }
+    /^[[:space:]]*```[[:space:]]*$/ {
+      if (inblock) {
+        if (inv != "") emit(inv)
+        inblock = 0; inv = ""; qopen = 0; next
+      }
+    }
+    !inblock { next }
+    {
+      line = $0
+      if (inv == "") {
+        if (line ~ /^[[:space:]]*$/) next
+        inv = line
+      } else {
+        inv = inv "\n" line
+      }
+      if (single_quote_count(line) % 2 == 1) qopen = !qopen
+      trimmed = line
+      sub(/[[:space:]]+$/, "", trimmed)
+      cont = (trimmed ~ /\\$/)
+      if (!qopen && !cont) {
+        emit(inv)
+        inv = ""
+      }
+    }
+    END {
+      if (inblock && inv != "") emit(inv)
+    }
+  ' "$path"
+}
 guard_command_blocks_bad_loader() {
   local path="$1"
-  awk '
-    function emit_block() {
-      if (inblock && index(buf, "--load-dynlib") > 0) {
-        flags = gsub(/--load-dynlib/, "&", buf)
-        exact_pkg = gsub(/--load-dynlib=\.lake\/packages\/leanin\/\.lake\/build\/lib\/libleanin_LeanIn\.so/, "&", buf)
-        exact_suite = gsub(/--load-dynlib=\.\.\/\.\.\/packages\/transport-leanin\/\.lake\/packages\/leanin\/\.lake\/build\/lib\/libleanin_LeanIn\.so/, "&", buf)
-        print flags " " exact_pkg " " exact_suite
-      }
-      buf = ""
-    }
-    /^[[:space:]]*```bash[[:space:]]*$/ {inblock=1; buf=""; next}
-    inblock && /^[[:space:]]*```[[:space:]]*$/ {emit_block(); inblock=0; next}
-    inblock {buf = buf $0 "\n"}
-  ' "$path" | awk '$1 != 1 || $2 + $3 != 1 {bad=1} END {exit(bad ? 0 : 1)}'
+  [ -n "$(guard_invocations_bad_loader "$path")" ]
+}
+guard_active_doc_old_dynlib() {
+  grep -qE 'liblane_handoff|libsync_core\.so|libnetuv\.so|libpinned_cell\.so' "$1"
+}
+report_active_doc_old_dynlib() {
+  local label="$1" path="$2" matches
+  matches="$(grep -nE 'liblane_handoff|libsync_core\.so|libnetuv\.so|libpinned_cell\.so' "$path" || true)"
+  if [ -z "$matches" ]; then
+    return 1
+  fi
+  printf 'FAIL active-doc-loader: %s: old LeanIn dynlib name present:\n%s\n' "$label" "$matches" >&2
+  return 0
+}
+report_active_doc_loader_bad() {
+  local label="$1" path="$2" out line flags exact inv
+  out="$(guard_invocations_bad_loader "$path")"
+  if [ -z "$out" ]; then
+    return 1
+  fi
+  while IFS=$'\t' read -r line flags exact inv; do
+    printf 'FAIL active-doc-loader: %s: offending invocation (%s --load-dynlib flags, %s accepted exact literals): %s\n' \
+      "$label" "$flags" "$exact" "$inv" >&2
+  done <<<"$out"
+  return 0
 }
 guard_forbidden_vocab() {
   # The upstream LeanIn issue label "(#232 S2)" is a repository fact, not a plan id.
@@ -250,6 +324,71 @@ check_absence_control active-command-exact-loader guard_command_blocks_bad_loade
 
 printf '%s\n' '```bash' 'cd tests/suite && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean' '```' >"$control_tmp/clean-active-relative-loader.md"
 check_absence_control active-command-relative-loader guard_command_blocks_bad_loader "$control_tmp/dirty-active-wrong-path-loader.md" "$control_tmp/clean-active-relative-loader.md"
+
+cat >"$control_tmp/clean-package-loader-invocation.md" <<'EOF'
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+    --run check/ClientVerificationContract.lean'
+```
+EOF
+check_absence_control active-doc-clean-package-loader guard_command_blocks_bad_loader "$control_tmp/dirty-active-wrong-path-loader.md" "$control_tmp/clean-package-loader-invocation.md"
+
+cat >"$control_tmp/clean-suite-loader-invocation.md" <<'EOF'
+```bash
+nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
+```
+EOF
+check_absence_control active-doc-clean-suite-loader guard_command_blocks_bad_loader "$control_tmp/dirty-active-wrong-path-loader.md" "$control_tmp/clean-suite-loader-invocation.md"
+
+cat >"$control_tmp/clean-multi-loader-invocation.md" <<'EOF'
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+    --run check/ContractOne.lean'
+
+nix develop "path:$PWD" -c bash -c 'cd tests/suite && lake env lean --load-dynlib=../../packages/transport-leanin/.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run ../../packages/transport-std/check/ProtocolNegotiationContract.lean'
+```
+EOF
+check_absence_control active-doc-clean-multi-loader guard_command_blocks_bad_loader "$control_tmp/dirty-active-wrong-path-loader.md" "$control_tmp/clean-multi-loader-invocation.md"
+
+cat >"$control_tmp/dirty-old-dynlib-invocation.md" <<'EOF'
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libnetuv.so \
+    --run check/ClientVerificationContract.lean'
+```
+EOF
+check_absence_control active-doc-old-dynlib guard_active_doc_old_dynlib "$control_tmp/dirty-old-dynlib-invocation.md" "$control_tmp/clean-package-loader-invocation.md"
+check_absence_control active-doc-loader-old-dynlib guard_command_blocks_bad_loader "$control_tmp/dirty-old-dynlib-invocation.md" "$control_tmp/clean-package-loader-invocation.md"
+
+printf '%s\n' '```bash' 'lake env lean --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so --run Check.lean' '```' >"$control_tmp/dirty-multiple-flags-loader.md"
+check_absence_control active-doc-dirty-multiple-flags guard_command_blocks_bad_loader "$control_tmp/dirty-multiple-flags-loader.md" "$control_tmp/clean-package-loader-invocation.md"
+
+check_absence_control active-doc-dirty-wrong-path guard_command_blocks_bad_loader "$control_tmp/dirty-active-wrong-path-loader.md" "$control_tmp/clean-package-loader-invocation.md"
+
+cat >"$control_tmp/dirty-mixed-multi-loader-invocation.md" <<'EOF'
+```bash
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/libleanin_LeanIn.so \
+    --run check/ContractOne.lean'
+
+nix develop "path:$PWD" -c bash -c '
+  cd packages/transport-leanin &&
+  lake env lean \
+    --load-dynlib=.lake/packages/leanin/.lake/build/lib/sub/libleanin_LeanIn.so \
+    --run check/ContractTwo.lean'
+```
+EOF
+check_absence_control active-doc-dirty-mixed-multi-loader guard_command_blocks_bad_loader "$control_tmp/dirty-mixed-multi-loader-invocation.md" "$control_tmp/clean-multi-loader-invocation.md"
 
 cp -- "$control_clean" "$control_tmp/dirty-local-path.md"
 printf '\n/home/maren/example\n' >>"$control_tmp/dirty-local-path.md"
@@ -2212,6 +2351,36 @@ else
 fi
 if [ "$s4_real_ok" -eq 1 ] && [ "$group_fail" -eq 0 ]; then
   printf 'PASS s4-inventory: final v0.26.0 inventory, README/package pointers, stale-prose and transport-std guards pass\n'
+fi
+
+# --- Active-document per-invocation loader and old-dynlib guards ---
+loader_repo_root="$(cd -- "$(dirname -- "$0")/../.." && pwd)"
+loader_doc_fail=0
+for loader_spec in \
+  "$doc|$doc" \
+  "README.md|$loader_repo_root/README.md" \
+  "packages/transport-leanin/README.md|$loader_repo_root/packages/transport-leanin/README.md" \
+  "packages/transport-std/README.md|$loader_repo_root/packages/transport-std/README.md" \
+  "packages/http-server-leanin/README.md|$loader_repo_root/packages/http-server-leanin/README.md" \
+  "packages/websocket-leanin/README.md|$loader_repo_root/packages/websocket-leanin/README.md"; do
+  loader_label="${loader_spec%%|*}"
+  loader_path="${loader_spec#*|}"
+  if [ ! -f "$loader_path" ]; then
+    printf 'FAIL active-doc-loader: %s: missing document %s\n' "$loader_label" "$loader_path" >&2
+    loader_doc_fail=1
+    continue
+  fi
+  if report_active_doc_old_dynlib "$loader_label" "$loader_path"; then
+    loader_doc_fail=1
+  fi
+  if report_active_doc_loader_bad "$loader_label" "$loader_path"; then
+    loader_doc_fail=1
+  fi
+done
+if [ "$loader_doc_fail" -eq 0 ]; then
+  printf 'PASS active-doc-loader: all six active documents carry one accepted self-contained LeanIn loader per runner invocation and no old dynlib names\n'
+else
+  fail=1
 fi
 
 exit "$fail"
