@@ -569,8 +569,8 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   close for the route's pre-carrier startup-error path, destroying the queues and closing the wake
   registrations without waiting for drain loops. `OfferOutcome` and pre-shutdown `Mailbox.offer`
   behavior are unchanged. The paired measurement kept the `Mpsc` + `SharedWake` shape: the primary
-  `h1-dispatched-mailbox` arm showed no consistent regression (initial `6038.18 to 6087.64 req/s (+0.82%, lower in 2/5 rounds)` and reverted confirmation `6547.75 to 6640.83 req/s (+1.42%, lower in 2/5 rounds)`), while the initial `bench-dispatcher` regression belongs to the outbound
-  crossing; `h2-serve-4` did not regress in either pair (initial `8825.72 to 9448.67 req/s (+7.06%)` and reverted confirmation `10017.25 to 9961.20 req/s (-0.56%)`). The raw paired
+  `h1-carrier-group-pinned-dispatch-mailbox` arm showed no consistent regression (initial `6038.18 to 6087.64 req/s (+0.82%, lower in 2/5 rounds)` and reverted confirmation `6547.75 to 6640.83 req/s (+1.42%, lower in 2/5 rounds)`), while the initial `bench-dispatcher` regression belongs to the outbound
+  crossing; `h2-carrier-group-pinned-streaming-4` did not regress in either pair (initial `8825.72 to 9448.67 req/s (+7.06%)` and reverted confirmation `10017.25 to 9961.20 req/s (-0.56%)`). The raw paired
   tables and the decision are in `docs/PERFORMANCE.md` under **Paired workstation run: Dispatch
   mailbox LaneHandoff adoption and outbound mailbox revert (LeanIn v0.22.1)**.
 - `TransportLeanin.H2.Outbound` keeps its private `CommandMailbox` on
@@ -594,8 +594,8 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `8d792e64bd8b7317572a7424904734a4f15c26b7` was validated by same-session paired measurement:
   10-round `bench-dispatcher` baseline median 5492.42 to 5613.73 streams/s (+2.21%, arm B higher
   11/20 pass rows), worker0-contention median 597.81 to 703.68 streams/s (+17.71%, arm B higher
-  20/20), `h2-serve-4` guard 5552.63 to 7116.74 req/s (+28.17%, arm B higher 3/3, no causal
-  attribution), and `h1-dispatched-mailbox` guard 5546.67 to 5673.20 req/s (+2.28%, arm B higher
+  20/20), `h2-carrier-group-pinned-streaming-4` guard 5552.63 to 7116.74 req/s (+28.17%, arm B higher 3/3, no causal
+  attribution), and `h1-carrier-group-pinned-dispatch-mailbox` guard 5546.67 to 5673.20 req/s (+2.28%, arm B higher
   3/5, dispatch pool unchanged). Raw paired tables, limits and the re-measure cadence are in
   `docs/PERFORMANCE.md` under **Paired workstation run: outbound CommandMailbox LaneHandoff wake
   path (LeanIn v0.23.0)**. The implementation-agnostic `OutboundMailboxContract` remains green
@@ -634,7 +634,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   once the request side is complete — immediately for a bodyless request — runs the handler
   computation on the connection's owner lane, so a later inline stream's handler starts only
   after the previous one returns; a response body source's `openReader` and every `next` pull
-  still run on `servePinned`'s blocking pool. Inline response delivery is gated by
+  still run on `serveGroupCarriersPinned`'s blocking pool. Inline response delivery is gated by
   `H2Options.inlineResponsePrefetch : Bool := false`: with the default `false`, every inline
   response body source streams through the unchanged streaming machine (`HEADERS` written before
   the source is opened or pulled, pulling to its terminal `.end`, including known-small sources
@@ -687,14 +687,14 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   foreign `commitStop` stop registration and carrier wake; no public owner-origin await or
   restart-free handler probe exists at that pin. Paired workstation measurement at LeanIn
   `v0.26.1` under `MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%` (`nproc=4`) recorded
-  median `h2-shared-n` req/s changes of +40.36% (n=1), +81.52% (n=2), +139.72% (n=4), and
+  median `h2-carrier-group-pinned-streaming-inline-n` req/s changes of +40.36% (n=1), +81.52% (n=2), +139.72% (n=4), and
   +89.93% (n=8), with n=8 still CPU-bound near the 4-core cap (4 connections on 4 carriers,
-  server CPU near 3.9 cores); callgrind total Ir fell 24.16% (`h2-shared`) and 24.30%
-  (`h2-inline`), and inline stage `spawns` fell from 1 to 0. Values are recorded, never
+  server CPU near 3.9 cores); callgrind total Ir fell 24.16% (`h2-carrier-group-pinned-streaming-inline`) and 24.30%
+  (`h2-carrier-group-pinned-streaming-dispatch-inline`), and inline stage `spawns` fell from 1 to 0. Values are recorded, never
   asserted; raw rows, construction, limits, and cadence are in `docs/PERFORMANCE.md` under
   **Recorded workstation development-loop HTTP/2 inline connection overhead measurement (LeanIn
   v0.26.1)**, and the focused structural contract pins inline `spawns=0`/`channel=0` against the
-  mailbox `h2-serve` control with no timing or throughput assertion.
+  mailbox `h2-carrier-group-pinned-streaming` control with no timing or throughput assertion.
 - Inline HTTP/2 response fast path. Across `serveH2CarrierGroupPinnedStreaming` with `.inline` dispatch, `serveH2CarrierGroupPinnedStreamingInline`, and
   `serveH2SinglePinnedStreaming`, the additive `H2Options.inlineResponsePrefetch : Bool := false` and
   `H2InlineOptions.inlineResponsePrefetch : Bool := false` options gate the bounded buffered inline
@@ -725,7 +725,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   `serveH2SinglePinnedStreaming` map `H2InlineOptions.inlineResponsePrefetch` into inline delivery; the public
   route signatures are unchanged except for the two additive option fields. The route contract
   `http-server-leanin-h2-inline-fastpath-contract` pins these rows as H2FP1–H2FP7.
-- `serveH2CarrierGroupPinnedStreamingInline` serves h2c HTTP/2 as the h2-shared serving shape on the same connection core:
+- `serveH2CarrierGroupPinnedStreamingInline` serves h2c HTTP/2 as the inline serving shape on the same connection core:
   the caller supplies the executor, its own handler context, the carrier count `p`, the address,
   an `H2StreamingHandler` and the required `onFailure`, with the same `count?`, `forceHandoff` and
   `announce` startup controls as `serveH2CarrierGroupPinnedStreaming` and `H2InlineOptions` carrying the advertised
@@ -784,7 +784,7 @@ annotation policy live in the [Route-matrix glossary](packages/http-server-leani
   caller-owned serve contract pins the connection callback rows and the empty register under
   executor stop, while blocking-pool shutdown and the stage-instrument dump are inherited
   implementation and diagnostic behavior rather than contract-row assertions.
-  `serveH2CarrierGroupPinnedStreamingInline` remains the package's group-carrier h2-shared route.
+  `serveH2CarrierGroupPinnedStreamingInline` remains the package's group-carrier inline route.
   `Runtime.serveShared` still publishes its delivery route before the body runs (the direct-view
   branch installs it before the handler; the fallback `Conn.serveBody` publishes it in its first
   step), and `Conn.servePinned` still refuses an already-served connection through its one-shot
@@ -2343,8 +2343,11 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 
 - Serving matrix shape: asserts the matrix driver executes all twenty arms (ours and the anchors,
   including the matched `-m 1` h2 arms) in alternating rounds with keyed summaries, version
-  metadata, and raw files, including the added `h2-inline-4`, `h2-shared`, `h2-shared-m1`, and
-  `h2-shared-4` arms and the `h2-shared` mode binding, asserts `matrix-carrier` row grouping
+  metadata, and raw files, including the added `h2-carrier-group-pinned-streaming-dispatch-inline-4`,
+  `h2-carrier-group-pinned-streaming-inline`,
+  `h2-carrier-group-pinned-streaming-inline-m1`, and
+  `h2-carrier-group-pinned-streaming-inline-4` arms and the
+  `h2-carrier-group-pinned-streaming-inline` mode binding, asserts `matrix-carrier` row grouping
   beside each measured Lean arm's `matrix` row and their absence for anchors and warmup, and
   observes each `h2load` invocation's argv (request count, protocol/concurrency flags, and target
   URL port bound to its matrix line) through a transparent wrapper that `exec`s the real
@@ -2460,7 +2463,7 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 - Paired serving-arm shape: asserts `bench/scripts/run-paired-serving.sh` prints keyed
   `pairsrv-meta` metadata bound to the inputs and alternating A/B `pairsrv` lines with load before
   and after, mode, workers, request and warmup counts, clean server runs and raw per-(round, arm)
-  files for `h1-dispatched-mailbox`, with observed values never asserted:
+  files for `h1-carrier-group-pinned-dispatch-mailbox` (legacy `h1-dispatched-mailbox` accepted as a deprecated input alias), with observed values never asserted:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/paired-serving-shape.sh
@@ -2489,7 +2492,7 @@ In `bench/ServeBench.lean`, the `h2-carrier-group-pinned-streaming-dispatch-inli
 - H1 decomposition shape: asserts the HTTP/1.1 decomposition instrument builds natively and
   prints its keyed meta lines, one validation line per component row, the four component rows in
   pipeline order over two passes, and cycle and remainder lines per pass against a
-  `bench-serving --mode h1-shared` loopback peer, with figures never asserted:
+  `bench-serving --mode h1-single-pinned-buffered` loopback peer (legacy `h1-shared` accepted as a deprecated input alias), with figures never asserted:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/h1-decomp-shape.sh

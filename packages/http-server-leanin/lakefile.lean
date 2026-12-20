@@ -34,7 +34,7 @@ lean_lib HttpServerLeanin where
   globs := #[.one `HttpServerLeanin, .submodules `HttpServerLeanin]
   precompileModules := true
 
-/-- The `serve` route check: one loopback exchange through the package's public group-carrier route
+/-- The `serveH1CarrierGroupPinnedStreaming` route check: one loopback exchange through the package's public group-carrier route
 with a caller-owned handler context. It is not a default target, so a plain build does not require
 the check source. `-luv` is the libuv LeanIn's socket shim wraps; `-lssl -lcrypto` are the OpenSSL
 the package's TLS dependency wraps. -/
@@ -43,15 +43,15 @@ lean_exe «http-server-leanin-c3-check» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The `serveShared` route check covers loopback success, the C13 205 bodyless Content-Length
+/-- The `serveH1SinglePinnedBuffered` route check covers loopback success, the C13 205 bodyless Content-Length
 refusal, and the 100/101 informational refusals with their body-failure reports. It is not a
-default target and uses the same native link arguments as the `serve` route check. -/
+default target and uses the same native link arguments as the `serveH1CarrierGroupPinnedStreaming` route check. -/
 lean_exe «http-server-leanin-c4-check» where
   root := `C4ServeSharedContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The same-loop pool check: one external request through the public `serveShared` route whose
+/-- The same-loop pool check: one external request through the public `serveH1SinglePinnedBuffered` route whose
 handler calls the context's own pool against the same served route's `/c5/upstream` target on the
 caller-owned loop over that route's bound listener, with the downstream parsed status and body
 bound to the exact upstream handler response and its body source. It is not a default target and
@@ -61,7 +61,7 @@ lean_exe «http-server-leanin-c5-check» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The streaming-body check: loopback exchanges through the pinned `serve` route that observe live
+/-- The streaming-body check: loopback exchanges through the pinned `serveH1CarrierGroupPinnedStreaming` route that observe live
 request and response bodies, response framing, and refusal before commitment. It is not a default
 target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-c6-check» where
@@ -70,14 +70,14 @@ lean_exe «http-server-leanin-c6-check» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The keep-alive check: sequential HTTP/1.1 exchanges on one connection through the pinned
-`serve` route and the caller-owned `serveShared` route, with an explicit close request ending
+`serveH1CarrierGroupPinnedStreaming` route and the caller-owned `serveH1SinglePinnedBuffered` route, with an explicit close request ending
 reuse. It is not a default target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-c7-check» where
   root := `C7KeepAliveContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The request-framing check: the pinned `serve` route and the caller-owned `serveShared` route
+/-- The request-framing check: the pinned `serveH1CarrierGroupPinnedStreaming` route and the caller-owned `serveH1SinglePinnedBuffered` route
 refuse malformed request framing before dispatch and end the connection after the refusal.
 It is not a default target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-c8-check» where
@@ -85,8 +85,8 @@ lean_exe «http-server-leanin-c8-check» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The configured request-limits check: the pinned `serve` route and the caller-owned
-`serveShared` route apply the caller's head-byte, field-count, fixed-body, chunked-body, and
+/-- The configured request-limits check: the pinned `serveH1CarrierGroupPinnedStreaming` route and the caller-owned
+`serveH1SinglePinnedBuffered` route apply the caller's head-byte, field-count, fixed-body, chunked-body, and
 trailer-field caps and refuse a request over each cap at the boundary the cap governs. It is not a
 default target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-c9-check» where
@@ -95,7 +95,7 @@ lean_exe «http-server-leanin-c9-check» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The `Std.Http`-shaped route check: loopback exchanges through the public
-`StdHandler.serve` route observe request and peer conversion, `Expect` handling, response
+`StdHandler.serveH1SinglePinnedStreaming` route observe request and peer conversion, `Expect` handling, response
 status and body policy, known-length enforcement, and failure notification. It is not a
 default target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-c10-check» where
@@ -104,14 +104,14 @@ lean_exe «http-server-leanin-c10-check» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The buffered stock-handler compatibility route check: loopback exchanges through the public
-`Compat.serve` route with a `Std.Http.Server.Handler` value. It is not a default target and links
+`Compat.serveH1SinglePinnedBuffered` route with a `Std.Http.Server.Handler` value. It is not a default target and links
 with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-c11-check» where
   root := `C11CompatContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The event-stream check: one loopback exchange through the pinned `serve` route reads an
+/-- The event-stream check: one loopback exchange through the pinned `serveH1CarrierGroupPinnedStreaming` route reads an
 unknown-length event stream up to its first chunk, then a second connection on the same listener
 must complete while the producer is still blocked, before the stream is released and its terminal
 chunk is observed. It is not a default target and links with the same native arguments as the route
@@ -134,7 +134,7 @@ lean_exe «http-server-leanin-h2-server-core-contract» where
   root := `H2ServerCoreContract
   srcDir := "check"
 
-/-- The C2 pinned upgrade-route check: loopback exchanges through the group-carrier `serveUpgrade`
+/-- The C2 pinned upgrade-route check: loopback exchanges through the group-carrier `serveH1CarrierGroupPinnedStreamingUpgrade`
 route bind a valid 101 handover's raw post-head bytes and its channel response to the actions of
 the Pinned continuation, and cover the typed refusal and route-keeps-serving outcomes. It is not a
 default target and links with the same native arguments as the route checks. -/
@@ -143,7 +143,7 @@ lean_exe «http-server-leanin-c2-pinned-upgrade-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The upgrade-handover route check: loopback exchanges through the public `serveUpgrade` route
+/-- The upgrade-handover route check: loopback exchanges through the public `serveH1CarrierGroupPinnedStreamingUpgrade` route
 observe the post-head bytes a continuation receives, the typed refusal and listener survival for
 a non-101 handover, and the request-entity guard against protocol bytes. It is not a default
 target and links with the same native arguments as the route checks. -/
@@ -152,7 +152,7 @@ lean_exe «http-server-leanin-w2-upgrade-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The SSE/WebSocket interleaving route check: one `serveUpgrade` listener serves a gated SSE
+/-- The SSE/WebSocket interleaving route check: one `serveH1CarrierGroupPinnedStreamingUpgrade` listener serves a gated SSE
 stream, a REST response, and a live WebSocket handover, and the check asserts the REST exchange
 completes and frames round-trip while the SSE producer is still held. It is not a default target
 and links with the same native arguments as the route checks. -/
@@ -169,7 +169,7 @@ lean_lib «http-server-leanin-h2-contract-support» where
   roots := #[`H2Peer]
 
 /-- The HTTP/2 route contract for the preface answer and two framed requests on distinct streams:
-a check-owned loopback peer speaks raw HTTP/2 to the public `serveH2` route. It is not a default
+a check-owned loopback peer speaks raw HTTP/2 to the public `serveH2CarrierGroupPinnedStreaming` route. It is not a default
 target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-h2-preface-contract» where
   root := `H2PrefaceContract
@@ -177,7 +177,7 @@ lean_exe «http-server-leanin-h2-preface-contract» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The HTTP/2 route contract for a stalled stream worker withholding its stream receive credit
-while a sibling completes: a check-owned loopback peer speaks raw HTTP/2 to the public `serveH2`
+while a sibling completes: a check-owned loopback peer speaks raw HTTP/2 to the public `serveH2CarrierGroupPinnedStreaming`
 route with one stream's handler held on a check-owned gate. It is not a default target and links
 with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-h2-credit-contract» where
@@ -187,7 +187,7 @@ lean_exe «http-server-leanin-h2-credit-contract» where
 
 /-- The HTTP/2 route contract for draining a reset stream's mailbox: a check-owned loopback peer
 resets request streams mid-exchange and observes the handler register and sibling completion
-through the public `serveH2` route. It is not a default target and links with the same native
+through the public `serveH2CarrierGroupPinnedStreaming` route. It is not a default target and links with the same native
 arguments as the route checks. -/
 lean_exe «http-server-leanin-h2-reset-drain-contract» where
   root := `H2ResetDrainContract
@@ -196,14 +196,14 @@ lean_exe «http-server-leanin-h2-reset-drain-contract» where
 
 /-- The HTTP/2 route contract for body octets in stream order, asserted by offset contiguity: a
 check-owned loopback peer fragments a request body across padded and unpadded DATA frames and
-compares its delivery with a one-frame control through the public `serveH2` route. It is not a
+compares its delivery with a one-frame control through the public `serveH2CarrierGroupPinnedStreaming` route. It is not a
 default target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-h2-body-order-contract» where
   root := `H2BodyOrderContract
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The HTTP/2 route failure-policy check: a check-owned loopback peer drives the public `serveH2`
+/-- The HTTP/2 route failure-policy check: a check-owned loopback peer drives the public `serveH2CarrierGroupPinnedStreaming`
 route's failure paths — a stream-local pre-response handler failure, connection-level flow-control
 and oversized-head refusals, and a mailbox under backpressure — and observes the wire frames, the
 handler register, and the required `onFailure` callback register. It is not a default target and
@@ -214,7 +214,7 @@ lean_exe «http-server-leanin-h2-failure-contract» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The HTTP/2 seam contract: the repository's own HTTP/2 client session stack drives the public
-`serveH2` route over one real loopback TCP connection, pinning a single response, two concurrent
+`serveH2CarrierGroupPinnedStreaming` route over one real loopback TCP connection, pinning a single response, two concurrent
 streams on one connection with distinct stream identities, and a pre-response stream failure
 scoped to its stream while a sibling completes. It is not a default target and links with the same
 native arguments as the route checks. -/
@@ -223,7 +223,7 @@ lean_exe «http-server-leanin-h2-seam-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The HTTP/2 dispatch contract: the public `serveH2` dispatch selection, with `.mailbox` as the
+/-- The HTTP/2 dispatch contract: the public `serveH2CarrierGroupPinnedStreaming` dispatch selection, with `.mailbox` as the
 default and `.inline` running without a per-stream mailbox channel or worker computation. It is not
 a default target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-h2-dispatch-contract» where
@@ -231,7 +231,7 @@ lean_exe «http-server-leanin-h2-dispatch-contract» where
   srcDir := "check"
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
-/-- The HTTP/2 outbound seam contract: the dispatched outbound client drives the public `serveH2`
+/-- The HTTP/2 outbound seam contract: the dispatched outbound client drives the public `serveH2CarrierGroupPinnedStreaming`
 route over one real loopback TCP connection, pinning that a parked consumer's handle await does
 not occupy the connection lane while the server completes a sibling stream and the parked handle
 then returns its own scripted response. It is not a default target and links with the same native
@@ -259,7 +259,7 @@ lean_exe «http-server-leanin-h1-compat-fastpath-contract» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The H1 shared-route fast-path check: loopback exchanges through the public
-`HttpServerLeanin.serveShared` route observe the bodyless request reader, exact-length and
+`HttpServerLeanin.serveH1SinglePinnedBuffered` route observe the bodyless request reader, exact-length and
 unknown-length response bodies, bodyless and HEAD responses, Content-Length refusal, and the
 connection reuse policy. It is not a default target and links with the same native arguments as
 the route checks. -/
@@ -269,7 +269,7 @@ lean_exe «http-server-leanin-h1-shared-fastpath-contract» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The H1 shared-loop check: loopback scenarios through the public
-`HttpServerLeanin.serveShared` route observe multi-request keep-alive reuse across bodyless,
+`HttpServerLeanin.serveH1SinglePinnedBuffered` route observe multi-request keep-alive reuse across bodyless,
 fixed-length and chunked requests with an explicit close; the head, framing, body and trailer
 refusal paths with a same-run valid control; per-connection failure containment and a throwing
 `onBodyFailure` callback; handler entry on the caller's worker-0 lane; and the informational
@@ -281,7 +281,7 @@ lean_exe «http-server-leanin-h1-shared-loop-contract» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The H1 shared-group check: loopback scenarios through the public
-`HttpServerLeanin.serveSharedGroup` route observe the group's shared listener and port across
+`HttpServerLeanin.serveH1CarrierGroupQueuedBuffered` route observe the group's shared listener and port across
 carriers, shared-handler exchange semantics, per-connection failure containment and callback
 propagation, accepted-connection observation, and the one-carrier instance. It is not a default
 target and links with the same native arguments as the route checks. -/
@@ -291,7 +291,7 @@ lean_exe «http-server-leanin-h1-shared-group-contract» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The H1 carrier-group pinned buffered check: loopback scenarios through the public
-`HttpServerLeanin.servePinnedBufferedGroup` route observe the group's shared listener and port
+`HttpServerLeanin.serveH1CarrierGroupPinnedBuffered` route observe the group's shared listener and port
 across carriers, accepting-carrier owner-lane handling, buffered shared-handler exchange
 semantics, per-connection failure containment and callback propagation, accepted-connection
 observation, and the one-carrier instance. It is not a default target and links with the same
@@ -302,7 +302,7 @@ lean_exe «http-server-leanin-h1-pinned-buffered-group-contract» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The HTTP/2 shared-serve route check: a check-owned loopback raw HTTP/2 peer drives the public
-`serveH2Inline` route with `p = 2` carriers and observes owner-lane inline handling, exact
+`serveH2CarrierGroupPinnedStreamingInline` route with `p = 2` carriers and observes owner-lane inline handling, exact
 SETTINGS and response wire binding, failure and read-control wiring, and the caller-owned
 `Runtime.serveShared`/`Conn.servePinned` runtime prerequisite. It is not a default target and
 links with the same native arguments as the route checks. -/
@@ -312,7 +312,7 @@ lean_exe «http-server-leanin-h2-shared-serve-contract» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The HTTP/2 caller-owned serve route check: a check-owned loopback raw HTTP/2 peer drives the
-public `serveH2Shared` route over a caller-owned `CarrierLoop` and observes the route exchange,
+public `serveH2SinglePinnedStreaming` route over a caller-owned `CarrierLoop` and observes the route exchange,
 typed refusals with a same-run valid control, stop-safe drain, and owner-lane inline handling. It
 is not a default target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-h2-caller-owned-serve-contract» where
@@ -331,7 +331,7 @@ lean_exe «http-server-leanin-h2-inline-fastpath-contract» where
 /-- The HTTP/2 pinned raw-op contract: a check-owned loopback client drives a pinned connection
 body accepted by the public `Runtime.servePinned` route through the awaited `PinnedConn` send and
 receive operations, the per-call receive controls and close/cancel races, and the caller-owned
-serve route's owner-lane, non-blocking launch and stop-safe drain outcomes. It is not a default
+`serveH2SinglePinnedStreaming` route's owner-lane, non-blocking launch and stop-safe drain outcomes. It is not a default
 target and links with the same native arguments as the route checks. -/
 lean_exe «http-server-leanin-h2-pinned-raw-op-contract» where
   root := `H2PinnedRawOpContract
@@ -347,7 +347,7 @@ lean_exe «http-server-leanin-h1-fastpath-adoption-contract» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The H1 single-acceptor queued buffered route check: loopback scenarios through the public
-`HttpServerLeanin.serveSingleQueuedBuffered` route observe the dedicated acceptor on the
+`HttpServerLeanin.serveH1SingleQueuedBuffered` route observe the dedicated acceptor on the
 caller-owned loop, queued handler distribution across the pool workers, buffered exchange and
 refusal semantics, failure containment, and the route controls. It is not a default target and
 links with the same native arguments as the route checks. -/
@@ -357,7 +357,7 @@ lean_exe «http-server-leanin-h1-single-queued-contract» where
   moreLinkArgs := #["-luv", "-lssl", "-lcrypto"]
 
 /-- The H1 single-acceptor pinned streaming route check: loopback scenarios through the public
-`HttpServerLeanin.serveSinglePinnedStreaming` route observe the single acceptor and owner-lane
+`HttpServerLeanin.serveH1SinglePinnedStreaming` route observe the single acceptor and owner-lane
 affinity on the caller-owned loop, live incremental request bodies, streamed response sources,
 request limits and refusals, failure containment and callback-error precedence, typed refusals,
 and stop-safe drain. It is not a default target and links with the same native arguments as the

@@ -628,10 +628,10 @@ computation, blocking-pool response action, `PinnedConn.sendAsync`/`sendAllAsync
 `PinnedConn.recvWith?` reads remain pinned route awaits with LeanIn `v0.26.1`'s foreign
 `commitStop` stop registration and carrier wake; no public owner-origin await or restart-free
 handler probe exists at that pin. Paired workstation measurement at LeanIn `v0.26.1` under
-`MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%` (`nproc=4`) recorded median `h2-shared-n`
+`MemoryMax=6G`, `MemorySwapMax=0`, and `CPUQuota=400%` (`nproc=4`) recorded median `h2-carrier-group-pinned-streaming-inline-n`
 req/s changes of +40.36% (n=1), +81.52% (n=2), +139.72% (n=4), and +89.93% (n=8), with n=8 still
 CPU-bound near the 4-core cap (4 connections on 4 carriers, server CPU near 3.9 cores); callgrind
-total Ir fell 24.16% (`h2-shared`) and 24.30% (`h2-inline`), and inline stage `spawns` fell from 1
+total Ir fell 24.16% (`h2-carrier-group-pinned-streaming-inline`) and 24.30% (`h2-carrier-group-pinned-streaming-dispatch-inline`), and inline stage `spawns` fell from 1
 to 0. Values are recorded, never asserted; raw rows, construction, limits, and cadence are in
 `docs/PERFORMANCE.md` under **Recorded workstation development-loop HTTP/2 inline connection
 overhead measurement (LeanIn v0.26.1)**. The focused structural contract
@@ -701,7 +701,7 @@ and does not consult the stock `onContinue` or `onFailure` hooks. Both compatibi
 that driver over LeanIn's runtime and transport APIs and import no `LeanIn.Http` module; only the
 nine core HTTP/1.1 routes above use the shared `Http` parser, framing, and encoder, while
 `serveH2CarrierGroupPinnedStreaming`, `serveH2CarrierGroupPinnedStreamingInline` and `serveH2SinglePinnedStreaming` use the pure `Http.H2.Server` core. The
-[package README](packages/http-server-leanin/README.md) documents all thirteen routes, their limits and
+[package README](packages/http-server-leanin/README.md) documents all fourteen routes, their limits and
 their configuration.
 
 ## Using the library
@@ -970,7 +970,7 @@ see `LICENSE` and `NOTICE`.
 
 ## Further reading
 
-- [http-server-leanin](packages/http-server-leanin/README.md) — the thirteen server routes, request
+- [http-server-leanin](packages/http-server-leanin/README.md) — the fourteen server routes, request
   limits, the caller-owned loop for `serveH1SinglePinnedBuffered`, `serveH1SingleQueuedBuffered`,
   `serveH1SinglePinnedStreaming` and `serveH2SinglePinnedStreaming`
   and the context for `serveH1SinglePinnedBuffered`/`StdHandler`/`Compat`, and the build and checks

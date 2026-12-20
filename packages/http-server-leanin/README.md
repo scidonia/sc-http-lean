@@ -72,7 +72,7 @@ so the build runs from the package directory. The root dev shell provides the pi
 
 ## Routes
 
-`import HttpServerLeanin` brings in the context, all thirteen routes, and the server-sent-events
+`import HttpServerLeanin` brings in the context, all fourteen routes, and the server-sent-events
 response module.
 
 Every serving route is described on five axes: topology (`single` or `carrier-group`), placement
@@ -517,7 +517,7 @@ stream with its reset flag set, so no queued work starts and a body cursor repor
 instead of a queued piece. Request body pieces carry the core's cumulative stream offsets, and
 the body cursor asserts contiguity under both selections; under `.mailbox` handler computations
 run as cooperative async work on the executor, while under `.inline` the owner lane runs them,
-and a response body source's `openReader` and every `next` pull run on `servePinned`'s blocking
+and a response body source's `openReader` and every `next` pull run on `serveGroupCarriersPinned`'s blocking
 pool. Inline response delivery is gated by `H2Options.inlineResponsePrefetch : Bool := false`:
 with the default `false` every inline response body source streams through the unchanged
 streaming machine (`HEADERS` before opening or pulling, terminal `.end`); with `true` an eligible

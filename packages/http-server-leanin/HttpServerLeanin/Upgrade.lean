@@ -15,7 +15,7 @@
   `Content-Length` or `Transfer-Encoding` response field, over a request that announces no entity
   octets. Any such field is refused case-insensitively; the route never strips or rewrites the
   handler's fields. Any other handover is refused with a typed `HandoverRefusal` before a byte
-  is written: `serveUpgrade` delivers that value to its caller-supplied `onRefusal` channel and
+  is written: `serveH1CarrierGroupPinnedStreamingUpgrade` delivers that value to its caller-supplied `onRefusal` channel and
   closes only that connection, so the typed refusal is never flattened to an `IO.Error` and the
   route keeps serving. The request guard is the shared `Http.H1.requestBodyFraming` verdict: an
   absent framing and a zero-length fixed count both carry no entity, and every other verdict — a
