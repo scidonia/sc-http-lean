@@ -639,7 +639,7 @@ nix develop "path:$PWD" -c bash -c '
   lake exe transport-leanin-client-facade-contract'
 ```
 
-Its 24 rows cover the facade end to end: `CF1` multi-worker `Client` partition and owner
+Its 32 rows cover the facade end to end: `CF1` multi-worker `Client` partition and owner
 resolution; `CF2` HTTP/2 single connection and stream-limit queue; `CF3` HTTP/1.1 default queue,
 typed `busy` and cancelled waiter; `CF4` HTTP/1.1 lazy growth and reuse; `CF5` HTTP/1.1
 backpressure, body bound and stream laziness; `CF6` per-standalone negotiation; `CF7` HTTP/2
@@ -655,7 +655,18 @@ gating; `CF15-retry` retry policy semantics; `CF15-retry-buffered` buffered star
 retry/redirect control; `CF16` owner observation and pinned lifecycle; and `CF17-preserve` a
 compile-time preservation control that elaborates exact-signature bindings for the existing
 `TransportLeanin.pooledCarrier`/`pooledPool`/`sharedPooledPool`, `Connection`/`Stream`/`Takeover`/
-`Exchange` types and `H2`/`H2.Outbound` exports before printing its row.
+`Exchange` types and `H2`/`H2.Outbound` exports before printing its row. The additive rows are
+`CF18-fastpath-h2-buffered` HTTP/2 buffered fast-path control; `CF19-fastpath-h2-fallback`
+HTTP/2 fallback body-source and stream controls; `CF20-fastpath-h2-failures` HTTP/2 buffered
+completion-latch failure and queue controls; `CF21-fastpath-h1-pool` HTTP/1.1 idle-slot reuse,
+non-reusable close, lazy growth, queueing, cancellation and opening-reservation controls;
+`CF22-fastpath-h1-stream-fallback` HTTP/1.1 buffered/stream fallback and body-source controls;
+`CF23-fastpath-h1-close-ordering` HTTP/1.1 close-during-connect, close-command priority and
+queued-waiter FIFO controls; `CF24-fastpath-h2-stream-pull` HTTP/2 streaming, fragmentation,
+interleaving and fallback controls; and `CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame
+failure, loss, reset, GOAWAY and stream-queueing controls; `CF21` and `CF23` pin the corrected
+HTTP/1.1 opening-reservation capacity accounting and close ordering at the existing public pool
+boundary.
 
 The independent verification suite `check/ClientVerificationContract.lean` is ordinary
 non-`module` Lean with no `lake_exe` target; it runs from the package directory through the Lake

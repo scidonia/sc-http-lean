@@ -6032,4 +6032,707 @@ if [ "$group_fail" -eq 0 ]; then
   printf 'PASS preservation-s4: existing focused-client, investigation, inline-overhead, and H1 headings and shape-contract facts preserved\n'
 fi
 
+# --- S5 client fast-path implementation and paired measurements section ---
+s5_heading='## Client fast-path implementation and paired measurements (LeanIn v0.26.1)'
+s5_c2_heading='## Client facade per-request performance investigation (LeanIn v0.26.1)'
+s5_repro_heading='## Reproducing'
+s5_section() {
+  awk -v h="$s5_heading" '$0 == h {on=1; next} on && /^## / {exit} on' "$1"
+}
+s5_flat_section() {
+  s5_section "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+s5_repro_bullet() {
+  awk '
+    /^- Client fast-path implementation and paired measurements/ {on=1; started=1; print; next}
+    on && /^## / {exit}
+    on && /^- / {exit}
+    on {print}
+  ' "$1"
+}
+s5_flat_repro_bullet() {
+  s5_repro_bullet "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+s5_check_headings() {
+  local path="$1" bad=0 c2_n s5_n repro_n c2_line s5_line repro_line intro
+  c2_n="$(grep -cFx -- "$s5_c2_heading" "$path" || true)"
+  s5_n="$(grep -cFx -- "$s5_heading" "$path" || true)"
+  repro_n="$(grep -cFx -- "$s5_repro_heading" "$path" || true)"
+  if [ "${c2_n:-0}" -ne 1 ]; then
+    printf 'FAIL headings-s5: C2 investigation heading appears %s times, expected 1\n' "${c2_n:-0}" >&2
+    bad=1
+  fi
+  if [ "${s5_n:-0}" -ne 1 ]; then
+    printf 'FAIL headings-s5: client fast-path implementation heading appears %s times, expected 1\n' "${s5_n:-0}" >&2
+    bad=1
+  fi
+  if [ "${repro_n:-0}" -ne 1 ]; then
+    printf 'FAIL headings-s5: Reproducing heading appears %s times, expected 1\n' "${repro_n:-0}" >&2
+    bad=1
+  fi
+  if [ "$bad" -eq 0 ]; then
+    c2_line="$(grep -nFx -- "$s5_c2_heading" "$path" | cut -d: -f1 | head -n1)"
+    s5_line="$(grep -nFx -- "$s5_heading" "$path" | cut -d: -f1 | head -n1)"
+    repro_line="$(grep -nFx -- "$s5_repro_heading" "$path" | cut -d: -f1 | head -n1)"
+    if ! [ "${c2_line:-0}" -lt "${s5_line:-0}" ] || ! [ "${s5_line:-0}" -lt "${repro_line:-0}" ]; then
+      printf 'FAIL headings-s5: heading order must be C2 investigation, then client fast-path implementation, then Reproducing (lines %s, %s, %s)\n' "${c2_line:-0}" "${s5_line:-0}" "${repro_line:-0}" >&2
+      bad=1
+    fi
+  fi
+  intro="$(awk '/^## Construction$/{exit} {print}' "$path" | tr '\n' ' ' | tr -s '[:space:]' ' ')"
+  if [[ "$intro" != *'A paired client fast-path implementation and measurement run at LeanIn `v0.26.1`, covering HTTP/2 buffered and lane fast paths, HTTP/1.1 pool and request dispatch fast paths, and HTTP/2 stream-pull fast paths beside native timing and canonical interpreted rows with preserved contracts and fallback controls, is recorded under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**; raw paired outputs stay untracked under `bench/results/client-fastpath-ab/` and measured values are recorded, never asserted.'* ]]; then
+    printf 'FAIL intro-s5: new intro pointer sentence missing or altered\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+s5_check_facts() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(s5_flat_section "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL facts-s5: client fast-path implementation section missing\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ "$flat" != *"$needle"* ]]; then
+      printf 'FAIL facts-s5: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<'EOF'
+host@@@Host `guanyin`, kernel `6.18.68`, architecture `x86_64`, CPU `AMD Ryzen 9 7950X3D 16-Core Processor` with `2` threads per core, `16` cores per socket, `1` socket, `1` NUMA node, CPU online `0-31`, governor `performance`
+bounded-invocation@@@`nproc=4` and `nproc_all=32`
+bounded-scope@@@systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400%
+wrapper-bounded-run@@@each wrapper run ran inside `systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=400% --`
+pinned-cpus@@@pinning=server=24;client=25-28`, `server_cpus=24`, `client_cpus=25-28`
+toolchain-lean@@@Lean `4.35.0` at commit `eb6cafb7290e8bd5f2937522d8d804f58f02bafc`
+toolchain-leanin@@@LeanIn `v0.26.1` at revision `9d091e61d6680dfe98ef62eb3ce0fa1c37b84e87`
+toolchain-sctls@@@sc_tls `v0.8.0` at revision `766d720d0cc55416b634772b192f807265c2e6c2`
+toolchain-others@@@Node `v24.21.0`, cargo `1.98.0`, rustc `1.98.1`, hyper `1.13.1`, tokio `1.54.2`, and valgrind `3.27.1`
+revisions@@@base revision `6d93a02c90156a0100655c9163800c4175270f0a`; optimized worktree `f7943cbf72b126f2ec15923365ac8f14750c9eb4` (containing the client code at revision `7809961363bd9a6b8b6888d6e7a09efbe4239c6e`)
+pair-git-heads@@@Every paired file records `git_head_base=6d93a02c90156a0100655c9163800c4175270f0a` and `git_head_optimized=f7943cbf72b126f2ec15923365ac8f14750c9eb4`
+canonical-provenance@@@Canonical `cfab-meta` records `execution=interpreted`, `native_provenance_base=none`, `native_provenance_optimized=none`, and identical `binary_sha256_base`/`binary_sha256_optimized` `cb77ab561fc5352e78408bc69d2eebd098f15a73f9f04bdaf119d6fac87c4d09` (the `anchor-hyper` peer binary)
+native-provenance@@@Native timing `cfab-meta` records `execution=native` and `native_provenance_base=53e080ff2892da3a1b73507d00350199c827be5c3f483faf82b47fa8333b61f6` -> `native_provenance_optimized=c187e8ac758f6a1c2365d8d8f81f1e92aff825a03ffc1aff5df439dc821ef32c` with `binary_sha256_base=66b8278237db8cb618f50f4fa10f018c45a46e9241e90998028f91313bd12b4b` -> `binary_sha256_optimized=776c120e9e6d56d0aff57d7424f776791c51c8f5e67db9fef841f720f1177e1d` for LeanIn rows
+std-provenance@@@`std-standalone` row records `native_provenance_base`/`optimized` `3b8dc6d93831e412d9b87f0709439a80daafe216d4e11258b417872202ed8984` and `binary_sha256_base`/`optimized` `780a9c8da0ce560ee3c3a348c11cbd9354c911113ecfd52470aa86e0ebc737f5` on both trees
+raw-root@@@Raw outputs stay untracked under `bench/results/client-fastpath-ab/`: the alternating paired campaign lives under `bench/results/client-fastpath-ab/paired/`
+raw-paired-canonical@@@paired/canonical.out` (34 `cfab-meta` keys, base-then-optimized `cfab-event` sequence, 405 `cfab-pair` rows = 81 variants x 5 metrics `req_s`/`p50_ns`/`p99_ns`/`client_cpu_s`/ `server_cpu_s`)
+raw-paired-canonical-dirs@@@paired/canonical/` and `paired/canonical/raw/canonical/r1/{base,optimized}/`
+raw-paired-timing@@@paired/timing-<arm>-<protocol>-<workload>.out` (34 `cfab-meta` keys, 39 `cfab-pair` rows = 13 metrics x 3 alternating rounds each
+raw-paired-timing-dirs@@@paired/timing-.../` directory
+raw-paired-logs@@@paired/campaign.log`, `paired/canonical.err`, and per-invocation `.err` logs
+raw-supersede@@@earlier separate-invocation captures under `baseline/` and `final/` are superseded for every paired table and retained only as unpaired raw reference
+raw-final-only-source@@@`final/timing-*.out` is used only for the three unpaired final-only rows and `final/timing-h2-handshake-cold-standalone.err` for the recorded ENOMEM limitation
+raw-uncommitted@@@No raw artifacts are committed.
+pairing-construction@@@each wrapper invocation extracts the base revision with `git archive`, unsets `GIT_*`, validates and materializes the pinned LeanIn/sc_tls dependencies, builds the base archive and optimized worktree sequentially, and runs the existing `run-client-perf.sh`/`run-client-investigation.sh` scripts as subprocesses in alternating base/optimized order per round
+pairing-canonical@@@Canonical mode ran one paired round with base then optimized (`--rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8`, interpreted `lake env lean --run`)
+pairing-timing@@@Timing mode ran three paired rounds alternating base -> optimized in round 1, optimized -> base in round 2, and base -> optimized in round 3 (`--rounds 3 --warmup-seconds 1 --measure-seconds 2`, native compiled drivers)
+pairing-load@@@Canonical `cfab-meta` records load `8.92 -> 14.16`; the raw canonical `cperf` rows span load `5.20` to `14.54` on base and `6.47` to `41.32` on optimized
+pairing-timing-load@@@The timing `cfab-meta` load values are shown per row in the table below and in `paired/timing-*.out` (overall range `4.24` to `12.16`).
+pairing-profile@@@Native `profile` mode was optional and was not run for this campaign; no paired profile rows or profile claims are made, the **Client facade per-request performance investigation (LeanIn v0.26.1)** section remains the profile reference, and the wrapper `profile` mode is shape-covered only.
+ratio-multiplier-native@@@Every ratio column is a dimensionless multiplier (`ratio unit = multiplier (x)`; `1.000 = parity`): construction is optimized/base, computed as median optimized / median base.
+ratio-multiplier-canonical@@@Every ratio column is a dimensionless multiplier (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
+cmd-canonical-wrapper@@@run-client-fastpath-ab.sh canonical
+cmd-perf-flags@@@--rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8
+cmd-perf-arms@@@--arms lean-standalone,lean-client-n1,lean-client-n4,lean-originpool,std-standalone
+cmd-perf-workloads@@@--workloads bodyless,small,upload,streaming,subscription,handshake
+cmd-perf-cpus@@@--server-cpus 24 --client-cpus 25-28
+cmd-canonical-out@@@--out bench/results/client-fastpath-ab/paired/canonical
+cmd-timing-rep@@@run-client-fastpath-ab.sh timing
+cmd-timing-rep-selection@@@--arm lean-standalone --protocol h2 --workload streaming
+cmd-timing-flags@@@--rounds 3 --warmup-seconds 1 --measure-seconds 2
+cmd-timing-options@@@--concurrency 1 --max-connections default --m 8
+cmd-timing-out-rep@@@--out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-streaming
+cmd-timing-selection-list@@@full timing wrapper selection list (each invocation adds `--rounds 3 --warmup-seconds 1 --measure-seconds 2 --concurrency 1 --server-cpus 24 --client-cpus 25-28` and its listed `--out` directory)
+cmd-timing-out-h1-bodyless@@@--out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-bodyless
+cmd-timing-out-h2-bodyless@@@--out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h2-bodyless
+cmd-timing-out-h1-upload@@@--out bench/results/client-fastpath-ab/paired/timing-lean-standalone-h1-upload
+cmd-timing-out-n1-h1@@@--out bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h1-bodyless
+cmd-timing-out-n1-h2@@@--out bench/results/client-fastpath-ab/paired/timing-lean-client-n1-h2-bodyless
+cmd-timing-out-std@@@--max-connections 1 --m 1 --out bench/results/client-fastpath-ab/paired/timing-std-standalone-h1-bodyless
+native-paired-construction@@@Each of the seven rows below is computed from its `paired/timing-*.out` `cfab-pair` file (39 rows = 13 metrics x 3 alternating rounds).
+native-no-paired-final@@@No native paired timing rows exist for h2 subscription or h1 handshake.
+final-only-unpaired@@@These three rows come from the earlier optimized-only `final/timing-*.out` capture and are explicitly unpaired final-only rows: they were not part of the alternating wrapper campaign, have no baseline native comparison, and are recorded only as limitations (baseline native row not captured).
+canonical-paired-construction@@@Every row below is from `bench/results/client-fastpath-ab/paired/canonical.out` `cfab-pair` rows (one alternating paired round, base then optimized, interpreted `lake env lean --run`, warmup 0.2 s, measure 0.8 s, server CPU 24, client CPUs 25-28; 81 variants x 5 metrics = 405 pair rows).
+wrapper-shape-facts@@@which reports ten phase `PASS` lines plus the summary `PASS` line (11 `PASS` lines total) and never asserts measured values
+wrapper-shape-command@@@bench/contracts/client-fastpath-shape.sh
+fast-h2-buffered@@@adds the internal combined `runBufferedRequest` path (one completion latch, `OpenReq.latch?` and `autoConsume := true`)
+fast-h2-fallback@@@requests with `bodySource` or stream/handle kinds keep the existing `openStream`/`awaitResponse` fallback and typed outcomes
+fast-h2-wake@@@`notifyWorkState`/`fireWake` merge command enqueue and state/wake updates under one lock while preserving the `waitRead` / `readStop?` / `notifyWork` cancellation ordering exactly
+fast-h2-actions@@@`performActionsListFrom` coalesces consecutive byte-identical frame writes and flushes at `.publish` and error boundaries
+fast-policy@@@`observeRequestBody?`, allocating the body-started `IO.Ref` and wrapper only when `request.bodySource.isSome`
+fast-h1-pool@@@adds an inline `H1Pool.acquire` fast path that applies when the pool is open with no pending commands, no `actorBusy`, and no queued waiters, and either claims an idle slot directly or reserves an opening (`slots.size + opening < maxConnections`) through the owner-lane open path
+fast-h1-release@@@`H1Pool.release`'s inline fast path applies when `keep=true` and the pool is open with no pending commands or `actorBusy`, directly handing the slot to the oldest live queued waiter when one exists (creating a stop only for that handoff/lease) or marking the slot idle when none.
+fast-h1-fallback@@@Queueing, `pendingLimit` overflow typed `busy`, cancelled waiters, `closing` / `closed`, drain, non-reusable close, `keep=false`, `openNew` failures, and pending-command ordering keep the actor fallback.
+fast-h1-close@@@`opening` reservation accounting, `actorBusy`, and `closePreparing` make close wait for in-flight opens and late connections before resolving
+fast-h1-backend@@@`Client/Backend.lean` combines the H1 buffered start/drain/close-on-error/reusable check into one `binding.runAsync` action (`H1ExchangeOutcome`)
+fast-h1-stream@@@`Client/Stream.lean` combines the H1 await drain/close/reusable check into one action (`H1AwaitOutcome`)
+fast-h2-pull@@@(`ActiveStream.rawDataOffset`, `LaneState.bufferOffset`, `activeRawPush`, `activeRawTake?`, `popPullWaiter?`, `appendLaneBuffer`)
+fast-h2-granularity@@@one-frame-per-`next?` delivery, consumer-gated `WINDOW_UPDATE`, and `openStream` `autoConsume := false` until `await`
+fast-h2-order@@@No response frame is consumed ahead of a consumer pull.
+preserved-defaults@@@No public API, type, signature, configuration field, or observable default changed: `maxConnections := 1`, `pendingLimit := 64`, and `drainDeadlineMs := 5000` remain unchanged.
+preserved-surfaces@@@`TransportLeanin.Pool`, `TransportLeanin/Exchange.lean`, `Http/*`, package/root manifests, and LeanIn/sc_tls pins are unchanged.
+preserved-std@@@`TransportStd.Client` remains unchanged as the control arm
+preserved-std-reason@@@no std fast path was added
+preserved-211@@@The issue `#211` `waitRead` / `readStop?` / `notifyWork` cancellation semantics are untouched and unmasked
+preserved-duplex@@@duplex remains on the existing handle path and is excluded from the headline rows, and the wrapper refuses `lean-client-n4`/`n8` H2 duplex
+contract-count@@@reports 32 `PASS` rows and 0 `FAIL` on the optimized tree
+contract-rows@@@`CF1`-`CF17-preserve` (including the `CF11-client`, `CF13`/`CF13-h2`, `CF14`/`CF14-client`/`CF14-h2`, and `CF15-profile`/`CF15-signer`/`CF15-retry`/`CF15-retry-buffered` subrows)
+row-cf18@@@`CF18-fastpath-h2-buffered`
+row-cf19@@@`CF19-fastpath-h2-fallback`
+row-cf20@@@`CF20-fastpath-h2-failures`
+row-cf21@@@`CF21-fastpath-h1-pool`
+row-cf22@@@`CF22-fastpath-h1-stream-fallback`
+row-cf23@@@`CF23-fastpath-h1-close-ordering`
+row-cf24@@@`CF24-fastpath-h2-stream-pull`
+row-cf25@@@`CF25-fastpath-h2-stream-failures`
+control-preserved@@@`CF18`-`CF20` and `CF24`-`CF25` are behavior-preserving fast-path/fallback controls green on both the pre-change base overlay and the optimized tree
+control-buffered-count@@@three-row buffered/fallback contract reported 27 `PASS` / 0 `FAIL`
+control-stream-count@@@stream-pull contract reported 32 `PASS` / 0 `FAIL` on both trees
+control-fired@@@no executor `fired`-item counter assertion is retained because the base/final probe overlapped nondeterministically (base 57 across 20 samples; optimized 47-60 across 20 samples)
+d1-correction@@@`CF21` and `CF23` exposed and pin a pre-existing HTTP/1.1 pool behavior correction
+d1-opening@@@the pre-H1 base ignored in-flight opening reservations in capacity accounting, so pending overflow could open an extra connection and reach the peer instead of returning typed `busy`
+d1-close@@@close-during-connect allowed a late open/request instead of settling typed `closing`/`closed` with no request bytes
+d1-base@@@pre-H1 base archive the revised contract reported 28 `PASS` / 2 `FAIL` (`CF21` and `CF23` assertion failures, 60.99 s, no timeout) while `CF22` passed as the preserved control
+d1-final@@@optimized tree reports 30 `PASS` / 0 `FAIL` for those rows and 32 `PASS` / 0 `FAIL` overall
+cv@@@`ClientVerificationContract` reports `CV1`-`CV12` `PASS` with the documented `GAP CV11` limitation row
+csp@@@`ClientStreamPolicyContract` reports 17/17 `PASS`
+std-contracts@@@`ClientStandaloneContract` (`CL1`-`CL11`) and `ClientStandaloneVerification` (`SV1`-`SV5`) are unchanged and preserved as the unchanged control
+shape-contracts@@@Existing C1/C2 shape contracts `client-perf-shape.sh`, `client-investigation-shape.sh`, and `client-facade-bench.sh` are preserved
+doc-contracts@@@documentation and inventory contracts `performance-doc-shape.sh` and `agents-inventory.sh` cover this section and the `AGENTS.md` inventory facts
+fallback-coverage@@@body-source uploads (`upload`), await-only/subscription/duplex handles (`streaming`, `subscription`), and HTTP/1.1 queue/backpressure/busy/cancelled-waiter/closing/drain paths stay on the existing fallback paths
+fallback-typed@@@Typed outcomes for GOAWAY/drain/over-limit/transport loss/close/cancel/deadline, wire frame/byte order, consumer-gated `WINDOW_UPDATE`, and `#211` duplex behavior are unchanged
+measured-never@@@Measured values are never contract assertions.
+measured-doc-facts@@@all throughput, latency, and instruction counts in this document are recorded documentation facts, never asserted invariants
+out-http@@@`Http/*` wire/codec paths (including `isCrlfAt`/`repeat` allocation costs) are unchanged
+out-exchange@@@HTTP/1.1 head/body write coalescing in `TransportLeanin/Exchange.lean` is unchanged and remains an out-of-scope ask outside the client modules
+out-upstream@@@LeanIn upstream asks remain with the pin unchanged: `#261` B, pinned-entry/stop-item, `IO.Ref`/latch, machine-cell, timer, mutex, and awaited send/recv fast paths; no pin change or fork is included. The `#211` HTTP/2 duplex receive-cancellation race is not fixed.
+out-unchanged@@@`TransportLeanin.Pool` and `TransportStd.Client` are unchanged; default `maxConnections`/`pendingLimit`/`drainDeadlineMs` tuning is not changed; no reference-instance run or full 13-arm x 8-workload matrix is claimed
+limit-host@@@workstation development-loop loopback measurements on shared host `guanyin`; no reference-instance baseline is recorded here and no reference-instance claim is made
+limit-values@@@Values are recorded documentation facts and are never asserted in contracts.
+limit-native@@@All paired rows come from same-session alternating wrapper runs under `bench/results/client-fastpath-ab/paired/`: canonical mode ran one paired interpreted round (base then optimized, no paired median), and native timing ran three paired rounds with alternating base/optimized order per round.
+limit-native-supersede@@@The earlier separate-invocation captures are superseded for every paired table and retained only as unpaired raw reference
+limit-native-finalonly@@@the three final-only native rows (`h2` subscription, `h1` handshake cold/reuse) and the h2 handshake cold ENOMEM attempt remain unpaired with no baseline comparison
+limit-wrapper@@@The paired wrapper and its shape contract are the preferred re-measurement and regression route
+limit-interpreted@@@Interpreted canonical `cperf` rows use `lake env lean --run` and their `client_cpu_s` includes process startup and driver elaboration, so it is not per-request CPU; native compiled rows are the per-request timing evidence
+limit-enomem@@@`h2` `handshake` `cold` native timing failed with `ENOMEM (-12)` under load and `handshake` `reuse` was not completed
+limit-final-only@@@`h2` `subscription` and `h1` `handshake` native rows are final-only unpaired with no baseline native row
+provenance-after@@@**Provenance after measurement.** The paired campaign's optimized worktree `f7943cbf72b126f2ec15923365ac8f14750c9eb4` contained the client code at revision `7809961363bd9a6b8b6888d6e7a09efbe4239c6e`. After that measured tree, final HEAD client code also includes commit `5d4703231bf5c7fe1eb2bdc53c5dc0e029bc5e76` (late-open close-error preservation in `H1Pool.lean`, no measured fast-path change), together with subsequent documentation and contract commits; measurements in this section were not re-run for `5d47032`.
+d4-limitation@@@**D4 limitation - late-open close errors.** In `H1Pool.openLeaseAsync` late-open `.closing` branch (`packages/transport-leanin/TransportLeanin/Client/H1Pool.lean:407-413`, commit `5d47032`), `closeConnectionAsync`'s `Option Error` is bound and `recordCloseError` is called before `releaseOpening`/`finishCloseIfReady`, so pending close waiters observe failed late closes. Because the public `TransportLeanin.Client` surface cannot inject a failing `Connection`/`Link` close deterministically, this failure path has no dedicated injectable public contract row and is covered by focused source review and typecheck plus the normal-path `CF22`/`CF23` clean-close/no-leak/typed assertions; no test seam was added.
+limit-duplex@@@Duplex rows are excluded from the headline, `#211` remains untouched, and `lean-client-n4`/`n8` H2 duplex is refused by the wrapper
+cadence@@@Re-measure this section when the client facade, `TransportLeanin.Pool`, `Exchange`, `Http/*`, the LeanIn runtime or pin, the peer, or the client benchmark/investigation scripts change
+cadence-later@@@a later reference-instance run will be recorded separately and does not replace these workstation rows without its own recorded construction
+EOF
+  return "$bad"
+}
+s5_check_table() {
+  local path="$1" label="$2" header="$3" expected_rows="$4" expected_cols="$5" requireds="$6"
+  local section hcount table
+  section="$(s5_section "$path")"
+  if [ -z "$section" ]; then
+    printf 'FAIL tables-s5: %s section missing\n' "$label" >&2
+    return 1
+  fi
+  hcount="$(printf '%s\n' "$section" | grep -cF -- "$header" || true)"
+  if [ "${hcount:-0}" -ne 1 ]; then
+    printf 'FAIL tables-s5: %s header appears %s times, expected 1\n' "$label" "${hcount:-0}" >&2
+    return 1
+  fi
+  table="$(printf '%s\n' "$section" | awk -v h="$header" '$0 == h {on=1} on {print} on && /^$/ {exit}')"
+  printf '%s\n' "$table" | awk -v rows="$expected_rows" -v cols="$expected_cols" -v reqs="$requireds" -v label="$label" -F'|' '
+    BEGIN { bad=0; data=0 }
+    NR==1 { next }
+    NR==2 {
+      if (NF != cols+2) {
+        print "FAIL tables-s5: " label " separator row has " (NF-2) " columns, expected " cols > "/dev/stderr"
+        bad=1
+      }
+      next
+    }
+    /^$/ { next }
+    {
+      data++
+      if (substr($0,1,1) != "|" || substr($0,length($0),1) != "|") {
+        print "FAIL tables-s5: " label " row " data " is not pipe-delimited" > "/dev/stderr"
+        bad=1
+        next
+      }
+      if (NF != cols+2) {
+        print "FAIL tables-s5: " label " row " data " has " (NF-2) " columns, expected " cols > "/dev/stderr"
+        bad=1
+        next
+      }
+      for (i=2; i<=NF-1; i++) {
+        cell=$i; gsub(/^[ \t]+|[ \t]+$/, "", cell)
+        if (cell == "") {
+          print "FAIL tables-s5: " label " row " data " has empty cell " (i-1) > "/dev/stderr"
+          bad=1
+        }
+      }
+      cell=$(NF-1); gsub(/^[ \t]+|[ \t]+$/, "", cell)
+      n=split(reqs, parts, "|")
+      for (j=1; j<=n; j++) {
+        if (parts[j] != "" && index(cell, parts[j]) == 0) {
+          print "FAIL tables-s5: " label " row " data " construction cell missing " parts[j] > "/dev/stderr"
+          bad=1
+        }
+      }
+    }
+    END {
+      if (data != rows) {
+        print "FAIL tables-s5: " label " has " data " data rows, expected " rows > "/dev/stderr"
+        bad=1
+      }
+      exit bad
+    }
+  ' >&2
+}
+s5_check_tables() {
+  local path="$1" bad=0
+  local native_header='| Row (arm, protocol, workload, concurrency, maxConnections, m) | req/s base median (min-max) | req/s optimized median (min-max) | req/s ratio (optimized/base; ratio unit = multiplier (x)) | p50 us base median (min-max) | p50 us optimized median (min-max) | p50 us ratio (optimized/base; ratio unit = multiplier (x)) | p99 us base median (min-max) | p99 us optimized median (min-max) | p99 us ratio (optimized/base; ratio unit = multiplier (x)) | HTTP/2 stage p50 ns base -> optimized (ratio; ratio unit = multiplier (x)) | load before -> after (paired run) | Unit and construction |'
+  local final_header='| Row (arm, protocol, workload, handshake, concurrency, maxConnections, m) | req/s median (min-max) | p50 us median (min-max) | p99 us median (min-max) | HTTP/2 stage p50 us (median) | load before -> after | Unit and construction |'
+  local canonical_header='| Arm | protocol | workload | maxConnections | m | concurrency | handshake | req/s base | req/s optimized | req/s ratio (optimized/base; ratio unit = multiplier (x)) | p50 us base | p50 us optimized | p50 us ratio (optimized/base; ratio unit = multiplier (x)) | p99 us base | p99 us optimized | p99 us ratio (optimized/base; ratio unit = multiplier (x)) | Unit and construction |'
+  s5_check_table "$path" native-paired "$native_header" 7 13 'paired 3-round median (min-max) over alternating rounds 1-3|ratio = optimized/base (median optimized / median base)|ratio unit = multiplier (x) (1.000 = parity)|stage = h2 stage p50 ns with optimized/base median ratio and ratio unit = multiplier (x)|load = paired `cfab-meta` load_before -> load_after' || bad=1
+  s5_check_table "$path" final-only "$final_header" 3 7 'unpaired final-only 3-round median (min-max) from `final/timing-*.out`|baseline native row not captured|no paired comparison' || bad=1
+  s5_check_table "$path" canonical "$canonical_header" 81 17 'single interpreted round (`cperf-client`), alternating base/optimized pair|ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity)|ratio unit = multiplier (x)|p50/p99 us = ns/1000' || bad=1
+  return "$bad"
+}
+s5_check_repro() {
+  local path="$1" bad=0 bullet flat bullet_count timing_count canonical_count profile_count shape_count
+  bullet_count="$(grep -c '^- Client fast-path implementation and paired measurements' "$path" || true)"
+  if [ "${bullet_count:-0}" -ne 1 ]; then
+    printf 'FAIL reproducing-s5: new Reproducing bullet appears %s times, expected 1\n' "${bullet_count:-0}" >&2
+    bad=1
+  fi
+  bullet="$(s5_repro_bullet "$path")"
+  if [ -z "$bullet" ]; then
+    printf 'FAIL reproducing-s5: new Reproducing bullet missing\n' >&2
+    return 1
+  fi
+  flat="$(s5_flat_repro_bullet "$path")"
+  for needle in \
+    'the paired wrapper `bench/scripts/run-client-fastpath-ab.sh` provides `canonical`, `timing`, and `profile` modes' \
+    'extracts the nominated base revision with `git archive`' \
+    'validates and materializes the pinned LeanIn/sc_tls dependencies' \
+    'builds the base and optimized trees sequentially' \
+    'runs `bench/scripts/run-client-perf.sh` and `bench/scripts/run-client-investigation.sh` as subprocesses in alternating base/optimized order per round' \
+    'prints fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair` rows with row-local `unit`/`construction` and `ratio_opt_over_base`' \
+    'raw paired outputs stay untracked under `bench/results/client-fastpath-ab/`' \
+    'with the recorded alternating campaign under `bench/results/client-fastpath-ab/paired/`' \
+    'recorded rows and construction are in `docs/PERFORMANCE.md` under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**' \
+    'measured values are recorded, never asserted'; do
+    if [[ "$flat" != *"$needle"* ]]; then
+      printf 'FAIL reproducing-s5: missing %s\n' "$needle" >&2
+      bad=1
+    fi
+  done
+  timing_count="$(printf '%s\n' "$bullet" | grep -cF 'bench/scripts/run-client-fastpath-ab.sh timing' || true)"
+  canonical_count="$(printf '%s\n' "$bullet" | grep -cF 'bench/scripts/run-client-fastpath-ab.sh canonical' || true)"
+  profile_count="$(printf '%s\n' "$bullet" | grep -cF 'bench/scripts/run-client-fastpath-ab.sh profile' || true)"
+  shape_count="$(printf '%s\n' "$bullet" | grep -cF 'bench/contracts/client-fastpath-shape.sh' || true)"
+  if [ "${timing_count:-0}" -ne 1 ]; then
+    printf 'FAIL reproducing-s5: timing command appears %s times, expected 1\n' "${timing_count:-0}" >&2
+    bad=1
+  fi
+  if [ "${canonical_count:-0}" -ne 1 ]; then
+    printf 'FAIL reproducing-s5: canonical command appears %s times, expected 1\n' "${canonical_count:-0}" >&2
+    bad=1
+  fi
+  if [ "${profile_count:-0}" -ne 1 ]; then
+    printf 'FAIL reproducing-s5: profile command appears %s times, expected 1\n' "${profile_count:-0}" >&2
+    bad=1
+  fi
+  if [ "${shape_count:-0}" -ne 1 ]; then
+    printf 'FAIL reproducing-s5: shape command appears %s times, expected 1\n' "${shape_count:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+s5_check_traceability() {
+  local path="$1"
+  awk '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    function fail(msg) { print "FAIL traceability-s5: " msg > "/dev/stderr"; bad=1 }
+    function strip_ticks(s) { gsub(/`/, "", s); return s }
+    function count_prefix(s, p,   pos,n,tmp) { n=0; tmp=s; while ((pos=index(tmp,p))>0) { n++; tmp=substr(tmp,pos+length(p)); } return n }
+    function extract_refs(s, arr,   pref,pos,rest,tok,i,c,n) {
+      pref="docs/PERFORMANCE.md:"; n=0; rest=s;
+      while ((pos=index(rest,pref))>0) {
+        rest=substr(rest,pos+length(pref)); tok="";
+        for (i=1;i<=length(rest);i++) { c=substr(rest,i,1); if (c ~ /[0-9]/) tok=tok c; else break }
+        n++; arr[n]=(tok=="" ? -1 : tok+0); rest=substr(rest,i);
+      }
+      return n;
+    }
+    function native_row_ok(ln, arm, proto, wl,   expected_mc, expected_m) {
+      if (!(ln in n_arm)) { fail("native summary reference line " ln " is not a native paired table row"); return 0 }
+      if (n_arm[ln] != arm) { fail("native reference line " ln " row arm " n_arm[ln] " does not match summary " arm); return 0 }
+      if (n_proto[ln] != proto) { fail("native reference line " ln " row protocol " n_proto[ln] " does not match summary " proto); return 0 }
+      if (n_wl[ln] != wl) { fail("native reference line " ln " row workload " n_wl[ln] " does not match summary " wl); return 0 }
+      if (n_conc[ln] != "c1") { fail("native reference line " ln " row concurrency " n_conc[ln] " expected c1"); return 0 }
+      expected_mc = (strip_ticks(arm)=="std-standalone" ? "mc1" : "mcdefault");
+      if (n_mc[ln] != expected_mc) { fail("native reference line " ln " row maxConnections " n_mc[ln] " expected " expected_mc); return 0 }
+      expected_m = (proto=="h2" ? "m8" : "m1");
+      if (n_m[ln] != expected_m) { fail("native reference line " ln " row m " n_m[ln] " expected " expected_m); return 0 }
+      return 1;
+    }
+    function canon_row_ok(ln, arm, proto, wl, has_default, conc_req, hs_req,   expected_m, expected_hs, count, i) {
+      if (!(ln in c_arm)) { fail("canonical summary reference line " ln " is not a canonical paired table row"); return 0 }
+      if (c_arm[ln] != arm) { fail("canonical reference line " ln " row arm " c_arm[ln] " does not match summary " arm); return 0 }
+      if (c_proto[ln] != proto) { fail("canonical reference line " ln " row protocol " c_proto[ln] " does not match summary " proto); return 0 }
+      if (c_wl[ln] != wl) { fail("canonical reference line " ln " row workload " c_wl[ln] " does not match summary " wl); return 0 }
+      expected_m = (proto=="h2" ? "8" : "1");
+      if (c_m[ln] != expected_m) { fail("canonical reference line " ln " row m " c_m[ln] " expected " expected_m); return 0 }
+      expected_hs = (hs_req != "" ? hs_req : "none");
+      if (c_hs[ln] != expected_hs) { fail("canonical reference line " ln " row handshake " c_hs[ln] " expected " expected_hs); return 0 }
+      if (has_default && c_mc[ln] != "default") { fail("canonical reference line " ln " row maxConnections " c_mc[ln] " expected default"); return 0 }
+      if (conc_req != "" && c_conc[ln] != conc_req) { fail("canonical reference line " ln " row concurrency " c_conc[ln] " expected " conc_req); return 0 }
+      count=0;
+      for (i=canon_first; i<=canon_last; i++) {
+        if ((i in c_arm) && c_arm[i]==arm && c_proto[i]==proto && c_wl[i]==wl && c_m[i]==expected_m && c_hs[i]==expected_hs && (!has_default || c_mc[i]=="default") && (conc_req=="" || c_conc[i]==conc_req)) count++;
+      }
+      if (count != 1) { fail("canonical reference line " ln " resolves in " count " matching rows"); return 0 }
+      return 1;
+    }
+    function check_native_bullet(b,   tmp, toks, nt, arm, proto, wl, refs, nrefs, k, ln, raw_n, raw, pos, rest, outc, expected_raw) {
+      bullets_native++;
+      tmp=substr(b,3);
+      nt=split(tmp,toks," ");
+      if (nt < 3) { fail("native summary bullet lacks arm/protocol/workload"); return }
+      arm=toks[1]; proto=toks[2]; wl=toks[3];
+      nrefs=extract_refs(b, refs);
+      refs_count += nrefs;
+      if (nrefs == 0) { fail("native summary bullet missing docs/PERFORMANCE.md line reference"); return }
+      for (k=1; k<=nrefs; k++) {
+        ln=refs[k];
+        if (ln < native_first || ln > native_last) { fail("native summary reference line " ln " outside native table range " native_first "-" native_last); continue }
+        if (native_row_ok(ln, arm, proto, wl)) seen_native[ln]++;
+      }
+      raw_n=0; raw=""; rest=b;
+      while ((pos=index(rest,"bench/results/client-fastpath-ab/paired/timing-"))>0) {
+        rest=substr(rest,pos); outc=index(rest,".out");
+        if (outc==0) break;
+        raw=substr(rest,1,outc+3); raw_n++; rest=substr(rest,outc+4);
+      }
+      expected_raw="bench/results/client-fastpath-ab/paired/timing-" strip_ticks(arm) "-" proto "-" wl ".out";
+      if (raw_n != 1) { fail("native summary bullet expected exactly one raw timing filename, got " raw_n); return }
+      if (raw != expected_raw) { fail("native summary raw filename " raw " does not match expected " expected_raw); return }
+    }
+    function check_canon_bullet(b,   tmp, toks, nt, idx, arm, proto, wl, i, tok, has_default, conc_req, hs_req, refs, nrefs, k, ln) {
+      bullets_canon++;
+      tmp=substr(b,3);
+      nt=split(tmp,toks," ");
+      idx=1;
+      if (toks[1]=="Negative") idx=2;
+      if (nt < idx+2) { fail("canonical summary bullet lacks arm/protocol/workload"); return }
+      arm=toks[idx]; proto=toks[idx+1]; wl=toks[idx+2]; idx=idx+3;
+      has_default=0; conc_req=""; hs_req="";
+      for (i=idx; i<=nt; i++) {
+        tok=toks[i];
+        if (substr(tok,1,1) == "(") break;
+        if (tok=="default") has_default=1;
+        else if (tok ~ /^c[0-9]+$/) conc_req=substr(tok,2);
+        else if (tok=="cold" || tok=="reuse") hs_req=tok;
+      }
+      nrefs=extract_refs(b, refs);
+      refs_count += nrefs;
+      if (nrefs == 0) { fail("canonical summary bullet missing docs/PERFORMANCE.md line reference"); return }
+      for (k=1; k<=nrefs; k++) {
+        ln=refs[k];
+        if (ln < canon_first || ln > canon_last) { fail("canonical summary reference line " ln " outside canonical table range " canon_first "-" canon_last); continue }
+        if (canon_row_ok(ln, arm, proto, wl, has_default, conc_req, hs_req)) seen_canon[ln]++;
+      }
+      if (index(b,"bench/results/client-fastpath-ab/paired/canonical.out") == 0) fail("canonical summary bullet missing raw canonical.out filename");
+    }
+    { lines[NR]=$0; total=NR }
+    END {
+      bad=0; refs_count=0; bullets_native=0; bullets_canon=0;
+      native_start=native_end=canon_start=canon_end=0;
+      for (i=1; i<=total; i++) {
+        if (lines[i]=="### Native paired timing rows") native_start=i;
+        if (lines[i]=="### Final-only native timing rows and limitations") native_end=i;
+        if (lines[i]=="### Canonical paired interpreted rows") canon_start=i;
+        if (lines[i]=="### Out-of-scope surfaces and upstream asks") canon_end=i;
+      }
+      if (!native_start || !native_end || !canon_start || !canon_end) { fail("table section headings missing"); exit 1 }
+      native_first=0; native_last=0; native_count=0; header_line=0;
+      for (i=native_start; i<native_end; i++) if (lines[i] ~ /^\| Row \(arm, protocol, workload, concurrency, maxConnections, m\) \|/) { header_line=i; break }
+      if (header_line > 0) {
+        j=header_line+2;
+        while (j < native_end && lines[j] ~ /^\|/) {
+          native_count++; native_line[native_count]=j;
+          split(lines[j], parts, "|"); cell=trim(parts[2]); split(cell, toks, /[ \t]+/);
+          n_arm[j]=toks[1]; n_proto[j]=toks[2]; n_wl[j]=toks[3]; n_conc[j]=toks[4]; n_mc[j]=toks[5]; n_m[j]=toks[6];
+          j++;
+        }
+      }
+      if (native_count != 7) fail("native table has " native_count " data rows, expected 7");
+      if (native_count>0) { native_first=native_line[1]; native_last=native_line[native_count]; }
+      canon_first=0; canon_last=0; canon_count=0; header_line=0;
+      for (i=canon_start; i<canon_end; i++) if (lines[i] ~ /^\| Arm \| protocol \| workload \| maxConnections \| m \| concurrency \| handshake \|/) { header_line=i; break }
+      if (header_line > 0) {
+        j=header_line+2;
+        while (j < canon_end && lines[j] ~ /^\|/) {
+          canon_count++; canon_line[canon_count]=j;
+          split(lines[j], parts, "|");
+          c_arm[j]=trim(parts[2]); c_proto[j]=trim(parts[3]); c_wl[j]=trim(parts[4]);
+          c_mc[j]=trim(parts[5]); c_m[j]=trim(parts[6]); c_conc[j]=trim(parts[7]); c_hs[j]=trim(parts[8]);
+          j++;
+        }
+      }
+      if (canon_count != 81) fail("canonical table has " canon_count " data rows, expected 81");
+      if (canon_count>0) { canon_first=canon_line[1]; canon_last=canon_line[canon_count]; }
+      native_summary=""; cur="";
+      for (i=native_last+1; i<native_end; i++) {
+        s=lines[i]; native_summary = native_summary " " trim(s);
+        if (s ~ /^- /) { if (cur != "") check_native_bullet(cur); cur=s; }
+        else if (cur != "") {
+          if (s ~ /^[ \t]*$/) { check_native_bullet(cur); cur=""; }
+          else cur = cur " " trim(s);
+        }
+      }
+      if (cur != "") check_native_bullet(cur);
+      if (index(native_summary,"ratio unit = multiplier (x)") == 0 || index(native_summary,"1.000 = parity") == 0 || index(native_summary,"optimized/base") == 0) fail("native summary missing multiplier wording (ratio unit = multiplier (x), optimized/base, 1.000 = parity)");
+      if (bullets_native != 7) fail("native summary has " bullets_native " bullets, expected 7");
+      if (native_count>0) for (i=1; i<=native_count; i++) { ln=native_line[i]; if (seen_native[ln] != 1) fail("native table row line " ln " cited " seen_native[ln]+0 " times in summary, expected once"); }
+      canon_summary=""; canon_pre=""; in_pre=1;
+      for (i=canon_last+1; i<canon_end; i++) {
+        s=lines[i]; canon_summary = canon_summary " " trim(s);
+        if (in_pre) { if (s ~ /^- /) in_pre=0; else canon_pre = canon_pre " " trim(s); }
+      }
+      if (index(canon_summary,"ratio unit = multiplier (x)") == 0 || index(canon_summary,"1.000 = parity") == 0 || index(canon_summary,"optimized/base") == 0) fail("canonical summary missing multiplier wording (ratio unit = multiplier (x), optimized/base, 1.000 = parity)");
+      if (index(canon_pre,"73 improved and 8 regressed") == 0) fail("canonical aggregate summary missing 73 improved and 8 regressed fact");
+      if (index(canon_pre,"bench/results/client-fastpath-ab/paired/canonical.out") == 0) fail("canonical aggregate summary missing raw canonical.out filename");
+      pref="docs/PERFORMANCE.md:"; pos=index(canon_pre,pref);
+      if (pos == 0) fail("canonical aggregate summary missing docs/PERFORMANCE.md range reference");
+      else {
+        rest=substr(canon_pre,pos+length(pref)); startnum=""; endnum="";
+        for (i=1;i<=length(rest);i++){ c=substr(rest,i,1); if (c ~ /[0-9]/) startnum=startnum c; else break }
+        if (substr(rest,i,1) != "-") fail("canonical aggregate summary line reference is not a range");
+        rest=substr(rest,i+1);
+        for (i=1;i<=length(rest);i++){ c=substr(rest,i,1); if (c ~ /[0-9]/) endnum=endnum c; else break }
+        refs_count++;
+        if (startnum+0 != canon_first || endnum+0 != canon_last) fail("canonical aggregate range " startnum "-" endnum " does not match canonical table range " canon_first "-" canon_last);
+      }
+      cur="";
+      for (i=canon_last+1; i<canon_end; i++) {
+        s=lines[i];
+        if (s ~ /^- /) { if (cur != "") check_canon_bullet(cur); cur=s; }
+        else if (cur != "") {
+          if (s ~ /^[ \t]*$/) { check_canon_bullet(cur); cur=""; }
+          else cur = cur " " trim(s);
+        }
+      }
+      if (cur != "") check_canon_bullet(cur);
+      if (bullets_canon != 15) fail("canonical summary has " bullets_canon " bullets, expected 15");
+      total_occ = count_prefix(native_summary,"docs/PERFORMANCE.md:") + count_prefix(canon_summary,"docs/PERFORMANCE.md:");
+      if (total_occ != refs_count) fail("summary docs/PERFORMANCE.md references count " total_occ " differs from resolved refs " refs_count);
+      if (refs_count != 23) fail("summary docs/PERFORMANCE.md reference count " refs_count ", expected 23");
+      exit bad;
+    }
+  ' "$path"
+}
+s5_check_guards() {
+  local path="$1" bad=0 section bullet text
+  section="$(s5_section "$path")"
+  bullet="$(s5_repro_bullet "$path")"
+  if [ -z "$section" ] || [ -z "$bullet" ]; then
+    printf 'FAIL guards-s5: new section or Reproducing bullet missing\n' >&2
+    return 1
+  fi
+  text="$section
+$bullet"
+  if printf '%s\n' "$text" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal)\b'; then
+    printf 'FAIL guards-s5: process vocabulary in new section or Reproducing bullet\n' >&2
+    bad=1
+  fi
+  if printf '%s\n' "$text" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'; then
+    printf 'FAIL guards-s5: local or scratch path in new section or Reproducing bullet\n' >&2
+    bad=1
+  fi
+  if printf '%s\n' "$text" | grep -qF -e '\u2014' -e '\u2192'; then
+    printf 'FAIL guards-s5: escape artifact in new section or Reproducing bullet\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+s5_check_all() {
+  local path="$1" bad=0
+  s5_check_headings "$path" || bad=1
+  s5_check_facts "$path" || bad=1
+  s5_check_tables "$path" || bad=1
+  s5_check_repro "$path" || bad=1
+  s5_check_traceability "$path" || bad=1
+  s5_check_guards "$path" || bad=1
+  return "$bad"
+}
+
+s5_real_ok=1
+group_fail=0
+s5_check_headings "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS headings-s5: new client fast-path heading appears once after C2 investigation and before Reproducing with intro pointer\n'
+fi
+group_fail=0
+s5_check_facts "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facts-s5: host, toolchain, pinned CPUs/revisions/provenance, paired raw outputs, wrapper commands/construction, fast paths, contracts, correction, final-only unpaired limits and cadence facts present\n'
+fi
+group_fail=0
+s5_check_tables "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS tables-s5: native paired 7-row, final-only 3-row and canonical 81-row tables have exact headers, columns, nonempty cells and row-local unit/construction/ratio facts\n'
+fi
+group_fail=0
+s5_check_repro "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS reproducing-s5: paired wrapper timing/canonical/profile and shape commands appear once with pointer and construction facts\n'
+fi
+group_fail=0
+s5_check_traceability "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS traceability-s5: 23 summary docs/PERFORMANCE.md line references resolve to exact native/canonical table rows or aggregate range with matching raw filenames and multiplier wording\n'
+fi
+group_fail=0
+s5_check_guards "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-s5: new section and Reproducing bullet clean of process vocabulary, local paths and escape artifacts\n'
+fi
+
+s5_control_tmp="$(mktemp -d)"
+s5_control_fail=0
+s5_control_clean="$s5_control_tmp/clean.md"
+cp -- "$doc" "$s5_control_clean"
+s5_first_native_ref="$(awk '
+  /^Every native summary citation below/ {on=1}
+  on && match($0,/docs\/PERFORMANCE\.md:[0-9]+/) {
+    print substr($0,RSTART+length("docs/PERFORMANCE.md:"),RLENGTH-length("docs/PERFORMANCE.md:"))
+    exit
+  }
+' "$doc")"
+s5_wrong_target_ref="$((s5_first_native_ref + 1))"
+s5_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-s5: %s detector result unexpected\n' "$name" >&2
+    s5_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-s5: %s\n' "$name"
+}
+# Positive clean copy controls for every new detector (real document must first pass).
+if [ "$s5_real_ok" -eq 1 ]; then
+  s5_control_check clean-headings s5_check_headings "$s5_control_clean" "$s5_control_clean" clean-pass
+  s5_control_check clean-facts s5_check_facts "$s5_control_clean" "$s5_control_clean" clean-pass
+  s5_control_check clean-tables s5_check_tables "$s5_control_clean" "$s5_control_clean" clean-pass
+  s5_control_check clean-repro s5_check_repro "$s5_control_clean" "$s5_control_clean" clean-pass
+  s5_control_check clean-traceability s5_check_traceability "$s5_control_clean" "$s5_control_clean" clean-pass
+  s5_control_check clean-guards s5_check_guards "$s5_control_clean" "$s5_control_clean" clean-pass
+fi
+# Missing heading.
+awk -v h="$s5_heading" '$0 == h {next} {print}' "$doc" >"$s5_control_tmp/dirty-missing-heading.md"
+s5_control_check missing-heading s5_check_headings "$s5_control_tmp/dirty-missing-heading.md" "$s5_control_clean" dirty-fail
+# Wrong heading order (move Reproducing before new section is not possible simply; swap C2/new heading markers).
+awk -v c2="$s5_c2_heading" -v s5="$s5_heading" '
+  $0 == c2 {print s5; next}
+  $0 == s5 {print c2; next}
+  {print}
+' "$doc" >"$s5_control_tmp/dirty-order-heading.md"
+s5_control_check wrong-heading-order s5_check_headings "$s5_control_tmp/dirty-order-heading.md" "$s5_control_clean" dirty-fail
+# Missing intro pointer sentence.
+awk 'index($0,"A paired client fast-path implementation and measurement run at LeanIn") > 0 {next} {print}' "$doc" >"$s5_control_tmp/dirty-intro.md"
+s5_control_check missing-intro-pointer s5_check_headings "$s5_control_tmp/dirty-intro.md" "$s5_control_clean" dirty-fail
+# Missing raw path fact.
+sed 's#paired/canonical.out#paired/removed.out#' "$doc" >"$s5_control_tmp/dirty-raw.md"
+s5_control_check missing-raw-path s5_check_facts "$s5_control_tmp/dirty-raw.md" "$s5_control_clean" dirty-fail
+# Missing corrected execution/provenance fact.
+sed 's#execution=interpreted#execution=native#' "$doc" >"$s5_control_tmp/dirty-command-fact.md"
+s5_control_check missing-command-fact s5_check_facts "$s5_control_tmp/dirty-command-fact.md" "$s5_control_clean" dirty-fail
+# Missing/wrong precision-correction facts: H1Pool guard split, profile claim, provenance, D4.
+sed 's#adds an inline `H1Pool.acquire` fast path that applies#adds inline `H1Pool.acquire` and `release` fast paths for an open pool with an idle slot or#' "$doc" >"$s5_control_tmp/dirty-h1pool-fact.md"
+s5_control_check wrong-h1pool-acquire-fact s5_check_facts "$s5_control_tmp/dirty-h1pool-fact.md" "$s5_control_clean" dirty-fail
+sed 's#no paired profile rows#paired profile rows#' "$doc" >"$s5_control_tmp/dirty-profile-fact.md"
+s5_control_check missing-no-profile-claim s5_check_facts "$s5_control_tmp/dirty-profile-fact.md" "$s5_control_clean" dirty-fail
+sed 's#no measured fast-path change#synthetic provenance change#' "$doc" >"$s5_control_tmp/dirty-provenance-fact.md"
+s5_control_check missing-provenance-after-fact s5_check_facts "$s5_control_tmp/dirty-provenance-fact.md" "$s5_control_clean" dirty-fail
+sed 's#no test seam was added#a test seam was added#' "$doc" >"$s5_control_tmp/dirty-d4-fact.md"
+s5_control_check missing-d4-limitation-fact s5_check_facts "$s5_control_tmp/dirty-d4-fact.md" "$s5_control_clean" dirty-fail
+# Missing D1 correction fact.
+sed 's#28 `PASS` / 2 `FAIL`#99 `PASS` / 0 `FAIL`#' "$doc" >"$s5_control_tmp/dirty-d1.md"
+s5_control_check missing-d1-correction s5_check_facts "$s5_control_tmp/dirty-d1.md" "$s5_control_clean" dirty-fail
+# Missing D3 supersede-separate-captures fact.
+sed 's#superseded for every paired table#not-superseded for every paired table#' "$doc" >"$s5_control_tmp/dirty-supersede.md"
+s5_control_check missing-supersede-fact s5_check_facts "$s5_control_tmp/dirty-supersede.md" "$s5_control_clean" dirty-fail
+# Missing final-only-unpaired fact.
+sed 's#explicitly unpaired final-only rows#explicitly paired final-only rows#' "$doc" >"$s5_control_tmp/dirty-final-only-unpaired.md"
+s5_control_check missing-final-only-unpaired s5_check_facts "$s5_control_tmp/dirty-final-only-unpaired.md" "$s5_control_clean" dirty-fail
+# Missing #211/no-mask fact.
+sed 's#cancellation semantics are untouched and unmasked#cancellation semantics are synthetic and masked#' "$doc" >"$s5_control_tmp/dirty-211.md"
+s5_control_check missing-211-nomask s5_check_facts "$s5_control_tmp/dirty-211.md" "$s5_control_clean" dirty-fail
+# Missing out-of-scope fact.
+sed 's#run or full 13-arm x 8-workload matrix is claimed#run or full synthetic matrix is claimed#' "$doc" >"$s5_control_tmp/dirty-scope.md"
+s5_control_check missing-out-of-scope s5_check_facts "$s5_control_tmp/dirty-scope.md" "$s5_control_clean" dirty-fail
+# Missing limits fact.
+sed 's#ENOMEM (-12)#synthetic-limit-removed#' "$doc" >"$s5_control_tmp/dirty-limit.md"
+s5_control_check missing-limits s5_check_facts "$s5_control_tmp/dirty-limit.md" "$s5_control_clean" dirty-fail
+# Missing ratio/unit/construction cell facts in a table row.
+awk -F'|' 'BEGIN{OFS="|"} index($0,"lean-standalone` h1 bodyless c1 mcdefault") > 0 && !done {$(NF-1)=" removed construction "; done=1} {print}' "$doc" >"$s5_control_tmp/dirty-table-ratio.md"
+s5_control_check missing-table-ratio s5_check_tables "$s5_control_tmp/dirty-table-ratio.md" "$s5_control_clean" dirty-fail
+# Missing table data row.
+awk 'index($0,"lean-standalone` h2 subscription hs=none") > 0 {next} {print}' "$doc" >"$s5_control_tmp/dirty-table-row.md"
+s5_control_check missing-table-row s5_check_tables "$s5_control_tmp/dirty-table-row.md" "$s5_control_clean" dirty-fail
+# Missing table column (remove one cell from the canonical table).
+awk -F'|' 'BEGIN{OFS="|"} /^\| `lean-client-n1` \| h1 \| bodyless \| default \| 1 \| 8 \| none \|/ && !done {$(NF-1)=""; done=1} {print}' "$doc" >"$s5_control_tmp/dirty-table-col.md"
+s5_control_check missing-table-column s5_check_tables "$s5_control_tmp/dirty-table-col.md" "$s5_control_clean" dirty-fail
+# Missing Reproducing command in the new bullet.
+sed 's#nix develop "path:$PWD" -c bash bench/contracts/client-fastpath-shape.sh#nix develop "path:$PWD" -c bash bench/contracts/removed-shape.sh#' "$doc" >"$s5_control_tmp/dirty-repro-command.md"
+s5_control_check missing-repro-command s5_check_repro "$s5_control_tmp/dirty-repro-command.md" "$s5_control_clean" dirty-fail
+# Duplicate Reproducing shape command in the new bullet.
+awk '/nix develop "path:\$PWD" -c bash bench\/contracts\/client-fastpath-shape\.sh/ {print; print; next} {print}' "$doc" >"$s5_control_tmp/dirty-repro-duplicate.md"
+s5_control_check duplicate-repro-command s5_check_repro "$s5_control_tmp/dirty-repro-duplicate.md" "$s5_control_clean" dirty-fail
+# New-section process vocabulary, local path and escape artifact controls.
+awk -v h="$s5_heading" '$0 == h {print; print "synthetic coder note in the new section"; next} {print}' "$doc" >"$s5_control_tmp/dirty-s5-vocab.md"
+s5_control_check new-section-vocab s5_check_guards "$s5_control_tmp/dirty-s5-vocab.md" "$s5_control_clean" dirty-fail
+awk -v h="$s5_heading" '$0 == h {print; print "synthetic path /home/maren/example"; next} {print}' "$doc" >"$s5_control_tmp/dirty-s5-path.md"
+s5_control_check new-section-path s5_check_guards "$s5_control_tmp/dirty-s5-path.md" "$s5_control_clean" dirty-fail
+awk -v h="$s5_heading" '$0 == h {print; print "synthetic escape \\u2014 marker"; next} {print}' "$doc" >"$s5_control_tmp/dirty-s5-escape.md"
+s5_control_check new-section-escape s5_check_guards "$s5_control_tmp/dirty-s5-escape.md" "$s5_control_clean" dirty-fail
+# Round-2 multiplier header/cell controls.
+sed 's#req/s ratio (optimized/base; ratio unit = multiplier (x))#req/s ratio (optimized/base; ratio unit = multiplier (y))#' "$doc" >"$s5_control_tmp/dirty-ratio-header.md"
+s5_control_check changed-ratio-multiplier-header s5_check_tables "$s5_control_tmp/dirty-ratio-header.md" "$s5_control_clean" dirty-fail
+awk 'index($0,"lean-standalone` h1 bodyless c1 mcdefault m1") > 0 && !done {gsub(/ratio unit = multiplier \(x\)/, "ratio unit = multiplier (y)"); done=1} {print}' "$doc" >"$s5_control_tmp/dirty-native-ratio-cell.md"
+s5_control_check changed-native-ratio-multiplier-cell s5_check_tables "$s5_control_tmp/dirty-native-ratio-cell.md" "$s5_control_clean" dirty-fail
+awk '/^\| `lean-client-n1` \| h1 \| bodyless \| default \| 1 \| 8 \| none \|/ && !done {gsub(/ratio unit = multiplier \(x\)/, "ratio unit = multiplier (y)"); done=1} {print}' "$doc" >"$s5_control_tmp/dirty-canonical-ratio-cell.md"
+s5_control_check changed-canonical-ratio-multiplier-cell s5_check_tables "$s5_control_tmp/dirty-canonical-ratio-cell.md" "$s5_control_clean" dirty-fail
+# Round-2 traceability negative controls (line refs derived from the current document).
+sed "s#docs/PERFORMANCE.md:${s5_first_native_ref}#removed-reference#" "$doc" >"$s5_control_tmp/dirty-deleted-ref.md"
+s5_control_check deleted-summary-line-ref s5_check_traceability "$s5_control_tmp/dirty-deleted-ref.md" "$s5_control_clean" dirty-fail
+sed "s#docs/PERFORMANCE.md:${s5_first_native_ref}#docs/PERFORMANCE.md:9999#" "$doc" >"$s5_control_tmp/dirty-wrong-line-ref.md"
+s5_control_check wrong-summary-line-ref s5_check_traceability "$s5_control_tmp/dirty-wrong-line-ref.md" "$s5_control_clean" dirty-fail
+sed "s#docs/PERFORMANCE.md:${s5_first_native_ref}#docs/PERFORMANCE.md:${s5_wrong_target_ref}#" "$doc" >"$s5_control_tmp/dirty-wrong-row-target.md"
+s5_control_check wrong-summary-row-target s5_check_traceability "$s5_control_tmp/dirty-wrong-row-target.md" "$s5_control_clean" dirty-fail
+sed 's#timing-lean-standalone-h1-bodyless.out#removed.out#' "$doc" >"$s5_control_tmp/dirty-missing-raw-filename.md"
+s5_control_check missing-summary-raw-filename s5_check_traceability "$s5_control_tmp/dirty-missing-raw-filename.md" "$s5_control_clean" dirty-fail
+sed 's#bench/results/client-fastpath-ab/paired/canonical.out#bench/results/client-fastpath-ab/paired/removed.out#g' "$doc" >"$s5_control_tmp/dirty-missing-canonical-raw.md"
+s5_control_check missing-canonical-raw-filenames s5_check_traceability "$s5_control_tmp/dirty-missing-canonical-raw.md" "$s5_control_clean" dirty-fail
+awk '
+  /^Every native summary citation below/ {in_summary=1}
+  in_summary && !done && index($0,"ratio unit = multiplier (x)") > 0 {
+    sub(/ratio unit = multiplier \(x\)/, "ratio unit = multiplier (y)"); done=1
+  }
+  {print}
+' "$doc" >"$s5_control_tmp/dirty-summary-multiplier.md"
+s5_control_check missing-summary-multiplier-wording s5_check_traceability "$s5_control_tmp/dirty-summary-multiplier.md" "$s5_control_clean" dirty-fail
+rm -rf -- "$s5_control_tmp"
+if [ "$s5_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-s5: client fast-path section detector controls failed\n' >&2
+  fail=1
+fi
+
 exit "$fail"

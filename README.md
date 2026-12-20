@@ -213,7 +213,7 @@ carrier loop, and an `https` exchange drives a `Tls.Session` over that same carr
   pairs canonical origin with connection security, protocol and transport configuration while
   excluding the function-valued resolver. Existing `Pool`/`H2` surfaces and the root `Http`
   import closure are unchanged. The loopback contract `transport-leanin-client-facade-contract`
-  and the package README document the facade's API, preconditions and 24-row check; the
+  and the package README document the facade's API, preconditions and 32-row check; the
   independent no-`lake_exe` verification suite
   `packages/transport-leanin/check/ClientVerificationContract.lean` (CV1-CV12, with `GAP CV11`
   recording documented limitations, and its focused command in `AGENTS.md`) covers the facade
@@ -966,6 +966,20 @@ wrapper is `bench/scripts/node-cluster-client.mjs`, and its shape contract is
 workloads, commands, recorded workstation rows, limits, and the pending reference-instance
 selection are in `docs/PERFORMANCE.md` under **Client scaling and cluster anchors (LeanIn
 v0.26.1)**; raw reference-instance rows remain pending and no measured values are recorded here.
+
+The paired client fast-path harness `bench/scripts/run-client-fastpath-ab.sh` provides
+`canonical`, `timing`, and `profile` modes: it extracts the nominated base revision with
+`git archive`, validates and materializes the pinned LeanIn/sc_tls dependencies, builds the base
+and optimized trees sequentially, runs `bench/scripts/run-client-perf.sh` and
+`bench/scripts/run-client-investigation.sh` as subprocesses in alternating base/optimized order
+per round, and prints fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair` rows
+with row-local `unit`/`construction` and `ratio_opt_over_base` fields; raw paired outputs stay
+untracked under `bench/results/client-fastpath-ab/`. Its shape contract
+`bench/contracts/client-fastpath-shape.sh` asserts CLI, refusal, provenance, pairing, parser
+control, `#211` duplex-exemption, and cleanup behavior without asserting measured values.
+Construction, host, paired rows, preserved contracts, limits, and cadence are in
+`docs/PERFORMANCE.md` under **Client fast-path implementation and paired measurements (LeanIn
+v0.26.1)**.
 
 The linked package READMEs describe their APIs and configuration; see [Further reading](#further-reading).
 `AGENTS.md` documents the repository and each package's build and check commands, including the

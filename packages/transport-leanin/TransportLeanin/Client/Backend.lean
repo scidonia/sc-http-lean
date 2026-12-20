@@ -97,6 +97,10 @@ private def h1Error (pool : H1Pool) (base : Error) : LeanIn.Task.Async Error := 
   else
     pure base
 
+private inductive H1ExchangeOutcome where
+  | success (response : Response) (reusable : Bool)
+  | failure (error : Error)
+
 /-- Carry one whole request over the backend under `limit`, assembling the response body and
 returning the adapter's typed error. `controls` supplies the caller's hooks and clock; each
 HTTP/1.1 exchange gets its own stop task from the pool lease. -/
@@ -116,37 +120,34 @@ def Backend.runBuffered (binding : OwnerBinding) (backend : Backend)
       match ← H1Pool.acquire pool with
       | .error err => pure (.error err)
       | .ok lease =>
-          let baseControls ← LeanIn.Task.Async.ofIO controls
-          let exControls : TransportLeanin.Controls :=
-            { baseControls with stop := lease.stop }
-          match ← binding.runAsync
-              (TransportLeanin.Connection.start lease.connection request
-                exControls .keepAlive) with
-          | .error terr => do
+          let exchange : LeanIn.Task.Async H1ExchangeOutcome := do
+            let baseControls ← LeanIn.Task.Async.ofIO controls
+            let exControls : TransportLeanin.Controls :=
+              { baseControls with stop := lease.stop }
+            match ← TransportLeanin.Connection.start lease.connection request
+                exControls .keepAlive with
+            | .error terr => pure (.failure (errorOfTransportError terr))
+            | .ok (.error cerr) => pure (.failure (errorOfConnectionError cerr))
+            | .ok (.ok stream) =>
+                match ← drainStream (fun action => action) stream
+                    (Http.Wire.BodyAccumulator.bounded limit) with
+                | .error err =>
+                    let _ ← TransportLeanin.Stream.close stream
+                    pure (.failure err)
+                | .ok response =>
+                    let reusableRes ← TransportLeanin.Connection.reusable? lease.connection
+                    let reusable :=
+                      match reusableRes with
+                      | .ok value => value
+                      | .error _ => false
+                    pure (.success response reusable)
+          match ← binding.runAsync exchange with
+          | .failure err => do
               let _ ← H1Pool.release pool lease false
-              let mapped := errorOfTransportError terr
-              pure (.error (← h1Error pool mapped))
-          | .ok (.error cerr) => do
-              let _ ← H1Pool.release pool lease false
-              let mapped := errorOfConnectionError cerr
-              pure (.error (← h1Error pool mapped))
-          | .ok (.ok stream) => do
-              match ← binding.runAsync
-                  (drainStream (fun action => binding.runAsync action) stream
-                    (Http.Wire.BodyAccumulator.bounded limit)) with
-              | .error err => do
-                  let _ ← binding.runAsync (TransportLeanin.Stream.close stream)
-                  let _ ← H1Pool.release pool lease false
-                  pure (.error (← h1Error pool err))
-              | .ok response => do
-                  let reusableRes ← binding.runAsync
-                    (TransportLeanin.Connection.reusable? lease.connection)
-                  let reusable :=
-                    match reusableRes with
-                    | .ok value => value
-                    | .error _ => false
-                  let _ ← H1Pool.release pool lease reusable
-                  pure (.ok response)
+              pure (.error (← h1Error pool err))
+          | .success response reusable => do
+              let _ ← H1Pool.release pool lease reusable
+              pure (.ok response)
 
 /-- Open one raw stream of `kind` over the backend. HTTP/2 serves every kind; HTTP/1.1 serves
 await-only and refuses the other kinds typed before any pool work. -/

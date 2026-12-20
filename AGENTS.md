@@ -1562,7 +1562,7 @@ Run every command through the flake from the repository root.
   and serve scripts, with a harness clock for drain deadlines; no external process, fixture file,
   public network, wall-clock sleep, elapsed-time assertion or private adapter state is used. Each
   row prints `PASS <id>` or `FAIL <id>: detail` and the executable exits nonzero on any failure.
-  Its 24 rows are `CF1` multi-worker `Client` partition and owner resolution; `CF2` HTTP/2 single
+  Its 32 rows are `CF1` multi-worker `Client` partition and owner resolution; `CF2` HTTP/2 single
   connection and stream-limit queue; `CF3` HTTP/1.1 default queue, typed `busy` and cancelled
   waiter; `CF4` HTTP/1.1 lazy growth and reuse; `CF5` HTTP/1.1 backpressure, body bound and stream
   laziness; `CF6` per-standalone negotiation; `CF7` HTTP/2 flow-control backpressure and
@@ -1576,8 +1576,20 @@ Run every command through the flake from the repository root.
   control; `CF16` owner observation and pinned lifecycle; and `CF17-preserve` a compile-time
   preservation control that elaborates exact-signature bindings for the existing
   `TransportLeanin.pooledCarrier`/`pooledPool`/`sharedPooledPool`, `Connection`/`Stream`/
-  `Takeover`/`Exchange` types and `H2`/`H2.Outbound` exports before printing its row. The existing
-  `Pool` and `H2` surfaces and the root `Http` import closure are unchanged.
+  `Takeover`/`Exchange` types and `H2`/`H2.Outbound` exports before printing its row. The additive
+  rows are `CF18-fastpath-h2-buffered` HTTP/2 buffered fast-path control;
+  `CF19-fastpath-h2-fallback` HTTP/2 fallback body-source and stream controls;
+  `CF20-fastpath-h2-failures` HTTP/2 buffered completion-latch failure and queue controls;
+  `CF21-fastpath-h1-pool` HTTP/1.1 idle-slot reuse, non-reusable close, lazy growth, queueing,
+  cancellation and opening-reservation controls; `CF22-fastpath-h1-stream-fallback` HTTP/1.1
+  buffered/stream fallback and body-source controls; `CF23-fastpath-h1-close-ordering` HTTP/1.1
+  close-during-connect, close-command priority and queued-waiter FIFO controls;
+  `CF24-fastpath-h2-stream-pull` HTTP/2 streaming, fragmentation, interleaving and fallback
+  controls; and `CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame failure, loss, reset,
+  GOAWAY and stream-queueing controls. `CF21` and `CF23` pin the corrected HTTP/1.1
+  opening-reservation capacity accounting and close ordering at the existing public pool
+  boundary, with `CF22` as the preserved control. The existing `Pool` and `H2` surfaces and the
+  root `Http` import closure are unchanged.
 
   ```bash
   nix develop "path:$PWD" -c bash -c '
@@ -2647,6 +2659,29 @@ unchanged.
   nix develop "path:$PWD" -c bash bench/contracts/client-scaling-shape.sh
   ```
 
+- Client fast-path paired harness: asserts the paired harness
+  `bench/scripts/run-client-fastpath-ab.sh` exposes `canonical`, `timing`, and `profile` modes,
+  extracts the nominated base revision with `git archive`, unsets `GIT_*`, validates and
+  materializes the pinned LeanIn/sc_tls dependencies, builds the base and optimized trees
+  sequentially, invokes `bench/scripts/run-client-perf.sh` and
+  `bench/scripts/run-client-investigation.sh` as subprocesses in alternating base/optimized
+  order per round, emits fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair`
+  rows with row-local `unit`/`construction` and `ratio_opt_over_base` fields, refuses invalid
+  selections and `#211` `lean-client-n4`/`n8` H2 duplex, and writes raw logs/rows/metadata
+  under `--out` while removing its temporary base tree; the wrapper shape contract reports ten
+  phase `PASS` lines plus the summary `PASS` line (11 `PASS` lines total) with
+  help/validation/host-gate/repository-base-dependency-provenance refusals, synthetic
+  canonical/timing/profile parser controls, paired-row and metadata checks, cleanup, and
+  same-run affirmative controls, while asserting output shape only and never asserting
+  measured values. The recorded paired rows, host/toolchain/pinning/load metadata, raw paths,
+  preserved contracts, behavior correction, and limits are in `docs/PERFORMANCE.md` under
+  **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**. This is an
+  advisory, non-gating benchmark entry consistent with the benchmark surface statement above:
+
+  ```bash
+  nix develop "path:$PWD" -c bash bench/contracts/client-fastpath-shape.sh
+  ```
+
 - H1 verification fixture: exercises `bench/scripts/run-h1-old-shape.sh` for the old-shape
   request-throughput table over `h1-shared`, `h1-compat`, and `node-h1`, and
   `bench/scripts/run-h1-callgrind.sh` for the gated 200-request callgrind profiles of both Lean
@@ -2696,7 +2731,12 @@ unchanged.
   and the recorded workstation development-loop HTTP/2 inline connection overhead measurement
   section before Reproducing with its host and `systemd-run` scope metadata, callgrind/stage/
   scaling construction and tables, ratio unit/construction cells, paired options, limits,
-  cadence, and focused structural-contract facts:
+  cadence, and focused structural-contract facts, and the client fast-path implementation and
+  paired measurements section before Reproducing with its host/toolchain/revision/raw-path/
+  command facts, implemented fast paths and fallbacks, 32-row ClientFacadeContract and
+  CV/CSP/std/shape contract preservation, HTTP/1.1 behavior correction, native and canonical
+  paired tables with row-local unit/construction cells, `#211` limits, out-of-scope asks, and
+  cadence facts:
 
   ```bash
   nix develop "path:$PWD" -c bash bench/contracts/performance-doc-shape.sh
