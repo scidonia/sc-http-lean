@@ -1133,7 +1133,16 @@ Canonical route table (dispatch-adjacent rows are marked; the low-level helper
 ### Dispatch-adjacent table
 
 Dispatch is separate from the route-matrix axes; the `Dispatch.*` types keep their names. The H1
-dispatch route is ``` HttpServerLeanin.serveH1CarrierGroupPinnedDispatch`` /  ```HttpServerLeanin.serveH1CarrierGroupPinnedDispatchWithReport`; the H2 routes `serveH2CarrierGroupPinnedStreaming`, `serveH2CarrierGroupPinnedStreamingInline`, and `serveH2SinglePinnedStreaming`take`H2Options.dispatch`(default`.mailbox`) or fixed `.inline`through`H2InlineOptions`. The dispatch surface comprises `DispatchSelection`, `DispatchOptions`, `DispatchRequest`, `DispatchBody`, `DispatchHandler`, `MailboxHandler`, `RequestMailbox`, `DispatchReport`, and `Mailbox`. Under `.inline`, the handler receives a streaming live `DispatchBody.live`cursor and streamed response; under`.mailbox`, each request body is buffered to a `BufferedRequest.body : ByteArray`with a streamed response and handler work offered to a bounded mailbox.`Dispatch.\*`types and`Dispatch.lean\` are unchanged.
+dispatch routes are `HttpServerLeanin.serveH1CarrierGroupPinnedDispatch` and
+`HttpServerLeanin.serveH1CarrierGroupPinnedDispatchWithReport`. The H2 routes
+`serveH2CarrierGroupPinnedStreaming`, `serveH2CarrierGroupPinnedStreamingInline`, and
+`serveH2SinglePinnedStreaming` take `H2Options.dispatch` (default `.mailbox`) or fixed `.inline`
+through `H2InlineOptions`. The dispatch surface comprises `DispatchSelection`, `DispatchOptions`,
+`DispatchRequest`, `DispatchBody`, `DispatchHandler`, `MailboxHandler`, `RequestMailbox`,
+`DispatchReport`, and `Mailbox`. Under `.inline`, the handler receives a streaming live
+`DispatchBody.live` cursor and a streamed response; under `.mailbox`, each request body is buffered
+to a `BufferedRequest.body : ByteArray` with a streamed response and handler work offered to a
+bounded mailbox. `Dispatch.*` types and `Dispatch.lean` are unchanged.
 
 ## Handler and contract types
 
