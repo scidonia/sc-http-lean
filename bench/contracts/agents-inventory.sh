@@ -7,13 +7,13 @@
 # Actor: a reader of AGENTS.md's check inventory.
 # Boundary: the document's bytes — the inventory's entries, the advisory
 # statement, and the section anchors. Nothing else is reached.
-# Outcome: each of the eighteen benchmark contract commands (including the h1
+# Outcome: each of the nineteen benchmark contract commands (including the h1
 # decomposition shape command, the WebSocket shape command, the focused
 # scaling shape command, the paired HTTP/2 serving shape command, the gated
 # HTTP/2 callgrind shape command, the anchor workload contract, the focused
 # client performance harness shape command, the inline HTTP/2 connection
-# overhead shape command, and the client facade performance investigation shape
-# command) appears
+# overhead shape command, the client facade performance investigation shape
+# command, and the client fast-path paired harness shape command) appears
 # exactly once; the focused scaling shape command appears exactly once in the
 # document and in the advisory block; the paired HTTP/2 serving and gated
 # HTTP/2 callgrind shape commands appear exactly once in the document and in
@@ -245,7 +245,8 @@ for cmd in \
   bench/contracts/anchor-workloads.sh \
   bench/contracts/client-perf-shape.sh \
   bench/contracts/h2-inline-overhead.sh \
-  bench/contracts/client-investigation-shape.sh; do
+  bench/contracts/client-investigation-shape.sh \
+  bench/contracts/client-fastpath-shape.sh; do
   n="$(grep -cF "$cmd" "$doc")"
   if [ "$n" -ne 1 ]; then
     printf 'FAIL inventory: %s appears %d times, expected exactly 1\n' "$cmd" "$n" >&2
@@ -342,7 +343,7 @@ if [ "${client_investigation_block_command_count:-0}" -ne 1 ]; then
   fail=1
 fi
 if [ "$fail" -eq 0 ]; then
-  printf 'PASS inventory: all eighteen bench contract commands listed exactly once\n'
+  printf 'PASS inventory: all nineteen bench contract commands listed exactly once\n'
 fi
 
 require_block_fact() {
@@ -1266,6 +1267,273 @@ if guard_follow_on_item_names "$doc"; then
 fi
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS guards-lh: no forbidden vocabulary, local paths, or escape artifacts\n'
+fi
+
+# --- S5 client fast-path paired harness advisory, performance-doc-shape and ClientFacade facts ---
+ai_flat_doc() {
+  tr '\n' ' ' <"$1" | tr -s '[:space:]' ' '
+}
+ai_fastpath_bullet() {
+  awk '
+    /^- Client fast-path paired harness:/ {on=1; print; next}
+    on && /^## / {exit}
+    on && /^- / {exit}
+    on {print}
+  ' "$1"
+}
+ai_flat_fastpath_bullet() {
+  ai_fastpath_bullet "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+ai_perf_doc_bullet() {
+  awk '
+    /^- Performance doc shape:/ {on=1; print; next}
+    on && /^## / {exit}
+    on && /^- / {exit}
+    on {print}
+  ' "$1"
+}
+ai_flat_perf_doc_bullet() {
+  ai_perf_doc_bullet "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '
+}
+ai_check_fastpath_command() {
+  local path="$1" block_text doc_n block_n bad=0
+  block_text="$(extract_block "$path")"
+  doc_n="$(grep -cF -- 'bench/contracts/client-fastpath-shape.sh' "$path" || true)"
+  block_n="$(printf '%s\n' "$block_text" | grep -cF -- 'bench/contracts/client-fastpath-shape.sh' || true)"
+  if [ "${doc_n:-0}" -ne 1 ]; then
+    printf 'FAIL inventory-fastpath-command: bench/contracts/client-fastpath-shape.sh appears %s times in document, expected 1\n' "${doc_n:-0}" >&2
+    bad=1
+  fi
+  if [ "${block_n:-0}" -ne 1 ]; then
+    printf 'FAIL inventory-fastpath-command: bench/contracts/client-fastpath-shape.sh appears %s times in advisory block, expected 1\n' "${block_n:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+ai_check_fastpath_bullet() {
+  local path="$1" flat bad=0 line label needle bullet_count cmd_count
+  bullet_count="$(grep -c '^- Client fast-path paired harness:' "$path" || true)"
+  if [ "${bullet_count:-0}" -ne 1 ]; then
+    printf 'FAIL fastpath-advisory: new advisory bullet appears %s times, expected 1\n' "${bullet_count:-0}" >&2
+    bad=1
+  fi
+  flat="$(ai_flat_fastpath_bullet "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL fastpath-advisory: new advisory bullet missing\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ "$flat" != *"$needle"* ]]; then
+      printf 'FAIL fastpath-advisory: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<'EOF'
+script-modes@@@`bench/scripts/run-client-fastpath-ab.sh` exposes `canonical`, `timing`, and `profile` modes
+archive-env@@@extracts the nominated base revision with `git archive`, unsets `GIT_*`
+deps@@@validates and materializes the pinned LeanIn/sc_tls dependencies
+trees@@@builds the base and optimized trees sequentially
+subprocess@@@invokes `bench/scripts/run-client-perf.sh` and `bench/scripts/run-client-investigation.sh` as subprocesses in alternating base/optimized order per round
+rows@@@emits fixed-order 34-key `cfab-meta`, ordered `cfab-event`, and `cfab-pair` rows with row-local `unit`/`construction` and `ratio_opt_over_base` fields
+refusals@@@refuses invalid selections and `#211` `lean-client-n4`/`n8` H2 duplex
+raw-cleanup@@@writes raw logs/rows/metadata under `--out` while removing its temporary base tree
+shape-count@@@wrapper shape contract reports ten phase `PASS` lines plus the summary `PASS` line (11 `PASS` lines total)
+shape-controls@@@help/validation/host-gate/repository-base-dependency-provenance refusals, synthetic canonical/timing/profile parser controls, paired-row and metadata checks, cleanup, and same-run affirmative controls
+never-measured@@@while asserting output shape only and never asserting measured values
+docs-pointer@@@in `docs/PERFORMANCE.md` under **Client fast-path implementation and paired measurements (LeanIn v0.26.1)**
+advisory-statement@@@This is an advisory, non-gating benchmark entry consistent with the benchmark surface statement above
+EOF
+  cmd_count="$(printf '%s\n' "$(ai_fastpath_bullet "$path")" | grep -cF 'nix develop "path:$PWD" -c bash bench/contracts/client-fastpath-shape.sh' || true)"
+  if [ "${cmd_count:-0}" -ne 1 ]; then
+    printf 'FAIL fastpath-advisory: shape contract command appears %s times in new bullet, expected 1\n' "${cmd_count:-0}" >&2
+    bad=1
+  fi
+  return "$bad"
+}
+ai_check_perf_doc_bullet() {
+  local path="$1" flat bad=0 line label needle
+  flat="$(ai_flat_perf_doc_bullet "$path")"
+  if [ -z "$flat" ]; then
+    printf 'FAIL doc-shape-new-section: Performance doc shape bullet missing\n' >&2
+    return 1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ "$flat" != *"$needle"* ]]; then
+      printf 'FAIL doc-shape-new-section: missing %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<'EOF'
+section-pointer@@@the client fast-path implementation and paired measurements section before Reproducing with its host/toolchain/revision/raw-path/ command facts
+fastpaths-contracts@@@implemented fast paths and fallbacks, 32-row ClientFacadeContract and CV/CSP/std/shape contract preservation
+tables-limits@@@HTTP/1.1 behavior correction, native and canonical paired tables with row-local unit/construction cells, `#211` limits, out-of-scope asks, and cadence facts
+EOF
+  return "$bad"
+}
+ai_check_facade_rows() {
+  local path="$1" flat bad=0 line label needle name count
+  if grep -qF -- 'Its 24 rows are' "$path"; then
+    printf 'FAIL facade-rows: stale 24-row ClientFacadeContract count remains\n' >&2
+    bad=1
+  fi
+  flat="$(ai_flat_doc "$path")"
+  if [[ "$flat" != *'Its 32 rows are `CF1` multi-worker `Client` partition and owner resolution'* ]]; then
+    printf 'FAIL facade-rows: updated 32-row count and CF1 description missing\n' >&2
+    bad=1
+  fi
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    label="${line%%@@@*}"
+    needle="${line#*@@@}"
+    if [[ "$flat" != *"$needle"* ]]; then
+      printf 'FAIL facade-rows: missing preserved row fact %s\n' "$label" >&2
+      bad=1
+    fi
+  done <<'EOF'
+cf2@@@`CF2` HTTP/2 single connection and stream-limit queue
+cf3@@@`CF3` HTTP/1.1 default queue, typed `busy` and cancelled waiter
+cf4@@@`CF4` HTTP/1.1 lazy growth and reuse
+cf5@@@`CF5` HTTP/1.1 backpressure, body bound and stream laziness
+cf6@@@`CF6` per-standalone negotiation
+cf7@@@`CF7` HTTP/2 flow-control backpressure and consumer-gated `WINDOW_UPDATE`
+cf8@@@`CF8` default-retry GOAWAY replay and no-replay controls
+cf9@@@`CF9` GOAWAY drain deadline
+cf10@@@`CF10` default-retry transport loss and failed-open controls
+cf11@@@`CF11` HTTP/2 close lifecycle
+cf11-client@@@`CF11-client` multi-worker `Client.close` and worker-stop outcomes
+cf12@@@`CF12` `OriginPool` refcount, compatibility key and closing
+cf13@@@`CF13` and `CF13-h2` standalone worker binding and no registry
+cf14@@@`CF14`, `CF14-client` and `CF14-h2` owner-bound stream handles
+cf15-profile@@@`CF15-profile` defaults, redirects and body bound
+cf15-signer@@@`CF15-signer` signing per attempt and hop
+cf15-retry@@@`CF15-retry` retry policy semantics
+cf15-retry-buffered@@@`CF15-retry-buffered` buffered started-body retry/redirect control
+cf16@@@`CF16` owner observation and pinned lifecycle
+cf17@@@`CF17-preserve` a compile-time preservation control
+cf18-desc@@@`CF18-fastpath-h2-buffered` HTTP/2 buffered fast-path control
+cf19-desc@@@`CF19-fastpath-h2-fallback` HTTP/2 fallback body-source and stream controls
+cf20-desc@@@`CF20-fastpath-h2-failures` HTTP/2 buffered completion-latch failure and queue controls
+cf21-desc@@@`CF21-fastpath-h1-pool` HTTP/1.1 idle-slot reuse, non-reusable close, lazy growth, queueing, cancellation and opening-reservation controls
+cf22-desc@@@`CF22-fastpath-h1-stream-fallback` HTTP/1.1 buffered/stream fallback and body-source controls
+cf23-desc@@@`CF23-fastpath-h1-close-ordering` HTTP/1.1 close-during-connect, close-command priority and queued-waiter FIFO controls
+cf24-desc@@@`CF24-fastpath-h2-stream-pull` HTTP/2 streaming, fragmentation, interleaving and fallback controls
+cf25-desc@@@`CF25-fastpath-h2-stream-failures` HTTP/2 buffered-frame failure, loss, reset, GOAWAY and stream-queueing controls
+correction@@@`CF21` and `CF23` pin the corrected HTTP/1.1 opening-reservation capacity accounting and close ordering at the existing public pool boundary, with `CF22` as the preserved control
+unchanged@@@The existing `Pool` and `H2` surfaces and the root `Http` import closure are unchanged
+EOF
+  for name in \
+    CF18-fastpath-h2-buffered \
+    CF19-fastpath-h2-fallback \
+    CF20-fastpath-h2-failures \
+    CF21-fastpath-h1-pool \
+    CF22-fastpath-h1-stream-fallback \
+    CF23-fastpath-h1-close-ordering \
+    CF24-fastpath-h2-stream-pull \
+    CF25-fastpath-h2-stream-failures; do
+    count="$(grep -oF -- "$name" "$path" | wc -l || true)"
+    if [ "${count:-0}" -ne 1 ]; then
+      printf 'FAIL facade-rows: %s appears %s times in AGENTS.md, expected exactly 1\n' "$name" "${count:-0}" >&2
+      bad=1
+    fi
+  done
+  return "$bad"
+}
+ai_check_fastpath_guards() {
+  local path="$1" text bad=0
+  text="$(ai_fastpath_bullet "$path")"
+  if [ -z "$text" ]; then
+    printf 'FAIL guards-fastpath: client fast-path advisory bullet missing\n' >&2
+    return 1
+  fi
+  if printf '%s\n' "$text" | grep -qiE '\b(planner|coder|reviewer|conductor|ledger|journal)\b'; then
+    printf 'FAIL guards-fastpath: process vocabulary in client fast-path advisory bullet\n' >&2
+    bad=1
+  fi
+  if printf '%s\n' "$text" | grep -qF -e '/home/maren' -e 'dag-v023' -e 'scratch/'; then
+    printf 'FAIL guards-fastpath: local or scratch path in client fast-path advisory bullet\n' >&2
+    bad=1
+  fi
+  if printf '%s\n' "$text" | grep -qF -e '\u2014' -e '\u2192'; then
+    printf 'FAIL guards-fastpath: escape artifact in client fast-path advisory bullet\n' >&2
+    bad=1
+  fi
+  return "$bad"
+}
+
+ai_real_ok=1
+group_fail=0
+ai_check_fastpath_command "$doc" || { fail=1; group_fail=1; ai_real_ok=0; }
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS inventory-fastpath-command: client-fastpath-shape.sh appears exactly once in AGENTS.md and the advisory block\n'
+fi
+group_fail=0
+ai_check_fastpath_bullet "$doc" || { fail=1; group_fail=1; ai_real_ok=0; }
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS fastpath-advisory: client fast-path paired harness bullet appears once with wrapper, shape, refusal, cleanup, 11-PASS, docs-pointer and never-measured facts\n'
+fi
+group_fail=0
+ai_check_perf_doc_bullet "$doc" || { fail=1; group_fail=1; ai_real_ok=0; }
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS doc-shape-new-section: Performance doc shape bullet records the new section pointer, fast-path/fallback contracts, tables, limits, scope and cadence facts\n'
+fi
+group_fail=0
+ai_check_facade_rows "$doc" || { fail=1; group_fail=1; ai_real_ok=0; }
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS facade-rows: ClientFacadeContract 32-row count, preserved CF1-CF17 facts, CF18-CF25 names/descriptions and CF21/CF23 correction are recorded once\n'
+fi
+group_fail=0
+ai_check_fastpath_guards "$doc" || { fail=1; group_fail=1; ai_real_ok=0; }
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS guards-fastpath: client fast-path advisory bullet clean of process vocabulary, local paths and escape artifacts\n'
+fi
+
+ai_control_tmp="$(mktemp -d)"
+ai_control_clean="$ai_control_tmp/clean.md"
+cp -- "$doc" "$ai_control_clean"
+ai_control_fail=0
+ai_control_check() {
+  local name="$1" detector="$2" dirty="$3" clean="$4" expect="$5" ok=1
+  if [ "$expect" = "dirty-fail" ]; then
+    if "$detector" "$dirty" >/dev/null 2>&1; then ok=0; fi
+  else
+    if ! "$detector" "$clean" >/dev/null 2>&1; then ok=0; fi
+  fi
+  if [ "$ok" -eq 0 ]; then
+    printf 'FAIL self-control-fastpath: %s detector result unexpected\n' "$name" >&2
+    ai_control_fail=1
+    return 0
+  fi
+  printf 'PASS self-control-fastpath: %s\n' "$name"
+}
+if [ "$ai_real_ok" -eq 1 ]; then
+  ai_control_check clean-facade-rows ai_check_facade_rows "$ai_control_clean" "$ai_control_clean" clean-pass
+  ai_control_check clean-fastpath-bullet ai_check_fastpath_bullet "$ai_control_clean" "$ai_control_clean" clean-pass
+  ai_control_check clean-perf-doc-bullet ai_check_perf_doc_bullet "$ai_control_clean" "$ai_control_clean" clean-pass
+  ai_control_check clean-fastpath-guards ai_check_fastpath_guards "$ai_control_clean" "$ai_control_clean" clean-pass
+fi
+sed 's/Its 32 rows are/Its 24 rows are/' "$doc" >"$ai_control_tmp/dirty-stale-24.md"
+ai_control_check stale-24-rows ai_check_facade_rows "$ai_control_tmp/dirty-stale-24.md" "$ai_control_clean" dirty-fail
+cp -- "$doc" "$ai_control_tmp/dirty-duplicate-cf18.md"
+printf '\nCF18-fastpath-h2-buffered duplicate row\n' >>"$ai_control_tmp/dirty-duplicate-cf18.md"
+ai_control_check duplicate-cf18-row ai_check_facade_rows "$ai_control_tmp/dirty-duplicate-cf18.md" "$ai_control_clean" dirty-fail
+sed '/CF20-fastpath-h2-failures/d' "$doc" >"$ai_control_tmp/dirty-missing-cf20.md"
+ai_control_check missing-cf20-row ai_check_facade_rows "$ai_control_tmp/dirty-missing-cf20.md" "$ai_control_clean" dirty-fail
+sed 's#\*\*Client fast-path implementation and paired measurements (LeanIn v0.26.1)\*\*#**Wrong client fast-path section heading**#' "$doc" >"$ai_control_tmp/dirty-wrong-pointer.md"
+ai_control_check wrong-docs-pointer ai_check_fastpath_bullet "$ai_control_tmp/dirty-wrong-pointer.md" "$ai_control_clean" dirty-fail
+awk '/^- Client fast-path paired harness:/ {print; print "synthetic planner note in advisory bullet"; next} {print}' "$doc" >"$ai_control_tmp/dirty-fastpath-vocab.md"
+ai_control_check fastpath-guard-vocab ai_check_fastpath_guards "$ai_control_tmp/dirty-fastpath-vocab.md" "$ai_control_clean" dirty-fail
+awk '/^- Client fast-path paired harness:/ {print; print "synthetic path /home/maren/example"; next} {print}' "$doc" >"$ai_control_tmp/dirty-fastpath-path.md"
+ai_control_check fastpath-guard-path ai_check_fastpath_guards "$ai_control_tmp/dirty-fastpath-path.md" "$ai_control_clean" dirty-fail
+awk '/^- Client fast-path paired harness:/ {print; print "synthetic escape \\u2014 marker"; next} {print}' "$doc" >"$ai_control_tmp/dirty-fastpath-escape.md"
+ai_control_check fastpath-guard-escape ai_check_fastpath_guards "$ai_control_tmp/dirty-fastpath-escape.md" "$ai_control_clean" dirty-fail
+rm -rf -- "$ai_control_tmp"
+if [ "$ai_control_fail" -ne 0 ]; then
+  printf 'FAIL self-control-fastpath: client fast-path advisory/facade detector controls failed\n' >&2
+  fail=1
 fi
 
 exit "$fail"
