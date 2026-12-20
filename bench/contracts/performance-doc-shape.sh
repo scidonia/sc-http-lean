@@ -5501,8 +5501,10 @@ pairing-construction@@@each wrapper invocation extracts the base revision with `
 pairing-canonical@@@Canonical mode ran one paired round with base then optimized (`--rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8`, interpreted `lake env lean --run`)
 pairing-timing@@@Timing mode ran three paired rounds alternating base -> optimized in round 1, optimized -> base in round 2, and base -> optimized in round 3 (`--rounds 3 --warmup-seconds 1 --measure-seconds 2`, native compiled drivers)
 pairing-load@@@Canonical `cfab-meta` records load `8.92 -> 14.16`; the raw canonical `cperf` rows span load `5.20` to `14.54` on base and `6.47` to `41.32` on optimized
-pairing-timing-load@@@The timing `cfab-meta` load values are shown per row in the table below (overall range `4.24` to `12.16`)
-pairing-profile@@@The wrapper's `profile` mode was not run for this campaign; the shape contract covers all three modes.
+pairing-timing-load@@@The timing `cfab-meta` load values are shown per row in the table below and in `paired/timing-*.out` (overall range `4.24` to `12.16`).
+pairing-profile@@@Native `profile` mode was optional and was not run for this campaign: no paired `profile` rows or profile claims are made here; the **Client facade per-request performance investigation (LeanIn v0.26.1)** section remains the profile reference, and the wrapper's `profile` mode is covered only by its shape contract.
+ratio-multiplier-native@@@Every ratio column is a dimensionless multiplier (`ratio unit = multiplier (x)`; `1.000 = parity`): construction is optimized/base, computed as median optimized / median base.
+ratio-multiplier-canonical@@@Every ratio column is a dimensionless multiplier (`ratio unit = multiplier (x)`; optimized/base; `ratio_opt_over_base`; `1.000 = parity`).
 cmd-canonical-wrapper@@@run-client-fastpath-ab.sh canonical
 cmd-perf-flags@@@--rounds 1 --warmup-seconds 0.2 --measure-seconds 0.8
 cmd-perf-arms@@@--arms lean-standalone,lean-client-n1,lean-client-n4,lean-originpool,std-standalone
@@ -5657,12 +5659,12 @@ s5_check_table() {
 }
 s5_check_tables() {
   local path="$1" bad=0
-  local native_header='| Row (arm, protocol, workload, concurrency, maxConnections, m) | req/s base median (min-max) | req/s optimized median (min-max) | req/s ratio (optimized/base) | p50 us base median (min-max) | p50 us optimized median (min-max) | p50 us ratio (optimized/base) | p99 us base median (min-max) | p99 us optimized median (min-max) | HTTP/2 stage p50 ns base -> optimized (ratio) | load before -> after (paired run) | Unit and construction |'
+  local native_header='| Row (arm, protocol, workload, concurrency, maxConnections, m) | req/s base median (min-max) | req/s optimized median (min-max) | req/s ratio (optimized/base; ratio unit = multiplier (x)) | p50 us base median (min-max) | p50 us optimized median (min-max) | p50 us ratio (optimized/base; ratio unit = multiplier (x)) | p99 us base median (min-max) | p99 us optimized median (min-max) | p99 us ratio (optimized/base; ratio unit = multiplier (x)) | HTTP/2 stage p50 ns base -> optimized (ratio; ratio unit = multiplier (x)) | load before -> after (paired run) | Unit and construction |'
   local final_header='| Row (arm, protocol, workload, handshake, concurrency, maxConnections, m) | req/s median (min-max) | p50 us median (min-max) | p99 us median (min-max) | HTTP/2 stage p50 us (median) | load before -> after | Unit and construction |'
-  local canonical_header='| Arm | protocol | workload | maxConnections | m | concurrency | handshake | req/s base | req/s optimized | req/s ratio (optimized/base) | p50 us base | p50 us optimized | p50 us ratio (optimized/base) | p99 us base | p99 us optimized | Unit and construction |'
-  s5_check_table "$path" native-paired "$native_header" 7 12 'paired 3-round median (min-max) over alternating rounds 1-3|ratio = optimized/base (median optimized / median base)|p50/p99 = ns/1000|stage = h2 stage p50 ns with optimized/base ratio|load = paired `cfab-meta` load_before -> load_after' || bad=1
+  local canonical_header='| Arm | protocol | workload | maxConnections | m | concurrency | handshake | req/s base | req/s optimized | req/s ratio (optimized/base; ratio unit = multiplier (x)) | p50 us base | p50 us optimized | p50 us ratio (optimized/base; ratio unit = multiplier (x)) | p99 us base | p99 us optimized | p99 us ratio (optimized/base; ratio unit = multiplier (x)) | Unit and construction |'
+  s5_check_table "$path" native-paired "$native_header" 7 13 'paired 3-round median (min-max) over alternating rounds 1-3|ratio = optimized/base (median optimized / median base)|ratio unit = multiplier (x) (1.000 = parity)|stage = h2 stage p50 ns with optimized/base median ratio and ratio unit = multiplier (x)|load = paired `cfab-meta` load_before -> load_after' || bad=1
   s5_check_table "$path" final-only "$final_header" 3 7 'unpaired final-only 3-round median (min-max) from `final/timing-*.out`|baseline native row not captured|no paired comparison' || bad=1
-  s5_check_table "$path" canonical "$canonical_header" 81 16 'single interpreted round (`cperf-client`), alternating base/optimized pair|ratio = optimized/base (`ratio_opt_over_base`)|p50/p99 us = ns/1000' || bad=1
+  s5_check_table "$path" canonical "$canonical_header" 81 17 'single interpreted round (`cperf-client`), alternating base/optimized pair|ratio = optimized/base (`ratio_opt_over_base`, 1.000 = parity)|ratio unit = multiplier (x)|p50/p99 us = ns/1000' || bad=1
   return "$bad"
 }
 s5_check_repro() {
@@ -5716,6 +5718,190 @@ s5_check_repro() {
   fi
   return "$bad"
 }
+s5_check_traceability() {
+  local path="$1"
+  awk '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    function fail(msg) { print "FAIL traceability-s5: " msg > "/dev/stderr"; bad=1 }
+    function strip_ticks(s) { gsub(/`/, "", s); return s }
+    function count_prefix(s, p,   pos,n,tmp) { n=0; tmp=s; while ((pos=index(tmp,p))>0) { n++; tmp=substr(tmp,pos+length(p)); } return n }
+    function extract_refs(s, arr,   pref,pos,rest,tok,i,c,n) {
+      pref="docs/PERFORMANCE.md:"; n=0; rest=s;
+      while ((pos=index(rest,pref))>0) {
+        rest=substr(rest,pos+length(pref)); tok="";
+        for (i=1;i<=length(rest);i++) { c=substr(rest,i,1); if (c ~ /[0-9]/) tok=tok c; else break }
+        n++; arr[n]=(tok=="" ? -1 : tok+0); rest=substr(rest,i);
+      }
+      return n;
+    }
+    function native_row_ok(ln, arm, proto, wl,   expected_mc, expected_m) {
+      if (!(ln in n_arm)) { fail("native summary reference line " ln " is not a native paired table row"); return 0 }
+      if (n_arm[ln] != arm) { fail("native reference line " ln " row arm " n_arm[ln] " does not match summary " arm); return 0 }
+      if (n_proto[ln] != proto) { fail("native reference line " ln " row protocol " n_proto[ln] " does not match summary " proto); return 0 }
+      if (n_wl[ln] != wl) { fail("native reference line " ln " row workload " n_wl[ln] " does not match summary " wl); return 0 }
+      if (n_conc[ln] != "c1") { fail("native reference line " ln " row concurrency " n_conc[ln] " expected c1"); return 0 }
+      expected_mc = (strip_ticks(arm)=="std-standalone" ? "mc1" : "mcdefault");
+      if (n_mc[ln] != expected_mc) { fail("native reference line " ln " row maxConnections " n_mc[ln] " expected " expected_mc); return 0 }
+      expected_m = (proto=="h2" ? "m8" : "m1");
+      if (n_m[ln] != expected_m) { fail("native reference line " ln " row m " n_m[ln] " expected " expected_m); return 0 }
+      return 1;
+    }
+    function canon_row_ok(ln, arm, proto, wl, has_default, conc_req, hs_req,   expected_m, expected_hs, count, i) {
+      if (!(ln in c_arm)) { fail("canonical summary reference line " ln " is not a canonical paired table row"); return 0 }
+      if (c_arm[ln] != arm) { fail("canonical reference line " ln " row arm " c_arm[ln] " does not match summary " arm); return 0 }
+      if (c_proto[ln] != proto) { fail("canonical reference line " ln " row protocol " c_proto[ln] " does not match summary " proto); return 0 }
+      if (c_wl[ln] != wl) { fail("canonical reference line " ln " row workload " c_wl[ln] " does not match summary " wl); return 0 }
+      expected_m = (proto=="h2" ? "8" : "1");
+      if (c_m[ln] != expected_m) { fail("canonical reference line " ln " row m " c_m[ln] " expected " expected_m); return 0 }
+      expected_hs = (hs_req != "" ? hs_req : "none");
+      if (c_hs[ln] != expected_hs) { fail("canonical reference line " ln " row handshake " c_hs[ln] " expected " expected_hs); return 0 }
+      if (has_default && c_mc[ln] != "default") { fail("canonical reference line " ln " row maxConnections " c_mc[ln] " expected default"); return 0 }
+      if (conc_req != "" && c_conc[ln] != conc_req) { fail("canonical reference line " ln " row concurrency " c_conc[ln] " expected " conc_req); return 0 }
+      count=0;
+      for (i=canon_first; i<=canon_last; i++) {
+        if ((i in c_arm) && c_arm[i]==arm && c_proto[i]==proto && c_wl[i]==wl && c_m[i]==expected_m && c_hs[i]==expected_hs && (!has_default || c_mc[i]=="default") && (conc_req=="" || c_conc[i]==conc_req)) count++;
+      }
+      if (count != 1) { fail("canonical reference line " ln " resolves in " count " matching rows"); return 0 }
+      return 1;
+    }
+    function check_native_bullet(b,   tmp, toks, nt, arm, proto, wl, refs, nrefs, k, ln, raw_n, raw, pos, rest, outc, expected_raw) {
+      bullets_native++;
+      tmp=substr(b,3);
+      nt=split(tmp,toks," ");
+      if (nt < 3) { fail("native summary bullet lacks arm/protocol/workload"); return }
+      arm=toks[1]; proto=toks[2]; wl=toks[3];
+      nrefs=extract_refs(b, refs);
+      refs_count += nrefs;
+      if (nrefs == 0) { fail("native summary bullet missing docs/PERFORMANCE.md line reference"); return }
+      for (k=1; k<=nrefs; k++) {
+        ln=refs[k];
+        if (ln < native_first || ln > native_last) { fail("native summary reference line " ln " outside native table range " native_first "-" native_last); continue }
+        if (native_row_ok(ln, arm, proto, wl)) seen_native[ln]++;
+      }
+      raw_n=0; raw=""; rest=b;
+      while ((pos=index(rest,"bench/results/client-fastpath-ab/paired/timing-"))>0) {
+        rest=substr(rest,pos); outc=index(rest,".out");
+        if (outc==0) break;
+        raw=substr(rest,1,outc+3); raw_n++; rest=substr(rest,outc+4);
+      }
+      expected_raw="bench/results/client-fastpath-ab/paired/timing-" strip_ticks(arm) "-" proto "-" wl ".out";
+      if (raw_n != 1) { fail("native summary bullet expected exactly one raw timing filename, got " raw_n); return }
+      if (raw != expected_raw) { fail("native summary raw filename " raw " does not match expected " expected_raw); return }
+    }
+    function check_canon_bullet(b,   tmp, toks, nt, idx, arm, proto, wl, i, tok, has_default, conc_req, hs_req, refs, nrefs, k, ln) {
+      bullets_canon++;
+      tmp=substr(b,3);
+      nt=split(tmp,toks," ");
+      idx=1;
+      if (toks[1]=="Negative") idx=2;
+      if (nt < idx+2) { fail("canonical summary bullet lacks arm/protocol/workload"); return }
+      arm=toks[idx]; proto=toks[idx+1]; wl=toks[idx+2]; idx=idx+3;
+      has_default=0; conc_req=""; hs_req="";
+      for (i=idx; i<=nt; i++) {
+        tok=toks[i];
+        if (substr(tok,1,1) == "(") break;
+        if (tok=="default") has_default=1;
+        else if (tok ~ /^c[0-9]+$/) conc_req=substr(tok,2);
+        else if (tok=="cold" || tok=="reuse") hs_req=tok;
+      }
+      nrefs=extract_refs(b, refs);
+      refs_count += nrefs;
+      if (nrefs == 0) { fail("canonical summary bullet missing docs/PERFORMANCE.md line reference"); return }
+      for (k=1; k<=nrefs; k++) {
+        ln=refs[k];
+        if (ln < canon_first || ln > canon_last) { fail("canonical summary reference line " ln " outside canonical table range " canon_first "-" canon_last); continue }
+        if (canon_row_ok(ln, arm, proto, wl, has_default, conc_req, hs_req)) seen_canon[ln]++;
+      }
+      if (index(b,"bench/results/client-fastpath-ab/paired/canonical.out") == 0) fail("canonical summary bullet missing raw canonical.out filename");
+    }
+    { lines[NR]=$0; total=NR }
+    END {
+      bad=0; refs_count=0; bullets_native=0; bullets_canon=0;
+      native_start=native_end=canon_start=canon_end=0;
+      for (i=1; i<=total; i++) {
+        if (lines[i]=="### Native paired timing rows") native_start=i;
+        if (lines[i]=="### Final-only native timing rows and limitations") native_end=i;
+        if (lines[i]=="### Canonical paired interpreted rows") canon_start=i;
+        if (lines[i]=="### Out-of-scope surfaces and upstream asks") canon_end=i;
+      }
+      if (!native_start || !native_end || !canon_start || !canon_end) { fail("table section headings missing"); exit 1 }
+      native_first=0; native_last=0; native_count=0; header_line=0;
+      for (i=native_start; i<native_end; i++) if (lines[i] ~ /^\| Row \(arm, protocol, workload, concurrency, maxConnections, m\) \|/) { header_line=i; break }
+      if (header_line > 0) {
+        j=header_line+2;
+        while (j < native_end && lines[j] ~ /^\|/) {
+          native_count++; native_line[native_count]=j;
+          split(lines[j], parts, "|"); cell=trim(parts[2]); split(cell, toks, /[ \t]+/);
+          n_arm[j]=toks[1]; n_proto[j]=toks[2]; n_wl[j]=toks[3]; n_conc[j]=toks[4]; n_mc[j]=toks[5]; n_m[j]=toks[6];
+          j++;
+        }
+      }
+      if (native_count != 7) fail("native table has " native_count " data rows, expected 7");
+      if (native_count>0) { native_first=native_line[1]; native_last=native_line[native_count]; }
+      canon_first=0; canon_last=0; canon_count=0; header_line=0;
+      for (i=canon_start; i<canon_end; i++) if (lines[i] ~ /^\| Arm \| protocol \| workload \| maxConnections \| m \| concurrency \| handshake \|/) { header_line=i; break }
+      if (header_line > 0) {
+        j=header_line+2;
+        while (j < canon_end && lines[j] ~ /^\|/) {
+          canon_count++; canon_line[canon_count]=j;
+          split(lines[j], parts, "|");
+          c_arm[j]=trim(parts[2]); c_proto[j]=trim(parts[3]); c_wl[j]=trim(parts[4]);
+          c_mc[j]=trim(parts[5]); c_m[j]=trim(parts[6]); c_conc[j]=trim(parts[7]); c_hs[j]=trim(parts[8]);
+          j++;
+        }
+      }
+      if (canon_count != 81) fail("canonical table has " canon_count " data rows, expected 81");
+      if (canon_count>0) { canon_first=canon_line[1]; canon_last=canon_line[canon_count]; }
+      native_summary=""; cur="";
+      for (i=native_last+1; i<native_end; i++) {
+        s=lines[i]; native_summary = native_summary " " trim(s);
+        if (s ~ /^- /) { if (cur != "") check_native_bullet(cur); cur=s; }
+        else if (cur != "") {
+          if (s ~ /^[ \t]*$/) { check_native_bullet(cur); cur=""; }
+          else cur = cur " " trim(s);
+        }
+      }
+      if (cur != "") check_native_bullet(cur);
+      if (index(native_summary,"ratio unit = multiplier (x)") == 0 || index(native_summary,"1.000 = parity") == 0 || index(native_summary,"optimized/base") == 0) fail("native summary missing multiplier wording (ratio unit = multiplier (x), optimized/base, 1.000 = parity)");
+      if (bullets_native != 7) fail("native summary has " bullets_native " bullets, expected 7");
+      if (native_count>0) for (i=1; i<=native_count; i++) { ln=native_line[i]; if (seen_native[ln] != 1) fail("native table row line " ln " cited " seen_native[ln]+0 " times in summary, expected once"); }
+      canon_summary=""; canon_pre=""; in_pre=1;
+      for (i=canon_last+1; i<canon_end; i++) {
+        s=lines[i]; canon_summary = canon_summary " " trim(s);
+        if (in_pre) { if (s ~ /^- /) in_pre=0; else canon_pre = canon_pre " " trim(s); }
+      }
+      if (index(canon_summary,"ratio unit = multiplier (x)") == 0 || index(canon_summary,"1.000 = parity") == 0 || index(canon_summary,"optimized/base") == 0) fail("canonical summary missing multiplier wording (ratio unit = multiplier (x), optimized/base, 1.000 = parity)");
+      if (index(canon_pre,"73 improved and 8 regressed") == 0) fail("canonical aggregate summary missing 73 improved and 8 regressed fact");
+      if (index(canon_pre,"bench/results/client-fastpath-ab/paired/canonical.out") == 0) fail("canonical aggregate summary missing raw canonical.out filename");
+      pref="docs/PERFORMANCE.md:"; pos=index(canon_pre,pref);
+      if (pos == 0) fail("canonical aggregate summary missing docs/PERFORMANCE.md range reference");
+      else {
+        rest=substr(canon_pre,pos+length(pref)); startnum=""; endnum="";
+        for (i=1;i<=length(rest);i++){ c=substr(rest,i,1); if (c ~ /[0-9]/) startnum=startnum c; else break }
+        if (substr(rest,i,1) != "-") fail("canonical aggregate summary line reference is not a range");
+        rest=substr(rest,i+1);
+        for (i=1;i<=length(rest);i++){ c=substr(rest,i,1); if (c ~ /[0-9]/) endnum=endnum c; else break }
+        refs_count++;
+        if (startnum+0 != canon_first || endnum+0 != canon_last) fail("canonical aggregate range " startnum "-" endnum " does not match canonical table range " canon_first "-" canon_last);
+      }
+      cur="";
+      for (i=canon_last+1; i<canon_end; i++) {
+        s=lines[i];
+        if (s ~ /^- /) { if (cur != "") check_canon_bullet(cur); cur=s; }
+        else if (cur != "") {
+          if (s ~ /^[ \t]*$/) { check_canon_bullet(cur); cur=""; }
+          else cur = cur " " trim(s);
+        }
+      }
+      if (cur != "") check_canon_bullet(cur);
+      if (bullets_canon != 15) fail("canonical summary has " bullets_canon " bullets, expected 15");
+      total_occ = count_prefix(native_summary,"docs/PERFORMANCE.md:") + count_prefix(canon_summary,"docs/PERFORMANCE.md:");
+      if (total_occ != refs_count) fail("summary docs/PERFORMANCE.md references count " total_occ " differs from resolved refs " refs_count);
+      if (refs_count != 23) fail("summary docs/PERFORMANCE.md reference count " refs_count ", expected 23");
+      exit bad;
+    }
+  ' "$path"
+}
 s5_check_guards() {
   local path="$1" bad=0 section bullet text
   section="$(s5_section "$path")"
@@ -5746,6 +5932,7 @@ s5_check_all() {
   s5_check_facts "$path" || bad=1
   s5_check_tables "$path" || bad=1
   s5_check_repro "$path" || bad=1
+  s5_check_traceability "$path" || bad=1
   s5_check_guards "$path" || bad=1
   return "$bad"
 }
@@ -5770,6 +5957,11 @@ group_fail=0
 s5_check_repro "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
 if [ "$group_fail" -eq 0 ]; then
   printf 'PASS reproducing-s5: paired wrapper timing/canonical/profile and shape commands appear once with pointer and construction facts\n'
+fi
+group_fail=0
+s5_check_traceability "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
+if [ "$group_fail" -eq 0 ]; then
+  printf 'PASS traceability-s5: 23 summary docs/PERFORMANCE.md line references resolve to exact native/canonical table rows or aggregate range with matching raw filenames and multiplier wording\n'
 fi
 group_fail=0
 s5_check_guards "$doc" || { fail=1; group_fail=1; s5_real_ok=0; }
@@ -5801,6 +5993,7 @@ if [ "$s5_real_ok" -eq 1 ]; then
   s5_control_check clean-facts s5_check_facts "$s5_control_clean" "$s5_control_clean" clean-pass
   s5_control_check clean-tables s5_check_tables "$s5_control_clean" "$s5_control_clean" clean-pass
   s5_control_check clean-repro s5_check_repro "$s5_control_clean" "$s5_control_clean" clean-pass
+  s5_control_check clean-traceability s5_check_traceability "$s5_control_clean" "$s5_control_clean" clean-pass
   s5_control_check clean-guards s5_check_guards "$s5_control_clean" "$s5_control_clean" clean-pass
 fi
 # Missing heading.
@@ -5862,6 +6055,32 @@ awk -v h="$s5_heading" '$0 == h {print; print "synthetic path /home/maren/exampl
 s5_control_check new-section-path s5_check_guards "$s5_control_tmp/dirty-s5-path.md" "$s5_control_clean" dirty-fail
 awk -v h="$s5_heading" '$0 == h {print; print "synthetic escape \\u2014 marker"; next} {print}' "$doc" >"$s5_control_tmp/dirty-s5-escape.md"
 s5_control_check new-section-escape s5_check_guards "$s5_control_tmp/dirty-s5-escape.md" "$s5_control_clean" dirty-fail
+# Round-2 multiplier header/cell controls.
+sed 's#req/s ratio (optimized/base; ratio unit = multiplier (x))#req/s ratio (optimized/base; ratio unit = multiplier (y))#' "$doc" >"$s5_control_tmp/dirty-ratio-header.md"
+s5_control_check changed-ratio-multiplier-header s5_check_tables "$s5_control_tmp/dirty-ratio-header.md" "$s5_control_clean" dirty-fail
+awk 'index($0,"lean-standalone` h1 bodyless c1 mcdefault m1") > 0 && !done {gsub(/ratio unit = multiplier \(x\)/, "ratio unit = multiplier (y)"); done=1} {print}' "$doc" >"$s5_control_tmp/dirty-native-ratio-cell.md"
+s5_control_check changed-native-ratio-multiplier-cell s5_check_tables "$s5_control_tmp/dirty-native-ratio-cell.md" "$s5_control_clean" dirty-fail
+awk '/^\| `lean-client-n1` \| h1 \| bodyless \| default \| 1 \| 8 \| none \|/ && !done {gsub(/ratio unit = multiplier \(x\)/, "ratio unit = multiplier (y)"); done=1} {print}' "$doc" >"$s5_control_tmp/dirty-canonical-ratio-cell.md"
+s5_control_check changed-canonical-ratio-multiplier-cell s5_check_tables "$s5_control_tmp/dirty-canonical-ratio-cell.md" "$s5_control_clean" dirty-fail
+# Round-2 traceability negative controls.
+sed 's#docs/PERFORMANCE.md:6261#removed-reference#' "$doc" >"$s5_control_tmp/dirty-deleted-ref.md"
+s5_control_check deleted-summary-line-ref s5_check_traceability "$s5_control_tmp/dirty-deleted-ref.md" "$s5_control_clean" dirty-fail
+sed 's#docs/PERFORMANCE.md:6261#docs/PERFORMANCE.md:9999#' "$doc" >"$s5_control_tmp/dirty-wrong-line-ref.md"
+s5_control_check wrong-summary-line-ref s5_check_traceability "$s5_control_tmp/dirty-wrong-line-ref.md" "$s5_control_clean" dirty-fail
+sed 's#docs/PERFORMANCE.md:6261#docs/PERFORMANCE.md:6262#' "$doc" >"$s5_control_tmp/dirty-wrong-row-target.md"
+s5_control_check wrong-summary-row-target s5_check_traceability "$s5_control_tmp/dirty-wrong-row-target.md" "$s5_control_clean" dirty-fail
+sed 's#timing-lean-standalone-h1-bodyless.out#removed.out#' "$doc" >"$s5_control_tmp/dirty-missing-raw-filename.md"
+s5_control_check missing-summary-raw-filename s5_check_traceability "$s5_control_tmp/dirty-missing-raw-filename.md" "$s5_control_clean" dirty-fail
+sed 's#bench/results/client-fastpath-ab/paired/canonical.out#bench/results/client-fastpath-ab/paired/removed.out#g' "$doc" >"$s5_control_tmp/dirty-missing-canonical-raw.md"
+s5_control_check missing-canonical-raw-filenames s5_check_traceability "$s5_control_tmp/dirty-missing-canonical-raw.md" "$s5_control_clean" dirty-fail
+awk '
+  /^Every native summary citation below/ {in_summary=1}
+  in_summary && !done && index($0,"ratio unit = multiplier (x)") > 0 {
+    sub(/ratio unit = multiplier \(x\)/, "ratio unit = multiplier (y)"); done=1
+  }
+  {print}
+' "$doc" >"$s5_control_tmp/dirty-summary-multiplier.md"
+s5_control_check missing-summary-multiplier-wording s5_check_traceability "$s5_control_tmp/dirty-summary-multiplier.md" "$s5_control_clean" dirty-fail
 rm -rf -- "$s5_control_tmp"
 if [ "$s5_control_fail" -ne 0 ]; then
   printf 'FAIL self-control-s5: client fast-path section detector controls failed\n' >&2
