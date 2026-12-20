@@ -2490,6 +2490,103 @@ def checkBoundedAccumulator : IO Bool := do
             (first ++ second) full.body) && ok
           pure ok
 
+/-- A readable rendering of one body-read observation, since `BodyRead` derives only `BEq`. -/
+def describeBodyRead : BodyRead → String
+  | .piece bytes => s!".piece {describeBytes bytes}"
+  | .end => ".end"
+  | .error detail => s!".error {reprStr detail}"
+
+/-- H13: a consumer builds a body source with `BodySource.ofBytes` and reads its public
+capability and cursor, while an ordinary record literal reports no eager attestation and keeps
+its supplied length and reader behavior. -/
+def checkEagerBodySource : IO Bool := do
+  let bytes := ByteArray.mk #[0x61, 0x62, 0x63]
+  let source := BodySource.ofBytes bytes
+  let mut ok := true
+  ok := (← checkEq
+    "H13: BodySource.ofBytes reports its byte count as its length"
+    (some bytes.size) source.length) && ok
+  match BodySource.eagerBytes? source with
+  | none => do
+    reportFailure "H13: BodySource.ofBytes attests its exact fixed bytes as eager"
+      "eagerBytes? returned none"
+    ok := false
+  | some attested =>
+    ok := (← checkEqBytes
+      "H13: BodySource.ofBytes attests its exact fixed bytes as eager"
+      bytes attested) && ok
+  let reader ← source.openReader
+  match ← reader.next with
+  | .piece delivered => do
+    ok := (← checkEqBytes
+      "H13: a fresh cursor over a non-empty ofBytes source yields the bytes as one piece"
+      bytes delivered) && ok
+    match ← reader.next with
+    | .end =>
+      IO.println "H13: the cursor reports end after the single piece"
+    | other => do
+      reportFailure "H13: the cursor reports end after the single piece"
+        s!"got {describeBodyRead other}"
+      ok := false
+  | other => do
+    reportFailure "H13: a fresh cursor over a non-empty ofBytes source yields the bytes as one piece"
+      s!"got {describeBodyRead other}"
+    ok := false
+  let secondReader ← source.openReader
+  match ← secondReader.next, ← secondReader.next with
+  | .piece delivered, .end => do
+    ok := (← checkEqBytes
+      "H13: a second fresh cursor over a non-empty ofBytes source repeats the single piece"
+      bytes delivered) && ok
+  | first, rest => do
+    reportFailure "H13: a second fresh cursor over a non-empty ofBytes source repeats the single piece"
+      s!"got {describeBodyRead first} then {describeBodyRead rest}"
+    ok := false
+  let empty := ByteArray.empty
+  let emptySource := BodySource.ofBytes empty
+  ok := (← checkEq
+    "H13: BodySource.ofBytes of empty bytes reports length zero"
+    (some empty.size) emptySource.length) && ok
+  match BodySource.eagerBytes? emptySource with
+  | none => do
+    reportFailure "H13: BodySource.ofBytes of empty bytes attests the empty bytes as eager"
+      "eagerBytes? returned none"
+    ok := false
+  | some attested =>
+    ok := (← checkEqBytes
+      "H13: BodySource.ofBytes of empty bytes attests the empty bytes as eager"
+      empty attested) && ok
+  for attempt in [1, 2] do
+    let emptyReader ← emptySource.openReader
+    match ← emptyReader.next with
+    | .end =>
+      IO.println s!"H13: fresh empty cursor {attempt} reports end immediately"
+    | other => do
+      reportFailure s!"H13: fresh empty cursor {attempt} reports end immediately"
+        s!"got {describeBodyRead other}"
+      ok := false
+  let literal : BodySource :=
+    { length := some 3, openReader := pure { next := pure .end } }
+  ok := (← checkEq
+    "H13: an ordinary BodySource literal keeps its supplied length"
+    (some 3) literal.length) && ok
+  match BodySource.eagerBytes? literal with
+  | none =>
+    IO.println "PASS H13: an ordinary BodySource literal reports no eager bytes"
+  | some attested => do
+    reportFailure "H13: an ordinary BodySource literal reports no eager bytes"
+      s!"got {describeBytes attested}"
+    ok := false
+  let literalReader ← literal.openReader
+  match ← literalReader.next with
+  | .end =>
+    IO.println "PASS H13: an ordinary BodySource literal keeps its supplied reader behavior"
+  | other => do
+    reportFailure "H13: an ordinary BodySource literal keeps its supplied reader behavior"
+      s!"got {describeBodyRead other}"
+    ok := false
+  pure ok
+
 def main : IO Unit := do
   let mut allOk := true
   allOk := (← checkValueTypes) && allOk
@@ -2541,6 +2638,7 @@ def main : IO Unit := do
   allOk := (← checkAcceptEncodingPolicy) && allOk
   allOk := (← checkAcceptEncodingRequest) && allOk
   allOk := (← checkBoundedAccumulator) && allOk
+  allOk := (← checkEagerBodySource) && allOk
   if allOk then
     IO.println "wire check: all assertions passed"
   else

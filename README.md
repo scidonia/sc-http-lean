@@ -55,7 +55,7 @@ operations the caller supplies or overrides.
 
 | Module | Contents |
 | --- | --- |
-| `Http.Value` | `Method`, `Status`, `Version`, `Header`, `Url`, `Query`, `Request`, `Response`, `StreamResponse`, `StreamPiece`, `BodySource` and `BodyReader`. Paths and received queries keep their wire spelling; header construction goes through checked entry points. |
+| `Http.Value` | `Method`, `Status`, `Version`, `Header`, `Url`, `Query`, `Request`, `Response`, `StreamResponse`, `StreamPiece`, `BodySource`, `BodySource.EagerBytes` and `BodyReader`. `BodySource.ofBytes` builds a fixed-bytes source with a reader and `BodySource.eagerBytes?` reads its attested bytes. Paths and received queries keep their wire spelling; header construction goes through checked entry points. |
 | `Http.Wire` | The request-head renderer, the response-head parser, fixed-length, chunked, close-delimited and no-body framing, trailers, and typed refusals for malformed, smuggling and injection cases. `Http.Wire.Coding` is an opt-in one-shot gzip decode over a body that has already ended. |
 | `Http.Engine` | The pure exchange state machine: request write actions, response head, body chunks, trailers, completion, protocol switching, and typed wire, deadline and cancellation failures. |
 | `Http.Policy` | Retry (attempt budget, idempotence, jitter), redirect (method and body rewriting, cross-origin credential stripping, hop limit) and connection reuse (version, `Connection` tokens, body state). |

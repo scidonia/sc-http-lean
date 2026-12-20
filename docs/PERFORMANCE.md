@@ -5049,9 +5049,12 @@ every run; `h2-shared-2` has 2 loops (3+1 or 2+2) every run; `h2-shared-4` has 2
   causal throughput claim beyond the deterministic callgrind/topology/row observations is made.
 - Retained limitations: awaited handler, blocking-pool response prefetch, and LeanIn internal
   `sendAsync`/`recvWith?` stop settlements still go through LeanIn v0.26.1 pinned route awaits
-  (foreign `commitStop`); no attested synchronous response-source API exists so the prepopulated
-  blocking-pool hop stays; the `.inline` path remains serialized per connection by design;
-  mailbox path unchanged. Values are recorded and never asserted.
+  (foreign `commitStop`); this section was recorded at commit
+  `56ed238b1a4249499c2045ac2b566796d2185fd0`, when no attested synchronous response-source API
+  existed so the prepopulated blocking-pool hop stayed. The attested eager/fixed-bytes `BodySource`
+  API (`BodySource.ofBytes`, `BodySource.eagerBytes?`) now exists, while route adoption remains
+  `E1`; the `.inline` path remains serialized per connection by design; mailbox path unchanged.
+  Values are recorded and never asserted.
 - Cadence: re-measure this section whenever the inline HTTP/2 connection/delivery path, the
   LeanIn pin, or `bench-serving` changes; a later run on the leased reference gcloud instance
   replaces these workstation development-loop baselines as the canonical figures.
